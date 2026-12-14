@@ -62,13 +62,14 @@ fn entering_row_joins_every_moving_column_through_the_next_promotion() {
     }
 }
 
-#[test]
-fn first_card_rows_reveal_whole_values_and_align_their_ink_in_flight() {
+type Card = Runtime<(String, MarkdownStyle)>;
+
+// Isolate the cell clip from a scrolling document's streaming bottom mask.
+fn card(src: &str) -> Card {
     let kit = Kit::neutral(true);
     let style = MarkdownStyle::from_kit(&kit).table_card(&kit).table_full_width(false).text_width(680.0);
-    // Isolate the cell clip from a scrolling document's streaming bottom mask.
     let mut rt = Runtime::new(
-        (String::from("| ID | State | Count | Qty |\n|---|:---:|---:|---|\n"), style),
+        (src.to_owned(), style),
         |(src, style): &(String, MarkdownStyle), _| {
             col().w(680.0).child(Markdown::new(src.as_str()).streaming(true).streaming_motion(true).scroll_wide(true).render(style))
         },
@@ -78,15 +79,66 @@ fn first_card_rows_reveal_whole_values_and_align_their_ink_in_flight() {
     rt.set_paint_keep_strict(true);
     rt.set_outline_gliding(false);
     rt.frame(0.0);
-    // The body, its first row and the next open row mount together. Digits
-    // have one mask each and both short values fit even at the starting width.
+    rt
+}
+
+fn append(rt: &mut Card, chunk: &str) {
     rt.update(|(src, _), tx| {
         tx.instant();
-        src.push_str("| 1111111111111111 | 2222222222222222 | 3333333333333333 | 4444444444444444 |\n| 8888888888 | 88 | 88 | 1");
+        src.push_str(chunk);
     });
+}
+
+// A rounded card can put the cell clip on a layer. Use the visible part
+// of each mask so an overflowing word isn't counted in the next cell.
+fn masks(rt: &Card, cell: &ElementInfo) -> impl Iterator<Item = ([f32; 4], [f32; 4])> {
+    use rune::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+    let [x, y, w, h] = cell.rect;
+    let mut layers = Vec::<[f32; 4]>::new();
+    rt.instances.iter().filter_map(move |g| {
+        let kind = g.params[1];
+        if kind == KIND_LAYER_END {
+            layers.pop().expect("unbalanced layer");
+            return None;
+        }
+        let [mut l, mut t, mut r, mut b] = g.clip.map(|v| v / 2.0);
+        if let Some(&[x0, y0, x1, y1]) = layers.last() {
+            (l, t, r, b) = (l.max(x0), t.max(y0), r.min(x1), b.min(y1));
+        }
+        if kind == KIND_LAYER {
+            layers.push([l, t, r, b]);
+            return None;
+        }
+        if kind != KIND_GLYPH || g.fill[3] <= 0.0 { return None; }
+        let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
+        let (x0, x1) = (gx.max(l), (gx + gw).min(r));
+        let (y0, y1) = (gy.max(t), (gy + gh).min(b));
+        if x0 >= x1 || y0 >= y1 || !(x..x + w).contains(&((x0 + x1) * 0.5)) || !(y..y + h).contains(&((y0 + y1) * 0.5)) {
+            return None;
+        }
+        Some(([gx - x, gy - y, gw, gh], [l - x, t - y, r - x, b - y]))
+    })
+}
+
+// The fixtures use one mask per digit or letter.
+fn ink(rt: &Card, cell: &ElementInfo, tick: usize) -> Vec<[f32; 4]> {
+    masks(rt, cell).map(|(rect, clip)| {
+        let [x, y, w, h] = rect;
+        let [l, t, r, b] = clip;
+        assert!(x >= l - 0.25 && x + w <= r + 0.25 && y >= t - 0.25 && y + h <= b + 0.25,
+            "clipped mask at {tick}, {}: {rect:?} vs {clip:?}", cell.path);
+        rect
+    }).collect()
+}
+
+#[test]
+fn first_card_rows_reveal_whole_values_and_align_their_ink_in_flight() {
+    let mut rt = card("| ID | State | Count | Qty |\n|---|:---:|---:|---|\n");
+    append(&mut rt, "| 1111111111111111 | 2222222222222222 | 3333333333333333 | 4444444444444444 |\n| 8888888888 | 88 | 88 | 1");
     let mut seen = [0; 4];
+    let mut previous = [0, 2, 2, 1];
     for tick in 0..90 {
-        if tick == 1 { rt.update(|(src, _), tx| { tx.instant(); src.push_str(" 55555555 |"); }); }
+        if tick == 1 { append(&mut rt, " 55555555 |"); }
         rt.frame(1.0 / 120.0);
         let elements = rt.elements();
         let at = |path: &str| elements.iter().find(|e| !e.exiting && e.path.ends_with(path)).unwrap();
@@ -99,33 +151,132 @@ fn first_card_rows_reveal_whole_values_and_align_their_ink_in_flight() {
         }
         let label = at("/r1/c3/#0");
         assert!((label.text_size.unwrap()[1] - label.target[3]).abs() < 0.05, "extra lines on append at {tick}");
-        for (j, count) in [10, 2, 2, if tick == 0 { 1 } else { 9 }].into_iter().enumerate() {
+        for (j, count) in [10, 2, 2, 9].into_iter().enumerate() {
             let cell = at(&format!("/r1/c{j}"));
-            let [x, y, w, h] = cell.rect.map(|v| v * 2.0);
-            let masks: Vec<_> = rt.instances.iter().filter(|g| {
-                g.params[1] == rune::render::KIND_GLYPH && g.fill[3] > 0.0
-                    && (x..x + w).contains(&(g.rect[0] + g.rect[2] * 0.5))
-                    && (y..y + h).contains(&(g.rect[1] + g.rect[3] * 0.5))
-            }).collect();
-            if masks.is_empty() {
-                assert!(tick < 30, "missing value at {tick}, column {j}");
+            let label = at(&format!("/r1/c{j}/#0"));
+            assert!((label.rect[2] - at(&format!("/th/c{j}/#0")).rect[2]).abs() < 0.05,
+                "label detached at {tick}, column {j}: {:?} inside {:?}", label.rect, cell.rect);
+            let masks = ink(&rt, cell, tick);
+            assert!(masks.len() >= previous[j], "lost prefix at {tick}, column {j}: {masks:?}");
+            previous[j] = masks.len();
+            if masks.len() != count {
+                assert!(tick < 30 && matches!((j, masks.len()), (0, 0) | (3, 1)),
+                    "partial word at {tick}, column {j}: {masks:?}, cell {:?}, label {:?} -> {:?}, text {:?}",
+                    cell.rect, label.rect, label.target, label.text_size);
                 continue;
             }
-            assert_eq!(masks.len(), count, "partial value at {tick}, column {j}");
-            for g in &masks {
-                let [gx, gy, gw, gh] = g.rect;
-                assert!(gx >= g.clip[0] - 0.5 && gx + gw <= g.clip[2] + 0.5
-                    && gy >= g.clip[1] - 0.5 && gy + gh <= g.clip[3] + 0.5,
-                    "clipped mask at {tick}, column {j}: {:?} vs {:?}", g.rect, g.clip);
-            }
-            let left = masks[0].rect[0];
-            let last = masks.last().unwrap().rect;
+            let left = masks[0][0];
+            let last = masks.last().unwrap();
             let right = last[0] + last[2];
-            if j == 1 { assert!(((left + right) * 0.5 - (x + w * 0.5)).abs() < 4.0, "center drift at {tick}"); }
-            if j == 2 { assert!((right - (x + w - 24.0)).abs() < 4.0, "end drift at {tick}"); }
+            if j == 1 { assert!(((left + right) - cell.rect[2]).abs() < 4.0, "center drift at {tick}"); }
+            if j == 2 { assert!((right - (cell.rect[2] - 12.0)).abs() < 2.0, "end drift at {tick}"); }
             if cell.target[2] - cell.rect[2] > 2.0 { seen[j] += 1; }
         }
     }
     assert!(seen.iter().all(|&n| n >= 2), "no in-flight ink: {seen:?}");
     assert!(!rt.animating);
+}
+
+#[test]
+fn the_stationary_plate_joins_the_viewport_even_when_the_body_scrolls() {
+    let mut rt = card("| ID | Qty |\n|---|---|\n");
+    append(&mut rt, "| 1111111111111111 | 2222222222222222 |\n");
+    for tick in 0..75 {
+        if tick == 5 { append(&mut rt, &format!("| {} | 4 |\n", "8".repeat(110))); }
+        rt.frame(1.0 / 120.0);
+        let plate = by_key(&rt, "tb").rect;
+        let viewport = by_key(&rt, "scroll").rect;
+        if tick == 0 {
+            assert!(by_key(&rt, "scroll").target[2] > viewport[2] + 100.0, "viewport must be widening");
+        }
+        assert!((plate[0] - viewport[0]).abs() < 0.05 && (plate[2] - viewport[2]).abs() < 0.05,
+            "plate left viewport at {tick}: {plate:?} vs {viewport:?}");
+    }
+    assert!(by_key(&rt, "tbc").rect[2] > by_key(&rt, "tb").rect[2] + 100.0);
+}
+
+#[test]
+fn a_second_line_does_not_erase_the_first() {
+    let mut rt = card("| ID | Qty |\n|---|---|\n");
+    append(&mut rt, "| 1 | 222222222222 |\n| 2 | 1");
+    let mut prefix = None;
+    for tick in 0..60 {
+        if tick == 1 { append(&mut rt, " 555555555555 |"); }
+        rt.frame(1.0 / 120.0);
+        let cell = by_suffix(&rt, "/r1/c1");
+        let masks = ink(&rt, &cell, tick);
+        assert!(matches!(masks.len(), 1 | 13), "missing prefix or half a word at {tick}: {masks:?}");
+        let first = prefix.get_or_insert(masks[0]);
+        assert!((masks[0][0] - first[0]).abs() < 0.6 && (masks[0][1] - first[1]).abs() < 0.6);
+        if tick > 40 {
+            assert_eq!(masks.len(), 13);
+            assert!(masks[1][1] > first[1] + 10.0, "fixture must wrap");
+        }
+    }
+}
+
+#[test]
+fn joined_aligned_rtl_and_rich_values_keep_their_lines_through_a_second_promotion() {
+    let mut rt = card("| A | B | C | D |\n|---:|:---:|---:|---|\n");
+    append(&mut rt, "| 11111111111 | 22222222222 | 33333333333 | 44444444444 |\n| 88 88 88 | 88 88 88 | אב אב אב | **88 88 88** |");
+    let mut seen = [false; 4];
+    let mut previous = [0; 4];
+    let mut widths = [0.0; 4];
+    for tick in 0..65 {
+        if tick == 2 { append(&mut rt, "\n| 1111111111111111 | 2222222222222222 | 3333333333333333 | 4444444444444444 |\n"); }
+        rt.frame(1.0 / 120.0);
+        for (j, moving) in seen.iter_mut().enumerate() {
+            let cell = by_suffix(&rt, &format!("/r1/c{j}"));
+            let label = by_suffix(&rt, &format!("/r1/c{j}/#0"));
+            if tick == 0 { widths[j] = cell.target[2]; }
+            if tick == 2 {
+                assert!(cell.target[2] > widths[j] + 10.0 && cell.rect[2] < widths[j],
+                    "column {j} must widen again before settling");
+            }
+            assert!((label.text_size.unwrap()[1] - label.target[3]).abs() < 0.05,
+                "re-broke column {j} at {tick}: {:?} vs {:?}", label.text_size, label.target);
+            let masks = ink(&rt, &cell, tick);
+            assert_eq!(masks.len() % 2, 0, "half a word in {j} at {tick}: {masks:?}");
+            assert!(masks.len() >= previous[j], "lost ink in {j} at {tick}: {masks:?}");
+            previous[j] = masks.len();
+            if tick > 35 { assert_eq!(masks.len(), 6); }
+            if masks.len() == 6 && tick >= 2 && cell.target[2] - cell.rect[2] > 4.0 {
+                *moving = true;
+                let left = masks.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+                let right = masks.iter().map(|r| r[0] + r[2]).fold(f32::NEG_INFINITY, f32::max);
+                let error = match j {
+                    0 | 2 => cell.rect[2] - right - 12.0,
+                    1 => (left + right - cell.rect[2]) * 0.5,
+                    _ => left - 12.0,
+                };
+                assert!(error.abs() < 2.5, "detached column {j} at {tick}: {error}");
+            }
+        }
+    }
+    assert!(seen.iter().all(|&v| v), "missing moving values: {seen:?}");
+}
+
+#[test]
+fn an_overwide_open_word_starts_at_its_normal_edge_before_settle() {
+    let mut rt = card("| A | B | C | D |\n|---|---:|:---:|---:|\n");
+    append(&mut rt, "| 1111111111 | 2222222222 | 3333333333 | 4444444444 |\n| 88888888888888888888 | 88888888888888888888 | 88888888888888888888 | 1");
+    for tick in 0..65 {
+        if tick == 1 { append(&mut rt, " 88888888888888888888 |"); }
+        rt.frame(1.0 / 120.0);
+        for j in 0..3 {
+            let cell = by_suffix(&rt, &format!("/r1/c{j}"));
+            let left = masks(&rt, &cell).map(|(r, clip)| r[0].max(clip[0])).fold(f32::INFINITY, f32::min);
+            assert!((left - 12.0).abs() < 2.0,
+                "missing or displaced overflow in column {j} at {tick}: {left} vs {:?}", cell.rect);
+        }
+        // Parley falls back only on the overflowing line. The short first
+        // line keeps its own alignment as the second arrives.
+        let mut top = by_suffix(&rt, "/r1/c3");
+        let single = by_suffix(&rt, "/r1/c0/#0");
+        top.rect[3] = single.rect[1] + single.rect[3] - top.rect[1];
+        let masks = ink(&rt, &top, tick);
+        assert_eq!(masks.len(), 1, "lost first line at {tick}");
+        let end = masks[0][0] + masks[0][2];
+        assert!((top.rect[2] - end - 12.0).abs() < 2.5, "end drift at {tick}");
+    }
 }

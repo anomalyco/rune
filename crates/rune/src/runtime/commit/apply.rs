@@ -333,7 +333,7 @@ impl RuntimeCore {
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 // An instant entrance can still need a frame spring to follow a moving sibling.
-                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount() && nodes[i].in_flow();
+                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount();
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                 {

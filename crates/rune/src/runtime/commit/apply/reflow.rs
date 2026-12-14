@@ -69,7 +69,18 @@ impl RuntimeCore {
         let mut velocity = MRect::ZERO;
 
         let mut span = None;
-        if let Some(j) = above(nodes, i) && let Some((f, v)) = sample(&self.scene, &nodes[j]) {
+        if !node.in_flow() {
+            // A pinned backdrop spans a descendant vertically, but shares
+            // its horizontal edges with the viewport directly in front of
+            // it. That sibling has yet to be retargeted in this commit.
+            if !node.cold.get().is_some_and(|c| c.span_y_of.is_some()) { return; }
+            let Some(front) = nodes.get(i + 1) else { return };
+            if front.parent() != Some(parent) || !front.in_flow() || front.frame_motion != node.frame_motion
+                || !same_span(node, front) { return; }
+            span = sample(&self.scene, front)
+                .or_else(|| self.scene.get(front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
+            if span.is_none() { return; }
+        } else if let Some(j) = above(nodes, i) && let Some((f, v)) = sample(&self.scene, &nodes[j]) {
             start.y += f.bottom() - nodes[j].local.bottom();
             velocity.y = v.bottom();
             if same_span(&nodes[j], node) { span = Some((f, v)); }
@@ -105,20 +116,19 @@ impl RuntimeCore {
         let Some(spec) = n.text_spec().filter(|s| s.wrap) else { return };
         if !self.scene.store().is_animating(n.id, prop::FRAME) { return; }
         let old = old.map(|j| &self.tree.nodes[j]);
-        // A label joining an in-flight column has no departing line layout.
-        // Appending more text doesn't give it one. Keep the measured lines
-        // until a new column width actually moves the same text.
-        if reflowing && n.in_flow() && n.input.is_none() && n.has_zero_inset()
-            && !self.motion.reflow_widths.contains_key(&n.id)
-            && (was.is_some_and(|r| r.w == n.local.w)
-                || old.and_then(Node::text_spec).is_some_and(|s| s.content_str() != spec.content_str()))
-        {
-            return;
-        }
+        // A joining label has only its measured lines. Even a second width
+        // change must not re-break it at a width its row never measured.
+        let joined = reflowing && n.in_flow() && n.input.is_none() && n.has_zero_inset()
+            && !self.motion.reflow_widths.contains_key(&n.id);
+        if joined && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == n.local.w)) { return; }
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
-        self.motion.reflow_widths.insert(n.id, tracks::ReflowState { width: n.local.w, live });
+        let state = tracks::ReflowState { width: n.local.w, live };
+        if !joined { self.motion.reflow_widths.insert(n.id, state); }
         if n.vis.glide_wrap && let Some(frame) = self.scene.get(n.id, prop::FRAME) {
             self.motion.track_wrap(n, old, frame, self.env.scale);
+            if joined && self.motion.wrap_glides.contains_key(&n.id) {
+                self.motion.reflow_widths.insert(n.id, state);
+            }
         }
     }
 }

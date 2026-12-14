@@ -11,14 +11,6 @@ pub(in crate::runtime) use gradient::GradientGlyphCache;
 
 use super::{icon::IconPaint, *};
 
-// A newly mounted label keeps its measured lines. Allow the ink to borrow
-// padding, leaving two points for glyph overhang, then fade in over four.
-fn clearance(spare: f32, pad: f32) -> f32 {
-    if spare >= 0.0 { return 1.0; }
-    let room = pad - 2.0;
-    if room <= 0.0 { 0.0 } else { ((spare + room) / room.min(4.0)).clamp(0.0, 1.0) }
-}
-
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
 pub(in crate::runtime::paint) struct TextLeaf {
@@ -75,7 +67,7 @@ impl RuntimeCore {
     ) -> Option<usize> {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
-            r, r_exact, exact_off, snaps, sc, mut o, clip: outer_clip, fade, pressed, press_to,
+            r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
             cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
@@ -128,6 +120,7 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
+        let mut opening = None;
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
@@ -152,22 +145,21 @@ impl RuntimeCore {
                 && p.vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
                 && !self.motion.reflow_widths.contains_key(&node_id)
             {
-                // Parley aligned the lines in the target width. Translate
-                // their common origin with the moving edge instead of
-                // rewrapping into extra lines that won't fit the cell.
+                // Parley aligned the lines at the target width. Translate
+                // that origin to follow the moving edge, without rewrapping.
                 use crate::el::Flow;
-                let [l, _, r, bottom] = self.tree.tables.node_inset(p);
-                let (anchor, pad) = match (spec.align, flow.flow()) {
-                    (Align::Center, _) => (0.5, l.min(r)),
-                    (Align::End, Flow::Ltr) | (Align::Start, Flow::Rtl) => (1.0, l),
-                    _ => (0.0, r),
+                let anchor = match (spec.align, flow.flow()) {
+                    (Align::Center, _) => 0.5,
+                    (Align::End, Flow::Ltr) | (Align::Start, Flow::Rtl) => 1.0,
+                    _ => 0.0,
                 };
                 let [w, h] = b.raw_size;
-                dx = (w - n.local.w) * s * anchor;
-                o *= clearance(w - flow.width() / s, pad).min(clearance(h - height / s, bottom));
-                if o <= 0.0 || w <= 0.0 || h <= 0.0 {
-                    self.text.set_emit(crate::text::outline::Emit::Atlas);
-                    return None;
+                let dw = (n.local.w - w) * s;
+                dx = -dw * anchor;
+                if dw != 0.0 || h < n.local.h {
+                    // Left, right and bottom clearance gained by landing,
+                    // relative to the translated ink, in layout pixels.
+                    opening = Some([-dx, dw + dx, (n.local.h - h) * s]);
                 }
             }
             let origin = [
@@ -255,7 +247,7 @@ impl RuntimeCore {
             }
             self.paint_text_decorations(&mut leaf, &link_fx);
             self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
-            self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
+            self.paint_text_glyphs(&leaf, &link_fx, opening, glyph_count);
             self.paint_text_carets(&leaf);
         }
         if self.paint.is_capturing_retained() {

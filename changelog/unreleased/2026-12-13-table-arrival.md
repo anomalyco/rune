@@ -1,1 +1,1 @@
-- New rows in streaming Markdown tables line up with the header while columns widen, even when another row arrives mid-animation.
+- In streaming Markdown tables, new rows follow widening columns and the body card stays aligned with the viewport. Appending a word or line keeps the earlier text visible.
