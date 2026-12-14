@@ -203,6 +203,17 @@ struct FillOutcome {
     unclean_added: u32,
 }
 
+struct FillReuseSlot {
+    key: u64,
+    start: u32,
+    end: u32,
+    flow: Flow,
+    height: f32,
+    widths: [f32; 2],
+    base_clean: bool,
+    layout: Rc<Layout<Ink>>,
+}
+
 fn resolve_fill_cost(
     pl: &ParagraphLayout,
     new_id: types::ParagraphLayoutId,
@@ -519,6 +530,8 @@ impl TextSystem {
         let (mut moved, mut shaped_any, mut all_single_line) = (false, false, true);
         let mut unclean_added = 0u32;
         let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.script_fallbacks.is_empty() && !self.has_measurer();
+        let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
+        let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         loop {
             if shaped_any && start.elapsed() >= budget { break; }
             let k = match (fwd, bwd) {
@@ -565,26 +578,64 @@ impl TextSystem {
             let (ps, pe) = (p.start_byte(), p.end_byte());
             let old_widths = p.widths;
             let words = lazy.content.slice(ps..pe);
-            let spans: Vec<Span> = spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect();
-            let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow()) };
-            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(&words, &spans, lazy.style) };
-            let l = self.layout_input(&para_in, lazy.scale, meta.max_width, meta.align, Keep::Owned);
-            let new_widths = [l.width(), l.full_width()];
-            moved |= l.height() != p.height;
-            all_single_line &= l.len() <= 1;
-            let base_clean = meta.primary_face.is_some_and(|pf| {
-                fallback_retain::is_paragraph_base_clean(&l, &words, pf, can_mark_clean && spans.is_empty())
-            });
+            let spans: Vec<Span> = if lazy.spans.is_empty() {
+                Vec::new()
+            } else {
+                spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect()
+            };
+            let row_shareable = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256;
+            let slot_idx = (p.key as usize) & 3;
+            let hit = if row_shareable && spans.is_empty() {
+                reuse_slots[slot_idx]
+                    .as_ref()
+                    .filter(|slot| {
+                        slot.key == p.key
+                            && (slot.end - slot.start) as usize == pe - ps
+                            && slot.flow == p.flow()
+                            && lazy.content.slice(slot.start as usize..slot.end as usize) == words
+                    })
+                    .map(|slot| (slot.height, slot.widths, slot.base_clean, Rc::clone(&slot.layout)))
+            } else {
+                None
+            };
+            let (new_height, new_widths, base_clean, l) = if let Some(reused) = hit {
+                reused
+            } else {
+                let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow()) };
+                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(&words, &spans, lazy.style) };
+                let l = self.layout_input(&para_in, lazy.scale, meta.max_width, meta.align, Keep::Owned);
+                let new_height = l.height();
+                let new_widths = [l.width(), l.full_width()];
+                let single_line = l.len() <= 1;
+                all_single_line &= single_line;
+                let base_clean = meta.primary_face.is_some_and(|pf| {
+                    fallback_retain::is_paragraph_base_clean(&l, &words, pf, can_mark_clean && spans.is_empty())
+                });
+                if let Some((sb, sc)) = &mut stats {
+                    *sb += pe - ps;
+                    *sc += 1;
+                }
+                if row_shareable && spans.is_empty() && single_line {
+                    reuse_slots[slot_idx] = Some(FillReuseSlot {
+                        key: p.key,
+                        start: p.start,
+                        end: p.end,
+                        flow: p.flow(),
+                        height: new_height,
+                        widths: new_widths,
+                        base_clean,
+                        layout: Rc::clone(&l),
+                    });
+                }
+                (new_height, new_widths, base_clean, l)
+            };
+            moved |= new_height != p.height;
             if !base_clean {
                 unclean_added = unclean_added.saturating_add(1);
             }
-            (p.height, p.widths, p.layout) = (l.height(), new_widths, l);
+            (p.height, p.widths, p.layout) = (new_height, new_widths, l);
             p.set_shaped(true);
             p.set_base_clean(base_clean);
-            if let Some((sb, sc)) = &mut stats {
-                *sb += pe - ps;
-                *sc += 1;
-            }
             update_top2_for_replace(&mut w_top2, old_widths[0], std::iter::once(new_widths[0]));
             update_top2_for_replace(&mut fw_top2, old_widths[1], std::iter::once(new_widths[1]));
             if fwd == Some(k) {

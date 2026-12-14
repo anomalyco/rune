@@ -25,6 +25,8 @@ mod certified_tests;
 mod fallback_retain;
 #[cfg(test)]
 mod fallback_retain_tests;
+#[cfg(test)]
+mod fill_reuse_tests;
 mod flow;
 mod keying;
 mod layout;

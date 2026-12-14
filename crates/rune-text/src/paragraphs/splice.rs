@@ -298,7 +298,7 @@ impl TextSystem {
             prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
             old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
             old_mid_shaped_count += 1;
-            mid_has_blank |= old_p.start == old_p.end;
+            mid_has_blank |= old_p.start == old_p.end || (old_p.is_shaped() && Rc::strong_count(&old_p.layout) > 1);
             if old_p.is_shaped() && !old_p.is_base_clean() {
                 old_mid_unclean = old_mid_unclean.saturating_add(1);
             }
@@ -449,7 +449,7 @@ impl TextSystem {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end {
-                        if old_p.start < old_p.end {
+                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
                             self.glyph_cache.retire_superseded(&old_p.layout);
                         }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
@@ -458,7 +458,7 @@ impl TextSystem {
             } else {
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end {
-                        if old_p.start < old_p.end {
+                        if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
                             self.glyph_cache.retire_superseded(&old_p.layout);
                         }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
@@ -471,7 +471,7 @@ impl TextSystem {
             let ps = &prev_ref.paragraphs;
             let old_mid = &ps[head_len..tail_start];
             for superseded in &old_mid[before_mid..old_mid_len.saturating_sub(after_mid)] {
-                if superseded.start < superseded.end {
+                if superseded.start < superseded.end && Rc::strong_count(&superseded.layout) == 1 {
                     self.glyph_cache.retire_superseded(&superseded.layout);
                 }
             }
@@ -563,6 +563,7 @@ impl TextSystem {
                 if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
             });
             let next_cost_stats = if !mid_has_blank && lz.cost_stats.0 == prev_id {
+                keyed.cost_units.set(1);
                 (
                     new_id,
                     lz.cost_stats.1.saturating_sub(old_mid_shaped_bytes) + new_mid_shaped_bytes,
