@@ -167,6 +167,42 @@ fn windows_caption_hover_snaps_in_fades_out_150ms_and_drops_instantly_on_press()
     rt.frame(0.0);
     assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
     assert!(descendant_opacity(&rt, "rune-caption-minimize", "press-wash").abs() < 1e-4);
+
+    // Mid-fade press (Hovered -> Idle -> Pressed while hover-wash is still fading toward 0.0)
+    // must cancel the running hover-leave fade immediately so hover-wash never stacks under press-wash.
+    rt.set_caption(Some(Caption {
+        state: CaptionState::Hovered(CaptionButton::Minimize),
+        ..win_caption
+    }));
+    rt.frame(0.0);
+    assert!((descendant_opacity(&rt, "rune-caption-minimize", "hover-wash") - 1.0).abs() < 1e-4);
+    rt.set_caption(Some(win_caption));
+    rt.frame(0.0);
+    rt.frame(0.075);
+    let hover_wash_id = rt.tree.nodes[descendant_idx(&rt, "rune-caption-minimize", "hover-wash")].id;
+    let mid_before_press = descendant_opacity(&rt, "rune-caption-minimize", "hover-wash");
+    assert!((mid_before_press - 0.5).abs() < 0.02, "expected ~0.5 mid-fade before press, got {mid_before_press}");
+    assert!(rt.scene.store().is_animating(hover_wash_id, prop::OPACITY));
+
+    rt.set_caption(Some(Caption {
+        state: CaptionState::Pressed { button: CaptionButton::Minimize, over: true },
+        ..win_caption
+    }));
+    rt.frame(0.0);
+    assert!(
+        descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4,
+        "mid-fade press must cancel hover-wash to 0.0 on frame 0",
+    );
+    assert!(
+        !rt.scene.store().is_animating(hover_wash_id, prop::OPACITY),
+        "mid-fade press must stop the running hover-wash opacity track",
+    );
+    assert!(
+        (descendant_opacity(&rt, "rune-caption-minimize", "press-wash") - 1.0).abs() < 1e-4,
+        "mid-fade press must raise press-wash immediately",
+    );
+    rt.frame(0.05);
+    assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
 }
 
 #[test]
@@ -308,6 +344,15 @@ fn caption_buttons_pass_motion_gate_cleanly() {
     });
     win_run.play(0.25);
     win_run.act("leave minimize", |rt| rt.set_caption(Some(win_caption)));
+    win_run.play(0.075);
+    win_run.act("press minimize mid-fade", |rt| {
+        rt.set_caption(Some(Caption {
+            state: CaptionState::Pressed { button: CaptionButton::Minimize, over: true },
+            ..win_caption
+        }));
+    });
+    win_run.play(0.25);
+    win_run.act("release minimize", |rt| rt.set_caption(Some(win_caption)));
     win_run.play(0.25);
     win_run.act("hover close", |rt| {
         rt.set_caption(Some(Caption {

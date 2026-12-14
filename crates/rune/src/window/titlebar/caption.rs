@@ -171,6 +171,9 @@ fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h
         .opacity(if hovered_only { 1.0 } else { 0.0 })
         .opacity_motion(hover_motion)
         .a11y_hidden();
+    // Pressing while hover-wash is mid-fade keeps the same 0.0 opacity target, so mark it
+    // instant_changes() to cancel the running fade on frame 0 instead of stacking behind press-wash.
+    let hover_wash = if pressing { hover_wash.instant_changes() } else { hover_wash };
     let press_wash = el()
         .key("press-wash")
         .absolute(0.0, 0.0)
