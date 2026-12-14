@@ -7,7 +7,7 @@ mod probes;
 mod tiles;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -23,8 +23,9 @@ use crate::layout::{
     UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card, shelf_columns,
 };
 use crate::probes::{
-    FrameKind, ProbeKind, ProbeRecorder, ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line,
-    first_pixels_json, idle_ram_json, parse_args,
+    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
+    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_json, idle_ram_json,
+    parse_args,
 };
 use crate::tiles::{Catalog, ITEM_COUNT, TAGS};
 
@@ -44,20 +45,36 @@ struct AppState {
     handle: AppHandle<AppState>,
     probe: ProbeState,
     recorder: Rc<RefCell<ProbeRecorder>>,
+    exit_code: Rc<Cell<i32>>,
     boot_instant: Instant,
     boot_age: Duration,
 }
 
 impl AppState {
-    fn new(mode: LayoutMode, probe: ProbeKind, handle: AppHandle<AppState>, recorder: Rc<RefCell<ProbeRecorder>>, boot_instant: Instant, boot_age: Duration) -> Self {
+    fn new(
+        mode: LayoutMode,
+        probe: ProbeKind,
+        handle: AppHandle<AppState>,
+        recorder: Rc<RefCell<ProbeRecorder>>,
+        exit_code: Rc<Cell<i32>>,
+        boot_instant: Instant,
+        boot_age: Duration,
+    ) -> Self {
         let catalog = Catalog::build();
         let visible: Vec<usize> = (0..catalog.items.len()).collect();
         let masonry = MasonryPlan::build(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1, 1);
         Self {
             catalog, mode, search: TextEdit::new(""), last_query: String::new(), tag_filter: None,
             visible, filter_version: 1, selected_id: None, masonry: RefCell::new(masonry),
-            handle, probe: ProbeState::from_kind(probe), recorder, boot_instant, boot_age,
+            handle, probe: ProbeState::from_kind(probe), recorder, exit_code, boot_instant, boot_age,
         }
+    }
+
+    fn fail_and_quit(&self, msg: &str, tx: &mut Tx) {
+        self.recorder.borrow_mut().current_kind = FrameKind::Ignore;
+        eprintln!("shelf-bench: {msg}");
+        self.exit_code.set(1);
+        tx.quit();
     }
 
     fn rebuild_filter(&mut self) {
@@ -88,19 +105,129 @@ impl AppState {
     }
 }
 
+fn on_first_pixels_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
+    tx.live_only();
+    let ProbeState::FirstPixels(phase) = &mut s.probe else { return };
+    let FirstPixelsPhase::Armed { discards } = phase else { return };
+    if outcome.is_discarded() {
+        *discards += 1;
+        if *discards < MAX_DISCARD_RETRIES {
+            tx.after_presented(on_first_pixels_presented);
+            tx.wake_after(Duration::ZERO);
+        } else {
+            *phase = FirstPixelsPhase::Done;
+            s.fail_and_quit("--first-pixels aborted after repeated discarded presentations", tx);
+        }
+        return;
+    }
+    *phase = FirstPixelsPhase::Done;
+    emit_json_line(&first_pixels_json(s.mode, s.boot_age + s.boot_instant.elapsed()));
+    tx.quit();
+}
+
+fn on_idle_ram_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
+    tx.live_only();
+    let ProbeState::IdleRam(phase) = &mut s.probe else { return };
+    let IdleRamPhase::Armed { secs, discards } = phase else { return };
+    if outcome.is_discarded() {
+        *discards += 1;
+        if *discards < MAX_DISCARD_RETRIES {
+            tx.after_presented(on_idle_ram_presented);
+            tx.wake_after(Duration::ZERO);
+        } else {
+            *phase = IdleRamPhase::Done;
+            s.fail_and_quit("--idle-ram aborted after repeated discarded presentations", tx);
+        }
+        return;
+    }
+    let wait_secs = *secs;
+    *phase = IdleRamPhase::Waiting { secs: wait_secs };
+    let handle = s.handle.clone();
+    std::thread::spawn(move || {
+        if wait_secs > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait_secs));
+        }
+        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+            tx.live_only();
+            if let ProbeState::IdleRam(phase) = &mut s.probe
+                && let IdleRamPhase::Waiting { secs } = *phase
+            {
+                *phase = IdleRamPhase::Done;
+                emit_json_line(&idle_ram_json(s.mode, secs));
+                tx.quit();
+            }
+        });
+    });
+}
+
+fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
+    tx.live_only();
+    let mode = s.mode;
+    let ProbeState::ScrollBench(machine) = &mut s.probe else { return };
+    if outcome.is_discarded() {
+        s.recorder.borrow_mut().discard_pending();
+        machine.discards += 1;
+        if machine.discards < MAX_DISCARD_RETRIES {
+            tx.after_presented(on_scroll_presented);
+            tx.wake_after(Duration::ZERO);
+        } else {
+            s.fail_and_quit("--scroll-bench aborted after repeated discarded presentations", tx);
+        }
+        return;
+    }
+    machine.discards = 0;
+    s.recorder.borrow_mut().commit_presented();
+    match machine.next_step() {
+        ScrollStep::MoveTo { y, kind } => {
+            s.recorder.borrow_mut().current_kind = kind;
+            tx.scroll_to_y(SHELF_SCROLL_KEY, y);
+            tx.after_presented(on_scroll_presented);
+            tx.wake_after(Duration::ZERO);
+        }
+        ScrollStep::HoldQuiet => {
+            s.recorder.borrow_mut().current_kind = FrameKind::Quiet;
+            tx.after_presented(on_scroll_presented);
+            tx.wake_after(Duration::ZERO);
+        }
+        ScrollStep::Finish => {
+            s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
+            let result = s.recorder.borrow().scroll_json(mode);
+            match result {
+                Ok(json) => { emit_json_line(&json); tx.quit(); }
+                Err(msg) => s.fail_and_quit(&msg, tx),
+            }
+        }
+    }
+}
+
 fn on_static_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.live_only();
     let mode = s.mode;
-    let ProbeState::StaticRepaint(phase) = &mut s.probe else { return };
-    let next = if outcome.is_discarded() { None } else { phase.on_presented() };
-    if let Some(kind) = next {
+    let ProbeState::StaticRepaint(machine) = &mut s.probe else { return };
+    if outcome.is_discarded() {
+        s.recorder.borrow_mut().discard_pending();
+        machine.discards += 1;
+        if machine.discards < MAX_DISCARD_RETRIES {
+            tx.after_presented(on_static_presented);
+            tx.wake_after(Duration::ZERO);
+        } else {
+            s.fail_and_quit("--static-repaint aborted after repeated discarded presentations", tx);
+        }
+        return;
+    }
+    machine.discards = 0;
+    s.recorder.borrow_mut().commit_presented();
+    if let Some(kind) = machine.on_presented() {
         s.recorder.borrow_mut().current_kind = kind;
         tx.after_presented(on_static_presented);
         tx.wake_after(Duration::ZERO);
     } else {
         s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
-        emit_json_line(&s.recorder.borrow().static_json(mode));
-        tx.quit();
+        let result = s.recorder.borrow().static_json(mode);
+        match result {
+            Ok(json) => { emit_json_line(&json); tx.quit(); }
+            Err(msg) => s.fail_and_quit(&msg, tx),
+        }
     }
 }
 
@@ -112,53 +239,30 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     match &mut s.probe {
-        ProbeState::FirstPixels { armed, done } if !*armed && !*done => {
-            *armed = true;
-            tx.live_only();
-            tx.after_presented(|s: &mut AppState, _outcome, tx: &mut Tx| {
+        ProbeState::FirstPixels(phase) => {
+            if *phase == FirstPixelsPhase::Pending {
+                *phase = FirstPixelsPhase::Armed { discards: 0 };
                 tx.live_only();
-                if let ProbeState::FirstPixels { done, .. } = &mut s.probe {
-                    if *done { return; }
-                    *done = true;
-                }
-                emit_json_line(&first_pixels_json(s.mode, s.boot_age + s.boot_instant.elapsed()));
-                tx.quit();
-            });
-        }
-        ProbeState::IdleRam { secs, armed, done } if !*armed && !*done => {
-            *armed = true;
-            let wait_secs = *secs;
-            tx.live_only();
-            tx.after_presented(move |s: &mut AppState, _outcome, tx: &mut Tx| {
-                tx.live_only();
-                let handle = s.handle.clone();
-                std::thread::spawn(move || {
-                    if wait_secs > 0.0 {
-                        std::thread::sleep(Duration::from_secs_f64(wait_secs));
-                    }
-                    handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                        tx.live_only();
-                        if let ProbeState::IdleRam { done, .. } = &mut s.probe {
-                            if *done { return; }
-                            *done = true;
-                        }
-                        emit_json_line(&idle_ram_json(s.mode, wait_secs));
-                        tx.quit();
-                    });
-                });
-            });
-        }
-        ProbeState::ScrollBench(machine) => {
-            tx.live_only();
-            match machine.step() {
-                ScrollStep::MoveTo { y, kind } => { s.recorder.borrow_mut().current_kind = kind; tx.scroll_to_y(SHELF_SCROLL_KEY, y); tx.wake_after(Duration::ZERO); }
-                ScrollStep::HoldQuiet => { s.recorder.borrow_mut().current_kind = FrameKind::Quiet; tx.wake_after(Duration::ZERO); }
-                ScrollStep::FinishAndQuit => { s.recorder.borrow_mut().current_kind = FrameKind::Ignore; emit_json_line(&s.recorder.borrow().scroll_json(s.mode)); tx.quit(); }
-                ScrollStep::Done => {}
+                tx.after_presented(on_first_pixels_presented);
             }
         }
-        ProbeState::StaticRepaint(phase) => {
-            if phase.begin() {
+        ProbeState::IdleRam(phase) => {
+            if let IdleRamPhase::Pending { secs } = *phase {
+                *phase = IdleRamPhase::Armed { secs, discards: 0 };
+                tx.live_only();
+                tx.after_presented(on_idle_ram_presented);
+            }
+        }
+        ProbeState::ScrollBench(machine) => {
+            if machine.begin() {
+                s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
+                tx.live_only();
+                tx.after_presented(on_scroll_presented);
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        ProbeState::StaticRepaint(machine) => {
+            if machine.begin() {
                 s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
                 tx.live_only();
                 tx.after_presented(on_static_presented);
@@ -374,6 +478,7 @@ fn main() {
         std::process::exit(2);
     });
     let recorder = Rc::new(RefCell::new(ProbeRecorder::default()));
+    let exit_code = Rc::new(Cell::new(0i32));
     let spec = AppSpec {
         min_size: Some((720.0, 520.0)),
         poll: Some(poll),
@@ -385,10 +490,11 @@ fn main() {
         ..AppSpec::without_init("Shelf Bench", (WINDOW_W, WINDOW_H), view)
     };
     let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
-    if cfg.probe == ProbeKind::FirstPixels {
-        app = app.cpu_first(CpuFirst::Off);
-    }
-    app = if cfg.probe.is_benchmark() { app.args(Vec::new()) } else { app.args(cfg.passthrough) };
+    app = if cfg.probe.is_benchmark() {
+        app.cpu_first(CpuFirst::Off).args(Vec::new())
+    } else {
+        app.args(cfg.passthrough)
+    };
     if cfg.probe.needs_frame_metrics() {
         let (stage_rec, encoded_rec) = (Rc::clone(&recorder), Rc::clone(&recorder));
         app = app
@@ -397,5 +503,10 @@ fn main() {
     }
     let handle = app.handle();
     let (mode, probe) = (cfg.mode, cfg.probe);
-    app.init(move || AppState::new(mode, probe, handle, recorder, boot_instant, boot_age)).run();
+    let state_exit = Rc::clone(&exit_code);
+    app.init(move || AppState::new(mode, probe, handle, recorder, state_exit, boot_instant, boot_age))
+        .run();
+    if exit_code.get() != 0 {
+        std::process::exit(exit_code.get());
+    }
 }

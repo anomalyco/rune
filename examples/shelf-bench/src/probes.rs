@@ -10,13 +10,20 @@ use rune::{FrameEncoded, FrameOutcome, FrameStage, FrameStageEvent, StageBoundar
 use crate::layout::LayoutMode;
 
 pub const SHELF_SCROLL_KEY: &str = "shelf-scroll";
+pub const DEFAULT_IDLE_RAM_SECS: f64 = 3.0;
+pub const MAX_DISCARD_RETRIES: u32 = 16;
 
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const SCROLL_WARMUP_FRAMES: u32 = 20;
-const SCROLL_HOT_FRAMES: u32 = 140;
 const SCROLL_HOT_DOWN_FRAMES: u32 = 70;
+const SCROLL_HOT_FRAMES: u32 = 140;
 const SCROLL_STEP_BURSTS: u32 = 12;
-const SCROLL_BURST_LEN: u32 = 10;
 const SCROLL_BURST_MOVE_STEPS: u32 = 3;
+const SCROLL_BURST_LEN: u32 = 10;
+const SCROLL_EXPECTED_HOT: usize =
+    (SCROLL_HOT_FRAMES + SCROLL_STEP_BURSTS * SCROLL_BURST_MOVE_STEPS) as usize;
+const SCROLL_EXPECTED_QUIET: usize =
+    (SCROLL_STEP_BURSTS * (SCROLL_BURST_LEN - SCROLL_BURST_MOVE_STEPS)) as usize;
 const STATIC_WARMUP_FRAMES: u32 = 8;
 const STATIC_MEASURE_FRAMES: u32 = 120;
 
@@ -67,9 +74,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliConfig, S
         } else if let Some(val) = arg.strip_prefix("--idle-ram=") {
             probe = ProbeKind::IdleRam { secs: parse_secs(val)? };
         } else if arg == "--idle-ram" {
-            let val = raw.get(i + 1).ok_or_else(|| "--idle-ram requires seconds >= 0".to_owned())?;
-            probe = ProbeKind::IdleRam { secs: parse_secs(val)? };
-            i += 1;
+            let secs = match raw.get(i + 1) {
+                Some(next) if !next.starts_with("--") => {
+                    i += 1;
+                    parse_secs(next)?
+                }
+                _ => DEFAULT_IDLE_RAM_SECS,
+            };
+            probe = ProbeKind::IdleRam { secs };
         } else if arg == "--scroll-bench" {
             probe = ProbeKind::ScrollBench;
         } else if arg == "--static-repaint" {
@@ -101,17 +113,27 @@ pub enum FrameKind {
 }
 
 #[derive(Clone, Copy)]
-struct InFlightFrame { cpu_mark: Option<ThreadCpuMark>, wall_start: Instant, traffic_start: Option<ThreadTraffic> }
+struct InFlightFrame {
+    cpu_mark: Option<ThreadCpuMark>,
+    wall_start: Instant,
+    traffic_start: Option<ThreadTraffic>,
+}
 
 #[derive(Clone, Copy)]
-struct FrameSample { cpu_us: f64, allocs: u64, alloc_bytes: u64 }
+struct FrameSample {
+    cpu_us: f64,
+    allocs: u64,
+    alloc_bytes: u64,
+}
 
-/// UI-thread frame timing and allocation recorder fed by `on_frame_stage` and `on_frame_encoded`.
+/// UI-thread frame timing and allocation recorder fed by `on_frame_stage` and `on_frame_encoded`,
+/// committing samples only when presentation is confirmed (`PresentedOutcome::Presented`).
 #[derive(Default)]
 pub struct ProbeRecorder {
     pub current_kind: FrameKind,
     in_flight: Option<InFlightFrame>,
-    pending: Option<FrameSample>,
+    pending_redraw: Option<FrameSample>,
+    last_drawn: Option<(FrameKind, FrameSample)>,
     hot_us: Vec<f64>,
     quiet_us: Vec<f64>,
     static_us: Vec<f64>,
@@ -147,25 +169,27 @@ impl ProbeRecorder {
                     }
                     _ => (0, 0),
                 };
-                self.pending = Some(FrameSample { cpu_us, allocs, alloc_bytes });
+                self.pending_redraw = Some(FrameSample { cpu_us, allocs, alloc_bytes });
             }
         }
     }
 
     pub fn on_encoded(&mut self, frame: &FrameEncoded) {
-        let sample = self.pending.take();
-        if frame.outcome() == FrameOutcome::Skipped || self.current_kind == FrameKind::Ignore {
-            return;
-        }
-        if self.current_kind == FrameKind::Static && frame.outcome() != FrameOutcome::Drawn {
+        let sample = self.pending_redraw.take();
+        if frame.outcome() != FrameOutcome::Drawn || self.current_kind == FrameKind::Ignore {
             return;
         }
         let sample = sample.unwrap_or_else(|| {
             let ms = frame.update_ms().unwrap_or(0.0) + frame.encode_ms().unwrap_or(0.0);
             FrameSample { cpu_us: ms * 1_000.0, allocs: 0, alloc_bytes: 0 }
         });
-        match self.current_kind {
-            FrameKind::Ignore => {}
+        self.last_drawn = Some((self.current_kind, sample));
+    }
+
+    pub fn commit_presented(&mut self) {
+        let Some((kind, sample)) = self.last_drawn.take() else { return };
+        match kind {
+            FrameKind::Ignore => return,
             FrameKind::Hot => self.hot_us.push(sample.cpu_us),
             FrameKind::Quiet => self.quiet_us.push(sample.cpu_us),
             FrameKind::Static => self.static_us.push(sample.cpu_us),
@@ -175,7 +199,20 @@ impl ProbeRecorder {
         self.measured_frames = self.measured_frames.saturating_add(1);
     }
 
-    pub fn scroll_json(&self, mode: LayoutMode) -> String {
+    pub fn discard_pending(&mut self) {
+        self.last_drawn = None;
+    }
+
+    pub fn scroll_json(&self, mode: LayoutMode) -> Result<String, String> {
+        if self.hot_us.len() < SCROLL_EXPECTED_HOT || self.quiet_us.len() < SCROLL_EXPECTED_QUIET {
+            return Err(format!(
+                "incomplete --scroll-bench samples: got {} hot (expected >= {}), {} quiet (expected >= {})",
+                self.hot_us.len(),
+                SCROLL_EXPECTED_HOT,
+                self.quiet_us.len(),
+                SCROLL_EXPECTED_QUIET,
+            ));
+        }
         let mut hot = self.hot_us.clone();
         let mut quiet = self.quiet_us.clone();
         let mut all = Vec::with_capacity(hot.len() + quiet.len());
@@ -184,56 +221,100 @@ impl ProbeRecorder {
         hot.sort_unstable_by(f64::total_cmp);
         quiet.sort_unstable_by(f64::total_cmp);
         all.sort_unstable_by(f64::total_cmp);
+
+        let hot_p50_us = percentile_sorted(&hot, 0.50);
+        let quiet_p50_us = percentile_sorted(&quiet, 0.50);
+        let p99_us = percentile_sorted(&all, 0.99);
         let denom = self.measured_frames.max(1) as f64;
-        format!(
-            r#"{{"mode":"{}","hotP50Us":{:.2},"quietP50Us":{:.2},"p99Us":{:.2},"allocsPerFrame":{:.2},"allocBytesPerFrame":{:.2},"heapLiveBytes":{}}}"#,
+        Ok(format!(
+            r#"{{"mode":"{}","p50_ms":{:.3},"hot_p50_us":{:.2},"quiet_p50_us":{:.2},"p99_us":{:.2},"allocs_per_frame":{:.2},"alloc_bytes_per_frame":{:.2},"heap_live_bytes":{},"hot_samples":{},"quiet_samples":{}}}"#,
             mode.as_str(),
-            percentile_sorted(&hot, 0.50),
-            percentile_sorted(&quiet, 0.50),
-            percentile_sorted(&all, 0.99),
+            hot_p50_us / 1_000.0,
+            hot_p50_us,
+            quiet_p50_us,
+            p99_us,
             self.total_allocs as f64 / denom,
             self.total_alloc_bytes as f64 / denom,
             heap_live_bytes(),
-        )
+            self.hot_us.len(),
+            self.quiet_us.len(),
+        ))
     }
 
-    pub fn static_json(&self, mode: LayoutMode) -> String {
+    pub fn static_json(&self, mode: LayoutMode) -> Result<String, String> {
+        let min_samples = STATIC_MEASURE_FRAMES as usize;
+        if self.static_us.len() < min_samples {
+            return Err(format!(
+                "incomplete --static-repaint samples: got {} (expected >= {min_samples})",
+                self.static_us.len(),
+            ));
+        }
         let mut samples = self.static_us.clone();
         samples.sort_unstable_by(f64::total_cmp);
+        let p50_us = percentile_sorted(&samples, 0.50);
+        let p95_us = percentile_sorted(&samples, 0.95);
         let denom = self.measured_frames.max(1) as f64;
-        format!(
-            r#"{{"mode":"{}","p50Us":{:.2},"p95Us":{:.2},"allocsPerFrame":{:.2},"allocBytesPerFrame":{:.2}}}"#,
+        Ok(format!(
+            r#"{{"mode":"{}","p50_ms":{:.3},"p50_us":{:.2},"p95_us":{:.2},"allocs_per_frame":{:.2},"alloc_bytes_per_frame":{:.2},"samples":{}}}"#,
             mode.as_str(),
-            percentile_sorted(&samples, 0.50),
-            percentile_sorted(&samples, 0.95),
+            p50_us / 1_000.0,
+            p50_us,
+            p95_us,
             self.total_allocs as f64 / denom,
             self.total_alloc_bytes as f64 / denom,
-        )
+            self.static_us.len(),
+        ))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ScrollPhase { Warmup { frame: u32 }, Hot { frame: u32 }, Stepped { burst: u32, step: u32 }, Finishing, Done }
+pub enum ScrollPhase {
+    Init,
+    Warmup { frame: u32 },
+    Hot { frame: u32 },
+    Stepped { burst: u32, step: u32 },
+    Finishing,
+    Done,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ScrollStep { MoveTo { y: f32, kind: FrameKind }, HoldQuiet, FinishAndQuit, Done }
+pub enum ScrollStep {
+    MoveTo { y: f32, kind: FrameKind },
+    HoldQuiet,
+    Finish,
+}
 
 #[derive(Clone, Copy, Debug)]
-pub struct ScrollMachine { phase: ScrollPhase, scroll_y: f32 }
+pub struct ScrollMachine {
+    phase: ScrollPhase,
+    scroll_y: f32,
+    pub discards: u32,
+}
 
 impl Default for ScrollMachine {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScrollMachine {
     pub const fn new() -> Self {
-        Self { phase: ScrollPhase::Warmup { frame: 0 }, scroll_y: 0.0 }
+        Self { phase: ScrollPhase::Init, scroll_y: 0.0, discards: 0 }
     }
 
-    pub fn step(&mut self) -> ScrollStep {
+    pub fn begin(&mut self) -> bool {
+        if self.phase != ScrollPhase::Init {
+            return false;
+        }
+        self.phase = ScrollPhase::Warmup { frame: 0 };
+        true
+    }
+
+    pub fn next_step(&mut self) -> ScrollStep {
         match self.phase {
+            ScrollPhase::Init | ScrollPhase::Done => ScrollStep::Finish,
             ScrollPhase::Warmup { frame } => {
-                self.scroll_y = frame as f32 * 60.0;
+                self.scroll_y = (frame + 1) as f32 * 60.0;
                 self.phase = if frame + 1 < SCROLL_WARMUP_FRAMES {
                     ScrollPhase::Warmup { frame: frame + 1 }
                 } else {
@@ -243,9 +324,9 @@ impl ScrollMachine {
             }
             ScrollPhase::Hot { frame } => {
                 self.scroll_y = if frame < SCROLL_HOT_DOWN_FRAMES {
-                    self.scroll_y + 220.0
+                    self.scroll_y + 360.0
                 } else {
-                    (self.scroll_y - 160.0).max(0.0)
+                    (self.scroll_y - 240.0).max(0.0)
                 };
                 self.phase = if frame + 1 < SCROLL_HOT_FRAMES {
                     ScrollPhase::Hot { frame: frame + 1 }
@@ -256,7 +337,7 @@ impl ScrollMachine {
             }
             ScrollPhase::Stepped { burst, step } => {
                 let out = if step < SCROLL_BURST_MOVE_STEPS {
-                    self.scroll_y = (self.scroll_y + 420.0) % 28_000.0;
+                    self.scroll_y += 720.0;
                     ScrollStep::MoveTo { y: self.scroll_y, kind: FrameKind::Hot }
                 } else {
                     ScrollStep::HoldQuiet
@@ -272,68 +353,158 @@ impl ScrollMachine {
             }
             ScrollPhase::Finishing => {
                 self.phase = ScrollPhase::Done;
-                ScrollStep::FinishAndQuit
+                ScrollStep::Finish
             }
-            ScrollPhase::Done => ScrollStep::Done,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StaticPhase { Init, Warmup { remaining: u32 }, Measuring { remaining: u32 }, Done }
+pub enum StaticPhase {
+    Init,
+    Warmup { remaining: u32 },
+    Measuring { remaining: u32 },
+    Done,
+}
 
-impl Default for StaticPhase { fn default() -> Self { Self::new() } }
+#[derive(Clone, Copy, Debug)]
+pub struct StaticMachine {
+    phase: StaticPhase,
+    pub discards: u32,
+}
 
-impl StaticPhase {
-    pub const fn new() -> Self { Self::Init }
+impl Default for StaticMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticMachine {
+    pub const fn new() -> Self {
+        Self { phase: StaticPhase::Init, discards: 0 }
+    }
+
     pub fn begin(&mut self) -> bool {
-        if *self != Self::Init { return false; }
-        *self = Self::Warmup { remaining: STATIC_WARMUP_FRAMES };
+        if self.phase != StaticPhase::Init {
+            return false;
+        }
+        self.phase = StaticPhase::Warmup { remaining: STATIC_WARMUP_FRAMES };
         true
     }
+
     pub fn on_presented(&mut self) -> Option<FrameKind> {
-        match *self {
-            Self::Warmup { remaining } if remaining > 1 => { *self = Self::Warmup { remaining: remaining - 1 }; Some(FrameKind::Ignore) }
-            Self::Warmup { .. } => { *self = Self::Measuring { remaining: STATIC_MEASURE_FRAMES }; Some(FrameKind::Static) }
-            Self::Measuring { remaining } if remaining > 1 => { *self = Self::Measuring { remaining: remaining - 1 }; Some(FrameKind::Static) }
-            Self::Measuring { .. } => { *self = Self::Done; None }
-            Self::Init | Self::Done => None,
+        match self.phase {
+            StaticPhase::Warmup { remaining } if remaining > 1 => {
+                self.phase = StaticPhase::Warmup { remaining: remaining - 1 };
+                Some(FrameKind::Ignore)
+            }
+            StaticPhase::Warmup { .. } => {
+                self.phase = StaticPhase::Measuring { remaining: STATIC_MEASURE_FRAMES };
+                Some(FrameKind::Static)
+            }
+            StaticPhase::Measuring { remaining } if remaining > 1 => {
+                self.phase = StaticPhase::Measuring { remaining: remaining - 1 };
+                Some(FrameKind::Static)
+            }
+            StaticPhase::Measuring { .. } => {
+                self.phase = StaticPhase::Done;
+                None
+            }
+            StaticPhase::Init | StaticPhase::Done => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstPixelsPhase {
+    Pending,
+    Armed { discards: u32 },
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IdleRamPhase {
+    Pending { secs: f64 },
+    Armed { secs: f64, discards: u32 },
+    Waiting { secs: f64 },
+    Done,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum ProbeState {
     Interactive,
-    FirstPixels { armed: bool, done: bool },
-    IdleRam { secs: f64, armed: bool, done: bool },
+    FirstPixels(FirstPixelsPhase),
+    IdleRam(IdleRamPhase),
     ScrollBench(ScrollMachine),
-    StaticRepaint(StaticPhase),
+    StaticRepaint(StaticMachine),
 }
 
 impl ProbeState {
     pub const fn from_kind(kind: ProbeKind) -> Self {
         match kind {
             ProbeKind::Interactive => Self::Interactive,
-            ProbeKind::FirstPixels => Self::FirstPixels { armed: false, done: false },
-            ProbeKind::IdleRam { secs } => Self::IdleRam { secs, armed: false, done: false },
+            ProbeKind::FirstPixels => Self::FirstPixels(FirstPixelsPhase::Pending),
+            ProbeKind::IdleRam { secs } => Self::IdleRam(IdleRamPhase::Pending { secs }),
             ProbeKind::ScrollBench => Self::ScrollBench(ScrollMachine::new()),
-            ProbeKind::StaticRepaint => Self::StaticRepaint(StaticPhase::new()),
+            ProbeKind::StaticRepaint => Self::StaticRepaint(StaticMachine::new()),
         }
     }
 }
 
+struct MemorySample {
+    heap_live_bytes: u64,
+    rss_bytes: u64,
+    footprint_bytes: Option<u64>,
+}
+
+fn sample_memory() -> MemorySample {
+    let usage = procwatch::memory_usage();
+    MemorySample {
+        heap_live_bytes: heap_live_bytes(),
+        rss_bytes: usage.resident.unwrap_or(0),
+        footprint_bytes: usage.footprint,
+    }
+}
+
+fn opt_u64_json(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn opt_mb_json(v: Option<u64>) -> String {
+    match v {
+        Some(n) => format!("{:.3}", n as f64 / BYTES_PER_MIB),
+        None => "null".to_owned(),
+    }
+}
+
 pub fn first_pixels_json(mode: LayoutMode, elapsed: Duration) -> String {
+    let mem = sample_memory();
     format!(
-        r#"{{"mode":"{}","firstPixelsMs":{:.3},"heapLiveBytes":{},"rssBytes":{}}}"#,
-        mode.as_str(), elapsed.as_secs_f64() * 1000.0, heap_live_bytes(), rss_bytes(),
+        r#"{{"mode":"{}","first_pixels_ms":{:.3},"rss_mb":{:.3},"footprint_mb":{},"heap_live_bytes":{},"rss_bytes":{},"footprint_bytes":{}}}"#,
+        mode.as_str(),
+        elapsed.as_secs_f64() * 1000.0,
+        mem.rss_bytes as f64 / BYTES_PER_MIB,
+        opt_mb_json(mem.footprint_bytes),
+        mem.heap_live_bytes,
+        mem.rss_bytes,
+        opt_u64_json(mem.footprint_bytes),
     )
 }
 
 pub fn idle_ram_json(mode: LayoutMode, secs: f64) -> String {
+    let mem = sample_memory();
     format!(
-        r#"{{"mode":"{}","idleSecs":{:.3},"heapLiveBytes":{},"rssBytes":{}}}"#,
-        mode.as_str(), secs, heap_live_bytes(), rss_bytes(),
+        r#"{{"mode":"{}","footprint_mb":{},"rss_mb":{:.3},"idle_secs":{:.3},"heap_live_bytes":{},"rss_bytes":{},"footprint_bytes":{}}}"#,
+        mode.as_str(),
+        opt_mb_json(mem.footprint_bytes),
+        mem.rss_bytes as f64 / BYTES_PER_MIB,
+        secs,
+        mem.heap_live_bytes,
+        mem.rss_bytes,
+        opt_u64_json(mem.footprint_bytes),
     )
 }
 
@@ -343,11 +514,14 @@ pub fn emit_json_line(line: &str) {
     stdout.flush().ok();
 }
 
-pub fn heap_live_bytes() -> u64 { procwatch::alloc::live_bytes().unwrap_or(0).max(0) as u64 }
-pub fn rss_bytes() -> u64 { procwatch::memory_usage().resident.unwrap_or(0) }
+pub fn heap_live_bytes() -> u64 {
+    procwatch::alloc::live_bytes().unwrap_or(0).max(0) as u64
+}
 
 pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() { return 0.0; }
+    if sorted.is_empty() {
+        return 0.0;
+    }
     let idx = (((sorted.len() - 1) as f64) * p.clamp(0.0, 1.0)).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
 }
@@ -357,32 +531,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_flags_and_steps_probe_machines() {
-        let cfg = parse_args(["--mode", "uniform", "--first-pixels"].map(String::from)).unwrap();
-        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Uniform, ProbeKind::FirstPixels));
-        let cfg = parse_args(["--mode=masonry", "--idle-ram=2.5"].map(String::from)).unwrap();
-        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Masonry, ProbeKind::IdleRam { secs: 2.5 }));
+    fn parses_optional_idle_ram_and_probe_flags() {
+        let cfg = parse_args(["--idle-ram"].map(String::from)).unwrap();
+        assert_eq!(cfg.probe, ProbeKind::IdleRam { secs: DEFAULT_IDLE_RAM_SECS });
+        let cfg = parse_args(["--idle-ram", "--mode", "uniform"].map(String::from)).unwrap();
+        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Uniform, ProbeKind::IdleRam { secs: DEFAULT_IDLE_RAM_SECS }));
+        let cfg = parse_args(["--mode=masonry", "--idle-ram=5"].map(String::from)).unwrap();
+        assert_eq!((cfg.mode, cfg.probe), (LayoutMode::Masonry, ProbeKind::IdleRam { secs: 5.0 }));
+        assert!(parse_args(["--idle-ram", "-1"].map(String::from)).is_err());
+        assert_eq!(parse_args(["--first-pixels".into()]).unwrap().probe, ProbeKind::FirstPixels);
         assert_eq!(parse_args(["--scroll-bench".into()]).unwrap().probe, ProbeKind::ScrollBench);
         assert_eq!(parse_args(["--static-repaint".into()]).unwrap().probe, ProbeKind::StaticRepaint);
-        let (mut m, mut w, mut h, mut q, mut d) = (ScrollMachine::new(), 0, 0, 0, 0);
-        for _ in 0..500 {
-            match m.step() {
-                ScrollStep::MoveTo { kind: FrameKind::Ignore, .. } => w += 1,
-                ScrollStep::MoveTo { kind: FrameKind::Hot, .. } => h += 1,
+    }
+
+    #[test]
+    fn machines_complete_expected_presented_counts_and_validate_samples() {
+        let mut m = ScrollMachine::new();
+        assert!(m.begin());
+        let (mut warm, mut hot, mut quiet, mut peak_y) = (0usize, 0usize, 0usize, 0.0_f32);
+        loop {
+            match m.next_step() {
+                ScrollStep::MoveTo { y, kind: FrameKind::Ignore } => { warm += 1; peak_y = peak_y.max(y); }
+                ScrollStep::MoveTo { y, kind: FrameKind::Hot } => { hot += 1; peak_y = peak_y.max(y); }
                 ScrollStep::MoveTo { .. } => {}
-                ScrollStep::HoldQuiet => q += 1,
-                ScrollStep::FinishAndQuit => { d += 1; break; }
-                ScrollStep::Done => break,
+                ScrollStep::HoldQuiet => quiet += 1,
+                ScrollStep::Finish => break,
             }
         }
-        assert_eq!((w, h, q, d), (SCROLL_WARMUP_FRAMES, 176, 84, 1));
-        let mut st = StaticPhase::new();
+        assert_eq!((warm, hot, quiet), (SCROLL_WARMUP_FRAMES as usize, SCROLL_EXPECTED_HOT, SCROLL_EXPECTED_QUIET));
+        assert!((peak_y - 35_520.0).abs() < 1.0);
+
+        let mut st = StaticMachine::new();
         assert!(st.begin());
         let (mut sw, mut sm) = (0, 0);
         while let Some(k) = st.on_presented() {
             if k == FrameKind::Static { sm += 1; } else { sw += 1; }
         }
-        assert_eq!((sw, sm, st), (STATIC_WARMUP_FRAMES - 1, STATIC_MEASURE_FRAMES, StaticPhase::Done));
-        assert_eq!(percentile_sorted(&[10.0, 20.0, 30.0, 40.0, 50.0], 0.5), 30.0);
+        assert_eq!((sw, sm), (STATIC_WARMUP_FRAMES - 1, STATIC_MEASURE_FRAMES));
+
+        let empty = ProbeRecorder::default();
+        assert!(empty.scroll_json(LayoutMode::Masonry).is_err());
+        assert!(empty.static_json(LayoutMode::Uniform).is_err());
     }
 }

@@ -22,7 +22,9 @@ Interactive controls:
 
 ## Reproducible benchmark probes
 
-All probes run with `procwatch::alloc::Counting` installed as the global allocator and print a single JSON line to `stdout` before exiting cleanly. Combine any probe with `--mode masonry` (default) or `--mode uniform`.
+All probes run directly on the GPU (`CpuFirst::Off`) with `procwatch::alloc::Counting` installed as the global allocator, retry transient discarded presentations, validate required presented sample counts (exiting non-zero with a diagnostic on `stderr` if incomplete), and emit a single snake_case JSON line to `stdout` before exiting cleanly. Combine any probe with `--mode masonry` (default) or `--mode uniform`.
+
+`footprint_bytes` and `footprint_mb` report OS physical footprint (`procwatch::memory_usage().footprint`, e.g. `ri_phys_footprint` on macOS) and emit `null` on platforms where only resident memory (`rss_bytes` / `rss_mb`) is exposed.
 
 ### First presented GPU frame (`--first-pixels`)
 
@@ -33,24 +35,29 @@ cargo run --profile perf -p shelf-bench -- --mode uniform --first-pixels
 
 Output:
 ```json
-{"mode":"masonry","firstPixelsMs":120.450,"heapLiveBytes":41234560,"rssBytes":98765432}
+{"mode":"masonry","first_pixels_ms":120.450,"rss_mb":94.125,"footprint_mb":62.500,"heap_live_bytes":41234560,"rss_bytes":98697216,"footprint_bytes":65536000}
 ```
 
-### Idle memory after first frame (`--idle-ram <secs>`)
+### Idle memory after first frame (`--idle-ram [secs]`)
+
+Waits `<secs>` seconds (defaults to `3` when omitted) truly idle after the first presented GPU frame before sampling memory:
 
 ```bash
-cargo run --profile perf -p shelf-bench -- --mode masonry --idle-ram 5
+cargo run --profile perf -p shelf-bench -- --mode masonry --idle-ram
 cargo run --profile perf -p shelf-bench -- --mode uniform --idle-ram 5
 ```
 
 Output:
 ```json
-{"mode":"masonry","idleSecs":5.000,"heapLiveBytes":41234560,"rssBytes":98765432}
+{"mode":"masonry","footprint_mb":62.500,"rss_mb":94.125,"idle_secs":3.000,"heap_live_bytes":41234560,"rss_bytes":98697216,"footprint_bytes":65536000}
 ```
 
 ### Multi-phase scripted scroll benchmark (`--scroll-bench`)
 
-Drives warmup, continuous hot scrolling down and back up across the 7,300-item shelf, and 12 stepped scroll bursts interleaved with quiet hold frames:
+Advances strictly per presented GPU frame across three deterministic phases (67,920 pt total measured scroll travel, ~94 viewports at 1280×820, peak offset 35,520 pt):
+- **Warmup:** 20 presented frames (`0 -> 1,200 pt`, `+60 pt/frame`, excluded from metrics)
+- **Continuous hot scroll:** 70 frames downward (`1,200 -> 26,400 pt`, `+360 pt/frame`, 35 viewports) followed by 70 frames upward (`26,400 -> 9,600 pt`, `-240 pt/frame`, ~23.3 viewports) — 140 hot frames
+- **Stepped bursts with quiet holds:** 12 bursts × (3 stepped hot scroll frames at `+720 pt/frame` advancing `9,600 -> 35,520 pt` + 7 stationary presented GPU frames) — 36 hot frames and 84 quiet frames (176 hot + 84 quiet samples total)
 
 ```bash
 cargo run --profile perf -p shelf-bench -- --mode masonry --scroll-bench
@@ -59,12 +66,12 @@ cargo run --profile perf -p shelf-bench -- --mode uniform --scroll-bench
 
 Output:
 ```json
-{"mode":"masonry","hotP50Us":420.15,"quietP50Us":38.40,"p99Us":980.25,"allocsPerFrame":12.50,"allocBytesPerFrame":1024.00,"heapLiveBytes":41234560}
+{"mode":"masonry","p50_ms":0.420,"hot_p50_us":420.15,"quiet_p50_us":180.40,"p99_us":980.25,"allocs_per_frame":12.50,"alloc_bytes_per_frame":1024.00,"heap_live_bytes":41234560,"hot_samples":176,"quiet_samples":84}
 ```
 
 ### Static repaint benchmark (`--static-repaint`)
 
-Drives 120 presented static repaint frames without mutating view state:
+Warms up 8 presented frames, then drives 120 presented GPU static repaint frames without mutating view state:
 
 ```bash
 cargo run --profile perf -p shelf-bench -- --mode masonry --static-repaint
@@ -73,5 +80,5 @@ cargo run --profile perf -p shelf-bench -- --mode uniform --static-repaint
 
 Output:
 ```json
-{"mode":"masonry","p50Us":210.30,"p95Us":340.80,"allocsPerFrame":4.00,"allocBytesPerFrame":256.00}
+{"mode":"masonry","p50_ms":0.210,"p50_us":210.30,"p95_us":340.80,"allocs_per_frame":4.00,"alloc_bytes_per_frame":256.00,"samples":120}
 ```
