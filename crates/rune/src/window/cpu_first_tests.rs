@@ -809,3 +809,40 @@ fn initial_cpu_render_tier_distinguishes_pending_auto_from_settled_cpu() {
     assert_eq!(initial_cpu_render_tier(CpuFirst::Auto, false, false), Some(RenderTier::SoftwareCpu));
     assert_eq!(initial_cpu_render_tier(CpuFirst::Gpu, false, false), Some(RenderTier::SoftwareCpu));
 }
+
+#[test]
+fn linux_can_open_on_cpu_allows_hidden_x11_and_blocks_hidden_wayland() {
+    assert!(CpuFirst::linux_can_open_on_cpu(true, true));
+    assert!(!CpuFirst::linux_can_open_on_cpu(false, true));
+    assert!(CpuFirst::linux_can_open_on_cpu(true, false));
+    assert!(CpuFirst::linux_can_open_on_cpu(false, false));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linux_hidden_x11_transparent_gpu_fallback_decision_matrix() {
+    use crate::gpu::fallback::{Failure, Policy};
+
+    let pre_swapchain = [Failure::SurfaceCreate, Failure::DeviceCreate, Failure::SurfaceUnsupported];
+    let hidden_x11 = CpuFirst::linux_can_open_on_cpu(false, false);
+    let hidden_wayland = CpuFirst::linux_can_open_on_cpu(false, true);
+    assert!(hidden_x11);
+    assert!(!hidden_wayland);
+
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only] {
+        for failure in pre_swapchain {
+            // Hidden X11 transparent windows fall back to CpuPainter on pre-swapchain GPU failure.
+            assert!(mode.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
+            // Hidden Wayland windows never take the CPU fallback branch.
+            assert!(!mode.transparent_gpu_fallback(hidden_wayland, true, Policy::Automatic, failure));
+            // Opaque hidden X11 windows open directly on CPU rather than via transparent fallback.
+            assert!(!mode.transparent_gpu_fallback(hidden_x11, false, Policy::Automatic, failure));
+            // Pinned adapters never fall back to CPU.
+            assert!(!mode.transparent_gpu_fallback(hidden_x11, true, Policy::Pinned, failure));
+        }
+        assert!(!mode.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, Failure::SurfaceRefused));
+    }
+    for failure in pre_swapchain {
+        assert!(!CpuFirst::Off.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
+    }
+}
