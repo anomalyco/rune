@@ -25,7 +25,7 @@ use super::resource::ViewRaw;
 use super::{Obj, Shared};
 
 pub(super) use self::encoders::blit_encoders_created;
-pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
+pub(super) use self::pace::{DrainOutcome, FrameEntry, IN_FLIGHT, PaceWake};
 pub(super) use self::retire::shared_texture_waits;
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.

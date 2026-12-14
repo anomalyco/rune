@@ -23,6 +23,17 @@ const PACE_WAIT_SLICE_MS: u64 = 50;
 /// transitions `PaceThreadState` back to `Stopped` for lazy respawn on the next contended frame.
 const PACE_IDLE_EXIT: Duration = Duration::from_secs(15);
 
+/// Outcome of draining a surface's in-flight submissions before `CAMetalLayer` reconfiguration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum DrainOutcome {
+    /// No tracked in-flight work remains for the surface on a live device.
+    Drained,
+    /// A pending submission waits on an external `MTLEvent`; refused to block.
+    ExternalWait,
+    /// The device is lost; pending work cannot be safely drained on this device.
+    DeviceLost,
+}
+
 /// A presented frame tracked for per-surface in-flight pacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct FrameEntry {
@@ -344,18 +355,24 @@ impl Shared {
         self.pace_wait_surface(Some(surface_id), max_in_flight);
     }
 
+    /// Whether this device has already been marked lost or destroyed.
+    #[inline]
+    pub(in super::super) fn is_lost(&self) -> bool {
+        self.lost.lock().message.is_some()
+    }
+
     /// Drains every unretired submission on `surface_id` before reconfiguring its `CAMetalLayer`.
     ///
-    /// Returns `true` once no tracked in-flight work remains for `surface_id` on a live device,
-    /// or `false` when the device is lost or a pending submission waits on an external `MTLEvent`
-    /// (refusing to block or permit `CAMetalLayer` mutation under either condition).
-    pub(in super::super) fn drain_surface(&self, surface_id: u64) -> bool {
+    /// Returns [`DrainOutcome::Drained`] once no tracked in-flight work remains for `surface_id`
+    /// on a live device, [`DrainOutcome::DeviceLost`] when the device is lost, or
+    /// [`DrainOutcome::ExternalWait`] when a pending submission waits on an external `MTLEvent`.
+    pub(in super::super) fn drain_surface(&self, surface_id: u64) -> DrainOutcome {
         let target = {
             let signaled = self.event.signaledValue();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
-                return false;
+                return DrainOutcome::DeviceLost;
             }
             st.prune_retired_frames(signaled);
             let Some(value) = st
@@ -365,7 +382,7 @@ impl Shared {
                 .map(|f| f.value)
                 .max()
             else {
-                return true;
+                return DrainOutcome::Drained;
             };
             // Mirror `wait_texture_idle`: refuse to block when any pending buffer up to `value`
             // waits on an external `MTLEvent`, whose signaler may live on this thread or another API.
@@ -374,7 +391,7 @@ impl Shared {
                 .iter()
                 .any(|p| p.value <= value && p.has_external_wait && !completed(&p.cb))
             {
-                return false;
+                return DrainOutcome::ExternalWait;
             }
             value
         };
@@ -385,9 +402,13 @@ impl Shared {
         st.prune_retired_frames(signaled);
         if self.lost.lock().message.is_some() {
             st.frames.clear();
-            return false;
+            return DrainOutcome::DeviceLost;
         }
-        !st.frames.iter().any(|f| f.surface_id == surface_id)
+        if st.frames.iter().any(|f| f.surface_id == surface_id) {
+            DrainOutcome::ExternalWait
+        } else {
+            DrainOutcome::Drained
+        }
     }
 
     /// Non-blocking per-surface in-flight gate: returns `Ok(())` when `surface_id` has room for

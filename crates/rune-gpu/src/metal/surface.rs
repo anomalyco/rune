@@ -344,12 +344,30 @@ impl SurfaceInterface for MetalSurface {
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let (prev_shared, prev_configured) = 'configure: {
             let _layer_guard = self.layer_lock.lock();
+            if device.shared.is_lost() {
+                let prev = self.configured.lock().take();
+                if let Some(p) = &prev {
+                    p.shared.cancel_pace_wake(self.id);
+                }
+                self.needs_reconfigure.store(true, Ordering::Release);
+                break 'configure (None, prev);
+            }
             let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
             if let Some(prev) = &prev_shared {
                 prev.cancel_pace_wake(self.id);
-                if !prev.drain_surface(self.id) {
-                    self.needs_reconfigure.store(true, Ordering::Release);
-                    break 'configure (prev_shared, None);
+                match prev.drain_surface(self.id) {
+                    super::submit::DrainOutcome::Drained => {}
+                    super::submit::DrainOutcome::DeviceLost
+                        if !Arc::ptr_eq(prev, &device.shared) => {}
+                    super::submit::DrainOutcome::DeviceLost => {
+                        let old = self.configured.lock().take();
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, old);
+                    }
+                    super::submit::DrainOutcome::ExternalWait => {
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, None);
+                    }
                 }
             }
             let current_colorspace = layer.colorspace();
