@@ -214,6 +214,7 @@ impl BufferRaw {
     }
 
     /// Reads a native-endian `u32` at `offset` from shared storage after GPU completion.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn read_u32(&self, offset: u64) -> u32 {
         assert!(self.fits(offset, 4), "a read past the end of a buffer");
         let mut bytes = [0u8; 4];
