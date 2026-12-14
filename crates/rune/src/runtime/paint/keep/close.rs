@@ -15,6 +15,7 @@ fn compute_layout_vis(rt: &RuntimeCore, i: usize, info: shift::ShiftNode, unquan
         || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting())
         || !c.scroll_dy_err.is_finite() || !c.scroll_rigid_err.is_finite() || !c.snap_phase_err.is_finite()
         || (c.growth_bottom.is_some() && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()))
+        || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
         || rt.scene.store().is_node_animating(n.id)
     { return false; }
     if (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some())

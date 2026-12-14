@@ -254,6 +254,45 @@ impl RuntimeCore {
         ok && depth == 0
     }
 
+    /// Debug builds: strictly bit-exact (`to_bits()`) hit/wheel/overlay/help/drop rect verification
+    /// for horizontal layout-shifted reuse (no `near_rect` masking).
+    pub(in crate::runtime::paint::keep) fn check_layout_shifted_hits(
+        &self,
+        now: PaintRec,
+        was: PaintRec,
+        ddx: f32,
+        s: f32,
+        pow2: bool,
+        differ: &mut Vec<&'static str>,
+    ) {
+        let k = &self.paint.keep;
+        let prev = prev_paint_slices(&self.paint, was);
+        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
+        let eq_px = |a: [f32; 4], b: [f32; 4]| {
+            a.map(f32::to_bits) == [
+                super::layout_shift::expected_drawn_x(b[0], ddx, s, pow2), b[1],
+                super::layout_shift::expected_drawn_x(b[2], ddx, s, pow2), b[3],
+            ].map(f32::to_bits)
+        };
+        let eq_pt = |a: [f32; 4], b: [f32; 4]| {
+            a.map(f32::to_bits) == [
+                super::layout_shift::shift_pt_x(b[0], ddx, s, pow2), b[1],
+                super::layout_shift::shift_pt_x(b[2], ddx, s, pow2), b[3],
+            ].map(f32::to_bits)
+        };
+        let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
+        let (ah, bh) = (&self.hit.hits[range(now_hits)], prev.hits);
+        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_px(r1, r2)) { differ.push("hits"); }
+        let (aw, bw) = (&self.hit.wheel_hits[range(now.wheel(&k.rec_extras))], prev.wheel);
+        if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_pt(r1, r2)) { differ.push("wheel hits"); }
+        let (ao, bo) = (&self.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev.overlay);
+        if ao.len() != bo.len() || ao.iter().zip(bo).any(|(&r1, &r2)| !eq_px(r1, r2)) { differ.push("overlay hits"); }
+        let (ahp, bhp) = (&self.hit.help_hits[range(now.help(&k.rec_extras))], prev.help);
+        if ahp.len() != bhp.len() || ahp.iter().zip(bhp).any(|(&(i1, r1, s1, l1), &(i2, r2, s2, l2))| i1 != i2 || !eq_pt(r1, r2) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize || l1 != l2) { differ.push("help hits"); }
+        let (ad, bd) = (&self.hit.drop_hits[range(now.drop_hits(&k.rec_extras))], prev.drop);
+        if ad.len() != bd.len() || ad.iter().zip(bd).any(|(&(i1, r1, s1), &(i2, r2, s2))| i1 != i2 || !eq_pt(r1, r2) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize) { differ.push("drop hits"); }
+    }
+
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
     fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
         let imgs = was_images[0] as usize..was_images[1] as usize;

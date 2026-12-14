@@ -235,6 +235,16 @@ impl Parent {
         (self.now.exact[0], self.now.exact[2], self.now.at[0], self.now.at[2], self.left) = (free_x[0], free_x[1], at_x[0], at_x[1], left);
         self
     }
+    /// True when `other` kept the same resting/vertical state while translating `now` horizontally by `(ddx_px, shift_x)`.
+    #[inline]
+    pub(in crate::runtime) fn matches_gliding_x(&self, other: &Self, ddx_px: f32, shift_x: f32) -> bool {
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        (0..4).all(|k| eq(self.rest.exact[k], other.rest.exact[k]) && eq(self.rest.at[k], other.rest.at[k]))
+            && eq(self.now.exact[0] + ddx_px, other.now.exact[0]) && eq(self.now.exact[2] + ddx_px, other.now.exact[2])
+            && eq(self.now.exact[1], other.now.exact[1]) && eq(self.now.exact[3], other.now.exact[3])
+            && eq(self.now.at[0] + shift_x, other.now.at[0]) && eq(self.now.at[2] + shift_x, other.now.at[2])
+            && eq(self.now.at[1], other.now.at[1]) && eq(self.now.at[3], other.now.at[3]) && eq(self.left[1], other.left[1]) && eq(self.left[3], other.left[3])
+    }
 
     /// Its bits, for `paint_keep`'s comparison of inherited snapping geometry.
     pub(in crate::runtime) fn hash_bits(&self, h: &mut impl std::hash::Hasher) {

@@ -1,12 +1,13 @@
 //! Deterministic parity and fail-closed unit tests for rigid horizontal layout-translation
 //! `PaintKeep` reuse (`RUNE-2`):
 //! 1. 62-frame horizontal spring side-panel slide + multi-paragraph Markdown preview across
-//!    `1.0x`, `1.25x`, `1.5x`, and `2.0x` (strict/copied/fresh triple parity, hit picking, `shifted_hits > 0`).
+//!    `1.0x`, `1.25x`, `1.5x`, and `2.0x` (strict/copied/fresh bit-exact parity, hit picking, `shifted_hits > 0`).
 //! 2. `.motion_snaps()` & discrete splitter drag 100% reuse across integer steps.
-//! 3. Gliding `snap_parent` retention past `KEEP = 120` frames + mid-flight reverse retarget (`260 -> 80 pt`).
+//! 3. Gliding `snap_parent` retention past `KEEP = 120` frames (`>= 140` frames) + mid-flight reverse retarget (`260 -> 80 pt`).
 //! 4. Fail-closed counterexamples: sub-pixel `HAS_ATLAS_GLYPH`, fractional target `0.0 -> 240.37 pt`,
-//!    outer clip/viewport/soft-fade/rounded-corner crossings, offscreen siblings, and child with
-//!    concurrent own hover/opacity/offset spring while sibling cards still reuse.
+//!    40 px child moving off-center inside stationary 101 px parent (`39 -> 40 px`), `press_fill`
+//!    instantaneous release, outer clip/viewport/soft-fade/rounded-corner crossings, offscreen
+//!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
 use super::*;
 use crate::render::Instance;
@@ -55,6 +56,10 @@ fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
     moving
 }
 
+fn rect_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.map(f32::to_bits) == b.map(f32::to_bits)
+}
+
 fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     let [strict, copied, fresh] = rts;
     assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
@@ -63,17 +68,24 @@ fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     assert_eq!(copied.instances.len(), fresh.instances.len(), "{label}: instance count differs");
     assert_eq!(a, b, "{label}: copied instances are not byte-identical to fresh");
 
-    let pow2 = shift::is_pow2_scale(copied.env.scale);
-    let eq_rect = |x: [f32; 4], y: [f32; 4]| reclip::near_rect(x, y, x, pow2);
     assert_eq!(copied.hit.hits.len(), fresh.hit.hits.len(), "{label}: hit count differs");
     for (idx, (h1, h2)) in copied.hit.hits.iter().zip(&fresh.hit.hits).enumerate() {
         assert_eq!(h1.0, h2.0, "{label}: hit[{idx}] id differs");
-        assert!(eq_rect(h1.1, h2.1), "{label}: hit[{idx}] rect differs: {:?} vs {:?}", h1.1, h2.1);
+        assert!(rect_bits_eq(h1.1, h2.1), "{label}: hit[{idx}] rect differs: {:?} vs {:?}", h1.1, h2.1);
+    }
+    assert_eq!(copied.hit.wheel_hits.len(), fresh.hit.wheel_hits.len(), "{label}: wheel hit count differs");
+    for (idx, (w1, w2)) in copied.hit.wheel_hits.iter().zip(&fresh.hit.wheel_hits).enumerate() {
+        assert_eq!(w1.0, w2.0, "{label}: wheel[{idx}] id differs");
+        assert!(rect_bits_eq(w1.1, w2.1), "{label}: wheel[{idx}] rect differs: {:?} vs {:?}", w1.1, w2.1);
+    }
+    assert_eq!(copied.hit.overlay_hits.len(), fresh.hit.overlay_hits.len(), "{label}: overlay hit count differs");
+    for (idx, (&o1, &o2)) in copied.hit.overlay_hits.iter().zip(&fresh.hit.overlay_hits).enumerate() {
+        assert!(rect_bits_eq(o1, o2), "{label}: overlay[{idx}] differs: {o1:?} vs {o2:?}");
     }
     assert_eq!(copied.paint.seen, fresh.paint.seen, "{label}: seen differs");
     assert_eq!(copied.paint.drawn.len(), fresh.paint.drawn.len(), "{label}: drawn len differs");
     for (idx, (&d1, &d2)) in copied.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
-        assert!(eq_rect(d1, d2), "{label}: drawn[{idx}] differs: {d1:?} vs {d2:?}");
+        assert!(rect_bits_eq(d1, d2), "{label}: drawn[{idx}] differs: {d1:?} vs {d2:?}");
     }
     for idx in 0..copied.paint.inh_scratch.len() {
         let c1 = copied.paint.inh_cold_of(&copied.paint.inh_scratch[idx]);
@@ -194,6 +206,9 @@ fn suite1_horizontal_spring_panel_slide_markdown_parity_and_picking() {
                     rt.pointer_down(cx, cy);
                     rt.pointer_up(cx, cy);
                 }
+                step_triple(&mut rts, 0.0);
+                assert_triple_parity(&rts, &format!("{label} post-click"));
+                assert_eq!(rts[0].state.clicks, vec![1], "{label}: strict hit picking missed sliding button");
                 assert_eq!(rts[1].state.clicks, vec![1], "{label}: copied hit picking missed sliding button");
                 assert_eq!(rts[2].state.clicks, vec![1], "{label}: fresh hit picking missed sliding button");
                 picked = true;
@@ -258,7 +273,6 @@ fn splitter_view(s: &SplitState, _: &mut Cx<SplitState>) -> El {
 #[test]
 fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-        // Discrete splitter drag: 8 pt steps are exact integers at 1.0x/1.25x/1.5x/2.0x (8/10/12/16 px).
         let mut rts = make_triple(
             SplitState { left_w: 160.0, use_spring: false },
             splitter_view,
@@ -279,8 +293,6 @@ fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
                 "{label}: every discrete integer splitter step must reuse via shifted_hits"
             );
         }
-
-        // `.motion_snaps()` with an active spring: strict parity across every frame.
         let mut spr_rts = make_triple(
             SplitState { left_w: 160.0, use_spring: true },
             splitter_view,
@@ -308,7 +320,7 @@ struct LongGlideState {
 }
 
 fn long_glide_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
-    let spr = Spring::new(2.4, 0.0);
+    let spr = Spring::new(2.8, 0.0);
     row()
         .w(900.0)
         .h(300.0)
@@ -322,7 +334,6 @@ fn long_glide_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
                 .motion(spr)
                 .fill(rgb(0.14, 0.16, 0.20))
                 .child(
-                    // Framing parent (`fill`) with centred inner knob so `snap_parent` is populated.
                     col()
                         .key("framed-parent")
                         .size(200.0, 120.0)
@@ -355,22 +366,17 @@ fn suite3_gliding_snap_parent_retention_past_keep_120_and_reverse_retarget() {
     let parent_idx = node_idx(&rts[1], "framed-parent");
     let parent_id = rts[1].tree.nodes[parent_idx].id;
 
-    // Run 132 frames (past Glides::KEEP = 120) so commit_kept_x_glide must refresh g.seen.
-    for step in 1..=132 {
+    // Run 145 forward frames (>= 140, well past Glides::KEEP = 120).
+    for step in 1..=145 {
         step_triple(&mut rts, 1.0 / 120.0);
-        let label = format!("suite3-forward step={step}");
-        assert_triple_parity(&rts, &label);
+        assert_triple_parity(&rts, &format!("suite3-forward step={step}"));
     }
-    assert!(
-        rts[1].paint.keep.stats.shifted_hits > 0,
-        "suite3: expected layout-shift reuse across >120 frames"
-    );
+    assert!(rts[1].paint.keep.stats.shifted_hits > 0, "suite3: expected layout-shift reuse past 140 frames");
     assert!(
         rts[1].paint.pixel_snap.node_gliding(parent_id),
         "suite3: gliding snap_parent must remain alive past KEEP=120 frames"
     );
 
-    // Mid-flight reverse retarget (260 -> 80 pt).
     for r in &mut rts {
         r.update(|s, _| s.shift_x = 80.0);
     }
@@ -393,23 +399,59 @@ struct CounterState {
 
 #[test]
 fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
-    // (a) Sub-pixel HAS_ATLAS_GLYPH (outline gliding disabled) must fail closed on fractional steps.
+    // (a) Sub-pixel HAS_ATLAS_GLYPH (outline gliding disabled) must decline reuse on fractional steps.
+    fn atlas_text_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+        let spr = Spring::new(0.42, 0.0);
+        row()
+            .w(900.0)
+            .h(200.0)
+            .child(el().key("a-spacer").w(s.shift_x).h(200.0).motion(spr))
+            .child(
+                col()
+                    .key("a-pane")
+                    .w(420.0)
+                    .h(160.0)
+                    .p(12.0)
+                    .motion(spr)
+                    .fill(rgb(0.12, 0.14, 0.18))
+                    .child(
+                        text("Subpixel atlas text must fail closed during fractional spring slides.")
+                            .key("a-text")
+                            .font(TextStyle::new(14.0, 500.0))
+                            .color(Color::WHITE),
+                    ),
+            )
+    }
     let mut atlas_rts = make_triple(
-        PanelState { sidebar_w: 0.0, clicks: Vec::new() },
-        panel_markdown_view,
-        (1200.0, 700.0),
+        LongGlideState { shift_x: 0.0 },
+        atlas_text_view,
+        (900.0, 200.0),
         1.0,
         false,
     );
     for r in &mut atlas_rts {
-        r.update(|s, _| s.sidebar_w = 240.0);
+        r.update(|s, _| s.shift_x = 240.0);
     }
+    let text_idx = node_idx(&atlas_rts[1], "a-text");
+    let mut frac_steps = 0usize;
     for step in 1..=25 {
+        let prev_x = atlas_rts[1].paint.drawn[text_idx][0];
+        let before_hits = atlas_rts[1].paint.keep.stats.shifted_hits;
         step_triple(&mut atlas_rts, 1.0 / 60.0);
-        assert_triple_parity(&atlas_rts, &format!("suite4a-atlas step={step}"));
+        let label = format!("suite4a-atlas step={step}");
+        assert_triple_parity(&atlas_rts, &label);
+        let ddx = atlas_rts[1].paint.drawn[text_idx][0] - prev_x;
+        if ddx != ddx.trunc() {
+            frac_steps += 1;
+            assert_eq!(
+                atlas_rts[1].paint.keep.stats.shifted_hits, before_hits,
+                "{label}: fractional HAS_ATLAS_GLYPH step must fail closed (shifted_hits delta == 0)"
+            );
+        }
     }
+    assert!(frac_steps >= 10, "suite4a: expected >= 10 fractional steps, got {frac_steps}");
 
-    // (b) Fractional target 0.0 -> 240.37 pt changes resting rounding (g.from != g.to) -> fail closed.
+    // (b) Fractional target 0.0 -> 240.37 pt changes resting rounding (g.from != g.to) -> 0 shifted_hits.
     fn frac_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
         let spr = Spring::new(0.4, 0.0);
         row()
@@ -454,12 +496,156 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
 }
 
 #[test]
+fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
+    // Counterexample 1: 40 px child moving off-center inside a stationary 101 px framing parent
+    // changes its snapped width from 39 px (centered) to 40 px (off-center) -> must fail closed.
+    fn offcenter_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+        let child = crate::memo("c40", (), || {
+            el().key("c40").size(40.0, 20.0).fill(rgb(0.30, 0.60, 0.90))
+        });
+        row()
+            .key("p101")
+            .size(101.0, 60.0)
+            .fill(rgb(0.16, 0.18, 0.22))
+            .child(el().key("pad").w(s.shift_x).h(20.0))
+            .child(child)
+    }
+    let mut oc_rts = make_triple(
+        LongGlideState { shift_x: 30.5 },
+        offcenter_view,
+        (200.0, 100.0),
+        1.0,
+        false,
+    );
+    assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 39.0, "centered 40 px child in 101 px parent must snap to 39 px");
+    for r in &mut oc_rts {
+        r.update(|s, _| s.shift_x = 40.5);
+    }
+    step_triple(&mut oc_rts, 1.0 / 60.0);
+    assert_triple_parity(&oc_rts, "suite4-offcenter-snap-parent");
+    assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 40.0, "off-center 40 px child must repaint at 40 px width");
+    assert_eq!(
+        oc_rts[1].paint.keep.stats.shifted_hits, 0,
+        "child moving relative to stationary framing parent must fail closed with 0 shifted_hits"
+    );
+
+    // Counterexample 2: previously pressed `press_fill` (without `press_color`) instantaneously
+    // released while shifting must fail closed and never replay the stale pressed fill.
+    fn press_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+        let btn = crate::memo("press-btn", (), || {
+            el().key("press-btn")
+                .size(120.0, 40.0)
+                .fill(rgb(0.20, 0.35, 0.75))
+                .press_fill(rgb(0.90, 0.20, 0.20))
+                .press_motion(Spring::NONE, Spring::NONE)
+                .on_press(|_: &mut LongGlideState| {})
+        });
+        row()
+            .w(400.0)
+            .h(120.0)
+            .child(el().key("p-pad").w(s.shift_x).h(120.0).motion(Spring::NONE))
+            .child(col().key("p-wrap").w(200.0).h(120.0).p(10.0).motion(Spring::NONE).child(btn))
+    }
+    let mut pr_rts = make_triple(
+        LongGlideState { shift_x: 20.0 },
+        press_view,
+        (400.0, 120.0),
+        1.0,
+        false,
+    );
+    let btn_idx = node_idx(&pr_rts[1], "press-btn");
+    let r = pr_rts[1].paint.drawn[btn_idx];
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    for rt in &mut pr_rts {
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+    }
+    step_triple(&mut pr_rts, 0.0);
+    assert_triple_parity(&pr_rts, "suite4-press-down");
+
+    // Release pointer AND shift by +8 pt in the same frame: must fail closed (no stale red fill).
+    let hits_before_release = pr_rts[1].paint.keep.stats.shifted_hits;
+    for rt in &mut pr_rts {
+        rt.pointer_up(cx, cy);
+        rt.update(|s, _| s.shift_x += 8.0);
+    }
+    step_triple(&mut pr_rts, 1.0 / 60.0);
+    assert_triple_parity(&pr_rts, "suite4-press-release-shift");
+    assert_eq!(
+        pr_rts[1].paint.keep.stats.shifted_hits, hits_before_release,
+        "instantaneous press_fill release while shifting must fail closed (shifted_hits delta == 0)"
+    );
+
+    // Subsequent unpressed +8 pt step resumes reuse cleanly.
+    for rt in &mut pr_rts {
+        rt.update(|s, _| s.shift_x += 8.0);
+    }
+    step_triple(&mut pr_rts, 1.0 / 60.0);
+    assert_triple_parity(&pr_rts, "suite4-post-release-shift");
+    assert!(
+        pr_rts[1].paint.keep.stats.shifted_hits > hits_before_release,
+        "unpressed shift after release must resume layout-shift reuse"
+    );
+}
+
+#[test]
 fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring() {
-    // (c) Outer clip, viewport, soft-fade, rounded-corner crossings & (d) offscreen siblings.
-    fn clip_cross_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+    // Dedicated clip/soft-fade/rounded-corner straddling card -> strictly 0 shifted_hits.
+    fn straddle_only_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
         let spr = Spring::new(0.35, 0.0);
         col()
             .key("outer-clip")
+            .size(600.0, 220.0)
+            .radius(24.0)
+            .clip_rounded(24.0)
+            .clip_soft(24.0)
+            .fill(rgb(0.09, 0.10, 0.13))
+            .child(
+                row()
+                    .w(1200.0)
+                    .h(220.0)
+                    .child(el().key("s-spacer").w(s.shift_x).h(220.0).motion(spr))
+                    .child(
+                        col()
+                            .key("s-track")
+                            .w(600.0)
+                            .h(180.0)
+                            .p(16.0)
+                            .motion(spr)
+                            .child(
+                                col()
+                                    .key("straddling-card")
+                                    .size(560.0, 120.0)
+                                    .fill(rgb(0.35, 0.22, 0.25))
+                                    .child(el().size(520.0, 40.0).fill(rgb(0.8, 0.4, 0.4))),
+                            ),
+                    ),
+            )
+    }
+    let mut straddle_rts = make_triple(
+        LongGlideState { shift_x: 20.0 },
+        straddle_only_view,
+        (600.0, 220.0),
+        1.0,
+        true,
+    );
+    for r in &mut straddle_rts {
+        r.update(|s, _| s.shift_x = 120.0);
+    }
+    for step in 1..=30 {
+        step_triple(&mut straddle_rts, 1.0 / 60.0);
+        assert_triple_parity(&straddle_rts, &format!("suite4c-straddle step={step}"));
+    }
+    assert_eq!(
+        straddle_rts[1].paint.keep.stats.shifted_hits, 0,
+        "suite4c: card straddling outer clip/soft-fade/rounded corner must fail closed with 0 shifted_hits"
+    );
+
+    // Mixed interior + crossing + offscreen siblings under outer clip/fade/rounded corners.
+    fn mixed_clip_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+        let spr = Spring::new(0.35, 0.0);
+        col()
+            .key("outer-mixed")
             .size(600.0, 420.0)
             .radius(24.0)
             .clip_rounded(24.0)
@@ -479,7 +665,6 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                             .gap(16.0)
                             .motion(spr)
                             .child(
-                                // Strictly interior card: stays clear of fade/rounded/clip edges.
                                 col()
                                     .key("interior-card")
                                     .size(200.0, 80.0)
@@ -487,7 +672,6 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                                     .child(el().size(80.0, 30.0).fill(rgb(0.5, 0.7, 0.9))),
                             )
                             .child(
-                                // Wide card straddling right soft-fade / rounded / clip edge.
                                 col()
                                     .key("crossing-card")
                                     .size(560.0, 80.0)
@@ -495,7 +679,6 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                                     .child(el().size(500.0, 30.0).fill(rgb(0.8, 0.4, 0.4))),
                             )
                             .child(
-                                // Offscreen sibling pushed past clip right edge.
                                 row()
                                     .w(840.0)
                                     .h(80.0)
@@ -510,22 +693,22 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                     ),
             )
     }
-    let mut clip_rts = make_triple(
+    let mut mixed_rts = make_triple(
         LongGlideState { shift_x: 20.0 },
-        clip_cross_view,
+        mixed_clip_view,
         (600.0, 420.0),
         1.0,
         true,
     );
-    for r in &mut clip_rts {
+    for r in &mut mixed_rts {
         r.update(|s, _| s.shift_x = 120.0);
     }
     for step in 1..=30 {
-        step_triple(&mut clip_rts, 1.0 / 60.0);
-        assert_triple_parity(&clip_rts, &format!("suite4cd-clips step={step}"));
+        step_triple(&mut mixed_rts, 1.0 / 60.0);
+        assert_triple_parity(&mixed_rts, &format!("suite4cd-mixed step={step}"));
     }
 
-    // (e) Child with concurrent own opacity + offset spring while sibling cards still reuse.
+    // Child with concurrent own hover + opacity + offset spring while sibling cards still reuse.
     fn concurrent_view(s: &CounterState, _: &mut Cx<CounterState>) -> El {
         let spr = Spring::new(0.4, 0.0);
         let child_spr = Spring::new(0.35, 0.0);
