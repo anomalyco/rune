@@ -83,10 +83,12 @@ impl VirtualList {
         } else {
             self.extents.splice_default(range.clone(), added);
         }
-        self.born
-            .splice(range.clone(), std::iter::repeat_n(commit, added));
-        self.measured
-            .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
+        super::super::splice::splice_deque(&mut self.born, range.clone(), std::iter::repeat_n(commit, added));
+        super::super::splice::splice_deque(
+            &mut self.measured,
+            range.clone(),
+            std::iter::repeat_n(OptExtent::NONE, added),
+        );
         if !self.known.is_empty() {
             self.known
                 .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
@@ -131,11 +133,11 @@ impl VirtualList {
             }
         }
         let new_keys: Vec<RowKey> = new_keys.into_iter().map(RowKey::from).collect();
-        self.places.splice_range(&mut self.keys, range.clone(), new_keys);
+        self.places.splice_range(&mut self.keys, range.clone(), new_keys.into_iter());
         if shrank {
-            shrink_hysteresis(&mut self.keys);
-            shrink_hysteresis(&mut self.born);
-            shrink_hysteresis(&mut self.measured);
+            super::super::splice::shrink_hysteresis_deque(&mut self.keys);
+            super::super::splice::shrink_hysteresis_deque(&mut self.born);
+            super::super::splice::shrink_hysteresis_deque(&mut self.measured);
             shrink_hysteresis(&mut self.known);
             shrink_hysteresis(&mut self.estimates);
             shrink_hysteresis(&mut self.row_no_anchor);

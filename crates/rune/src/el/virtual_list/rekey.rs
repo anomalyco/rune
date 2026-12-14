@@ -161,8 +161,15 @@ impl VirtualList {
     #[allow(clippy::too_many_arguments)]
     fn finish_rekey(&mut self, keys: Vec<RowKey>, places: Places, measured: Vec<OptExtent>, known: Vec<OptExtent>, estimates: Vec<OptExtent>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex, grid_row_map: GridRowMap) {
         extents.advance_extents_gen_from(self.extents.extents_gen());
-        self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
-        self.keys = keys; self.extents = extents; self.grid_row_map = grid_row_map;
+        self.places = places;
+        self.measured = std::collections::VecDeque::from(measured);
+        self.known = known;
+        self.estimates = estimates;
+        self.row_no_anchor = row_no_anchor;
+        self.born = std::collections::VecDeque::from(born);
+        self.keys = std::collections::VecDeque::from(keys);
+        self.extents = extents;
+        self.grid_row_map = grid_row_map;
         self.keys_gen = self.keys_gen.wrapping_add(1); self.layout_gen = self.layout_gen.wrapping_add(1);
         self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.clear_reported_visible();
         #[cfg(debug_assertions)]

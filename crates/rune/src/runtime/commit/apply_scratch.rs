@@ -138,6 +138,7 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) new_set: HashSet<NodeId>,
     pub(in crate::runtime) order: Vec<NodeId>,
     pub(in crate::runtime) order_seen: HashSet<NodeId>,
+    pub(in crate::runtime) resolved_margins: Vec<(f32, f32)>,
     pub(in crate::runtime) live_by_id: HashMap<NodeId, row_reorder::LiveRow>,
     pub(in crate::runtime) exit_parents: HashSet<NodeId>,
     pub(in crate::runtime) opened: Vec<NodeId>,
@@ -280,6 +281,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.order, 64);
         self.order_seen.clear();
         shrink_set(&mut self.order_seen, 64);
+        shrink_clear(&mut self.resolved_margins, 64);
         self.live_by_id.clear();
         crate::runtime::rest::shrink_map(&mut self.live_by_id, 64);
         self.exit_parents.clear();
@@ -325,6 +327,7 @@ impl ApplyScratch {
             + self.new_set.capacity() * size_of::<NodeId>()
             + self.order.capacity() * size_of::<NodeId>()
             + self.order_seen.capacity() * size_of::<NodeId>()
+            + self.resolved_margins.capacity() * size_of::<(f32, f32)>()
             + self.live_by_id.capacity() * (size_of::<(NodeId, row_reorder::LiveRow)>() + 1)
             + self.exit_parents.capacity() * (size_of::<NodeId>() + 1)
             + self.opened.capacity() * size_of::<NodeId>()

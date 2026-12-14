@@ -468,7 +468,7 @@ impl super::VirtualList {
         self.grid_row_map =
             super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
         let rows = self.row_count();
-        self.measured = vec![super::OptExtent::NONE; rows];
+        self.measured = std::collections::VecDeque::from(vec![super::OptExtent::NONE; rows]);
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
