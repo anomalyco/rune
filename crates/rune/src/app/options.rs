@@ -441,6 +441,7 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }

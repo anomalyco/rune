@@ -101,13 +101,13 @@ impl RuntimeCore {
     /// `self.instances` in [`crate::el::PassiveShapeMode::Live`], avoiding a second full-tree
     /// `build()`. Validates all dirty nodes before mutating any state so a fallback to
     /// `self.build()` starts cleanly.
-    pub(in crate::runtime::paint::content) fn try_splice_dirty_versioned_shapes(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_dirty_versioned_shapes_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PromoteHeldPaint)
     }
 
     /// The splice is this frame's only paint pass. Leave concurrently published active
     /// shapes to their revision-snapshot path and certify uploads against the previous frame.
-    pub(in crate::runtime) fn try_splice_passive_frame(&mut self) -> bool {
+    pub(in crate::runtime) fn try_splice_passive_frame_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PassiveFrame)
     }
 

@@ -631,6 +631,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// after the hidden startup prewarm frame so the overlay's first visible frame hits the
     /// compiled pipeline immediately. Ignored on `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }

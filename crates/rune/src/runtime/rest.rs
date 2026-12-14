@@ -243,7 +243,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
-        paint::shape::clear_stroke_cache();
+        hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
         self.commit.clear_memo();
@@ -287,9 +287,9 @@ impl RuntimeCore {
         }
         self.scroll.rest(idle_rest);
         if idle_rest {
-            paint::shape::clear_stroke_cache();
+            hooks::clear_stroke_cache();
         } else {
-            paint::shape::trim_stroke_cache();
+            hooks::trim_stroke_cache();
         }
         let live_sticky_frames = self.scroll.sticky_frame.frames_len();
         self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);

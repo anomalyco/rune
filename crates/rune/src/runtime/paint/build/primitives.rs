@@ -2,18 +2,6 @@
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
 use super::*;
 
-/// Physical drawn pixel bounds for a video/native surface, or `None` when empty or non-finite.
-#[cfg(feature = "media")]
-#[inline]
-pub(super) fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
-    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| {
-        (
-            w.ceil().clamp(1.0, 16384.0) as u32,
-            h.ceil().clamp(1.0, 16384.0) as u32,
-        )
-    })
-}
-
 /// Everything `RuntimeCore::paint_node_box` reads about one node's paint: its pose, clip,
 /// opacity, interaction tracks and the frame's shared ranges and counters.
 pub(super) struct NodePaint<'a> {
@@ -417,28 +405,22 @@ impl RuntimeCore {
                 }
             }
             #[cfg(feature = "media")]
-            if let Some((surface, fit)) = &n.vis.surface {
-                let drawn_px = drawn_pixel_size(w, h);
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
-                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
-                    // A clip whose next picture isn't due for a while wakes the window
-                    // then, instead of drawing every refresh in between.
-                    let wait = pulled.due.map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
-                    match wait {
-                        Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
-                            let wake = self.clock + wait;
-                            self.paint.keep.cycles.other_deadline();
-                            self.motion.arm_loop_wake(wake, now + wait * self.time_scale as f64);
-                        }
-                        _ => self.paint.videos_active |= pulled.active,
-                    }
-                    *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
-                }
-                let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
-                self.surfaces.push(crate::native_surface::SurfaceDraw {
-                    surface: surface.clone(), fit: *fit, place: n.vis.surface_place, filter: n.vis.image_filter, before_instance: self.instances.len() as u32,
-                    rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
-                }.with_invert_colors(invert_surface));
+            if n.vis.has_surface() {
+                crate::runtime::hooks::paint_surface_leaf(
+                    self,
+                    i,
+                    crate::runtime::paint::content::video::SurfaceLeafArgs {
+                        rect: [r[0], r[1], w, h],
+                        radii,
+                        clip,
+                        fade,
+                        fade_origin,
+                        opacity: o,
+                        now,
+                    },
+                    video_clock,
+                    video_signature,
+                );
             }
             #[cfg(not(feature = "media"))]
             let _ = (now, fade_origin, video_clock, video_signature);
