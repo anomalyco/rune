@@ -283,7 +283,7 @@ impl Drop for PeerSubscription {
 }
 
 /// One window's retained tree, lent to a temporary `Runtime<S>` only for the synchronous
-/// [`SharedRuntime::with_runtime_temporarily`]. It derefs to the tree, so a host that holds a
+/// [`SharedRuntime::with_runtime_temporarily_dyn`]. It derefs to the tree, so a host that holds a
 /// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
 /// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
 pub(crate) struct CoreSlot(Option<RuntimeCore>);
@@ -357,7 +357,7 @@ impl<S: 'static> SharedRuntime<S> {
         }
     }
 
-    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily_dyn`] has lent it.
     #[inline(always)]
     pub(crate) fn core(&self) -> &RuntimeCore {
         &self.core
@@ -369,7 +369,7 @@ impl<S: 'static> SharedRuntime<S> {
         self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
     }
 
-    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily_dyn`] has lent it.
     #[inline(always)]
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
         &mut self.core
