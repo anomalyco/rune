@@ -29,6 +29,12 @@ impl Host {
         self.notify_window_released();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(target_os = "windows")]
+        if let Some(w) = self.win.as_mut() {
+            let native = &mut w.native;
+            native.native_views.clear_under_visuals(native.mode.handover());
+            native.under_alpha.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if let Some(w) = self.win.as_mut() {
             let native = &mut w.native;
@@ -157,6 +163,12 @@ impl Host {
                 self.notify_window_released();
                 #[cfg(target_os = "windows")]
                 self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+                #[cfg(target_os = "windows")]
+                if let Some(w) = self.win.as_mut() {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 if let Some(w) = self.win.as_mut() {
                     let native = &mut w.native;

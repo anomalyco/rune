@@ -1,0 +1,1 @@
+- Windows: support `El::native_view_under` via DirectComposition under-visuals (`NativeView::dcomp_visual`, `dcomp_device`, `dcomp_generation`) with dynamic premultiplied swap-chain alpha, CPU-boot handover promotion, and automatic child-`HWND` fallback to `Above`.

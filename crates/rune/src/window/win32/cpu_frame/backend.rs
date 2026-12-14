@@ -109,6 +109,11 @@ impl CpuFrameBackend for Win32CpuFrame {
         state: &CpuFrameState,
         now: Instant,
     ) -> (bool, f64) {
+        // CPU-boot / GDI frames cannot composite DirectComposition under-visuals beneath the
+        // window; suppress `DstOut` hole punches so `El::native_view_under` paints its normal fill
+        // with zero black-hole flash while still registering its draw to trigger hardware GPU
+        // handover.
+        host.app.rt_mut().paint.set_suppress_under_punch(true);
         if state.hidden {
             if host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
                 host.app.rt_mut().settle_reveal();
@@ -280,11 +285,15 @@ impl CpuFrameBackend for Win32CpuFrame {
             },
             |_, _, _| {},
         );
+        let has_under = crate::window::win32::alpha::draws_need_under_alpha(rt.native_views());
         match outcome {
             CpuPaintOutcome::Exact(plan) => {
                 cpu.last_frame = CpuLastFrame::Exact;
                 cpu.presenter
                     .note_back_painted(!plan.present_rects.is_empty() || plan.blit.is_some());
+                if !handing_over && !matches!(mode, crate::window::CpuFirst::Only) && has_under {
+                    host.start_gpu_probe_hardware_only(first_frame_ready);
+                }
                 RenderPrep::Ready(Some(plan))
             }
             CpuPaintOutcome::Degraded {

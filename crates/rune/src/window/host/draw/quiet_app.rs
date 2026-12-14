@@ -153,6 +153,8 @@ impl Host {
         let video_ok = !w.native.video_layers.needs_frame();
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_ok = true;
+        #[cfg(target_os = "windows")]
+        let video_ok = video_ok && !w.native.under_alpha.opaque_due(now);
         #[cfg(x11)]
         let resize_ok = !w.has_pending_surface_resize();
         #[cfg(not(x11))]
@@ -288,6 +290,10 @@ impl WindowFrame<'_> {
         }
         #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if l.native.under_alpha.opaque_due(self.state.now.unwrap_or_else(crate::time::now)) {
             return false;
         }
         #[cfg(target_os = "macos")]

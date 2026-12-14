@@ -46,7 +46,10 @@ impl RuntimeCore {
         let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
             return false;
         };
-        let placement = nv.placement();
+        let placement = match nv.placement() {
+            NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
+            other => other,
+        };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
             return false;
         }
@@ -129,7 +132,7 @@ impl RuntimeCore {
             self.instances[at + 1] = noop;
             self.instances[at + 2] = noop;
         }
-        let punch_at = (placement == NativeViewPlacement::Under).then(|| {
+        let punch_at = (placement == NativeViewPlacement::Under && !self.paint.suppress_under_punch()).then(|| {
             self.push_native_view_under_punch([r[0], r[1], w, h], radii, content_clip, fade, fade_origin)
         });
         let radius = crate::system_material::clamp_radius(radii.map(f32::abs), w, h);

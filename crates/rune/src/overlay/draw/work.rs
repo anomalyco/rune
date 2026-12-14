@@ -97,7 +97,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
         return false;
     }
     match reason {
-        #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
         ReacquireReason::NativeMaterials => {
             // Rebuild with the updated native-materials state into a replacement drawable.
             #[cfg(target_os = "macos")]
@@ -110,7 +110,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
                 let native = overlay.core.surface.live().is_some_and(|l| l.materials.native());
                 overlay.app.rt_mut().paint.set_windows_acrylic_materials(native);
             }
-            #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             overlay.app.rt_mut().paint.set_native_materials(true);
             overlay.looped = None;
             let more = overlay.app.frame(0.0);

@@ -854,3 +854,72 @@ fn under_host_descendant_controls_produce_hit_test_cutouts_while_above_excludes_
         "Above host must continue excluding descendants from occluders"
     );
 }
+
+#[test]
+fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
+    use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+    use crate::render::KIND_LAYER;
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        slot,
+        |s, _| {
+            el().size(80.0, 64.0).fill(rgb(0.1, 0.2, 0.85)).child(
+                el().key("under")
+                    .absolute(16.0, 12.0)
+                    .size(48.0, 40.0)
+                    .fill(rgb(0.9, 0.15, 0.1))
+                    .native_view_with_placement(s, NativeViewPlacement::Under),
+            )
+        },
+        (80.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.core_mut().paint.set_suppress_under_punch(true);
+    rt.frame(0.0);
+
+    // Draw is still recorded as Under, with zero DstOut hole punch so CPU-boot paints normal fill.
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].placement, NativeViewPlacement::Under);
+    assert!(
+        !rt.instances
+            .iter()
+            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+        "suppress_under_punch(true) must omit DstOut hole punch"
+    );
+
+    let (w, h) = (80u32, 64u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let scene = CpuScene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (w, h),
+        rt.clear_color_for([w as f32, h as f32]),
+    );
+    cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot suppressed");
+    let at = ((22 * w + 28) * 4) as usize;
+    assert_eq!(bgra[at + 3], 255, "suppressed under-host must paint opaque fill");
+    assert!(bgra[at + 2] > 200, "suppressed under-host must show its red fill");
+
+    // Clearing suppression invalidates PaintKeep (via material_flags_bits bit 4) and emits the punch.
+    rt.core_mut().paint.set_suppress_under_punch(false);
+    rt.frame(0.0);
+    assert!(
+        rt.instances
+            .iter()
+            .any(|q| q.params[1] == KIND_LAYER && q.layer_blend_mode() == BlendMode::DstOut),
+        "clearing suppress_under_punch must emit DstOut hole punch"
+    );
+    bgra.fill(0);
+    let scene2 = CpuScene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (w, h),
+        rt.clear_color_for([w as f32, h as f32]),
+    );
+    cpu_boot::paint(&scene2, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot punched");
+    assert_eq!(&bgra[at..at + 4], &[0, 0, 0, 0], "unsuppressed under-host must punch alpha to 0");
+}
