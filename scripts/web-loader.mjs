@@ -194,6 +194,13 @@ export function attachInitFallbackReload(options = {}) {
     return () => target.removeEventListener?.('runegpufallback', onFallback);
 }
 
+function resolveWasmUrl(wasmPath) {
+    if (wasmPath.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(wasmPath)) {
+        return wasmPath;
+    }
+    return new URL(wasmPath, import.meta.url).href;
+}
+
 async function loadVariant(variant, options) {
     applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
@@ -203,7 +210,7 @@ async function loadVariant(variant, options) {
     if (typeof init !== 'function') {
         throw new Error(`Rune variant ${paths.js} did not export a default init function`);
     }
-    await (paths.wasm.includes('?v=') ? init({ module_or_path: paths.wasm }) : init());
+    await (paths.wasm.includes('?v=') ? init({ module_or_path: resolveWasmUrl(paths.wasm) }) : init());
     return paths;
 }
 

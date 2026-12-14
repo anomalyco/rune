@@ -790,21 +790,29 @@ PY
 # while ensuring a CDN never serves a stale snippet when JS changes under the same crate hash.
 content_address_snippets() {
     local bindgen_dir=$1 out_name=$2
-    [[ -d "$bindgen_dir/snippets" ]] || return 0
+    [[ -d "$bindgen_dir/snippets" || -L "$bindgen_dir/snippets" ]] || return 0
     python3 - "$bindgen_dir" "$out_name" <<'PY'
-import hashlib, pathlib, re, shutil, sys
+import hashlib, os, pathlib, re, shutil, sys
 
 bindgen_dir = pathlib.Path(sys.argv[1])
 out_name = sys.argv[2]
 snippets_dir = bindgen_dir / "snippets"
+if snippets_dir.is_symlink():
+    sys.exit(f"refusing symlink in wasm-bindgen snippets: {snippets_dir.relative_to(bindgen_dir).as_posix()}")
 if not snippets_dir.is_dir():
     sys.exit(0)
+
+for dirpath, dirnames, filenames in os.walk(snippets_dir, followlinks=False):
+    for name in sorted(dirnames) + sorted(filenames):
+        p = pathlib.Path(dirpath) / name
+        if p.is_symlink():
+            sys.exit(f"refusing symlink in wasm-bindgen snippets: {p.relative_to(bindgen_dir).as_posix()}")
 
 
 def hash_tree(root: pathlib.Path) -> str:
     h = hashlib.sha256()
     files = sorted(
-        (p for p in root.rglob("*") if p.is_file() and not p.is_symlink()),
+        (p for p in root.rglob("*") if p.is_file()),
         key=lambda p: p.relative_to(root).as_posix(),
     )
     for p in files:
@@ -818,7 +826,7 @@ def hash_tree(root: pathlib.Path) -> str:
 
 renames = {}
 entries = sorted(
-    (d for d in snippets_dir.iterdir() if d.is_dir() and not d.is_symlink()),
+    (d for d in snippets_dir.iterdir() if d.is_dir()),
     key=lambda d: d.name,
 )
 for d in entries:
@@ -898,8 +906,8 @@ build_wasm_variant() {
     ($dev || $names) && keep_names=true
     [[ -n $named_copy ]] && need_named_copy=true
     local bindgen_dir="$next_dir/.bindgen-$out_name"
-    rm -rf "$bindgen_dir"
-    mkdir -p "$bindgen_dir"
+    rm -rf "$bindgen_dir" || return 1
+    mkdir -p "$bindgen_dir" || return 1
     local bindgen=(--target web --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$artifact" || { rm -rf "$bindgen_dir"; return 1; }
@@ -909,26 +917,26 @@ build_wasm_variant() {
         local snip snip_name
         for snip in "$bindgen_dir/snippets"/*; do
             [[ -e $snip ]] || continue
-            mkdir -p "$next_dir/snippets"
-            snip_name=$(basename "$snip")
+            mkdir -p "$next_dir/snippets" || { rm -rf "$bindgen_dir"; return 1; }
+            snip_name=$(basename "$snip") || { rm -rf "$bindgen_dir"; return 1; }
             if [[ ! -e "$next_dir/snippets/$snip_name" ]]; then
                 mv "$snip" "$next_dir/snippets/$snip_name" || { rm -rf "$bindgen_dir"; return 1; }
             fi
         done
-        rm -rf "$bindgen_dir/snippets"
+        rm -rf "$bindgen_dir/snippets" || { rm -rf "$bindgen_dir"; return 1; }
     fi
     local item
     for item in "$bindgen_dir"/*; do
         [[ -e $item ]] || continue
         mv -f "$item" "$next_dir/" || { rm -rf "$bindgen_dir"; return 1; }
     done
-    rm -rf "$bindgen_dir"
+    rm -rf "$bindgen_dir" || return 1
     if $run_wasm_opt; then
         local keep=()
         ($keep_names || $need_named_copy) && keep=(-g)
         wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
             "$next_dir/${out_name}_bg.wasm" -o "$next_dir/${out_name}_bg.opt.wasm" || return 1
-        mv "$next_dir/${out_name}_bg.opt.wasm" "$next_dir/${out_name}_bg.wasm"
+        mv "$next_dir/${out_name}_bg.opt.wasm" "$next_dir/${out_name}_bg.wasm" || return 1
     fi
     if $need_named_copy; then
         cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; return 1; }
@@ -1249,8 +1257,8 @@ build_once() {
     # Build into a staging folder beside the output, then rename each file into place, so a
     # page loading mid-build never gets app.js and app_bg.wasm from different builds.
     local next="$out/.next"
-    rm -rf "$next"
-    mkdir -p "$next"
+    rm -rf "$next" || return 1
+    mkdir -p "$next" || return 1
     local run_wasm_opt=false
     if $opt; then
         run_wasm_opt=true
@@ -1278,7 +1286,7 @@ build_once() {
             [[ -n ${report_named:-} ]] && rm -f "$report_named"
             return 1
         fi
-        cp "$script_dir/web-loader.mjs" "$next/loader.js"
+        cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         stamp_loader_versions "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     local managed_artifacts=(
@@ -1288,27 +1296,55 @@ build_once() {
         Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf
         highlights.wasm mermaid.wasm spell.wasm
     )
-    local managed prune=()
+    local manifest_name=".rune-web-build-manifest"
+    local prev_manifest="$out/$manifest_name"
+    local next_manifest="$next/$manifest_name"
+    local managed current_managed=()
     for managed in "${managed_artifacts[@]}"; do
-        if [[ ! -e "$next/$managed" ]]; then
-            prune+=("$managed")
+        if [[ -e "$next/$managed" ]]; then
+            current_managed+=("$managed")
         fi
     done
-    local entry
+    if (( ${#current_managed[@]} )); then
+        printf '%s\n' "${current_managed[@]}" | LC_ALL=C sort > "$next_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    else
+        : > "$next_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    local prune=()
+    if [[ -f "$prev_manifest" ]]; then
+        local prev_entry allowed
+        while IFS= read -r prev_entry || [[ -n $prev_entry ]]; do
+            prev_entry=${prev_entry%$'\r'}
+            [[ -n $prev_entry ]] || continue
+            allowed=false
+            for managed in "${managed_artifacts[@]}"; do
+                if [[ $prev_entry == "$managed" ]]; then
+                    allowed=true
+                    break
+                fi
+            done
+            if $allowed && [[ ! -e "$next/$prev_entry" ]]; then
+                prune+=("$prev_entry")
+            fi
+        done < "$prev_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    local entry base
     for entry in "$next"/*; do
         [[ -e $entry ]] || continue
+        base=$(basename "$entry") || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         if [[ -d $entry ]]; then
-            rm -rf "${out:?}/$(basename "$entry")"
+            rm -rf "${out:?}/$base" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         fi
-        mv -f "$entry" "$out/"
+        mv -f "$entry" "$out/" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     done
     for managed in ${prune[@]+"${prune[@]}"}; do
-        rm -rf "${out:?}/$managed"
+        rm -rf "${out:?}/$managed" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     done
-    rmdir "$next"
+    mv -f "$next_manifest" "$prev_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    rmdir "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
-            write_html
+            write_html || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         else
             if [[ $report_format == json ]]; then
                 echo "Kept $out/index.html: it has no generated-by marker." >&2
@@ -1318,7 +1354,7 @@ build_once() {
         fi
     fi
     if $watch; then
-        cat > "$out/reload.js" <<'JS'
+        cat > "$out/reload.js" <<'JS' || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
 // Reloads the page when web-build.sh --watch finishes a build.
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
@@ -1337,9 +1373,9 @@ build_once() {
     }, 500);
 })();
 JS
-        echo "$(date +%s)-$RANDOM" > "$out/.stamp"
+        echo "$(date +%s)-$RANDOM" > "$out/.stamp" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     else
-        rm -f "$out/reload.js" "$out/.stamp"
+        rm -f "$out/reload.js" "$out/.stamp" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
     if $size_report; then
         local report_src="${report_named:-$out/app_bg.wasm}" report_rc=0

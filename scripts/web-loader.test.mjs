@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+
+const LOADER_URL = new URL('./web-loader.mjs', import.meta.url);
 import {
     FALLBACK_ATTEMPTED_KEY,
     FALLBACK_STORAGE_KEY,
@@ -211,7 +213,7 @@ test('bootRune fetches only the slim WebGPU bundle in the happy path and only We
     });
     assert.equal(watchBoot.variant, 'webgl');
     assert.deepEqual(imported, ['./app-webgl.js?v=12345']);
-    assert.deepEqual(initArgs, [{ module_or_path: './app-webgl_bg.wasm?v=12345' }]);
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./app-webgl_bg.wasm?v=12345', LOADER_URL).href }]);
 });
 
 test('bootRune falls back gracefully to WebGL2 when auto-selected WebGPU load or init fails', async () => {
@@ -358,7 +360,7 @@ test('bootRune applies per-artifact versions, honors cacheBust precedence, and s
         return { default: async (arg) => { initArgs.push(arg); } };
     };
 
-    // 1. WebGPU boot uses webgpu versions and passes module_or_path to init().
+    // 1. WebGPU boot uses webgpu versions and passes import.meta.url-resolved module_or_path to init().
     await bootRune({
         navigator: { gpu: { async requestAdapter() { return {}; } } },
         search: '',
@@ -368,7 +370,7 @@ test('bootRune applies per-artifact versions, honors cacheBust precedence, and s
         importModule: mockImport,
     });
     assert.deepEqual(imported, ['./app.js?v=aaaa1111bbbb2222']);
-    assert.deepEqual(initArgs, [{ module_or_path: './app_bg.wasm?v=cccc3333dddd4444' }]);
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./app_bg.wasm?v=cccc3333dddd4444', LOADER_URL).href }]);
 
     // 2. Failover from WebGPU to WebGL2 uses webgl's independent versions.
     imported.length = 0;
@@ -389,7 +391,7 @@ test('bootRune applies per-artifact versions, honors cacheBust precedence, and s
     });
     assert.equal(failover.variant, 'webgl');
     assert.deepEqual(imported, ['./app.js?v=aaaa1111bbbb2222', './app-webgl.js?v=eeee5555ffff6666']);
-    assert.deepEqual(initArgs, [{ module_or_path: './app-webgl_bg.wasm?v=7777888899990000' }]);
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./app-webgl_bg.wasm?v=7777888899990000', LOADER_URL).href }]);
 
     // 3. Explicit cacheBust overrides versions.
     imported.length = 0;
@@ -404,7 +406,7 @@ test('bootRune applies per-artifact versions, honors cacheBust precedence, and s
         importModule: mockImport,
     });
     assert.deepEqual(imported, ['./app-webgl.js?v=dev-123']);
-    assert.deepEqual(initArgs, [{ module_or_path: './app-webgl_bg.wasm?v=dev-123' }]);
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./app-webgl_bg.wasm?v=dev-123', LOADER_URL).href }]);
 
     // 4. versions: null calls init() with no arguments.
     imported.length = 0;
@@ -433,6 +435,43 @@ test('bootRune applies per-artifact versions, honors cacheBust precedence, and s
     });
     assert.deepEqual(imported, ['./app.js?v=onlyjs1234567890']);
     assert.deepEqual(initArgs, [undefined]);
+});
+
+test('bootRune resolves relative WASM URLs against import.meta.url while preserving root-relative and absolute URLs', async () => {
+    const versions = {
+        webgpu: { js: '1111aaaa2222bbbb', wasm: '3333cccc4444dddd' },
+    };
+    const initArgs = [];
+    const mockImport = async () => ({
+        default: async (arg) => { initArgs.push(arg); },
+    });
+    const baseOpts = {
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions,
+        importModule: mockImport,
+    };
+
+    // Default relative baseUrl ('.') resolves relative to loader module URL.
+    await bootRune(baseOpts);
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./app_bg.wasm?v=3333cccc4444dddd', LOADER_URL).href }]);
+
+    // Custom relative baseUrl ('./build') resolves relative to loader module URL.
+    initArgs.length = 0;
+    await bootRune({ ...baseOpts, baseUrl: './build' });
+    assert.deepEqual(initArgs, [{ module_or_path: new URL('./build/app_bg.wasm?v=3333cccc4444dddd', LOADER_URL).href }]);
+
+    // Root-relative baseUrl ('/build') is preserved untouched.
+    initArgs.length = 0;
+    await bootRune({ ...baseOpts, baseUrl: '/build' });
+    assert.deepEqual(initArgs, [{ module_or_path: '/build/app_bg.wasm?v=3333cccc4444dddd' }]);
+
+    // Absolute http(s) baseUrl is preserved untouched.
+    initArgs.length = 0;
+    await bootRune({ ...baseOpts, baseUrl: 'https://cdn.example.com/rune/' });
+    assert.deepEqual(initArgs, [{ module_or_path: 'https://cdn.example.com/rune/app_bg.wasm?v=3333cccc4444dddd' }]);
 });
 
 test('bootRune sets __runeForceWebGL before loading WebGL2 and clears it before loading WebGPU', async () => {

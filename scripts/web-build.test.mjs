@@ -1167,11 +1167,10 @@ fi
     }
 });
 
-test('prunes stale build-managed artifacts across flag transitions while preserving custom index.html and user files', () => {
+test('manifest-tracked pruning preserves pre-existing user files and removes stale Rune outputs across flag transitions', () => {
     const ws = makeStubWorkspace();
     try {
         const emitExtraFlag = join(ws.dir, 'emit-extra');
-        writeFileSync(emitExtraFlag, '1');
         const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
         writeFileSync(
             bindgenPath,
@@ -1200,7 +1199,28 @@ fi
         );
         chmodSync(bindgenPath, 0o755);
 
-        // Build 1: --dual-gpu with snippets and .d.ts files.
+        // Pre-populate $out before the first build with user-owned files whose names overlap
+        // optional managed artifacts (`loader.js`, `math/custom.txt`) plus custom static files.
+        mkdirSync(join(ws.out, 'math'), { recursive: true });
+        writeFileSync(join(ws.out, 'loader.js'), '// user-owned loader\n');
+        writeFileSync(join(ws.out, 'math', 'custom.txt'), 'user-owned math\n');
+        const customHtml = '<!doctype html><title>Custom Unmarked</title>';
+        writeFileSync(join(ws.out, 'index.html'), customHtml);
+        writeFileSync(join(ws.out, 'favicon.ico'), 'ico-bytes');
+        writeFileSync(join(ws.out, '_headers'), '/*\n  Cache-Control: public\n');
+
+        // Build 1 (single-GPU): must NOT delete pre-existing user loader.js or math/custom.txt.
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), '// user-owned loader\n');
+        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
+        assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
+        assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
+        assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
+        const manifest1 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(manifest1, ['app.js', 'app_bg.wasm']);
+
+        // Build 2 (--dual-gpu with snippets and .d.ts): records dual-GPU outputs in manifest.
+        writeFileSync(emitExtraFlag, '1');
         execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], { cwd: ws.dir, env: ws.env });
         assert.ok(existsSync(join(ws.out, 'app-webgl.js')));
         assert.ok(existsSync(join(ws.out, 'app-webgl.d.ts')));
@@ -1208,28 +1228,15 @@ fi
         assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm.d.ts')));
         assert.ok(existsSync(join(ws.out, 'loader.js')));
         assert.ok(existsSync(join(ws.out, 'snippets')));
-        assert.ok(existsSync(join(ws.out, 'app.d.ts')));
-        assert.ok(existsSync(join(ws.out, 'app_bg.wasm.d.ts')));
+        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
 
-        // Seed additional previously-managed optional artifacts plus custom user static files.
-        mkdirSync(join(ws.out, 'math'), { recursive: true });
-        writeFileSync(join(ws.out, 'math', 'ratex-math.wasm.deflate'), 'stale-math');
-        for (const stale of [
-            'Inter-Regular.ttf',
-            'Inter-Medium.ttf',
-            'Inter-SemiBold.ttf',
-            'highlights.wasm',
-            'mermaid.wasm',
-            'spell.wasm',
-        ]) {
-            writeFileSync(join(ws.out, stale), 'stale');
-        }
-        const customHtml = '<!doctype html><title>Custom Unmarked</title>';
-        writeFileSync(join(ws.out, 'index.html'), customHtml);
-        writeFileSync(join(ws.out, 'favicon.ico'), 'ico-bytes');
-        writeFileSync(join(ws.out, '_headers'), '/*\n  Cache-Control: public\n');
+        // Defense in depth: even if non-allowlisted entries appeared in the manifest, never prune them.
+        writeFileSync(
+            join(ws.out, '.rune-web-build-manifest'),
+            `${readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8')}index.html\nfavicon.ico\n`,
+        );
 
-        // Build 2: single-GPU without snippets, .d.ts, or optional artifacts.
+        // Build 3 (single-GPU without snippets or .d.ts): prunes manifest-tracked Rune outputs only.
         rmSync(emitExtraFlag);
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
 
@@ -1242,23 +1249,143 @@ fi
             'app-webgl_bg.wasm.d.ts',
             'loader.js',
             'snippets',
-            'math',
-            'Inter-Regular.ttf',
-            'Inter-Medium.ttf',
-            'Inter-SemiBold.ttf',
-            'highlights.wasm',
-            'mermaid.wasm',
-            'spell.wasm',
         ]) {
             assert.equal(existsSync(join(ws.out, pruned)), false, `expected stale managed artifact ${pruned} to be pruned`);
         }
 
-        // Current build outputs and custom user files remain untouched.
+        // Current build outputs, untracked user math/, and custom user files remain untouched.
         assert.ok(existsSync(join(ws.out, 'app.js')));
         assert.ok(existsSync(join(ws.out, 'app_bg.wasm')));
+        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
         assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
         assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
         assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('rejects symlinks inside wasm-bindgen snippets and leaves $out unmutated', () => {
+    const ws = makeStubWorkspace();
+    try {
+        mkdirSync(ws.out, { recursive: true });
+        writeFileSync(join(ws.out, 'app.js'), '// previous build\n');
+        const secretPath = join(ws.dir, 'outside-secret.js');
+        writeFileSync(secretPath, 'export const secret = 1;\n');
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir/snippets/rune-0123456789abcdef"
+python3 -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "${toPosix(secretPath)}" "$out_dir/snippets/rune-0123456789abcdef/linked.js"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            }),
+            /refusing symlink in wasm-bindgen snippets/,
+        );
+
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), '// previous build\n');
+        assert.equal(existsSync(join(ws.out, 'snippets')), false);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('content-addresses unsuffixed and multi-file snippet trees using sorted POSIX path SHA-256', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const uniqueFiles = new Map([
+            ['inline0.js', "export const unique = 'u1';\n"],
+        ]);
+        const multiFiles = new Map([
+            ['b/two.js', 'export const two = 2;\n'],
+            ['a.js', 'export const a = 1;\n'],
+            ['b/one.js', 'export const one = 1;\n'],
+        ]);
+
+        const computeTreeHash16 = (fileMap) => {
+            const h = createHash('sha256');
+            for (const rel of [...fileMap.keys()].sort()) {
+                const data = Buffer.from(fileMap.get(rel), 'utf8');
+                h.update(Buffer.from(`${rel.length}:${rel}\0`, 'utf8'));
+                const lenBuf = Buffer.alloc(8);
+                lenBuf.writeBigUInt64LE(BigInt(data.length));
+                h.update(lenBuf);
+                h.update(data);
+            }
+            return h.digest('hex').slice(0, 16);
+        };
+
+        const expectedUnique = `unique-${computeTreeHash16(uniqueFiles)}`;
+        const expectedMulti = `multi-${computeTreeHash16(multiFiles)}`;
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir/snippets/unique" "$out_dir/snippets/multi-0123456789abcdef/b"
+printf "export const unique = 'u1';\\n" > "$out_dir/snippets/unique/inline0.js"
+printf 'export const two = 2;\\n' > "$out_dir/snippets/multi-0123456789abcdef/b/two.js"
+printf 'export const a = 1;\\n' > "$out_dir/snippets/multi-0123456789abcdef/a.js"
+printf 'export const one = 1;\\n' > "$out_dir/snippets/multi-0123456789abcdef/b/one.js"
+cat <<'JS' > "$out_dir/\${out_name}.js"
+import { unique } from './snippets/unique/inline0.js';
+import { a } from './snippets/multi-0123456789abcdef/a.js';
+import { one } from "./snippets/multi-0123456789abcdef/b/one.js";
+import { two } from './snippets/multi-0123456789abcdef/b/two.js';
+export function summary() { return { unique, a, one, two }; }
+export default async function init() {}
+JS
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const dirs = readdirSync(join(ws.out, 'snippets')).sort();
+        assert.deepEqual(dirs, [expectedMulti, expectedUnique].sort());
+
+        const js = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        assert.ok(js.includes(`'./snippets/${expectedUnique}/inline0.js'`), js);
+        assert.ok(js.includes(`'./snippets/${expectedMulti}/a.js'`), js);
+        assert.ok(js.includes(`"./snippets/${expectedMulti}/b/one.js"`), js);
+        assert.ok(js.includes(`'./snippets/${expectedMulti}/b/two.js'`), js);
+
+        const mod = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=multi-${Date.now()}`);
+        assert.deepEqual(mod.summary(), { unique: 'u1', a: 1, one: 1, two: 2 });
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
