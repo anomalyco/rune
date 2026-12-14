@@ -8,6 +8,7 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert!(!base.notch);
     assert!(!base.touch);
     assert_eq!(base.ticks, None);
+    assert_eq!(base.ticks_x, None);
     assert_eq!(base.unrouted_dy, None);
     assert!(!base.page);
     assert_eq!(base.time, None);
@@ -22,6 +23,7 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
         .notch(true)
         .touch(true)
         .ticks(Some(-1.5))
+        .ticks_x(Some(2.5))
         .unrouted_dy(Some(-150.0))
         .page(true)
         .time(Some(0.125));
@@ -35,12 +37,14 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert!(built.notch);
     assert!(built.touch);
     assert_eq!(built.ticks, Some(-1.5));
+    assert_eq!(built.ticks_x, Some(2.5));
     assert_eq!(built.unrouted_dy, Some(-150.0));
     assert!(built.page);
     assert_eq!(built.time, Some(0.125));
 
     assert!(!built.momentum(false).momentum);
     assert_eq!(built.ticks(None).ticks, None);
+    assert_eq!(built.ticks_x(None).ticks_x, None);
     assert_eq!(built.unrouted_dy(None).unrouted_dy, None);
     assert!(!built.page(false).page);
     assert_eq!(built.time(None).time, None);
@@ -154,18 +158,18 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
     use std::rc::Rc;
 
     struct S {
-        seen: Vec<(f32, f32, Option<f32>, Option<f32>, bool)>,
-        any_seen: Rc<RefCell<Vec<(Option<f32>, Option<f32>, bool)>>>,
+        seen: Vec<(f32, f32, Option<f32>, Option<f32>, Option<f32>, bool)>,
+        any_seen: Rc<RefCell<Vec<(Option<f32>, Option<f32>, Option<f32>, bool)>>>,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let any_seen = s.any_seen.clone();
         el().size(200.0, 200.0)
             .on_wheel(|st: &mut S, ev: WheelEvent, _| {
-                st.seen.push((ev.dx, ev.dy, ev.ticks, ev.unrouted_dy, ev.page));
+                st.seen.push((ev.dx, ev.dy, ev.ticks, ev.ticks_x, ev.unrouted_dy, ev.page));
                 true
             })
             .child(el().size(100.0, 100.0).on_wheel_any(move |ev: WheelEvent, _| {
-                any_seen.borrow_mut().push((ev.ticks, ev.unrouted_dy, ev.page));
+                any_seen.borrow_mut().push((ev.ticks, ev.ticks_x, ev.unrouted_dy, ev.page));
                 false
             }))
     }
@@ -184,6 +188,7 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
             .at(50.0, 50.0)
             .mods(shift)
             .ticks(Some(-1.0))
+            .ticks_x(Some(0.0))
             .unrouted_dy(Some(-100.0))
             .page(false),
     );
@@ -195,7 +200,16 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
             .at(50.0, 50.0)
             .mods(shift)
             .ticks(Some(-1.0))
+            .ticks_x(Some(0.0))
             .unrouted_dy(Some(-175.0))
+            .page(true),
+    );
+    rt.frame(0.2);
+    rt.wheel_event(
+        WheelEvent::new(-350.0, 0.0)
+            .at(50.0, 50.0)
+            .ticks(Some(0.0))
+            .ticks_x(Some(-1.0))
             .page(true),
     );
     rt.frame(0.2);
@@ -205,17 +219,19 @@ fn wheel_event_metadata_reaches_on_wheel_and_on_wheel_any_unchanged() {
     assert_eq!(
         rt.state.seen,
         vec![
-            (-100.0, 0.0, Some(-1.0), Some(-100.0), false),
-            (-350.0, 0.0, Some(-1.0), Some(-175.0), true),
-            (0.0, -12.0, None, None, false),
+            (-100.0, 0.0, Some(-1.0), Some(0.0), Some(-100.0), false),
+            (-350.0, 0.0, Some(-1.0), Some(0.0), Some(-175.0), true),
+            (-350.0, 0.0, Some(0.0), Some(-1.0), None, true),
+            (0.0, -12.0, None, None, None, false),
         ],
     );
     assert_eq!(
         *any_seen.borrow(),
         vec![
-            (Some(-1.0), Some(-100.0), false),
-            (Some(-1.0), Some(-175.0), true),
-            (None, None, false),
+            (Some(-1.0), Some(0.0), Some(-100.0), false),
+            (Some(-1.0), Some(0.0), Some(-175.0), true),
+            (Some(0.0), Some(-1.0), None, true),
+            (None, None, None, false),
         ],
     );
 }

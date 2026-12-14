@@ -41,9 +41,9 @@ fn send_wheel_for_platform(
     let points = 40.0;
     let (dx, dy) = crate::runtime::wheel_delta(delta, scale, false, points);
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
-    let ticks = match delta {
-        MouseScrollDelta::LineDelta(_, y) => Some(y),
-        MouseScrollDelta::PixelDelta(_) => None,
+    let (ticks, ticks_x) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(y), CompactOptF32::some(x)),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
     let notch = line_delta_is_notch(delta, is_macos, is_win_or_linux);
     let _ = wheel_core(
@@ -51,7 +51,7 @@ fn send_wheel_for_platform(
         WheelInput {
             dx,
             dy,
-            ticks,
+            ticks, ticks_x,
             unrouted_dy: None,
             page: false,
             mods: crate::Mods::default(),
@@ -261,7 +261,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
         let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
-            dx, dy, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
+            dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: false, mods: crate::Mods::default(),
             phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false,
         };
         web_wheel(rt, input, false, false)
@@ -650,16 +650,16 @@ fn windows_wheel_metadata_preserves_ticks_unrouted_dy_and_page_across_shift_and_
     assert_eq!(ev.len(), 10);
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
 
-    assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -50.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
-    assert!(near(ev[1].dx, -50.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(-1.0) && ev[1].unrouted_dy.is_some_and(|d| near(d, -50.0)) && !ev[1].page);
-    assert!(near(ev[2].dx, -(50.0 / 3.0)) && near(ev[2].dy, 0.0) && ev[2].ticks == Some(0.0) && ev[2].unrouted_dy.is_none() && !ev[2].page);
-    assert!(near(ev[3].dx, -12.5) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-0.25) && ev[3].unrouted_dy.is_some_and(|d| near(d, -12.5)) && !ev[3].page && !ev[3].notch);
-    assert!(near(ev[4].dx, 0.0) && near(ev[4].dy, -12.0) && ev[4].ticks.is_none() && ev[4].unrouted_dy.is_none() && !ev[4].page && ev[4].precise);
-    assert!(near(ev[5].dx, 0.0) && near(ev[5].dy, -50.0) && ev[5].ticks == Some(-1.0) && ev[5].unrouted_dy.is_none() && !ev[5].page);
-    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -105.0) && ev[6].ticks == Some(-1.0) && ev[6].unrouted_dy.is_none() && ev[6].page);
-    assert!(near(ev[7].dx, -262.5) && near(ev[7].dy, 0.0) && ev[7].ticks == Some(-1.0) && ev[7].unrouted_dy.is_some_and(|d| near(d, -105.0)) && ev[7].page);
-    assert!(near(ev[8].dx, -50.0) && near(ev[8].dy, 0.0) && ev[8].ticks == Some(0.0) && ev[8].unrouted_dy.is_none() && !ev[8].page);
-    assert!(near(ev[9].dx, -30.0) && near(ev[9].dy, 0.0) && ev[9].ticks == Some(-1.0) && ev[9].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[9].page);
+    assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -50.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+    assert!(near(ev[1].dx, -50.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(-1.0) && ev[1].ticks_x == Some(0.0) && ev[1].unrouted_dy.is_some_and(|d| near(d, -50.0)) && !ev[1].page);
+    assert!(near(ev[2].dx, -(50.0 / 3.0)) && near(ev[2].dy, 0.0) && ev[2].ticks == Some(0.0) && ev[2].ticks_x == Some(-1.0) && ev[2].unrouted_dy.is_none() && !ev[2].page);
+    assert!(near(ev[3].dx, -12.5) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-0.25) && ev[3].ticks_x == Some(0.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -12.5)) && !ev[3].page && !ev[3].notch);
+    assert!(near(ev[4].dx, 0.0) && near(ev[4].dy, -12.0) && ev[4].ticks.is_none() && ev[4].ticks_x.is_none() && ev[4].unrouted_dy.is_none() && !ev[4].page && ev[4].precise);
+    assert!(near(ev[5].dx, 0.0) && near(ev[5].dy, -50.0) && ev[5].ticks == Some(-1.0) && ev[5].ticks_x == Some(0.0) && ev[5].unrouted_dy.is_none() && !ev[5].page);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -105.0) && ev[6].ticks == Some(-1.0) && ev[6].ticks_x == Some(0.0) && ev[6].unrouted_dy.is_none() && ev[6].page);
+    assert!(near(ev[7].dx, -262.5) && near(ev[7].dy, 0.0) && ev[7].ticks == Some(-1.0) && ev[7].ticks_x == Some(0.0) && ev[7].unrouted_dy.is_some_and(|d| near(d, -105.0)) && ev[7].page);
+    assert!(near(ev[8].dx, -50.0) && near(ev[8].dy, 0.0) && ev[8].ticks == Some(0.0) && ev[8].ticks_x == Some(-1.0) && ev[8].unrouted_dy.is_none() && !ev[8].page);
+    assert!(near(ev[9].dx, -30.0) && near(ev[9].dy, 0.0) && ev[9].ticks == Some(-1.0) && ev[9].ticks_x == Some(0.0) && ev[9].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[9].page);
 }
 
 #[test]
@@ -706,20 +706,20 @@ fn wheel_from_delta_and_web_helpers_populate_metadata_with_zoom() {
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
 
     if crate::runtime::SHIFT_TURNS_WHEEL {
-        assert!(near(ev[0].dx, -30.0) && near(ev[0].dy, 0.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[0].page);
+        assert!(near(ev[0].dx, -30.0) && near(ev[0].dy, 0.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_some_and(|d| near(d, -30.0)) && !ev[0].page);
     } else {
-        assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -30.0) && ev[0].ticks == Some(-1.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
+        assert!(near(ev[0].dx, 0.0) && near(ev[0].dy, -30.0) && ev[0].ticks == Some(-1.0) && ev[0].ticks_x == Some(0.0) && ev[0].unrouted_dy.is_none() && !ev[0].page);
     }
-    assert!(near(ev[1].dx, -30.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(0.0) && ev[1].unrouted_dy.is_none() && !ev[1].page);
+    assert!(near(ev[1].dx, -30.0) && near(ev[1].dy, 0.0) && ev[1].ticks == Some(0.0) && ev[1].ticks_x == Some(-1.0) && ev[1].unrouted_dy.is_none() && !ev[1].page);
 
-    assert!(near(ev[2].dx, 0.0) && near(ev[2].dy, -87.5) && ev[2].ticks == Some(-1.0) && ev[2].unrouted_dy.is_none() && ev[2].page);
-    assert!(near(ev[3].dx, -175.0) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-1.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -87.5)) && ev[3].page);
-    assert!(near(ev[4].dx, -175.0) && near(ev[4].dy, 0.0) && ev[4].ticks == Some(0.0) && ev[4].unrouted_dy.is_none() && ev[4].page);
+    assert!(near(ev[2].dx, 0.0) && near(ev[2].dy, -87.5) && ev[2].ticks == Some(-1.0) && ev[2].ticks_x == Some(0.0) && ev[2].unrouted_dy.is_none() && ev[2].page);
+    assert!(near(ev[3].dx, -175.0) && near(ev[3].dy, 0.0) && ev[3].ticks == Some(-1.0) && ev[3].ticks_x == Some(0.0) && ev[3].unrouted_dy.is_some_and(|d| near(d, -87.5)) && ev[3].page);
+    assert!(near(ev[4].dx, -175.0) && near(ev[4].dy, 0.0) && ev[4].ticks == Some(0.0) && ev[4].ticks_x == Some(-1.0) && ev[4].unrouted_dy.is_none() && ev[4].page);
 
-    assert!(near(ev[5].dx, -60.0) && near(ev[5].dy, 0.0) && ev[5].ticks == Some(-3.0) && ev[5].unrouted_dy.is_some_and(|d| near(d, -60.0)) && !ev[5].page && ev[5].notch);
-    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -60.0) && ev[6].ticks == Some(-3.0) && ev[6].unrouted_dy.is_none() && !ev[6].page && ev[6].notch);
-    assert!(near(ev[7].dx, -20.0) && near(ev[7].dy, 0.0) && ev[7].ticks.is_none() && ev[7].unrouted_dy.is_some_and(|d| near(d, -20.0)) && !ev[7].page && ev[7].precise);
-    assert!(near(ev[8].dx, -20.0) && near(ev[8].dy, 0.0) && ev[8].ticks.is_none() && ev[8].unrouted_dy.is_none() && !ev[8].page && ev[8].precise);
+    assert!(near(ev[5].dx, -60.0) && near(ev[5].dy, 0.0) && ev[5].ticks == Some(-3.0) && ev[5].ticks_x == Some(0.0) && ev[5].unrouted_dy.is_some_and(|d| near(d, -60.0)) && !ev[5].page && ev[5].notch);
+    assert!(near(ev[6].dx, 0.0) && near(ev[6].dy, -60.0) && ev[6].ticks == Some(-3.0) && ev[6].ticks_x == Some(0.0) && ev[6].unrouted_dy.is_none() && !ev[6].page && ev[6].notch);
+    assert!(near(ev[7].dx, -20.0) && near(ev[7].dy, 0.0) && ev[7].ticks.is_none() && ev[7].ticks_x.is_none() && ev[7].unrouted_dy.is_some_and(|d| near(d, -20.0)) && !ev[7].page && ev[7].precise);
+    assert!(near(ev[8].dx, -20.0) && near(ev[8].dy, 0.0) && ev[8].ticks.is_none() && ev[8].ticks_x.is_none() && ev[8].unrouted_dy.is_none() && !ev[8].page && ev[8].precise);
 }
 
 #[test]
@@ -743,7 +743,7 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks: CompactOptF32::from_option(ticks), ticks_x: CompactOptF32::NONE, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
     if cfg!(target_os = "macos") {
         rt.frame(0.0);
         assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
@@ -847,7 +847,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl_alt,
@@ -877,7 +877,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,
@@ -919,7 +919,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: 60.0,
-                ticks: Some(1.0),
+                ticks: CompactOptF32::some(1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,

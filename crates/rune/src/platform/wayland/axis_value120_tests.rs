@@ -1,7 +1,7 @@
 //! Tests and vendored-winit guards for Linux Wayland top-level `wl_pointer::axis_value120`
 //! high-resolution mouse wheel support and v7 fallback (#5055).
 
-use crate::input::host_events::{WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::runtime::wheel_delta;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSpec, col, el};
@@ -82,6 +82,7 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
         assert_eq!(notch, expected_notch, "value120={v120} notch classification");
         assert_eq!(notch, ls_wheel.notch, "value120={v120} must match layer-shell notch");
         assert_eq!(ls_wheel.ticks, Some(expected_ticks), "value120={v120} ticks");
+        assert_eq!(ls_wheel.ticks_x, Some(0.0), "value120={v120} vertical detent keeps ticks_x=0");
         assert!(!ls_wheel.precise);
         assert_eq!(ls_wheel.phase, GesturePhase::Moved);
     }
@@ -101,7 +102,8 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                 WheelInput {
                     dx,
                     dy,
-                    ticks: Some(lines),
+                    ticks: CompactOptF32::some(lines),
+                    ticks_x: CompactOptF32::some(0.0),
                     unrouted_dy: None,
                     page: false,
                     mods: plain,
@@ -132,7 +134,8 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
             WheelInput {
                 dx,
                 dy,
-                ticks: Some(lines),
+                ticks: CompactOptF32::some(lines),
+                ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: plain,
@@ -181,6 +184,64 @@ fn wayland_v7_discrete_fallback_matches_value120_detent() {
     assert_eq!((dx, dy), (v7_wheel.dx, v7_wheel.dy));
     assert_eq!(line_delta_is_notch(delta, false, true), v7_wheel.notch);
     assert!(v7_wheel.notch && !v7_wheel.precise && v7_wheel.phase == GesturePhase::Moved);
+    assert_eq!((v7_wheel.ticks.get(), v7_wheel.ticks_x.get()), (Some(-1.0), Some(0.0)));
+}
+
+#[test]
+fn wayland_horizontal_axis_value120_and_discrete_populate_ticks_x() {
+    let plain = Mods::default();
+    let mut ls = ls_pointer::State::default();
+
+    for (v120, expected_dx, expected_ticks_x, expected_notch) in [
+        (15, -15.0_f32, -0.125_f32, false),
+        (30, -30.0_f32, -0.25_f32, false),
+        (60, -60.0_f32, -0.5_f32, false),
+        (120, -120.0_f32, -1.0_f32, true),
+        (-120, 120.0_f32, 1.0_f32, true),
+    ] {
+        assert!(ls_pointer::step(&mut ls, ls_pointer::Event::AxisSource(ls_pointer::AxisSource::WheelTilt)).is_empty());
+        assert!(
+            ls_pointer::step(
+                &mut ls,
+                ls_pointer::Event::AxisValue120 { axis: ls_pointer::Axis::Horizontal, value120: v120 },
+            )
+            .is_empty()
+        );
+        let ls_pointer::Effect::Wheel(ls_wheel) = ls_pointer::step(
+            &mut ls,
+            ls_pointer::Event::Frame { mods: plain, framed: true },
+        )
+        .into_iter()
+        .next()
+        .expect("layer-shell horizontal wheel effect");
+
+        let delta = MouseScrollDelta::LineDelta(value120_to_lines(v120), 0.0);
+        let (dx, dy) = wheel_delta(delta, 2.0, false, ls_pointer::WHEEL_LINE_POINTS);
+        assert_eq!((dx, dy), (expected_dx, 0.0));
+        assert_eq!((ls_wheel.dx, ls_wheel.dy), (expected_dx, 0.0));
+        assert_eq!(ls_wheel.ticks, Some(0.0));
+        assert_eq!(ls_wheel.ticks_x, Some(expected_ticks_x));
+        assert_eq!(ls_wheel.notch, expected_notch);
+        assert!(!ls_wheel.precise);
+    }
+
+    assert!(ls_pointer::step(&mut ls, ls_pointer::Event::AxisSource(ls_pointer::AxisSource::WheelTilt)).is_empty());
+    assert!(
+        ls_pointer::step(
+            &mut ls,
+            ls_pointer::Event::AxisDiscrete { axis: ls_pointer::Axis::Horizontal, discrete: -1 },
+        )
+        .is_empty()
+    );
+    let ls_pointer::Effect::Wheel(v7_horiz) = ls_pointer::step(
+        &mut ls,
+        ls_pointer::Event::Frame { mods: plain, framed: true },
+    )
+    .into_iter()
+    .next()
+    .expect("v7 horizontal wheel effect");
+    assert_eq!((v7_horiz.dx, v7_horiz.dy, v7_horiz.ticks.get(), v7_horiz.ticks_x.get()), (ls_pointer::WHEEL_LINE_POINTS, 0.0, Some(0.0), Some(1.0)));
+    assert!(v7_horiz.notch && !v7_horiz.precise);
 }
 
 #[test]

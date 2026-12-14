@@ -79,13 +79,13 @@ impl RuntimeCore {
             if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) { self.trackpad_lost(); }
         }
         // A notch or not is the run's to decide, not each delta's: when an active `Precise` run
-        // overrides a mid-swipe notched event, clear `notch` and `ticks` and mark `precise = true`
+        // overrides a mid-swipe notched event, clear `notch`, `ticks`, and `ticks_x` and mark `precise = true`
         // so downstream routing (`wheel_x_from_vertical` / `El::scroll_x_wheel`) keeps treating it
         // as part of the trackpad run.
         let ev = if moved {
             let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
             if ev.notch && !notched {
-                WheelEvent { notch: false, precise: true, ticks: None, ..ev }
+                WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
             } else {
                 WheelEvent { notch: notched, ..ev }
             }
