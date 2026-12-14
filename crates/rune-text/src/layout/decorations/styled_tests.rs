@@ -286,3 +286,162 @@ fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_a
     }
     assert_eq!(painted_bits(&got_p), painted_bits(&exp_p), "Paragraphs cached highlights must be 0-ULP bit-exact");
 }
+
+#[test]
+fn patterned_decorations_are_scale_invariant_across_fractional_dpi_scales() {
+    let mut ts = TextSystem::default();
+    let scales = [1.0_f32, 1.1, 1.25, 1.333, 1.5, 1.75, 2.0];
+    let src = "scale invariant styled decorations";
+    let origin = [4.0_f32, 8.0];
+
+    for font_size in [14.0_f32, 20.0] {
+        let style = TextStyle::new(font_size, 400.0).lh((font_size * 1.5).round());
+
+        let emit_one = |ts: &mut TextSystem, scale: f32, deco: TextDecoration| -> Vec<PaintedDeco> {
+            let layout = ts.layout_rich(src, &[], style, scale, None);
+            let mut out = Vec::new();
+            ts.styled_decorations(&layout, &[], &[deco], Color::WHITE, scale, origin, &mut out);
+            out
+        };
+
+        for deco_style in [DecorationStyle::Dotted, DecorationStyle::Dashed, DecorationStyle::Wavy] {
+            let base = emit_one(&mut ts, scales[0], TextDecoration::underline(0..src.len()).style(deco_style).color(RED));
+            assert_eq!(base.len(), 1);
+            let base_pat = base[0].pattern.expect("patterned style must emit DecoPattern");
+            let base_period_pt = base_pat.period / scales[0];
+            let base_aux_pt = base_pat.aux / scales[0];
+            let base_phase_pt = base_pat.phase / scales[0];
+            let base_thick_pt = base_pat.thickness / scales[0];
+
+            for &scale in &scales {
+                let got = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).style(deco_style).color(RED));
+                assert_eq!(got.len(), 1);
+                let pat = got[0].pattern.expect("patterned style must emit DecoPattern");
+
+                assert!(
+                    (pat.period / scale - base_period_pt).abs() < 1e-4,
+                    "{deco_style:?}@{font_size}pt scale={scale}: period_pt={} != base={base_period_pt}",
+                    pat.period / scale
+                );
+                assert!(
+                    (pat.aux / scale - base_aux_pt).abs() < 1e-4,
+                    "{deco_style:?}@{font_size}pt scale={scale}: aux_pt={} != base={base_aux_pt}",
+                    pat.aux / scale
+                );
+
+                match deco_style {
+                    DecorationStyle::Dotted => {
+                        assert!(
+                            (pat.phase / scale - base_phase_pt).abs() < 1e-4,
+                            "Dotted@{font_size}pt scale={scale}: phase_pt={} != base={base_phase_pt}",
+                            pat.phase / scale
+                        );
+                        assert!(
+                            (pat.thickness / scale - base_thick_pt).abs() < 1e-4,
+                            "Dotted@{font_size}pt scale={scale}: thickness_pt={} != base={base_thick_pt}",
+                            pat.thickness / scale
+                        );
+                        assert!((got[0].rect[3] - pat.thickness).abs() < 1e-5);
+                    }
+                    DecorationStyle::Dashed => {
+                        assert_eq!(got[0].rect[3], got[0].rect[3].round(), "Dashed@{font_size}pt scale={scale} vertical bar must be integer px");
+                        assert_eq!(pat.thickness, got[0].rect[3]);
+                        assert!(pat.thickness >= 1.0);
+                    }
+                    DecorationStyle::Wavy => {
+                        assert!(
+                            (pat.thickness / scale - base_thick_pt).abs() < 1e-4,
+                            "Wavy@{font_size}pt scale={scale}: thickness_pt={} != base={base_thick_pt}",
+                            pat.thickness / scale
+                        );
+                        assert!((got[0].rect[3] - (2.0 * pat.aux + pat.thickness)).abs() < 1e-5);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Solid and Double retain crisp integer device-pixel heights across all scales.
+        for &scale in &scales {
+            let solid = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).solid().color(BLUE));
+            assert_eq!(solid.len(), 1);
+            assert!(solid[0].pattern.is_none());
+            assert_eq!(solid[0].rect[3], solid[0].rect[3].round(), "Solid@{font_size}pt scale={scale} must be integer px");
+            assert!(solid[0].rect[3] >= 1.0);
+
+            let dbl = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).double().color(GREEN));
+            assert_eq!(dbl.len(), 2);
+            assert!(dbl[0].pattern.is_none() && dbl[1].pattern.is_none());
+            assert_eq!(dbl[0].rect[3], dbl[0].rect[3].round(), "Double[0]@{font_size}pt scale={scale} must be integer px");
+            assert_eq!(dbl[1].rect[3], dbl[1].rect[3].round(), "Double[1]@{font_size}pt scale={scale} must be integer px");
+            assert!(dbl[0].rect[3] >= 1.0 && dbl[1].rect[3] == dbl[0].rect[3]);
+        }
+    }
+}
+
+#[test]
+fn overline_lift_has_zero_rounding_drift_across_styles_and_fractional_scales() {
+    let mut ts = TextSystem::default();
+    let scales = [1.0_f32, 1.1, 1.25, 1.333, 1.5, 1.75, 2.0];
+    let src = "overline alignment check";
+    let origin = [4.0_f32, 8.0];
+
+    for font_size in [14.0_f32, 20.0] {
+        let style = TextStyle::new(font_size, 400.0).lh((font_size * 1.5).round());
+        for &scale in &scales {
+            let layout = ts.layout_rich(src, &[], style, scale, None);
+            let emit = |st: DecorationStyle| -> Vec<PaintedDeco> {
+                let mut out = Vec::new();
+                ts.styled_decorations(&layout, &[], &[TextDecoration::overline(0..src.len()).style(st).color(RED)], Color::WHITE, scale, origin, &mut out);
+                out
+            };
+
+            let solid = emit(DecorationStyle::Solid);
+            let dotted = emit(DecorationStyle::Dotted);
+            let dashed = emit(DecorationStyle::Dashed);
+            let dbl = emit(DecorationStyle::Double);
+            let wavy = emit(DecorationStyle::Wavy);
+
+            assert_eq!(solid.len(), 1);
+            assert_eq!(dotted.len(), 1);
+            assert_eq!(dashed.len(), 1);
+            assert_eq!(dbl.len(), 2);
+            assert_eq!(wavy.len(), 1);
+
+            // Solid, Dotted, and Dashed all have lift == 0.0 with zero rounding drift.
+            assert_eq!(dotted[0].rect[1], solid[0].rect[1], "Dotted@{font_size}pt scale={scale} overline y drifted");
+            assert_eq!(dashed[0].rect[1], solid[0].rect[1], "Dashed@{font_size}pt scale={scale} overline y drifted");
+            // Double lifts by h + gap so its lower bar lands on the em-box top matching Solid.
+            assert_eq!(dbl[1].rect[1], solid[0].rect[1], "Double@{font_size}pt scale={scale} lower bar must match Solid");
+            // Wavy lifts above Solid by 2 * amp.
+            assert!(wavy[0].rect[1] < solid[0].rect[1], "Wavy@{font_size}pt scale={scale} overline must lift above Solid");
+        }
+    }
+
+    // Direct RunMetrics checks where geom_h != h in both directions (geom_h > h and geom_h < h):
+    // verifies lift = (quad_h - stroke_h).max(0.0) has zero geom_h-vs-h rounding drift.
+    let emit_box = |st: DecorationStyle, rm: RunMetrics, scale: f32| -> Vec<PaintedDeco> {
+        let mut out = Vec::new();
+        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, 0, &mut out);
+        out
+    };
+
+    // geom_h = 1.45 > h = 1.0 at scale = 1.333:
+    let rm_hi_dot = RunMetrics { baseline: 20.6, ascent: 10.0, underline_offset: -2.0, underline_size: 1.45, strike_offset: 5.0, strike_size: 1.45 };
+    assert_eq!(emit_box(DecorationStyle::Solid, rm_hi_dot, 1.333)[0].rect[1], 11.0);
+    assert_eq!(emit_box(DecorationStyle::Dotted, rm_hi_dot, 1.333)[0].rect[1], 11.0);
+    assert_eq!(emit_box(DecorationStyle::Dashed, rm_hi_dot, 1.333)[0].rect[1], 11.0);
+    let dbl_hi = emit_box(DecorationStyle::Double, rm_hi_dot, 1.333);
+    assert_eq!(dbl_hi[0].rect[1], 9.0);
+    assert_eq!(dbl_hi[1].rect[1], 11.0);
+
+    // Wavy with geom_h = 1.45 > h = 1.0: lift = 2 * 1.45 = 2.90 -> (10.5 - 2.90).round() == 8.0
+    // (a buggy quad_h - h = 3.35 lift would drift to 7.0).
+    let rm_hi_wavy = RunMetrics { baseline: 20.5, ..rm_hi_dot };
+    assert_eq!(emit_box(DecorationStyle::Wavy, rm_hi_wavy, 1.333)[0].rect[1], 8.0);
+
+    // Wavy with geom_h = 1.55 < h = 2.0 at scale = 1.5: lift = 2 * 1.55 = 3.10 -> (10.5 - 3.10).round() == 7.0
+    // (a buggy quad_h - h = 2.65 lift would drift to 8.0).
+    let rm_lo_wavy = RunMetrics { baseline: 20.5, ascent: 10.0, underline_offset: -2.0, underline_size: 1.55, strike_offset: 5.0, strike_size: 1.55 };
+    assert_eq!(emit_box(DecorationStyle::Wavy, rm_lo_wavy, 1.5)[0].rect[1], 7.0);
+}

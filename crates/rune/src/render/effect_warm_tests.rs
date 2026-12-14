@@ -750,7 +750,7 @@ fn breaker_refusal_on_background_worker_drops_invalid_pipelines() {
         for _ in 0..2 {
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &instances);
-            let err = pollster::block_on(scope.pop());
+            let err = rune_core::task::block_on(scope.pop());
             assert!(err.is_none(), "refused warmed {feature:?} poisoned frame: {err:?}");
         }
         assert!(matches!(renderer.breakers.health(feature), breaker::Health::Broken));
@@ -799,7 +799,7 @@ fn classic_to_windfoil_swap_invalidates_stale_warmed_pipelines_and_rewarms() {
     mixed.extend(group([8.0, 4.0, 20.0, 12.0], LayerSpec { opacity: 0.5, ..Default::default() }, [1.0; 4]));
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &mixed);
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(err.is_none(), "Windfoil frame after re-warm had validation error: {err:?}");
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(live_render_pipelines(&gpu.device) - before, 0, "Windfoil effect frame must reuse re-warmed pipelines");
