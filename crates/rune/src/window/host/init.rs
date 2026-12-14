@@ -261,6 +261,10 @@ impl Host {
             gpu_loss_latch.clone(),
         )
         .with_prewarm_shaders(prewarm_shaders.clone());
+        let interactive = args.script.is_none()
+            && args.window_script.is_none()
+            && args.trace.is_none()
+            && args.frames.is_none();
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let (spec, mut rt, shared, dev_state) = {
             let _startup_stages = observability.scope_stages(None);
@@ -269,7 +273,15 @@ impl Host {
             let size = args.size.unwrap_or(spec.size);
             // The window reports the system appearance and scale when it opens.
             let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-            let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let build_rt = || runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let rt = if interactive {
+                rune_text::fonts::face_weights::with_boot_async_system_fallbacks(
+                    prepared.waker.clone(),
+                    build_rt,
+                )
+            } else {
+                build_rt()
+            };
             (spec, rt, shared, dev_state)
         };
         #[cfg(not(all(debug_assertions, not(target_os = "android"))))]
@@ -279,7 +291,15 @@ impl Host {
             let size = args.size.unwrap_or(spec.size);
             // The window reports the system appearance and scale when it opens.
             let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-            let rt = runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let build_rt = || runtime_for_configured(&spec, state, size, env, setup_waker(&shared.core), Some(runtime));
+            let rt = if interactive {
+                rune_text::fonts::face_weights::with_boot_async_system_fallbacks(
+                    prepared.waker.clone(),
+                    build_rt,
+                )
+            } else {
+                build_rt()
+            };
             (spec, rt, shared)
         };
         rt.core_mut().set_window_key(Some(&key));

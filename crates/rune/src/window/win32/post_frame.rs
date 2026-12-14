@@ -52,6 +52,14 @@ impl Host {
         self.wake_input_pane_if_pending();
         if !self.post_frame_owed() { return false; }
         if input_waiting() { return true; }
+        // Start background GPU handover promptly on the very first idle turn after CPU Frame 1
+        // instead of waiting behind `Ready -> Hooks -> Ime` turns, and run `rune-gpu-window` at
+        // NORMAL priority so handover finishes in parallel with startup chores.
+        if self.gpu_owed() {
+            self.timed_cpu_idle();
+            self.promote_gpu_handover_priority();
+            return self.post_frame_owed();
+        }
         match self.chores {
             Chores::Ready => {
                 self.chores = Chores::Hooks;
@@ -77,7 +85,6 @@ impl Host {
                     self.note_hooks_ran();
                 }
             }
-            Chores::Ime if self.gpu_owed() => self.timed_cpu_idle(),
             Chores::Ime => {
                 self.chores = Chores::Done;
                 if let Some(w) = &self.win {
@@ -88,7 +95,6 @@ impl Host {
                     );
                 }
             }
-            Chores::Done if self.gpu_owed() => self.timed_cpu_idle(),
             Chores::Done if self.a11y_owed() => self.a11y_after_frame(),
             Chores::Done => { let _stages = self.observability.scope_stages(None); self.app.text_idle_turn(); }
         }
@@ -97,6 +103,21 @@ impl Host {
 
     fn post_frame_owed(&self) -> bool {
         self.chores != Chores::Done || self.gpu_owed() || self.a11y_owed() || self.app.text_idle_owed()
+    }
+
+    /// Promotes an active `rune-gpu-window` handover thread from `BELOW_NORMAL` to `NORMAL`
+    /// priority so DX12 device/renderer preparation finishes promptly without stalling on idle turns.
+    fn promote_gpu_handover_priority(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        let Some(w) = self.win.as_mut() else { return };
+        if let SurfaceMode::Cpu { job: GpuJob::Building { thread, raised, .. }, .. } = &mut w.native.mode
+            && !*raised
+        {
+            // SAFETY: `thread` is a live JoinHandle whose raw OS handle remains valid while borrowed.
+            unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
+            *raised = true;
+        }
     }
 
     /// Startup spans only: how the hooks turn went, and a GPU start `CpuFirst::Only` skips.

@@ -427,8 +427,8 @@ pub(super) fn set_thread_qos(class: u32, relative_priority: i32) -> bool {
     unsafe { pthread_set_qos_class_self_np(class, relative_priority) == 0 }
 }
 
-/// Runs the calling thread at user-interactive QoS.
-fn interactive() {
+/// Runs the calling thread at user-interactive QoS (`QOS_CLASS_USER_INTERACTIVE`).
+pub(crate) fn interactive() {
     set_thread_qos(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 

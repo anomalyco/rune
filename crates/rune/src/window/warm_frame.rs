@@ -25,6 +25,14 @@ pub(in crate::window) struct WarmInstances {
 /// soon as the GPU is done with it. Backdrop blurs are warmed pipeline-only after `target.destroy()`
 /// so the warm frame never pins `Backdrop` or `Pyramid` textures in `gpu-allocator` blocks. The
 /// atlas is an empty one: the glyphs land with the hand-over frame's own prepare.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn ensure_normal_thread_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    // SAFETY: pseudo-handle for the calling `rune-gpu-window` handover thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+}
+
 pub(in crate::window) fn warm_frame_prepared(
     gpu: &Gpu,
     renderer: &mut Renderer,
@@ -33,12 +41,19 @@ pub(in crate::window) fn warm_frame_prepared(
     size: (u32, u32),
     warmed: &WarmInstances,
 ) {
+    #[cfg(target_os = "windows")]
+    ensure_normal_thread_priority();
     renderer.set_format(&gpu.device, format);
     renderer.set_srgb_blend(srgb);
     debug_assert_eq!(renderer.format(), format);
+    // Warm pipelines, staging, and instance buffers into a tiny `<= 8x8` offscreen target
+    // (<= 256 B) instead of allocating a full-window 16.4 MiB throwaway texture and blocking
+    // `rune-gpu-window` on `PollType::wait_indefinitely()`. Dropping `target` without
+    // `.destroy()` lets wgpu reclaim it asynchronously when the warm pass retires.
+    let warm_size = (size.0.clamp(1, 8), size.1.clamp(1, 8));
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("rune warm frame"),
-        size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: warm_size.0, height: warm_size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -49,11 +64,10 @@ pub(in crate::window) fn warm_frame_prepared(
     let view = target.create_view(&Default::default());
     let mut atlas = crate::text::Atlas::new();
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &warmed.instances, size);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &warmed.instances, warm_size);
     renderer.draw(&mut enc, &view, [0.0; 4]);
     renderer.submit(&gpu.queue, enc);
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-    target.destroy();
+    drop((view, target));
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
     if warmed.has_backdrop_blur {
         renderer.core.warm_backdrop_blur_pipelines(&gpu.device, warmed.has_backdrop_filter);

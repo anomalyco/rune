@@ -117,6 +117,10 @@ pub(super) fn script_fallback_paths(
 /// Resolves the platform's system monospace font files: optional preferred `(family, files)`
 /// (Linux fontconfig `monospace`) plus deduplicated fallback paths.
 pub(super) fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Vec<PathBuf>) {
+    #[cfg(any(target_vendor = "apple", windows))]
+    if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
+        return (None, vec![primary]);
+    }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     let preferred = super::fontconfig::monospace();
     #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
@@ -185,7 +189,10 @@ impl TextSystem {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_async(&mut self, slot: Option<FallbackSlot>) -> Option<bool> {
-        if !self.fallbacks.async_load.is_enabled() { return None; }
+        if !self.fallbacks.async_load.is_enabled() {
+            let waker = crate::fonts::face_weights::boot_async_fallback_waker()?;
+            self.set_async_fallback_waker(Some(waker));
+        }
         self.has_unresolved_fallback = true;
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }

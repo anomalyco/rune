@@ -465,9 +465,37 @@ pub(super) fn take() -> Option<(Gpu, Renderer)> {
     take_from_slot(&SLOT)
 }
 
-/// `prewarm_gpu` is macOS's; elsewhere the surface decides the adapter.
-pub(super) fn start() {}
-pub(super) fn start_for(_mode: crate::CpuFirst) {}
+/// Starts prewarming the primary hardware GPU and renderer off the UI thread ahead of the first
+/// window on Windows (DX12) and Linux (Vulkan).
+pub(super) fn start() {
+    start_for(crate::CpuFirst::Auto);
+}
+
+/// Starts prewarming the primary GPU and renderer according to `mode` on Windows and Linux.
+/// Skips `CpuFirst::Only` (window opens on CPU only) and avoids speculative software adapters on
+/// `CpuFirst::Auto`.
+pub(super) fn start_for(mode: crate::CpuFirst) {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let resolved = mode.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref());
+        if resolved == crate::CpuFirst::Only || live().is_some() {
+            return;
+        }
+        let hardware_only = resolved == crate::CpuFirst::Auto;
+        warm_on_slot(
+            &SLOT,
+            LINGER,
+            None,
+            move |owner| match make_owned(wgpu::Features::empty(), owner, hardware_only) {
+                BuildOutcome::Ready(warmed) => Some(warmed),
+                BuildOutcome::NoHardwareAdapter | BuildOutcome::Failed => None,
+            },
+            None,
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let _ = mode;
+}
 
 /// Non-blocking discard: what's parked goes, and a thread still making one drops it when done.
 #[cfg_attr(test, allow(dead_code))]

@@ -462,26 +462,8 @@ impl Renderer {
                         };
                         let next = match uber_pipe {
                             Ok(pipeline) => {
-                                let fill_pipe = c.get_fill_pipeline(uber_key).unwrap_or_else(|| {
-                                    let p = match &shader {
-                                        Some(s) => fill::FillPass::build_pipeline(device, &cached.layout, s),
-                                        None => {
-                                            let (s, p) = Self::compile_uber_for_key(device, uber_key, |s| fill::FillPass::build_pipeline(device, &cached.layout, s));
-                                            c.set_uber_shader(uber_key, s.clone());
-                                            shader = Some(s);
-                                            p
-                                        }
-                                    };
-                                    c.put_fill_pipeline(uber_key, p.clone());
-                                    p
-                                });
-                                let fill = fill::FillPass::from_pipeline(device, fill_pipe, fill::FillBindings {
-                                    layout: &cached.bind_layout,
-                                    globals: cx.globals,
-                                    outlines: &outlines,
-                                    stand_in: cx.stand_in,
-                                    image_sampler: cx.image_sampler,
-                                });
+                                // FillPass stays lazy until the first pending outline fill arrives.
+                                let fill = fill::FillPass::lazy();
                                 let event = Event::Built { source: cached.source, outlines, fill };
                                 built = Some(Built {
                                     bind_layout: cached.bind_layout,
@@ -498,19 +480,11 @@ impl Renderer {
                         continue;
                     }
 
-                    let fill_pass = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in, image_sampler: cx.image_sampler })
-                    };
-                    // The fill pass's pipeline is made while the uber pipeline is (`beside`).
-                    let made = std::sync::Mutex::new(None);
-                    let with = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        *made.lock().unwrap_or_else(|e| e.into_inner()) = Some(fill_pass(layout, bind_layout, shader));
-                    };
-                    let next = match Self::build_windfoil(device, cx.format, cx.vertex_entry, &with) {
+                    // Build only the Windfoil uber pipeline before Frame 1; FillPass compiles its
+                    // R8Unorm PSO and allocates its buffers lazily on the first pending outline fill.
+                    let next = match Self::build_windfoil_only(device, cx.format, cx.vertex_entry) {
                         Ok(b) => {
-                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| {
-                                fill_pass(&b.layout, &b.bind_layout, b.shader.as_ref().expect("fresh build carries shader"))
-                            });
+                            let fill = fill::FillPass::lazy();
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: b.bind_layout.clone(),
@@ -519,7 +493,6 @@ impl Renderer {
                                     source: b.source,
                                 });
                                 c.put_uber_pipeline(pipe_key, b.pipeline.clone());
-                                c.put_fill_pipeline(uber_key, fill.pipeline().clone());
                             }
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
@@ -631,13 +604,24 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
+        Self::build_windfoil_with(device, format, vertex_entry, Some(with))
+    }
+
+    fn build_windfoil_only(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
+        Self::build_windfoil_with(device, format, vertex_entry, None)
+    }
+
+    fn build_windfoil_with(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: Option<&With<'_>>) -> Result<Built, String> {
         #[cfg(any(test, feature = "test-hooks"))]
         if super::shader_check::refuse_windfoil() {
             return Err("windfoil shader refused by test hook".into());
         }
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &windfoil_bind_entries() });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
-        let make_pipeline = |shader: &dxbc::Shaders| beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver));
+        let make_pipeline = |shader: &dxbc::Shaders| match with {
+            Some(with) => beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver)),
+            None => Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver),
+        };
         #[cfg(target_os = "windows")]
         if let Some((shader, pipeline)) = dxbc::uber(device, make_pipeline) {
             return Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Precompiled });
@@ -691,9 +675,15 @@ impl Renderer {
         self.backdrop_blur = None;
         self.reset_lcd();
         self.rebind_compact_glyphs_for_uber(device);
-        // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.
+        // The pinned pipelines again from the new shader once Frame 1 has submitted (avoiding
+        // background PSO mutex contention during Frame 1).
         self.pinned_extra.clear();
-        self.start_pinned(device);
+        if self.first_frame_submitted() {
+            self.start_pinned(device);
+        } else {
+            self.pinned = None;
+            self.pinned_building.cancel_active();
+        }
     }
 }
 

@@ -738,6 +738,7 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     assert_eq!(wide_delta, (n * std::mem::size_of::<Instance>()) as u64);
 
     let mut compact_r = Renderer::new(device, OFFSCREEN_FORMAT);
+    compact_r.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
     compact_r.set_glyph_pack_telemetry(true);
     compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
     if compact_r.compact_glyphs.is_building() {
@@ -820,6 +821,13 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     }));
     let mut r1 = Renderer::new(device, OFFSCREEN_FORMAT);
     r1.set_frame_wake(&wake);
+    // Before Frame 1 submits, cold compact-glyph PSO compilation is deferred off Frame 1.
+    r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
+    assert!(
+        !r1.compact_glyphs.is_building(),
+        "cold compact glyph pipeline must defer background spawn until Frame 1 submits",
+    );
+    r1.first_frame_submitted.store(true, Ordering::Release);
     r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
     assert!(r1.compact_glyphs.is_building(), "cold compact glyph pipeline must build off the UI thread");
     r1.wait_compact_glyphs();

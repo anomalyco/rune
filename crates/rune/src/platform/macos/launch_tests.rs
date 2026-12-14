@@ -139,9 +139,9 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
     assert_eq!(RAISED_FROM.load(Ordering::Acquire), UNRAISED);
     assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), UNRAISED_QOS);
 
-    // Bare executable, inactive launch, and non-graphic session leave scheduling untouched;
+    // Inactive launches (bundled or bare) and non-graphic sessions leave scheduling untouched;
     // graphic sessions skip the synchronous `CGSessionCopyCurrentDictionary` probe.
-    for (bundled, active_launch, graphic) in [(false, true, true), (true, false, true), (true, true, false)] {
+    for (bundled, active_launch, graphic) in [(false, false, true), (true, false, true), (true, true, false)] {
         let mut probed = 0usize;
         let beside = begin_with(
             bundled,
@@ -172,10 +172,11 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
     // Early `promote_launch_qos_with` + `begin_with` sharing one `Once`: promotes once on the
     // main thread, skips the SkyLight session RPC when `graphic == true`, and stays idempotent.
     let shared_once = std::sync::Once::new();
-    // Non-bundled / inactive env / non-graphic / off-main calls are safe no-ops and do not consume `Once`.
-    promote_launch_qos_with(false, true, false, &shared_once);
+    // Non-graphic / inactive env / off-main calls are safe no-ops and do not consume `Once`.
     promote_launch_qos_with(true, false, false, &shared_once);
+    promote_launch_qos_with(false, false, false, &shared_once);
     promote_launch_qos_with(true, true, true, &shared_once);
+    promote_launch_qos_with(false, true, true, &shared_once);
     std::thread::spawn(|| {
         let worker_once = std::sync::Once::new();
         promote_launch_qos_with(true, true, false, &worker_once);

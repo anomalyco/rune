@@ -45,6 +45,17 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], _: Option<&str>) 
     chars.is_empty().then(Vec::new)
 }
 
+/// Single primary regular upright font file for the first installed family in `names` (used by
+/// `ui-monospace` so Frame 1 maps one primary monospace face instead of up to 12 fallback files).
+pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
+    for &name in names {
+        if let Some(face) = default_face(name) {
+            return Some(face.path);
+        }
+    }
+    None
+}
+
 /// The files of the installed families `names` (any of their names, case aside), in order, each
 /// file once. Nothing is opened: the paths come from the font cache.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {

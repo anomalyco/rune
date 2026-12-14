@@ -151,7 +151,9 @@ impl<S: 'static> App<S> {
             #[cfg(any(feature = "tooling", debug_assertions))]
             {
                 let headless = crate::tooling::enter_headless_scope(scope);
-                crate::render::discard_prewarm();
+                if !args.first_pixels {
+                    crate::render::discard_prewarm();
+                }
                 crate::tooling::try_headless(self, args)?;
                 crate::tooling::signal_process_headless_ready();
                 Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
