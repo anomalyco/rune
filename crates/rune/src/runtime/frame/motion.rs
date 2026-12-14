@@ -708,10 +708,12 @@ impl RuntimeCore {
         if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
         }
+        let prev_non_text_fill = self.motion.non_text_fill_animating();
         let motion_anim = self.step_motion(app, 0.0, aspect_snaps);
         let retained_anim = self.paint.has_presenter() && self.step_retained_present_after_motion();
         let extra = live_animating || live_size.layout_reads_moved || retained_anim;
-        self.motion.or_non_text_fill_animating(extra);
+        self.motion
+            .or_non_text_fill_animating(prev_non_text_fill || extra);
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }

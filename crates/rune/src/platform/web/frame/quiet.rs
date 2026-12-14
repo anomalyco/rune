@@ -2,7 +2,6 @@
 //! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
 
 use crate::frame::host_step::{FrameHost, Gate, StepInfo};
-use crate::time::Instant;
 use crate::window::{Presented, RestEvent};
 
 use super::WebFrameHost;
@@ -123,7 +122,7 @@ impl WebFrameHost<'_> {
             }
             self.r.publish_gpu_snapshots();
         }
-        let now = self.now.unwrap_or_else(Instant::now);
+        let now = self.now.unwrap_or_else(crate::time::now);
         let comp_animating = self.r.app.compositor_animating();
         let wants_frame = {
             let rt = self.r.app.rt();

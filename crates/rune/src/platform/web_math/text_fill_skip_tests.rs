@@ -22,11 +22,18 @@ struct NoteState {
     dot_lit: bool,
     dot_x: f32,
     flip_dot_on_poll: bool,
+    shift_dot_on_poll: Option<f32>,
 }
 
-fn note_poll(s: &mut NoteState, _: f64, _: &mut crate::Tx) -> bool {
+fn note_poll(s: &mut NoteState, _: f64, tx: &mut crate::Tx) -> bool {
     if std::mem::take(&mut s.flip_dot_on_poll) {
         s.dot_lit = !s.dot_lit;
+        tx.instant();
+        return true;
+    }
+    if let Some(next_x) = s.shift_dot_on_poll.take() {
+        s.dot_x = next_x;
+        tx.instant();
         return true;
     }
     false
@@ -37,7 +44,7 @@ fn note_view(s: &NoteState, _: &mut Cx<NoteState>) -> El {
     col()
         .key("root")
         .size(320.0, 160.0)
-        .child(el().key("dot").size(1.0 + s.dot_x, 1.0).fill(dot_color))
+        .child(el().key("dot").size(1.0, 1.0).offset(s.dot_x, 0.0).fill(dot_color))
         .child(
             col()
                 .key("scroll")
@@ -62,7 +69,14 @@ fn make_long_note(lines: usize) -> String {
 fn make_note_runtime(start: Instant, lines: usize, blink: bool) -> Runtime<NoteState> {
     let mut edit = TextEdit::new(make_long_note(lines));
     edit.focused = true;
-    let state = NoteState { edit, blink, dot_lit: false, dot_x: 0.0, flip_dot_on_poll: false };
+    let state = NoteState {
+        edit,
+        blink,
+        dot_lit: false,
+        dot_x: 0.0,
+        flip_dot_on_poll: false,
+        shift_dot_on_poll: None,
+    };
     let mut rt = Runtime::new(state, note_view, (320.0, 160.0), Env::new(true, 1.0));
     rt.poll = Some(note_poll);
     rt.set_system_reduced_motion(false);
@@ -70,8 +84,15 @@ fn make_note_runtime(start: Instant, lines: usize, blink: bool) -> Runtime<NoteS
     rt.window_focus(true);
     rt.set_live_visible(true);
     rt.wall_start = Some(start);
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
     rt.set_srgb_blend(true);
     rt
+}
+
+fn seek_runtime_clock(rt: &mut Runtime<NoteState>, start: Instant, at: Instant) {
+    if let Some(clock) = rt.frame.test_clock_mut() {
+        clock.seek(at.saturating_duration_since(start).as_secs_f64());
+    }
 }
 
 fn surface_config(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
@@ -125,6 +146,7 @@ struct MockWebTextFillHost {
     touch: WebFrameTouch,
     frame_cap: FrameCap,
     rest: Rest,
+    start: Instant,
     step_at: Instant,
     srgb_blend: bool,
     checking_gpu: bool,
@@ -154,6 +176,7 @@ impl MockWebTextFillHost {
             touch: WebFrameTouch::Untouched,
             frame_cap,
             rest: Rest::default(),
+            start,
             step_at: start,
             srgb_blend: true,
             checking_gpu: false,
@@ -175,6 +198,7 @@ impl MockWebTextFillHost {
 
     fn run_at(&mut self, at: Instant) -> Outcome {
         self.step_at = at;
+        seek_runtime_clock(&mut self.rt, self.start, at);
         self.redraw_requested = false;
         host_step::run(self)
     }
@@ -406,12 +430,13 @@ impl FrameHost for MockWebTextFillHost {
 
 #[test]
 fn text_fill_pause_skips_unchanged_frames_across_caret_blinks() {
-    let start = Instant::now();
+    let start = crate::time::now();
     let lines = 12_000;
     let mut host = MockWebTextFillHost::new(start, lines, true, FrameCap::default());
     let mut reference = make_note_runtime(start, lines, true);
     let mut ref_clock = FrameClock::new(start);
     let step_ref = |r: &mut Runtime<NoteState>, c: &mut FrameClock, at: Instant| {
+        seek_runtime_clock(r, start, at);
         let (core, mut app) = r.split_mut();
         let _ = c.advance_core(core, &mut app, at, false);
         c.presented_core(core, at);
@@ -432,14 +457,14 @@ fn text_fill_pause_skips_unchanged_frames_across_caret_blinks() {
         step_ref(&mut reference, &mut ref_clock, now);
         match outcome {
             Outcome::Unchanged => pause_skips += 1,
-            Outcome::Presented => {
-                pause_draws += 1;
-                assert_instances_bit_exact(
-                    host.rt.core(), reference.core(), &format!("caret blink at tick {i}"),
-                );
-            }
+            Outcome::Presented => pause_draws += 1,
             other => panic!("unexpected outcome {other:?} at tick {i}"),
         }
+        assert_instances_bit_exact(
+            host.rt.core(),
+            reference.core(),
+            &format!("tick {i} ({outcome:?})"),
+        );
     }
 
     let shaped_after = shaped_paragraph_count(&host.rt);
@@ -458,7 +483,7 @@ fn text_fill_pause_skips_unchanged_frames_across_caret_blinks() {
 
 #[test]
 fn text_fill_completion_promotes_presented_and_stops_raf() {
-    let start = Instant::now();
+    let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 2_500, false, FrameCap::default());
 
     assert_eq!(host.run_at(start), Outcome::Presented);
@@ -485,7 +510,7 @@ fn text_fill_completion_promotes_presented_and_stops_raf() {
 
 #[test]
 fn one_pixel_visual_change_and_stale_flags_fail_closed_during_text_fill() {
-    let start = Instant::now();
+    let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 8_000, false, FrameCap::default());
 
     assert_eq!(host.run_at(start), Outcome::Presented);
@@ -497,8 +522,9 @@ fn one_pixel_visual_change_and_stale_flags_fail_closed_during_text_fill() {
     assert_eq!(host.run_at(start + Duration::from_millis(32)), Outcome::Presented);
     assert!(host.rt.core().text_fill_only_animating());
 
-    // 1-pixel position shift -> forces present.
-    host.rt.update(|s, _| s.dot_x = 1.0);
+    // 1-pixel offset shift via poll + tx.instant() on a Gate::QuietTimer tick (zero layout or
+    // spring animation change) -> detected purely by the 128-bit instance digest.
+    host.rt.state.shift_dot_on_poll = Some(1.0);
     assert_eq!(host.run_at(start + Duration::from_millis(48)), Outcome::Presented);
     assert!(host.rt.core().text_fill_only_animating());
 
@@ -647,7 +673,7 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
         assert_eq!(classify_web_presented_record(bad), WebPresentedRecord::Clear, "clear on {name}");
     }
 
-    let start = Instant::now();
+    let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 10_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
     let mut t = start + Duration::from_millis(16);
@@ -697,7 +723,7 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
 
 #[test]
 fn anim_source_matrix_and_unflagged_sources_clear_text_fill_only_animating() {
-    let start = Instant::now();
+    let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 6_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
     assert!(host.rt.core().text_fill_only_animating());
@@ -749,7 +775,7 @@ fn anim_source_matrix_and_unflagged_sources_clear_text_fill_only_animating() {
 
 #[test]
 fn frame_cap_paces_skipped_text_fill_and_preserves_rest_past_two_point_five_seconds() {
-    let start = Instant::now();
+    let start = crate::time::now();
     let ambient = Duration::from_millis(100);
     let unfocused = Duration::from_millis(250);
     let mut cap = FrameCap::new(Some(ambient), Some(unfocused), true);
@@ -759,19 +785,28 @@ fn frame_cap_paces_skipped_text_fill_and_preserves_rest_past_two_point_five_seco
     assert_eq!(cap.request_at(start + Duration::from_millis(16)), FrameCapDecision::Allow);
 
     // Skipped active ticks advance last_frame without SteeringEvent::Presented so ambient_fps
-    // engages after STEERED_IDLE with period/4 phase lock.
+    // engages after STEERED_IDLE with period/4 phase lock: 620 ms is within 25 ms of the 600 ms
+    // target (500 ms + 100 ms), so the phase-locked anchor snaps to 600 ms (next due = 700 ms).
     cap.note_unchanged_active(start + Duration::from_millis(500));
     let after_idle = start + STEERED_IDLE + Duration::from_millis(20);
     cap.note_unchanged_active(after_idle);
     assert_eq!(
         cap.request_at(after_idle + Duration::from_millis(16)),
-        FrameCapDecision::Defer { until: after_idle + ambient },
+        FrameCapDecision::Defer { until: start + Duration::from_millis(700) },
     );
-    let jittered = after_idle + ambient + Duration::from_millis(15);
+    // Landing 15 ms (<= period/4 = 25 ms) past 700 ms preserves the 700 ms anchor -> 800 ms.
+    let jittered = start + Duration::from_millis(715);
     cap.note_unchanged_active(jittered);
     assert_eq!(
         cap.request_at(jittered + Duration::from_millis(1)),
-        FrameCapDecision::Defer { until: after_idle + ambient * 2 },
+        FrameCapDecision::Defer { until: start + Duration::from_millis(800) },
+    );
+    // Landing 40 ms (> period/4 = 25 ms) past 800 ms resets the anchor to 840 ms -> 940 ms.
+    let stalled = start + Duration::from_millis(840);
+    cap.note_unchanged_active(stalled);
+    assert_eq!(
+        cap.request_at(stalled + Duration::from_millis(1)),
+        FrameCapDecision::Defer { until: start + Duration::from_millis(940) },
     );
 
     // Unfocused host runs skipped active text fill > 2.5 s at 4 fps: Rest stays Drawing (0 give-backs).
