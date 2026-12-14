@@ -927,7 +927,9 @@ fn init_send_propagates_prewarm_panic_on_join() {
         },
     );
     app.start_prewarm_init();
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.try_into_parts(None)));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = app.try_into_parts(None);
+    }));
     let payload = caught.expect_err("prewarm panic must propagate via resume_unwind");
     let msg = payload
         .downcast_ref::<&str>()
