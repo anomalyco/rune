@@ -45,8 +45,8 @@ fn test_gpu() -> Option<Gpu> {
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
         return Some(Gpu::from_device(instance, adapter, device, queue));
     }
     #[cfg(not(all(target_os = "linux", feature = "test-gpu-noop")))]

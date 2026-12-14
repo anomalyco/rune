@@ -107,7 +107,7 @@ impl From<&ShaderSpec> for ShaderSpec {
 }
 
 fn hash_shader_spec(source: &str, entry_point: &str) -> u64 {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(b"rune-element-shader-v1\0");
     hasher.update(entry_point.as_bytes());
     hasher.update(b"\0");

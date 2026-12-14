@@ -56,7 +56,7 @@ impl LottieCache {
         animation_id: Option<&str>,
         limits: DotLottieLimits,
     ) -> Lottie {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-bytes\0");
         hash_opt_str(&mut hash, animation_id);
         hash_dotlottie_limits(&mut hash, &limits);
@@ -96,7 +96,7 @@ impl LottieCache {
         bytes: impl Into<Arc<[u8]>>,
         limits: DotLottieLimits,
     ) -> Lottie {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-keyed\0");
         hash.update(&key);
         hash_opt_str(&mut hash, animation_id);
@@ -125,8 +125,8 @@ impl LottieCache {
         animation_id: Option<&str>,
         bytes: impl Into<Arc<[u8]>>,
     ) -> Lottie {
-        let key = blake3::hash(asset_id.as_bytes());
-        let mut hash = blake3::Hasher::new();
+        let key = rune_core::blake3::hash(asset_id.as_bytes());
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-asset\0");
         hash.update(key.as_bytes());
         hash_opt_str(&mut hash, animation_id);
@@ -155,7 +155,7 @@ impl LottieCache {
     where
         F: FnMut(&LottieImageAsset) -> Option<Arc<[u8]>> + Send + 'static,
     {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-resolved\0");
         hash.update(&key);
         hash_opt_str(&mut hash, animation_id);
@@ -186,7 +186,7 @@ impl LottieCache {
     fn file_animation_inner(&self, path: &Path, animation_id: Option<&str>) -> Lottie {
         let path = path.to_path_buf();
         let source = Arc::<str>::from(path.to_string_lossy());
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-file\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash_opt_str(&mut hash, animation_id);
@@ -328,7 +328,7 @@ impl LottieCache {
     where
         F: FnOnce() -> Result<Arc<[u8]>, LottieError> + Send + 'static,
     {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-async\0");
         hash.update(&key);
         hash_opt_str(&mut hash, animation_id);
@@ -351,7 +351,7 @@ impl LottieCache {
         bytes: impl Into<Arc<[u8]>>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> Lottie {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-lottie-gated\0");
         hash.update(&key);
         let id = *hash.finalize().as_bytes();

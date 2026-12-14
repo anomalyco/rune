@@ -151,7 +151,7 @@ pub struct CacheKeyInput<'a> {
     pub app_id: Option<&'a str>,
 }
 
-fn hash_str_field(hasher: &mut blake3::Hasher, value: &str) {
+fn hash_str_field(hasher: &mut rune_core::blake3::Hasher, value: &str) {
     hasher.update(&(value.len() as u64).to_le_bytes());
     hasher.update(value.as_bytes());
 }
@@ -161,7 +161,7 @@ fn hash_str_field(hasher: &mut blake3::Hasher, value: &str) {
 /// Variable-length string fields are length-prefixed so adjacent fields cannot collide across
 /// boundaries.
 pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&MAGIC);
     hasher.update(&input.vendor.to_le_bytes());
     hasher.update(&input.device.to_le_bytes());
@@ -386,7 +386,7 @@ pub fn should_open_disk_cache(
 #[cfg(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
 pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    (!bytes.is_empty()).then(|| blake3::hash(bytes).to_hex().as_str().to_owned())
+    (!bytes.is_empty()).then(|| rune_core::blake3::hash(bytes).to_hex().as_str().to_owned())
 }
 
 pub use super::{choose_pipeline_cache, pipeline_cache_enabled};

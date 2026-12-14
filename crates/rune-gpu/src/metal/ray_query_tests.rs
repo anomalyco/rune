@@ -34,14 +34,14 @@ fn experimental_enabled() -> ExperimentalFeatures {
 }
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(desc);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn rt_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -55,7 +55,7 @@ fn rt_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
         experimental_features: experimental_enabled(),
         ..Default::default()
     };
-    Some(pollster::block_on(adapter.request_device(&desc)).expect("Metal RT device"))
+    Some(rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal RT device"))
 }
 
 fn upload_buffer(device: &wgpu::Device, queue: &wgpu::Queue, usage: BufferUsages, bytes: &[u8]) -> wgpu::Buffer {
@@ -462,7 +462,7 @@ fn adapter_ray_query_features_limits_and_experimental_gate_match_hardware() {
     let features = adapter.features();
     assert!(!crate::backend::free_features(&adapter).contains(Features::EXPERIMENTAL_RAY_QUERY));
 
-    let (base_dev, _q) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+    let (base_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
         required_limits: adapter.limits(),
         ..Default::default()
     }))
@@ -474,7 +474,7 @@ fn adapter_ray_query_features_limits_and_experimental_gate_match_hardware() {
 
     if expected {
         // Requesting EXPERIMENTAL_RAY_QUERY without ExperimentalFeatures::enabled() must fail.
-        let rejected = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        let rejected = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
             required_features: Features::EXPERIMENTAL_RAY_QUERY,
             required_limits: adapter.limits(),
             experimental_features: ExperimentalFeatures::disabled(),
@@ -831,7 +831,7 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
 
     let adapter = native_adapter();
     // 1. Device WITHOUT EXPERIMENTAL_RAY_QUERY reports Validation instead of panicking.
-    let (no_rt, no_rt_q) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+    let (no_rt, no_rt_q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
         required_limits: adapter.limits(),
         ..Default::default()
     }))
@@ -842,7 +842,7 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() },
     );
     assert!(inv_blas.handle().is_none());
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     let scope = no_rt.push_error_scope(ErrorFilter::Validation);
     let _inv_tlas = no_rt.create_tlas(&CreateTlasDescriptor {
@@ -851,11 +851,11 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         flags: AsFlags::empty(),
         update_mode: UpdateMode::Build,
     });
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     let scope = no_rt.push_error_scope(ErrorFilter::Validation);
     let _inv_compacted = no_rt_q.compact_blas(&inv_blas);
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     // 2. Device WITH EXPERIMENTAL_RAY_QUERY reports Validation / OOM cleanly.
     let Some((device, queue)) = rt_device(&adapter) else { return };
@@ -867,7 +867,7 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         flags: AsFlags::USE_TRANSFORM,
         update_mode: UpdateMode::Build,
     });
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     let unbuilt = device.create_blas(
         &CreateBlasDescriptor { label: Some("unbuilt"), flags: AsFlags::ALLOW_COMPACTION, update_mode: UpdateMode::Build },
@@ -880,11 +880,11 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         if r.is_err() { got_err_cb.store(true, Ordering::Release); }
     });
     assert!(got_err.load(Ordering::Acquire));
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     let scope = device.push_error_scope(ErrorFilter::Validation);
     let _bad_compact = queue.compact_blas(&unbuilt);
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     let mut tlas = device.create_tlas(&CreateTlasDescriptor {
         label: Some("unbuilt_ref"),
@@ -897,7 +897,7 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
     let scope = device.push_error_scope(ErrorFilter::Validation);
     let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
     enc.build_acceleration_structures([], [&tlas]);
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 
     // Fault-injected OOM on create_blas reports ErrorFilter::OutOfMemory without panicking.
     let md = device.as_custom::<MetalDevice>().expect("native MetalDevice");
@@ -908,5 +908,5 @@ fn ray_query_validation_errors_and_oom_report_to_error_scopes_without_panicking(
         BlasGeometrySizeDescriptors::Triangles { descriptors: Vec::new() },
     );
     assert!(oom_blas.handle().is_none());
-    assert!(pollster::block_on(scope.pop()).is_some());
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
 }

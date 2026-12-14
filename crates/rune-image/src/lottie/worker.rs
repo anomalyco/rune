@@ -241,7 +241,7 @@ pub(super) fn build_loaded_for_drawable_ids(
                 continue;
             };
             let asset_bytes = preflight_decoded_image_bytes(raw, eff_limits)?;
-            let content_hash = *blake3::hash(raw).as_bytes();
+            let content_hash = *rune_core::blake3::hash(raw).as_bytes();
             if seen_hashes.insert(content_hash) {
                 total_decoded_bytes = total_decoded_bytes
                     .checked_add(asset_bytes)

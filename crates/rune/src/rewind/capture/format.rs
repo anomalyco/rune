@@ -126,7 +126,7 @@ pub fn decode_runecap_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Runec
         });
     }
 
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&bytes[0..36]);
     hasher.update(payload);
     if hasher.finalize().as_bytes() != &header.blake3 {

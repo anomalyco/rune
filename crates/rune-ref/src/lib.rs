@@ -353,7 +353,7 @@ impl Frame {
 
     pub fn hash(&self) -> String {
         // The hex digest is already text: copy it out directly, not through `Display`.
-        blake3::hash(&self.rgba).to_hex().as_str().to_owned()
+        rune_core::blake3::hash(&self.rgba).to_hex().as_str().to_owned()
     }
 
     pub fn blame<'a>(&self, scene: &'a Scene, x: u32, y: u32) -> Option<&'a Primitive> {

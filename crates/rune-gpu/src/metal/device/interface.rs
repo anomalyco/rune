@@ -89,10 +89,10 @@ impl DeviceInterface for MetalDevice {
         DispatchExternalTexture::custom(super::super::external_texture::MetalExternalTexture::new(&self.shared, self.features, desc, planes))
     }
     fn create_blas(&self, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
-        super::super::ray_query::create_blas(&self.shared, desc, sizes)
+        super::super::rt_hooks::create_blas(&self.shared, desc, sizes)
     }
     fn create_tlas(&self, desc: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
-        super::super::ray_query::create_tlas(&self.shared, desc)
+        super::super::rt_hooks::create_tlas(&self.shared, desc)
     }
     fn create_sampler(&self, desc: &wgpu::SamplerDescriptor<'_>) -> DispatchSampler {
         DispatchSampler::custom(MetalSampler::new(&self.shared, desc))

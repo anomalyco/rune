@@ -108,14 +108,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
@@ -124,7 +124,7 @@ fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (w
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device")
 }
 
 fn upload_2d(
@@ -778,7 +778,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
     // 1. Missing EXTERNAL_TEXTURE feature on create_external_texture & create_bind_group_layout.
     let s = no_feat_dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let _inv = no_feat_dev.create_external_texture(&rgba_desc, &[]);
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("EXTERNAL_TEXTURE")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("EXTERNAL_TEXTURE")));
 
     let s = no_feat_dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let bad_bgl = no_feat_dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -790,7 +790,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
             count: None,
         }],
     });
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("EXTERNAL_TEXTURE")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("EXTERNAL_TEXTURE")));
     // Propagating invalid BGL through PipelineLayout and RenderPipeline must not panic or double-error.
     let bad_pl = no_feat_dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
@@ -823,11 +823,11 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
     let y_view = y.create_view(&Default::default());
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _bad_cnt = device.create_external_texture(&rgba_desc, &[]);
-    assert!(pollster::block_on(s.pop()).is_some());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
 
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _bad_fmt = device.create_external_texture(&rgba_desc, &[&y_view]);
-    assert!(pollster::block_on(s.pop()).is_some());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
 
     // 3. Cross-device plane view and cross-device external texture.
     let other_tex = other_dev.create_texture(&wgpu::TextureDescriptor {
@@ -843,7 +843,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
     let other_view = other_tex.create_view(&Default::default());
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _cross = device.create_external_texture(&rgba_desc, &[&other_view]);
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("different device")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("different device")));
 
     let other_ext = other_dev.create_external_texture(&rgba_desc, &[&other_view]);
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -861,7 +861,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
         layout: &bgl,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::ExternalTexture(&other_ext) }],
     });
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("different device")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("different device")));
 
     // 4. Destroyed external texture fails bind group creation with Validation.
     let good_tex = upload_2d(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, 2, 2, 4, &[255; 16]);
@@ -874,7 +874,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
         layout: &bgl,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::ExternalTexture(&ext) }],
     });
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("destroyed")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("destroyed")));
 
     // 5. Invalid direct TextureView (sRGB format) and mismatched resource type report Validation.
     let srgb_tex = upload_2d(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, 2, 2, 4, &[255; 16]);
@@ -885,7 +885,7 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
         layout: &bgl,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&srgb_view) }],
     });
-    assert!(pollster::block_on(s.pop()).is_some());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
 
     let smp = device.create_sampler(&Default::default());
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -894,13 +894,13 @@ fn external_texture_validation_and_oom_report_errors_without_panicking() {
         layout: &bgl,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(&smp) }],
     });
-    assert!(pollster::block_on(s.pop()).is_some());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
 
     // 6. OOM allocating the 208-byte params buffer reports OutOfMemory and yields an invalid handle.
     device.as_custom::<MetalDevice>().unwrap().shared.set_faults(super::device::fault::BUFFER_BYTES);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let oom_ext = device.create_external_texture(&rgba_desc, &[&good_view]);
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     // Rendering with the invalid external texture skips cleanly, leaving the opaque Color::BLACK clear untouched.
     let skipped = render_external_resource(&device, &queue, wgpu::BindingResource::ExternalTexture(&oom_ext), wgpu::FilterMode::Nearest, 2, 2);
     assert!(

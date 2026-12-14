@@ -163,7 +163,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Computes lowercase hex BLAKE3 digest.
 pub fn blake3_hex(data: &[u8]) -> String {
-    blake3::hash(data).to_hex().to_string()
+    rune_core::blake3::hash(data).to_hex().to_string()
 }
 
 /// Hashes a file on disk and returns `(byte_len, sha256_hex, blake3_hex)`.

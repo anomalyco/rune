@@ -46,9 +46,9 @@ fn offscreen_metal() -> (
     }
     .expect("MetalSurface");
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+        rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     (instance, layer, surface, device, queue)
 }
 
@@ -395,7 +395,7 @@ fn compact_wide_color_runtime_switch_and_pipeline_specialization() {
         device.poll(wgpu::PollType::wait_indefinitely()).expect("poll readback");
         let bytes = slice.get_mapped_range().expect("mapped readback").to_vec();
         buf.unmap();
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "validation error during draw/readback: {err:?}");
         bytes
     };
@@ -621,7 +621,7 @@ struct Out {
         let raw1 = s1.get_mapped_range().expect("slot 1 map").to_vec();
         buf0.unmap();
         buf1.unmap();
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "MRT pass 1 validation error: {err:?}");
         let lin0 = decode_xr10_linear(u32::from_le_bytes([raw0[0], raw0[1], raw0[2], raw0[3]]));
         for ch in lin0 {
@@ -679,7 +679,7 @@ struct Out {
         let raw1 = s1.get_mapped_range().expect("slot 1 map").to_vec();
         buf0.unmap();
         buf1.unmap();
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "MRT pass 2 validation error: {err:?}");
         let f0 = read_f16(&raw0);
         assert!(
@@ -742,7 +742,7 @@ fn compact_wide_color_msaa_resolve_mismatch_reports_validation_error() {
         multiview_mask: None,
     }));
     drop(enc.finish());
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(
         matches!(err, Some(wgpu::Error::Validation { .. })),
         "FP16 MSAA resolving into BGR10_XR_sRGB drawable must report a validation error, got {err:?}"

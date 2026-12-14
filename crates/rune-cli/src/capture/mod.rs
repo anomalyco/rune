@@ -240,7 +240,7 @@ pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, St
             payload_bytes.len()
         ));
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&bytes[0..36]);
     hasher.update(payload_bytes);
     if hasher.finalize().as_bytes() != &header.blake3 {
@@ -328,7 +328,7 @@ pub(crate) fn pack_raw_for_test(
     prefix[20..24].copy_from_slice(&element_count.to_le_bytes());
     prefix[24..28].copy_from_slice(&semantic_node_count.to_le_bytes());
     prefix[28..32].copy_from_slice(&semantic_delta_count.to_le_bytes());
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(&prefix);
     hasher.update(raw);
     let mut out = Vec::with_capacity(RUNECAP_HEADER_LEN + raw.len());

@@ -9,7 +9,7 @@ rune = { workspace = true, default-features = true, features = ["keys-overlay"] 
 rune-motion = { workspace = true }
 rune-fx = { workspace = true }
 rune-light = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -19,7 +19,7 @@ wgpu = { workspace = true, features = ["metal"] }
 wgpu = { workspace = true, features = ["dx12"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-pollster = { workspace = true }
+rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 

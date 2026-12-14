@@ -52,7 +52,7 @@ pub(super) fn insert_interactive_tree(
     }
     digest_items.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
 
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     for (rel, bytes) in digest_items {
         let rlen = u64::try_from(rel.len()).unwrap_or(u64::MAX);
         let blen = u64::try_from(bytes.len()).unwrap_or(u64::MAX);

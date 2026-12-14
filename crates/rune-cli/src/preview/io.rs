@@ -101,7 +101,7 @@ impl TempCaptureDir {
         let pid = std::process::id();
         for attempt in 0..MAX_TEMP_DIR_ATTEMPTS {
             let seq = TEMP_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = rune_core::blake3::Hasher::new();
             hasher.update(&pid.to_le_bytes());
             hasher.update(&seq.to_le_bytes());
             hasher.update(&attempt.to_le_bytes());

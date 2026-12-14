@@ -598,8 +598,8 @@ mod noop_tests {
             })
         }
         .unwrap();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         (Gpu::from_device(instance, adapter, device, queue), surface)
     }
 

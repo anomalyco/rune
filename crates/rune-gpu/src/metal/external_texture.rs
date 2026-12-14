@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2_metal::{MTLResource, MTLTexture};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::ExternalTextureInterface;
 
 use crate::external_texture::{

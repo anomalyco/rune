@@ -89,12 +89,12 @@ fn scripted_dialogs_preserve_order_unicode_paths_and_cancellation() {
         ScriptedFileDialog { kind: FileDialogKind::Folder, path: Some("/fixture/Projects".into()) },
     ]);
     let options = FileDialogOptions::default().filter("Audio", &["wav", "flac"]);
-    assert!(pollster::block_on(dialogs.save(options.clone())).is_err());
-    assert_eq!(pollster::block_on(dialogs.open(options.clone())).unwrap(), Some(path));
-    assert_eq!(pollster::block_on(dialogs.clone().save(options.clone())).unwrap(), None);
-    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "a folder fixture doesn't answer an Open");
-    assert_eq!(pollster::block_on(dialogs.open_folder(options.clone())).unwrap(), Some("/fixture/Projects".into()));
-    assert!(pollster::block_on(dialogs.open(options)).is_err());
+    assert!(rune_core::task::block_on(dialogs.save(options.clone())).is_err());
+    assert_eq!(rune_core::task::block_on(dialogs.open(options.clone())).unwrap(), Some(path));
+    assert_eq!(rune_core::task::block_on(dialogs.clone().save(options.clone())).unwrap(), None);
+    assert!(rune_core::task::block_on(dialogs.open(options.clone())).is_err(), "a folder fixture doesn't answer an Open");
+    assert_eq!(rune_core::task::block_on(dialogs.open_folder(options.clone())).unwrap(), Some("/fixture/Projects".into()));
+    assert!(rune_core::task::block_on(dialogs.open(options)).is_err());
 }
 
 use crate::{Cx, El, Env, Runtime, el};
@@ -241,16 +241,16 @@ fn scripted_files_preserve_order_unicode_paths_and_cancellation() {
     let first = vec![PathBuf::from("/fixture/录音.csv"), PathBuf::from("/fixture/two.csv")];
     let dialogs = FileDialogs::scripted_files([Some(first.clone()), None, Some(vec![])]);
     let options = FileDialogOptions::default().filter("CSV", &["csv"]);
-    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "multi fixture rejects single open");
-    assert!(pollster::block_on(dialogs.save(options.clone())).is_err());
-    assert!(pollster::block_on(dialogs.open_folder(options.clone())).is_err());
-    assert_eq!(pollster::block_on(dialogs.open_files(options.clone())).unwrap(), Some(first));
-    assert_eq!(pollster::block_on(dialogs.clone().open_files(options.clone())).unwrap(), None);
-    assert_eq!(pollster::block_on(dialogs.open_files(options.clone())).unwrap(), Some(vec![]));
-    assert!(pollster::block_on(dialogs.open_files(options.clone())).is_err(), "exhausted");
+    assert!(rune_core::task::block_on(dialogs.open(options.clone())).is_err(), "multi fixture rejects single open");
+    assert!(rune_core::task::block_on(dialogs.save(options.clone())).is_err());
+    assert!(rune_core::task::block_on(dialogs.open_folder(options.clone())).is_err());
+    assert_eq!(rune_core::task::block_on(dialogs.open_files(options.clone())).unwrap(), Some(first));
+    assert_eq!(rune_core::task::block_on(dialogs.clone().open_files(options.clone())).unwrap(), None);
+    assert_eq!(rune_core::task::block_on(dialogs.open_files(options.clone())).unwrap(), Some(vec![]));
+    assert!(rune_core::task::block_on(dialogs.open_files(options.clone())).is_err(), "exhausted");
 
     let single = FileDialogs::scripted([ScriptedFileDialog { kind: FileDialogKind::Open, path: Some("/fixture/a.csv".into()) }]);
-    assert!(pollster::block_on(single.open_files(options)).is_err(), "single fixture rejects open_files");
+    assert!(rune_core::task::block_on(single.open_files(options)).is_err(), "single fixture rejects open_files");
 }
 
 #[test]
@@ -258,20 +258,20 @@ fn scripted_folders_preserve_order_unicode_paths_and_cancellation() {
     let first = vec![PathBuf::from("/fixture/项目"), PathBuf::from("/fixture/two")];
     let dialogs = FileDialogs::scripted_folders([Some(first.clone()), None, Some(vec![])]);
     let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
-    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "multi-folder fixture rejects single open");
-    assert!(pollster::block_on(dialogs.open_files(options.clone())).is_err(), "multi-folder fixture rejects open_files");
-    assert!(pollster::block_on(dialogs.save(options.clone())).is_err());
-    assert!(pollster::block_on(dialogs.open_folder(options.clone())).is_err(), "multi-folder fixture rejects single open_folder");
-    assert_eq!(pollster::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(first));
-    assert_eq!(pollster::block_on(dialogs.clone().open_folders(options.clone())).unwrap(), None);
-    assert_eq!(pollster::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(vec![]));
-    assert!(pollster::block_on(dialogs.open_folders(options.clone())).is_err(), "exhausted");
+    assert!(rune_core::task::block_on(dialogs.open(options.clone())).is_err(), "multi-folder fixture rejects single open");
+    assert!(rune_core::task::block_on(dialogs.open_files(options.clone())).is_err(), "multi-folder fixture rejects open_files");
+    assert!(rune_core::task::block_on(dialogs.save(options.clone())).is_err());
+    assert!(rune_core::task::block_on(dialogs.open_folder(options.clone())).is_err(), "multi-folder fixture rejects single open_folder");
+    assert_eq!(rune_core::task::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(first));
+    assert_eq!(rune_core::task::block_on(dialogs.clone().open_folders(options.clone())).unwrap(), None);
+    assert_eq!(rune_core::task::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(vec![]));
+    assert!(rune_core::task::block_on(dialogs.open_folders(options.clone())).is_err(), "exhausted");
 
     let single = FileDialogs::scripted([ScriptedFileDialog { kind: FileDialogKind::Folder, path: Some("/fixture/a".into()) }]);
-    assert!(pollster::block_on(single.open_folders(options.clone())).is_err(), "single folder fixture rejects open_folders");
+    assert!(rune_core::task::block_on(single.open_folders(options.clone())).is_err(), "single folder fixture rejects open_folders");
 
     let files = FileDialogs::scripted_files([Some(vec![PathBuf::from("/fixture/a.csv")])]);
-    assert!(pollster::block_on(files.open_folders(options)).is_err(), "multi-file fixture rejects open_folders");
+    assert!(rune_core::task::block_on(files.open_folders(options)).is_err(), "multi-file fixture rejects open_folders");
 }
 
 #[derive(Default)]
@@ -601,27 +601,27 @@ fn scripted_saves_deliver_filter_index_normalize_oob_and_check_kind() {
         Some(SaveFileChoice { path: PathBuf::from("/out/compat.hrt"), filter_index: Some(0) }),
     ]);
 
-    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "wrong kind must not pop");
+    assert!(rune_core::task::block_on(dialogs.open(options.clone())).is_err(), "wrong kind must not pop");
     assert_eq!(
-        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        rune_core::task::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
         Some(SaveFileChoice { path: PathBuf::from("/out/plan.ncz"), filter_index: Some(1) })
     );
     assert_eq!(
-        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        rune_core::task::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
         Some(SaveFileChoice { path: PathBuf::from("/out/plan.dxf"), filter_index: None }),
         "out-of-range filter_index normalizes to None"
     );
     assert_eq!(
-        pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
+        rune_core::task::block_on(dialogs.save_with_filter(options.clone())).unwrap(),
         Some(SaveFileChoice { path: PathBuf::from("/out/plain"), filter_index: None })
     );
-    assert_eq!(pollster::block_on(dialogs.save_with_filter(options.clone())).unwrap(), None);
+    assert_eq!(rune_core::task::block_on(dialogs.save_with_filter(options.clone())).unwrap(), None);
     assert_eq!(
-        pollster::block_on(dialogs.save(options.clone())).unwrap(),
+        rune_core::task::block_on(dialogs.save(options.clone())).unwrap(),
         Some(PathBuf::from("/out/compat.hrt")),
         "existing FileDialogs::save reads scripted_saves seamlessly"
     );
-    assert!(pollster::block_on(dialogs.save_with_filter(options.clone())).is_err(), "exhausted");
+    assert!(rune_core::task::block_on(dialogs.save_with_filter(options.clone())).is_err(), "exhausted");
 
     // Empty options.filters normalizes any index to None.
     let no_filters = FileDialogs::scripted_saves([Some(SaveFileChoice {
@@ -629,7 +629,7 @@ fn scripted_saves_deliver_filter_index_normalize_oob_and_check_kind() {
         filter_index: Some(0),
     })]);
     assert_eq!(
-        pollster::block_on(no_filters.save_with_filter(FileDialogOptions::default())).unwrap(),
+        rune_core::task::block_on(no_filters.save_with_filter(FileDialogOptions::default())).unwrap(),
         Some(SaveFileChoice { path: PathBuf::from("/out/a"), filter_index: None })
     );
 
@@ -638,10 +638,10 @@ fn scripted_saves_deliver_filter_index_normalize_oob_and_check_kind() {
         ScriptedFileDialog { kind: FileDialogKind::Open, path: Some("/in/a".into()) },
         ScriptedFileDialog { kind: FileDialogKind::Save, path: Some("/out/legacy.hrt".into()) },
     ]);
-    assert!(pollster::block_on(legacy.save_with_filter(options.clone())).is_err());
-    assert_eq!(pollster::block_on(legacy.open(options.clone())).unwrap(), Some(PathBuf::from("/in/a")));
+    assert!(rune_core::task::block_on(legacy.save_with_filter(options.clone())).is_err());
+    assert_eq!(rune_core::task::block_on(legacy.open(options.clone())).unwrap(), Some(PathBuf::from("/in/a")));
     assert_eq!(
-        pollster::block_on(legacy.save_with_filter(options)).unwrap(),
+        rune_core::task::block_on(legacy.save_with_filter(options)).unwrap(),
         Some(SaveFileChoice { path: PathBuf::from("/out/legacy.hrt"), filter_index: None })
     );
 }

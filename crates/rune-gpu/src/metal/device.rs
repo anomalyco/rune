@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU32;
 
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use super::encode::Zeros;

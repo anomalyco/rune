@@ -410,11 +410,11 @@ pub(crate) fn create_linux_instance(
                 if !direct_vulkan::has_vulkan_hal(&compliant) {
                     return compliant;
                 }
-                if !pollster::block_on(compliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+                if !rune_core::task::block_on(compliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
                     return compliant;
                 }
                 let noncompliant = wgpu::Instance::new(make_descriptor(true));
-                if !pollster::block_on(noncompliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+                if !rune_core::task::block_on(noncompliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
                     return noncompliant;
                 }
                 compliant
@@ -425,7 +425,7 @@ pub(crate) fn create_linux_instance(
             if !direct_vulkan::is_direct_driver_instance(instance) {
                 return false;
             }
-            let infos: Vec<_> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            let infos: Vec<_> = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .map(|a| a.get_info())
                 .collect();

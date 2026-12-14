@@ -96,7 +96,6 @@ heif = ["dep:libc"]
 test-hooks = []
 
 [dependencies]
-blake3 = { workspace = true }
 # Direct optional raster codecs & embedded ICC conversion; opt-out via default-features = false.
 # `image` is strictly gated behind opt-in `exr` (off by default).
 image = { workspace = true, optional = true }

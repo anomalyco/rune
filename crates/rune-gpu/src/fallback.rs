@@ -258,7 +258,7 @@ pub(crate) fn pick_linux_ranked(
     surface: Option<&wgpu::Surface<'_>>,
     power_preference: wgpu::PowerPreference,
 ) -> Option<wgpu::Adapter> {
-    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let mut adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let infos: Vec<_> = adapters
         .iter()
         .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))

@@ -194,14 +194,14 @@ impl Gfx {
 }
 
 fn request_device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         force_fallback_adapter: false,
         compatible_surface: surface,
         apply_limit_buckets: false,
     }))
     .expect("adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune-light live"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),

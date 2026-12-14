@@ -9,7 +9,7 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLCommandEncoder;
 use objc2_metal::{MTLClearColor, MTLLoadAction, MTLStoreAction};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use crate::bundle_check::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};

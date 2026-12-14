@@ -53,7 +53,7 @@ pub(crate) fn prefer(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, pic
     // each candidate's once (rank computed alongside the filter), not per comparison of a sort.
     let picked_type = pick.adapter.get_info().device_type;
     // `min_by_key` keeps the first of equal ranks, as the stable sort's first element did.
-    pollster::block_on(instance.enumerate_adapters(enumerate_backends()))
+    rune_core::task::block_on(instance.enumerate_adapters(enumerate_backends()))
         .into_iter()
         .filter_map(|candidate| {
             let info = candidate.get_info();

@@ -7,7 +7,7 @@ use super::resource::MetalTexture;
 use super::*;
 
 pub(super) fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -15,7 +15,7 @@ pub(super) fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 pub(super) fn device_with(
@@ -27,7 +27,7 @@ pub(super) fn device_with(
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device")
 }
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -145,7 +145,7 @@ pub(super) fn rgba16f_pixel(r: f32, g: f32, b: f32, a: f32) -> [u8; 8] {
 fn pop_validation_error(device: &wgpu::Device, f: impl FnOnce()) -> wgpu::Error {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     f();
-    pollster::block_on(scope.pop()).expect("expected Validation error")
+    rune_core::task::block_on(scope.pop()).expect("expected Validation error")
 }
 
 #[test]
@@ -699,7 +699,7 @@ fn clear_texture_depth_stencil_and_single_aspect_isolation() {
     let mut enc = ndev.create_command_encoder(&Default::default());
     enc.clear_texture(&depth_no_rt, &Default::default());
     nq.submit([enc.finish()]);
-    assert!(pollster::block_on(scope.pop()).is_none());
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
     assert!(
         read_slice(&ndev, &nq, &depth_no_rt, 0, 0, wgpu::TextureAspect::DepthOnly)
             .iter()

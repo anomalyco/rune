@@ -189,7 +189,7 @@ send_sync!(ShaderModule);
 pub(crate) struct Ir {
     label: String,
     source: String,
-    pub(super) hash: blake3::Hash,
+    pub(super) hash: rune_core::blake3::Hash,
     parsed: OnceLock<Result<ParsedIr, String>>,
     pub(super) checks: wgpu::ShaderRuntimeChecks,
 }
@@ -388,11 +388,11 @@ impl Ir {
 /// BLAKE3 of `source` with each `\r\n` read as `\n`: a built-in shader's WGSL from a checkout
 /// with CRLF line endings (one made before `.gitattributes`, or an archive) keys the same
 /// precompiled function as an LF one. LF text, the usual case, costs one scan for `\r`.
-pub(super) fn source_hash(source: &str) -> blake3::Hash {
+pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
     if !source.as_bytes().contains(&b'\r') {
-        return blake3::hash(source.as_bytes());
+        return rune_core::blake3::hash(source.as_bytes());
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     for (i, line) in source.split("\r\n").enumerate() {
         if i > 0 { hasher.update(b"\n"); }
         hasher.update(line.as_bytes());

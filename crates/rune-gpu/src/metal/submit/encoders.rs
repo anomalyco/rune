@@ -14,12 +14,9 @@ use objc2_metal::{
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePassDescriptor, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
 };
-use wgpu::custom::BlasCompactCallback;
-
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
 use super::super::encode::{clear_subresource, zero_shared_subresource};
-use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Callback, Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
@@ -473,14 +470,9 @@ impl Shared {
         }
     }
 
-    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
-    pub(in super::super) fn after_blas_compact(
-        &self,
-        blas: Arc<BlasRaw>,
-        generation: u64,
-        callback: BlasCompactCallback,
-    ) {
-        self.after(Callback::BlasCompact(blas, generation, callback));
+    /// Queues a custom completion callback once submitted GPU work finishes (passed `lost`).
+    pub(in super::super) fn after_custom(&self, f: impl FnOnce(bool) + Send + 'static) {
+        self.after(Callback::Custom(Box::new(f)));
     }
 
     /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),

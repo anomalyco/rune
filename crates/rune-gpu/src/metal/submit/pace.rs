@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use objc2_metal::MTLSharedEvent;
-use parking_lot::{Condvar, Mutex};
+use rune_core::sync::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
 
@@ -237,7 +237,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
                 if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
                     break min_val;
                 }
-                waiter.ready.wait_for(&mut inner, PACE_IDLE_EXIT).timed_out()
+                let (_inner, result) = waiter.ready.wait_timeout(inner, PACE_IDLE_EXIT);
+                result.timed_out()
             };
             if !timed_out {
                 continue;

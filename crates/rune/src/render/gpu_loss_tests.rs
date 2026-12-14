@@ -97,9 +97,9 @@ fn surface_error_policy_child() {
 
     // 4. Gpu::from_device (external surface device) installs the policy at construction.
     let instance = Gpu::wgpu_instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("wgpu adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("wgpu device");
     let external = Gpu::from_device(instance, adapter, device, queue);
     assert!(external.has_surface_error_policy());

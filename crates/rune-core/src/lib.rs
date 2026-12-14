@@ -4,6 +4,7 @@
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
 pub mod back_gesture;
+pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;

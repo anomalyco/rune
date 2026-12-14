@@ -115,7 +115,7 @@ fn current_shader_fingerprint() -> &'static str {
     static FINGERPRINT: OnceLock<Box<str>> = OnceLock::new();
     FINGERPRINT
         .get_or_init(|| {
-            let mut h = blake3::Hasher::new();
+            let mut h = rune_core::blake3::Hasher::new();
             h.update(env!("CARGO_PKG_VERSION").as_bytes());
             h.update(&[0]);
             #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -409,7 +409,7 @@ fn sync_metal_cache_payload(
         coordinator.clear_last_hash();
         return SyncOutcome::Cleared;
     }
-    let full_hash = *blake3::hash(bytes).as_bytes();
+    let full_hash = *rune_core::blake3::hash(bytes).as_bytes();
     if !coordinator.should_write(&full_hash) {
         return SyncOutcome::Persisted { hash: full_hash, wrote_disk: false };
     }
@@ -423,7 +423,7 @@ fn sync_metal_cache_payload(
     if write_raw_metalar_atomic(dir, key, raw_metalar).is_err() {
         return SyncOutcome::Failed;
     }
-    let raw_hash = blake3::hash(raw_metalar);
+    let raw_hash = rune_core::blake3::hash(raw_metalar);
     let mut sidecar = [0u8; METAL_SIDECAR_LEN];
     sidecar[..8].copy_from_slice(METAL_DIRECT_MAGIC);
     sidecar[8..40].copy_from_slice(metal_key);

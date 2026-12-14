@@ -220,14 +220,14 @@ fn gpu_render_applies_crop_and_rotations_without_padding_bleed() {
     use crate::native_surface::{SurfaceDraw, SurfaceFit, SurfacePlace, SurfaceRenderer};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         ..Default::default()
     })) else {
         return;
     };
     let Ok((device, queue)) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
     };

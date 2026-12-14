@@ -375,7 +375,7 @@ fn windows_dx12_pinned_populates_image_fast_slot_with_zero_validation_errors() {
         "Windows DX12 start_pinned must populate PINNED_SLOT_IMAGE_FAST from image_fast.dxbc",
     );
     assert!(
-        pollster::block_on(scope.pop()).is_none(),
+        rune_core::task::block_on(scope.pop()).is_none(),
         "PINNED_SLOT_IMAGE_FAST creation must emit zero DX12 validation errors",
     );
 }

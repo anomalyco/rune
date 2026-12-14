@@ -189,7 +189,7 @@ impl QueueInterface for MetalQueue {
     }
     fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
     fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
-    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::ray_query::compact_blas(&self.0, blas) }
+    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::rt_hooks::compact_blas(&self.0, blas) }
     fn present(&self, detail: &DispatchSurfaceOutputDetail) {
         let Some(output) = detail.as_custom::<MetalOutput>() else { return };
         let Some(drawable) = &output.drawable else { return };

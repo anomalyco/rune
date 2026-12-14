@@ -15,7 +15,7 @@ use objc2_metal::{
     MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
     MTLTextureUsage,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::DispatchTexture;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};

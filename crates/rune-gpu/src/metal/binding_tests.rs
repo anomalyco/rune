@@ -110,7 +110,7 @@ fn compute_failed_dynamic_offset_blocks_consecutive_dispatches_until_valid_rebin
         let scope1 = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(1, 1, 1);
-        let err1 = pollster::block_on(scope1.pop());
+        let err1 = rune_core::task::block_on(scope1.pop());
         assert!(
             matches!(err1, Some(wgpu::Error::Validation { .. })),
             "first invalid dispatch must fail validation, got {err1:?}"
@@ -118,7 +118,7 @@ fn compute_failed_dynamic_offset_blocks_consecutive_dispatches_until_valid_rebin
 
         let scope2 = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.dispatch_workgroups(1, 1, 1);
-        let err2 = pollster::block_on(scope2.pop());
+        let err2 = rune_core::task::block_on(scope2.pop());
         assert!(
             matches!(err2, Some(wgpu::Error::Validation { .. })),
             "second consecutive dispatch must preserve dirty bit and fail, got {err2:?}"

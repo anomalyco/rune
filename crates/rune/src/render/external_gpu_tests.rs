@@ -60,7 +60,7 @@ fn make_external_wgpu(
     let instance = base.instance.clone();
     let adapter = base.adapter.clone();
     let limits = required_limits.unwrap_or_else(|| adapter.limits());
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("external-wgpu-test"),
         required_features: wgpu::Features::empty(),
         required_limits: limits,

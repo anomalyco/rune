@@ -12,7 +12,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
     MTLTriangleFillMode, MTLWinding,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;
@@ -393,7 +393,7 @@ fn apply(
     if !group.indirect_resources.is_empty() {
         super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
     }
-    super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
+    super::rt_hooks::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
 }
 
 

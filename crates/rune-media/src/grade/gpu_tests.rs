@@ -55,7 +55,7 @@ fn headless_gpu() -> Option<HeadlessGpu> {
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits)
     };
-    let (device, queue) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune-media-grade-test"),
         required_features,
         required_limits,

@@ -11,7 +11,7 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::{MTLCommandQueue, MTLEvent};
 use objc2_metal::{MTLDevice, MTLGPUFamily};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::super::Obj;
 use super::super::queue::MetalQueue;
@@ -87,6 +87,9 @@ pub(in crate::metal) fn new(
         x4: device.supportsTextureSampleCount(4),
         x8: device.supportsTextureSampleCount(8),
     };
+    if desc.required_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        super::super::ray_query::register();
+    }
     let hw_rq = crate::ray_query::adapter_limits(caps);
     let ray_query_limits = crate::ray_query::RayQueryLimits::clamp_for_device(
         desc.required_features,

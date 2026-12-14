@@ -424,7 +424,7 @@ pub(crate) fn encode_bundle(
         out.extend_from_slice(payload);
     }
 
-    let digest = blake3::hash(&out[body_start..]);
+    let digest = rune_core::blake3::hash(&out[body_start..]);
     out[12..44].copy_from_slice(digest.as_bytes());
     Ok(out)
 }
@@ -455,7 +455,7 @@ pub(crate) fn decode_bundle(bytes: &[u8]) -> Option<SavedBundle> {
     if declared_body_len != body.len() {
         return None;
     }
-    let expected_hash = blake3::hash(body);
+    let expected_hash = rune_core::blake3::hash(body);
     if expected_hash.as_bytes() != &bytes[12..44] {
         return None;
     }

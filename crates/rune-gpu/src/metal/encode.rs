@@ -18,7 +18,7 @@ use objc2_foundation::NSString;
 use objc2_metal::MTLResource;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
 use objc2::runtime::ProtocolObject;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
@@ -57,7 +57,7 @@ pub(super) struct Rec {
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
     signals: Vec<(Obj<dyn MTLEvent>, u64)>,
     /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
-    rt_dependencies: Vec<Arc<super::ray_query::BlasRaw>>,
+    rt_dependencies: Vec<super::rt_hooks::ErasedAccel>,
     /// Deferred `WriteFull` lazy-init transitions committed on `Queue::submit` (dropped if unsubmitted).
     pub(super) pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
     /// Deferred shared-texture reads/loads checked and CPU-zeroed at `Queue::submit` if still uninit.
@@ -189,7 +189,7 @@ impl Rec {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.signals.capacity() * std::mem::size_of::<(Obj<dyn MTLEvent>, u64)>()
-            + self.rt_dependencies.capacity() * std::mem::size_of::<Arc<super::ray_query::BlasRaw>>()
+            + self.rt_dependencies.capacity() * std::mem::size_of::<super::rt_hooks::ErasedAccel>()
             + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
@@ -282,9 +282,10 @@ impl Rec {
     fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
     fn use_texture(&mut self, tex: &TextureRaw) { if let Some(uses) = &tex.uses { self.keep.use_texture(uses); } }
 
-    pub(super) fn add_rt_dependencies(&mut self, deps: &[Arc<super::ray_query::BlasRaw>]) {
+    pub(super) fn add_rt_dependencies(&mut self, deps: &[super::rt_hooks::ErasedAccel]) {
         for dep in deps {
-            if !self.rt_dependencies.iter().any(|existing| Arc::ptr_eq(existing, dep)) {
+            let addr = Arc::as_ptr(dep).cast::<()>();
+            if !self.rt_dependencies.iter().any(|existing| Arc::as_ptr(existing).cast::<()>() == addr) {
                 self.rt_dependencies.push(dep.clone());
             }
         }
@@ -698,7 +699,7 @@ impl CommandEncoderInterface for MetalEncoder {
             std::mem::take(&mut rec.open).close().map(|cb| {
                 let shared = rec.shared_arc();
                 if !rec.rt_dependencies.is_empty() && shared.use_residency_set() {
-                    super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep);
+                    super::rt_hooks::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep);
                 } else {
                     rec.rt_dependencies.clear();
                 }
@@ -776,10 +777,10 @@ impl CommandEncoderInterface for MetalEncoder {
         });
     }
     fn mark_acceleration_structures_built<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::Blas>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::ray_query::mark_built(self, blas, tlas);
+        super::rt_hooks::mark_built(self, blas, tlas);
     }
     fn build_acceleration_structures<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::ray_query::encode_build(self, blas, tlas);
+        super::rt_hooks::encode_build(self, blas, tlas);
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTexture>>) {}

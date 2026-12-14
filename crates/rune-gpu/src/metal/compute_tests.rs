@@ -8,10 +8,10 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).unwrap();
     // The iOS simulator passes fewer inter-stage variables than wgpu's defaults ask for.
     let desc = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    rune_core::task::block_on(adapter.request_device(&desc)).unwrap()
 }
 
 /// A Metal device with `TIMESTAMP_QUERY`, or `None` when the host Metal adapter does not support
@@ -19,7 +19,7 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
 /// GPUs, iOS simulator). Still fails if Metal reports both while `MetalAdapter::features` omits
 /// `TIMESTAMP_QUERY`.
 pub(super) fn timed() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
     if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
         let Some(metal) = adapter.as_custom::<super::MetalAdapter>() else {
             panic!("expected a Metal adapter");
@@ -34,7 +34,7 @@ pub(super) fn timed() -> Option<(wgpu::Device, wgpu::Queue)> {
         return None;
     }
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };
-    Some(pollster::block_on(adapter.request_device(&desc)).unwrap())
+    Some(rune_core::task::block_on(adapter.request_device(&desc)).unwrap())
 }
 
 fn texture(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d, mips: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -769,7 +769,7 @@ fn indirect_dispatch_validation_captures_errors() {
             pass.set_pipeline(&noop);
             pass.dispatch_workgroups_indirect(buf, offset);
         }
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(matches!(err, Some(wgpu::Error::Validation { .. })), "{label}: got {err:?}");
     }
 }
@@ -792,10 +792,10 @@ fn error_scope_captures_a_broken_compute_pipeline_and_its_pass_skips_it() {
     let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let broken_module = wgsl("@group(0) @binding(0) var<storage, read_write> out: array<u32>;
         @compute @workgroup_size(1) fn main() { out[0] = missing_symbol; }");
-    drop(pollster::block_on(shader_scope.pop()));
+    drop(rune_core::task::block_on(shader_scope.pop()));
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let broken = pipeline(&broken_module, "broken compute");
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(matches!(&err, Some(wgpu::Error::Validation { description, .. }) if description.contains("broken compute")), "got {err:?}");
 
     let writes = wgsl("@group(0) @binding(0) var<storage, read_write> out: array<u32>;
@@ -825,10 +825,10 @@ fn error_scope_captures_a_broken_compute_pipeline_and_its_pass_skips_it() {
 #[cfg(feature = "wgpu-metal-fallback")]
 #[test]
 fn limits_are_the_devices_own() {
-    let ours = pollster::block_on(instance().request_adapter(&Default::default())).unwrap().limits();
+    let ours = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap().limits();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
-    let theirs = pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap().limits();
+    let theirs = rune_core::task::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap().limits();
     let sizes = |l: &wgpu::Limits| (l.max_buffer_size, l.max_storage_buffer_binding_size, l.max_uniform_buffer_binding_size);
     assert_eq!(sizes(&ours), sizes(&theirs), "buffer and binding sizes, as wgpu-hal reads them");
     assert!(ours.max_storage_buffer_binding_size > wgpu::Limits::default().max_storage_buffer_binding_size, "past wgpu's 128 MiB default");

@@ -104,7 +104,7 @@ fn backdrop_slot_degrades_when_the_target_cannot_be_copied() {
         draws += 1;
     });
     queue.submit([encoder.finish()]);
-    let error = pollster::block_on(scope.pop());
+    let error = rune_core::task::block_on(scope.pop());
     assert!(error.is_none(), "{error:?}");
     assert_eq!(draws, 1);
 }
@@ -354,7 +354,7 @@ fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
         }
     });
     queue.submit([encoder.finish()]);
-    let error = pollster::block_on(scope.pop());
+    let error = rune_core::task::block_on(scope.pop());
     assert!(error.is_none(), "copy_texture_to_texture from EffectSite::backdrop failed validation: {error:?}");
     assert_eq!(seen, vec![(2, true), (1, false)]);
 }
@@ -409,7 +409,7 @@ fn effect_backdrop_copy_texture_to_texture_reads_exact_pixels() {
         }
     });
     queue.submit([encoder.finish()]);
-    let error = pollster::block_on(scope.pop());
+    let error = rune_core::task::block_on(scope.pop());
     assert!(error.is_none(), "wgpu validation error: {error:?}");
     assert!(copied);
 
@@ -798,7 +798,7 @@ fn fully_occluded_root_backdrop_blur_skips_allocation_and_recreates_when_uncover
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     renderer.submit(queue, enc);
-    assert!(pollster::block_on(scope.pop()).is_none(), "drawing occluded blur must emit zero validation errors");
+    assert!(rune_core::task::block_on(scope.pop()).is_none(), "drawing occluded blur must emit zero validation errors");
 
     // Removing the covering rect uncovers the blur and allocates/draws normally.
     let visible = [

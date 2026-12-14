@@ -226,9 +226,9 @@ fn offscreen_surface_with_queue() -> (
 ) {
     let instance = super::instance();
     let (layer, surface) = attach_offscreen_layer(&instance);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     (instance, layer, surface, adapter, device, queue)
 }
 
@@ -349,7 +349,7 @@ fn metal_surface_configure_supports_display_p3_extended_and_bt2100() {
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&device, &base_config(format, space));
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "{format:?} + {space:?} reported validation error: {err:?}");
         assert_eq!(layer.pixelFormat(), expected_mtl, "{format:?} + {space:?}");
         assert_eq!(layer_colorspace_name(&layer).as_deref(), Some(expected_cs), "{format:?} + {space:?}");
@@ -386,7 +386,7 @@ fn metal_surface_configure_rejects_incompatible_format_color_space_pairs() {
     for (format, space) in invalid {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&device, &base_config(format, space));
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(
             err.as_ref().is_some_and(|e| e.to_string().contains("surface color space")),
             "{format:?} + {space:?} expected validation error, got {err:?}"

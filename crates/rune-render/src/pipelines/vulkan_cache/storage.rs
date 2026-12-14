@@ -60,7 +60,7 @@ pub fn encode_cache(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
     if payload.is_empty() || payload.len() > MAX_CACHE_BYTES {
         return None;
     }
-    let payload_hash = blake3::hash(payload);
+    let payload_hash = rune_core::blake3::hash(payload);
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(key);
@@ -99,7 +99,7 @@ pub fn decode_cache<'a>(
     }
     let mut expected_hash = [0u8; 32];
     expected_hash.copy_from_slice(&bytes[48..80]);
-    let actual_hash = *blake3::hash(payload).as_bytes();
+    let actual_hash = *rune_core::blake3::hash(payload).as_bytes();
     if actual_hash != expected_hash {
         return Err(CacheRejectReason::ChecksumMismatch);
     }
@@ -320,7 +320,7 @@ pub fn sync_cache_payload_with_prefix(
         coordinator.clear_last_hash();
         return SyncOutcome::Cleared;
     }
-    let hash = *blake3::hash(bytes).as_bytes();
+    let hash = *rune_core::blake3::hash(bytes).as_bytes();
     if !coordinator.should_write(&hash) {
         return SyncOutcome::Persisted { hash, wrote_disk: false };
     }

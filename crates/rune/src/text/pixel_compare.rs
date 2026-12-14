@@ -322,7 +322,7 @@ pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
 /// it differs from the one in `layout.txt`.
 pub fn layout_digest(set: Set, scale: f32) -> Result<String, String> {
     let mut text = text_system()?;
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     for case in cases(set) {
         for (id, x, y) in positions(&mut text, &case, scale) {
             h.update(&id.to_le_bytes());

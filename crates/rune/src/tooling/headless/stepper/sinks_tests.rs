@@ -670,7 +670,7 @@ mod gpu_tests {
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         timer.read_buffer().destroy();
         assert!(timer.read_ms(&gpu.device).is_none());
-        drop(pollster::block_on(scope.pop()));
+        drop(rune_core::task::block_on(scope.pop()));
 
         let check = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mapped = Arc::new(Mutex::new(None));
@@ -683,7 +683,7 @@ mod gpu_tests {
         assert_eq!(*mapped.lock().unwrap(), Some(true));
         timer.read_buffer().unmap();
         assert!(
-            pollster::block_on(check.pop()).is_none(),
+            rune_core::task::block_on(check.pop()).is_none(),
             "recovered timestamp staging buffer must produce no validation errors",
         );
     }

@@ -9,7 +9,7 @@ publish = false
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
 rune-motion = { workspace = true }
 rune-fx = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }

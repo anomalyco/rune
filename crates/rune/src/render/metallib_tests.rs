@@ -264,7 +264,7 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
     );
 
     // Device created without PASSTHROUGH_SHADERS must fall back cleanly to WGSL.
-    let (no_pt_device, _no_pt_queue) = pollster::block_on(gpu.adapter.request_device(
+    let (no_pt_device, _no_pt_queue) = rune_core::task::block_on(gpu.adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("no-passthrough"),
             required_features: wgpu::Features::empty(),

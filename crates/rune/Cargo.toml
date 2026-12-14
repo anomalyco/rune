@@ -311,7 +311,7 @@ rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
 # `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
 # omit `sctk-adwaita`.
@@ -320,7 +320,6 @@ taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout"
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
 serde_json = { workspace = true, optional = true }
-blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 png = { workspace = true, optional = true }
@@ -330,7 +329,6 @@ png = { workspace = true, optional = true }
 libc = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }

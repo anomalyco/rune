@@ -32,7 +32,7 @@ pub(super) fn url_cache_id(
     limits: &DotLottieLimits,
     image_limits: ImageLimits,
 ) -> LottieId {
-    let mut hash = blake3::Hasher::new();
+    let mut hash = rune_core::blake3::Hasher::new();
     hash.update(b"rune-lottie-url\0");
     hash.update(url.as_bytes());
     hash_opt_str(&mut hash, animation_id);
@@ -41,7 +41,7 @@ pub(super) fn url_cache_id(
     *hash.finalize().as_bytes()
 }
 
-pub(super) fn hash_opt_str(hash: &mut blake3::Hasher, value: Option<&str>) {
+pub(super) fn hash_opt_str(hash: &mut rune_core::blake3::Hasher, value: Option<&str>) {
     match value {
         None => {
             hash.update(&[0]);
@@ -54,7 +54,7 @@ pub(super) fn hash_opt_str(hash: &mut blake3::Hasher, value: Option<&str>) {
     }
 }
 
-pub(super) fn hash_dotlottie_limits(hash: &mut blake3::Hasher, limits: &DotLottieLimits) {
+pub(super) fn hash_dotlottie_limits(hash: &mut rune_core::blake3::Hasher, limits: &DotLottieLimits) {
     let l = &limits.lottie;
     hash.update(&(l.max_bytes as u64).to_le_bytes());
     hash.update(&(l.max_json_depth as u64).to_le_bytes());

@@ -29,7 +29,7 @@ impl ImageCache {
     pub fn app_icon_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
         let path = path.as_ref().to_path_buf();
         let (nominal_px, scale_int, raster_px) = super::freedesktop::themed_icon_dims(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-app-icon\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);

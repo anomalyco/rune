@@ -34,7 +34,7 @@ fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
     let (device, queue) =
-        pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune-render-surfaces-test"),
             required_features: rune_gpu::backend::free_features(&pick.adapter),
             required_limits: limits,

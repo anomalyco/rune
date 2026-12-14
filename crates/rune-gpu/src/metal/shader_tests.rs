@@ -294,9 +294,9 @@ fn translate_reports_a_missing_entry_point_instead_of_panicking() {
 #[test]
 fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
     let instance = super::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("a Metal adapter");
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    let (device, _queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("a Metal device");
 
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -326,8 +326,8 @@ fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
         multiview_mask: None,
         cache: None,
     });
-    let internal_err = pollster::block_on(internal.pop());
-    let validation_err = pollster::block_on(validation.pop());
+    let internal_err = rune_core::task::block_on(internal.pop());
+    let validation_err = rune_core::task::block_on(validation.pop());
     assert!(
         validation_err.is_some() || internal_err.is_some(),
         "an invalid shader or pipeline must be captured by the Metal error scope instead of panicking or succeeding silently"

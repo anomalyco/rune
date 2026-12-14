@@ -259,7 +259,7 @@ fn dxbc_pinned_specs_select_dedicated_layer_and_image_slots() {
     // Verify each spec hashes its outline-free Classic WGSL rather than Windfoil WGSL.
     let hash_lf = |src: String| {
         let lf = if src.contains('\r') { src.replace("\r\n", "\n") } else { src };
-        blake3::hash(lf.as_bytes()).to_hex().to_string()
+        rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string()
     };
     let image_hash = pinned_spec_wgsl_blake3(image_spec).expect("image spec WGSL hash");
     let layer_hash = pinned_spec_wgsl_blake3(layer_spec).expect("layer spec WGSL hash");
@@ -445,10 +445,10 @@ fn cloned_shader_handle_keeps_ir_guard_live_after_original_wrapper_drops() {
     use crate::dxbc::{ShaderIrGuard, Shaders, TrackedShader};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
-    let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
         return;
     };
 
@@ -494,13 +494,13 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(desc);
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
     if adapter.get_info().backend != wgpu::Backend::Vulkan {
         return;
     }
-    let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
         return;
     };
 
@@ -593,11 +593,11 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     drop(cloned_shaders);
     let pipeline5 = make_tracked_pipeline(&cloned_vertex, wgpu::TextureFormat::Rgba8Unorm);
     assert!(
-        pollster::block_on(internal.pop()).is_none(),
+        rune_core::task::block_on(internal.pop()).is_none(),
         "cloned shader handle must keep Vulkan Naga IR live after original wrapper drops",
     );
     assert!(
-        pollster::block_on(validation.pop()).is_none(),
+        rune_core::task::block_on(validation.pop()).is_none(),
         "pipeline built from surviving cloned shader handle must pass validation",
     );
     drop(cloned_vertex);

@@ -21,7 +21,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::PipelineCacheInterface;
 
 use super::{Obj, send_sync};
@@ -150,7 +150,7 @@ send_sync!(PipelineCache);
 /// The GPU and macOS build a cache's GPU code is for.
 fn key(device: &ProtocolObject<dyn MTLDevice>) -> [u8; 32] {
     let os = NSProcessInfo::processInfo().operatingSystemVersionString();
-    *blake3::hash(format!("{}\n{os}", device.name()).as_bytes()).as_bytes()
+    *rune_core::blake3::hash(format!("{}\n{os}", device.name()).as_bytes()).as_bytes()
 }
 
 /// A fresh temporary file path.

@@ -111,6 +111,7 @@ mod ray_query;
 #[cfg(all(test, target_os = "macos"))]
 mod ray_query_tests;
 mod resource;
+mod rt_hooks;
 mod shader;
 #[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod shader_tests;

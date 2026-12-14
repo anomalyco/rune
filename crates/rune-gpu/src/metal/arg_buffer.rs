@@ -17,7 +17,7 @@ use objc2_metal::{
     MTLBuffer, MTLComputeCommandEncoder, MTLDevice, MTLRenderCommandEncoder, MTLRenderStages,
     MTLResource, MTLResourceID, MTLResourceOptions, MTLResourceUsage, MTLSamplerState, MTLTexture,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 #[cfg(feature = "metal-wgsl-compiler")]
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 

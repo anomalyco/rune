@@ -144,7 +144,7 @@ fn encode_decode_round_trip_and_bounds() {
 
     let (decoded, hash) = decode_cache(&encoded, &key).expect("encoded payload decodes");
     assert_eq!(decoded, payload);
-    assert_eq!(hash, *blake3::hash(payload).as_bytes());
+    assert_eq!(hash, *rune_core::blake3::hash(payload).as_bytes());
 }
 
 #[test]
@@ -208,14 +208,14 @@ fn atomic_write_and_read_round_trip_replaces_existing_and_leaves_no_temp_files()
     assert_eq!(path1, cache_file_path_in_dir(&cache_dir, &key));
     let (read1, hash1) = read_cache_file(&path1, &key).expect("first read");
     assert_eq!(read1, first);
-    assert_eq!(hash1, *blake3::hash(first).as_bytes());
+    assert_eq!(hash1, *rune_core::blake3::hash(first).as_bytes());
 
     let second = b"updated-uber-plus-blur-pipeline-cache-longer";
     let path2 = write_cache_file_atomic_in_dir(&cache_dir, &key, second, policy).expect("second write");
     assert_eq!(path2, path1);
     let (read2, hash2) = read_cache_file(&path2, &key).expect("second read");
     assert_eq!(read2, second);
-    assert_eq!(hash2, *blake3::hash(second).as_bytes());
+    assert_eq!(hash2, *rune_core::blake3::hash(second).as_bytes());
 
     let entries: Vec<String> = fs::read_dir(&cache_dir)
         .expect("read cache dir")
@@ -362,8 +362,8 @@ fn shared_prune_caps_bin_count_and_preserves_recent_sibling_process_tmp() {
 
 #[test]
 fn save_coordinator_coalesces_skips_unchanged_and_recovers_on_abort() {
-    let h1 = *blake3::hash(b"v1").as_bytes();
-    let h2 = *blake3::hash(b"v2").as_bytes();
+    let h1 = *rune_core::blake3::hash(b"v1").as_bytes();
+    let h2 = *rune_core::blake3::hash(b"v2").as_bytes();
     let coord = SaveCoordinator::new(Some(h1));
 
     assert!(!coord.has_pending(), "clean coordinator has no pending work");
@@ -708,7 +708,7 @@ fn save_coordinator_deferred_release_borrows_pins_reopen_gen_and_fast_worker() {
     assert!(matches!(coord.try_begin_spawn_for(Some(0)), BeginSpawn::AlreadyCleanRelease(0)));
 
     // Dirty idle -> FlushThenRelease captures ticket atomically -> Spawn -> Persisted bumps reopen_gen.
-    let h1 = *blake3::hash(b"saved-1").as_bytes();
+    let h1 = *rune_core::blake3::hash(b"saved-1").as_bytes();
     coord.mark_dirty();
     let ReleaseDecision::FlushThenRelease { ticket: t1 } = coord.request_release() else {
         panic!("expected FlushThenRelease for dirty coordinator");

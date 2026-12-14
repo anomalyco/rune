@@ -331,8 +331,8 @@ impl Gpu {
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         Gpu::from_device(instance, adapter, device, queue)
     }
 
@@ -545,7 +545,7 @@ impl Gpu {
                 || {
                     Self::select_wgpu_instance(
                         |allow_noncompliant| wgpu::Instance::new(Self::instance_descriptor(backends, allow_noncompliant)),
-                        |instance| !pollster::block_on(instance.enumerate_adapters(probe)).is_empty(),
+                        |instance| !rune_core::task::block_on(instance.enumerate_adapters(probe)).is_empty(),
                     )
                 },
             )

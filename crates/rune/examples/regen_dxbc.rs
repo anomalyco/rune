@@ -52,7 +52,7 @@ fn main() {
     println!("FXC took {:.1} s for the subpixel variant", started.elapsed().as_secs_f64());
     // The hash the build took of the WGSL it joined, CRLF read as LF (crates/rune/build.rs).
     let (_, wgsl, abi) = rune::render::uber_shader_identity();
-    let hlsl = blake3::hash(format!("{vertex}\0{fragment}").as_bytes()).to_hex();
+    let hlsl = rune_core::blake3::hash(format!("{vertex}\0{fragment}").as_bytes()).to_hex();
     let root = env!("CARGO_MANIFEST_DIR");
     let render_root = format!("{root}/../rune-render");
     let dxbc_dir = format!("{render_root}/shaders/dxbc");
@@ -69,10 +69,10 @@ fn main() {
         let fs_pinned = fxc(&stage(&logged[at..end], "fs"), "fs", "ps_5_1");
         let tag = spec.tag;
         std::fs::write(format!("{dxbc_dir}/uber.fs-{tag}.dxbc"), &fs_pinned).unwrap();
-        pinned_fs.push(format!("\"{}\"", blake3::hash(&fs_pinned).to_hex()));
+        pinned_fs.push(format!("\"{}\"", rune_core::blake3::hash(&fs_pinned).to_hex()));
         println!("uber.fs-{tag}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
-    let dual = blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
+    let dual = rune_core::blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
     std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows, the one way to regenerate the uber bytecode:\n\
          // it also writes the pinned fragments and their hashes (dxbc_pinned_hash.rs), which nothing else updates.\n\
@@ -84,7 +84,7 @@ fn main() {
     // while build.rs finds the same WGSL hash and the same two files (`PINNED_FRESH`).
     let pinned_wgsl: Vec<String> = pinned_logged.iter()
         .map(|&(spec, _)| format!("\"{}\"", rune::render::pinned_spec_wgsl_blake3(spec).expect("shader.wgsl's PINNED_KIND"))).collect();
-    let pinned_vs = blake3::hash(&vs).to_hex();
+    let pinned_vs = rune_core::blake3::hash(&vs).to_hex();
     let pinned_names: Vec<String> = pinned_logged.iter().map(|&(spec, _)| spec.tag.to_owned()).collect();
     std::fs::write(format!("{render_root}/src/uber/dxbc_pinned_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows with uber.fs-{names}.dxbc; nothing else writes them.\n\
@@ -104,7 +104,7 @@ fn main() {
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     std::fs::write(format!("{dxbc_dir}/alpha.vs.dxbc"), &alpha_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/alpha.fs.dxbc"), &alpha_fs).unwrap();
-    let alpha_wgsl = blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/surface_alpha.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
+    let alpha_wgsl = rune_core::blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/surface_alpha.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
     println!("alpha.vs.dxbc {} bytes, alpha.fs.dxbc {} bytes, WGSL {alpha_wgsl}", alpha_vs.len(), alpha_fs.len());
     drop(logged);
 
@@ -120,7 +120,7 @@ fn main() {
         let fs = fxc(text.split_once(":\n").unwrap().1, "fs", "ps_5_1");
         std::fs::write(format!("{dxbc_dir}/layer_blur.fs{i}.dxbc"), &fs).unwrap();
     }
-    let blur_wgsl = blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/layer_blur.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
+    let blur_wgsl = rune_core::blake3::hash(std::fs::read_to_string(format!("{render_root}/src/shaders/layer_blur.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
     println!("layer_blur.vs.dxbc {} bytes and 5 fragment variants, WGSL {blur_wgsl}", blur_vs.len());
 
     drop(logged);
@@ -141,8 +141,8 @@ fn main() {
         std::fs::write(format!("{dxbc_dir}/{name}.dxbc"), blob).unwrap();
     }
     let read = |path: &str| std::fs::read_to_string(format!("{render_root}/src/shaders/{path}")).unwrap().replace("\r\n", "\n");
-    let blur_wgsl_hash = blake3::hash(read("backdrop_blur.wgsl").as_bytes()).to_hex();
-    let composite_wgsl_hash = blake3::hash(format!("{}\n{}", read("clip.wgsl"), read("backdrop_composite.wgsl")).as_bytes()).to_hex();
+    let blur_wgsl_hash = rune_core::blake3::hash(read("backdrop_blur.wgsl").as_bytes()).to_hex();
+    let composite_wgsl_hash = rune_core::blake3::hash(format!("{}\n{}", read("clip.wgsl"), read("backdrop_composite.wgsl")).as_bytes()).to_hex();
     println!("backdrop blur: {} bytes in 5 stages, WGSL {blur_wgsl_hash} and {composite_wgsl_hash}", backdrop.iter().map(|(_, b)| b.len()).sum::<usize>());
 
     drop(logged);
@@ -159,9 +159,9 @@ fn main() {
     std::fs::write(format!("{dxbc_dir}/glyph_compact.fs.dxbc"), &compact_fs).unwrap();
     let clip_src = read("clip.wgsl");
     let glyph_compact_wgsl =
-        blake3::hash(format!("{clip_src}\n{}", read("glyph_compact.wgsl")).as_bytes()).to_hex();
-    let glyph_compact_vs = blake3::hash(&compact_vs).to_hex();
-    let glyph_compact_fs = blake3::hash(&compact_fs).to_hex();
+        rune_core::blake3::hash(format!("{clip_src}\n{}", read("glyph_compact.wgsl")).as_bytes()).to_hex();
+    let glyph_compact_vs = rune_core::blake3::hash(&compact_vs).to_hex();
+    let glyph_compact_fs = rune_core::blake3::hash(&compact_fs).to_hex();
     let glyph_compact_abi = rune::render::glyph_compact_abi_hash();
     println!("glyph_compact.vs.dxbc {} bytes, glyph_compact.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}, ABI {glyph_compact_abi:#018x}", compact_vs.len(), compact_fs.len());
 
@@ -178,7 +178,7 @@ fn main() {
         "ps_5_1",
     );
     std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd_gray.fs.dxbc"), &compact_lcd_gray_fs).unwrap();
-    let glyph_compact_lcd_gray_fs = blake3::hash(&compact_lcd_gray_fs).to_hex();
+    let glyph_compact_lcd_gray_fs = rune_core::blake3::hash(&compact_lcd_gray_fs).to_hex();
     println!("glyph_compact_lcd_gray.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}, ABI {glyph_compact_abi:#018x}", compact_lcd_gray_fs.len());
 
     drop(logged);
@@ -193,9 +193,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/glyph_compact_unfaded.vs.dxbc"), &compact_unfaded_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_compact_unfaded.fs.dxbc"), &compact_unfaded_fs).unwrap();
-    let glyph_compact_unfaded_wgsl = blake3::hash(read("glyph_compact_unfaded.wgsl").as_bytes()).to_hex();
-    let glyph_compact_unfaded_vs = blake3::hash(&compact_unfaded_vs).to_hex();
-    let glyph_compact_unfaded_fs = blake3::hash(&compact_unfaded_fs).to_hex();
+    let glyph_compact_unfaded_wgsl = rune_core::blake3::hash(read("glyph_compact_unfaded.wgsl").as_bytes()).to_hex();
+    let glyph_compact_unfaded_vs = rune_core::blake3::hash(&compact_unfaded_vs).to_hex();
+    let glyph_compact_unfaded_fs = rune_core::blake3::hash(&compact_unfaded_fs).to_hex();
     println!("glyph_compact_unfaded.vs.dxbc {} bytes, glyph_compact_unfaded.fs.dxbc {} bytes, WGSL {glyph_compact_unfaded_wgsl}, ABI {glyph_compact_abi:#018x}", compact_unfaded_vs.len(), compact_unfaded_fs.len());
 
     drop(logged);
@@ -210,9 +210,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/rect_opaque.vs.dxbc"), &rect_opaque_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/rect_opaque.fs.dxbc"), &rect_opaque_fs).unwrap();
-    let rect_opaque_wgsl = blake3::hash(read("rect_opaque.wgsl").as_bytes()).to_hex();
-    let rect_opaque_vs_hash = blake3::hash(&rect_opaque_vs).to_hex();
-    let rect_opaque_fs_hash = blake3::hash(&rect_opaque_fs).to_hex();
+    let rect_opaque_wgsl = rune_core::blake3::hash(read("rect_opaque.wgsl").as_bytes()).to_hex();
+    let rect_opaque_vs_hash = rune_core::blake3::hash(&rect_opaque_vs).to_hex();
+    let rect_opaque_fs_hash = rune_core::blake3::hash(&rect_opaque_fs).to_hex();
     println!("rect_opaque.vs.dxbc {} bytes, rect_opaque.fs.dxbc {} bytes, WGSL {rect_opaque_wgsl}, ABI {abi:#018x}", rect_opaque_vs.len(), rect_opaque_fs.len());
 
     drop(logged);
@@ -227,9 +227,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/rect_fast.vs.dxbc"), &rect_fast_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/rect_fast.fs.dxbc"), &rect_fast_fs).unwrap();
-    let rect_fast_wgsl = blake3::hash(read("rect_fast.wgsl").as_bytes()).to_hex();
-    let rect_fast_vs_hash = blake3::hash(&rect_fast_vs).to_hex();
-    let rect_fast_fs_hash = blake3::hash(&rect_fast_fs).to_hex();
+    let rect_fast_wgsl = rune_core::blake3::hash(read("rect_fast.wgsl").as_bytes()).to_hex();
+    let rect_fast_vs_hash = rune_core::blake3::hash(&rect_fast_vs).to_hex();
+    let rect_fast_fs_hash = rune_core::blake3::hash(&rect_fast_fs).to_hex();
     println!("rect_fast.vs.dxbc {} bytes, rect_fast.fs.dxbc {} bytes, WGSL {rect_fast_wgsl}, ABI {abi:#018x}", rect_fast_vs.len(), rect_fast_fs.len());
 
     drop(logged);
@@ -244,9 +244,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/image_fast.vs.dxbc"), &image_fast_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/image_fast.fs.dxbc"), &image_fast_fs).unwrap();
-    let image_fast_wgsl = blake3::hash(read("image_fast.wgsl").as_bytes()).to_hex();
-    let image_fast_vs_hash = blake3::hash(&image_fast_vs).to_hex();
-    let image_fast_fs_hash = blake3::hash(&image_fast_fs).to_hex();
+    let image_fast_wgsl = rune_core::blake3::hash(read("image_fast.wgsl").as_bytes()).to_hex();
+    let image_fast_vs_hash = rune_core::blake3::hash(&image_fast_vs).to_hex();
+    let image_fast_fs_hash = rune_core::blake3::hash(&image_fast_fs).to_hex();
     println!("image_fast.vs.dxbc {} bytes, image_fast.fs.dxbc {} bytes, WGSL {image_fast_wgsl}, ABI {abi:#018x}", image_fast_vs.len(), image_fast_fs.len());
 
     drop(logged);
@@ -261,13 +261,13 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.vs.dxbc"), &compact_lcd_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.fs.dxbc"), &compact_lcd_fs).unwrap();
-    let glyph_compact_lcd_wgsl = blake3::hash(
+    let glyph_compact_lcd_wgsl = rune_core::blake3::hash(
         format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_compact_lcd.wgsl"))
             .as_bytes(),
     )
     .to_hex();
-    let glyph_compact_lcd_vs = blake3::hash(&compact_lcd_vs).to_hex();
-    let glyph_compact_lcd_fs = blake3::hash(&compact_lcd_fs).to_hex();
+    let glyph_compact_lcd_vs = rune_core::blake3::hash(&compact_lcd_vs).to_hex();
+    let glyph_compact_lcd_fs = rune_core::blake3::hash(&compact_lcd_fs).to_hex();
     println!("glyph_compact_lcd.vs.dxbc {} bytes, glyph_compact_lcd.fs.dxbc {} bytes, WGSL {glyph_compact_lcd_wgsl}, ABI {glyph_compact_abi:#018x}", compact_lcd_vs.len(), compact_lcd_fs.len());
 
     drop(logged);
@@ -282,13 +282,13 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd_unfaded.vs.dxbc"), &compact_lcd_unfaded_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd_unfaded.fs.dxbc"), &compact_lcd_unfaded_fs).unwrap();
-    let glyph_compact_lcd_unfaded_wgsl = blake3::hash(
+    let glyph_compact_lcd_unfaded_wgsl = rune_core::blake3::hash(
         format!("enable dual_source_blending;\n{}", read("glyph_compact_lcd_unfaded.wgsl"))
             .as_bytes(),
     )
     .to_hex();
-    let glyph_compact_lcd_unfaded_vs = blake3::hash(&compact_lcd_unfaded_vs).to_hex();
-    let glyph_compact_lcd_unfaded_fs = blake3::hash(&compact_lcd_unfaded_fs).to_hex();
+    let glyph_compact_lcd_unfaded_vs = rune_core::blake3::hash(&compact_lcd_unfaded_vs).to_hex();
+    let glyph_compact_lcd_unfaded_fs = rune_core::blake3::hash(&compact_lcd_unfaded_fs).to_hex();
     println!("glyph_compact_lcd_unfaded.vs.dxbc {} bytes, glyph_compact_lcd_unfaded.fs.dxbc {} bytes, WGSL {glyph_compact_lcd_unfaded_wgsl}, ABI {glyph_compact_abi:#018x}", compact_lcd_unfaded_vs.len(), compact_lcd_unfaded_fs.len());
 
     drop(logged);
@@ -304,9 +304,9 @@ fn main() {
     std::fs::write(format!("{dxbc_dir}/backdrop_filter_composite.vs.dxbc"), &backdrop_filter_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/backdrop_filter_composite.fs.dxbc"), &backdrop_filter_fs).unwrap();
     let backdrop_filter_src = rune::render::filter_composite_wgsl().replace("\r\n", "\n");
-    let backdrop_filter_wgsl = blake3::hash(backdrop_filter_src.as_bytes()).to_hex();
-    let backdrop_filter_vs_hash = blake3::hash(&backdrop_filter_vs).to_hex();
-    let backdrop_filter_fs_hash = blake3::hash(&backdrop_filter_fs).to_hex();
+    let backdrop_filter_wgsl = rune_core::blake3::hash(backdrop_filter_src.as_bytes()).to_hex();
+    let backdrop_filter_vs_hash = rune_core::blake3::hash(&backdrop_filter_vs).to_hex();
+    let backdrop_filter_fs_hash = rune_core::blake3::hash(&backdrop_filter_fs).to_hex();
     let backdrop_filter_abi = rune::render::backdrop_filter_composite_abi_hash();
     println!("backdrop_filter_composite.vs.dxbc {} bytes, backdrop_filter_composite.fs.dxbc {} bytes, WGSL {backdrop_filter_wgsl}, ABI {backdrop_filter_abi:#018x}", backdrop_filter_vs.len(), backdrop_filter_fs.len());
 
@@ -322,9 +322,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/affine.vs.dxbc"), &affine_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/affine.fs.dxbc"), &affine_fs).unwrap();
-    let affine_wgsl = blake3::hash(rune::render::affine_layer_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
-    let affine_vs_hash = blake3::hash(&affine_vs).to_hex();
-    let affine_fs_hash = blake3::hash(&affine_fs).to_hex();
+    let affine_wgsl = rune_core::blake3::hash(rune::render::affine_layer_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let affine_vs_hash = rune_core::blake3::hash(&affine_vs).to_hex();
+    let affine_fs_hash = rune_core::blake3::hash(&affine_fs).to_hex();
     println!("affine.vs.dxbc {} bytes, affine.fs.dxbc {} bytes, WGSL {affine_wgsl}, ABI {abi:#018x}", affine_vs.len(), affine_fs.len());
 
     drop(logged);
@@ -339,9 +339,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/layer_mask.vs.dxbc"), &layer_mask_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/layer_mask.fs.dxbc"), &layer_mask_fs).unwrap();
-    let layer_mask_wgsl = blake3::hash(rune::render::layer_mask_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
-    let layer_mask_vs_hash = blake3::hash(&layer_mask_vs).to_hex();
-    let layer_mask_fs_hash = blake3::hash(&layer_mask_fs).to_hex();
+    let layer_mask_wgsl = rune_core::blake3::hash(rune::render::layer_mask_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let layer_mask_vs_hash = rune_core::blake3::hash(&layer_mask_vs).to_hex();
+    let layer_mask_fs_hash = rune_core::blake3::hash(&layer_mask_fs).to_hex();
     let layer_mask_abi = rune::render::layer_mask_abi_hash();
     println!("layer_mask.vs.dxbc {} bytes, layer_mask.fs.dxbc {} bytes, WGSL {layer_mask_wgsl}, ABI {layer_mask_abi:#018x}", layer_mask_vs.len(), layer_mask_fs.len());
 
@@ -357,9 +357,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_pass1.vs.dxbc"), &sfb_pass1_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_pass1.fs.dxbc"), &sfb_pass1_fs).unwrap();
-    let sfb_pass1_wgsl = blake3::hash(rune::render::scroll_fade_blur_pass1_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
-    let sfb_pass1_vs_hash = blake3::hash(&sfb_pass1_vs).to_hex();
-    let sfb_pass1_fs_hash = blake3::hash(&sfb_pass1_fs).to_hex();
+    let sfb_pass1_wgsl = rune_core::blake3::hash(rune::render::scroll_fade_blur_pass1_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let sfb_pass1_vs_hash = rune_core::blake3::hash(&sfb_pass1_vs).to_hex();
+    let sfb_pass1_fs_hash = rune_core::blake3::hash(&sfb_pass1_fs).to_hex();
     let sfb_pass1_abi = rune::render::scroll_fade_blur_pass1_abi_hash();
     println!("scroll_fade_blur_pass1.vs.dxbc {} bytes, scroll_fade_blur_pass1.fs.dxbc {} bytes, WGSL {sfb_pass1_wgsl}, ABI {sfb_pass1_abi:#018x}", sfb_pass1_vs.len(), sfb_pass1_fs.len());
 
@@ -374,9 +374,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_composite.vs.dxbc"), &sfb_comp_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/scroll_fade_blur_composite.fs.dxbc"), &sfb_comp_fs).unwrap();
-    let sfb_comp_wgsl = blake3::hash(rune::render::scroll_fade_blur_composite_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
-    let sfb_comp_vs_hash = blake3::hash(&sfb_comp_vs).to_hex();
-    let sfb_comp_fs_hash = blake3::hash(&sfb_comp_fs).to_hex();
+    let sfb_comp_wgsl = rune_core::blake3::hash(rune::render::scroll_fade_blur_composite_wgsl().replace("\r\n", "\n").as_bytes()).to_hex();
+    let sfb_comp_vs_hash = rune_core::blake3::hash(&sfb_comp_vs).to_hex();
+    let sfb_comp_fs_hash = rune_core::blake3::hash(&sfb_comp_fs).to_hex();
     let sfb_comp_abi = rune::render::scroll_fade_blur_composite_abi_hash();
     println!("scroll_fade_blur_composite.vs.dxbc {} bytes, scroll_fade_blur_composite.fs.dxbc {} bytes, WGSL {sfb_comp_wgsl}, ABI {sfb_comp_abi:#018x}", sfb_comp_vs.len(), sfb_comp_fs.len());
 
@@ -392,9 +392,9 @@ fn main() {
         );
         std::fs::write(format!("{dxbc_dir}/{stem}.vs.dxbc"), &vs_blob).unwrap();
         std::fs::write(format!("{dxbc_dir}/{stem}.fs.dxbc"), &fs_blob).unwrap();
-        let wgsl_h = blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex();
-        let vs_h = blake3::hash(&vs_blob).to_hex();
-        let fs_h = blake3::hash(&fs_blob).to_hex();
+        let wgsl_h = rune_core::blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex();
+        let vs_h = rune_core::blake3::hash(&vs_blob).to_hex();
+        let fs_h = rune_core::blake3::hash(&fs_blob).to_hex();
         println!(
             "{stem}.vs.dxbc {} bytes, {stem}.fs.dxbc {} bytes, WGSL {wgsl_h}, ABI {abi_hash:#018x}",
             vs_blob.len(),
@@ -437,13 +437,13 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.vs.dxbc"), &lcd_atlas_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.fs.dxbc"), &lcd_atlas_fs).unwrap();
-    let glyph_lcd_atlas_wgsl = blake3::hash(
+    let glyph_lcd_atlas_wgsl = rune_core::blake3::hash(
         format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_lcd_atlas.wgsl"))
             .as_bytes(),
     )
     .to_hex();
-    let glyph_lcd_atlas_vs = blake3::hash(&lcd_atlas_vs).to_hex();
-    let glyph_lcd_atlas_fs = blake3::hash(&lcd_atlas_fs).to_hex();
+    let glyph_lcd_atlas_vs = rune_core::blake3::hash(&lcd_atlas_vs).to_hex();
+    let glyph_lcd_atlas_fs = rune_core::blake3::hash(&lcd_atlas_fs).to_hex();
     println!("glyph_lcd_atlas.vs.dxbc {} bytes, glyph_lcd_atlas.fs.dxbc {} bytes, WGSL {glyph_lcd_atlas_wgsl}, ABI {abi:#018x}", lcd_atlas_vs.len(), lcd_atlas_fs.len());
 
 
@@ -459,9 +459,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/blur_atlas.vs.dxbc"), &blur_atlas_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/blur_atlas.fs.dxbc"), &blur_atlas_fs).unwrap();
-    let blur_atlas_wgsl = blake3::hash(read("blur_atlas.wgsl").as_bytes()).to_hex();
-    let blur_atlas_vs_hash = blake3::hash(&blur_atlas_vs).to_hex();
-    let blur_atlas_fs_hash = blake3::hash(&blur_atlas_fs).to_hex();
+    let blur_atlas_wgsl = rune_core::blake3::hash(read("blur_atlas.wgsl").as_bytes()).to_hex();
+    let blur_atlas_vs_hash = rune_core::blake3::hash(&blur_atlas_vs).to_hex();
+    let blur_atlas_fs_hash = rune_core::blake3::hash(&blur_atlas_fs).to_hex();
     let blur_atlas_abi = rune::render::blur_atlas_abi_hash();
     println!("blur_atlas.vs.dxbc {} bytes, blur_atlas.fs.dxbc {} bytes, WGSL {blur_atlas_wgsl}, ABI {blur_atlas_abi:#018x}", blur_atlas_vs.len(), blur_atlas_fs.len());
 
@@ -471,9 +471,9 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.vs.dxbc"), &blur_atlas_comp_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/blur_atlas_composite.fs.dxbc"), &blur_atlas_comp_fs).unwrap();
-    let blur_atlas_comp_wgsl = blake3::hash(format!("{clip_src}\n{}", read("blur_atlas_composite.wgsl")).as_bytes()).to_hex();
-    let blur_atlas_comp_vs_hash = blake3::hash(&blur_atlas_comp_vs).to_hex();
-    let blur_atlas_comp_fs_hash = blake3::hash(&blur_atlas_comp_fs).to_hex();
+    let blur_atlas_comp_wgsl = rune_core::blake3::hash(format!("{clip_src}\n{}", read("blur_atlas_composite.wgsl")).as_bytes()).to_hex();
+    let blur_atlas_comp_vs_hash = rune_core::blake3::hash(&blur_atlas_comp_vs).to_hex();
+    let blur_atlas_comp_fs_hash = rune_core::blake3::hash(&blur_atlas_comp_fs).to_hex();
     println!("blur_atlas_composite.vs.dxbc {} bytes, blur_atlas_composite.fs.dxbc {} bytes, WGSL {blur_atlas_comp_wgsl}, ABI {abi:#018x}", blur_atlas_comp_vs.len(), blur_atlas_comp_fs.len());
     drop(logged);
 
@@ -486,7 +486,7 @@ fn main() {
     std::fs::create_dir_all(format!("{media}/shaders/dxbc")).unwrap();
     std::fs::write(format!("{media}/shaders/dxbc/video.vs.dxbc"), &video_vs).unwrap();
     std::fs::write(format!("{media}/shaders/dxbc/video.fs.dxbc"), &video_fs).unwrap();
-    let video_wgsl = blake3::hash(std::fs::read_to_string(format!("{media}/src/native_surface/video.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
+    let video_wgsl = rune_core::blake3::hash(std::fs::read_to_string(format!("{media}/src/native_surface/video.wgsl")).unwrap().replace("\r\n", "\n").as_bytes()).to_hex();
     std::fs::write(format!("{media}/src/native_surface/dxbc_hash.rs"), format!(
         "// Written by `cargo run -p rune --example regen_dxbc` on Windows.\n\
          pub(super) const VIDEO_DXBC_WGSL_BLAKE3: &str = \"{video_wgsl}\";\n")).unwrap();

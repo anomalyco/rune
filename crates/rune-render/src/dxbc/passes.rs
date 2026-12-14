@@ -101,7 +101,7 @@ fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     // Copy the source only when it has a `\r` to normalize; LF-only WGSL hashes as it is.
     let lf: std::borrow::Cow<'_, str> =
         if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    let now = blake3::hash(lf.as_bytes()).to_hex();
+    let now = rune_core::blake3::hash(lf.as_bytes()).to_hex();
     if now.as_str() == recorded {
         return true;
     }
@@ -216,13 +216,13 @@ pub fn glyph_compact_fresh_for(
     }
     let lf: std::borrow::Cow<'_, str> =
         if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
-    blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
-        && blake3::hash(vs).to_hex().as_str() == recorded_vs
-        && blake3::hash(fs).to_hex().as_str() == recorded_fs
+    rune_core::blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
+        && rune_core::blake3::hash(vs).to_hex().as_str() == recorded_vs
+        && rune_core::blake3::hash(fs).to_hex().as_str() == recorded_fs
 }
 
 fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
-    let now = blake3::hash(blob).to_hex();
+    let now = rune_core::blake3::hash(blob).to_hex();
     if now.as_str() == recorded {
         return true;
     }

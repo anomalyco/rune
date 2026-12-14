@@ -27,14 +27,14 @@ fn nz(n: u32) -> NonZeroU32 {
 }
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut desc = InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(desc);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(adapter: &wgpu::Adapter, required_features: Features) -> (wgpu::Device, wgpu::Queue) {
@@ -43,7 +43,7 @@ fn device_with(adapter: &wgpu::Adapter, required_features: Features) -> (wgpu::D
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
 }
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -761,13 +761,13 @@ fn lazy_init_and_foreign_owner_retention_work_for_texture_binding_arrays() {
 fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking() {
     let native = native_adapter();
     // 1. Without TEXTURE_BINDING_ARRAY enabled, count: Some(64) reports Validation (never panics!).
-    let (plain_dev, _plain_q) = pollster::block_on(native.request_device(&DeviceDescriptor::default())).unwrap();
+    let (plain_dev, _plain_q) = rune_core::task::block_on(native.request_device(&DeviceDescriptor::default())).unwrap();
     let scope = plain_dev.push_error_scope(ErrorFilter::Validation);
     let bad_bgl = plain_dev.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("unrequested"),
         entries: &[tex_entry(0, ShaderStages::FRAGMENT, true, Some(64))],
     });
-    let err = pollster::block_on(scope.pop()).expect("missing feature must report Validation");
+    let err = rune_core::task::block_on(scope.pop()).expect("missing feature must report Validation");
     assert!(err.to_string().contains("TEXTURE_BINDING_ARRAY"), "{err}");
     // Downstream pipeline layout / bind group propagate invalid silently.
     let scope = plain_dev.push_error_scope(ErrorFilter::Validation);
@@ -777,14 +777,14 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
     let _bad_bg = plain_dev.create_bind_group(&BindGroupDescriptor {
         label: None, layout: &bad_bgl, entries: &[],
     });
-    assert!(pollster::block_on(scope.pop()).is_none());
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
 
     if !native.features().contains(Features::TEXTURE_BINDING_ARRAY) {
         return;
     }
 
     // 2. Device with ONLY TEXTURE_BINDING_ARRAY (no PARTIALLY_BOUND, no NON_UNIFORM_INDEXING).
-    let (dev, queue) = pollster::block_on(native.request_device(&DeviceDescriptor {
+    let (dev, queue) = rune_core::task::block_on(native.request_device(&DeviceDescriptor {
         required_features: Features::TEXTURE_BINDING_ARRAY,
         required_limits: Limits {
             max_binding_array_elements_per_shader_stage: 4,
@@ -801,7 +801,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
     // Limit exceeded -> Validation.
     let s = dev.push_error_scope(ErrorFilter::Validation);
     drop(dev.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0, ShaderStages::FRAGMENT, true, Some(5))] }));
-    assert!(matches!(pollster::block_on(s.pop()), Some(Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s.pop()), Some(Error::Validation { .. })));
 
     let bgl4 = dev.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0, ShaderStages::FRAGMENT, true, Some(4))] });
     // Partial length without PARTIALLY_BOUND_BINDING_ARRAY, zero-length, and scalar->array -> Validation.
@@ -812,7 +812,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
     ] {
         let s = dev.push_error_scope(ErrorFilter::Validation);
         drop(dev.create_bind_group(&BindGroupDescriptor { label: None, layout: &bgl4, entries: &[BindGroupEntry { binding: 0, resource: bad_res }] }));
-        assert!(matches!(pollster::block_on(s.pop()), Some(Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s.pop()), Some(Error::Validation { .. })));
     }
     // Cross-device sampler (without supportArgumentBuffers) -> Validation.
     let sbgl = dev.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -827,7 +827,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
         label: None, layout: &sbgl,
         entries: &[BindGroupEntry { binding: 0, resource: BindingResource::SamplerArray(&[&plain_sampler]) }],
     }));
-    assert!(matches!(pollster::block_on(s.pop()), Some(Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s.pop()), Some(Error::Validation { .. })));
 
     // Non-uniform indexing without SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
     // routes strictly to Validation (not Internal).
@@ -846,8 +846,8 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
         multiview_mask: None, cache: None,
     });
-    assert!(matches!(pollster::block_on(validation.pop()), Some(Error::Validation { .. })));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    assert!(matches!(rune_core::task::block_on(validation.pop()), Some(Error::Validation { .. })));
+    assert!(rune_core::task::block_on(internal.pop()).is_none());
 
     // Unbounded binding_array cannot auto-derive pipeline layout -> Validation.
     let unbounded = dev.create_shader_module(ShaderModuleDescriptor {
@@ -861,7 +861,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
         label: None, layout: None, module: &unbounded, entry_point: Some("main"),
         compilation_options: Default::default(), cache: None,
     });
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("unbounded")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("unbounded")));
 
     // Argument-buffer allocation OOM fault injection -> ErrorFilter::OutOfMemory without device loss.
     let sh = dev.as_custom::<MetalDevice>().unwrap().shared.clone();
@@ -872,7 +872,7 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
         layout: &bgl4,
         entries: &[BindGroupEntry { binding: 0, resource: BindingResource::TextureViewArray(&[&view, &view, &view, &view]) }],
     });
-    assert!(matches!(pollster::block_on(oom.pop()), Some(Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(Error::OutOfMemory { .. })));
     assert!(oom_bg.as_custom::<super::layout::BindGroup>().unwrap().raw.invalid);
 
     // Shader/layout binding-array mismatch routes strictly to Validation (not Internal).
@@ -895,8 +895,8 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
         label: None, layout: Some(&scalar_pl), module: &arr_cs, entry_point: Some("main"),
         compilation_options: Default::default(), cache: None,
     });
-    assert!(matches!(pollster::block_on(validation.pop()), Some(Error::Validation { .. })));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    assert!(matches!(rune_core::task::block_on(validation.pop()), Some(Error::Validation { .. })));
+    assert!(rune_core::task::block_on(internal.pop()).is_none());
 
     // Dynamic offset on buffer binding array -> Validation.
     if native.features().contains(Features::BUFFER_BINDING_ARRAY) {
@@ -912,6 +912,6 @@ fn binding_array_validation_and_oom_report_into_error_scopes_without_panicking()
                 count: Some(nz(2)),
             }],
         });
-        assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("dynamic offsets")));
+        assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("dynamic offsets")));
     }
 }

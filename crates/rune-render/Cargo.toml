@@ -33,7 +33,6 @@ webgl = ["wgpu/webgl"]
 wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback"]
 
 [dependencies]
-blake3 = { workspace = true }
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 rune-core = { workspace = true }
@@ -46,10 +45,9 @@ rune-present = { workspace = true }
 rune-staging = { workspace = true }
 rune-text = { workspace = true }
 rustc-hash = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["console"] }

@@ -515,7 +515,7 @@ fn corrupt_dynamic_dxc_falls_back_to_fxc_and_initializes_dx12() {
     assert!(list[0].4.contains(DXC_DLL), "got: {}", list[0].4);
     assert!(list[0].4.contains("d3dcompiler_47.dll"), "got: {}", list[0].4);
 
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+    let adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
     assert!(
         !adapters.is_empty(),
         "DX12 instance recovered from corrupt dxcompiler.dll must enumerate adapters (at least WARP)",

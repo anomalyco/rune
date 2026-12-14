@@ -43,7 +43,7 @@ thread_local! {
 }
 
 fn sfnt_digest(sfnt: &[u8]) -> (usize, [u8; 32]) {
-    (sfnt.len(), *blake3::hash(sfnt).as_bytes())
+    (sfnt.len(), *rune_core::blake3::hash(sfnt).as_bytes())
 }
 
 /// Starts a fresh per-startup eager-font registration batch, discarding any leftover entries from
