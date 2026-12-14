@@ -182,10 +182,14 @@ fn gpu_fills_reconstructed_matches_retained_at_nonzero_shelf_coords_and_settled_
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn settled_windfoil_gpu_masks_report_unavailable_after_switching_smoothing_mode() {
+fn settled_windfoil_gpu_masks_preserve_original_apple_pipeline_and_flag_mixed_pipelines() {
+    use crate::ApplePipeline;
+
     let mut ts = TextSystem::default();
     let _ = ts.set_respect_user_font_smoothing(false);
     ts.set_font_smoothing(FontSmoothing::Windfoil);
+    // Render Windfoil with CoreGraphics y-autohinting explicitly disabled (`hint: false`).
+    ts.set_apple_pipeline(ApplePipeline { hint: false, ..ApplePipeline::SMOOTHED });
     ts.atlas.outlines.set_support(outline::Support::Drawn);
 
     let style = TextStyle::new(14.0, 400.0);
@@ -196,11 +200,11 @@ fn settled_windfoil_gpu_masks_report_unavailable_after_switching_smoothing_mode(
 
     let (retained, retained_unavail) = ts.atlas.gpu_fills_with_unavailable();
     assert_eq!(retained_unavail, 0);
-    let windfoil_count = retained.len();
-    assert!(windfoil_count > 0);
+    let settled_count = retained.len();
+    assert!(settled_count > 0);
     let retained_map = to_mask_map(retained);
 
-    // Promote Windfoil entries to settled `Residency::GpuMask`.
+    // Promote `hint: false` Windfoil entries to settled `Residency::GpuMask`.
     ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
     ts.atlas.set_backing(crate::AtlasBacking::Gpu);
@@ -219,21 +223,40 @@ fn settled_windfoil_gpu_masks_report_unavailable_after_switching_smoothing_mode(
     assert_eq!(ts.atlas.outlines.rows(), 0);
     assert!(ts.atlas.has_gpu_masks());
 
-    // While still in `FontSmoothing::Windfoil`, reconstruction matches bit-for-bit.
-    let (same_mode, same_unavail) = ts.gpu_fills_reconstructed();
-    assert_eq!(same_unavail, 0);
-    assert_eq!(to_mask_map(same_mode), retained_map);
-
-    // Switching to `FontSmoothing::WindfoilChromium` changes `self.apple` to `UNSMOOTHED`:
-    // settled `Windfoil` `GpuMask`s must report `unavailable` rather than reconstructing with
-    // mismatched CoreGraphics dilation, and switching back restores exact reconstruction.
+    // 1. Switching to `WindfoilChromium` (changes `self.apple` to `UNSMOOTHED`) AND restoring
+    //    default `Windfoil` (`hint: true`) both still reconstruct the settled `hint: false` masks
+    //    bit-for-bit using the exact original pipeline recorded on `Atlas`.
     ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
-    let (switched, switched_unavail) = ts.gpu_fills_reconstructed();
-    assert!(switched.is_empty());
-    assert_eq!(switched_unavail, windfoil_count);
+    let (chromium_mode, chromium_unavail) = ts.gpu_fills_reconstructed();
+    assert_eq!(chromium_unavail, 0);
+    assert_eq!(to_mask_map(chromium_mode), retained_map);
 
     ts.set_font_smoothing(FontSmoothing::Windfoil);
-    let (restored, restored_unavail) = ts.gpu_fills_reconstructed();
+    assert!(ts.apple_pipeline().hint, "default Windfoil restores hint=true");
+    let (restored_default, restored_unavail) = ts.gpu_fills_reconstructed();
     assert_eq!(restored_unavail, 0);
-    assert_eq!(to_mask_map(restored), retained_map);
+    assert_eq!(
+        to_mask_map(restored_default),
+        retained_map,
+        "settled hint=false GpuMasks must reconstruct with original hint=false after default Windfoil is restored",
+    );
+
+    // 2. Rasterizing new Windfoil masks under the restored `hint: true` pipeline alongside the
+    //    settled `hint: false` `GpuMask`s marks the atlas mixed: settled `GpuMask`s report
+    //    `unavailable` rather than fabricating false drift, while the new `Residency::Filled`
+    //    masks still reconstruct cleanly from their own `Fill` records.
+    let style_new = TextStyle::new(15.0, 400.0);
+    let layout_new = ts.layout_rich("XYZ", &[], style_new, 1.0, None);
+    quads.clear();
+    ts.glyphs_for_layout(&layout_new, 1.0, [0.0, 0.0], true, &mut quads);
+    assert!(!ts.atlas.take_fills().is_empty());
+    let (mixed_fills, mixed_unavail) = ts.gpu_fills_reconstructed();
+    assert_eq!(
+        mixed_unavail, settled_count,
+        "conflicting CG pipelines must mark settled GpuMasks unavailable instead of fabricating drift",
+    );
+    assert!(
+        !mixed_fills.is_empty(),
+        "newly filled Residency::Filled masks must still reconstruct cleanly from Fill records",
+    );
 }

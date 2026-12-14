@@ -228,7 +228,11 @@ impl TextSystem {
         if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
             // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
-            return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
+            let reserved = self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill);
+            if reserved.is_some() && gpu_mask_needs_cg_hint(key.apple()) {
+                self.atlas.note_cg_hint_pipeline(self.apple.pipeline());
+            }
+            return Some(match reserved {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
@@ -291,20 +295,18 @@ impl TextSystem {
     }
 
     pub(crate) fn reconstruct_gpu_mask_at(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
-        let smoothing = smoothing_from_key_tag(key.apple())?;
-        if gpu_mask_needs_cg_hint(key.apple())
-            && (smoothing != self.smoothing
-                || self.apple.pipeline() != smoothing.pipeline_with_user_smoothing(true))
-        {
-            return None;
-        }
+        let cg_pipeline = if gpu_mask_needs_cg_hint(key.apple()) {
+            Some(self.atlas.cg_hint_pipeline()?)
+        } else {
+            None
+        };
         let blob = self.mask_font_blob(key.font)?;
         let coords: &[i16] = self
             .outline_coords
             .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
         let mut scratch = GpuMaskScratch::unbounded();
-        reconstruct_gpu_mask_inner(&mut scratch, key, at, u32::from(g.w), u32::from(g.h), g.lcd, blob.as_ref(), coords, CgHintSource::Live(&self.apple))
+        reconstruct_gpu_mask_inner(&mut scratch, key, at, u32::from(g.w), u32::from(g.h), g.lcd, blob.as_ref(), coords, CgHintSource::Live(&self.apple, cg_pipeline))
             .then_some(scratch.bytes)
     }
 
@@ -442,7 +444,7 @@ pub(crate) fn gpu_mask_needs_cg_hint(tag: u8) -> bool {
 }
 
 enum CgHintSource<'a> {
-    Live(&'a super::macos::smoothing::Smoothing),
+    Live(&'a super::macos::smoothing::Smoothing, Option<ApplePipeline>),
     OffThread(Option<ApplePipeline>),
 }
 
@@ -541,9 +543,10 @@ fn reconstruct_gpu_mask_inner(
         None
     } else {
         match cg_hint {
-            CgHintSource::Live(apple) => apple
-                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
+            CgHintSource::Live(apple, Some(pipeline)) => apple
+                .hint_readonly(pipeline, &font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
                 .map(|t| t.values),
+            CgHintSource::Live(_, None) | CgHintSource::OffThread(None) => None,
             CgHintSource::OffThread(Some(pipeline)) => {
                 let ppem_f64 = f64::from(ppem);
                 if pipeline.hint && super::macos::smoothing::hint_eligible(ppem_f64) {
@@ -563,7 +566,6 @@ fn reconstruct_gpu_mask_inner(
                     None
                 }
             }
-            CgHintSource::OffThread(None) => None,
         }
     };
     let okey = outline::Key {
