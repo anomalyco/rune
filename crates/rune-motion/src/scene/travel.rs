@@ -32,7 +32,7 @@ impl Scene {
         offset: Vec2,
         anim: impl Into<LayoutAnim>,
     ) {
-        let Some(a) = self.slot(from) else { return };
+        let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         for k in 0..4 {
             let (off, anc, anc_to) = if k % 2 == 0 {
@@ -58,7 +58,7 @@ impl Scene {
         radius_scale: f32,
         anim: impl Into<LayoutAnim>,
     ) {
-        let Some(a) = self.slot(from) else { return };
+        let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         let mut travel = [D::c(1.0); 2];
         self.lanes_dual(a, prop::TRAVEL.id, &mut travel);
@@ -70,7 +70,7 @@ impl Scene {
     }
 
     fn finish_match(&mut self, from: NodeId, to: NodeId, start: [f32; 4], vel: [f32; 4], radius_scale: f32, anim: LayoutAnim) {
-        let (Some(a), Some(b)) = (self.slot(from), self.slot(to)) else { return };
+        let (Some(a), Some(b)) = (self.active_or_promote(from), self.active_or_promote(to)) else { return };
         if self.store.reduced_motion() && !anim.is_instant() {
             self.remove(from);
             let mut entrance = self.enter_anim(b);
@@ -130,7 +130,7 @@ impl Scene {
     /// its own layout: [`match_geometry`](Self::match_geometry) from a place no node was.
     /// Under Reduce Motion it keeps its own entrance.
     pub fn launch(&mut self, id: NodeId, start: Rect, anim: impl Into<LayoutAnim>) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(i) = self.active_or_promote(id) else { return };
         if self.store.reduced_motion() { return; }
         let anim = anim.into();
         let acts = self.phase_step(i, PhaseEvent::Appear);

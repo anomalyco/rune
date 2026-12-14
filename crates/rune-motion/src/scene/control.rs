@@ -64,7 +64,11 @@ impl Scene {
 
     /// Records every frame as motion-lint JSONL.
     pub fn set_trace(&mut self, trace: Option<MotionTrace>) {
+        let enabling = trace.is_some();
         self.trace = trace;
+        if enabling && self.resting.live_len() > 0 {
+            self.materialize_all_resting();
+        }
         self.mark_all_dirty();
     }
     pub fn tracing(&self) -> bool { self.trace.is_some() }
@@ -72,14 +76,14 @@ impl Scene {
     /// Updates metadata even if the node's geometry has not changed.
     pub fn trace_name(&mut self, id: NodeId, name: Option<&'static str>) {
         if self.trace.as_mut().is_some_and(|trace| trace.name(id, name))
-            && let Some(i) = self.slot(id)
+            && let Some(i) = self.active_or_promote(id)
         {
             self.mark_dirty(i);
         }
     }
     pub fn trace_namespace(&mut self, id: NodeId, namespace: Option<(&'static str, &'static str)>) {
         if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace))
-            && let Some(i) = self.slot(id)
+            && let Some(i) = self.active_or_promote(id)
         {
             self.mark_dirty(i);
         }

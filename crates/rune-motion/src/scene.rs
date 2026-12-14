@@ -19,6 +19,7 @@ mod layout;
 mod phase;
 mod presence;
 mod props;
+mod resting;
 mod sparse;
 mod storage;
 mod trailing;
@@ -28,6 +29,7 @@ mod tree;
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
 use sparse::{FLAG_ALIVE, is_default_anchor};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
@@ -392,6 +394,8 @@ pub struct Scene {
     presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Compact lazy resting-node tier for plain static `Mount::Initial` nodes.
+    resting: RestingStore,
     /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
     /// `reenter`, finished exit removal) so callers can detect external mutations.
     mutation_gen: u64,
@@ -445,6 +449,7 @@ impl Scene {
             transition_opacity_motion: FxMap::default(),
             presence_opacity_tracks: FxMap::default(),
             keep: false,
+            resting: RestingStore::new(),
             mutation_gen: 0,
         }
     }

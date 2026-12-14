@@ -84,8 +84,8 @@ pub(in crate::runtime::commit) fn push_parent_slot_if_needed(
 }
 
 /// Fast-path mount of a brand-new resting node in `apply`, clearing any stale transition-motion
-/// override, resolving its parent slot from `parent_slots`, inserting via
-/// `Scene::insert_resting_child`, and recording its slot if its next preorder sibling is a child.
+/// override, resolving its parent slot from `parent_slots`, inserting lazily via
+/// `Scene::insert_lazy_resting`, and recording its slot if its next preorder sibling is a child.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::commit) fn mount_resting_child(
@@ -106,7 +106,7 @@ pub(in crate::runtime::commit) fn mount_resting_child(
     let pslot = resolve_parent_slot(parent_slots, nodes, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
     let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
-    let slot = scene.insert_resting_child(
+    let slot = scene.insert_lazy_resting(
         id,
         parent_id,
         pslot,

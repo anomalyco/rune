@@ -34,7 +34,20 @@ impl Scene {
     /// [`set_frame`](Self::set_frame) for a node drawn `drawn[0]` away from its scene rect,
     /// moving `drawn[1]` faster: a screen path starts there, at that speed.
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
-        let Some(i) = self.slot(id) else { return };
+        let i = match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => i,
+            Some(SlotRef::Resting(r)) => {
+                if self.resting.nodes[r].frame == frame {
+                    return;
+                }
+                if anim == LayoutAnim::INSTANT {
+                    self.update_resting_frame_instant(r, frame);
+                    return;
+                }
+                self.promote_resting(r)
+            }
+            None => return,
+        };
         let old = self.nodes[i].frame;
         if old == frame && !self.nodes[i].has_path() && self.node_track(i, prop::FRAME.id).is_none() {
             return;
