@@ -355,6 +355,118 @@ impl RuntimeCore {
         }
         Some(out)
     }
+
+    /// Window point `(x, y)` in field-local logical points from node `i`'s top-left, matching
+    /// [`crate::el::TextGeometryLine`] coordinates.
+    pub(super) fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
+        let n = self.tree.nodes.get(i)?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (n.target, x, y) };
+        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
+    }
+}
+
+/// Hit-tests field-local logical point `(gx, gy)` against app-supplied
+/// [`crate::el::TextGeometryLine`]s, returning `(display_byte, affinity, before_cluster_byte)`.
+pub(super) fn geometry_hit(
+    lines: &[crate::el::TextGeometryLine],
+    content: &str,
+    gx: f32,
+    gy: f32,
+) -> Option<(usize, parley::Affinity, Option<usize>)> {
+    if lines.is_empty() || !gx.is_finite() || !gy.is_finite() {
+        return None;
+    }
+    let mut best_line: Option<&crate::el::TextGeometryLine> = None;
+    let mut best_dy = f32::INFINITY;
+    for l in lines {
+        if !l.rect[1].is_finite() || !l.rect[3].is_finite() {
+            continue;
+        }
+        let top = l.rect[1];
+        let bot = top + l.rect[3].max(0.0);
+        let dy = if gy < top { top - gy } else if gy > bot { gy - bot } else { 0.0 };
+        if dy < best_dy {
+            best_dy = dy;
+            best_line = Some(l);
+        }
+    }
+    let line = best_line?;
+    if line.range.start > line.range.end
+        || line.range.end > content.len()
+        || !content.is_char_boundary(line.range.start)
+        || !content.is_char_boundary(line.range.end)
+        || line.carets.is_empty()
+    {
+        return None;
+    }
+    let slice = &content[line.range.clone()];
+    let mut stops = Vec::with_capacity(line.carets.len().min(slice.len().saturating_add(1)));
+    for (rel, _) in slice.char_indices() {
+        stops.push(line.range.start + rel);
+    }
+    stops.push(line.range.end);
+    let n = stops.len().min(line.carets.len());
+    if n == 0 {
+        return None;
+    }
+    let mut best_k = 0usize;
+    let mut best_dx = f32::INFINITY;
+    for (k, &cx) in line.carets[..n].iter().enumerate() {
+        if !cx.is_finite() {
+            continue;
+        }
+        let dx = (cx - gx).abs();
+        if dx < best_dx {
+            best_dx = dx;
+            best_k = k;
+        }
+    }
+    if !best_dx.is_finite() {
+        return None;
+    }
+    let before = if n >= 2 {
+        let mut cell = best_k.min(n - 2);
+        for (k, w) in line.carets[..n].windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if a.is_finite() && b.is_finite() && gx >= a.min(b) && gx <= a.max(b) {
+                cell = k;
+                break;
+            }
+        }
+        Some(stops[cell])
+    } else {
+        None
+    };
+    let side = if best_k + 1 == n && line.range.end < content.len() && !slice.ends_with('\n') {
+        parley::Affinity::Upstream
+    } else {
+        parley::Affinity::Downstream
+    };
+    Some((stops[best_k], side, before))
+}
+
+/// Resolves an input pointer hit, preferring explicit `El::text_geometry` over `TextLayout`.
+pub(super) fn resolve_input_hit(
+    e: &crate::edit::TextEdit,
+    geom: Option<(&[crate::el::TextGeometryLine], [f32; 2])>,
+    layout_pt: Option<(&crate::text::TextLayout, [f32; 2])>,
+    s: f32,
+    single: bool,
+) -> Option<super::click::Hit> {
+    if let Some((lines, [gx, gy])) = geom {
+        let content: std::borrow::Cow<'_, str> = if e.is_direct_display() {
+            std::borrow::Cow::Borrowed(e.text.as_str())
+        } else {
+            std::borrow::Cow::Owned(e.display().0)
+        };
+        if let Some((index, side, before)) = geometry_hit(lines, &content, gx, gy) {
+            return Some(super::click::Hit::from_display(e, index, side, before));
+        }
+    }
+    let (l, [tx, ty]) = layout_pt?;
+    Some(super::click::hit(e, l.view(), tx, ty, s, single))
 }
 
 #[cfg(test)]

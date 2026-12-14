@@ -117,26 +117,32 @@ impl InputClick {
     }
 }
 
+impl Hit {
+    pub(super) fn from_display(e: &crate::edit::TextEdit, index: usize, side: parley::Affinity, before: Option<usize>) -> Self {
+        let display_cluster = before.unwrap_or(index);
+        let (caret, cluster) = if e.is_secure() {
+            let caret = e.model_index_nearest(index);
+            (caret, before.map_or(caret, |b| e.model_index_nearest(b)))
+        } else {
+            let clamp = |idx: usize| e.text.floor_char_boundary(idx.min(e.text.len()));
+            if e.preedit().is_some() {
+                let map = e.display_map_cow();
+                let caret = clamp(map.display_to_model_nearest(index));
+                (caret, before.map_or(caret, |b| clamp(map.display_to_model_nearest(b))))
+            } else {
+                let caret = clamp(e.model_index_nearest(index));
+                (caret, before.map_or(caret, |b| clamp(e.model_index_nearest(b))))
+            }
+        };
+        Self { caret, side, cluster, display_cluster }
+    }
+}
+
 pub(in crate::runtime) fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32, y: f32, s: f32, single: bool) -> Hit {
     let h = (l.height() - 1e-3).max(0.0);
     let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
     let at = l.hit(x * s, ys);
-    let display_cluster = at.before.unwrap_or(at.index);
-    let (caret, cluster) = if e.is_secure() {
-        let caret = e.model_index_nearest(at.index);
-        (caret, at.before.map_or(caret, |b| e.model_index_nearest(b)))
-    } else {
-        let clamp = |idx: usize| e.text.floor_char_boundary(idx.min(e.text.len()));
-        if e.preedit().is_some() {
-            let map = e.display_map_cow();
-            let caret = clamp(map.display_to_model_nearest(at.index));
-            (caret, at.before.map_or(caret, |b| clamp(map.display_to_model_nearest(b))))
-        } else {
-            let caret = clamp(e.model_index_nearest(at.index));
-            (caret, at.before.map_or(caret, |b| clamp(e.model_index_nearest(b))))
-        }
-    };
-    Hit { caret, side: at.side, cluster, display_cluster }
+    Hit::from_display(e, at.index, at.side, at.before)
 }
 
 pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit) -> (usize, usize) {
@@ -440,17 +446,16 @@ impl RuntimeCore {
 
     /// Whether dragging from `from` to `to` in text field `i` selects a non-empty range.
     pub(in crate::runtime) fn input_drag_selects(&self, i: usize, from: (f32, f32), to: (f32, f32)) -> bool {
-        if from == to {
-            return false;
-        }
+        if from == to { return false; }
         let n = &self.tree.nodes[i];
-        let (Some(inp), Some(laid)) = (n.input.as_deref(), n.text_layout()) else { return false };
-        let (Some([x0, y0]), Some([x1, y1])) = (self.input_text_point(i, from.0, from.1), self.input_text_point(i, to.0, to.1)) else { return false };
-        let flow = laid.view();
-        let s = self.env.scale;
-        let a = unit_at(&inp.edit, hit(&inp.edit, flow, x0, y0, s, inp.single_line), Unit::Char);
-        let b = unit_at(&inp.edit, hit(&inp.edit, flow, x1, y1, s, inp.single_line), Unit::Char);
-        a != b
+        let Some(inp) = n.input.as_deref() else { return false };
+        let g = inp.geometry.as_deref();
+        let hit_at = |(x, y): (f32, f32)| super::field_lines::resolve_input_hit(
+            &inp.edit, g.zip(self.input_geometry_point(i, x, y)),
+            n.text_layout().zip(self.input_text_point(i, x, y)), self.env.scale, inp.single_line,
+        );
+        let (Some(ha), Some(hb)) = (hit_at(from), hit_at(to)) else { return false };
+        unit_at(&inp.edit, ha, Unit::Char) != unit_at(&inp.edit, hb, Unit::Char)
     }
 
     /// Whether text field node `i` shows `Cursor::Pointer` at window point `(x, y)` (over an
@@ -583,21 +588,20 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (offset, glyph_offset) = if n.is_secure() || !x.is_finite() || !y.is_finite() {
             (None, None)
-        } else if let (Some(inp), Some(laid), Some([tx, ty])) = (
-            n.input.as_deref(),
-            n.text_layout(),
-            self.input_text_point(i, x, y),
-        ) {
-            let flow = laid.view();
-            let s = self.env.scale;
-            let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
-            let glyph = n
-                .text()
-                .and_then(|spec| super::additive::input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
-            (Some(h.caret), glyph)
-        } else {
-            (None, None)
-        };
+        } else if let Some(inp) = n.input.as_deref() {
+            let g = inp.geometry.as_deref();
+            let pt = self.input_text_point(i, x, y);
+            if let Some(h) = super::field_lines::resolve_input_hit(
+                &inp.edit, g.zip(self.input_geometry_point(i, x, y)), n.text_layout().zip(pt), self.env.scale, inp.single_line,
+            ) {
+                let glyph = if g.is_some() {
+                    Some(h.caret)
+                } else if let (Some(laid), Some([tx, ty]), Some(spec)) = (n.text_layout(), pt, n.text()) {
+                    super::additive::input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), laid.view(), h, tx, ty, self.env.scale)
+                } else { None };
+                (Some(h.caret), glyph)
+            } else { (None, None) }
+        } else { (None, None) };
         crate::InputPress::new(crate::PointerPress { x, y }, pointer, offset, glyph_offset, mods, clicks)
     }
 
@@ -670,6 +674,8 @@ impl RuntimeCore {
         };
         let single = self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line);
         let overrides = self.tree.nodes[i].input.as_deref().map(ViewEditOverrides::from_input).unwrap_or_default();
+        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geom_point = geometry.as_ref().and_then(|_| self.input_geometry_point(i, x, y));
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
@@ -717,8 +723,7 @@ impl RuntimeCore {
                     let before = e.carets();
                     {
                         let mut e = EditOverrideGuard::new(e, overrides);
-                        if let (Some(l), Some([tx, ty])) = (layout, point) {
-                            let h = hit(&e, l.view(), tx, ty, s, single);
+                        if let Some(h) = super::field_lines::resolve_input_hit(&e, geometry.as_deref().zip(geom_point), layout.as_ref().zip(point), s, single) {
                             drop_drag = super::additive::apply_down_selection(
                                 &mut self.edit.input_click,
                                 &mut e,
@@ -758,11 +763,10 @@ impl RuntimeCore {
                         self.edit.clear_input_click();
                         return false;
                     }
-                    let (Some(l), Some([tx, ty])) = (layout, point) else { return false };
                     let before = e.carets();
                     {
                         let mut e = EditOverrideGuard::new(e, overrides);
-                        let h = hit(&e, l.view(), tx, ty, s, single);
+                        let Some(h) = super::field_lines::resolve_input_hit(&e, geometry.as_deref().zip(geom_point), layout.as_ref().zip(point), s, single) else { return false };
                         super::additive::apply_drag_selection(&self.edit.input_click, &mut e, h, node_is_secure);
                     }
                     if e.carets() == before {
