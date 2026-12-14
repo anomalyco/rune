@@ -402,6 +402,7 @@ pub(super) fn rebind_capture_target(
     timeline: &Timeline,
     scale: f32,
     fps: f64,
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
     let new_gpu_sink = if state.gpu.as_ref().is_none_or(|g| g.gpu_sink.is_none()) {
@@ -536,6 +537,7 @@ pub(super) fn rebind_capture_target(
         win.app.rt_mut().scene.store_mut().audit_retargets(true);
         state.trace = Some(Box::new(tr));
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     if state.gate.is_none() && gate_out.is_some() {
         state.gate = Some(Box::new(win.app.new_gate(fps)));
     }

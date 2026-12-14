@@ -44,16 +44,20 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     pub(super) has_keyed_cycle: bool,
     /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
     /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     pub(super) has_inexact_rewind_cycle: bool,
     /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
     /// the last paint's indices, but a retained texture still holds the old revision's pixels.
     pub(super) shape_spliced: bool,
     pub(super) quiet_patched: Vec<u32>,
     pub(in crate::runtime) ambient_period: Option<f64>,
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(super) rewind_changed: Vec<usize>,
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
     pub(super) retained_conflict: bool,
@@ -321,6 +325,7 @@ impl Slot {
         }
     }
 
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -453,8 +458,8 @@ impl CyclePaint {
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
         shrink_vec(&mut self.quiet_patched, 16);
-        shrink_vec(&mut self.rewind_changed, 16);
-        shrink_vec(&mut self.rewind_deltas, 16);
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        { shrink_vec(&mut self.rewind_changed, 16); shrink_vec(&mut self.rewind_deltas, 16); }
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
@@ -493,8 +498,8 @@ impl CyclePaint {
         self.has_inexact_rewind_cycle = false;
         self.shape_spliced = false;
         self.quiet_patched.clear();
-        self.rewind_changed.clear();
-        self.rewind_deltas.clear();
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
         self.mixed = false;
         self.retained_conflict = false;
         self.retained_capture_counts = [0; 6];

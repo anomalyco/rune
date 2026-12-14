@@ -39,6 +39,7 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();

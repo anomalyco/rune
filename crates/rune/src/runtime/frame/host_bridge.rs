@@ -184,6 +184,7 @@ impl RuntimeCore {
         self.motion.take_launch_trace_events()
     }
 
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[inline]
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> {
         self.motion.rewind()
@@ -296,11 +297,13 @@ impl RuntimeCore {
         self.paint.materials()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     #[inline]
     pub(crate) fn icon_aprons(&self) -> &[[u32; 3]] {
         self.paint.icon_aprons()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     #[inline]
     pub(crate) fn enable_paint_rank(&mut self) {
         self.paint.enable_paint_rank();

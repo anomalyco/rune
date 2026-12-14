@@ -51,7 +51,7 @@ impl RuntimeCore {
             || !self.live_visible() || self.animating || self.waiting_work_for_loop_step(false).is_some() || self.tracing()
             || self.scene.store().running()
             || !self.motion.rewind_can_record_unchanged(self.viewport)
-            || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_inexact_rewind_cycle)
+            || (self.motion.rewind_recording() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
             || self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || self.loop_wake_due(d, wall))
             || self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall))
@@ -61,7 +61,7 @@ impl RuntimeCore {
         // A passive `El::shape_with_rev` bump splices in place as `loop_step` does, but `Rewind`
         // records a tick unchanged, so only an ordinary frame may move the tape.
         let shape_plan = if self.has_dirty_shape_for_mode() {
-            if self.motion.rewind().is_some() { return false; }
+            if self.motion.has_rewind() { return false; }
             match self.plan_loop_shape_splices() {
                 Ok(plan) => Some(plan),
                 Err(_) => return false,
@@ -92,6 +92,7 @@ impl RuntimeCore {
             // to `Damage::plan` via `held_instances`.
             self.paint.keep.cycles.bump_paint();
         }
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         self.record_cycle_rewind();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
@@ -177,6 +178,7 @@ impl RuntimeCore {
         }
     }
 
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn record_cycle_rewind(&mut self) {
         if self.motion.rewind().is_none_or(crate::rewind::Rewind::is_paused) {

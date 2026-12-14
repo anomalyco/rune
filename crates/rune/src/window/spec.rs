@@ -635,6 +635,7 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's own counters for native trace summaries, like `App::dev_stats`.
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         playground(playground: crate::Playground<S>);
     }
     #[inline]

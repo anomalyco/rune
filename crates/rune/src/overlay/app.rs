@@ -83,10 +83,13 @@ pub(super) trait OverlayApp {
     fn has_pending_callbacks(&self) -> bool;
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
 }
@@ -507,16 +510,19 @@ macro_rules! impl_overlay_app {
                 self.compositor.as_mut().and_then(|c| c.summary(device))
             }
 
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
             fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
                 crate::motion_gate::Sampler::new(&mut $($deref)? self.rt, hz)
             }
 
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
             fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
                 gate.before(&mut $($deref)? self.rt);
             }
 
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
             fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
                 gate.frame(&mut $($deref)? self.rt, awake);
