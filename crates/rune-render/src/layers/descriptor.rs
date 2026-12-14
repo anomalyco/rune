@@ -15,7 +15,7 @@
 
 mod slot;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
@@ -285,6 +285,41 @@ impl DescriptorCommit {
         }
     }
 
+    /// Tracks `encoder` in `counter` until submitted (`Renderer::submit*` /
+    /// `on_submitted_work_done`) or dropped unsubmitted so `Renderer::prepare` rotates GPU vertex
+    /// and style buffers whenever any drawn encoder is still held unsubmitted.
+    #[inline]
+    pub fn track_outstanding_encoder(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        counter: &Arc<AtomicUsize>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (encoder, counter);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let key = super::encode::EncoderKey::from_encoder(encoder);
+            let table = self
+                .tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+            let shared = {
+                let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+                if reg.try_park_outstanding(&key, counter) {
+                    None
+                } else {
+                    reg.park_raw_outstanding(key, counter)
+                }
+            };
+            if let Some(arc) = shared {
+                encoder.on_submitted_work_done(move || {
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).release();
+                });
+            }
+        }
+    }
+
     #[inline]
     pub fn take_pending(&self) -> Option<BatchGuard> {
         if !self.has_pending.load(Ordering::Acquire) {
@@ -464,11 +499,45 @@ enum EntryKind {
     Raw,
 }
 
+/// RAII guard incremented when `flush_uploads` records into an encoder and decremented once
+/// that encoder submits (`submit_tracked` / `submit` / `on_submitted_work_done`) or drops.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) struct OutstandingEncoderGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl OutstandingEncoderGuard {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter: Some(Arc::clone(counter)) }
+    }
+
+    #[inline]
+    pub(crate) fn release(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl Drop for OutstandingEncoderGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[cfg(any(not(target_arch = "wasm32"), test))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum ParkedGuard {
     Owned(BatchGuard),
     Shared(Weak<Mutex<BatchGuard>>),
+    Outstanding(OutstandingEncoderGuard),
+    SharedOutstanding(Weak<Mutex<OutstandingEncoderGuard>>),
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -482,14 +551,21 @@ impl ParkedGuard {
                     arc.lock().unwrap_or_else(|e| e.into_inner()).complete();
                 }
             }
+            Self::Outstanding(guard) => guard.release(),
+            Self::SharedOutstanding(weak) => {
+                if let Some(arc) = weak.upgrade() {
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).release();
+                }
+            }
         }
     }
 
     #[inline]
     fn is_live(&self) -> bool {
         match self {
-            Self::Owned(_) => true,
+            Self::Owned(_) | Self::Outstanding(_) => true,
             Self::Shared(weak) => weak.strong_count() > 0,
+            Self::SharedOutstanding(weak) => weak.strong_count() > 0,
         }
     }
 }
@@ -558,6 +634,51 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
             self.entries.push((key, EntryKind::Raw, vec![ParkedGuard::Shared(weak)]));
         }
         arc
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn try_park_outstanding(&mut self, key: &K, counter: &Arc<AtomicUsize>) -> bool {
+        if let Some((_, EntryKind::Tracked, guards)) =
+            self.entries.iter_mut().find(|(k, _, _)| k == key)
+        {
+            if !guards.iter().any(|g| {
+                matches!(g, ParkedGuard::Outstanding(_) | ParkedGuard::SharedOutstanding(_))
+            }) {
+                guards.push(ParkedGuard::Outstanding(OutstandingEncoderGuard::acquire(counter)));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn park_raw_outstanding(
+        &mut self,
+        key: K,
+        counter: &Arc<AtomicUsize>,
+    ) -> Option<Arc<Mutex<OutstandingEncoderGuard>>> {
+        self.prune_dead_raw();
+        if let Some((_, _, guards)) = self.entries.iter_mut().find(|(k, _, _)| *k == key) {
+            if guards
+                .iter()
+                .any(|g| matches!(g, ParkedGuard::SharedOutstanding(w) if w.strong_count() > 0))
+            {
+                return None;
+            }
+            let arc = Arc::new(Mutex::new(OutstandingEncoderGuard::acquire(counter)));
+            guards.push(ParkedGuard::SharedOutstanding(Arc::downgrade(&arc)));
+            return Some(arc);
+        }
+        let arc = Arc::new(Mutex::new(OutstandingEncoderGuard::acquire(counter)));
+        self.entries.push((
+            key,
+            EntryKind::Raw,
+            vec![ParkedGuard::SharedOutstanding(Arc::downgrade(&arc))],
+        ));
+        Some(arc)
     }
 
     #[inline]

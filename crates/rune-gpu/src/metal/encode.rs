@@ -7,7 +7,9 @@ mod shared;
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
@@ -93,6 +95,7 @@ impl Open {
 
 #[derive(Debug)]
 pub(crate) struct MetalEncoder {
+    id: u64,
     rec: Arc<Mutex<Rec>>,
 }
 
@@ -226,6 +229,7 @@ impl MetalEncoder {
         #[cfg(not(debug_assertions))]
         let _ = label;
         MetalEncoder {
+            id: NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed),
             rec: Arc::new(Mutex::new(Rec {
                 shared,
                 open: Open::Empty,
@@ -243,6 +247,9 @@ impl MetalEncoder {
             })),
         }
     }
+
+    #[inline]
+    pub(super) fn id(&self) -> u64 { self.id }
 
     pub(super) fn shared_arc(&self) -> Arc<Shared> { self.rec.lock().shared_arc() }
 

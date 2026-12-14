@@ -80,6 +80,23 @@ pub fn uses_shared_textures(device: &wgpu::Device) -> bool {
     }
 }
 
+/// Returns a process-unique monotonic non-zero identifier for `encoder` when it belongs to Rune's
+/// native Apple Metal backend (`None` on `wgpu-core` / WebGPU backends, whose `CommandEncoder::hash`
+/// already encodes generational IDs).
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+#[inline]
+pub fn metal_encoder_id(encoder: &wgpu::CommandEncoder) -> Option<u64> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::encoder_id(encoder)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        None
+    }
+}
+
 /// Writes texels into a disjoint, never-yet-sampled region of a `Shared` texture directly via
 /// `replaceRegion` on physical Apple Silicon native Metal with zero GPU wait and zero
 /// `MTLBlitCommandEncoder` (#6505). Returns `false` on all other backends so callers fall back

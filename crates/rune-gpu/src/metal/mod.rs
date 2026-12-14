@@ -173,6 +173,11 @@ pub fn signal_event_on_finish(encoder: &mut wgpu::CommandEncoder, event: &Protoc
     encoder.as_custom::<encode::MetalEncoder>().map(|e| e.signal_on_finish(event, value)).is_some()
 }
 
+#[inline]
+pub(crate) fn encoder_id(encoder: &wgpu::CommandEncoder) -> Option<u64> {
+    encoder.as_custom::<encode::MetalEncoder>().map(encode::MetalEncoder::id)
+}
+
 /// Generates mip levels `1..texture.mip_level_count()` from mip 0 using Metal's hardware blit
 /// encoder (`-[MTLBlitCommandEncoder generateMipmapsForTexture:]`).
 ///
