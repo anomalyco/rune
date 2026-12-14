@@ -262,7 +262,7 @@ impl Tx {
                 r.x.is_none()
                     && r.y.is_some()
                     && r.glide.is_none()
-                    && r.anchor == crate::runtime::scroll::offset::ScrollKeyAnchor::None
+                    && r.anchor == crate::runtime::ScrollKeyAnchor::None
             })
             && cold.scroll_to.is_empty()
             && cold.scroll_bottom.is_empty()
