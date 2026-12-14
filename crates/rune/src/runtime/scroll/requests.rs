@@ -584,6 +584,10 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     pub(in crate::runtime) fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
+        let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
+        if !pending_reveals.is_empty() {
+            tx.cold_mut().scroll_to.extend(pending_reveals);
+        }
         let snaps = tx.commit.snaps();
         let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
             // No request: only the caret to follow, if that.

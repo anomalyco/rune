@@ -301,6 +301,7 @@ impl RuntimeCore {
             self.rebind_press_path(&path);
         }
         let modal_cb = self.sync_modals(app);
+        let step_cb = self.sync_focus_step(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
         self.motion.sync_loops(
@@ -357,6 +358,6 @@ impl RuntimeCore {
             let env_stamp = self.retained_env_stamp();
             self.commit.retained.update_env_stamp(env_stamp);
         }
-        modal_cb || follows_cb || self.kbd.focus_request.is_some()
+        modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
     }
 }

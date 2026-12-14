@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod step_in;
 mod tab;
 pub(in crate::runtime) use tab::FocusKeyOutcome;
 
@@ -279,20 +280,28 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::None, tx);
+        self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
+    }
+
+    pub(in crate::runtime) fn focus_and_reveal_ring(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::None, tx);
     }
 
     /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
     /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
     pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::Enter { backward }, tx);
+        self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::Enter { backward }, tx);
     }
 
-    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) {
+    pub(in crate::runtime) fn focus_and_reveal_links_ring(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, ring: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::Enter { backward }, tx);
+    }
+
+    pub(super) fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), true, true, link_entry);
+        let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -304,7 +313,7 @@ impl RuntimeCore {
             self.schedule_tx_wakes(&mut cb_tx);
             let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
                 && match &self.kbd.focus_request {
-                    Some(focus_machine::FocusRequest::Blur) => true,
+                    Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
                     Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
                         let out_of_scope = scope.as_deref().is_some_and(|s| {
                             s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
@@ -321,6 +330,7 @@ impl RuntimeCore {
         } else if !reveal_caret {
             tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
         }
+        (changed, cb_changed)
     }
 
     /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live

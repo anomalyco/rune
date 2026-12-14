@@ -38,6 +38,7 @@ impl RuntimeCore {
         self.kbd.preserve_host_focus
             && ctx.trap_modal_path.is_none()
             && ctx.layer_scope_path.is_none()
+            && ctx.clamp_scope_path.is_none()
     }
 
     /// Releases Rune focus back to the host page for `exit` (`Forward`, `Backward`, or `Escape`):
@@ -98,8 +99,10 @@ impl RuntimeCore {
             merge(tx, exit_tx);
         }
 
-        if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..)))
-            || self.kbd.focus.path().is_some()
+        if matches!(
+            self.kbd.focus_request,
+            Some(focus_machine::FocusRequest::Focus(..) | focus_machine::FocusRequest::StepIn { .. })
+        ) || self.kbd.focus.path().is_some()
         {
             redirected = true;
         }
@@ -191,7 +194,9 @@ impl RuntimeCore {
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab,
+            ring: true,
         };
         match self.caret_row_tab(app, shift, &tab_ctx, tx) {
             FocusKeyOutcome::Handled => return FocusKeyOutcome::Handled,
@@ -323,7 +328,9 @@ impl RuntimeCore {
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab: false,
+            ring: true,
         };
         let order = self.filtered_tab_order(&tab_ctx);
         if order.is_empty() {
@@ -372,7 +379,9 @@ impl RuntimeCore {
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            clamp_scope_path: None,
             option_tab: false,
+            ring: true,
         };
         let order = self.filtered_tab_order(&tab_ctx);
         if order.is_empty() {
@@ -494,6 +503,11 @@ impl RuntimeCore {
             && let Some(layer) = self.live(lp)
         {
             order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+        }
+        if let Some(sp) = ctx.clamp_scope_path.as_deref()
+            && let Some(scope) = self.live(sp)
+        {
+            order.retain(|&i| i != scope && path_inside(&self.tree.nodes, i, scope));
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));
