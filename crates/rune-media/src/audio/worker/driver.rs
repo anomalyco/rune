@@ -63,6 +63,8 @@ pub(super) struct DriverState {
     reopen: Option<ReopenFn>,
     reopen_spec: ReopenSpec,
     buffers: WorkerBuffers,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared_weak: Option<std::sync::Weak<Shared>>,
 }
 
 pub(super) enum Work {
@@ -112,6 +114,8 @@ impl DriverState {
             reopen,
             reopen_spec,
             buffers,
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_weak: None,
         }
     }
 
@@ -129,6 +133,21 @@ impl DriverState {
             shared.is_pull_mode(),
         );
         Self::new(device, reopen, reopen_spec, buffers)
+    }
+
+    fn handles_closed(&self, shared: &Shared) -> bool {
+        if shared.is_stopped() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .shared_weak
+            .as_ref()
+            .is_some_and(|w| w.strong_count() <= 1)
+        {
+            return true;
+        }
+        false
     }
 
     pub(super) fn step_once(&mut self, shared: &Shared) -> Work {
@@ -263,20 +282,29 @@ impl DriverState {
         }
 
         if rendered == 0 {
-            let (is_draining, is_ended) = {
-                let mut g = shared.lock_inner();
-                if g.flush_seq == flush_seq && g.phase.pending_device().is_none() {
-                    g.render.commit(0);
-                }
-                (
-                    matches!(g.phase, Phase::Draining { .. }),
-                    matches!(g.phase, Phase::Ended { .. }),
-                )
-            };
-            if is_ended {
-                return Work::Park;
+            if self.handles_closed(shared) {
+                return Work::Exit;
             }
-            if started || is_draining {
+            let (is_draining, should_poll) = {
+                let mut g = shared.lock_inner();
+                #[cfg(not(target_arch = "wasm32"))]
+                if g.stop {
+                    return Work::Exit;
+                }
+                if g.phase.is_lost() {
+                    return Work::Exit;
+                }
+                if g.flush_seq != flush_seq || g.phase.pending_device().is_some() {
+                    return Work::Again;
+                }
+                if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                    return Work::Park;
+                }
+                g.render.commit(0);
+                let is_draining = matches!(g.phase, Phase::Draining { .. });
+                (is_draining, started || is_draining)
+            };
+            if should_poll {
                 let poll = self.poll_empty(shared, is_draining);
                 if matches!(poll, Work::Exit | Work::Again | Work::Park) {
                     return poll;
@@ -471,10 +499,77 @@ impl DriverState {
     }
 
     fn poll_empty(&mut self, shared: &Shared, draining: bool) -> Work {
+        if self.handles_closed(shared) {
+            return Work::Exit;
+        }
+        let flush_seq_before = {
+            let g = shared.lock_inner();
+            #[cfg(not(target_arch = "wasm32"))]
+            if g.stop {
+                return Work::Exit;
+            }
+            if g.phase.is_lost() {
+                return Work::Exit;
+            }
+            if g.phase.pending_device().is_some() {
+                return Work::Again;
+            }
+            if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                return Work::Park;
+            }
+            g.flush_seq
+        };
+        let Some(flush_res) = self.device.as_deref_mut().map(SinkDevice::flush_pending) else {
+            return Work::Exit;
+        };
+        if let Err(SinkError::Rebind(reason)) = flush_res {
+            return self.rebind_device(shared, reason);
+        }
+        if flush_res.is_ok() {
+            // Recheck after the unlocked `flush_pending()` call so a concurrent pause, flush, or
+            // handle drop immediately discards newly submitted audio without polling latency.
+            let post_abort = if self.handles_closed(shared) {
+                Some((Work::Exit, None))
+            } else {
+                let g = shared.lock_inner();
+                #[cfg(not(target_arch = "wasm32"))]
+                let stopped = g.stop;
+                #[cfg(target_arch = "wasm32")]
+                let stopped = false;
+                if stopped || g.phase.is_lost() {
+                    Some((Work::Exit, None))
+                } else if let Some(pending) = g.phase.pending_device() {
+                    Some((Work::Again, Some(pending)))
+                } else if g.flush_seq != flush_seq_before {
+                    Some((Work::Again, None))
+                } else if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                    Some((Work::Park, None))
+                } else {
+                    None
+                }
+            };
+            if let Some((action, pending)) = post_abort {
+                if let Some(pending) = pending {
+                    return self.handle_pending_device(shared, pending);
+                }
+                let Some(discard_res) = self.device.as_deref_mut().map(SinkDevice::flush) else {
+                    return Work::Exit;
+                };
+                return match discard_res {
+                    Err(SinkError::Rebind(reason)) if !matches!(action, Work::Exit) => {
+                        self.rebind_device(shared, reason)
+                    }
+                    Err(SinkError::Lost(reason)) if !matches!(action, Work::Exit) => {
+                        record_lost(shared, reason)
+                    }
+                    _ => action,
+                };
+            }
+        }
         let Some(dev) = self.device.as_deref_mut() else {
             return Work::Exit;
         };
-        let lat_res = dev.latency_frames();
+        let lat_res = flush_res.and_then(|()| dev.latency_frames());
         if let Err(SinkError::Rebind(reason)) = lat_res {
             return self.rebind_device(shared, reason);
         }
@@ -641,6 +736,7 @@ pub(super) fn run_worker(
     mut driver: DriverState,
     pull_mode: bool,
 ) {
+    driver.shared_weak = Some(weak.clone());
     loop {
         let action = {
             let Some(shared) = weak.upgrade() else {
