@@ -25,7 +25,7 @@ use crate::texture_clear::{
 };
 
 use super::device::{MetalDevice, Shared};
-use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size};
+use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size, zero_page};
 use super::resource::{MetalTexture, TextureRaw};
 
 /// Clears the requested `aspect` of one `(mip, layer)` of a `RenderTarget` texture to zero via a
@@ -571,7 +571,6 @@ pub(super) fn encode_generate_mipmaps(
 /// `MTLStorageMode::Shared` texture `dst` via `getBytes` + `replaceRegion`, zeroing any grown
 /// tail rows `rows..dst.height` without `COPY_SRC` or an `MTLBlitCommandEncoder` (#3806, #6107).
 pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows: u32) -> bool {
-    static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
     let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
     let src_mtl = src_raw.pixelFormat();
     let dst_mtl = dst_raw.pixelFormat();
@@ -615,12 +614,15 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
         .as_ref()
         .is_some_and(|l| !l.uninit_in(SubresourceRange::single(0, 0)).is_empty());
     let copy_and_zero_tail = || {
-        let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
-            .expect("static slice pointer is non-null")
-            .cast::<core::ffi::c_void>();
+        let zero_ptr = || {
+            NonNull::new(zero_page().as_ptr().cast_mut())
+                .expect("zero page pointer is non-null")
+                .cast::<core::ffi::c_void>()
+        };
         let zero_strip = ZEROS / row_bytes;
         debug_assert!(zero_strip >= 1 && zero_strip * row_bytes <= ZEROS);
         if src_uninit {
+            let zero_ptr = zero_ptr();
             for y in (0..dst_h).step_by(zero_strip) {
                 let h = zero_strip.min(dst_h - y);
                 let region = MTLRegion {
@@ -658,17 +660,20 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                 );
             }
         }
-        for y in (copy_h..dst_h).step_by(zero_strip) {
-            let h = zero_strip.min(dst_h - y);
-            let region = MTLRegion {
-                origin: MTLOrigin { x: 0, y, z: 0 },
-                size: MTLSize { width: dst_w, height: h, depth: 1 },
-            };
-            // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
-            unsafe {
-                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                    region, 0, 0, zero_ptr, row_bytes, 0,
-                );
+        if copy_h < dst_h {
+            let zero_ptr = zero_ptr();
+            for y in (copy_h..dst_h).step_by(zero_strip) {
+                let h = zero_strip.min(dst_h - y);
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y, z: 0 },
+                    size: MTLSize { width: dst_w, height: h, depth: 1 },
+                };
+                // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
+                unsafe {
+                    dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region, 0, 0, zero_ptr, row_bytes, 0,
+                    );
+                }
             }
         }
     };

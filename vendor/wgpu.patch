@@ -1,0 +1,173 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 521e41f1a9..8812b7f9d8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -46,8 +46,15 @@ targets = [
+ ignored = ["cfg_aliases"]
+ 
+ [features]
+-angle = ["wgpu-core?/angle"]
+-counters = ["wgpu-core?/counters"]
++angle = [
++    "wgpu-core/angle",
++    "dep:wgpu-hal",
++    "dep:smallvec",
++]
++counters = [
++    "wgpu-types/counters",
++    "wgpu-core?/counters",
++]
+ custom = []
+ default = [
+     "std",
+@@ -71,7 +78,11 @@ glsl = [
+     "naga/glsl-in",
+     "wgpu-core?/glsl",
+ ]
+-metal = ["wgpu-core?/metal"]
++metal = [
++    "wgpu-core/metal",
++    "dep:wgpu-hal",
++    "dep:smallvec",
++]
+ naga-ir = ["dep:naga"]
+ noop = [
+     "wgpu-core/noop",
+@@ -107,7 +118,11 @@ trace = [
+     "wgpu-types/trace",
+ ]
+ vulkan = ["wgpu-core?/vulkan"]
+-vulkan-portability = ["wgpu-core?/vulkan-portability"]
++vulkan-portability = [
++    "wgpu-core/vulkan-portability",
++    "dep:wgpu-hal",
++    "dep:smallvec",
++]
+ web = [
+     "dep:wasm-bindgen",
+     "dep:js-sys",
+@@ -191,10 +206,6 @@ default-features = false
+ [dependencies.static_assertions]
+ version = "1.1"
+ 
+-[dependencies.wgpu-core]
+-version = "30.0.0"
+-optional = true
+-
+ [dependencies.wgpu-types]
+ version = "30.0.0"
+ default-features = false
+@@ -245,10 +256,10 @@ optional = true
+ version = "30.0.0"
+ optional = true
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.smallvec]
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.smallvec]
+ version = "1.14"
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu-core]
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.wgpu-core]
+ version = "30.0.0"
+ features = [
+     "renderdoc",
+@@ -256,9 +267,26 @@ features = [
+     "portable-atomic",
+ ]
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu-hal]
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.wgpu-hal]
+ version = "30.0.0"
+ 
++[target.'cfg(target_vendor = "apple")'.dependencies.smallvec]
++version = "1.14"
++optional = true
++
++[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core]
++version = "30.0.0"
++features = [
++    "renderdoc",
++    "wgsl",
++    "portable-atomic",
++]
++optional = true
++
++[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-hal]
++version = "30.0.0"
++optional = true
++
+ [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
+ version = "1.10"
+ 
+diff --git a/build.rs b/build.rs
+index 72d2b0be33..78a23da106 100644
+--- a/build.rs
++++ b/build.rs
+@@ -37,10 +37,12 @@ fn main() {
+ 
+         wgpu_core: {
+             any(
+-                // On native, wgpu_core is currently always enabled, even if there's no backend enabled at all.
+-                native,
++                // On non-Apple native targets (and Emscripten), wgpu_core is always enabled.
++                // On Apple targets, wgpu_core is only enabled when a wgpu-core backend is enabled,
++                // so `custom`-only Apple Metal builds can omit wgpu-core, wgpu-hal, and naga.
++                all(native, not(target_vendor = "apple")),
++                Emscripten,
+                 // `wgpu_core` is implied if any backend other than WebGPU is enabled.
+-                // (this is redundant except for `gles` and `noop`)
+                 webgl, dx12, metal, vulkan, gles, noop
+             )
+         },
+diff --git a/src/api/device.rs b/src/api/device.rs
+index 276b1c01bd..b1989e1088 100644
+--- a/src/api/device.rs
++++ b/src/api/device.rs
+@@ -832,7 +832,7 @@ impl fmt::Display for RequestDeviceError {
+             }
+             #[cfg(custom)]
+             RequestDeviceErrorKind::Custom(msg) => write!(_f, "{msg}"),
+-            #[cfg(not(any(webgpu, wgpu_core)))]
++            #[cfg(not(any(webgpu, wgpu_core, custom)))]
+             _ => unimplemented!("unknown `RequestDeviceErrorKind`"),
+         }
+     }
+@@ -847,7 +847,7 @@ impl error::Error for RequestDeviceError {
+             RequestDeviceErrorKind::WebGpu(_) => None,
+             #[cfg(custom)]
+             RequestDeviceErrorKind::Custom(_) => None,
+-            #[cfg(not(any(webgpu, wgpu_core)))]
++            #[cfg(not(any(webgpu, wgpu_core, custom)))]
+             _ => unimplemented!("unknown `RequestDeviceErrorKind`"),
+         }
+     }
+diff --git a/src/dispatch.rs b/src/dispatch.rs
+index c16675ce11..fc6c296011 100644
+--- a/src/dispatch.rs
++++ b/src/dispatch.rs
+@@ -821,7 +821,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
+@@ -971,7 +971,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
+@@ -987,7 +987,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref_mut(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
