@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::{Color, Pixels, oklch};
 
@@ -15,7 +16,11 @@ const _: () = assert!(TILE_POOL_SIZE <= u128::BITS as usize);
 /// Bitmask entry for tile `index` in `Catalog::prune_unshown_tiles`.
 #[inline]
 pub const fn tile_mask_bit(index: usize) -> u128 {
-    if index < TILE_POOL_SIZE { 1u128 << index } else { 0 }
+    if index < TILE_POOL_SIZE {
+        1u128 << index
+    } else {
+        0
+    }
 }
 
 /// Category tags assigned deterministically across the 7,300 catalog items.
@@ -28,6 +33,18 @@ pub const TAGS: [&str; 8] = [
     "Editorial",
     "Abstract",
     "Coastal",
+];
+
+/// Stable element keys paired 1:1 with `TAGS` for the category filter bar.
+pub const TAG_KEYS: [&str; 8] = [
+    "tag-Architecture",
+    "tag-Landscape",
+    "tag-Portrait",
+    "tag-Minimal",
+    "tag-Botanical",
+    "tag-Editorial",
+    "tag-Abstract",
+    "tag-Coastal",
 ];
 
 /// Procedural tile dimensions covering portrait, square, and landscape aspect ratios.
@@ -43,13 +60,41 @@ const ASPECT_BUCKETS: [(u32, u32); 8] = [
 ];
 
 const ADJECTIVES: [&str; 16] = [
-    "Alpine", "Amber", "Basalt", "Cinder", "Cobalt", "Dusk", "Glacier", "Harbor",
-    "Indigo", "Juniper", "Limestone", "Misty", "Nordic", "Ochre", "Quartz", "Solstice",
+    "Alpine",
+    "Amber",
+    "Basalt",
+    "Cinder",
+    "Cobalt",
+    "Dusk",
+    "Glacier",
+    "Harbor",
+    "Indigo",
+    "Juniper",
+    "Limestone",
+    "Misty",
+    "Nordic",
+    "Ochre",
+    "Quartz",
+    "Solstice",
 ];
 
 const NOUNS: [&str; 16] = [
-    "Atrium", "Canyon", "Courtyard", "Dune", "Facade", "Gallery", "Horizon", "Lantern",
-    "Meadow", "Pavilion", "Promenade", "Ridge", "Sanctuary", "Studio", "Terrace", "Vista",
+    "Atrium",
+    "Canyon",
+    "Courtyard",
+    "Dune",
+    "Facade",
+    "Gallery",
+    "Horizon",
+    "Lantern",
+    "Meadow",
+    "Pavilion",
+    "Promenade",
+    "Ridge",
+    "Sanctuary",
+    "Studio",
+    "Terrace",
+    "Vista",
 ];
 
 const SUBTITLES: [&str; 8] = [
@@ -212,16 +257,15 @@ impl KeySlab {
 pub struct Catalog {
     pub items: Vec<CatalogItem>,
     tiles: Box<[OnceCell<Pixels>]>,
-    uniform_keys: KeySlab,
-    masonry_keys: KeySlab,
+    uniform_keys: OnceCell<KeySlab>,
+    masonry_keys: OnceCell<KeySlab>,
 }
 
 impl Catalog {
-    /// Builds all 7,300 deterministic catalog items without eagerly rasterizing off-screen tiles.
+    /// Builds all 7,300 deterministic catalog items without eagerly rasterizing off-screen tiles
+    /// or building unused mode key slabs.
     pub fn build() -> Self {
         let tiles: Box<[OnceCell<Pixels>]> = (0..TILE_POOL_SIZE).map(|_| OnceCell::new()).collect();
-        let uniform_keys = KeySlab::build(b"u-", ITEM_COUNT);
-        let masonry_keys = KeySlab::build(b"m-", ITEM_COUNT);
         let mut items = Vec::with_capacity(ITEM_COUNT);
         let mut state = 0x5EED_7300_A1B2_C3D4_u64;
 
@@ -259,8 +303,8 @@ impl Catalog {
         Self {
             items,
             tiles,
-            uniform_keys,
-            masonry_keys,
+            uniform_keys: OnceCell::new(),
+            masonry_keys: OnceCell::new(),
         }
     }
 
@@ -270,11 +314,62 @@ impl Catalog {
         self.tiles[index].get_or_init(|| generate_tile(index))
     }
 
+    /// Materializes every uncached tile present in `tile_mask` across worker threads via
+    /// `std::thread::scope` so Frame 0 hits warm `OnceCell<Pixels>` handles without serial
+    /// UI-thread raster stalls.
+    pub fn prewarm_tiles(&self, tile_mask: u128) {
+        let mut todo = [0usize; TILE_POOL_SIZE];
+        let mut count = 0usize;
+        let mut bits = tile_mask;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if index < self.tiles.len() && self.tiles[index].get().is_none() {
+                todo[count] = index;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(count)
+            .min(8);
+        if workers <= 1 {
+            for &index in &todo[..count] {
+                let _ = self.tile(index);
+            }
+            return;
+        }
+        let todo = &todo[..count];
+        let next = AtomicUsize::new(0);
+        let generated = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(|| rasterize_worker(todo, &next)));
+            }
+            let main_batch = rasterize_worker(todo, &next);
+            let mut batches = Vec::with_capacity(workers);
+            batches.push(main_batch);
+            for handle in handles {
+                match handle.join() {
+                    Ok(batch) => batches.push(batch),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            batches
+        });
+        for batch in generated {
+            for (index, w, h, rgba) in batch {
+                let _ = self.tiles[index].get_or_init(|| pixels_from_rgba(index, w, h, rgba));
+            }
+        }
+    }
+
     /// Materializes every procedural tile in the 128-tile pool ahead of steady-state measurement.
     pub fn warm_all_tiles(&self) {
-        for index in 0..self.tiles.len() {
-            let _ = self.tile(index);
-        }
+        self.prewarm_tiles(u128::MAX);
     }
 
     /// Drops cached offscreen/unshown tile handles absent from `visible_mask` via
@@ -290,21 +385,40 @@ impl Catalog {
         pruned
     }
 
-    /// Returns the pre-computed `"u-{id}"` row key for uniform grid items with zero allocation.
+    /// Returns the pre-computed `"u-{id}"` row key for uniform grid items, lazily building the
+    /// uniform key slab only when uniform mode is first rendered.
     #[inline]
     pub fn uniform_key(&self, id: usize) -> &str {
-        self.uniform_keys.get(id)
+        self.uniform_keys
+            .get_or_init(|| KeySlab::build(b"u-", self.items.len()))
+            .get(id)
     }
 
-    /// Returns the pre-computed `"m-{id}"` key for masonry cards with zero allocation.
+    /// Returns the pre-computed `"m-{id}"` key for masonry cards, lazily building the masonry
+    /// key slab only when masonry mode is first rendered.
     #[inline]
     pub fn masonry_key(&self, id: usize) -> &str {
-        self.masonry_keys.get(id)
+        self.masonry_keys
+            .get_or_init(|| KeySlab::build(b"m-", self.items.len()))
+            .get(id)
     }
 
     #[cfg(test)]
     pub fn materialized_tile_count(&self) -> usize {
-        self.tiles.iter().filter(|cell| cell.get().is_some()).count()
+        self.tiles
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn has_uniform_keys(&self) -> bool {
+        self.uniform_keys.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn has_masonry_keys(&self) -> bool {
+        self.masonry_keys.get().is_some()
     }
 
     /// Returns item indices matching an optional case-insensitive query and optional tag filter.
@@ -337,12 +451,31 @@ impl Catalog {
     }
 }
 
-/// Generates one GPU-only procedural artwork tile with deterministic `on_reload` regeneration.
-fn generate_tile(index: usize) -> Pixels {
-    let (w, h, rgba) = rasterize_tile_rgba(index);
+fn rasterize_worker(todo: &[usize], next: &AtomicUsize) -> Vec<(usize, u32, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    loop {
+        let slot = next.fetch_add(1, Ordering::Relaxed);
+        let Some(&index) = todo.get(slot) else {
+            break;
+        };
+        let (w, h, rgba) = rasterize_tile_rgba(index);
+        out.push((index, w, h, rgba));
+    }
+    out
+}
+
+/// Wraps pre-rasterized straight RGBA8 bytes into a GPU-only `Pixels` handle with deterministic
+/// `on_reload` regeneration.
+fn pixels_from_rgba(index: usize, w: u32, h: u32, rgba: Vec<u8>) -> Pixels {
     let pixels = Pixels::from_rgba_gpu_only(w, h, rgba);
     pixels.on_reload(move |px| reload_tile(index, px));
     pixels
+}
+
+/// Generates one GPU-only procedural artwork tile with deterministic `on_reload` regeneration.
+fn generate_tile(index: usize) -> Pixels {
+    let (w, h, rgba) = rasterize_tile_rgba(index);
+    pixels_from_rgba(index, w, h, rgba)
 }
 
 /// Deterministically regenerates tile `index` into `px` after GPU eviction, hide/wake, or compaction.
@@ -354,7 +487,11 @@ fn reload_tile(index: usize, px: &Pixels) {
 /// Rasterizes one crisp procedural gradient + geometric artwork tile as straight RGBA8 bytes.
 fn rasterize_tile_rgba(index: usize) -> (u32, u32, Vec<u8>) {
     let (w, h) = ASPECT_BUCKETS[index % ASPECT_BUCKETS.len()];
-    let seed = splitmix64((index as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let seed = splitmix64(
+        (index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
     let (top, bot, accent, highlight) = tile_palette(seed);
     let motif = (index / ASPECT_BUCKETS.len()) % 5;
 
@@ -486,16 +623,66 @@ fn rasterize_tile_rgba(index: usize) -> (u32, u32, Vec<u8>) {
 
 fn tile_palette(seed: u64) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
     const PALETTES: [([f32; 3], [f32; 3], [f32; 3], [f32; 3]); 10] = [
-        ([28.0, 44.0, 74.0], [16.0, 24.0, 42.0], [82.0, 152.0, 214.0], [238.0, 198.0, 134.0]),
-        ([54.0, 36.0, 58.0], [22.0, 18.0, 32.0], [192.0, 102.0, 118.0], [244.0, 206.0, 168.0]),
-        ([24.0, 56.0, 52.0], [14.0, 28.0, 30.0], [72.0, 174.0, 148.0], [218.0, 236.0, 194.0]),
-        ([68.0, 44.0, 32.0], [28.0, 20.0, 18.0], [210.0, 126.0, 74.0], [248.0, 222.0, 178.0]),
-        ([38.0, 44.0, 56.0], [18.0, 20.0, 28.0], [122.0, 146.0, 182.0], [226.0, 234.0, 242.0]),
-        ([34.0, 52.0, 68.0], [18.0, 24.0, 36.0], [92.0, 182.0, 198.0], [242.0, 232.0, 204.0]),
-        ([64.0, 34.0, 46.0], [24.0, 16.0, 24.0], [212.0, 98.0, 126.0], [246.0, 214.0, 188.0]),
-        ([44.0, 54.0, 34.0], [20.0, 26.0, 18.0], [142.0, 176.0, 96.0], [238.0, 234.0, 188.0]),
-        ([42.0, 36.0, 72.0], [18.0, 16.0, 36.0], [144.0, 118.0, 218.0], [236.0, 202.0, 226.0]),
-        ([58.0, 50.0, 42.0], [24.0, 22.0, 20.0], [184.0, 152.0, 116.0], [244.0, 234.0, 218.0]),
+        (
+            [28.0, 44.0, 74.0],
+            [16.0, 24.0, 42.0],
+            [82.0, 152.0, 214.0],
+            [238.0, 198.0, 134.0],
+        ),
+        (
+            [54.0, 36.0, 58.0],
+            [22.0, 18.0, 32.0],
+            [192.0, 102.0, 118.0],
+            [244.0, 206.0, 168.0],
+        ),
+        (
+            [24.0, 56.0, 52.0],
+            [14.0, 28.0, 30.0],
+            [72.0, 174.0, 148.0],
+            [218.0, 236.0, 194.0],
+        ),
+        (
+            [68.0, 44.0, 32.0],
+            [28.0, 20.0, 18.0],
+            [210.0, 126.0, 74.0],
+            [248.0, 222.0, 178.0],
+        ),
+        (
+            [38.0, 44.0, 56.0],
+            [18.0, 20.0, 28.0],
+            [122.0, 146.0, 182.0],
+            [226.0, 234.0, 242.0],
+        ),
+        (
+            [34.0, 52.0, 68.0],
+            [18.0, 24.0, 36.0],
+            [92.0, 182.0, 198.0],
+            [242.0, 232.0, 204.0],
+        ),
+        (
+            [64.0, 34.0, 46.0],
+            [24.0, 16.0, 24.0],
+            [212.0, 98.0, 126.0],
+            [246.0, 214.0, 188.0],
+        ),
+        (
+            [44.0, 54.0, 34.0],
+            [20.0, 26.0, 18.0],
+            [142.0, 176.0, 96.0],
+            [238.0, 234.0, 188.0],
+        ),
+        (
+            [42.0, 36.0, 72.0],
+            [18.0, 16.0, 36.0],
+            [144.0, 118.0, 218.0],
+            [236.0, 202.0, 226.0],
+        ),
+        (
+            [58.0, 50.0, 42.0],
+            [24.0, 22.0, 20.0],
+            [184.0, 152.0, 116.0],
+            [244.0, 234.0, 218.0],
+        ),
     ];
     PALETTES[(seed as usize) % PALETTES.len()]
 }
@@ -533,14 +720,27 @@ mod tests {
         let a = Catalog::build();
         let b = Catalog::build();
         assert_eq!(a.items.len(), ITEM_COUNT);
-        assert_eq!(a.materialized_tile_count(), 0, "off-screen tiles must stay unmaterialized on startup");
+        assert_eq!(
+            a.materialized_tile_count(),
+            0,
+            "off-screen tiles must stay unmaterialized on startup"
+        );
+        assert!(
+            !a.has_uniform_keys() && !a.has_masonry_keys(),
+            "key slabs must initialize lazily"
+        );
         assert_eq!(a.items[0].title_string(), b.items[0].title_string());
         assert_eq!(a.items[7_299].title_string(), b.items[7_299].title_string());
         assert_eq!(a.items[42].palette_seed, b.items[42].palette_seed);
         assert_eq!(a.uniform_key(0), "u-0");
         assert_eq!(a.uniform_key(7_299), "u-7299");
+        assert!(
+            a.has_uniform_keys() && !a.has_masonry_keys(),
+            "uniform mode must not build masonry keys"
+        );
         assert_eq!(a.masonry_key(0), "m-0");
         assert_eq!(a.masonry_key(7_299), "m-7299");
+        assert!(a.has_masonry_keys());
         a.warm_all_tiles();
         for idx in 0..TILE_POOL_SIZE {
             assert!(
@@ -567,7 +767,11 @@ mod tests {
             // then clear the atlas so Rune itself fires the registered `on_reload` callback.
             let mut rt = rune::runtime::Runtime::new(
                 (px.clone(), tw as f32, th as f32),
-                |(p, w, h), _| rune::el().size(*w, *h).pixels_fit(p, rune::SurfaceFit::Fill),
+                |(p, w, h), _| {
+                    rune::el()
+                        .size(*w, *h)
+                        .pixels_fit(p, rune::SurfaceFit::Fill)
+                },
                 (tw as f32, th as f32),
                 rune::Env::new(true, 1.0),
             );
@@ -577,22 +781,34 @@ mod tests {
                 let mut dirty = Vec::new();
                 paint.images.take_dirty_pages(&mut dirty);
                 for page in dirty {
-                    paint.images.drain_page_uploads(page, false, |_, _, _, _, _| {});
+                    paint
+                        .images
+                        .drain_page_uploads(page, false, |_, _, _, _, _| {});
                 }
                 paint.images.release_cpu_pages();
                 assert!(
                     px.with_rgba(|_, _, _| ()).is_none(),
                     "tile {idx} CPU RGBA bytes must release after upload",
                 );
-                assert!(paint.images.clear(), "atlas clear must evict uploaded tile {idx}");
+                assert!(
+                    paint.images.clear(),
+                    "atlas clear must evict uploaded tile {idx}"
+                );
             }
 
             // Registered `on_reload` callback must have run synchronously and restored exact bytes.
             let reloaded = px
                 .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
                 .expect("real on_reload dispatch must restore tile RGBA bytes");
-            assert_eq!(reloaded, initial, "tile {idx} hash must stay byte-identical across on_reload");
-            assert_ne!(px.signature(), sig_before, "on_reload must bump Pixels generation");
+            assert_eq!(
+                reloaded, initial,
+                "tile {idx} hash must stay byte-identical across on_reload"
+            );
+            assert_ne!(
+                px.signature(),
+                sig_before,
+                "on_reload must bump Pixels generation"
+            );
         }
     }
 
@@ -609,7 +825,8 @@ mod tests {
     }
 
     #[test]
-    fn prune_unshown_tiles_keeps_explicitly_visible_tiles_even_with_cpu_bytes_and_drops_offscreen() {
+    fn prune_unshown_tiles_keeps_explicitly_visible_tiles_even_with_cpu_bytes_and_drops_offscreen()
+    {
         let mut catalog = Catalog::build();
         let visible_uploaded_sig = catalog.tile(0).signature();
         let visible_cpu_sig = catalog.tile(1).signature();
@@ -625,5 +842,36 @@ mod tests {
         assert_eq!(catalog.tile(0).signature(), visible_uploaded_sig);
         assert_eq!(catalog.tile(1).signature(), visible_cpu_sig);
         assert_ne!(catalog.tile(2).signature(), offscreen_sig);
+    }
+
+    #[test]
+    fn prewarm_tiles_parallel_materializes_exact_subset_matching_serial_raster() {
+        let mut catalog = Catalog::build();
+        let mut mask = 0u128;
+        for idx in [0usize, 3, 7, 15, 24, 31, 48, 63, 95, 127] {
+            mask |= tile_mask_bit(idx);
+        }
+        catalog.prewarm_tiles(mask);
+        assert_eq!(
+            catalog.materialized_tile_count(),
+            mask.count_ones() as usize
+        );
+
+        for idx in [0usize, 3, 7, 15, 24, 31, 48, 63, 95, 127] {
+            let (ew, eh, ergba) = rasterize_tile_rgba(idx);
+            let expected = (ew, eh, fnv1a_rgba(ew, eh, &ergba));
+            let actual = catalog
+                .tile(idx)
+                .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
+                .expect("prewarmed tile must hold pre-upload RGBA bytes");
+            assert_eq!(
+                actual, expected,
+                "parallel prewarmed tile {idx} must match serial raster"
+            );
+        }
+
+        let keep = tile_mask_bit(0) | tile_mask_bit(7);
+        assert_eq!(catalog.prune_unshown_tiles(keep), 8);
+        assert_eq!(catalog.materialized_tile_count(), 2);
     }
 }
