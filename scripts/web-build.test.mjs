@@ -927,24 +927,35 @@ test('copy_inter_faces locates full web Inter faces from rune-text dep-info and 
 
             const fullMetaPath = join(ws.dir, 'full-meta.json');
             writeFileSync(fullMetaPath, fullMeta);
+            const metaArgsLog = join(ws.dir, 'meta-args');
             const cargoPath = join(ws.dir, 'bin', 'cargo');
             const origCargo = readFileSync(cargoPath, 'utf8');
             writeFileSync(
                 cargoPath,
                 origCargo.replace(
                     'if [[ "${1:-}" == "metadata" ]]; then',
-                    `if [[ "\${1:-}" == "metadata" && " $* " == *" --filter-platform "* ]]; then\n    cat "${toPosix(fullMetaPath)}"\n    exit 0\nfi\nif [[ "\${1:-}" == "metadata" ]]; then`,
+                    `if [[ "\${1:-}" == "metadata" && " $* " == *" --filter-platform "* ]]; then\n    printf '%s\\n' "$@" > "${toPosix(metaArgsLog)}"\n    cat "${toPosix(fullMetaPath)}"\n    exit 0\nfi\nif [[ "\${1:-}" == "metadata" ]]; then`,
                 ),
             );
             chmodSync(cargoPath, 0o755);
 
-            execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+            const extraArgs = hasTextWeb
+                ? ['--no-default-features', '--features', 'embedded-fonts']
+                : [];
+            execFileSync('bash', [SCRIPT, 'demo', ...extraArgs, '--no-html', '--out', ws.out], {
                 cwd: ws.dir,
                 env: ws.env,
             });
             const prefix = hasTextWeb ? 'from-rune-ui-text' : 'from-rune-ui';
             for (const f of faces) {
                 assert.equal(readFileSync(join(ws.out, f), 'utf8'), `${prefix}-${f}`);
+            }
+            if (hasTextWeb) {
+                const logged = readFileSync(metaArgsLog, 'utf8').trim().split('\n');
+                assert.ok(logged.includes('--manifest-path'), `expected --manifest-path in ${logged.join(' ')}`);
+                assert.ok(logged.includes('--no-default-features'), `expected --no-default-features in ${logged.join(' ')}`);
+                const featIdx = logged.indexOf('--features');
+                assert.ok(featIdx >= 0 && logged[featIdx + 1] === 'embedded-fonts', `expected --features embedded-fonts in ${logged.join(' ')}`);
             }
         } finally {
             rmSync(ws.dir, { recursive: true, force: true });

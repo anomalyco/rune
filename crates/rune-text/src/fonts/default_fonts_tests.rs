@@ -497,12 +497,13 @@ mod crate_local_assets {
             .ok_or_else(|| format!("source file has no parent: {}", file.display()))?;
         let mut block_depth = 0usize;
         let mut state = SkipState::Normal;
-        let mut checked = 0usize;
+        let mut non_test_code = String::with_capacity(src.len());
 
-        for (idx, raw) in src.lines().enumerate() {
+        for raw in src.lines() {
             let code = strip_comments(raw, &mut block_depth);
             let trimmed = code.trim();
             if trimmed.is_empty() {
+                non_test_code.push('\n');
                 continue;
             }
             match state {
@@ -510,10 +511,12 @@ mod crate_local_assets {
                     let (delta, _, _) = brace_info(&code);
                     let next = depth + delta;
                     state = if next <= 0 { SkipState::Normal } else { SkipState::InBlock(next) };
+                    non_test_code.push('\n');
                     continue;
                 }
                 SkipState::PendingItem => {
                     if trimmed.starts_with("#[") {
+                        non_test_code.push('\n');
                         continue;
                     }
                     let (delta, has_open, has_semi) = brace_info(&code);
@@ -522,6 +525,7 @@ mod crate_local_assets {
                     } else if has_semi {
                         state = SkipState::Normal;
                     }
+                    non_test_code.push('\n');
                     continue;
                 }
                 SkipState::Normal => {}
@@ -542,56 +546,60 @@ mod crate_local_assets {
                             state = SkipState::PendingItem;
                         }
                     }
+                    non_test_code.push('\n');
                     continue;
                 }
             }
 
-            for directive in DIRECTIVES {
-                let mut pos = 0usize;
-                while pos < code.len() {
-                    let Some(rel_idx) = code[pos..].find(directive) else {
-                        break;
-                    };
-                    let idx_byte = pos + rel_idx;
-                    pos = idx_byte + directive.len();
-                    if idx_byte > 0 {
-                        let prev = code.as_bytes()[idx_byte - 1];
-                        if prev == b'"' || prev.is_ascii_alphanumeric() || prev == b'_' {
-                            continue;
-                        }
-                    }
-                    let mut after = code[pos..].trim_start();
-                    if directive == "#[path" {
-                        let Some(rest) = after.strip_prefix('=') else {
-                            continue;
-                        };
-                        after = rest.trim_start();
-                    }
-                    let Some(rest) = after.strip_prefix('"') else {
+            non_test_code.push_str(&code);
+            non_test_code.push('\n');
+        }
+
+        let mut checked = 0usize;
+        for directive in DIRECTIVES {
+            let mut pos = 0usize;
+            while pos < non_test_code.len() {
+                let Some(rel_idx) = non_test_code[pos..].find(directive) else {
+                    break;
+                };
+                let idx_byte = pos + rel_idx;
+                pos = idx_byte + directive.len();
+                if idx_byte > 0 {
+                    let prev = non_test_code.as_bytes()[idx_byte - 1];
+                    if prev == b'"' || prev.is_ascii_alphanumeric() || prev == b'_' {
                         continue;
-                    };
-                    let Some(end) = rest.find('"') else {
-                        continue;
-                    };
-                    let rel_path = &rest[..end];
-                    let resolved = resolve_relative_within(manifest_dir, base_dir, rel_path)
-                        .ok_or_else(|| {
-                            format!(
-                                "{}:{} escapes crate root via `{directive}\"{rel_path}\"`",
-                                file.display(),
-                                idx + 1
-                            )
-                        })?;
-                    if !manifest_dir.join(&resolved).is_file() {
-                        return Err(format!(
-                            "{}:{} references missing crate-local file `{}`",
-                            file.display(),
-                            idx + 1,
-                            resolved.display()
-                        ));
                     }
-                    checked += 1;
                 }
+                let mut after = non_test_code[pos..].trim_start();
+                if directive == "#[path" {
+                    let Some(rest) = after.strip_prefix('=') else {
+                        continue;
+                    };
+                    after = rest.trim_start();
+                }
+                let Some(rest) = after.strip_prefix('"') else {
+                    continue;
+                };
+                let Some(end) = rest.find('"') else {
+                    continue;
+                };
+                let rel_path = &rest[..end];
+                let line_no = non_test_code[..idx_byte].bytes().filter(|&b| b == b'\n').count() + 1;
+                let resolved = resolve_relative_within(manifest_dir, base_dir, rel_path)
+                    .ok_or_else(|| {
+                        format!(
+                            "{}:{line_no} escapes crate root via `{directive}\"{rel_path}\"`",
+                            file.display(),
+                        )
+                    })?;
+                if !manifest_dir.join(&resolved).is_file() {
+                    return Err(format!(
+                        "{}:{line_no} references missing crate-local file `{}`",
+                        file.display(),
+                        resolved.display()
+                    ));
+                }
+                checked += 1;
             }
         }
         Ok(checked)
@@ -634,16 +642,40 @@ mod gated_tests {
     const ALSO_IGNORED: &[u8] = include_bytes!("../../../rune/assets/Inter-Medium.ttf");
 }
 const LOCAL: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+const LOCAL_MULTILINE: &[u8] = include_bytes!(
+    "../../assets/Inter-Medium.ttf"
+);
 "#;
         let count = scan_non_test_includes_in_source(manifest_dir, &fake_file, clean)
             .expect("comments and #[cfg(test)] blocks must be ignored");
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
 
         let escape = r#"
 const BAD: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 "#;
         let err = scan_non_test_includes_in_source(manifest_dir, &fake_file, escape)
             .expect_err("parent-escaping include_bytes! must be rejected");
+        assert!(err.contains("escapes crate root"), "unexpected error: {err}");
+        assert!(err.contains("../../../rune/assets/Inter-Regular.ttf"), "unexpected error: {err}");
+
+        let multiline_escape = r#"
+const BAD_MULTILINE: &[u8] = include_bytes!(
+    "../../../rune/assets/Inter-Regular.ttf"
+);
+"#;
+        let err = scan_non_test_includes_in_source(manifest_dir, &fake_file, multiline_escape)
+            .expect_err("multiline parent-escaping include_bytes! must be rejected");
+        assert!(err.contains("escapes crate root"), "unexpected error: {err}");
+        assert!(err.contains("../../../rune/assets/Inter-Regular.ttf"), "unexpected error: {err}");
+
+        let multiline_path_escape = r#"
+#[path =
+    "../../../rune/assets/Inter-Regular.ttf"
+]
+mod bad_path;
+"#;
+        let err = scan_non_test_includes_in_source(manifest_dir, &fake_file, multiline_path_escape)
+            .expect_err("multiline parent-escaping #[path = ...] must be rejected");
         assert!(err.contains("escapes crate root"), "unexpected error: {err}");
         assert!(err.contains("../../../rune/assets/Inter-Regular.ttf"), "unexpected error: {err}");
 

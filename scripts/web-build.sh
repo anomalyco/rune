@@ -239,8 +239,22 @@ print("1" if any(p.get("name") in font_pkgs and p.get("source") for p in pkgs) e
         need_meta=${need_meta%$'\r'}
     fi
     if [[ -z $dir && $need_meta == 1 ]]; then
-        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
-            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+        local meta_args=(--format-version 1 --filter-platform wasm32-unknown-unknown)
+        if (( ${#features[@]} )); then
+            local pkg_manifest
+            pkg_manifest=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
+if p is not None and p.get("manifest_path"):
+    sys.stdout.write(p["manifest_path"])
+' "$package" <<< "$meta") || return 1
+            pkg_manifest=${pkg_manifest%$'\r'}
+            [[ -n $pkg_manifest ]] && meta_args+=(--manifest-path "$pkg_manifest")
+            meta_args+=("${features[@]}")
+        fi
+        if ! full_meta=$("$cargo" metadata "${meta_args[@]}" --offline 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata "${meta_args[@]}"); then
                 echo "failed to locate Rune Inter faces: cargo metadata failed" >&2
                 return 1
             fi
