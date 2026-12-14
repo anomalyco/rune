@@ -338,7 +338,7 @@ impl Measurement<'_> {
             };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -350,7 +350,7 @@ impl Measurement<'_> {
                     if has_trailing != Some(false) {
                         trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
                     }
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 let mut solve_room = room;
                 if self.content_sizing.fits_width()
@@ -363,7 +363,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -379,7 +379,7 @@ impl Measurement<'_> {
                     has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 }
                 // Auto-height `El::line_widget` children measure at their enclosing text field's
                 // resolved content width and feed the measured height back into paragraph gaps on
@@ -389,7 +389,7 @@ impl Measurement<'_> {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                     }
                 }
             }
@@ -401,13 +401,13 @@ impl Measurement<'_> {
             placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
-                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
                         if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
                             break;
                         }
-                        text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                        text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                     }
                 }
                 self.place(&taffy, &mut nodes);

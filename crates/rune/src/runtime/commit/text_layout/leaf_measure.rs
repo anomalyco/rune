@@ -54,14 +54,22 @@ pub(in crate::runtime) fn compute_layout_with_trailing_masked(taffy: &mut Layout
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None), tables, text, scale, trailing_sizes, false);
+}
+
+/// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
+/// single-line layouts onto newly flattened nodes outside `reused` spans so `solve_inner` skips
+/// redundant `TextSystem` lookups without clobbering reused nodes' prior `text_epoch` or elision.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan]) {
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused)), tables, text, scale, trailing_sizes, false);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released)), tables, text, scale, trailing_sizes, false);
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released), None), tables, text, scale, trailing_sizes, false);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
@@ -71,9 +79,18 @@ pub(in crate::runtime) fn compute_subtree_layout_with_trailing(taffy: &mut Layou
     compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false);
 }
 
+#[inline]
+fn is_in_reused(reused: &[memo_reuse::ReusedSpan], i: usize) -> bool {
+    if reused.is_empty() {
+        return false;
+    }
+    let idx = reused.partition_point(|s| s.new_start + s.len <= i);
+    reused.get(idx).is_some_and(|s| i >= s.new_start && i < s.new_start + s.len)
+}
+
 enum NodesRef<'a> {
     Shared(&'a [Node]),
-    Mut(&'a mut [Node], Option<&'a mut ReleasedTextMap>),
+    Mut(&'a mut [Node], Option<&'a mut ReleasedTextMap>, Option<&'a [memo_reuse::ReusedSpan]>),
 }
 
 impl NodesRef<'_> {
@@ -81,18 +98,21 @@ impl NodesRef<'_> {
     fn as_slice(&self) -> &[Node] {
         match self {
             Self::Shared(s) => s,
-            Self::Mut(m, _) => m,
+            Self::Mut(m, _, _) => m,
         }
     }
 
+    /// Only newly flattened nodes outside `reused` spans may cache a fresh Taffy measurement onto
+    /// `nodes[i]`: reused/relayout nodes keep their original `text_epoch` and dropped-elision
+    /// state untouched so `solve_inner` always performs elision and paint-epoch invalidation.
     #[inline]
-    fn can_store_single_line(&self) -> bool {
-        matches!(self, Self::Mut(_, None))
+    fn can_store_single_line(&self, i: usize) -> bool {
+        matches!(self, Self::Mut(_, None, Some(reused)) if !is_in_reused(reused, i))
     }
 
     #[inline]
     fn store_single_line_layout(&mut self, i: usize, layout: TextLayout, epoch: u64) {
-        if let Self::Mut(nodes, None) = self {
+        if let Self::Mut(nodes, None, Some(_)) = self {
             let n = &mut nodes[i];
             n.set_text_layout(Some(layout));
             n.set_text_epoch(epoch);
@@ -108,18 +128,18 @@ impl NodesRef<'_> {
         tables: &types::NodeTables,
         text: &TextSystem,
         scale: f32,
-    ) {
-        let Self::Mut(nodes, released) = self else { return };
+    ) -> bool {
+        let Self::Mut(nodes, released, _) = self else { return false };
         let node_secure = types::TreeState::node_is_secure_in(nodes, i);
         let n = &mut nodes[i];
-        let Some(spec) = n.text_spec() else { return };
+        let Some(spec) = n.text_spec() else { return false };
         if spec.cold.live.is_some()
             || spec.positioned().is_some()
             || spec.has_text_path()
             || spec.cold.advance_in.is_some()
             || spec.redacted
         {
-            return;
+            return false;
         }
         let wrap = spec.wrap;
         if node_secure
@@ -127,7 +147,7 @@ impl NodesRef<'_> {
                 .text_layout()
                 .is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_)))
         {
-            return;
+            return false;
         }
         if !wrap
             && n.elided.is_none()
@@ -135,13 +155,13 @@ impl NodesRef<'_> {
             && n.input.is_none()
             && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
         {
-            return;
+            return false;
         }
         if let Some(released) = released.as_deref_mut() {
             let stale = n.text_epoch() != text.text_epoch();
             let width_moved = wrap && matches!(avail_w, AvailableSpace::Definite(w) if w.max(0.0) != content_width(n, tables));
             if !stale && !width_moved {
-                return;
+                return false;
             }
             let lid = n.text_layout().and_then(TextLayout::single).and_then(|l| text.layout_id(l));
             let elided = n.elided.as_ref().map(|e| (e.head, e.tail));
@@ -149,6 +169,7 @@ impl NodesRef<'_> {
         }
         n.set_text_layout(None);
         n.set_elided(None);
+        true
     }
 }
 
@@ -167,13 +188,16 @@ fn compute_layout_inner(
 ) {
     text.forget_diff();
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
+    let mut dropped_in_measure: HashSet<usize> = HashSet::default();
     let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
         let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
-            nodes.drop_kept_for_measure(i, avail.width, tables, text, scale);
-            let can_store = nodes.can_store_single_line();
+            if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale) {
+                dropped_in_measure.insert(i);
+            }
+            let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
             let (out_size, store_laid) = {
             let nodes = nodes.as_slice();
             let Some(spec) = nodes[i].text() else {

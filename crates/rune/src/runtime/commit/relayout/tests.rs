@@ -687,6 +687,17 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
         );
     }
 
+    // Same-width height-only Relayout while elided must keep the ellipsis on every label.
+    rt.set_viewport((140.0, 480.0), 2.0);
+    rt.frame(DT);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    for i in 0..8 {
+        let key = format!("lbl-{i}");
+        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        assert_eq!(a.elided, b.elided, "{key} must keep ellipsis across same-width Relayout");
+    }
+
     // Expanding back from elided MUST un-elide identically to a fresh runtime.
     let _ = super::take_lay_out_text_calls();
     rt.set_viewport((960.0, 400.0), 2.0);
@@ -901,9 +912,13 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
         assert!(!scan.has_aspect_fit && !scan.has_trailing && !scan.has_auto_line_widgets);
     }
 
-    // Rebuild introducing aspect_fit + trailing_on_last_line must invalidate the cached scan.
+    // Rebuild introducing aspect_fit + trailing_on_last_line must invalidate the cached scan
+    // explicitly even if public stats counters are mutated.
     rt.update(|s, _| s.with_extras = true);
     rt.frame(DT);
+    assert!(rt.core().commit.reuse.layout_scan.is_none(), "Rebuild must clear RelayoutScanCache");
+    rt.stats.rebuilds = 0;
+    rt.stats.remounts = 0;
     rt.set_viewport((320.0, 240.0), 1.0);
     rt.frame(DT);
     assert_eq!(rt.paint_keep_mismatches(), 0);

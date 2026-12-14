@@ -18,9 +18,10 @@ pub(in crate::runtime) use elision::{clamp_probe_stats, last_line_width, reset_c
 #[cfg(test)]
 use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{
-    compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_live,
-    compute_layout_with_trailing_masked, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot, layout_secure_placeholder,
+    compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_masked,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[cfg(test)]
 use leaf_measure::placeholder_height;
@@ -568,12 +569,15 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
         || node.is_secure()
         || node.in_secure()
         || spec.cold.advance_in.is_some()
-        || !spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+        || spec.shape().is_none_or(|(sb, _)| sb != scale.to_bits())
         || seq_columns_height_changed(spec, old, node, tables)
     {
         return false;
     }
     if laid_content_width(old, tables, reflow) == w {
+        if !spec.wrap && node.elided.is_none() && (spec.truncate || spec.max_lines > 0) {
+            return single_line_fits_without_elision(layout, spec, w, scale);
+        }
         return true;
     }
     if !text_width_sensitive(spec) {
