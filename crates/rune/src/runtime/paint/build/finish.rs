@@ -43,6 +43,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) surface_start: usize,
     pub(super) faded_slot: Option<usize>,
     pub(super) text_start: Option<usize>,
+    pub(super) border_inset: [f32; 4],
     pub(super) glyphs_clear: bool,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
@@ -69,6 +70,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
     pub(super) rounded: Option<([f32; 4], [f32; 4])>,
+    pub(super) own_round: Option<([f32; 4], [f32; 4])>,
     pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
     pub(super) hit_clip: [f32; 4],
     pub(super) hit_fade: [f32; 4],
@@ -117,10 +119,10 @@ impl RuntimeCore {
     pub(super) fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
             i, n_nodes, s, p, pinh, pinh_clip, pcold, parent_cold, parent_clip_id, first_instance, primitive_start,
-            surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
+            surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
-            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, layer_round, mut hit_clip,
+            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, own_round, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
@@ -199,6 +201,7 @@ impl RuntimeCore {
                 self.finish_versioned_shape_slot(i, eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), layer_round, mark, isolate, own_faded, in_open_layer);
             }
             let (pre_child_clip, mut own_child_fade) = (clip, [0.0f32; 4]);
+            let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let n = &self.tree.nodes[i];
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
             // When this node is the root of an eligible retained scroll capture with a hard
@@ -315,7 +318,7 @@ impl RuntimeCore {
                 cover_offset = [dx - plain[0], dy - plain[1]];
                 outer = Some([pinh_clip, pcold.fade, pcold.fade_origin]);
             }
-            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
+            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
             inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {

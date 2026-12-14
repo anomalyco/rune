@@ -730,7 +730,7 @@ impl RuntimeCore {
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
-                mut hit_fade, mut hit_origin, primitive_start, surface_start, layer_round, ..
+                mut hit_fade, mut hit_origin, primitive_start, surface_start, own_round, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
@@ -743,7 +743,7 @@ impl RuntimeCore {
 
             let first_instance = self.instances.len();
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
-            let (faded_slot, text_start) = if painted {
+            let (faded_slot, text_start, border_inset) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
@@ -758,7 +758,7 @@ impl RuntimeCore {
                     sel_ranges: &[], mark_ranges: &[],
                     video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
-            } else { (None, None) };
+            } else { (None, None, [0.0; 4]) };
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
             if (eff_brightness - 1.0).abs() > 1e-6 { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
             if let Some(matrix) = eff_color_matrix { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -772,6 +772,7 @@ impl RuntimeCore {
                 clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)),
             );
             if let Some(at) = faded_slot { for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; } }
+            border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);
             inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);

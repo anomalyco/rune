@@ -110,11 +110,6 @@ impl RuntimeCore {
             if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
                 return;
             }
-            if bbox_css[2] <= clip_rect[0] || bbox_css[0] >= clip_rect[0] + clip_rect[2]
-                || bbox_css[3] <= clip_rect[1] || bbox_css[1] >= clip_rect[1] + clip_rect[3]
-            {
-                return;
-            }
             let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
                 if anc.vis.radii() != [0.0; 4] {
                     self.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
@@ -125,6 +120,23 @@ impl RuntimeCore {
             let half = clip_rect[2].min(clip_rect[3]) * 0.5;
             let sc_p = self.paint.inh_scratch[p].scale;
             let clip_radii = raw_radii.map(|v| (v.max(0.0) * sc_p * z).min(half));
+            let border_inset_px = self.node_active_border_inset_px(p, self.env.scale);
+            let (clip_rect, clip_radii) = if border_inset_px != [0.0; 4] {
+                let (inner_rect, inner_radii) =
+                    border::inset_box(clip_rect, clip_radii, border_inset_px.map(|v| v / ws));
+                let inner_half = inner_rect[2].min(inner_rect[3]) * 0.5;
+                (inner_rect, inner_radii.map(|v| v.clamp(0.0, inner_half)))
+            } else {
+                (clip_rect, clip_radii)
+            };
+            if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
+                return;
+            }
+            if bbox_css[2] <= clip_rect[0] || bbox_css[0] >= clip_rect[0] + clip_rect[2]
+                || bbox_css[3] <= clip_rect[1] || bbox_css[1] >= clip_rect[1] + clip_rect[3]
+            {
+                return;
+            }
             if clip_radii.iter().any(|&v| v > 0.05) {
                 let max_l = clip_radii[0].max(clip_radii[3]);
                 let max_r = clip_radii[1].max(clip_radii[2]);

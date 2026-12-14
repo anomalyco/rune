@@ -610,9 +610,10 @@ impl RuntimeCore {
                         || self.paint.drawn[p].map(|v| v * s),
                         |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s],
                     );
+                let r = [x, y, x + w, y + h];
                 let mask = self.clamp_to_scroll_viewport(
                     p,
-                    [x, y, x + w, y + h],
+                    r,
                     pinh.snap_off() || ancestor.vis_flags.no_pixel_snap(),
                     s,
                 );
@@ -632,16 +633,27 @@ impl RuntimeCore {
                     .map(|radius| {
                         let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s)
                             .min(mw.min(mh) * 0.5);
-                        if ancestor.vis_flags.continuous_corners() {
+                        if ancestor.vis_flags.continuous_corners() && radius > 0.0 {
                             -radius
                         } else {
                             radius
                         }
                     });
+                let border_inset = self.node_active_border_inset_px(p, s);
+                let (mask, radii) = if border_inset != [0.0; 4] {
+                    let (inner_edges, inner_round) =
+                        border_paint::inset_round_mask_for_border(r, (mask, radii), border_inset);
+                    (inner_edges, inner_round.map_or([0.0; 4], |(_, ir)| ir))
+                } else {
+                    (mask, radii)
+                };
+                let (mw, mh) = ((mask[2] - mask[0]).max(0.0), (mask[3] - mask[1]).max(0.0));
                 let start = self.instances.len();
                 let mut marker =
                     Instance::begin_layer([mask[0], mask[1], mw, mh], mask, Default::default());
-                marker.round_clip_corners(radii);
+                if radii != [0.0; 4] {
+                    marker.round_clip_corners(radii);
+                }
                 self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
             }

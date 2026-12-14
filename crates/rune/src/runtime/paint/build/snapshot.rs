@@ -631,10 +631,9 @@ impl RuntimeCore {
     pub(super) fn paint_or_snapshot_node_box(
         &mut self,
         node: primitives::NodePaint<'_>,
-    ) -> (Option<usize>, Option<usize>) {
+    ) -> (Option<usize>, Option<usize>, [f32; 4]) {
         if self.paint.is_snapshot() {
-            self.snapshot_node_box(node);
-            (None, None)
+            (None, None, self.snapshot_node_box(node))
         } else {
             self.paint_node_box(node)
         }
