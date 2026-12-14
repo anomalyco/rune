@@ -375,7 +375,11 @@ impl SurfaceInterface for MetalSurface {
         {
             shared.cancel_pace_wake(surface_id);
         }
-        let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format, usage)), shared: None };
+        let raw = match &shared {
+            Some(s) => s.pool.make_drawable_texture(raw_texture, format, usage),
+            None => Arc::new(TextureRaw::drawable(raw_texture, format, usage)),
+        };
+        let texture = MetalTexture { raw, shared: shared.clone() };
         let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), surface_id, shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
     }

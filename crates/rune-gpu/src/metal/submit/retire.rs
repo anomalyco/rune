@@ -193,7 +193,7 @@ impl Shared {
             // Drop the completed command buffer before any object it referenced without retaining.
             drop(cb);
             drop(drawable);
-            keep.clear_for_reuse();
+            keep.clear_for_reuse_with_pool(Some(&self.pool));
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
@@ -301,7 +301,11 @@ impl Shared {
                     self.trim_spares(false);
                     return Err(wgpu::PollError::Timeout);
                 }
-                self.trim_spares(submission_index.is_none());
+                let force_idle = submission_index.is_none();
+                self.trim_spares(force_idle);
+                if force_idle {
+                    self.trim_submit_pool();
+                }
                 let st = self.lock();
                 return Ok(if st.queue_empty() {
                     wgpu::PollStatus::QueueEmpty
@@ -321,7 +325,11 @@ impl Shared {
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         self.wait_cbs_through(target);
         self.retire_inner(true, true);
-        self.trim_spares(submission_index.is_none());
+        let force_idle = submission_index.is_none();
+        self.trim_spares(force_idle);
+        if force_idle {
+            self.trim_submit_pool();
+        }
         let st = self.lock();
         Ok(if st.queue_empty() {
             wgpu::PollStatus::QueueEmpty

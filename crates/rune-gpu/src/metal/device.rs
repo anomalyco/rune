@@ -87,6 +87,8 @@ pub(crate) struct Shared {
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
     pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
+    /// Bounded steady-frame submission recycling pool (strict leaf lock).
+    pub(super) pool: super::pool::SubmitPool,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.

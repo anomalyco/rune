@@ -166,13 +166,15 @@ impl QueueInterface for MetalQueue {
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
-                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.take_pending_cpu_zeroes());
+                if recorded.has_pending_cpu_zeroes() {
+                    self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
+                }
                 recorded.commit_pending_inits();
                 recorded.commit_pending_discards();
                 let (cb, mut keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;
-                keep.stamp_submit(value);
+                keep.stamp_submit_with_pool(value, Some(&self.0.pool));
                 if drawable {
                     st.held = Some(Held { cb, value, keep, has_external_wait });
                 } else {
