@@ -463,6 +463,10 @@ pub(super) fn sync_scroll_viewports(
             let _ = e.snap_phase.step(SnapEvent::Concealed);
             e.slack = scroll_bottom::Slack::landed(viewport);
             e.x = AxisScroll::default();
+            e.prev_layout_overflow = None;
+            e.paint_drawn_y = 0.0;
+            e.paint_exact_y = 0.0;
+            e.paint_scroll_idx = None;
         }
         if !sp.stick_bottom {
             e.unpin();

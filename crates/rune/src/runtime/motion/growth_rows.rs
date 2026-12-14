@@ -100,6 +100,9 @@ impl RuntimeCore {
         self.paint.row_dy.clear();
         self.paint.row_h.clear();
         self.paint.row_mask.clear();
+        self.paint.row_phase_pt.clear();
+        self.paint.row_after_phase_pt.clear();
+        self.paint.row_dy_exact.clear();
         self.paint.clear_row_lifts();
         self.motion.has_active_growth = false;
         if self.motion.stacks.is_empty() {
@@ -137,8 +140,13 @@ impl RuntimeCore {
             let mut y = f64::from(stack.pad_top) - scene_before;
             let mut first_row = true;
             let mut settled_prefix = true;
+            let mut prefix_pt = stack.pinned_lead;
             for id in &stack.order {
-                let Some(g) = self.motion.grows.get(id) else { continue };
+                let after_add = stack.pinned_after.get(id).copied().unwrap_or(0.0);
+                let Some(g) = self.motion.grows.get(id) else {
+                    prefix_pt += after_add;
+                    continue;
+                };
                 if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
                 let (mt, mb) = stack.row_margin(id, g.h);
@@ -150,9 +158,23 @@ impl RuntimeCore {
                     let row_unsettled = (g.h - (target[3] - target[1])).abs() > 1e-4
                         || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
-                    let diff = (cur - top_rel) as f32;
+                    let diff64 = cur - top_rel;
+                    let diff = diff64 as f32;
                     if !(settled_prefix && origin != 0.0 && diff.abs() <= 1e-3) {
                         self.paint.row_dy[ri] += diff;
+                        if diff64 != 0.0 || !self.paint.row_dy_exact.is_empty() {
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_dy_exact[ri] += diff64;
+                        }
+                    }
+                    if prefix_pt != 0.0 {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_phase_pt[ri] += prefix_pt;
+                    }
+                    prefix_pt += after_add;
+                    if prefix_pt != 0.0 {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_after_phase_pt[ri] += prefix_pt;
                     }
                     settled_prefix &= !row_unsettled;
                     self.paint.row_h[ri] = g.h;
@@ -202,15 +224,24 @@ impl RuntimeCore {
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);
                     }
-                } else if g.h > 1e-4 || mt.abs() > 1e-4 || mb.abs() > 1e-4 {
-                    settled_prefix = false;
+                } else {
+                    prefix_pt += after_add;
+                    if g.h > 1e-4 || mt.abs() > 1e-4 || mb.abs() > 1e-4 {
+                        settled_prefix = false;
+                    }
                 }
                 y = cur + f64::from(g.h) + f64::from(mb);
             }
             // The stack itself presents the rows' heights, which scrolling follows.
             self.paint.row_h[ci] = (y + f64::from(stack.pad_bottom)) as f32;
             for (id, dy) in stack.slides.shifts() {
-                if let Some(&i) = self.tree.node_index.get(&id) { self.paint.row_dy[i] += dy; }
+                if let Some(&i) = self.tree.node_index.get(&id) {
+                    self.paint.row_dy[i] += dy;
+                    if dy != 0.0 || !self.paint.row_dy_exact.is_empty() {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_dy_exact[i] += f64::from(dy);
+                    }
+                }
             }
         }
         // The height spring may finish before the presence fade. The row has left
@@ -239,17 +270,28 @@ impl RuntimeCore {
             let (ri, lift) = self.paint.row_lifts()[idx];
             let mut k = ri + 1;
             while k < n_nodes && self.tree.nodes[k].parent().is_some_and(|p| p >= ri) {
-                if self.tree.nodes[k].parent() == Some(ri) { self.paint.row_dy[k] -= lift; }
+                if self.tree.nodes[k].parent() == Some(ri) {
+                    self.paint.row_dy[k] -= lift;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[k] -= f64::from(lift);
+                    }
+                }
                 k += 1;
             }
             let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
-            if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
+            if let Some(&h) = header.filter(|&&h| h > ri && h < k) {
+                self.paint.row_dy[h] += lift;
+                if !self.paint.row_dy_exact.is_empty() {
+                    self.paint.row_dy_exact[h] += f64::from(lift);
+                }
+            }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
         // `min_top` (unless its layout already puts it there). Live rows at their layout move
         // nothing; exiting elements preserve the `ride_bottom` offset they held before exit start
         // so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
-        if any_row_unsettled {
+        let any_ride_phase = !self.paint.row_after_phase_pt.is_empty();
+        if any_row_unsettled || any_ride_phase {
             for i in 0..n_nodes {
                 use crate::el::RowBottom;
                 let Some(ride) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
@@ -257,6 +299,9 @@ impl RuntimeCore {
                 if self.subtree_exiting(i) {
                     if let Some(&frozen) = self.motion.ride_dy.get(&id) {
                         self.paint.row_dy[i] += frozen;
+                        if !self.paint.row_dy_exact.is_empty() {
+                            self.paint.row_dy_exact[i] += f64::from(frozen);
+                        }
                     }
                     continue;
                 }
@@ -272,23 +317,36 @@ impl RuntimeCore {
                         let RowBottom::Move { min_top_bits } = ride else {
                             // Apply the row's actual displacement to the painted frame only.
                             // Its own children (including bottom riders) still use the row.
-                            if self.paint.row_h[i] < 0.0 {
+                            if any_row_unsettled && delta.abs() > 1e-4 && self.paint.row_h[i] < 0.0 {
                                 self.paint.row_h[i] = (self.tree.nodes[i].local.h + delta).max(0.0);
                             }
                             break;
                         };
-                        let min_top = f32::from_bits(min_top_bits);
-                        let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
-                        let deficit = self.nested_growth_height_delta(i);
-                        let effective_layout_h = if deficit > 0.0 {
-                            (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
-                        } else {
-                            (layout_h - deficit).max(0.0)
-                        };
-                        let shift = (self.paint.row_h[anc] - effective_layout_h).max((min_top - local_y).min(0.0));
-                        if shift.abs() > 1e-4 {
-                            self.paint.row_dy[i] += shift;
-                            applied = shift;
+                        let phase_delta = self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc);
+                        if phase_delta != 0.0 {
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_phase_pt[i] += phase_delta;
+                        }
+                        if any_row_unsettled {
+                            let min_top = f32::from_bits(min_top_bits);
+                            let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
+                            let deficit = self.nested_growth_height_delta(i);
+                            let effective_layout_h = if deficit > 0.0 {
+                                (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
+                            } else {
+                                (layout_h - deficit).max(0.0)
+                            };
+                            let shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
+                                .max(f64::from((min_top - local_y).min(0.0)));
+                            let shift = shift64 as f32;
+                            if shift.abs() > 1e-4 {
+                                self.paint.row_dy[i] += shift;
+                                if !self.paint.row_dy_exact.is_empty() || phase_delta != 0.0 {
+                                    self.paint.ensure_row_phases(n_nodes);
+                                    self.paint.row_dy_exact[i] += shift64;
+                                }
+                                applied = shift;
+                            }
                         }
                         break;
                     }
@@ -326,6 +384,9 @@ impl RuntimeCore {
                 if !keep_live {
                     self.paint.ensure_growth_rows(n_nodes);
                     self.paint.row_dy[i] += dy;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[i] += f64::from(dy);
+                    }
                 }
                 return true;
             }

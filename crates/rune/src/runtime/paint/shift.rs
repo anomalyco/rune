@@ -206,6 +206,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
         && n.growth.is_none()
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
+        && !(rt.paint.row_phase_pt_at(i) != 0.0 && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()))
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()
         && c.snap_phase_err.is_finite()

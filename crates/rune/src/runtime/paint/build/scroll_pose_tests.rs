@@ -255,3 +255,52 @@ fn growth_row_snapped_bottom_matches_shared_sibling_top_edge() {
     );
     assert_eq!(bottom, Some(504.0));
 }
+
+#[test]
+fn causal_fold_phase_quad_cancels_stationary_suffix_across_fractional_scales() {
+    use crate::runtime::scroll::drawn::grid_f64;
+
+    let scales = [1.1_f32, 1.25, 1.3333334, 1.5, 1.75, 1.8, 1.8125, 1.98, 2.0, 2.25];
+    let folds = [17.0_f64, 33.5, 56.0, 83.25, 164.0];
+    for scale in scales {
+        let s64 = f64::from(scale);
+        let base_scroll = 1128.3_f64;
+        let base_drawn = grid_f64(base_scroll, scale);
+        let base_rigid = quantize_rigid_y(
+            -(base_drawn as f32),
+            -base_drawn - f64::from(-(base_drawn as f32)),
+            0.0,
+            0.0,
+            scale,
+        );
+        let suffix_y0 = 1632.0_f64;
+        let base_u0 = quantize_px_f64(suffix_y0 * s64);
+        let base_r1 = (base_u0 + 0.5).floor() + (base_rigid + 0.5).floor();
+
+        for dh in folds {
+            for step in 0..=64 {
+                let cur_dh = dh * (step as f64 / 64.0);
+                let exact_now = base_scroll + cur_dh;
+                let drawn_now = grid_f64(exact_now, scale);
+                let rdy_exact = cur_dh - dh;
+                let mut pinh_rigid = -(drawn_now as f32);
+                let mut rigid_err = -drawn_now - f64::from(pinh_rigid);
+                add_f64_err(&mut pinh_rigid, &mut rigid_err, rdy_exact);
+
+                let quant_cancel = drawn_now - exact_now;
+                let quad = wrap_phase_quad((dh + quant_cancel) * s64, dh * s64, 0);
+                let mut cold = InhCold { in_scroll: true, ..InhCold::DEFAULT };
+                combine_phase_quad(&mut cold, quad);
+
+                let rigid_now = quantize_rigid_y(pinh_rigid, rigid_err, cold.snap_phase, cold.snap_phase_err, scale);
+                let u0_now = quantize_px_f64((suffix_y0 + dh) * s64 - cold.snap_phase_exact);
+                let r1_now = (u0_now + 0.5).floor() + (rigid_now + 0.5).floor();
+                assert_eq!(
+                    r1_now.to_bits(),
+                    base_r1.to_bits(),
+                    "scale={scale} dh={dh} step={step}: causal phase quad drifted {base_r1} -> {r1_now}"
+                );
+            }
+        }
+    }
+}

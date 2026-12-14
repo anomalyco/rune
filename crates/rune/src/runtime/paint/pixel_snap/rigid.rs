@@ -288,7 +288,9 @@ impl Glides {
                     let release_px = if hold_corr[a] {
                         target_raw[a]
                             .filter(|v| v.is_finite())
-                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - raw[a]).abs() * 0.5).min(RIGID_RELEASE_PX))
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - raw[a]).abs().max((to_corr - from_corr).abs()).min(RIGID_RELEASE_PX)
+                            })
                     } else {
                         RIGID_RELEASE_PX
                     };
@@ -315,16 +317,14 @@ impl Glides {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
                     // half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) continues from
                     // 10.0 px with zero jump and releases smoothly over the first 1 px.
-                    let target_span = if hold_corr[a] {
-                        target_raw[a]
-                            .filter(|v| v.is_finite())
-                            .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
-                    } else {
-                        RIGID_RELEASE_PX
-                    };
                     let (from_corr, to_corr, travel, release_px) = if hold_corr[a] {
                         let fc = if rc.abs() < RIGID_EPS { 0.0 } else { rc };
                         let tc = target_corr[a].unwrap_or(fc);
+                        let target_span = target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - prev_raw).abs().max((tc - fc).abs()).min(RIGID_RELEASE_PX)
+                            });
                         let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(target_span) };
                         (fc, tc, trv, target_span)
                     } else if delta < RIGID_RELEASE_PX {
@@ -367,28 +367,31 @@ impl Glides {
                 && !direct_hint[a]
                 && matches!(tr.phase[a], RigidPhase::Moving { held: true, .. });
             if moving_hint[a] || (delta > RIGID_EPS && !reflow_only[a] && !held_stopping) {
-                let target_span = if hold_corr[a] {
-                    target_raw[a]
-                        .filter(|v| v.is_finite())
-                        .map_or(RIGID_RELEASE_PX, |traw| ((traw - prev_raw).abs() * 0.5).min(RIGID_RELEASE_PX))
-                } else {
-                    RIGID_RELEASE_PX
+                let target_span_for = |fc: f32, tc: f32| {
+                    if hold_corr[a] {
+                        target_raw[a]
+                            .filter(|v| v.is_finite())
+                            .map_or(RIGID_RELEASE_PX, |traw| {
+                                (traw - prev_raw).abs().max((tc - fc).abs()).min(RIGID_RELEASE_PX)
+                            })
+                    } else {
+                        RIGID_RELEASE_PX
+                    }
                 };
                 let (from_corr, to_corr, travel, release_px) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
                         let fc = tr.corr[a];
                         let tc = if hold_corr[a] { target_corr[a].unwrap_or(fc) } else { 0.0 };
-                        let trv = if (tc - fc).abs() < RIGID_EPS {
-                            0.0
-                        } else {
-                            delta.min(target_span)
-                        };
-                        (fc, tc, trv, target_span)
+                        let span = target_span_for(fc, tc);
+                        let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(span) };
+                        (fc, tc, trv, span)
                     }
                     RigidPhase::Moving { from_corr, to_corr, travel, release_px, .. } => {
                         let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
                         if (next_to - to_corr).abs() >= RIGID_EPS {
-                            (tr.corr[a], next_to, delta.min(target_span), target_span)
+                            let fc = tr.corr[a];
+                            let span = target_span_for(fc, next_to);
+                            (fc, next_to, delta.min(span), span)
                         } else if (to_corr - from_corr).abs() < RIGID_EPS {
                             (from_corr, to_corr, 0.0, release_px)
                         } else {

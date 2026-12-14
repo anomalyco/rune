@@ -505,6 +505,9 @@ required-features = ["devtools"]
 name = "stationary_fold_paint_stability"
 
 [[test]]
+name = "pinned_fold_upper_stability"
+
+[[test]]
 name = "motion_gate_ci"
 required-features = ["devtools"]
 

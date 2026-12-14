@@ -88,6 +88,10 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
+    /// Lazy per-node causal pinned-growth prefix phase (pt), post-row phase, and exact `f64` row dy.
+    pub(in crate::runtime) row_phase_pt: Vec<f64>,
+    pub(in crate::runtime) row_after_phase_pt: Vec<f64>,
+    pub(in crate::runtime) row_dy_exact: Vec<f64>,
     /// Highest opaque bottom-edge position `h - mask` presented on each growing row, so
     /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
     pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
@@ -278,6 +282,9 @@ impl PaintState {
             row_dy: Vec::new(),
             row_h: Vec::new(),
             row_mask: Vec::new(),
+            row_phase_pt: Vec::new(),
+            row_after_phase_pt: Vec::new(),
+            row_dy_exact: Vec::new(),
             edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
             seen: BitVec::new(),

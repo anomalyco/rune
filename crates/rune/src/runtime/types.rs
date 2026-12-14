@@ -241,6 +241,15 @@ pub(crate) struct ScrollState {
     /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
     /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
     pub(super) fling_snap: [bool; 2],
+    /// Last committed layout overflow (points, negative while content fits), updated at the end of
+    /// commit layout/scroll sync so `apply_growth_stack` knows pre-commit spare/available room.
+    pub(super) prev_layout_overflow: Option<f64>,
+    /// Drawn vertical scroll offset (points) painted for this viewport on the current frame.
+    pub(super) paint_drawn_y: f64,
+    /// Exact unquantized vertical scroll offset (points) painted for this viewport on this frame.
+    pub(super) paint_exact_y: f64,
+    /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
+    pub(super) paint_scroll_idx: Option<usize>,
 }
 
 impl ScrollState {
@@ -434,9 +443,50 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+    /// Last committed Taffy vertical slot extent per live row (`layout_h + mt + mb`), for causal
+    /// pinned-growth delta accounting across commits.
+    pub(super) layout_slots: HashMap<NodeId, f64>,
+    /// Stack row gap at the previous commit, for gap delta accounting when rows enter `closing`.
+    pub(super) prev_gap: f32,
+    /// Causal pinned-growth phase (points) folded from rows that retired ahead of `order[0]`.
+    pub(super) pinned_lead: f64,
+    /// Causal pinned-growth scroll-absorbed phase (points) accumulated strictly after each row.
+    pub(super) pinned_after: HashMap<NodeId, f64>,
+    /// Effective display scale `pinned_lead` / `pinned_after` were accumulated at; scale change resets them.
+    pub(super) pinned_scale: f32,
 }
 
 impl Stack {
+    /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
+    /// `order`, or into `pinned_lead` if none precedes it.
+    #[inline]
+    pub(in crate::runtime) fn fold_retired_pinned_after(
+        pinned_after: &mut HashMap<NodeId, f64>,
+        pinned_lead: &mut f64,
+        old: NodeId,
+        prev_surviving: Option<NodeId>,
+    ) {
+        if let Some(v) = pinned_after.remove(&old)
+            && v != 0.0
+        {
+            match prev_surviving {
+                Some(prev) => {
+                    let entry = pinned_after.entry(prev).or_insert(0.0);
+                    *entry += v;
+                    if entry.abs() < 1e-9 {
+                        pinned_after.remove(&prev);
+                    }
+                }
+                None => {
+                    *pinned_lead += v;
+                    if pinned_lead.abs() < 1e-9 {
+                        *pinned_lead = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether row `id` currently has an active or deferred target taller than its height.
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {

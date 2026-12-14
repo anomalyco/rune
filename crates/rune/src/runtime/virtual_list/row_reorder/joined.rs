@@ -122,6 +122,9 @@ impl RuntimeCore {
                 if delta != 0.0 || !self.paint.row_dy.is_empty() {
                     self.paint.ensure_growth_rows(self.tree.nodes.len());
                     self.paint.row_dy[a] += delta;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[a] += f64::from(delta);
+                    }
                 }
                 // These complete faces were both visible before the reorder and have not
                 // grown. Only their surrounding room changes. Don't composite their words

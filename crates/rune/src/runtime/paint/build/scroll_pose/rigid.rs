@@ -110,7 +110,7 @@ pub(super) fn should_snap_fast_wheel_axis(
 }
 
 #[inline]
-fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
+pub(super) fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
     scroll_pixel_snap_for(
         s,
         cfg!(target_os = "android"),
@@ -202,13 +202,31 @@ impl RuntimeCore {
             && growth_tracks_scroll;
         let y_driven = scroll_driven
             || (n.scroll.is_some() && (st.pinned() || hold_target_y) && stack_moving);
-        let target_y_end = hold_corr_y && hold_target_y && !st.pinned();
+        let target_y_end = hold_corr_y && (hold_target_y || st.pinned());
         let reflow_only_y = !y_driven
             && !hand_y
             && !user_hand_y
             && !(stack_moving && growth_tracks_scroll)
             && self.scene.store().active_len() == 0;
         (y_driven, reflow_only_y, hold_corr_y, target_y_end)
+    }
+
+    /// Resting vertical scroll offset (points) a pinned `stick_bottom` viewport `i` settles to
+    /// once all enclosing growth stacks finish animating.
+    #[inline]
+    pub(in crate::runtime::paint::build) fn viewport_pinned_aim_y(
+        &self,
+        i: usize,
+        st: &ScrollState,
+    ) -> Option<f64> {
+        if !st.pinned() || !self.tree.nodes[i].scroll.is_some_and(|sp| sp.stick_bottom) {
+            return None;
+        }
+        let aim = st
+            .prev_layout_overflow
+            .unwrap_or_else(|| self.scroll_layout_overflow(i))
+            .max(0.0);
+        aim.is_finite().then_some(aim)
     }
 
     #[cfg(test)]
@@ -305,10 +323,12 @@ impl RuntimeCore {
                 {
                     let target_offset = self
                         .viewport_fold_hold_target_y(i, st)
+                        .or_else(|| self.viewport_pinned_aim_y(i, st))
                         .unwrap_or_else(|| st.laid().unwrap_or(st.max));
+                    let target_drawn = crate::runtime::scroll::drawn::grid_f64(target_offset, s);
                     let target_rigid_y64 = f64::from(next_rigid[1])
                         + next_cold.scroll_rigid_err
-                        + (drawn_now - target_offset);
+                        + (drawn_now - target_drawn);
                     if target_offset.is_finite() && target_rigid_y64.is_finite() {
                         let y32 = target_rigid_y64 as f32;
                         Some(quantize_rigid_y(

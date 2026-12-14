@@ -229,6 +229,9 @@ impl RuntimeCore {
             st_moving |= !stack.pending_heights.is_empty();
             let closing = &stack.closing;
             let margins = &mut stack.margins;
+            let pinned_after = &mut stack.pinned_after;
+            let pinned_lead = &mut stack.pinned_lead;
+            let mut last_kept: Option<NodeId> = None;
             stack.order.retain(|id| {
                 let keep = !closing.contains_key(id)
                     || self
@@ -241,6 +244,9 @@ impl RuntimeCore {
                     if !margins.is_empty() {
                         margins.remove(id);
                     }
+                    Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
+                } else {
+                    last_kept = Some(*id);
                 }
                 keep
             });
