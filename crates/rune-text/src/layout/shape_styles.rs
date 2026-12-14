@@ -319,6 +319,54 @@ fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> 
     table.saturating_add(entries)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PlainAsciiPlanKey {
+    pub(super) shaped_epoch: u64,
+    pub(super) collection_families: usize,
+    pub(super) font_files_len: usize,
+    pub(super) family_features_hash: u64,
+    pub(super) family: Family,
+    pub(super) weight_bits: u32,
+    pub(super) italic: bool,
+    pub(super) style_features: &'static str,
+    pub(super) elem_features_hash: u64,
+}
+
+#[derive(Clone)]
+pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[parley::FontFeature]>) }
+
+pub(super) struct PlainAsciiReadyPlan {
+    pub(super) hint: Option<(parley_engine::FontInstance, u128)>,
+    pub(super) sans: Rc<[FontFamilyName<'static>]>,
+    pub(super) features: Box<[parley::FontFeature]>,
+    pub(super) ligated: PlainAsciiLigated,
+    pub(super) explicit_trak: Option<bool>,
+    pub(super) stripped: bool,
+    pub(super) unligated: Option<Box<[parley::FontFeature]>>,
+    pub(super) predicted_family_feats: Option<Rc<[([u8; 4], u16)]>>,
+    pub(super) base_axes: Rc<[parley::FontVariation]>,
+}
+
+#[derive(Clone)]
+pub(super) enum PlainAsciiPlan { Ineligible, Ready(Rc<PlainAsciiReadyPlan>) }
+
+#[derive(Clone)]
+pub(super) struct PlainAsciiPlanEntry {
+    pub(super) elem_features: Option<Rc<[([u8; 4], u16)]>>,
+    pub(super) plan: PlainAsciiPlan,
+}
+
+/// 1-slot front cache + bounded 32-entry map of resolved plain-ASCII face plans, owned by
+/// [`FamilyStackCache`] so heap accounting, `CACHES_GAUGE`, invalidation, and idle teardown stay
+/// unified.
+#[derive(Default)]
+pub(super) struct PlainAsciiPlanCache {
+    pub(super) last: Option<(PlainAsciiPlanKey, PlainAsciiPlanEntry)>,
+    pub(super) map: FxHashMap<PlainAsciiPlanKey, PlainAsciiPlanEntry>,
+    #[cfg(test)] pub(crate) builds: usize,
+    #[cfg(test)] pub(crate) hits: usize,
+}
+
 /// Cached resolved `with_symbols` family stacks and active `FamilyId` slices for `Family::Sans`,
 /// `Family::Mono`, `Family::SystemMono`, and bounded `Family::Named` lists, keyed by exact
 /// input equality plus monotonic alias/epoch/font counters, alongside the reusable shape scratch.
@@ -335,7 +383,7 @@ pub(crate) struct FamilyStackCache {
     alias_len: usize,
     shaped_epoch: u64,
     font_files_len: usize,
-    collection_families: usize,
+    pub(super) collection_families: usize,
     full_faces_count: usize,
     emoji_key: Option<&'static str>,
     lazy_pua_key: (usize, u64),
@@ -347,6 +395,7 @@ pub(crate) struct FamilyStackCache {
     mono_ids: Option<Rc<[FamilyId]>>,
     system_mono_ids: Option<Rc<[FamilyId]>>,
     named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
     #[cfg(test)]
@@ -386,11 +435,12 @@ impl FamilyStackCache {
             .saturating_add(id_slice_bytes(self.mono_ids.as_deref()))
             .saturating_add(id_slice_bytes(self.system_mono_ids.as_deref()))
             .saturating_add(named_map_bytes(&self.named_ids, |v| id_slice_bytes(Some(v))))
+            .saturating_add(self.plain_ascii_plan.heap_bytes())
             .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
     }
 
     #[inline]
-    fn sync_gauge(&mut self) {
+    pub(super) fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             self.lease.set(self.heap_bytes());
         }
@@ -423,6 +473,7 @@ impl FamilyStackCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids = FxHashMap::default();
+        self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();
     }
@@ -536,6 +587,7 @@ impl FamilyStackCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids.clear();
+        self.plain_ascii_plan.clear();
         self.sync_gauge();
     }
 }
