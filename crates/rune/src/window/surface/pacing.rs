@@ -439,7 +439,7 @@ pub(crate) fn acquire_with_cause(
 
 /// Bridge into the vendored `wgpu-hal` Vulkan one-shot acquire-timeout cap
 /// (`wgpu_hal::vulkan::Surface::set_next_acquire_timeout`), using the `without_patch` trait
-/// fallback so downstream workspaces without `[patch.crates-io]` still compile.
+/// fallback so downstream workspaces without `[patch.crates-io]` fail closed instead of blocking.
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[allow(unsafe_code)]
 mod vulkan_acquire_timeout {
@@ -449,24 +449,27 @@ mod vulkan_acquire_timeout {
     mod without_patch {
         #[allow(dead_code)]
         pub(super) trait AcquireTimeout {
-            fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) {}
+            fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool {
+                false
+            }
         }
 
         impl AcquireTimeout for wgpu::hal::vulkan::Surface {}
     }
 
-    pub(super) fn set(surface: &wgpu::Surface<'_>, timeout: Option<std::time::Duration>) {
+    pub(super) fn set(surface: &wgpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
         // SAFETY: borrows the Vulkan HAL surface handle only to stage a one-shot acquire timeout cap.
-        if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
             let hal: &wgpu::hal::vulkan::Surface = &hal;
-            hal.set_next_acquire_timeout(timeout);
-        }
+            hal.set_next_acquire_timeout(timeout)
+        })
     }
 }
 
 /// Like [`acquire_checked`], capping Vulkan's next `vkAcquireNextImageKHR` timeout to `timeout`
 /// so a covered Wayland `after_committed` draw fails fast with [`Missed::Timeout`] instead of
-/// stalling the UI thread for `wgpu`'s 1-second default when all swapchain images are held.
+/// stalling the UI thread for `wgpu`'s 1-second default when all swapchain images are held (and
+/// fails closed to `Missed::Timeout` if the timeout cap is unavailable).
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_checked_capped(
@@ -482,7 +485,7 @@ pub(crate) fn acquire_checked_capped(
     struct ClearTimeout<'a, 'b>(&'a wgpu::Surface<'b>);
     impl Drop for ClearTimeout<'_, '_> {
         fn drop(&mut self) {
-            vulkan_acquire_timeout::set(self.0, None);
+            let _ = vulkan_acquire_timeout::set(self.0, None);
         }
     }
     let _clear = ClearTimeout(surface);
@@ -496,9 +499,11 @@ pub(crate) fn acquire_checked_capped(
         false,
         None,
         || {
-            vulkan_acquire_timeout::set(surface, Some(timeout));
+            if !vulkan_acquire_timeout::set(surface, Some(timeout)) {
+                return Err(Missed::Timeout);
+            }
             let res = Missed::of(surface.get_current_texture());
-            vulkan_acquire_timeout::set(surface, None);
+            let _ = vulkan_acquire_timeout::set(surface, None);
             res
         },
         || TimeoutCause::Other,

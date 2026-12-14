@@ -468,19 +468,18 @@ impl OverlayCore {
         app.cancel_all_after_committed();
     }
 
-    /// Runs `completed` callbacks on the UI thread in order and flushes any `Tx` side effects
-    /// without marking the overlay dirty when callbacks perform no frame-affecting work.
+    /// Runs `completed` callbacks on the UI thread in order and flushes any `Tx` side effects.
+    /// When the overlay is shown and resting, triggers a quiet check so callbacks that do not
+    /// change the view skip a redundant GPU draw while callbacks that mutate state repaint,
+    /// matching [`OverlayCore::deliver_after_presented`].
     pub(super) fn deliver_after_committed(
         &mut self,
         app: &mut dyn OverlayApp,
         completed: Vec<(u64, CommittedOutcome)>,
     ) {
         let mut any = false;
-        let mut stale = false;
         for (id, outcome) in completed {
-            let (ran, changed) = app.deliver_after_committed(id, outcome);
-            any |= ran;
-            stale |= changed;
+            any |= app.deliver_after_committed(id, outcome);
         }
         if !any {
             return;
@@ -490,29 +489,14 @@ impl OverlayCore {
             app.rt_mut().shell_request.take(),
             Some(crate::el::Shell::Close)
         );
-        let was_dirty = self.dirty;
         if !close_requested {
             self.open_popup(app);
+            self.open_file_dialog(app);
         }
-        let popup_dirtied = !was_dirty && self.dirty;
-        let dialog_answered = if close_requested {
-            false
-        } else {
-            self.open_file_dialog(app)
-        };
         app.rt_mut().schedule_pending_wakes();
         self.take_window_requests(app.rt_mut());
         if close_requested {
             self.hide(app);
-            return;
-        }
-        let needs_redraw = stale
-            || popup_dirtied
-            || dialog_answered
-            || app.rt().stale()
-            || app.rt().needs_commit()
-            || app.rt().has_input_waiting();
-        if !needs_redraw {
             return;
         }
         if self.presence.drawing() {

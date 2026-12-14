@@ -9591,7 +9591,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..e35e981 100644
+index 51e7414..14ce060 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -9617,7 +9617,7 @@ index 51e7414..e35e981 100644
              entry: _,
              has_nv_optimus,
              android_sdk_version,
-@@ -275,6 +284,43 @@ impl Surface {
+@@ -275,6 +284,47 @@ impl Surface {
              .expect("Surface should have a native Vulkan swapchain")
              .set_next_present_time(present_timing);
      }
@@ -9648,20 +9648,24 @@ index 51e7414..e35e981 100644
 +
 +    /// Rune: caps the timeout of the next `acquire_texture` call on this surface's active native
 +    /// Vulkan swap chain (one-shot, consumed by that acquire). Passing `None` clears any pending
-+    /// cap. Ignored when unconfigured or not a native Vulkan swap chain.
-+    pub fn set_next_acquire_timeout(&self, timeout: Option<core::time::Duration>) {
++    /// cap. Returns `true` when applied to a configured native Vulkan swap chain, or `false` when
++    /// unconfigured or not backed by a native Vulkan swap chain.
++    pub fn set_next_acquire_timeout(&self, timeout: Option<core::time::Duration>) -> bool {
 +        let mut swapchain = self.swapchain.write();
 +        if let Some(sc) = swapchain
 +            .as_mut()
 +            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
 +        {
 +            sc.set_next_acquire_timeout(timeout);
++            true
++        } else {
++            false
 +        }
 +    }
  }
 
  #[derive(Debug)]
-@@ -323,6 +369,9 @@ struct DeviceExtensionFunctions {
+@@ -323,6 +373,9 @@ struct DeviceExtensionFunctions {
      debug_utils: Option<ext::debug_utils::Device>,
      draw_indirect_count: Option<khr::draw_indirect_count::Device>,
      timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
@@ -9671,7 +9675,7 @@ index 51e7414..e35e981 100644
      ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
      ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
      mesh_shading: Option<ext::mesh_shader::Device>,
-@@ -428,6 +477,10 @@ struct PrivateCapabilities {
+@@ -428,6 +481,10 @@ struct PrivateCapabilities {
      /// The data size parameter is just this * the group count, so we store this to not
      /// require an unnecessary parameter.
      ray_tracing_pipeline_group_data_size: u32,
@@ -9682,7 +9686,7 @@ index 51e7414..e35e981 100644
  }
 
  bitflags::bitflags!(
-@@ -520,6 +573,14 @@ struct DeviceShared {
+@@ -520,6 +577,14 @@ struct DeviceShared {
      render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
      sampler_cache: Mutex<sampler::SamplerCache>,
      memory_allocations_counter: InternalCounter,
@@ -9697,7 +9701,7 @@ index 51e7414..e35e981 100644
 
      /// Because we have cached framebuffers which are not deleted from until
      /// the device is destroyed, if the implementation of vulkan re-uses handles
-@@ -685,7 +746,11 @@ impl Drop for Queue {
+@@ -685,7 +750,11 @@ impl Drop for Queue {
  }
  #[derive(Debug)]
  enum BufferMemoryBacking {
@@ -9710,7 +9714,7 @@ index 51e7414..e35e981 100644
      VulkanMemory {
          memory: vk::DeviceMemory,
          offset: u64,
-@@ -695,19 +760,19 @@ enum BufferMemoryBacking {
+@@ -695,19 +764,19 @@ enum BufferMemoryBacking {
  impl BufferMemoryBacking {
      fn memory(&self) -> vk::DeviceMemory {
          match self {
@@ -9733,7 +9737,7 @@ index 51e7414..e35e981 100644
              Self::VulkanMemory { size, .. } => *size,
          }
      }
-@@ -817,9 +882,14 @@ pub enum TextureMemory {
+@@ -817,9 +886,14 @@ pub enum TextureMemory {
  pub struct Texture {
      raw: vk::Image,
      memory: TextureMemory,
@@ -9748,7 +9752,7 @@ index 51e7414..e35e981 100644
 
      // The `drop_guard` field must be the last field of this struct so it is dropped last.
      // Do not add new fields after it.
-@@ -1072,6 +1142,13 @@ pub struct CommandEncoder {
+@@ -1072,6 +1146,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
 
@@ -9762,7 +9766,7 @@ index 51e7414..e35e981 100644
      /// If this is true, the active renderpass enabled a debug span,
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
-@@ -1147,7 +1224,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
+@@ -1147,7 +1228,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
  pub enum ShaderModule {
      Raw(vk::ShaderModule),
      Intermediate {

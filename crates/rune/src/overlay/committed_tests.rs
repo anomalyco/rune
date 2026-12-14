@@ -95,7 +95,12 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
     overlay.poll_after_committed();
     assert!(overlay.rt.state.outcomes.is_empty());
 
-    // Next turn arrives while still clean: delivers Committed once with zero redraw.
+    // Same turn before delivery: still zero redraw scheduled.
+    assert!(!overlay.dirty, "already-current batch must stay clean until delivery");
+
+    // Next turn arrives while still clean: delivers Committed once; mutating `&mut T` inside
+    // the callback marks runtime stale so a subsequent `after_committed` waits for commit
+    // rather than falsely reporting `Committed` against uncommitted state.
     overlay.after_committed_new_turn();
     overlay.poll_after_committed();
     assert_eq!(
@@ -104,35 +109,30 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
     );
     assert!(overlay.after_committed.is_empty());
     assert!(!overlay.after_committed.has_pending_next_turn());
-    assert!(
-        !overlay.dirty,
-        "no-op already-current callback must not schedule a redraw"
-    );
-    assert!(
-        !overlay.rt.core().stale(),
-        "no-op already-current callback must not invalidate runtime"
-    );
-    assert!(
-        overlay.is_current_state_committed(),
-        "overlay must remain clean after no-op callback delivery"
-    );
 
-    // A callback that emits Tx frame work DOES schedule a redraw.
-    handle.after_committed(|s, outcome, tx| {
-        s.outcomes.push(("with_tx", outcome));
-        tx.focus("field", true);
+    // Mutating state inside an `after_committed` callback must force a subsequent
+    // `after_committed` into `WaitingCommit` instead of returning `Committed` prematurely.
+    mark_committed_clean(&mut overlay, &wakes);
+    overlay.rt.state.outcomes.clear();
+    handle.after_committed(|s, outcome, _| {
+        s.value = 7;
+        s.outcomes.push(("mutator", outcome));
     });
     overlay.sync_after_committed();
+    assert!(!overlay.dirty, "AlreadyCurrentNextTurn schedules zero redraw before delivery");
     overlay.after_committed_new_turn();
     overlay.poll_after_committed();
-    assert_eq!(
-        overlay.rt.state.outcomes.last(),
-        Some(&("with_tx", CommittedOutcome::Committed))
-    );
+    assert_eq!(overlay.rt.state.value, 7);
+    assert!(overlay.rt.core().stale(), "state mutation inside callback must mark runtime stale");
+    assert!(!overlay.is_current_state_committed());
+
+    handle.after_committed(|s, outcome, _| s.outcomes.push(("after_mutate", outcome)));
+    overlay.sync_after_committed();
     assert!(
-        overlay.dirty,
-        "callback emitting Tx frame work must mark overlay dirty"
+        overlay.after_committed.has_waiting_commit(),
+        "subsequent after_committed after state mutation must wait for commit"
     );
+    assert!(!overlay.after_committed.has_pending_next_turn());
 
     // 2. If `update` mutates `&mut T` before delivery, `AlreadyCurrentNextTurn` promotes to
     //    `WaitingCommit` so `Committed` never fires ahead of the committed buffer.
@@ -217,7 +217,6 @@ fn intervening_update_promotes_committed_next_turn_while_animation_still_deliver
         overlay.rt.state.outcomes,
         vec![("intervening", CommittedOutcome::Committed)]
     );
-    assert!(!overlay.dirty);
 
     // 2. Steady-state animation (!idle, !dirty, !stale) must NOT starve CommittedNextTurn delivery.
     let (mut overlay, handle, wakes) = make_overlay();
@@ -315,8 +314,11 @@ fn covered_wayland_mailbox_and_immediate_commit_once_without_spinning_wants_more
         overlay.note_overlay_committed(true, true);
         assert!(overlay.after_committed.has_waiting_commit());
 
-        // Visible commit finishes: moves to `CommittedNextTurn`, while `wants_more` remains false
-        // so covered animations do not spin `ControlFlow::Poll`.
+        // Visible commit finishes (matching real `submit_and_present` + `settle` clearing `dirty`):
+        // moves to `CommittedNextTurn`, while `wants_more` remains false so covered animations do
+        // not spin `ControlFlow::Poll`.
+        overlay.rt.frame(0.0);
+        overlay.dirty = false;
         overlay.note_overlay_committed(false, true);
         assert!(!overlay.after_committed.has_waiting_commit());
         assert!(overlay.after_committed.has_pending_next_turn());
