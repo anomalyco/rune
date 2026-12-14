@@ -179,7 +179,7 @@ fn clone_visual_node(
         vis,
         target, local, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: old.vis_flags,
+        vis_flags: old.vis_flags, layout_flags: old.layout_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::NONE_MOTION,
         inset_idx: types::NodeTables::ZERO_INSET,
@@ -766,17 +766,10 @@ impl RuntimeCore {
             }
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
             paint_content::clip::apply_node_rounded_clip(
-                &mut self.instances[primitive_start..],
-                &mut self.surfaces[surface_start..],
-                clip,
-                rounded,
-                layer_round,
-                glyphs_clear,
-                text_start.and_then(|ts| ts.checked_sub(primitive_start)),
+                &mut self.instances[primitive_start..], &mut self.surfaces[surface_start..],
+                clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)),
             );
-            if let Some(at) = faded_slot {
-                for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
-            }
+            if let Some(at) = faded_slot { for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; } }
 
             if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);
