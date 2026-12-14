@@ -29,6 +29,8 @@ mod nowrap_tests;
 #[cfg(test)]
 mod piece_tests;
 #[cfg(test)]
+mod splice_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 
