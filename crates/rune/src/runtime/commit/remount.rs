@@ -178,7 +178,7 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
-            let budget = if full_virtual_window {
+            let budget = if full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager {
                 crate::el::virtual_list::SelectBudget::None
             } else if pinned {
                 if v.has_deferred_overscan_fill() {

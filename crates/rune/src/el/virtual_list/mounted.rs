@@ -56,16 +56,17 @@ impl<'a> SelectBudget<'a> {
         force_all: bool,
         fresh_window: bool,
         deferred_overscan_fill: bool,
+        fill_mode: VirtualFill,
         shown: &'a HashSet<String>,
     ) -> Self {
-        if !indexed || rescaled || force_all {
+        if !indexed || rescaled || force_all || fill_mode == VirtualFill::Eager {
             return Self::None;
         }
         if (spreads || budgets_fresh_retry) && committing && fresh_window {
             if pinned {
                 return Self::PinnedFirst(shown);
             }
-            if !no_anchor {
+            if !no_anchor || fill_mode == VirtualFill::Lazy {
                 return Self::UnpinnedFirst(shown);
             }
         }
@@ -310,7 +311,7 @@ impl VirtualList {
                 let first_k = self.first_item_of_row(r);
                 first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
             });
-        if any_visible {
+        if any_visible && self.fill_mode != VirtualFill::Lazy {
             (full_start, full_end)
         } else {
             let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));

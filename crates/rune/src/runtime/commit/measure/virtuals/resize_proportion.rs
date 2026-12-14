@@ -106,6 +106,10 @@ pub(super) fn finish_measured(
                 nodes, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
+                || (!forced
+                    && v.indexed
+                    && v.fill_mode() == crate::el::VirtualFill::Eager
+                    && v.unfilled(off, pinned) > 0)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);

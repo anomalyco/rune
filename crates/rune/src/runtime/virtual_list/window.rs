@@ -302,12 +302,23 @@ impl RuntimeCore {
         v.needs_window(offset, pinned)
     }
 
+    /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
+    /// `VirtualFill::Lazy` only wakes the runtime when its viewport is uncovered (never for
+    /// offscreen overscan), while `Budgeted` and `Eager` follow `wants_window`.
+    fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        if v.fill_mode() == crate::el::VirtualFill::Lazy {
+            self.viewport_uncovered(path, v)
+        } else {
+            self.wants_window(path, v)
+        }
+    }
+
     /// Whether an index-built list wants its window moved, and whether one of those lists' own
     /// viewports moved this frame. Another viewport's motion invalidates nothing here.
     fn virtual_demand(&self) -> (bool, bool) {
         let (mut wanted, mut moved) = (false, false);
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
             moved |= self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
         }
@@ -319,7 +330,7 @@ impl RuntimeCore {
     fn virtual_unfilled(&self) -> usize {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
             unfilled += v.unfilled(offset, pinned);
         }
