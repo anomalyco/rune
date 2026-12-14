@@ -333,6 +333,7 @@ impl RuntimeCore {
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
+                    && !(reflow && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() && apply_scratch::precedes_reflowing_sibling(&nodes, i, &self.scene))
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
@@ -553,7 +554,7 @@ impl RuntimeCore {
                         self.scene.set_frame(id, scene_rect, frame_anim);
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
-                    if reflow && nodes[i].text().is_some_and(|t| t.wrap)
+                    if (reflow || (reflowing && !land_reflow)) && nodes[i].text().is_some_and(|t| t.wrap)
                         && self.scene.store().is_animating(id, prop::FRAME)
                     {
                         let live = nodes[i].text_spec().is_some_and(|s| s.cold.live.is_some())
@@ -590,62 +591,16 @@ impl RuntimeCore {
                 self.retarget_shape(&nodes[i], old, transform_quiet || snap, keep_flight && !land_reflow);
             }
             let rest_quiet = rest_base_quiet || self.reduced_motion;
-            let shift = nodes[i].vis.offset;
             if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
-            // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
-            // aim at its resting pose so a change still springs (`step_loops_into_scene`). While
-            // the sequence actively plays, `step_loops_into_scene` owns both channels so an
-            // unrelated commit doesn't start a spring back toward `rest`.
-            let sequence_rest = match nodes[i].looping.as_deref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::Sequence(q)) if q.moves() => Some(q.rest()),
-                _ => None,
-            };
-            let sequence_playing = sequence_rest.is_some()
-                && !nodes[i].looping.as_deref().is_some_and(|l| l.held(self.reduced_motion))
-                && self.motion.loop_active(id, self.scene.store().node_time(id));
-            if tracing && !first && was_present && !was_exiting && nodes[i].instant_changes() && !riding { self.note_landed_transforms(&nodes[i], sequence_rest.map(|b| (b.translate, b.rotate)), sequence_playing, reorder_jump); }
-            if (nodes[i].looping.is_none() || (sequence_rest.is_some() && !sequence_playing)) && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Offset)
-                && (shift != [0.0; 2] || reorder_jump != 0.0 || (was_present && self.scene.store().has(id, prop::OFFSET)))
-            {
-                let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
-                let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
-                if (transform_quiet || self.reduced_motion) && reorder_jump == 0.0 {
-                    if rest_base_quiet {
-                        self.scene.set(id, prop::OFFSET, to);
-                    } else {
-                        self.set_or_complete_reduced(id, prop::OFFSET, to, rune_motion::Vec2::ZERO, nodes[i].vis.offset_motion.as_deref().copied());
-                    }
-                } else if self.scene.store().target(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
-                    if row_jump != 0.0 {
-                        // The row starts from where it was drawn: a reordered row that drops its
-                        // offset slides into its new place.
-                        let now = self.scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                        self.scene.set(id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + row_jump));
-                        if slid.is_empty() { slid.resize(nodes.len(), false); }
-                        slid[i] = true;
-                    }
-                    if let Some([_, axes]) = turn {
-                        self.scene.animate_offset_axes(id, to, axes);
-                    } else {
-                        self.scene.animate(id, prop::OFFSET, to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
-                    }
-                } else if reorder_jump != 0.0 {
-                    self.slide_reordered(id, reorder_jump, to, anim_l);
-                    if slid.is_empty() { slid.resize(nodes.len(), false); }
-                    slid[i] = true;
-                }
-            }
-            // Held at its landing width, it starts where its anchor child was drawn.
-            if let Some(&(_, dx)) = holds.iter().find(|h| h.0 == i)
-                && nodes[i].looping.is_none()
-                && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Offset)
-            {
-                let now = self.scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                self.scene.set(id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
-                self.scene.animate(id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
-                if slid.is_empty() { slid.resize(nodes.len(), false); }
-                slid[i] = true;
-            }
+            let (sequence_rest, sequence_playing) = self.apply_node_offset(
+                &nodes[i],
+                apply_scratch::OffsetApply {
+                    id, idx: i, node_count: nodes.len(), tracing, first, was_present, was_exiting,
+                    riding, transform_quiet, rest_base_quiet, row_jump, reorder_jump, turn, spring_l, anim_l,
+                },
+                &holds,
+                &mut slid,
+            );
             let fade = set_group_rest(&mut self.scene, id, nodes[i].vis.group_opacity, nodes[i].opacity_motion.as_deref().copied(), spring_l, rest_quiet, keep_flight); nodes[i].set_group_fade(fade);
             let k = nodes[i].static_scale;
             let prev_scale_track = old.map_or_else(

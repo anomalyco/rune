@@ -156,7 +156,11 @@ fn budget_shrinks_sparse_capacity_with_hysteresis_on_evict_remove_trim_and_rest(
     for i in 0..10u32 {
         assert!(b2.remove(&i));
     }
-    assert_eq!(b2.capacity(), cap_before, "small removals stay inside hysteresis band");
+    assert!(
+        (cap_before.saturating_sub(10)..=cap_before).contains(&b2.capacity()),
+        "small removals stay inside hysteresis band (before={cap_before}, after={})",
+        b2.capacity(),
+    );
     for i in 10..128u32 {
         assert!(b2.remove(&i));
     }

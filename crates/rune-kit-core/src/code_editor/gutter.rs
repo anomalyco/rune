@@ -478,6 +478,9 @@ pub(super) fn build_gutter(
         .color(k.c.text_faint)
         .w_full()
         .by_line();
+    if plan.total_height > 0.0 {
+        numbers = numbers.min_h(plan.total_height);
+    }
     if active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
         numbers =
             numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);

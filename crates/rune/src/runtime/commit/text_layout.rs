@@ -120,12 +120,12 @@ pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: 
         th.min((y1 - y0).max(0.0))), origin)
 }
 
-/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text aligns each line
-/// inside the wrap width itself, so it starts at `x0`. A right-to-left paragraph (`flow`, its
-/// layout's base level) starts at its right edge; wrapped, its lines already end there.
+/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text with non-start
+/// alignment aligns each line inside the wrap width itself, so it starts at `x0`. A right-to-left
+/// paragraph (`flow`, its layout's base level) starts at its right edge.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
-    if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
+    if line_alignment(spec) != parley::Alignment::Start {
         return x0;
     }
     match (spec.align, flow) {

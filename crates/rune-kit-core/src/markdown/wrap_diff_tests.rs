@@ -562,7 +562,7 @@ fn memoized_code_frame_invalidates_when_earlier_fence_shifts_ordinal() {
     assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
     assert_eq!(find_by_suffix(&rt, "md/b2/code-1/card").role, "code");
     assert!(
-        !rt.elements().iter().any(|e| e.path.ends_with("md/b2/code-0")),
+        !rt.elements().iter().any(|e| !e.exiting && e.path.ends_with("md/b2/code-0")),
         "stale code-0 key must not survive under b2 after ordinal shifts to 1"
     );
     assert!(rt.duplicate_keys().is_empty());

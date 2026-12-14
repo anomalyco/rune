@@ -405,7 +405,10 @@ fn table_columns_account_for_inline_box_widths_and_dynamic_unkeyed_updates() {
     assert!(cell0.rect[2] >= 96.0, "table cell ({}) must fit 96pt inline pill", cell0.rect[2]);
 
     // Changing captured pill width without `on_inline_text_key` must never serve stale cached widths.
-    rt.update(|s, _| s.pill_w = 180.0);
+    rt.update(|s, tx| {
+        s.pill_w = 180.0;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     let cell1 = rt.elements().into_iter().find(|e| e.path.ends_with("/r0/c1")).expect("r0/c1 after resize");
     let pill1 = find_el(&rt, "tbl-pill").rect;
