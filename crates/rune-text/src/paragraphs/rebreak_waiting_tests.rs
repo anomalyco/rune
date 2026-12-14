@@ -419,7 +419,7 @@ fn build_double_newline_doc(count: usize) -> (String, Vec<(usize, usize)>) {
             1 => doc.push_str("subhead alpha beta gamma delta epsilon zeta"),
             _ => {
                 use std::fmt::Write as _;
-                let _ = write!(doc, "entry {i:04} unique payload");
+                write!(doc, "entry {i:04} unique payload").ok();
             }
         }
         ranges.push((s, doc.len()));
@@ -540,7 +540,7 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
             let intro_end = doc0.len();
             for i in 0..160usize {
                 use std::fmt::Write as _;
-                let _ = write!(doc0, "\n\nentry {i:04} unique payload");
+                write!(doc0, "\n\nentry {i:04} unique payload").ok();
             }
             let mut doc1 = doc0.clone();
             doc1.replace_range(remove_pos..intro_end, "\nintro line!");
