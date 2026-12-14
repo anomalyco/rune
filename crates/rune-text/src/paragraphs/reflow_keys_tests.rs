@@ -811,7 +811,8 @@ fn lazy_content_as_whole_rc_rejects_sliced_and_multi_piece_and_bridges_hint_fall
     assert!(multi.as_whole_rc().is_none(), "multi-piece LazyContent must not expose backing Rc<str>");
 
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
-    let (doc, _) = build_doc_sep(120, "\n", |i| format!("hint line {i:03} alpha beta"));
+    let (doc, _) = build_doc_sep(260, "\n", |i| format!("hint line {i:03} alpha beta"));
+    assert!(doc.len() > 4096, "fixture must exceed 4 KiB coalescing threshold");
     let spec = editor_input(&doc, &[], style);
     keying::clear_edit_hints();
     let hash = keying::fx_hash_bytes(doc.as_bytes());
@@ -824,8 +825,17 @@ fn lazy_content_as_whole_rc_rejects_sliced_and_multi_piece_and_bridges_hint_fall
     let lazy_rc = pl0.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("pending hinted layout must retain whole lazy.content").clone();
 
     ts.end_commit();
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 7468, 1, hash, None);
+    let pl_hint = relayout(&mut ts, &spec, true, 1.0, Some(410.0), Alignment::Start, pl0, false, "hint-resize-410");
+    assert!(pl_hint.keyed.as_ref().is_some_and(|k| k.content.is_none()), "hinted resize must still omit keyed.content");
+    let hint_lazy_rc = pl_hint.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("hinted resize must keep whole lazy.content");
+    assert!(Rc::ptr_eq(hint_lazy_rc, &lazy_rc), "hinted >=4 KiB resize must reuse whole Rc<str> without splicing");
+
+    ts.end_commit();
     keying::clear_edit_hints();
-    let pl1 = relayout(&mut ts, &spec, true, 1.0, Some(400.0), Alignment::Start, pl0, false, "hint-to-unhinted-400");
+    let pl1 = relayout(&mut ts, &spec, true, 1.0, Some(400.0), Alignment::Start, pl_hint, false, "hint-to-unhinted-400");
     let c1 = pl1.keyed.as_ref().and_then(|k| k.content.as_ref()).expect("unhinted resize must populate keyed.content");
+    let l1 = pl1.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("unhinted >=4 KiB resize must keep whole lazy.content");
     assert!(Rc::ptr_eq(c1, &lazy_rc), "unhinted resize must reuse whole Rc<str> from prev.lazy.content");
+    assert!(Rc::ptr_eq(l1, &lazy_rc), "unhinted >=4 KiB resize must reuse whole Rc<str> in lazy.content");
 }

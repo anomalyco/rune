@@ -742,29 +742,35 @@ impl TextSystem {
             Keyed::new(source, content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y)
         });
         let id = types::ParagraphLayoutId::next();
-        let lazy = (waiting > 0)
-            .then(|| {
-                ascii
-                    .take()
-                    .flatten()
-                    .or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features))
-            })
-            .flatten()
-            .map(|ascii| {
-            let t_new = tail_first_start.unwrap_or(content.len());
-            let lazy_content = if let (Some(p), Some(b)) = (prev, bounds)
+        let lazy_ascii = (waiting > 0)
+            .then(|| ascii.take().flatten().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)))
+            .flatten();
+        let lazy = lazy_ascii.map(|ascii| {
+            let whole_rc = keyed.as_ref().and_then(|k| k.content.as_ref()).or_else(|| {
+                self.last_paragraphs
+                    .as_deref()
+                    .filter(|o| o.whole == whole)
+                    .and_then(|o| o.lazy.as_deref())
+                    .and_then(|pl| pl.content.as_whole_rc())
+                    .or_else(|| prev.filter(|p| p.whole == whole).and_then(|p| p.lazy.as_deref()).and_then(|pl| pl.content.as_whole_rc()))
+                    .filter(|c| ***c == *content)
+            });
+            let lazy_content = if let Some(rc) = whole_rc {
+                lazy::LazyContent::whole(rc.clone())
+            } else if let (Some(p), Some(b)) = (prev, bounds)
                 && let (Some(pl), Some(pk)) = (p.lazy.as_deref(), p.keyed.as_ref())
             {
+                let t_new = tail_first_start.unwrap_or(content.len());
                 let t_old = if b.tail_start < p.paragraphs.len() { p.paragraphs[b.tail_start].start_byte() } else { pk.doc_len };
                 if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
                     pl.content
                         .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)
-                        .unwrap_or_else(|| lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content))))
+                        .unwrap_or_else(|| lazy::LazyContent::whole(Rc::from(content)))
                 } else {
-                    lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)))
+                    lazy::LazyContent::whole(Rc::from(content))
                 }
             } else {
-                lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)))
+                lazy::LazyContent::whole(Rc::from(content))
             };
             Rc::new(Lazy {
                 content: lazy_content,
