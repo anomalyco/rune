@@ -74,6 +74,7 @@ fn on_focus_change_disabling_or_unmounting_target_revalidates_in_same_commit() {
         );
         if no_rescue {
             assert_eq!(focused_key(&rt), None);
+            assert!(rt.core().kbd.focus.path().is_none(), "disabled target must clear raw focus path");
         } else {
             assert_eq!(focused_key(&rt).as_deref(), Some("b"));
         }
@@ -90,6 +91,7 @@ fn on_focus_change_disabling_or_unmounting_target_revalidates_in_same_commit() {
     rt.update(|_, tx| tx.focus("a", true));
     rt.frame(0.0);
     assert_eq!(focused_key(&rt), None, "unmounted target must not retain stale focus");
+    assert!(rt.core().kbd.focus.path().is_none(), "unmounted target must clear raw focus path");
 }
 
 #[test]
@@ -101,7 +103,7 @@ fn revalidation_preserves_focus_returned_and_pending_focus_step() {
     struct ReturnState {
         modal_open: bool,
         noted: usize,
-        redirect_to_other: bool,
+        redirect_target: Option<&'static str>,
     }
     fn return_view(s: &ReturnState, _: &mut Cx<ReturnState>) -> El {
         col().key("root").size(240.0, 200.0)
@@ -111,8 +113,8 @@ fn revalidation_preserves_focus_returned_and_pending_focus_step() {
                 btn("trigger").on_focus_change(|s: &mut ReturnState, focused, tx| {
                     if focused {
                         s.noted += 1;
-                        if s.redirect_to_other {
-                            tx.focus("other", true);
+                        if let Some(target) = s.redirect_target {
+                            tx.focus(target, true);
                         }
                     }
                 }),
@@ -154,7 +156,7 @@ fn revalidation_preserves_focus_returned_and_pending_focus_step() {
     // 1b. When re-validation receives an explicit redirect to "other", `focus_returned` clears
     //     so the newly opened dialog records "other" (not "origin") as its restore target.
     rt.update(|s, tx| {
-        s.redirect_to_other = true;
+        s.redirect_target = Some("other");
         s.modal_open = true;
         tx.return_focus("trigger", true);
     });
@@ -162,7 +164,7 @@ fn revalidation_preserves_focus_returned_and_pending_focus_step() {
     assert_eq!(focused_key(&rt).as_deref(), Some("inside"));
 
     rt.update(|s, _| {
-        s.redirect_to_other = false;
+        s.redirect_target = None;
         s.modal_open = false;
     });
     rt.frame(0.0);
@@ -170,6 +172,29 @@ fn revalidation_preserves_focus_returned_and_pending_focus_step() {
         focused_key(&rt).as_deref(),
         Some("other"),
         "re-validation redirect must clear focus_returned"
+    );
+
+    // 1c. Even an UNRESOLVED explicit request (`tx.focus("missing", true)`) during re-validation
+    //     must clear `focus_returned` rather than falling through as if no request arrived.
+    rt.update(|_, tx| tx.focus("origin", true));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.redirect_target = Some("missing");
+        s.modal_open = true;
+        tx.return_focus("trigger", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inside"));
+
+    rt.update(|s, _| {
+        s.redirect_target = None;
+        s.modal_open = false;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("trigger"),
+        "unresolved explicit tx.focus during re-validation must still clear focus_returned"
     );
 
     // 2. Re-validating after a non-live_only on_focus_change(false) must preserve

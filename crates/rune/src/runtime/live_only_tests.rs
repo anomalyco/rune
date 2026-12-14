@@ -736,3 +736,146 @@ fn live_only_strips_all_five_motion_fields_across_all_nine_runtime_sites() {
     assert_eq!(ert.state.exits, 1);
     assert_tx_motion_clean(&exit_tx, "input/focus/keys/tab.rs");
 }
+#[test]
+fn live_only_physical_subtransactions_do_not_snap_sibling_modifiers_or_focus_lost_commits() {
+    use crate::{Spring, col};
+
+    // 1. A `live_only` `on_physical_input` calling `tx.instant()` alongside a committing
+    //    `App::on_modifiers` calling `tx.animated()` must NOT snap the animated commit.
+    #[derive(Default)]
+    struct ModMix {
+        phys_calls: usize,
+        mod_calls: usize,
+        shifted: bool,
+    }
+    fn mod_view(s: &ModMix, _: &mut Cx<ModMix>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                el().key("target")
+                    .size(60.0, 30.0)
+                    .focusable(true)
+                    .on_physical_input(|s: &mut ModMix, e, tx| {
+                        if !matches!(e, PhysicalInput::Modifiers(_)) {
+                            return false;
+                        }
+                        s.phys_calls += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    }),
+            )
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+    }
+    let mut rt = Runtime::new(ModMix::default(), mod_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.hooks.on_mods = Some(|s, mods, tx| {
+        s.mod_calls += 1;
+        if mods.shift {
+            s.shifted = true;
+            tx.animated();
+        }
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("target", true));
+    rt.frame(1.0 / 60.0);
+
+    let y0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    let animating = rt.frame(1.0 / 60.0);
+    let y1 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert_eq!((rt.state.phys_calls, rt.state.mod_calls), (1, 1));
+    assert!(
+        animating && y1 < y0 + 59.0,
+        "live_only on_physical_input tx.instant() must not snap sibling on_modifiers animated commit (y0={y0}, y1={y1})"
+    );
+
+    // 2. Focus-loss physical handler path (`physical_focus_lost_shared`):
+    //    (a) pure live_only `on_physical_input(FocusLost)` + `on_focus_lost` strips all motion;
+    //    (b) live_only `on_physical_input(FocusLost)` calling `tx.instant()` alongside a
+    //        committing `on_focus_lost` calling `tx.animated()` does NOT snap the commit.
+    #[derive(Default)]
+    struct LossMix {
+        phys_lost: usize,
+        obs_lost: usize,
+        obs_commit: bool,
+        shifted: bool,
+    }
+    fn loss_view(s: &LossMix, _: &mut Cx<LossMix>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                el().key("target")
+                    .size(60.0, 30.0)
+                    .focusable(true)
+                    .on_physical_input(|s: &mut LossMix, e, tx| {
+                        if !matches!(e, PhysicalInput::FocusLost) {
+                            return false;
+                        }
+                        s.phys_lost += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    })
+                    .on_focus_lost(|s: &mut LossMix, tx| {
+                        s.obs_lost += 1;
+                        if s.obs_commit {
+                            s.shifted = true;
+                            tx.animated();
+                        } else {
+                            taint_live_only_motion(tx, true);
+                        }
+                    }),
+            )
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+    }
+
+    // (a) Pure live_only focus-loss handlers leave `frame.pending` motion-clean.
+    let mut lrt = Runtime::new(LossMix::default(), loss_view, (200.0, 200.0), Env::new(true, 1.0));
+    lrt.check_live_only(false);
+    lrt.frame(0.0);
+    lrt.update(|_, tx| tx.focus("target", true));
+    lrt.frame(1.0 / 60.0);
+    {
+        let (core, mut app) = lrt.split_mut();
+        let (changed, _) = core.physical_focus_lost_shared(&mut app);
+        assert!(changed);
+    }
+    assert_eq!((lrt.state.phys_lost, lrt.state.obs_lost), (1, 1));
+    assert_tx_motion_clean(&lrt.frame.pending, "physical_focus_lost_shared (pure live_only)");
+
+    // (b) Mixed live_only `on_physical_input(FocusLost)` tx.instant() + committing `on_focus_lost` tx.animated().
+    let mut mrt = Runtime::new(
+        LossMix { obs_commit: true, ..LossMix::default() },
+        loss_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    mrt.check_live_only(false);
+    mrt.frame(0.0);
+    mrt.update(|_, tx| tx.focus("target", true));
+    mrt.frame(1.0 / 60.0);
+    let my0 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    {
+        let (core, mut app) = mrt.split_mut();
+        let (changed, _) = core.physical_focus_lost_shared(&mut app);
+        assert!(changed);
+    }
+    assert_eq!((mrt.state.phys_lost, mrt.state.obs_lost), (1, 1));
+    assert!(mrt.kbd.focus_lost_dirty, "committing on_focus_lost must mark focus_lost_dirty");
+    assert_eq!(mrt.frame.pending.commit, Commit::Animate, "live_only FocusLost must not snap committing on_focus_lost");
+    assert!(mrt.frame.pending.asked_motion);
+    mrt.commit.dirty = true;
+    let animating = mrt.frame(1.0 / 60.0);
+    let my1 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert!(
+        animating && my1 < my0 + 59.0,
+        "mixed FocusLost must animate instead of snapping (my0={my0}, my1={my1})"
+    );
+}

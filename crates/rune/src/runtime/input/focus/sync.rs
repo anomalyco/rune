@@ -175,7 +175,8 @@ impl RuntimeCore {
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
         let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
         let request = self.kbd.focus_request.take();
-        if request.is_some() { self.kbd.pending_virtual_focus = None; }
+        let had_explicit_request = request.is_some();
+        if had_explicit_request { self.kbd.pending_virtual_focus = None; }
         let blurred = matches!(request, Some(focus_machine::FocusRequest::Blur));
         let mut step_in = None;
         let asked = match request {
@@ -400,10 +401,9 @@ impl RuntimeCore {
         let newly_requested_win = first_newly_requested
             .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p).map(|(p, _)| p));
         let keep_pending_step = revalidating
-            && step_in.is_none()
+            && !had_explicit_request
             && newly_requested_win.is_none()
             && asked.is_none()
-            && !blurred
             && self.kbd.pending_focus_step.is_some();
         let next_with_select = newly_requested_win
             .map(|p| (p.to_owned(), true))
@@ -450,9 +450,8 @@ impl RuntimeCore {
             |(_, _, ring, _)| *ring,
         );
         let preserve_returned = revalidating
+            && !had_explicit_request
             && asked.is_none()
-            && !blurred
-            && step_in.is_none()
             && self.kbd.focus.path() == next.as_deref();
         self.kbd.set_focus_returned(
             matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return)))
