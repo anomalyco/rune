@@ -95,6 +95,7 @@ pub(super) enum InstanceFallback {
     /// Apple native Metal backend could not initialize on this driver (for example, no
     /// `MTLSharedEvent`): switch to wgpu's instance and pick/enumerate fresh without excluding
     /// the same GPU name.
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     SwitchBackend(wgpu::Instance),
 }
 
@@ -137,7 +138,7 @@ impl Gpu {
         kind: crate::gpu::fallback::Failure,
         reason: &str,
     ) -> Option<InstanceFallback> {
-        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         {
             use crate::gpu::fallback::Failure;
             if can_switch_backend
@@ -152,7 +153,7 @@ impl Gpu {
                 return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
             }
         }
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
         let _ = (can_switch_backend, kind);
         if can_widen {
             return Some(InstanceFallback::Widen(Self::widen_to_unlimited_instance(reason)));
@@ -172,9 +173,9 @@ impl Gpu {
         instance: &wgpu::Instance,
         allow_software_gl: bool,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
         let can_switch = false;
-        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         let can_switch = crate::gpu::backend::native_instance(instance);
         let can_widen = Self::is_direct_driver_instance(instance);
         #[cfg(target_os = "linux")]
@@ -233,12 +234,8 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
-        if !crate::gpu::metal::enabled() {
-            return Err(SurfaceSetupError {
-                kind: rune_gpu::fallback::Failure::DeviceCreate,
-                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
-            });
+        if let Some(err) = apple_unavailable_backend_error() {
+            return Err(err);
         }
         if let Some(latch) = latch && latch.is_failed() {
             return Err(SurfaceSetupError::device_lost(
@@ -304,12 +301,8 @@ impl Gpu {
         allow_software_gl: bool,
         mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
-        if !crate::gpu::metal::enabled() {
-            return Err(SurfaceSetupError {
-                kind: rune_gpu::fallback::Failure::DeviceCreate,
-                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
-            });
+        if let Some(err) = apple_unavailable_backend_error() {
+            return Err(err);
         }
         let instance = Self::instance_for(wanted);
         let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
@@ -338,12 +331,8 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
-        if !crate::gpu::metal::enabled() {
-            return Err(SurfaceSetupError {
-                kind: rune_gpu::fallback::Failure::DeviceCreate,
-                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
-            });
+        if let Some(err) = apple_unavailable_backend_error() {
+            return Err(err);
         }
         let instance = Self::instance_for(wanted);
         #[cfg(target_os = "linux")]
@@ -476,6 +465,29 @@ impl Gpu {
     ) -> Result<(Gpu, T), SurfaceSetupError> {
         Self::for_headless_setup(wanted, setup)
     }
+}
+
+/// Returns an explicit `SurfaceSetupError` when an Apple build has no compiled GPU backend
+/// available for the active `GpuBackend` selection (so callers never reach `wgpu::Instance::new`
+/// with zero backends).
+#[cfg(not(target_arch = "wasm32"))]
+fn apple_unavailable_backend_error() -> Option<SurfaceSetupError> {
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    {
+        return Some(SurfaceSetupError {
+            kind: rune_gpu::fallback::Failure::DeviceCreate,
+            message: "no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into(),
+        });
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+    if !crate::gpu::metal::enabled() {
+        return Some(SurfaceSetupError {
+            kind: rune_gpu::fallback::Failure::DeviceCreate,
+            message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+        });
+    }
+    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    None
 }
 
 /// Whether `try_setup_on_with_fallback` should drop a stale `wgpu::Instance` (whose DXGI factory

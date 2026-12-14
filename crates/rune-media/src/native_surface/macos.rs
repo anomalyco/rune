@@ -547,62 +547,60 @@ impl Drop for PlaneOwner {
 }
 impl Importer {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let mut raw = null_mut();
-        #[cfg_attr(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_mut, unused_variables))]
-        let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
-            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
-            check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
-        };
-        let native = {
-            #[cfg(feature = "wgpu-metal-fallback")]
-            // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
-            let wgpu_metal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() };
-            #[cfg(feature = "wgpu-metal-fallback")]
-            if let Some(metal) = wgpu_metal {
-                create(metal.raw_device())?;
-                false
-            } else {
-                #[cfg(feature = "metal-backend")]
-                let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                    return Err("NativeSurface needs a Metal device".into());
-                };
-                #[cfg(not(feature = "metal-backend"))]
-                return Err("NativeSurface needs wgpu's Metal backend".into());
-                #[cfg(feature = "metal-backend")]
+        #[cfg(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")))]
+        {
+            let _ = device;
+            Err("NativeSurface needs Metal (enable `metal-backend` or `wgpu-metal-fallback`)".into())
+        }
+        #[cfg(any(feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+        {
+            let mut raw = null_mut();
+            let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
+                // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
+                check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
+            };
+            let native = {
+                #[cfg(feature = "wgpu-metal-fallback")]
+                // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
+                let wgpu_metal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() };
+                #[cfg(feature = "wgpu-metal-fallback")]
+                if let Some(metal) = wgpu_metal {
+                    create(metal.raw_device())?;
+                    false
+                } else {
+                    #[cfg(feature = "metal-backend")]
+                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
+                        return Err("NativeSurface needs a Metal device".into());
+                    };
+                    #[cfg(not(feature = "metal-backend"))]
+                    return Err("NativeSurface needs wgpu's Metal backend".into());
+                    #[cfg(feature = "metal-backend")]
+                    {
+                        create(metal)?;
+                        true
+                    }
+                }
+                #[cfg(not(feature = "wgpu-metal-fallback"))]
                 {
+                    let Some(metal) = rune_gpu::metal::raw_device(device) else {
+                        return Err("NativeSurface needs a Metal device".into());
+                    };
                     create(metal)?;
                     true
                 }
-            }
-            #[cfg(not(feature = "wgpu-metal-fallback"))]
-            {
-                #[cfg(feature = "metal-backend")]
-                let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                    return Err("NativeSurface needs a Metal device".into());
-                };
-                #[cfg(not(feature = "metal-backend"))]
-                {
-                    let _ = (&create, device);
-                    return Err("NativeSurface needs Metal (enable `metal-backend` or `wgpu-metal-fallback`)".into());
-                }
-                #[cfg(feature = "metal-backend")]
-                {
-                    create(metal)?;
-                    true
-                }
-            }
-        };
-        // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
-        let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
-        Ok(Self {
-            cache,
-            device: device.clone(),
-            native,
-            pending_wake: std::sync::atomic::AtomicBool::new(false),
-            evicted: Vec::new(),
-            #[cfg(test)]
-            live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        })
+            };
+            // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
+            let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
+            Ok(Self {
+                cache,
+                device: device.clone(),
+                native,
+                pending_wake: std::sync::atomic::AtomicBool::new(false),
+                evicted: Vec::new(),
+                #[cfg(test)]
+                live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        }
     }
     pub fn mark_wake(&self) {
         self.pending_wake.store(true, Ordering::Release);

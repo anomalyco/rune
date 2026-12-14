@@ -143,16 +143,7 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
-pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
-    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
-    let layer = unsafe {
-        match target {
-            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
-            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
-        }
-    };
+fn from_raw_layer(layer: Layer) -> DispatchSurface {
     // SAFETY: `into_raw` hands over its retain of a CAMetalLayer.
     let layer = unsafe { Retained::from_raw(layer.into_raw().as_ptr().cast::<CAMetalLayer>()) }.expect("a CAMetalLayer");
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
@@ -169,6 +160,66 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
     })
+}
+
+pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
+    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
+    let layer = unsafe {
+        match target {
+            #[cfg(feature = "wgpu-metal-fallback")]
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
+            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
+        }
+    };
+    from_raw_layer(layer)
+}
+
+/// One-shot `InstanceInterface` wrapper used by [`create_surface_from_layer`] to construct a
+/// `wgpu::Surface<'static>` directly from a `CALayer` pointer without `wgpu/metal`'s
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant.
+struct CaLayerSurfaceFactory(std::ptr::NonNull<std::ffi::c_void>);
+send_sync!(CaLayerSurfaceFactory);
+super::shader::debug_stub!(CaLayerSurfaceFactory);
+
+impl InstanceInterface for CaLayerSurfaceFactory {
+    fn new(_: wgpu::InstanceDescriptor) -> Self {
+        unreachable!("CaLayerSurfaceFactory is only constructed directly")
+    }
+    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+        // SAFETY: `create_surface_from_layer` requires caller to pass a live `CALayer` pointer.
+        Ok(from_raw_layer(unsafe { Layer::from_ca_layer(self.0) }))
+    }
+    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> std::pin::Pin<Box<dyn RequestAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+    fn poll_all_devices(&self, _: bool) -> bool { true }
+    fn wgsl_language_features(&self) -> wgpu::WgslLanguageFeatures { wgpu::WgslLanguageFeatures::empty() }
+    fn enumerate_adapters(&self, _: wgpu::Backends) -> std::pin::Pin<Box<dyn EnumerateAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+}
+
+/// Creates a native Metal `wgpu::Surface<'static>` directly from a non-null `CALayer` /
+/// `CAMetalLayer` pointer without requiring `wgpu/metal`.
+///
+/// # Safety
+///
+/// `layer` must be a valid, live `CALayer` / `CAMetalLayer` pointer that outlives the returned
+/// surface.
+pub(crate) unsafe fn create_surface_from_layer(layer: *mut std::ffi::c_void) -> Result<wgpu::Surface<'static>, String> {
+    let Some(ptr) = std::ptr::NonNull::new(layer) else {
+        return Err("null CAMetalLayer pointer".into());
+    };
+    let factory = wgpu::Instance::from_custom(CaLayerSurfaceFactory(ptr));
+    let dummy = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: None,
+        raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(wgpu::rwh::AppKitWindowHandle::new(ptr)),
+    };
+    // SAFETY: `CaLayerSurfaceFactory::create_surface` ignores `dummy` and forwards `ptr` to
+    // `Layer::from_ca_layer`, which the caller guarantees is a valid live `CALayer`.
+    unsafe { factory.create_surface_unsafe(dummy) }.map_err(|e| format!("create_surface_unsafe: {e}"))
 }
 
 impl MetalSurface {

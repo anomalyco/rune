@@ -378,6 +378,47 @@ pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::runtime::AnyObject;
 
+/// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
+/// `instance`.
+///
+/// Uses Rune's native Metal backend directly when `instance` is a native Metal instance (so lean
+/// Apple builds without `wgpu-metal-fallback` never need `wgpu/metal`'s
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant), and falls back to
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` for wgpu Metal instances when
+/// `wgpu-metal-fallback` is enabled.
+///
+/// # Safety
+///
+/// `layer` must be a valid, non-null `CALayer` / `CAMetalLayer` pointer that outlives the
+/// returned surface, and surface creation / presentation must run on a thread allowed to touch
+/// that layer.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+pub unsafe fn create_metal_surface_from_layer(
+    instance: &wgpu::Instance,
+    layer: *mut std::ffi::c_void,
+) -> Result<wgpu::Surface<'static>, String> {
+    if layer.is_null() {
+        return Err("null CAMetalLayer pointer".into());
+    }
+    #[cfg(feature = "metal-backend")]
+    if metal::owns_instance(instance) {
+        // SAFETY: caller guarantees non-null `layer` is a valid live `CALayer` / `CAMetalLayer`.
+        return unsafe { metal::surface::create_surface_from_layer(layer) };
+    }
+    #[cfg(feature = "wgpu-metal-fallback")]
+    {
+        // SAFETY: caller guarantees non-null `layer` is a valid live `CALayer` / `CAMetalLayer`.
+        unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }
+            .map_err(|e| format!("create_surface_unsafe: {e}"))
+    }
+    #[cfg(not(feature = "wgpu-metal-fallback"))]
+    {
+        let _ = instance;
+        Err("creating a CAMetalLayer surface on a wgpu instance requires Rune's `wgpu-metal-fallback` feature".into())
+    }
+}
+
 /// Runs `f` on the CAMetalLayer `surface` presents into, under wgpu-hal's lock on wgpu's Metal
 /// backend. `None` when the surface is on neither backend.
 #[cfg(any(target_os = "macos", target_os = "ios"))]

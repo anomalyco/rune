@@ -80,7 +80,9 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Older Linux GPUs and VMs without hardware Vulkan fall back to OpenGL/GLES before CPU rendering
 # (gated behind the default `gles` feature via Linux-only `wgpu-core/gles` so Vulkan-only Linux
-# builds omit `glow`/`khronos-egl` and Windows never pulls GLES).
+# builds omit `glow`/`khronos-egl` and Windows never pulls GLES; `wgpu-core::Instance::new`
+# registers `hal::api::Gles` from `wgpu-core/gles` directly while `wgpu/vulkan` satisfies
+# `wgpu::Instance::enabled_backend_features()`, though that helper itself only reflects `wgpu/gles`).
 wgpu-core = { version = "~30.0.1", default-features = false, features = ["gles"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
