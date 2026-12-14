@@ -49,6 +49,10 @@ pub fn max_side() -> u32 {
 /// Rows a shelf page starts with (`ImagePage::new`).
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
+/// Default per-frame byte budget for non-visible / deferred incremental shelf writes (2 MiB).
+/// Visible current-frame writes always upload immediately regardless of this budget.
+#[doc(hidden)]
+pub const SHELF_UPLOAD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 /// Unshown frames a live (`strong_count > 0`) slot on pages `0..IMAGE_ATLAS_MAX_PAGES` stays
 /// resident before [`ImageAtlas::end_frame`] evicts it (~0.75 s at 120 Hz, ~1.5 s at 60 Hz),
 /// keeping brief tab switches and flickers warm across pages without letting offscreen assets
@@ -653,6 +657,7 @@ impl ImageAtlas {
         };
         if w > limit || h > limit { return None; }
         let key = (pixels.id, level);
+        let mut alloc_disjoint = false;
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
             && let Some(old) = self.remove_indexed_slot(&key)
         {
@@ -665,9 +670,12 @@ impl ImageAtlas {
             let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
                 self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
             } else {
-                self.pages[cur_page].allocate_below(w, h, cur_y).map(|(x, y)| (cur_page, x, y))
+                self.pages[cur_page]
+                    .allocate_below(w, h, cur_y)
+                    .map(|(x, y, d)| (cur_page, x, y, d))
             };
-            if let Some((page, x, y)) = moved {
+            if let Some((page, x, y, disjoint)) = moved {
+                alloc_disjoint = disjoint;
                 if let Some(old) = self.remove_indexed_slot(&key) {
                     if old.shown {
                         self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
@@ -686,7 +694,8 @@ impl ImageAtlas {
             }
         }
         if !self.slots.contains_key(&key) {
-            let (page, x, y) = self.allocate(w, h);
+            let (page, x, y, disjoint) = self.allocate(w, h);
+            alloc_disjoint = disjoint;
             self.insert_indexed_slot(key, Slot {
                 page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
@@ -751,7 +760,7 @@ impl ImageAtlas {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
                 };
-                let disjoint = prev_gen == 0 && !page.has_freed_since_reset;
+                let disjoint = prev_gen == 0 && alloc_disjoint;
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: slot.x, y: slot.y, w, h,
                     slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,

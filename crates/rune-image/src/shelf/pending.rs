@@ -75,6 +75,14 @@ impl PendingWrite {
     pub(crate) fn is_full_slot(&self, x: u32, y: u32, w: u32, h: u32) -> bool {
         !self.data.is_patch() && self.x == x && self.y == y && self.w == w && self.h == h
     }
+
+    /// Tightly packed RGBA8 upload footprint of this write in bytes.
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        (self.w as usize)
+            .saturating_mul(self.h as usize)
+            .saturating_mul(4)
+    }
 }
 
 /// Target buffer recorded for deferred CPU release after a `Backing::Cpu` upload drains and
