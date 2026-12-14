@@ -61,3 +61,405 @@ fn a_whole_single_text_keeps_its_prefix_and_partial_goes_without() {
     assert_eq!(rt.selected_text().as_deref(), Some("ne\n- two"));
 }
 
+fn finish_incremental_copy<S: 'static>(rt: &Runtime<S>, max_rows: usize) -> String {
+    let mut job = rt.begin_selection_copy().expect("begin_selection_copy");
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        assert!(steps < 500, "incremental copy did not finish");
+        match rt.step_selection_copy(&mut job, rune::SelectionCopyBudget::rows(max_rows)) {
+            rune::SelectionCopyStep::Pending(_) => {}
+            rune::SelectionCopyStep::Complete(res) => return res.text().to_owned(),
+            rune::SelectionCopyStep::Invalidated(why) => panic!("unexpected invalidation: {why:?}"),
+        }
+    }
+}
+
+#[test]
+fn mounted_drag_preserves_blank_lines_including_copy_breaks_and_truncate() {
+    struct Cfg {
+        breaks: Option<(u8, u8)>,
+        truncate: bool,
+    }
+    fn doc_view(cfg: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mk = |content: &str, key: &str| {
+            let mut t = text(content.to_owned()).key(key).font(style).selectable(true);
+            t = if cfg.truncate { t.truncate() } else { t.w_full() };
+            if let Some((b, a)) = cfg.breaks {
+                t = t.copy_breaks(b, a);
+            }
+            t
+        };
+        col().w_full().h_full().padding(10.0).child(
+            col()
+                .key("group")
+                .w(400.0)
+                .selection_group(true)
+                .child(mk("Welcome. Read it.", "l0"))
+                .child(mk("", "l1"))
+                .child(mk("An unresolved link", "l2")),
+        )
+    }
+
+    for cfg in [
+        Cfg { breaks: None, truncate: false },
+        Cfg { breaks: Some((0, 2)), truncate: false },
+        Cfg { breaks: None, truncate: true },
+    ] {
+        let mut rt = Runtime::new(cfg, doc_view, (500.0, 300.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+
+        let g0 = glyphs(&rt, "l0");
+        let g2 = glyphs(&rt, "l2");
+        drag(&mut rt, before(g0[0]), after(*g2.last().unwrap()));
+
+        let expected = "Welcome. Read it.\n\nAn unresolved link";
+        assert_eq!(rt.selected_text().as_deref(), Some(expected));
+        assert_eq!(rt.selection().unwrap().text(), expected);
+        assert_eq!(rt.selection().unwrap().texts().len(), 2, "empty row must not enter TextSelection::texts()");
+        assert_eq!(finish_incremental_copy(&rt, 4), expected);
+        command(&mut rt, 'c');
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected));
+    }
+}
+
+#[test]
+fn multiple_consecutive_blank_lines_and_custom_copy_breaks() {
+    struct Cfg {
+        lines: Vec<&'static str>,
+        first_after: u8,
+    }
+    fn list_view(cfg: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut g = col().key("group").w(400.0).selection_group(true);
+        for (i, &line) in cfg.lines.iter().enumerate() {
+            let mut t = text(line).key(format!("l{i}")).font(style).w_full().selectable(true);
+            if i == 0 && cfg.first_after > 0 {
+                t = t.copy_breaks(0, cfg.first_after);
+            }
+            g = g.child(t);
+        }
+        col().w_full().h_full().padding(10.0).child(g)
+    }
+
+    // ["A", "", "", "B"] -> "A\n\n\nB"
+    let mut rt = Runtime::new(
+        Cfg { lines: vec!["A", "", "", "B"], first_after: 0 },
+        list_view,
+        (400.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let ga = glyphs(&rt, "l0");
+    let gb = glyphs(&rt, "l3");
+    drag(&mut rt, before(ga[0]), after(gb[0]));
+    assert_eq!(rt.selected_text().as_deref(), Some("A\n\n\nB"));
+    assert_eq!(finish_incremental_copy(&rt, 4), "A\n\n\nB");
+
+    // copy_breaks(0, 3) on "A" with one empty row -> "A\n\n\nB"
+    let mut rt3 = Runtime::new(
+        Cfg { lines: vec!["A", "", "B"], first_after: 3 },
+        list_view,
+        (400.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt3.frame(0.0);
+    let ga = glyphs(&rt3, "l0");
+    let gb = glyphs(&rt3, "l2");
+    drag(&mut rt3, before(ga[0]), after(gb[0]));
+    assert_eq!(rt3.selected_text().as_deref(), Some("A\n\n\nB"));
+    assert_eq!(finish_incremental_copy(&rt3, 4), "A\n\n\nB");
+}
+
+#[test]
+fn virtual_rows_drag_and_unmounted_blank_lines_across_all_copy_modes() {
+    use rune::{GrowthSpec, ScrollSpec, VirtualSelectionEndpoint};
+
+    struct App {
+        lines: Vec<&'static str>,
+    }
+    const ROW_H: f32 = 24.0;
+    fn virt_view(s: &App, _: &mut Cx<App>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().key("root").size(400.0, 120.0).child(
+            col()
+                .key("scroll")
+                .size(400.0, 120.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_overscan(0.0, 0.0)
+                        .virtual_rows(
+                            s.lines.len(),
+                            ROW_H,
+                            |_: &App, i| format!("r{i:02}").into(),
+                            move |s, i| {
+                                col().w_full().h(ROW_H).child(
+                                    text(s.lines[i])
+                                        .key("t")
+                                        .font(style)
+                                        .truncate()
+                                        .selectable(true),
+                                )
+                            },
+                        ),
+                ),
+        )
+    }
+
+    // Exact #7054 drag on mounted virtual_rows.
+    let mut rt_short = Runtime::new(
+        App { lines: vec!["Welcome. Read it.", "", "An unresolved link"] },
+        virt_view,
+        (400.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt_short.frame(0.0);
+    let clipboard = rune::clipboard::memory();
+    rt_short.use_clipboard(&clipboard);
+    let g0 = crate::support::glyphs_at(&rt_short, "root/scroll/rows/r00/t");
+    let g2 = crate::support::glyphs_at(&rt_short, "root/scroll/rows/r02/t");
+    drag(&mut rt_short, before(g0[0]), after(*g2.last().unwrap()));
+    let expected_short = "Welcome. Read it.\n\nAn unresolved link";
+    assert_eq!(rt_short.selected_text().as_deref(), Some(expected_short));
+    assert_eq!(rt_short.selection().unwrap().text(), expected_short);
+    command(&mut rt_short, 'c');
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected_short));
+
+    // Spanning mounted -> unmounted blank row(s) -> unmounted non-empty -> mounted end.
+    let lines = vec![
+        "Row 00", "", "Row 02", "Row 03", "", "", "Row 06", "Row 07", "", "Row 09", "", "Row 11",
+    ];
+    let mut rt = Runtime::new(App { lines }, virt_view, (400.0, 120.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.016);
+    let expected = "Row 00\n\nRow 02\nRow 03\n\n\nRow 06\nRow 07\n\nRow 09\n\nRow 11";
+    assert_eq!(rt.selected_text().as_deref(), Some(expected));
+    assert_eq!(rt.selection().unwrap().text(), expected);
+    assert_eq!(finish_incremental_copy(&rt, 2), expected);
+
+    // Host virtual selection across the same unmounted blank rows.
+    let list_path = "root/scroll/rows";
+    let a = VirtualSelectionEndpoint::new(list_path, "r00", "t", 0);
+    let b = VirtualSelectionEndpoint::new(list_path, "r11", "t", 6);
+    assert_eq!(rt.virtual_selection_text(&a, &b).as_deref(), Some(expected));
+    assert!(rt.set_virtual_selection(a, b));
+    rt.frame(0.016);
+    assert_eq!(rt.selected_text().as_deref(), Some(expected));
+    assert_eq!(rt.selection().unwrap().text(), expected);
+    assert_eq!(finish_incremental_copy(&rt, 2), expected);
+}
+
+#[test]
+fn multi_virtual_list_incremental_copy_preserves_blank_lines() {
+    use rune::{GrowthSpec, ScrollSpec};
+
+    struct MultiApp {
+        top: Vec<&'static str>,
+        bottom: Vec<&'static str>,
+    }
+    const ROW_H: f32 = 24.0;
+    fn multi_view(s: &MultiApp, _: &mut Cx<MultiApp>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().key("root").size(400.0, 120.0).child(
+            col()
+                .key("scroll")
+                .size(400.0, 120.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("grp")
+                        .w_full()
+                        .selection_group(true)
+                        .child(
+                            col()
+                                .key("list_a")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_overscan(0.0, 0.0)
+                                .virtual_rows(
+                                    s.top.len(),
+                                    ROW_H,
+                                    |_: &MultiApp, i| format!("a{i}").into(),
+                                    move |s, i| {
+                                        col().w_full().h(ROW_H).child(
+                                            text(s.top[i]).key("t").font(style).w_full().selectable(true),
+                                        )
+                                    },
+                                ),
+                        )
+                        .child(
+                            col()
+                                .key("list_b")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_overscan(0.0, 0.0)
+                                .virtual_rows(
+                                    s.bottom.len(),
+                                    ROW_H,
+                                    |_: &MultiApp, i| format!("b{i}").into(),
+                                    move |s, i| {
+                                        col().w_full().h(ROW_H).child(
+                                            text(s.bottom[i]).key("t").font(style).w_full().selectable(true),
+                                        )
+                                    },
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        MultiApp {
+            top: vec!["A0", "", "A2", "A3", "", "A5", "A6"],
+            bottom: vec!["B0", "", "", "B3", "B4", "", "B6"],
+        },
+        multi_view,
+        (400.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("grp"));
+    rt.frame(0.016);
+    let expected = "A0\n\nA2\nA3\n\nA5\nA6\nB0\n\n\nB3\nB4\n\nB6";
+    assert_eq!(rt.selected_text().as_deref(), Some(expected));
+    assert_eq!(rt.selection().unwrap().text(), expected);
+    assert_eq!(finish_incremental_copy(&rt, 2), expected);
+}
+
+#[test]
+fn boundary_and_table_regression_guards_for_empty_texts() {
+    use rune::{TouchSelectionHandle, row};
+
+    // Leading/trailing empties: ["", "B", "", "C", ""] -> "B\n\nC"; ["", ""] -> None.
+    struct LinesApp(Vec<&'static str>);
+    fn lines_view(s: &LinesApp, _: &mut Cx<LinesApp>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut g = col().key("grp").w(320.0).selection_group(true);
+        for (i, &l) in s.0.iter().enumerate() {
+            g = g.child(text(l).key(format!("l{i}")).font(style).w_full().selectable(true));
+        }
+        col().w_full().h_full().child(g)
+    }
+    let mut rt_edges = Runtime::new(
+        LinesApp(vec!["", "B", "", "C", ""]),
+        lines_view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_edges.frame(0.0);
+    rt_edges.update(|_, tx| tx.select_all_text("grp"));
+    rt_edges.frame(0.016);
+    assert_eq!(rt_edges.selected_text().as_deref(), Some("B\n\nC"));
+    assert_eq!(finish_incremental_copy(&rt_edges, 4), "B\n\nC");
+
+    let mut rt_all_empty = Runtime::new(
+        LinesApp(vec!["", ""]),
+        lines_view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_all_empty.frame(0.0);
+    rt_all_empty.update(|_, tx| tx.select_all_text("grp"));
+    rt_all_empty.frame(0.016);
+    assert_eq!(rt_all_empty.selected_text(), None);
+
+    // Non-empty byte-0 clamp: ["alpha", "", "omega"(0..0)] -> "alpha" (no trailing newline).
+    let mut rt_clamp = Runtime::new(
+        LinesApp(vec!["alpha", "", "omega"]),
+        lines_view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_clamp.frame(0.0);
+    rt_clamp.update(|_, tx| tx.select_all_text("grp"));
+    rt_clamp.frame(0.016);
+    let r2 = rt_clamp.presented("l2").expect("l2").0;
+    assert!(rt_clamp.touch_handle_grab(TouchSelectionHandle::End, r2[0] + 200.0, r2[1] + 10.0));
+    assert!(rt_clamp.touch_handle_drag(r2[0], r2[1] + 10.0));
+    rt_clamp.touch_handle_release();
+    assert_eq!(rt_clamp.selected_text().as_deref(), Some("alpha"));
+    assert_eq!(finish_incremental_copy(&rt_clamp, 4), "alpha");
+
+    // Empty [2, 2] block between [2, 2] paragraphs -> "Before.\n\nAfter.".
+    fn para_view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().w_full().h_full().child(
+            col()
+                .key("grp")
+                .w(320.0)
+                .selection_group(true)
+                .child(text("Before.").key("p0").font(style).w_full().copy_breaks(2, 2).selectable(true))
+                .child(text("").key("p1").font(style).w_full().copy_breaks(2, 2).selectable(true))
+                .child(text("After.").key("p2").font(style).w_full().copy_breaks(2, 2).selectable(true)),
+        )
+    }
+    let mut rt_para = Runtime::new((), para_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt_para.frame(0.0);
+    rt_para.update(|_, tx| tx.select_all_text("grp"));
+    rt_para.frame(0.016);
+    assert_eq!(rt_para.selected_text().as_deref(), Some("Before.\n\nAfter."));
+
+    // Table cells: leading empty cell, middle empty cell, and all-empty table row.
+    fn table_view_1(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let cell = |s: &str| text(s).font(style).w(100.0).h(22.0).selectable(true);
+        col().w_full().h_full().child(
+            col()
+                .key("grp")
+                .w(320.0)
+                .selection_group(true)
+                .child(text("Before.").font(style).w_full().copy_breaks(2, 2).selectable(true))
+                .child(row().w_full().child(cell("")).child(cell("West")).child(cell("Centre"))),
+        )
+    }
+    let mut rt_t1 = Runtime::new((), table_view_1, (360.0, 200.0), Env::new(true, 1.0));
+    rt_t1.frame(0.0);
+    rt_t1.update(|_, tx| tx.select_all_text("grp"));
+    rt_t1.frame(0.016);
+    assert_eq!(rt_t1.selected_text().as_deref(), Some("Before.\n\nWest\tCentre"));
+
+    fn table_view_2(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let cell = |s: &str| text(s).font(style).w(100.0).h(22.0).selectable(true);
+        col().w_full().h_full().child(
+            col()
+                .key("grp")
+                .w(320.0)
+                .selection_group(true)
+                .child(row().w_full().child(cell("North")).child(cell("")).child(cell("Centre"))),
+        )
+    }
+    let mut rt_t2 = Runtime::new((), table_view_2, (360.0, 200.0), Env::new(true, 1.0));
+    rt_t2.frame(0.0);
+    rt_t2.update(|_, tx| tx.select_all_text("grp"));
+    rt_t2.frame(0.016);
+    assert_eq!(rt_t2.selected_text().as_deref(), Some("North\tCentre"));
+
+    fn table_view_3(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let cell = |s: &str| text(s).font(style).w(100.0).h(22.0).selectable(true);
+        col().w_full().h_full().child(
+            col()
+                .key("grp")
+                .w(320.0)
+                .selection_group(true)
+                .child(row().w_full().child(cell("A")).child(cell("B")))
+                .child(row().w_full().child(cell("")).child(cell("")).child(cell("")))
+                .child(row().w_full().child(cell("C")).child(cell("D"))),
+        )
+    }
+    let mut rt_t3 = Runtime::new((), table_view_3, (360.0, 200.0), Env::new(true, 1.0));
+    rt_t3.frame(0.0);
+    rt_t3.update(|_, tx| tx.select_all_text("grp"));
+    rt_t3.frame(0.016);
+    assert_eq!(rt_t3.selected_text().as_deref(), Some("A\tB\n\nC\tD"));
+}

@@ -35,7 +35,14 @@ fn push_offscreen_texts<'a>(
         let len = t.spec.content_str().len();
         let a = if &ord == first_ord { first_byte.min(len) } else { 0 };
         let b = if &ord == last_ord { last_byte.min(len) } else { len };
-        if a >= b { continue; }
+        if a >= b {
+            if len == 0 {
+                let beside = (!suppress_first_tab || !first_in_row) && t.tab_before;
+                out.push_empty(&t.spec, beside);
+                first_in_row = false;
+            }
+            continue;
+        }
         let piece = offscreen_piece(t, a..b, None);
         let beside = (!suppress_first_tab || !first_in_row) && t.tab_before;
         let capped = out.push(&t.spec, a..b, piece.text(), beside, max_bytes);
@@ -79,7 +86,13 @@ impl RuntimeCore {
             let len = self.content_of(j).len();
             let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
             let b = if end_ref == last_end { last_byte.min(len) } else { len };
-            if a >= b { return false; }
+            if a >= b {
+                if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                    out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
+                    *prev = Some(j);
+                }
+                return false;
+            }
             let Some(spec) = self.tree.nodes[j].text() else { return false };
             let piece = self.selected_piece(j, a..b, None);
             let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, j)), max_bytes);
@@ -221,6 +234,10 @@ impl RuntimeCore {
         let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
         let b = if end_ref == last_end { last_byte.min(len) } else { len };
         if a >= b {
+            if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
+                *prev = Some(j);
+            }
             return false;
         }
         let Some(spec) = self.tree.nodes[j].text() else { return false };
@@ -523,10 +540,11 @@ impl RuntimeCore {
         last_byte: usize,
         max_bytes: usize,
     ) -> Option<SelectionCopyResult> {
-        let (mut texts, mut out, mut byte_limit_reached) = (Vec::new(), CopyJoin::default(), false);
+        let (mut texts, mut byte_limit_reached) = (Vec::new(), false);
         let mut mounted_provider_ranges: Option<Vec<(usize, usize, usize)>> = None;
 
-        if first_end == last_end {
+        let drawn = if first_end == last_end {
+            let mut out = CopyJoin::default();
             match first_end {
                 EndRef::Mounted(i) => {
                     let piece = self.selected_piece(i, first_byte..last_byte, None);
@@ -540,9 +558,11 @@ impl RuntimeCore {
                     texts.push(piece);
                 }
             }
+            out.finish()
         } else if let (EndRef::Offscreen(vi0, ti0), EndRef::Offscreen(vi1, _)) = (first_end, last_end)
             && vi0 == vi1
         {
+            let mut out = CopyJoin::default();
             let g_path = self.end_group_path(h)?;
             let (_, v) = self.commit.virtuals.iter().nth(vi0)?;
             let kept = v.selection.pins.texts();
@@ -555,23 +575,18 @@ impl RuntimeCore {
                 &first_ord, first_byte, &last_ord, last_byte, false, max_bytes,
                 &mut out, &mut texts,
             );
+            out.finish()
         } else {
             let ranges = self.selection_ranges();
-            let mut prev = None;
-            for &(i, a, b) in &ranges {
-                let Some(spec) = self.tree.nodes[i].text() else { continue };
-                let piece = self.selected_piece(i, a..b, None);
-                let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, i)), max_bytes);
-                texts.push(piece);
-                prev = Some(i);
-                if capped { byte_limit_reached = true; break; }
-            }
+            let (text, capped) = self.join_mounted_ranges(&ranges, max_bytes, |i, range, _| {
+                texts.push(self.selected_piece(i, range, None));
+            });
+            byte_limit_reached = capped;
             if !self.selection_spans_unmounted() {
                 mounted_provider_ranges = Some(ranges);
             }
-        }
-
-        let drawn = out.finish();
+            text
+        };
         if drawn.is_empty() && !byte_limit_reached { return None; }
         if let Some(ranges) = mounted_provider_ranges
             && let (Some(&(first_i, ..)), Some(&(last_i, ..))) = (ranges.first(), ranges.last())
