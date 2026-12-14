@@ -24,6 +24,7 @@ ABI="x86_64"
 COMPRESS_NATIVE_LIBS=0
 MINIFY=0
 STRIP_MODE=""
+STRIP_SET=0
 KEEP_DEBUG_SYMBOLS=0
 USER_PROGUARD_RULES=()
 EXAMPLE_DIR="examples/android-hello"
@@ -54,8 +55,12 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       STRIP_MODE="$1"
+      STRIP_SET=1
       ;;
-    --strip=*) STRIP_MODE="${1#--strip=}" ;;
+    --strip=*)
+      STRIP_MODE="${1#--strip=}"
+      STRIP_SET=1
+      ;;
     --keep-debug-symbols) KEEP_DEBUG_SYMBOLS=1 ;;
     --proguard-rules)
       if [ "$#" -lt 2 ]; then
@@ -79,7 +84,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ -n "$STRIP_MODE" ]; then
+if [ "$STRIP_SET" -eq 1 ]; then
   case "$STRIP_MODE" in
     none|debuginfo|symbols) ;;
     *)

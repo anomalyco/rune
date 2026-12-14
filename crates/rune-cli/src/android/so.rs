@@ -664,9 +664,11 @@ where
             print_arg,
         ];
         let native_clang = clang.with_file_name("clang.exe");
-        if native_clang.is_file() {
-            let out = runner(&native_clang, &target_args)?;
-            return Ok(parse_print_file_name(&out, lib_name));
+        if native_clang.is_file()
+            && let Ok(out) = runner(&native_clang, &target_args)
+            && let Some(found) = parse_print_file_name(&out, lib_name)
+        {
+            return Ok(Some(found));
         }
         if let Some(found) = resolve_ndk_sysroot_lib(clang, &wrapper, lib_name) {
             return Ok(Some(found));

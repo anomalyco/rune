@@ -9,7 +9,7 @@ use crate::android::pipeline::format_dry_run_plan;
 use crate::android::plan::plan_apk_outputs;
 use crate::android::so::{StripMode, resolve_ndk_lib, stage_packaged_so_mode_with};
 use crate::android::toolchain::{ToolEnv, discover_toolchain};
-use crate::android::{AndroidBuildArgs, AndroidCommand, HostOs};
+use crate::android::{AndroidAbi, AndroidBuildArgs, AndroidCommand, HostOs};
 use crate::args::{Command, parse};
 
 static SO_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +126,46 @@ fn resolve_ndk_lib_bypasses_windows_cmd_wrappers_and_falls_back_to_sysroot() {
         ]
     );
 
+    // 1b. If sibling clang.exe returns an unresolved bare filename or exits non-zero, fall through to sysroot.
+    calls.clear();
+    let unresolved_fallback = resolve_ndk_lib(&armv7_cmd, "liblog.so", &mut |prog, args| {
+        calls.push((prog.to_path_buf(), args.to_vec()));
+        Ok("liblog.so\n".to_string())
+    })
+    .unwrap();
+    assert_eq!(unresolved_fallback.as_deref(), Some(armv7_api_log.as_path()));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, clang_exe);
+
+    calls.clear();
+    let failed_clang_fallback = resolve_ndk_lib(&armv7_cmd, "liblog.so", &mut |prog, args| {
+        calls.push((prog.to_path_buf(), args.to_vec()));
+        Err(CliError::new("mock clang.exe exit 1"))
+    })
+    .unwrap();
+    assert_eq!(failed_clang_fallback.as_deref(), Some(armv7_api_log.as_path()));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, clang_exe);
+
+    // 1c. If clang.exe fails and sysroot misses, fall through to wrapper with `-target` as %1.
+    let extra_lib = tmp.path().join("extra/libextra.so");
+    touch(&extra_lib);
+    calls.clear();
+    let failed_clang_wrapper = resolve_ndk_lib(&armv7_cmd, "libextra.so", &mut |prog, args| {
+        calls.push((prog.to_path_buf(), args.to_vec()));
+        if prog == clang_exe {
+            Err(CliError::new("mock clang.exe exit 1"))
+        } else {
+            Ok(format!("{}\n", extra_lib.display()))
+        }
+    })
+    .unwrap();
+    assert_eq!(failed_clang_wrapper.as_deref(), Some(extra_lib.as_path()));
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, clang_exe);
+    assert_eq!(calls[1].0, armv7_cmd);
+    assert_eq!(calls[1].1[0], OsString::from("-target"));
+
     // 2. Without sibling clang.exe, resolve directly from sysroot (including armv7a -> arm mapping).
     fs::remove_file(&clang_exe).unwrap();
     let from_api_sysroot = resolve_ndk_lib(&armv7_cmd, "liblog.so", &mut |_, _| {
@@ -176,6 +216,69 @@ fn resolve_ndk_lib_bypasses_windows_cmd_wrappers_and_falls_back_to_sysroot() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, unix_clang);
     assert_eq!(calls[0].1, vec![OsString::from("-print-file-name=liblog.so")]);
+}
+
+#[test]
+fn windows_ndk_clang_discovery_matches_uppercase_cmd_and_bat() {
+    assert_eq!(
+        HostOs::Windows.parse_ndk_clang_filename(
+            "armv7a-linux-androideabi26-clang.CMD",
+            "armv7a-linux-androideabi"
+        ),
+        Some((26, 0))
+    );
+    assert_eq!(
+        HostOs::Windows.parse_ndk_clang_filename(
+            "x86_64-linux-android28-clang.BAT",
+            "x86_64-linux-android"
+        ),
+        Some((28, 2))
+    );
+    assert_eq!(
+        HostOs::Windows.parse_ndk_clang_filename(
+            "aarch64-linux-android26-clang.EXE",
+            "aarch64-linux-android"
+        ),
+        Some((26, 1))
+    );
+
+    let tmp = TempDir::new("win-discovery-case");
+    let sdk = tmp.path().join("sdk");
+    let ndk = sdk.join("ndk/27.0.0");
+    let kotlin = tmp.path().join("kotlin");
+    touch(&sdk.join("platforms/android-35/android.jar"));
+    for tool in ["aapt2.exe", "d8.bat", "zipalign.exe", "apksigner.bat"] {
+        touch(&sdk.join("build-tools/35.0.0").join(tool));
+    }
+    let ndk_bin = ndk.join("toolchains/llvm/prebuilt/windows-x86_64/bin");
+    for tool in ["llvm-ar.exe", "llvm-nm.exe", "llvm-readelf.exe"] {
+        touch(&ndk_bin.join(tool));
+    }
+    let armv7_upper_cmd = ndk_bin.join("armv7a-linux-androideabi26-clang.CMD");
+    let x86_64_upper_bat = ndk_bin.join("x86_64-linux-android26-clang.BAT");
+    touch(&armv7_upper_cmd);
+    touch(&x86_64_upper_bat);
+    touch(&kotlin.join("bin/kotlinc.bat"));
+    touch(&kotlin.join("lib/kotlin-stdlib.jar"));
+
+    let tc = discover_toolchain(
+        HostOs::Windows,
+        None,
+        None,
+        None,
+        &ToolEnv {
+            android_home: Some(sdk),
+            kotlin_home: Some(kotlin),
+            ..ToolEnv::default()
+        },
+    )
+    .unwrap();
+    let armv7 = tc.ndk_tools_for_abi(AndroidAbi::ArmeabiV7a, 26).unwrap();
+    assert_eq!(armv7.clang, armv7_upper_cmd);
+    assert_eq!(armv7.clang_api, 26);
+    let x86_64 = tc.ndk_tools_for_abi(AndroidAbi::X86_64, 26).unwrap();
+    assert_eq!(x86_64.clang, x86_64_upper_bat);
+    assert_eq!(x86_64.clang_api, 26);
 }
 
 #[test]

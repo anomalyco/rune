@@ -183,6 +183,7 @@ pub fn resolve_android_config_with_env(
     if let Some(rune_cfg) = load_rune_toml_android(&meta.crate_dir, &meta.workspace_root)? {
         apply_overlay(&mut merged, rune_cfg);
     }
+    let file_strip = effective_file_strip(&merged);
 
     let package = args
         .package
@@ -211,9 +212,7 @@ pub fn resolve_android_config_with_env(
     let cli_strip = args
         .strip
         .or_else(|| args.keep_debug_symbols.then_some(StripMode::None));
-    let strip = cli_strip
-        .or_else(|| effective_file_strip(&merged))
-        .unwrap_or_default();
+    let strip = cli_strip.or(file_strip).unwrap_or_default();
     let keep_debug_symbols = strip == StripMode::None;
     let compress_native_libs =
         args.compress_native_libs || args.compact || merged.compress_native_libs.unwrap_or(false);
