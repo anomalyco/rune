@@ -16,6 +16,7 @@ impl ImageAtlas {
     /// `IMAGE_ATLAS_MAX_PAGES`, freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
         if self.gpu_budget_active() {
+            self.ensure_budget_indices();
             self.end_frame_budgeted();
             return;
         }
@@ -79,7 +80,7 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
-        self.clear_inactive_budget_indices();
+        self.budget_indices_dirty = true;
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);

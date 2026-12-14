@@ -176,6 +176,8 @@ pub struct ImageAtlas {
     pub(super) unmanaged_pages: HashSet<usize>,
     /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
     pub(super) budget_pages_dirty: bool,
+    /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
+    pub(super) budget_indices_dirty: bool,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
     /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new

@@ -60,6 +60,8 @@ impl ImageAtlas {
             page.touched = true;
             if self.gpu_budget_active() {
                 self.touched_pages.push(page_idx);
+            } else {
+                self.budget_indices_dirty = true;
             }
         }
     }
@@ -97,6 +99,8 @@ impl ImageAtlas {
             self.unmanaged_slots.insert(key);
             self.unmanaged_pages.insert(page_idx);
             self.budget_pages_dirty = true;
+        } else {
+            self.budget_indices_dirty = true;
         }
     }
 
@@ -116,9 +120,11 @@ impl ImageAtlas {
                     self.tail_slots_by_source.remove(&key.0);
                 }
             }
-        } else if !self.unmanaged_slots.is_empty() {
+        } else if self.gpu_budget_active() {
             self.unmanaged_slots.remove(&key);
             self.budget_pages_dirty = true;
+        } else {
+            self.budget_indices_dirty = true;
         }
     }
 
@@ -176,22 +182,12 @@ impl ImageAtlas {
         self.mark_page_dirty(index);
     }
 
-    /// Clears budget-only page/slot indices in O(1) when GPU residency budgeting is inactive,
-    /// returning immediately when already empty without scanning `self.pages` or `self.slots`.
-    pub(super) fn clear_inactive_budget_indices(&mut self) {
-        if self.shown_pages.is_empty()
-            && self.touched_pages.is_empty()
-            && self.unmanaged_slots.is_empty()
-            && self.unmanaged_pages.is_empty()
-            && !self.budget_pages_dirty
-        {
-            return;
+    /// Rebuilds budget indices once after non-budgeted frames if GPU residency budgeting reactivates.
+    #[inline]
+    pub(super) fn ensure_budget_indices(&mut self) {
+        if self.budget_indices_dirty {
+            self.rebuild_budget_indices();
         }
-        self.shown_pages.clear();
-        self.touched_pages.clear();
-        self.unmanaged_slots.clear();
-        self.unmanaged_pages.clear();
-        self.budget_pages_dirty = false;
     }
 
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass
@@ -252,6 +248,7 @@ impl ImageAtlas {
                 self.touched_slots.push(key);
             }
         }
+        self.budget_indices_dirty = false;
         self.budget_pages_dirty = true;
     }
 }
