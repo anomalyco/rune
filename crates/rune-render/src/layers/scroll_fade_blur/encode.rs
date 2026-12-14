@@ -140,7 +140,7 @@ impl Renderer {
                 match disp {
                     Disposition::Render { .. } | Disposition::Cached { .. } => {
                         if let Some(t) = self.layers.targets[child_idx].as_ref()
-                            && let Some((_, _, bg)) = st.child_composites.iter().find(|&&(ci, id, _)| ci == child_idx && id == t.identity)
+                            && let Some((_, _, _, bg)) = st.child_composites.iter().find(|&&(ci, id, _, _)| ci == child_idx && id == t.identity)
                         {
                             let blend_mode = if !l.blend_mode.is_normal() {
                                 l.blend_mode
@@ -151,7 +151,10 @@ impl Renderer {
                                 cursor = l.end + 1;
                                 continue;
                             };
-                            if let Some(mb_idx) = l.motion_blur
+                            if l.drop_shadow.is_some() {
+                                self.frame_draw_counters.add_draws(1);
+                                self.draw_drop_shadow_pass_with_bind(pass, format, blend_mode, t, bg, child_idx);
+                            } else if let Some(mb_idx) = l.motion_blur
                                 && let Some(cache) = self.layers.motion_blur.as_ref()
                                 && let Some(p) = cache.get(format, blend_mode)
                             {

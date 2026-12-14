@@ -3,11 +3,12 @@
 
 use super::super::MAX_RETAINED_TARGETS;
 use super::super::plan::{Layer, Planned, bucket_of, rect_of};
+use super::gpu::{has_scroll_fade_blur_ancestor, layer_is_plain_tileable};
 use super::{
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
     evaluate_tile_admission, scope_is_tileable,
 };
-use crate::{Blend, Renderer};
+use crate::Renderer;
 
 fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) -> bool) -> bool {
     while let Some(p) = parent {
@@ -275,15 +276,8 @@ impl Renderer {
             if out.accepted.iter().any(|c| c.node == node) {
                 continue;
             }
-            let plain = l.blur == 0.0
-                && l.shader.is_none()
-                && l.mask.is_none()
-                && l.motion_blur.is_none()
-                && l.turn.is_none()
-                && !l.free
-                && l.blend == Blend::SourceOver
-                && l.blend_mode.is_normal();
-            let grid = if plain
+            let grid = if layer_is_plain_tileable(l)
+                && !has_scroll_fade_blur_ancestor(l.parent, &self.layers.plan)
                 && scope_is_tileable(
                     index,
                     &self.layers.plan,

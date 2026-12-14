@@ -1,0 +1,1 @@
+- `rune-render`: fixed `ScrollFade::blur` strip capture for isolated child layers carrying `El::drop_shadow` (including reach-only halos overlapping a strip), per-layer `ScrollFade::stops` overrides on Frame 0, nested `ScrollFade::blur` viewports, and cached `El::cache` descendants inside `ScrollFade::blur` or with `El::drop_shadow` (#7303, #7304, #7305, #7306).

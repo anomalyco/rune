@@ -49,7 +49,8 @@ pub struct StripTarget {
     quad_cache: DescriptorSlot<QUAD_BYTES>,
     pub geom: StripGeometry,
     /// Cached composite bind groups for isolated child layers overlapping this strip (`src` slab slot).
-    pub child_composites: Vec<(usize, u64, wgpu::BindGroup)>,
+    /// Entries track `(child_idx, target_identity, used_custom_globals, bind_group)`.
+    pub child_composites: Vec<(usize, u64, bool, wgpu::BindGroup)>,
     child_composites_slab_gen: u64,
     rendered_sig: Option<StripRenderSig>,
     pub encoded: AtomicBool,
@@ -453,7 +454,9 @@ impl Renderer {
                 || child.shader.is_some()
                 || child.mask.is_some()
                 || child.motion_blur.is_some()
+                || child.drop_shadow.is_some()
                 || child.scroll_fade_blur.is_some()
+                || child.fade_stops.is_some()
             {
                 return None;
             }
@@ -644,22 +647,36 @@ impl Renderer {
                         continue;
                     }
                     let r = disp.rect();
-                    if !rect_overlaps([r[0], r[1], r[0] + r[2], r[1] + r[3]], geom.cap_rect) {
+                    let (rx, ry) = (c.motion_blur_reach[0].max(0.0), c.motion_blur_reach[1].max(0.0));
+                    let [dsl, dst, dsr, dsb] = c.drop_shadow_reach.map(|v| v.max(0.0));
+                    let child_bounds = [
+                        r[0] - rx - dsl,
+                        r[1] - ry - dst,
+                        r[0] + r[2] + rx + dsr,
+                        r[1] + r[3] + ry + dsb,
+                    ];
+                    if !rect_overlaps(child_bounds, geom.cap_rect) {
                         continue;
                     }
                     if let Some(tc) = self.layers.targets[child_idx].as_ref() {
                         let src_proj = self.layers.slabs.projection_binding(st.src.slab_slot.index());
+                        let want_custom = c.fade_stops.is_some() && tc.composite_globals.is_some();
+                        let globals_buf = if want_custom {
+                            tc.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
+                        } else {
+                            &self.globals
+                        };
                         let bg = slab::bind_group(
                             device,
                             &self.bind_layout,
-                            &self.globals,
+                            globals_buf,
                             self.uber.outlines(),
                             &self.atlas,
                             &tc.texture,
                             &self.image_sampler,
                             src_proj,
                         );
-                        st.child_composites.push((child_idx, tc.identity, bg));
+                        st.child_composites.push((child_idx, tc.identity, want_custom, bg));
                     }
                 }
                 st.child_composites_slab_gen = self.layers.slabs.generation();
@@ -697,6 +714,7 @@ impl Renderer {
             });
             let outlines = self.uber.outlines();
             let layers = &mut self.layers;
+            let plan = &layers.plan;
             let slabs = &layers.slabs;
             let targets = &layers.targets;
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
@@ -717,24 +735,34 @@ impl Renderer {
                     st.composite_parent = parent_info;
                     st.composite_slab_gen = slab_gen;
                 }
-                if st.child_composites_slab_gen != slab_gen {
-                    let src_proj = slabs.projection_binding(st.src.slab_slot.index());
-                    for (child_idx, _, bg) in &mut st.child_composites {
-                        if let Some(tc) = targets[*child_idx].as_ref() {
-                            *bg = slab::bind_group(
-                                device,
-                                &self.bind_layout,
-                                &self.globals,
-                                outlines,
-                                &self.atlas,
-                                &tc.texture,
-                                &self.image_sampler,
-                                src_proj,
-                            );
+                let slab_stale = st.child_composites_slab_gen != slab_gen;
+                let src_proj = slabs.projection_binding(st.src.slab_slot.index());
+                for (child_idx, _, used_custom, bg) in &mut st.child_composites {
+                    if let Some(tc) = targets[*child_idx].as_ref() {
+                        let want_custom =
+                            plan[*child_idx].fade_stops.is_some() && tc.composite_globals.is_some();
+                        if !slab_stale && *used_custom == want_custom {
+                            continue;
                         }
+                        let globals_buf = if want_custom {
+                            tc.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
+                        } else {
+                            &self.globals
+                        };
+                        *bg = slab::bind_group(
+                            device,
+                            &self.bind_layout,
+                            globals_buf,
+                            outlines,
+                            &self.atlas,
+                            &tc.texture,
+                            &self.image_sampler,
+                            src_proj,
+                        );
+                        *used_custom = want_custom;
                     }
-                    st.child_composites_slab_gen = slab_gen;
                 }
+                st.child_composites_slab_gen = slab_gen;
             }
         }
     }
