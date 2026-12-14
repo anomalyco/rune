@@ -602,14 +602,30 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
             .unwrap_or_else(|| panic!("missing caption button node {key}"))
     };
 
+    let is_descendant = |rt: &Runtime<State>, mut idx: usize, ancestor: usize| -> bool {
+        while let Some(p) = rt.tree.nodes[idx].parent() {
+            if p == ancestor {
+                return true;
+            }
+            idx = p;
+        }
+        false
+    };
+
     let symbol_ink = |rt: &Runtime<State>, key: &str| -> Color {
         let parent = button_idx(rt, key);
         let child = rt
             .tree
             .nodes
             .iter()
-            .find(|n| n.parent() == Some(parent))
-            .unwrap_or_else(|| panic!("missing symbol child under {key}"));
+            .enumerate()
+            .find(|&(i, n)| {
+                is_descendant(rt, i, parent)
+                    && n.vis.cold.get().and_then(|c| c.shape.as_ref()).is_some()
+                    && rt.scene.get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity) > 0.5
+            })
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing active symbol child under {key}"));
         let shape = child
             .vis
             .cold
@@ -750,8 +766,18 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
         ..win_caption
     }));
     rt.frame(0.0);
-    let min_node = &rt.tree.nodes[button_idx(&rt, "rune-caption-minimize")];
-    assert_eq!(min_node.vis.fill, Color::BLACK.alpha(0x1A as f32 / 255.0));
+    let min_parent = button_idx(&rt, "rune-caption-minimize");
+    let min_hover_wash = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.parent() == Some(min_parent) && n.key.as_deref() == Some("hover-wash"))
+        .expect("missing hover-wash child under rune-caption-minimize");
+    assert_eq!(min_hover_wash.vis.fill, Color::BLACK.alpha(0x1A as f32 / 255.0));
+    assert_eq!(
+        rt.scene.get(min_hover_wash.id, rune_motion::prop::OPACITY).unwrap_or(min_hover_wash.vis.opacity),
+        1.0,
+    );
     assert_eq!(symbol_ink(&rt, "rune-caption-minimize"), Color::BLACK);
 
     rt.set_caption(Some(Caption {

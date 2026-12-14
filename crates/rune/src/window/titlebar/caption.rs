@@ -37,6 +37,15 @@ const ROUND_PAD: f32 = 7.0;
 const ROUND_ALPHA: f32 = 0.1;
 const ROUND_HOVER_ALPHA: f32 = 0.15;
 const ROUND_PRESSED_ALPHA: f32 = 0.3;
+/// Windows 11 caption button hover wash fade-out duration (`150 ms` linear; hover enter and
+/// press transitions snap immediately).
+const HOVER_FADE_SECS: f32 = 0.15;
+/// Windows 11 close symbol cross-fade duration when leaving hover or press (`100 ms` linear).
+const CLOSE_SYMBOL_FADE_SECS: f32 = 0.1;
+/// libadwaita's round window control transition: `200 ms` `ease-out-quad`, proportionally
+/// shortened on mid-flight reversal.
+const ROUND_MOTION: crate::Anim =
+    crate::Curve::tween_proportional(0.2, crate::Easing::cubic(0.25, 0.46, 0.45, 0.94));
 
 /// A button's width and height in points at `scale`, each a whole number of pixels.
 pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
@@ -136,23 +145,76 @@ fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
 
 fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
     let enabled = caption.enabled(button);
-    let (hovered, pressed) = match caption.state {
-        CaptionState::Pressed { button: b, over: true } if b == button => (true, true),
-        CaptionState::Hovered(b) if b == button => (true, false),
-        _ => (false, false),
+    if !enabled {
+        let ink = symbol.alpha(symbol.a * DISABLED_ALPHA);
+        return button_el(caption, button)
+            .size(w, h)
+            .child(symbol_el(button, caption.maximized, ink, (w, h), scales).key("symbol"));
+    }
+    let hovered_only = matches!(caption.state, CaptionState::Hovered(b) if b == button);
+    let pressed_over = matches!(caption.state, CaptionState::Pressed { button: b, over: true } if b == button);
+    let pressing = matches!(caption.state, CaptionState::Pressed { button: b, .. } if b == button);
+    let (hover_fill, press_fill) = match button {
+        CaptionButton::Close => (CLOSE_RED, CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA)),
+        _ => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol.alpha(symbol.a * PRESSED_ALPHA)),
     };
-    let (fill, ink) = match button {
-        _ if !enabled => (Color::TRANSPARENT, symbol.alpha(symbol.a * DISABLED_ALPHA)),
-        CaptionButton::Close if pressed => (CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA), Color::WHITE),
-        CaptionButton::Close if hovered => (CLOSE_RED, Color::WHITE),
-        _ if pressed => (symbol.alpha(symbol.a * PRESSED_ALPHA), symbol),
-        _ if hovered => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol),
-        _ => (Color::TRANSPARENT, symbol),
+    let hover_motion = if hovered_only || pressing {
+        crate::Anim::INSTANT
+    } else {
+        crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
     };
-    let e = button_el(caption, button).size(w, h).fill(fill).child(symbol_el(button, caption.maximized, ink, (w, h), scales));
+    let hover_wash = el()
+        .key("hover-wash")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .fill(hover_fill)
+        .opacity(if hovered_only { 1.0 } else { 0.0 })
+        .opacity_motion(hover_motion)
+        .a11y_hidden();
+    let press_wash = el()
+        .key("press-wash")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .fill(press_fill)
+        .opacity(if pressed_over { 1.0 } else { 0.0 })
+        .opacity_motion(crate::Anim::INSTANT)
+        .a11y_hidden();
+    let symbol_node = if button == CaptionButton::Close {
+        let active = hovered_only || pressed_over;
+        let symbol_motion = if active {
+            crate::Anim::INSTANT
+        } else {
+            crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
+        };
+        el()
+            .key("symbols")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .dissolve()
+            .a11y_hidden()
+            .child(
+                symbol_el(button, caption.maximized, symbol, (w, h), scales)
+                    .key("symbol")
+                    .opacity(if active { 0.0 } else { 1.0 })
+                    .opacity_motion(symbol_motion),
+            )
+            .child(
+                symbol_el(button, caption.maximized, Color::WHITE, (w, h), scales)
+                    .key("symbol-active")
+                    .opacity(if active { 1.0 } else { 0.0 })
+                    .opacity_motion(symbol_motion),
+            )
+    } else {
+        symbol_el(button, caption.maximized, symbol, (w, h), scales).key("symbol")
+    };
+    let e = button_el(caption, button)
+        .size(w, h)
+        .motion_intent(crate::MotionIntent::CUT | crate::MotionIntent::COMPOSITE)
+        .child(hover_wash)
+        .child(press_wash)
+        .child(symbol_node);
     // The mouse presses them through the window procedure; assistive technology invokes these.
-    // A dimmed button has nothing to invoke.
-    if enabled { acting(e, button) } else { e }
+    acting(e, button)
 }
 
 /// A Linux frame's buttons: round, in a row at the frame's top-right corner (top-left
@@ -180,7 +242,17 @@ fn round_button(caption: &Caption, button: CaptionButton, symbol: Color, d: f32,
     let ink = if enabled { symbol } else { wash(DISABLED_ALPHA) };
     let e = button_el(caption, button).size(d, d).radius(d / 2.0).fill(wash(ROUND_ALPHA))
         .child(symbol_el(button, caption.maximized, ink, (d, d), scales));
-    if enabled { acting(e.hover_fill(wash(ROUND_HOVER_ALPHA)).press_fill(wash(ROUND_PRESSED_ALPHA)), button) } else { e }
+    if enabled {
+        acting(
+            e.hover_fill(wash(ROUND_HOVER_ALPHA))
+                .press_fill(wash(ROUND_PRESSED_ALPHA))
+                .hover_motion(ROUND_MOTION, ROUND_MOTION)
+                .press_motion(ROUND_MOTION, ROUND_MOTION),
+            button,
+        )
+    } else {
+        e
+    }
 }
 
 /// A caption button's element, keyed and named for assistive technology: the same on both frames.

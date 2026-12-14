@@ -399,6 +399,9 @@ impl RuntimeCore {
 }
 
 #[cfg(test)]
+#[path = "titlebar_caption_motion_tests.rs"]
+mod caption_motion_tests;
+#[cfg(test)]
 #[path = "titlebar_press_tests.rs"]
 mod press_tests;
 #[cfg(test)]
