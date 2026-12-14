@@ -205,11 +205,36 @@ impl RuntimeCore {
         self.frame.queue.push(Action::KeyboardClosed(target));
     }
 
+    /// Whether an input method event targets `App::on_ime` rather than a focused text field.
+    pub(in crate::runtime) fn ime_targets_app(&self, app: &dyn AppDriver, ev: &Ime) -> bool {
+        self.app_ime_composing(app)
+            || matches!(ev, Ime::Enabled | Ime::Disabled)
+            || self.focused_input().is_none()
+    }
+
+    /// Whether `action` targets `App::on_ime` rather than a focused text field.
+    pub(in crate::runtime) fn action_targets_app_ime(
+        &self,
+        app: &dyn AppDriver,
+        action: &Action,
+    ) -> bool {
+        match action {
+            Action::Ime(ev) => self.ime_targets_app(app, ev),
+            Action::FinishIme { .. } => self.app_ime_composing(app),
+            Action::KeyboardEdit {
+                target: KeyboardTarget::App { .. },
+                edit: KeyboardEdit::Ime(_) | KeyboardEdit::FinishComposition,
+            }
+            | Action::KeyboardClosed(KeyboardTarget::App { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// An input method event goes to the focused text field, else to `App::on_ime`. A
     /// composition the app has open ends there even after a field took focus, and the input
     /// method turning on or off is only the app's to hear.
     pub(in crate::runtime) fn run_ime(&mut self, app: &mut dyn AppDriver, ev: Ime, one: &mut Tx) -> bool {
-        let app_target = self.app_ime_composing(app) || matches!(ev, Ime::Enabled | Ime::Disabled) || self.focused_input().is_none();
+        let app_target = self.ime_targets_app(app, &ev);
         self.run_ime_for(app, app_target, None, ev, one)
     }
 
@@ -494,20 +519,68 @@ impl RuntimeCore {
         finished
     }
 
+    /// Finishes any open IME composition before a press or drag edits a text field, on its own
+    /// `Tx` so an `App::on_ime` `Tx::live_only` request cannot leak onto the surrounding action.
+    pub(in crate::runtime) fn finish_ime_before_edit(&mut self, app: &mut dyn AppDriver, one: &mut Tx) {
+        let mut ime_tx = self.transaction(app);
+        let finished = self.finish_ime(app, &mut ime_tx, true);
+        if finished && std::mem::take(&mut ime_tx.live_only) {
+            ime_tx.commit = Commit::Animate;
+            ime_tx.asked_motion = false;
+            ime_tx.motion = None;
+            ime_tx.follow_edge = false;
+            ime_tx.color_motion = None;
+        }
+        merge(one, ime_tx);
+    }
+
     fn app_ime_event(&mut self, app: &mut dyn AppDriver, ev: &Ime, one: &mut Tx) -> bool {
         if !app.has_on_ime() { return false; }
+        let mut live = None;
+        let mut local = None;
         let mut cleared = false;
         for effect in self.edit.step_app_ime(ev) {
             match effect {
                 AppImeEffect::ClearPreedit => {
                     self.kbd.clear_ime_key_up();
-                    cleared |= app.on_ime(&Ime::Preedit(String::new(), None, Vec::new()), one);
+                    let mut clear_tx = self.transaction(app);
+                    let took = app.on_ime(&Ime::Preedit(String::new(), None, Vec::new()), &mut clear_tx);
+                    crate::runtime::fold_live(&mut live, took, &clear_tx);
+                    crate::runtime::fold_local(&mut local, took, &clear_tx);
+                    if took && clear_tx.live_only {
+                        clear_tx.commit = Commit::Animate;
+                        clear_tx.asked_motion = false;
+                        clear_tx.motion = None;
+                        clear_tx.follow_edge = false;
+                        clear_tx.color_motion = None;
+                    }
+                    merge(one, clear_tx);
+                    cleared |= took;
                 }
             }
         }
         if !self.edit.app_ime_composing() {
             self.edit.app_ime_owner = None;
         }
-        cleared | app.on_ime(ev, one)
+        let mut ev_tx = self.transaction(app);
+        let took = app.on_ime(ev, &mut ev_tx);
+        crate::runtime::fold_live(&mut live, took, &ev_tx);
+        crate::runtime::fold_local(&mut local, took, &ev_tx);
+        if took && ev_tx.live_only {
+            ev_tx.commit = Commit::Animate;
+            ev_tx.asked_motion = false;
+            ev_tx.motion = None;
+            ev_tx.follow_edge = false;
+            ev_tx.color_motion = None;
+        }
+        merge(one, ev_tx);
+        let ran = cleared | took;
+        one.live_only = ran && live == Some(true);
+        one.local_only = ran && !one.live_only && local == Some(true);
+        ran
     }
 }
+
+#[cfg(test)]
+#[path = "app_ime_tests.rs"]
+mod tests;
