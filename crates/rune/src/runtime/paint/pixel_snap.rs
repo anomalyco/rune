@@ -407,6 +407,7 @@ impl Glides {
         let q = |v: f32| (v * 64.0).round() / 64.0;
         let (ra, rb) = (q(r_x[0] - by_x[0] - rigid_x), q(r_x[1] - by_x[1] - rigid_x));
         if g.rest != m_rest || g.k != 1.0 || g.self_origin != [0.0; 2] || g.off_d != [0.0; 2] || g.parent != parent_rest
+            || (g.span[0] - g.span[2]).abs() > 1.0 / 64.0 || (g.from[0] - g.to[0]).to_bits() != (g.from[2] - g.to[2]).to_bits()
             || [1usize, 3].into_iter().any(|k| g.span[k].abs() <= 1.0 / 64.0 && g.from[k].to_bits() != g.to[k].to_bits() && g.follow[k].to_bits() != follow[k].to_bits())
             || ra.to_bits() != q(prev_r_x[0] - prev_by_x[0] - rigid_x).to_bits() || rb.to_bits() != q(prev_r_x[1] - prev_by_x[1] - rigid_x).to_bits()
         { return None; }

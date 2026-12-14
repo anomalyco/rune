@@ -285,4 +285,35 @@ fn preview_kept_x_glide_matches_glide_when_from_ne_to_and_rejects_diverging_span
         .is_none(),
         "diverging horizontal glide spans must fail closed"
     );
+
+    // Unequal horizontal spans whose snapped edges coincidentally translate by the same -0.5 px
+    // (resting [10.25, 110.25], initial spans [0.75, 1.5], current motion [0.375, 1.125]) must
+    // still fail closed rather than slipping past the shift equality check.
+    let id_coinc = NodeId(72);
+    let coinc_prev_by = [0.75, 0.0, 1.5, 0.0];
+    let coinc_prev_r = [11.0, 20.0, 111.75, 60.0];
+    let coinc_cur_by = [0.375, 0.0, 1.125, 0.0];
+    let coinc_cur_r = [10.625, 20.0, 111.375, 60.0];
+    g.begin_frame(4.0 / 60.0, size);
+    let (coinc_out0, _) = g.glide(id_coinc, Motion { by: coinc_prev_by, rest: m_rest, k: 1.0 }, coinc_prev_r, RigidSnap::rigid_only([0.0; 2]), None);
+    g.begin_frame(5.0 / 60.0, size);
+    assert!(
+        g.preview_kept_x_glide(
+            id_coinc,
+            m_rest,
+            [coinc_cur_r[0], coinc_cur_r[2]],
+            [coinc_prev_r[0], coinc_prev_r[2]],
+            [coinc_cur_by[0], coinc_cur_by[2]],
+            [coinc_prev_by[0], coinc_prev_by[2]],
+            0.0,
+            0.0,
+            None,
+            false,
+        )
+        .is_none(),
+        "unequal horizontal spans with coincidental equal -0.5 px edge shift must fail closed"
+    );
+    let (coinc_out1, _) = g.glide(id_coinc, Motion { by: coinc_cur_by, rest: m_rest, k: 1.0 }, coinc_cur_r, RigidSnap::rigid_only([0.0; 2]), None);
+    assert_eq!(coinc_out1[0] - coinc_out0[0], -0.5);
+    assert_eq!(coinc_out1[2] - coinc_out0[2], -0.5);
 }

@@ -181,12 +181,16 @@ impl RuntimeCore {
                         .iter()
                         .any(|n| n.cold.get().is_some_and(|c| c.retained_layer.is_some()))));
         let clear = |this: &mut Self, reset_tree: bool| {
+            let mut clear_lazy = false;
             if reset_tree {
                 this.tree.has_retained_layer = false;
-                if let Some(b) = this.paint.present.as_deref_mut()
-                    && b.armed_pose_layer().is_none()
-                {
-                    b.clear_lazy_pose_arm();
+                match this.paint.present.as_deref_mut() {
+                    Some(b) if b.armed_pose_layer().is_none() => {
+                        b.clear_lazy_pose_arm();
+                        clear_lazy = true;
+                    }
+                    None => clear_lazy = true,
+                    Some(_) => {}
                 }
             }
             this.update_retained_hints(|x| {
@@ -194,7 +198,9 @@ impl RuntimeCore {
                 x.auto_pose_set_tree_flag = false;
                 x.auto_pose_commit_gen = cg;
                 x.auto_pose_nodes_gen = ng;
-                x.lazy_arm_viewport = None;
+                if clear_lazy {
+                    x.lazy_arm_viewport = None;
+                }
             });
         };
         if has_explicit {
