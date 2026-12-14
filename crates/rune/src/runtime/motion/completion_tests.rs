@@ -440,6 +440,7 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
     struct App {
         right: bool,
         instant_mount: bool,
+        split_presence: bool,
         el_log: Vec<(u64, bool)>,
         tx_log: Vec<(u64, bool)>,
     }
@@ -457,6 +458,11 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
             });
         if s.instant_mount {
             hero = hero.transition(Transition::none());
+        } else if s.split_presence {
+            hero = hero
+                .transition(Transition::opacity())
+                .transition_motion(Curve::tween(0.14, Easing::LINEAR).completion(77), Curve::tween(0.14, Easing::LINEAR))
+                .transition_opacity_motion(Curve::tween(0.14, Easing::LINEAR), Curve::tween(0.14, Easing::LINEAR));
         }
         let mut root = crate::el::row().size(240.0, 60.0);
         if s.right {
@@ -527,4 +533,28 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
     assert_eq!(inst.state.tx_log, [(77, true)]);
     assert_eq!(inst.motion.completions.pending_callback_count(), 0);
     assert_eq!(inst.take_motion_events().len(), 1);
+
+    // 4. Reduce Motion with split presence tracks where spatial `transition_motion` already owns
+    //    token 77 and `transition_opacity_motion` is untokened: fires `(77, true)` strictly once.
+    let mut split = Runtime::new(
+        App { split_presence: true, ..App::default() },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    split.set_system_reduced_motion(true);
+    split.frame(0.0);
+    split.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(split.frame(0.0));
+    assert!(split.motion_events().is_empty());
+    assert!(split.frame(0.06));
+    assert!(split.state.el_log.is_empty());
+    run_to_rest(&mut split, 60);
+    assert_eq!(split.state.el_log, [(77, true)]);
+    assert_eq!(split.state.tx_log, [(77, true)]);
+    assert_eq!(split.motion.completions.pending_callback_count(), 0);
+    assert_eq!(split.take_motion_events().len(), 1);
 }

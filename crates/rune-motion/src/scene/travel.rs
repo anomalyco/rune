@@ -73,6 +73,39 @@ impl Scene {
         let (Some(a), Some(b)) = (self.active_or_promote(from), self.active_or_promote(to)) else { return };
         if self.store.reduced_motion() && !anim.is_instant() {
             self.remove(from);
+            let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
+            let sp_tid = self.store.track_id(to, prop::PRESENCE);
+            let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
+            let sp_active = sp_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE) == Some(1.0));
+            let fx_active = fx_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE_OPACITY) == Some(1.0));
+            if self.presence_entering(b) && (sp_active || fx_active) {
+                // Keep an already-active entrance fade intact so `Land(0.0)` never cancels its
+                // completion token; only strip transient blur and bind `token` without duplicating.
+                if let PresenceSlot::Active(idx) = self.nodes[b].presence
+                    && let Presence::Entering { mut at0, mut at1 } = *self.presences.get(idx)
+                    && (at0[6] != 0.0 || at1[6] != 0.0)
+                {
+                    at0[6] = 0.0;
+                    at1[6] = 0.0;
+                    self.presences.set(idx, Presence::Entering { at0, at1 });
+                    self.mark_dirty(b);
+                }
+                if token != 0 {
+                    let sp_tok = if sp_active { sp_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+                    let fx_tok = if fx_active { fx_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+                    if sp_tok != token && fx_tok != token {
+                        if fx_active && fx_tok == 0 {
+                            self.store.attach_active_token(fx_tid.unwrap(), token);
+                        } else if sp_active && sp_tok == 0 {
+                            self.store.attach_active_token(sp_tid.unwrap(), token);
+                        } else {
+                            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+                            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+                        }
+                    }
+                }
+                return;
+            }
             let mut entrance = self.enter_anim(b);
             entrance.preserve_reduced_easing = false;
             let mut fx_entrance = self
@@ -82,19 +115,18 @@ impl Scene {
                     a.preserve_reduced_easing = false;
                     a
                 });
-            let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
             let mut emit_instant = false;
             if token != 0 {
-                if let Some(fx) = fx_entrance.as_mut() {
-                    if fx.token == 0 {
+                let already_owned = entrance.token == token
+                    || fx_entrance.is_some_and(|fx| fx.token == token);
+                if !already_owned {
+                    if let Some(fx) = fx_entrance.as_mut().filter(|fx| fx.token == 0) {
                         fx.token = token;
-                    } else if fx.token != token {
+                    } else if entrance.token == 0 {
+                        entrance.token = token;
+                    } else {
                         emit_instant = true;
                     }
-                } else if entrance.token == 0 {
-                    entrance.token = token;
-                } else if entrance.token != token {
-                    emit_instant = true;
                 }
             }
             // Reduce Motion's `FadeIn` plays only an opacity fade and strips transient blur.
