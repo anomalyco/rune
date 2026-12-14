@@ -108,4 +108,6 @@ See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `ru
 We don't take pull requests. Have your agent [open an issue](https://github.com/anomalyco/rune/issues)
 describing the bug or idea, and our agents usually turn it around fast.
 
+To report a security vulnerability privately, see [SECURITY.md](SECURITY.md) — please do not open a public issue.
+
 MIT, © Anomaly. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party assets bundled in Rune.
