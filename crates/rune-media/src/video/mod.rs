@@ -181,7 +181,7 @@ pub(crate) use macos::test_frames;
 use crate::native_surface::{ByteFrame, NativeSurface};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Fallback seconds per frame for internal snapping when a stream reports no positive rate.
 pub(crate) const DEFAULT_FRAME: f64 = 1.0 / 30.0;
@@ -303,15 +303,42 @@ pub fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) { (shared.backend.
 /// Set once a window event loop runs. Until then (headless runs, tests) no player is created.
 static PLAYBACK: AtomicBool = AtomicBool::new(false);
 
-/// Called by the windowed shell before its event loop starts.
-#[doc(hidden)]
-pub fn enable_playback() {
-    if !PLAYBACK.swap(true, Ordering::AcqRel) {
-        backend::enable();
+/// Backend activation callback registered on first [`Player`] creation so apps that never build a
+/// [`Player`] never statically reference `backend::enable()` from [`enable_playback`].
+static ENABLE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+#[inline]
+pub(super) fn register_enable_hook() {
+    if ENABLE_HOOK.get().is_some() {
+        return;
+    }
+    register_enable_hook_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_enable_hook_cold() {
+    let enable = *ENABLE_HOOK.get_or_init(|| backend::enable);
+    // Synchronize with `PLAYBACK.swap(true, Ordering::SeqCst)` in `enable_playback()` so at least
+    // one side observes the other under concurrent `enable_playback()` + first `Player::create`.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if PLAYBACK.load(Ordering::SeqCst) {
+        enable();
     }
 }
 
-pub(crate) fn playback_enabled() -> bool {
+/// Called by the windowed shell before its event loop starts.
+#[doc(hidden)]
+pub fn enable_playback() {
+    if !PLAYBACK.swap(true, Ordering::SeqCst)
+        && let Some(&enable) = ENABLE_HOOK.get()
+    {
+        enable();
+    }
+}
+
+#[doc(hidden)]
+pub fn playback_enabled() -> bool {
     PLAYBACK.load(Ordering::Acquire)
 }
 

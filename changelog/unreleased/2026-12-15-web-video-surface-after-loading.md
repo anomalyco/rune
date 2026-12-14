@@ -1,0 +1,1 @@
+- Fixed web video playback deadlocking in `PlayerState::Loading` when an app calls `Player::url(...).play()` and waits for loading to finish before rendering `El::video` (decoupled `enable_video_playback()` from `VIDEO_HOOK` via a `OnceLock` hook in `rune-media`, and queued pre-enable web video `play()` calls to start on `enable_playback()`).

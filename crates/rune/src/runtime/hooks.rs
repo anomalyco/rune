@@ -14,8 +14,6 @@ use std::rc::Rc;
 #[cfg(all(target_os = "windows", feature = "media"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
-#[cfg(feature = "media")]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -395,8 +393,7 @@ impl RuntimeCore {
 }
 
 /// Dispatch table for `El::video` / `El::native_surface` media frame pulling, GPU surface
-/// preparation, inspection, windowed playback activation, and Windows DirectComposition video
-/// layers.
+/// preparation, inspection, and Windows DirectComposition video layers.
 #[cfg(feature = "media")]
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
@@ -422,7 +419,6 @@ pub(crate) struct VideoHooks {
         fn(&mut crate::render::Renderer, &wgpu::Device, &RuntimeCore),
     pub(in crate::runtime) prepare_gpu_surfaces:
         fn(&mut crate::render::Renderer, &wgpu::Device, &wgpu::Queue, &RuntimeCore, (u32, u32)),
-    pub(in crate::runtime) enable_playback: fn(),
     #[cfg(target_os = "windows")]
     pub(crate) video_layer:
         fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
@@ -434,11 +430,6 @@ pub(crate) struct VideoHooks {
 
 #[cfg(feature = "media")]
 static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
-
-/// Latched when a windowed shell (`window/host/init.rs` or `platform/web.rs`) enables live
-/// playback before the first `El::video` / `El::native_surface` element is built.
-#[cfg(feature = "media")]
-static WINDOWED_PLAYBACK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "media")]
 fn build_gpu_surfaces_impl(
@@ -483,7 +474,6 @@ fn register_video_cold() {
         inspect_videos: paint::content::video::inspect_videos,
         build_gpu_surfaces: build_gpu_surfaces_impl,
         prepare_gpu_surfaces: prepare_gpu_surfaces_impl,
-        enable_playback: crate::video::enable_playback,
         #[cfg(target_os = "windows")]
         video_layer: crate::video::layer,
         #[cfg(target_os = "windows")]
@@ -491,9 +481,6 @@ fn register_video_cold() {
         #[cfg(target_os = "windows")]
         video_unlayer: crate::video::unlayer,
     });
-    if WINDOWED_PLAYBACK.load(Ordering::Acquire) {
-        crate::video::enable_playback();
-    }
 }
 
 /// Returns the registered video/native-surface hooks, or `None` if no video/surface element or
@@ -504,16 +491,18 @@ pub(crate) fn video() -> Option<&'static VideoHooks> {
     VIDEO_HOOK.get()
 }
 
-/// Notes that a windowed shell is running and enables `crate::video` playback immediately if the
-/// video hook is already registered (otherwise `register_video_cold` enables it on first use).
+/// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs` or
+/// `platform/web.rs`) without registering `VIDEO_HOOK`.
+///
+/// `crate::video::enable_playback()` flips the live-playback atomic and invokes the backend's
+/// `enable()` only through an internal `OnceLock` populated on first `Player` creation, so
+/// `Player`-free builds keep LTO dead-stripping while apps that create a `Player` before
+/// rendering any `El::video` surface never deadlock waiting on `VIDEO_HOOK`.
 #[cfg(feature = "media")]
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web-video")), allow(dead_code))]
 #[inline]
 pub(crate) fn enable_video_playback() {
-    WINDOWED_PLAYBACK.store(true, Ordering::Release);
-    if let Some(h) = video() {
-        (h.enable_playback)();
-    }
+    crate::video::enable_playback();
 }
 
 #[cfg(feature = "media")]

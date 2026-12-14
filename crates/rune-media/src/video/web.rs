@@ -353,6 +353,11 @@ unsafe impl Send for Native {}
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
+/// Video clips whose `play()` ran before `enable_playback()` (for example before `App::run()`).
+/// Drained once in [`enable`] so steady-state retention is zero.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+static PRE_ENABLE_VIDEO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 struct DomMediaHost<'a> {
     shared: &'a Arc<Shared>,
@@ -581,13 +586,22 @@ pub(super) fn created(shared: &Arc<Shared>) {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn enable() {
-    let clips: Vec<Arc<Shared>> = {
+    let audio_clips: Vec<Arc<Shared>> = {
         let mut audio = lock(&AUDIO);
         audio.retain(|w| w.strong_count() > 0);
         audio.iter().filter_map(Weak::upgrade).collect()
     };
-    for clip in clips {
+    for clip in audio_clips {
         drive(&clip);
+    }
+    let pending_video: Vec<Weak<Shared>> = std::mem::take(&mut *lock(&PRE_ENABLE_VIDEO));
+    for weak in pending_video {
+        let Some(clip) = weak.upgrade() else { continue };
+        let has_element = lock(&clip.native).element.is_some();
+        let wants_play = lock(&clip.ctl).playing();
+        if has_element || wants_play {
+            drive(&clip);
+        }
     }
 }
 
@@ -608,6 +622,14 @@ pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, S
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn apply(shared: &Arc<Shared>) {
     if !playback_enabled() {
+        if shared.kind == Kind::Video && lock(&shared.ctl).playing() {
+            let weak = Arc::downgrade(shared);
+            let mut pending = lock(&PRE_ENABLE_VIDEO);
+            pending.retain(|w| w.strong_count() > 0);
+            if !pending.iter().any(|w| w.ptr_eq(&weak)) {
+                pending.push(weak);
+            }
+        }
         return;
     }
     let should_drive = shared.kind == Kind::Audio
