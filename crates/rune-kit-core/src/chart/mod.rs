@@ -167,7 +167,7 @@ impl PlotWidths {
         if self.0.len() >= MAX_PLOT_WIDTHS {
             self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
             if self.0.len() >= MAX_PLOT_WIDTHS {
-                self.0.clear();
+                return Rc::new(Cell::new(None));
             }
         }
         let cell = Rc::new(Cell::new(None));
@@ -185,8 +185,17 @@ impl PlotWidths {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        let cell = self.cell(key);
-        update_plot_width(&cell, width)
+        if let Some(cell) = self.0.get(key) {
+            return update_plot_width(cell, width);
+        }
+        if self.0.len() >= MAX_PLOT_WIDTHS {
+            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
+            if self.0.len() >= MAX_PLOT_WIDTHS {
+                return false;
+            }
+        }
+        self.0.insert(key.into(), Rc::new(Cell::new(Some(width))));
+        true
     }
 }
 

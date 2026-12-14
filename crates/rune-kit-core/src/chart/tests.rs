@@ -683,3 +683,41 @@ fn unmounting_line_chart_evicts_cached_plot_width_on_rest() {
         assert_eq!(guard.0.capacity(), 0, "empty PlotWidths map must drop backing capacity on rest");
     }
 }
+
+#[test]
+fn plot_width_cache_preserves_live_entries_at_capacity() {
+    let mut cache = PlotWidths::default();
+    let mut live = Vec::with_capacity(MAX_PLOT_WIDTHS);
+    for i in 0..MAX_PLOT_WIDTHS {
+        let key = format!("chart-{i}");
+        let cell = cache.cell(&key);
+        assert!(update_plot_width(&cell, 100.0 + i as f32));
+        live.push(cell);
+    }
+    assert_eq!(cache.0.len(), MAX_PLOT_WIDTHS);
+
+    // Overflowing while all 512 handles are live returns an uncached cell and skips unmounted inserts.
+    let overflow = cache.cell("chart-512");
+    assert_eq!(overflow.get(), None);
+    assert!(update_plot_width(&overflow, 240.0));
+    assert_eq!(cache.get("chart-512"), None);
+    assert!(!cache.update("chart-513", 240.0));
+    assert_eq!(cache.get("chart-513"), None);
+    assert_eq!(cache.0.len(), MAX_PLOT_WIDTHS);
+
+    // Every mounted live entry stays intact and shares its exact handle.
+    for (i, handle) in live.iter().enumerate() {
+        let key = format!("chart-{i}");
+        assert_eq!(cache.get(&key), Some(100.0 + i as f32));
+        assert!(Rc::ptr_eq(&cache.cell(&key), handle));
+    }
+
+    // Dropping one live handle lets capacity pressure prune only that dead entry.
+    drop(live.pop());
+    let reclaimed = cache.cell("chart-512");
+    assert!(update_plot_width(&reclaimed, 240.0));
+    assert_eq!(cache.get("chart-512"), Some(240.0));
+    assert_eq!(cache.get(&format!("chart-{}", MAX_PLOT_WIDTHS - 1)), None);
+    assert_eq!(cache.get("chart-0"), Some(100.0));
+    assert_eq!(cache.0.len(), MAX_PLOT_WIDTHS);
+}
