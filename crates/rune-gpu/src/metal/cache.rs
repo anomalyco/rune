@@ -34,7 +34,9 @@ struct CachedData {
 
 #[derive(Debug)]
 pub(crate) struct PipelineCache {
-    /// None only if Metal refused even an empty archive: pipelines are then made without one.
+    /// `None` if the device lacks `MTLBinaryArchive` / non-nil `architecture` support (so archive
+    /// creation is skipped to avoid aborting in Metal) or if Metal refused even an empty archive:
+    /// pipelines are then made without one.
     archive: Option<Obj<dyn MTLBinaryArchive>>,
     /// The file the archive was loaded from, removed with the cache.
     file: Option<PathBuf>,

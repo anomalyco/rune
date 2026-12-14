@@ -359,5 +359,7 @@ pub(crate) use texture_format::{
 };
 
 #[cfg(test)]
+mod pipeline_cache_tests;
+#[cfg(test)]
 #[path = "features_tests.rs"]
 mod tests;
