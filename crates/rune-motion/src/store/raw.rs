@@ -155,6 +155,14 @@ impl AnimationStore {
         }
     }
 
+    /// Clears any completion token from an active track without emitting a cancellation event.
+    #[inline]
+    pub(crate) fn clear_active_token(&mut self, id: TrackId) {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            self.t_meta[id.index as usize].token = 0;
+        }
+    }
+
     pub(super) fn lane_values(&self, t: usize) -> &[f32] {
         let l0 = self.t_lane0[t] as usize;
         &self.l_value[l0..l0 + self.t_n[t] as usize]

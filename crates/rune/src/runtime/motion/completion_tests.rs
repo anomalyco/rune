@@ -441,6 +441,7 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
         right: bool,
         instant_mount: bool,
         split_presence: bool,
+        both_presence_tokenized: bool,
         el_log: Vec<(u64, bool)>,
         tx_log: Vec<(u64, bool)>,
     }
@@ -458,11 +459,16 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
             });
         if s.instant_mount {
             hero = hero.transition(Transition::none());
-        } else if s.split_presence {
+        } else if s.split_presence || s.both_presence_tokenized {
+            let fx_enter = if s.both_presence_tokenized {
+                Curve::tween(0.14, Easing::LINEAR).completion(77)
+            } else {
+                Curve::tween(0.14, Easing::LINEAR).into()
+            };
             hero = hero
                 .transition(Transition::opacity())
                 .transition_motion(Curve::tween(0.14, Easing::LINEAR).completion(77), Curve::tween(0.14, Easing::LINEAR))
-                .transition_opacity_motion(Curve::tween(0.14, Easing::LINEAR), Curve::tween(0.14, Easing::LINEAR));
+                .transition_opacity_motion(fx_enter, Curve::tween(0.14, Easing::LINEAR));
         }
         let mut root = crate::el::row().size(240.0, 60.0);
         if s.right {
@@ -557,4 +563,28 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
     assert_eq!(split.state.tx_log, [(77, true)]);
     assert_eq!(split.motion.completions.pending_callback_count(), 0);
     assert_eq!(split.take_motion_events().len(), 1);
+
+    // 5. Reduce Motion when BOTH `transition_motion` and `transition_opacity_motion` already carry
+    //    token 77: clears the duplicate off the secondary track so `(77, true)` fires exactly once.
+    let mut both = Runtime::new(
+        App { both_presence_tokenized: true, ..App::default() },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    both.set_system_reduced_motion(true);
+    both.frame(0.0);
+    both.update(|s, tx| {
+        s.right = true;
+        tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
+    });
+    assert!(both.frame(0.0));
+    assert!(both.motion_events().is_empty());
+    assert!(both.frame(0.06));
+    assert!(both.state.el_log.is_empty());
+    run_to_rest(&mut both, 60);
+    assert_eq!(both.state.el_log, [(77, true)]);
+    assert_eq!(both.state.tx_log, [(77, true)]);
+    assert_eq!(both.motion.completions.pending_callback_count(), 0);
+    assert_eq!(both.take_motion_events().len(), 1);
 }

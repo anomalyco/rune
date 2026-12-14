@@ -128,7 +128,7 @@ impl tracks::MotionState {
                 if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
                     let token = matched_flight_anim(&nodes[i], tx).token;
                     if token != 0 {
-                        bind_reduced_matched_token(scene, &nodes[i], token);
+                        scene.bind_reduced_match_completion(nodes[i].id, token);
                     }
                 }
             }
@@ -771,25 +771,6 @@ fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
         .or_else(|| tx.motion.map(MotionSource::anim))
         .or_else(|| node.matched.as_ref().and_then(|m| m.1).map(Anim::from))
         .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW))
-}
-
-fn bind_reduced_matched_token(scene: &mut Scene, node: &Node, token: u64) {
-    let to = node.id;
-    let active = |p: Prop<f32>| scene.store().is_animating(to, p) && scene.store().target(to, p) == Some(1.0);
-    let (sp_on, fx_on) = (active(prop::PRESENCE), active(prop::PRESENCE_OPACITY));
-    let sp_tok = node.transition_motion.as_deref().map_or(0, |&(e, _)| e.token);
-    let fx_tok = node.transition_opacity_motion.as_deref().map_or(sp_tok, |&(e, _)| e.token);
-    if (sp_on && sp_tok == token) || (fx_on && fx_tok == token) {
-        return;
-    }
-    if fx_on && fx_tok == 0 {
-        scene.animate(to, prop::PRESENCE_OPACITY, 1.0, Anim { token, ..Anim::INSTANT });
-    } else if sp_on && sp_tok == 0 {
-        scene.animate(to, prop::PRESENCE, 1.0, Anim { token, ..Anim::INSTANT });
-    } else {
-        scene.set(to, prop::TRAVEL, rune_motion::Vec2::ZERO);
-        scene.animate(to, prop::TRAVEL, rune_motion::Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
-    }
 }
 
 #[cfg(test)]

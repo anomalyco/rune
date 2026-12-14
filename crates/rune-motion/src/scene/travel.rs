@@ -90,20 +90,7 @@ impl Scene {
                     self.presences.set(idx, Presence::Entering { at0, at1 });
                     self.mark_dirty(b);
                 }
-                if token != 0 {
-                    let sp_tok = if sp_active { sp_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
-                    let fx_tok = if fx_active { fx_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
-                    if sp_tok != token && fx_tok != token {
-                        if fx_active && fx_tok == 0 {
-                            self.store.attach_active_token(fx_tid.unwrap(), token);
-                        } else if sp_active && sp_tok == 0 {
-                            self.store.attach_active_token(sp_tid.unwrap(), token);
-                        } else {
-                            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
-                            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
-                        }
-                    }
-                }
+                self.bind_reduced_match_completion(to, token);
                 return;
             }
             let mut entrance = self.enter_anim(b);
@@ -117,9 +104,9 @@ impl Scene {
                 });
             let mut emit_instant = false;
             if token != 0 {
-                let already_owned = entrance.token == token
-                    || fx_entrance.is_some_and(|fx| fx.token == token);
-                if !already_owned {
+                if entrance.token == token && fx_entrance.is_some_and(|fx| fx.token == token) {
+                    entrance.token = 0;
+                } else if entrance.token != token && fx_entrance.is_none_or(|fx| fx.token != token) {
                     if let Some(fx) = fx_entrance.as_mut().filter(|fx| fx.token == 0) {
                         fx.token = token;
                     } else if entrance.token == 0 {
@@ -162,6 +149,40 @@ impl Scene {
         let end_rect = self.nodes[b].frame.translated(self.parent_target_origin(b)).translated(own);
         self.handovers.push(Handover { from, to, start: start_rect, end: end_rect });
         self.remove_now(a);
+    }
+
+    /// Binds a matched-geometry completion `token` onto `to` under Reduce Motion: deduplicates
+    /// split `PRESENCE` + `PRESENCE_OPACITY` tracks that both carry `token`, attaches `token` to
+    /// an active untokened presence fade (`PRESENCE_OPACITY` then `PRESENCE`), or emits once via
+    /// an instant zero-delay `prop::TRAVEL` animation when mounted instantly or already owning
+    /// distinct tokens on every active presence track.
+    #[doc(hidden)]
+    pub fn bind_reduced_match_completion(&mut self, to: NodeId, token: u64) {
+        if token == 0 {
+            return;
+        }
+        let Some(b) = self.active_or_promote(to) else { return };
+        let sp_tid = self.store.track_id(to, prop::PRESENCE);
+        let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
+        let sp_active = sp_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE) == Some(1.0));
+        let fx_active = fx_tid.is_some_and(|t| self.store.is_active(t) && self.store.target(to, prop::PRESENCE_OPACITY) == Some(1.0));
+        let sp_tok = if sp_active { sp_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+        let fx_tok = if fx_active { fx_tid.map_or(0, |t| self.store.active_token(t)) } else { 0 };
+        if sp_tok == token && fx_tok == token {
+            self.store.clear_active_token(sp_tid.unwrap());
+            return;
+        }
+        if sp_tok == token || fx_tok == token {
+            return;
+        }
+        if fx_active && fx_tok == 0 {
+            self.store.attach_active_token(fx_tid.unwrap(), token);
+        } else if sp_active && sp_tok == 0 {
+            self.store.attach_active_token(sp_tid.unwrap(), token);
+        } else {
+            self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+            self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+        }
     }
 
     /// Drains the matched-geometry handovers completed since the last call.

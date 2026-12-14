@@ -885,4 +885,22 @@ fn match_geometry_completion_fires_once_at_settle_normal_and_reduced_motion() {
     assert!(completed(&rm).is_empty());
     rm.frame_at(1.10);
     assert_eq!(completed(&rm), [(77, true)], "same token already on PRESENCE must not attach to PRESENCE_OPACITY");
+
+    // 5. Reduce Motion when BOTH split presence tracks already carry token 77 (both active
+    //    `Mount::Animated` and `FadeIn` from `Mount::Initial`) must deduplicate and fire once.
+    for (idx, mount) in [Mount::Animated, Mount::Initial].into_iter().enumerate() {
+        let base_t = 1.20 + idx as f64 * 0.30;
+        let d_from = NodeId(20 + idx as u64 * 2);
+        let d_to = NodeId(21 + idx as u64 * 2);
+        rm.insert(d_from, NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 40.0)).transition(Transition::opacity()), Mount::Initial);
+        rm.frame_at(base_t);
+        rm.set_transition_motion(d_to, Curve::tween(0.12, Easing::LINEAR).completion(77), Curve::tween(0.12, Easing::LINEAR));
+        rm.set_transition_opacity_motion(d_to, Curve::tween(0.12, Easing::LINEAR).completion(77), Curve::tween(0.12, Easing::LINEAR));
+        rm.insert(d_to, NodeSpec::new(Rect::new(160.0, 0.0, 40.0, 40.0)).transition(Transition::opacity()), mount);
+        rm.match_geometry(d_from, d_to, LayoutAnim::new(Curve::tween(0.20, Easing::LINEAR).completion(77)).screen());
+        rm.frame_at(base_t);
+        assert!(completed(&rm).is_empty(), "{mount:?}: zero frame-0 cancellations or completions");
+        rm.frame_at(base_t + 0.20);
+        assert_eq!(completed(&rm), [(77, true)], "{mount:?}: duplicate token across split tracks must fire once");
+    }
 }
