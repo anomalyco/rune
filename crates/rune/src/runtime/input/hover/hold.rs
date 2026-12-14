@@ -52,6 +52,23 @@ pub(super) enum Hold {
 }
 
 impl capture::PointerState {
+    /// Whether a touchscreen-initiated momentum/rebound coast is still running.
+    /// Phased trackpad coasts (`touch_origin: false`) remain hover-eligible.
+    #[inline]
+    pub(in crate::runtime) fn is_touch_coasting(&self) -> bool {
+        matches!(
+            self.touch.scroll,
+            Some(crate::runtime::scroll_touch::TouchScroll::Coasting { touch_origin: true, .. })
+        )
+    }
+
+    /// Whether the pointer may currently hover elements, emit hover transitions, or open pointer
+    /// tooltips: inside the window, not an active touch contact, and not in a touch-origin coast.
+    #[inline]
+    pub(in crate::runtime) fn hovers(&self) -> bool {
+        !self.left() && !self.is_touch_input() && !self.is_touch_coasting()
+    }
+
     #[inline]
     pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
 
@@ -283,8 +300,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
         self.pointer.pos.is_some()
-            && !self.pointer.left()
-            && !self.pointer.is_touch_input()
+            && self.pointer.hovers()
             && !self.pointer.press.is_held()
             && !self.pointer.long_press.has_active_drag()
             && !self.edit.selectable.phase.dragging()
@@ -311,7 +327,7 @@ impl RuntimeCore {
     /// non-`El::above` ancestors from `hover_scroll_chain_start` so an overlapping foreground
     /// viewport or overlay occludes a background latched viewport).
     fn pointer_under_scroll_viewport(&self, id: NodeId) -> bool {
-        if self.pointer.left() {
+        if !self.pointer.hovers() {
             return false;
         }
         let Some((x, y)) = self.pointer.pos else {
@@ -500,7 +516,7 @@ impl RuntimeCore {
         );
         let shared_on = !shared.is_empty() && vc.hover_share.as_ref().is_some_and(|k| shared.contains(k));
         let inside = pointer_inside || shared_on || kbd_hit;
-        let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
+        let held = self.pointer.hovers() && captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let enabled = self.hover_scale_enabled(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER_SCALE).unwrap_or(1.0);
@@ -589,7 +605,7 @@ impl RuntimeCore {
     /// A matched flight drawn under the pointer that also lands under it brings its element
     /// to the pointer rather than sweeping unrelated content past it.
     fn flies_to_pointer(&self, k: usize) -> bool {
-        if self.pointer.left() || self.motion.flying.is_empty() || self.pointer.hover_hold.flight_rests.is_empty() {
+        if !self.pointer.hovers() || self.motion.flying.is_empty() || self.pointer.hover_hold.flight_rests.is_empty() {
             return false;
         }
         let Some((x, y)) = self.pointer.pos else { return false };

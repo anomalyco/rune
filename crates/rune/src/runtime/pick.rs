@@ -401,7 +401,7 @@ impl RuntimeCore {
     /// Snapshot of what the pointer hovers for [`Tx::hovered`] and [`Tx::is_hovered`], cached
     /// until pointer, capture, modal, layout or commit state changes.
     pub(in crate::runtime) fn hover_snapshot(&self) -> Option<Rc<crate::el::HoverSnapshot>> {
-        if self.pointer.left() || self.pointer.is_touch_input() { return None; }
+        if !self.pointer.hovers() { return None; }
         let (x, y) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))?;
         let held = self.pointer.hover_held() && !self.pointer.captured();
         let pos = Some((x.to_bits(), y.to_bits()));

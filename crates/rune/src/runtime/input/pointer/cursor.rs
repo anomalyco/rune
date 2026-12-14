@@ -436,7 +436,7 @@ impl RuntimeCore {
         {
             return true;
         }
-        let known_top = if self.pointer.left() || self.pointer.pos.is_none() {
+        let known_top = if !self.pointer.hovers() || self.pointer.pos.is_none() {
             Some(None)
         } else if !self.paint.has_active_retained_layers()
             && self.pointer.pos == Some((x, y))
