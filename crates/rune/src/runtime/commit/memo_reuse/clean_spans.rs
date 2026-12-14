@@ -272,13 +272,18 @@ impl CommitState {
                 continue;
             }
             let (r_new, r_old) = (&nodes[span.new_start], &tree.nodes[span.old_start]);
-            if !scene.contains(r_new.id)
+            let span_assume_present =
+                assume_old_present && span.old_start + span.len <= prev_present_len;
+            if span_assume_present && r_new.id == r_old.id {
+                debug_assert!(
+                    scene.contains(r_new.id)
+                        && !matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. }))
+                );
+            } else if !scene.contains(r_new.id)
                 || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. }))
             {
                 continue;
             }
-            let span_assume_present =
-                assume_old_present && span.old_start + span.len <= prev_present_len;
             let span_end = span.new_start + span.len;
             let span_has_matched_or_loop =
                 summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));

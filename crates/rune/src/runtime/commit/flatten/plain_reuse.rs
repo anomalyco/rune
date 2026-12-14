@@ -1,8 +1,9 @@
-//! Opportunistic same-slot reuse for unchanged keyed plain leaves and 1-level wrapper->leaf rows.
+//! Opportunistic same-slot reuse for unchanged keyed and unkeyed positional plain leaves and
+//! 1-level wrapper->leaf rows.
 //!
-//! When flattening a keyed plain element during a committing pass whose `old_nodes[old_cursor]`
-//! subtree matches in path, key, flags, inherited state, style, visual, text, and child shape,
-//! moves the committed `Node` slice via [`Node::take_moved`] into a `same_path`, `moved`
+//! When flattening a plain element during a committing pass whose `old_nodes[old_cursor]`
+//! subtree matches in path, key/index, flags, inherited state, style, visual, text, and child
+//! shape, moves the committed `Node` slice via [`Node::take_moved`] into a `same_path`, `moved`
 //! [`memo_reuse::ReusedSpan`] so path hashing, Taffy sync, text prep, `apply`, and
 //! `preserve_unchanged_epochs` skip untouched cells/rows with bit-exact parity.
 
@@ -35,22 +36,53 @@ pub(super) fn reset_plain_slot_reuse_hits() {
 }
 
 #[inline]
-fn keyed_path_matches(old_path: &str, parent_path: &str, key: &str) -> bool {
+fn path_tail<'a>(old_path: &'a str, parent_path: &str) -> Option<&'a str> {
     if old_path.is_empty() {
-        return false;
+        return None;
     }
-    let tail = if parent_path.is_empty() {
-        old_path
+    if parent_path.is_empty() {
+        Some(old_path)
     } else {
-        let Some(rest) = old_path
+        old_path
             .strip_prefix(parent_path)
             .and_then(|r| r.strip_prefix('/'))
+    }
+}
+
+#[inline]
+fn keyed_path_matches(old_path: &str, parent_path: &str, key: &str) -> bool {
+    let Some(tail) = path_tail(old_path, parent_path) else {
+        return false;
+    };
+    !tail.contains('/') && super::segment_matches_key(tail, key)
+}
+
+#[inline]
+fn unkeyed_path_matches(old_path: &str, parent_path: &str, index: usize) -> bool {
+    let Some(digits) = path_tail(old_path, parent_path).and_then(|t| t.strip_prefix('#')) else {
+        return false;
+    };
+    let b = digits.as_bytes();
+    if index < 10 {
+        return b.len() == 1 && b[0] == b'0' + index as u8;
+    }
+    if b.is_empty() || b[0] == b'0' {
+        return false;
+    }
+    let mut parsed = 0usize;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return false;
+        }
+        let Some(next) = parsed
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((c - b'0') as usize))
         else {
             return false;
         };
-        rest
-    };
-    !tail.contains('/') && super::segment_matches_key(tail, key)
+        parsed = next;
+    }
+    parsed == index
 }
 
 #[inline(always)]
@@ -212,10 +244,11 @@ fn plain_node_matches(
     taffy.can_reuse(old.id.0, old.taffy) && el.style == *taffy.style(old.taffy)
 }
 
-/// Opportunistically reuses an unchanged keyed plain leaf or 1-level wrapper->leaf subtree from
-/// `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved` [`memo_reuse::ReusedSpan`],
-/// skipping path hashing, Taffy reconciliation, text preparation, and `apply`/`PaintKeep` diffing
-/// while failing closed on any non-plain element, handler, cold metadata, or inherited change.
+/// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
+/// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
+/// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
+/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, handler, cold
+/// metadata, or inherited change.
 #[inline]
 pub(super) fn try_reuse_plain_same_slot(
     el: &El,
@@ -231,7 +264,7 @@ pub(super) fn try_reuse_plain_same_slot(
     {
         return None;
     }
-    let key = el.key.as_deref()?;
+    let key = el.key.as_deref();
     let child_len = el.children.len();
     if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
         return None;
@@ -257,20 +290,32 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
     let old_root = &old_nodes[oi];
-    if old_root.is_moved_stub()
-        || old_root.key.as_deref() != Some(key)
-        || !keyed_path_matches(old_root.path.as_str(), t.path_buf, key)
-    {
+    if old_root.is_moved_stub() {
         return None;
     }
     // Reject reuse if the old parent was a text node (e.g. `line_widgets` parent promoting
     // children into hit targets) or was already moved, matching `keep_epoch.rs`.
-    let old_parent_plain = old_root
-        .parent()
-        .and_then(|p| old_nodes.get(p))
-        .is_some_and(|p| !p.is_moved_stub() && p.text().is_none());
-    if !old_parent_plain {
+    let old_parent = old_root.parent().and_then(|p| old_nodes.get(p))?;
+    if old_parent.is_moved_stub() || old_parent.text().is_some() {
         return None;
+    }
+    match key {
+        Some(k) => {
+            if old_root.key.as_deref() != Some(k)
+                || !keyed_path_matches(old_root.path.as_str(), t.path_buf, k)
+            {
+                return None;
+            }
+        }
+        None => {
+            if old_root.key.is_some()
+                || old_parent.id != parent_node.id
+                || old_parent.path.as_str() != t.path_buf.as_str()
+                || !unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index)
+            {
+                return None;
+            }
+        }
     }
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
@@ -327,8 +372,18 @@ pub(super) fn try_reuse_plain_same_slot(
                 root_in_whole_rows || child.style.whole_rows_column(),
             );
             let old_child = &old_nodes[oi + 1 + k];
+            let child_path_ok = match child.key.as_deref() {
+                Some(ck) => {
+                    old_child.key.as_deref() == Some(ck)
+                        && keyed_path_matches(old_child.path.as_str(), old_root.path.as_str(), ck)
+                }
+                None => {
+                    old_child.key.is_none()
+                        && unkeyed_path_matches(old_child.path.as_str(), old_root.path.as_str(), k)
+                }
+            };
             if old_child.parent() != Some(oi)
-                || old_child.key.as_deref() != child.key.as_deref()
+                || !child_path_ok
                 || !plain_node_matches(
                     child,
                     old_child,
@@ -352,11 +407,13 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let new_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
     let old_root_parent = old_root.parent();
-    // Coalesce contiguous plain siblings under non-growth, non-virtual-mount parents (and 2D
-    // grids / horizontal virtual lists where `VirtualList::uses_growth_rows()` is false) so
+    // Coalesce contiguous *keyed* plain siblings under non-growth, non-virtual-mount parents (and
+    // 2D grids / horizontal virtual lists where `VirtualList::uses_growth_rows()` is false) so
     // downstream `TreeScanSummary::carry_range`, `place_with_reused`, and `apply` run in O(spans)
-    // instead of O(cells).
-    let can_coalesce_parent = !parent_node.virtual_mount()
+    // instead of O(cells). Keep unkeyed siblings uncoalesced so every unkeyed `ReusedSpan` root
+    // stays individually visible at `span.new_start` to `apply/unkeyed.rs`.
+    let can_coalesce_parent = key.is_some()
+        && !parent_node.virtual_mount()
         && parent_node.growth.is_none()
         && at.in_row == RowLayout::Free
         && (!parent_node.virtual_list() || {
@@ -426,3 +483,6 @@ pub(super) fn try_reuse_plain_same_slot(
 #[cfg(test)]
 #[path = "plain_reuse_tests.rs"]
 mod plain_reuse_tests;
+#[cfg(test)]
+#[path = "plain_reuse_unkeyed_tests.rs"]
+mod plain_reuse_unkeyed_tests;

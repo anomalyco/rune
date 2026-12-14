@@ -364,3 +364,60 @@ fn wide_virtual_rows_in_scroll_xy_are_not_clipped_horizontally() {
         );
     }
 }
+
+#[test]
+fn max_mounted_born_and_has_quiet_mounts_at_track_birth_and_replaced_view() {
+    use crate::el::virtual_list::{RowKey, VirtualList};
+
+    let mut v = VirtualList { viewport: 120.0, ..Default::default() };
+    v.set_estimate(24.0);
+    v.set_keys_deduping((0..30).map(|i| RowKey::from(format!("r{i:02}"))).collect(), 1, None, false);
+    v.range = 0..10;
+    assert_eq!(v.max_mounted_born(), Some(1));
+    assert!(!v.has_quiet_mounts_at(1), "rows born on commit 1 are not quiet on commit 1");
+    // keys_fresh && !held => replaced_view() is true until frame_begins().
+    assert!(!v.has_quiet_mounts_at(2), "replaced_view() must disable quiet-mount fast path");
+
+    v.frame_begins();
+    assert!(v.has_quiet_mounts_at(2), "steady commit 2 has all mounted rows born < 2");
+
+    // Replacing a key at commit 3 bumps max_mounted_born to 3.
+    let mut keys: Vec<RowKey> = (0..30).map(|i| RowKey::from(format!("r{i:02}"))).collect();
+    keys[2] = RowKey::from("new02");
+    v.set_keys_deduping(keys, 3, Some(0.0), false);
+    v.frame_begins();
+    v.range = 0..10;
+    assert_eq!(v.max_mounted_born(), Some(3));
+    assert!(!v.has_quiet_mounts_at(3), "mounted row born at commit 3 is not quiet on commit 3");
+    assert!(v.has_quiet_mounts_at(4), "commit 4 is strictly past max_mounted_born");
+}
+
+#[test]
+fn update_first_visible_anchor_reuses_existing_string_buffer() {
+    use crate::el::virtual_list::{RowKey, VirtualList};
+
+    let mut v = VirtualList { viewport: 120.0, ..Default::default() };
+    v.set_estimate(24.0);
+    v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("row-{i:02}"))).collect(), 1, None, false);
+
+    v.update_first_visible_anchor(50.0);
+    assert_eq!(v.anchor, v.first_visible(50.0, |_| true));
+    let (ptr0, cap0) = {
+        let (k, _) = v.anchor.as_ref().expect("initial anchor");
+        (k.as_ptr(), k.capacity())
+    };
+
+    // Repeating at the same offset keeps exact same heap buffer and capacity.
+    v.update_first_visible_anchor(50.0);
+    let (k1, p1) = v.anchor.as_ref().expect("same-offset anchor");
+    assert_eq!(k1.as_ptr(), ptr0);
+    assert_eq!(k1.capacity(), cap0);
+    assert_eq!(Some((k1.clone(), *p1)), v.first_visible(50.0, |_| true));
+
+    // Moving to a different same-length key reuses the same String buffer with zero realloc.
+    v.update_first_visible_anchor(250.0);
+    let (k2, p2) = v.anchor.as_ref().expect("moved-offset anchor");
+    assert_eq!(k2.as_ptr(), ptr0);
+    assert_eq!(k2.capacity(), cap0);
+    assert_eq!(Some((k2.clone(), *p2)), v.first_visible(250.0, |_| true));
+}

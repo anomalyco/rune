@@ -753,3 +753,110 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     );
     assert!((retired_own - 80.0).abs() <= 1e-3, "retired root must still scan its own retired subtree, got {retired_own}");
 }
+
+#[test]
+fn assume_old_present_and_drew_nothing_work_with_concurrent_exiting_growth_rows() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Transition, col, el, text};
+    struct State {
+        rows: Vec<u32>,
+        badge: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fade = Transition::opacity().springs(rune_motion::SpringPair {
+            enter: Spring::new(0.4, 0.0),
+            exit: Spring::new(0.4, 0.0),
+        });
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(text(format!("badge {}", s.badge)).key("badge").h(20.0))
+            .child(
+                col()
+                    .key("vp")
+                    .size(300.0, 180.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtualize(30.0)
+                            .children(s.rows.iter().map(|&id| {
+                                el().key(format!("r{id}"))
+                                    .w_full()
+                                    .h(30.0)
+                                    .fill(Color::rgb(0.2, 0.4, 0.8))
+                                    .transition(fade)
+                                    .child(text(format!("Row {id}")))
+                            })),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { rows: (0..40).collect(), badge: 0 },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let r1_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().id;
+    // Find a mounted offscreen overscan row that drew nothing last frame.
+    let mut dn = Vec::new();
+    rt.core().drew_nothing_into(&mut dn);
+    let offscreen = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|&(i, n)| {
+            dn.get(i).copied().unwrap_or(false)
+                && n.key.as_deref().is_some_and(|k| k.starts_with('r'))
+        })
+        .map(|(_, n)| (n.id, n.key.as_deref().unwrap()[1..].parse::<u32>().unwrap()));
+
+    // Remove visible r1 (starts exit transition + closing space) and offscreen row (if mounted).
+    rt.update(|s, tx| {
+        s.rows.retain(|&id| id != 1 && offscreen.is_none_or(|(_, o)| id != o));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        !rt.scene.exiting().is_empty(),
+        "visible removed row r1 must keep scene.exiting() non-empty"
+    );
+    let stack = rt.motion.stacks.get(&list_id).expect("growth stack present");
+    assert!(
+        stack.closing.contains_key(&r1_id),
+        "visible leaving row r1 must enter stack.closing"
+    );
+    if let Some((off_id, _)) = offscreen {
+        assert!(
+            !stack.closing.contains_key(&off_id),
+            "unseen offscreen leaving row must not hold closing space via drew_nothing"
+        );
+    }
+    assert!(
+        rt.core().commit.apply_scratch.unseen_ids.is_empty(),
+        "non-replaced churn commit must not populate unseen_ids HashSet"
+    );
+
+    // Mutate unrelated sibling while scene.exiting() is still non-empty so assume_old_present
+    // runs on staying ReusedSpans (verifying clean_spans debug_asserts & PaintKeep parity).
+    rt.update(|s, tx| {
+        s.badge = 1;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.scene.exiting().is_empty(), "exit still active across follow-up commit");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.core().commit.apply_scratch.unseen_ids.is_empty());
+}
