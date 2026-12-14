@@ -75,6 +75,9 @@ impl Redraw {
             (Idle | Satisfied, Ask(now)) => (Asked { at: now }, E::Request),
             #[cfg(any(not(target_os = "macos"), test))]
             (Wants, Ask(now)) => (Asked { at: now }, E::Request),
+            #[cfg(target_os = "macos")]
+            (Idle | Asked { .. }, DrewOutsidePaint) => (Satisfied, E::None),
+            #[cfg(not(target_os = "macos"))]
             (Asked { .. }, DrewOutsidePaint) => (Satisfied, E::None),
             (state, DrewOutsidePaint) => (state, E::None),
             #[cfg(not(target_os = "macos"))]
@@ -103,3 +106,7 @@ impl Redraw {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "redraw_tests.rs"]
+mod tests;

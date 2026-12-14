@@ -238,9 +238,14 @@ enum TrackedWait {
     /// Waiting for Wayland layer-shell `wl_surface.frame` callback `id` (`Presented(None)`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     WaylandFrame(u64),
-    /// Waiting for a platform drawable sequence (macOS Metal or Windows DXGI).
+    /// Waiting for one or more platform drawable sequences (macOS Metal or Windows DXGI) on a
+    /// live, shown surface. Superseding commits on the same shown surface append their drawable
+    /// sequence so a skipped/superseded drawable (`presentedTime == 0.0`) carries the batch
+    /// forward to the newer drawable instead of firing a false `PresentedOutcome::Discarded`,
+    /// while `Presented(_)` on any tracked sequence completes immediately and discarding the last
+    /// tracked sequence reports `PresentedOutcome::Discarded`.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
-    Drawable(u64),
+    Drawable { seqs: VecDeque<u64> },
     /// Waiting for the next event-loop turn after `present` returned (`Presented(None)`).
     NextTurn { ready: bool },
 }
@@ -251,7 +256,7 @@ impl From<WaitKind> for TrackedWait {
         match wait {
             WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: VecDeque::from([seq]), retries: 0 },
             WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
-            WaitKind::Drawable(seq) => Self::Drawable(seq),
+            WaitKind::Drawable(seq) => Self::Drawable { seqs: VecDeque::from([seq]) },
             WaitKind::NextTurn { ready } => Self::NextTurn { ready },
         }
     }
@@ -343,7 +348,7 @@ impl AfterPresentedTracker {
                     entry.wait = TrackedWait::WaylandPresentation { seqs: VecDeque::from([seq]), retries };
                 }
                 TrackedWait::WaylandFrame(_)
-                | TrackedWait::Drawable(_)
+                | TrackedWait::Drawable { .. }
                 | TrackedWait::NextTurn { .. } => {}
             }
         }
@@ -374,7 +379,25 @@ impl AfterPresentedTracker {
 
     #[inline]
     pub(crate) fn has_pending_drawable(&self) -> bool {
-        self.in_flight.iter().any(|entry| matches!(entry.wait, TrackedWait::Drawable(_)))
+        self.in_flight.iter().any(|entry| matches!(entry.wait, TrackedWait::Drawable { .. }))
+    }
+
+    /// Attaches a superseding platform drawable sequence `seq` from a newly submitted frame on a
+    /// live, shown surface to every pending `Drawable` batch so a skipped earlier drawable
+    /// (`presentedTime == 0.0`) carries the batch forward onto `seq` instead of reporting a false
+    /// `PresentedOutcome::Discarded`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn rearm_drawable(&mut self, seq: u64) {
+        for entry in &mut self.in_flight {
+            if let TrackedWait::Drawable { seqs } = &mut entry.wait
+                && !seqs.contains(&seq)
+            {
+                if seqs.len() >= MAX_PENDING {
+                    seqs.pop_front();
+                }
+                seqs.push_back(seq);
+            }
+        }
     }
 
     /// Marks every in-flight `NextTurn` entry ready to deliver once a new event-loop turn begins.
@@ -475,7 +498,12 @@ impl AfterPresentedTracker {
         }
     }
 
-    /// Completes any batch waiting on platform drawable sequence `drawable_seq`.
+    /// Applies a platform drawable outcome for `drawable_seq`.
+    ///
+    /// `Presented(_)` completes every batch tracking `drawable_seq` immediately. `Discarded`
+    /// removes `drawable_seq` from matching batches and keeps them armed while a superseding
+    /// drawable sequence remains in flight; once the last tracked sequence is discarded, the batch
+    /// completes with [`PresentedOutcome::Discarded`].
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub(crate) fn complete_drawable(
         &mut self,
@@ -485,24 +513,49 @@ impl AfterPresentedTracker {
     ) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if matches!(self.in_flight[i].wait, TrackedWait::Drawable(seq) if seq == drawable_seq) {
-                if let Some(entry) = self.in_flight.remove(i) {
-                    out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
-                }
-            } else {
+            let matched = matches!(
+                &self.in_flight[i].wait,
+                TrackedWait::Drawable { seqs } if seqs.contains(&drawable_seq)
+            );
+            if !matched {
                 i += 1;
+                continue;
+            }
+            match outcome {
+                PresentedOutcome::Presented(_) => {
+                    if let Some(entry) = self.in_flight.remove(i) {
+                        out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                    }
+                }
+                PresentedOutcome::Discarded => {
+                    let empty = if let TrackedWait::Drawable { seqs } = &mut self.in_flight[i].wait {
+                        seqs.retain(|&s| s != drawable_seq);
+                        seqs.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        if let Some(entry) = self.in_flight.remove(i) {
+                            out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Discarded)));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
     }
 
-    /// Appends every currently waiting `Drawable(seq)` sequence number to `out` (deduplicated).
+    /// Appends every currently waiting `Drawable` sequence number to `out` (deduplicated).
     #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
         for entry in &self.in_flight {
-            if let TrackedWait::Drawable(seq) = entry.wait
-                && !out.contains(&seq)
-            {
-                out.push(seq);
+            if let TrackedWait::Drawable { seqs } = &entry.wait {
+                for &seq in seqs {
+                    if !out.contains(&seq) {
+                        out.push(seq);
+                    }
+                }
             }
         }
     }
@@ -513,7 +566,7 @@ impl AfterPresentedTracker {
     pub(crate) fn resolve_drawables_without_clock(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
         let mut i = 0;
         while i < self.in_flight.len() {
-            if matches!(self.in_flight[i].wait, TrackedWait::Drawable(_)) {
+            if matches!(self.in_flight[i].wait, TrackedWait::Drawable { .. }) {
                 if let Some(entry) = self.in_flight.remove(i) {
                     out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
                 }

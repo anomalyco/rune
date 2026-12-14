@@ -265,6 +265,12 @@ impl WindowFrame<'_> {
         {
             self.host.rearm_window_wayland_presentation(seq);
         }
+        #[cfg(target_os = "macos")]
+        let macos_hook = self.host.win.as_ref().is_some_and(|l| l.native.present.is_some());
+        #[cfg(target_os = "macos")]
+        if !self.state.hidden && macos_hook && let Some(seq) = drawable {
+            self.host.after_presented.rearm_drawable(seq);
+        }
         let after_ids = if self.state.hidden {
             Vec::new()
         } else {
@@ -286,17 +292,10 @@ impl WindowFrame<'_> {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    drawable
-                        .filter(|_| {
-                            self.host
-                                .win
-                                .as_ref()
-                                .is_some_and(|l| l.native.present.is_some())
-                        })
-                        .map_or(
-                            crate::frame::after_presented::WaitKind::NextTurn { ready: false },
-                            crate::frame::after_presented::WaitKind::Drawable,
-                        )
+                    drawable.filter(|_| macos_hook).map_or(
+                        crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                        crate::frame::after_presented::WaitKind::Drawable,
+                    )
                 }
                 #[cfg(target_os = "windows")]
                 {
