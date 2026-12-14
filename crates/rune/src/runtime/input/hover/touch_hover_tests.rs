@@ -103,7 +103,6 @@ fn rig() -> Runtime<TouchHoverState> {
         (240.0, 276.0),
         Env::new(true, 1.0),
     );
-    rt.pointer.help.native = false;
     rt.frame(0.0);
     rt
 }
@@ -218,7 +217,7 @@ fn touch_pan_and_momentum_coast_suppress_all_hover_surfaces() {
 
     assert!(
         !rt.pointer.pressing() && rt.pointer.captured_path().is_none(),
-        "ReleaseWithoutClick must clear held press on pan lift"
+        "pan lift must leave no lingering held press"
     );
     assert!(
         rt.pointer.is_touch_coasting(),
@@ -431,4 +430,46 @@ fn mouse_to_touch_to_mouse_recovery_and_keyboard_focus_parity() {
         [(2, true), (2, false), (expected, true)],
         "mouse move after coast resumes hover cleanly on row {expected}"
     );
+}
+
+#[test]
+fn release_without_click_drops_held_press_and_clears_pointer_pos() {
+    use crate::runtime::input::touch_machine::{TouchEffect, TouchInput, step_touch};
+
+    let mut rt = rig();
+
+    // Touch down on interactive row 2 (`on_press`) so `Press::Held` is actively captured.
+    rt.touch(1, TouchPhase::Started, 200.0, 136.0, 0.05);
+    rt.frame(FRAME);
+    assert!(rt.pointer.pressing(), "touch down on interactive row holds Press::Held");
+    assert!(rt.pointer.captured_path().is_some(), "Press::Held captures the row");
+    assert_eq!(rt.pointer.pos, Some((200.0, 136.0)));
+
+    // Transition the active touch into `Mode::Menu` without `CommitHold` (matching a
+    // `HoldFired { lift_drag: false, secondary: false }` handoff while `Press::Held` is still live).
+    let hold_effects = step_touch(
+        rt.core_mut().pointer.touch.state_mut(),
+        TouchInput::HoldFired { lift_drag: false, secondary: false },
+    );
+    assert!(
+        !hold_effects.into_iter().any(|e| matches!(e, TouchEffect::CommitHold { .. })),
+        "secondary=false hold emits no CommitHold"
+    );
+    assert!(rt.touch_in_menu());
+    assert!(rt.pointer.pressing(), "Press::Held remains active until ReleaseWithoutClick");
+    assert!(rt.pointer.captured_path().is_some());
+
+    // Lifting from `Mode::Menu` emits `TouchEffect::ReleaseWithoutClick`, which must drop
+    // `Press::Held` before `pointer_leave()` so `pointer.pos` clears to `None` with no click.
+    rt.touch(1, TouchPhase::Ended, 200.0, 136.0, 0.25);
+    assert!(!rt.pointer.pressing(), "ReleaseWithoutClick must drop Press::Held");
+    assert!(rt.pointer.captured_path().is_none(), "ReleaseWithoutClick must clear capture");
+    assert_eq!(
+        rt.pointer.pos, None,
+        "pointer_leave() after drop_press() must clear pointer.pos"
+    );
+    assert!(!rt.pointer.left());
+    rt.frame(FRAME);
+    assert_eq!(rt.state.presses, 0, "ReleaseWithoutClick must not click");
+    assert_no_row_hover(&rt, false, "after ReleaseWithoutClick");
 }
