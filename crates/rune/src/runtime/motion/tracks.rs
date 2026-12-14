@@ -204,6 +204,8 @@ impl MotionState {
             shrink_map(&mut stack.pending_heights, 8);
             shrink_vec(&mut stack.seams, 8);
             shrink_vec(&mut stack.runs, 8);
+            stack.shut_exits.retain(|id| node_index.contains_key(id));
+            shrink_vec(&mut stack.shut_exits, 8);
         }
         shrink_map(&mut self.stacks, 16);
         self.fold_headers
@@ -323,7 +325,8 @@ impl MotionState {
                 .saturating_add(mb(&stack.margins))
                 .saturating_add(mb(&stack.pending_heights))
                 .saturating_add(vb(&stack.seams))
-                .saturating_add(vb(&stack.runs));
+                .saturating_add(vb(&stack.runs))
+                .saturating_add(vb(&stack.shut_exits));
         }
         bytes
     }

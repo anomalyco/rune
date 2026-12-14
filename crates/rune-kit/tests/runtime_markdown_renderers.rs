@@ -148,7 +148,7 @@ fn global_runtime_markdown_renderers_wake_and_redraw_open_document() {
 
     rt.invalidate();
     rt.frame(2.0 / 60.0);
-    let final_keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    let final_keys: Vec<String> = rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.key).collect();
     assert!(!final_keys.iter().any(|k| k == "runtime-diagram"));
     assert!(!final_keys.iter().any(|k| k == "runtime-math"));
     assert!(!final_keys.iter().any(|k| k == "runtime-chart"));
