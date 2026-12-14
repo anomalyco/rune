@@ -3,7 +3,7 @@
 //! redraw whenever a dirty image sits inside an `El::cache` or non-in-place layer.
 
 use crate::pixels::DirtyAtlasRect;
-use crate::render::{Instance, Kind};
+use crate::render::{Instance, Kind, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM};
 
 use super::{
     Area, RECTS, add, area_u64, bounds_from_quad, clip_bounds, cluster_many, exceeds_most_pct,
@@ -22,13 +22,17 @@ pub(super) enum ImageDamage {
 }
 
 /// Strictly pointwise, non-cached `Kind::Layer` check (no blur, turn, affine, perspective,
-/// shader, mask, motion blur, or `El::cache`).
+/// shader, motion blur, drop shadow, scroll-fade blur, or `El::cache`). Admits plain (`0.0`),
+/// `LAYER_MASK_PARAM` (`4.0`), and `LAYER_FADE_STOPS_PARAM` (`9.0`), matching `rune-render`'s
+/// non-cached `LayerPartialMode::Pointwise` layers.
 fn layer_is_plain_in_place(inst: &Instance) -> bool {
     inst.params[2].is_finite()
         && inst.params[2] <= 0.0
         && inst.border[1].is_finite()
         && inst.border[1] == 0.0
-        && inst.params[3] == 0.0
+        && (inst.params[3] == 0.0
+            || inst.params[3] == LAYER_MASK_PARAM
+            || inst.params[3] == LAYER_FADE_STOPS_PARAM)
         && !inst.is_affine_layer()
         && !inst.is_perspective_layer()
 }
