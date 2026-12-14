@@ -69,6 +69,7 @@ pub(crate) struct EditHooks {
         String,
         (f32, f32),
         Option<(f32, f32)>,
+        bool,
         &mut Tx,
     ) -> bool,
     pub(in crate::runtime) build_field_menu: fn(

@@ -183,7 +183,7 @@ impl RuntimeCore {
         Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
     }
 
-    pub(in crate::runtime) fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
         let field_key = self.tree.nodes[i].key.clone();
@@ -200,12 +200,13 @@ impl RuntimeCore {
         let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
+        let overrides = super::input_click::ViewEditOverrides::from_input(input);
         let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
         let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
-        let select_word = self.host.text_menus;
+        let select_word = self.host.text_menus || from_touch;
         if access(app.states()).is_none() { return false; }
         let focus_changed = self.kbd.focus.path() != Some(path.as_str());
         if focus_changed {
@@ -214,6 +215,7 @@ impl RuntimeCore {
         let (changed_sel, hit_offset) = {
             let Some(e) = access(app.states()) else { return false };
             e.set_single_line(single);
+            let mut e = super::input_click::EditOverrideGuard::new(e, overrides);
             let before = (e.anchor, e.focus);
             let mut hit_offset = None;
             let geom_hit = e.preedit().is_none().then(|| {
@@ -221,13 +223,13 @@ impl RuntimeCore {
                     .as_deref()
                     .zip(geom_point)
                     .and_then(|(lines, [gx, gy])| {
-                        super::input_click::hit_input_geometry(e, lines, gx, gy)
+                        super::input_click::hit_input_geometry(&e, lines, gx, gy)
                             .map(|h| (h, lines, gx, gy))
                     })
             }).flatten();
             let resolved_hit = geom_hit.map(|(h, ..)| h).or_else(|| {
                 e.preedit().is_none().then(|| {
-                    super::input_click::resolve_input_hit(e, None, layout.as_ref().zip(point), s, single)
+                    super::input_click::resolve_input_hit(&e, None, layout.as_ref().zip(point), s, single)
                 }).flatten()
             });
             if let Some(h) = resolved_hit {
@@ -235,9 +237,9 @@ impl RuntimeCore {
                 hit_offset = Some(caret);
                 let (a, b) = e.range();
                 // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
-                // there, selecting a misspelled word as Chromium does — and on a `host.text_menus`
-                // touch host, selecting the word under the finger while leaving blank space beside
-                // the text as a caret so the toolbar offers Paste.
+                // there, selecting a misspelled word as Chromium does — and on a touch hold or
+                // `host.text_menus` host, selecting the word under the finger while leaving blank
+                // space beside the text as a caret so the menu offers Paste.
                 if a == b || caret < a || caret > b {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
@@ -252,12 +254,12 @@ impl RuntimeCore {
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
                         })
                         .or_else(|| {
-                            select_word
+                            (select_word && !secure)
                                 .then(|| {
                                     if let Some((_, lines, gx, gy)) = geom_hit {
-                                        super::input_click::geometry_word_hit(e, lines, h, gx, gy)
+                                        super::input_click::geometry_word_hit(&e, lines, h, gx, gy)
                                     } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
-                                        Self::field_word_hit(e, l, h, tx, ty, s, single)
+                                        Self::field_word_hit(&e, l, h, tx, ty, s, single)
                                     } else {
                                         None
                                     }
@@ -280,7 +282,7 @@ impl RuntimeCore {
         }
         let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
             if focus_changed || changed_sel || has_custom_menu {
-                if self.host.text_menus && changed_sel {
+                if (self.host.text_menus || from_touch) && changed_sel {
                     self.edit.bump_touch_selection_rev();
                 }
                 one.commit = one.commit.instant();
@@ -288,7 +290,7 @@ impl RuntimeCore {
             }
             return false;
         };
-        if self.host.text_menus {
+        if self.host.text_menus || from_touch {
             self.edit.bump_touch_selection_rev();
         }
         one.commit = one.commit.instant();
