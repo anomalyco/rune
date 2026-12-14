@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering as Cmp;
 
-use super::{PositionedText, is_visual};
+use super::{PositionedText, is_visual, same_visual_row};
 
 #[inline] fn horiz_dist(x0: f32, x1: f32, x: f32) -> f32 { (x0 - x).max(x - x1).max(0.0) }
 #[inline] fn vert_dist(y0: f32, y1: f32, y: f32) -> f32 { (y0 - y).max(y - y1).max(0.0) }
@@ -316,7 +316,9 @@ impl PositionedText {
         let li = if first { 0 } else { lines.len() - 1 };
         let line = &lines[li];
         if line.visual_count == 0 || !x.is_finite() { return line.byte_start as usize; }
-        self.hit_on_line(li, x, (line.y0 + line.y1) * 0.5).0
+        let anchor = self.inner.rects[if first { line.first_visual } else { line.last_visual } as usize];
+        let y = if is_visual(anchor) { anchor[1] + anchor[3] * 0.5 } else { (line.y0 + line.y1) * 0.5 };
+        self.hit_on_line(li, x, y).0
     }
 
     fn char_at_byte(&self, byte: usize) -> usize {
@@ -342,13 +344,78 @@ impl PositionedText {
         if l.visual_count == 0 { return (l.byte_start as usize, None); }
         let (rects, char_bytes) = (&self.inner.rects, &self.inner.char_bytes);
         let (first, last) = (l.first_visual as usize, l.last_visual as usize);
-        if x <= l.x0 || x >= l.x1 {
-            let left_side = x <= l.x0;
-            let mut edge_ci = first;
-            let mut edge_x = if left_side { rects[first][0] } else { rects[first][0] + rects[first][2] };
-            for ci in (first + 1)..=last {
-                let r = rects[ci];
+
+        // 1. Anchor on the visual row closest vertically (then horizontally) to `(x, y)`.
+        let mut seed: Option<(f32, f32, f32, usize)> = None;
+        for ci in first..=last {
+            let r = rects[ci];
+            if !is_visual(r) { continue; }
+            let cand = (vert_dist(r[1], r[1] + r[3], y), (y - (r[1] + r[3] * 0.5)).abs(), horiz_dist(r[0], r[0] + r[2], x), ci);
+            if seed.is_none_or(|b| cmp2((cand.0, cand.1), (b.0, b.1)).then_with(|| cand.2.total_cmp(&b.2)).then(ci.cmp(&b.3)).is_lt()) {
+                seed = Some(cand);
+            }
+        }
+        let Some((_, _, _, seed_ci)) = seed else { return (l.byte_start as usize, None); };
+
+        let row_bounds = |anchor_ci: usize| -> (usize, usize, f32, f32, f32, f32) {
+            let ar = rects[anchor_ci];
+            let (mut rs, mut re) = (anchor_ci, anchor_ci);
+            let (mut x0, mut y0, mut x1, mut y1) = (ar[0], ar[1], ar[0] + ar[2], ar[1] + ar[3]);
+            for k in (first..anchor_ci).rev() {
+                let r = rects[k];
                 if !is_visual(r) { continue; }
+                if !same_visual_row(ar, r) { break; }
+                rs = k;
+                x0 = x0.min(r[0]); y0 = y0.min(r[1]);
+                x1 = x1.max(r[0] + r[2]); y1 = y1.max(r[1] + r[3]);
+            }
+            for k in (anchor_ci + 1)..=last {
+                let r = rects[k];
+                if !is_visual(r) { continue; }
+                if !same_visual_row(ar, r) { break; }
+                re = k;
+                x0 = x0.min(r[0]); y0 = y0.min(r[1]);
+                x1 = x1.max(r[0] + r[2]); y1 = y1.max(r[1] + r[3]);
+            }
+            (rs, re, x0, y0, x1, y1)
+        };
+
+        // 2. If `x` sits outside the seed row's span, switch to a nearby horizontally disjoint
+        // column row containing `x` (two-column gap parity with `hit()`).
+        let (mut rs, mut re, mut row_x0, row_y0, mut row_x1, row_y1) = row_bounds(seed_ci);
+        let mut seed_r = rects[seed_ci];
+        if x < row_x0 || x > row_x1 {
+            let band_dx = horiz_dist(row_x0, row_x1, x);
+            let ref_h = (row_y1 - row_y0).clamp(10.0, 32.0);
+            let search_y = (ref_h * 4.0).max(48.0);
+            let mut col_cand: Option<(f32, f32, usize)> = None;
+            for ci in first..=last {
+                let cr = rects[ci];
+                if !is_visual(cr) || x < cr[0] || x > cr[0] + cr[2] { continue; }
+                let dy = vert_dist(cr[1], cr[1] + cr[3], y);
+                if dy > search_y || (dy > band_dx && dy > ref_h * 2.5) { continue; }
+                let (_, _, cx0, _, cx1, _) = row_bounds(ci);
+                if cx0 < row_x1 && row_x0 < cx1 { continue; }
+                let cand = (dy, (x - (cx0 + cx1) * 0.5).abs(), ci);
+                if col_cand.is_none_or(|b| cmp2((cand.0, cand.1), (b.0, b.1)).then(ci.cmp(&b.2)).is_lt()) {
+                    col_cand = Some(cand);
+                }
+            }
+            if let Some((_, _, ci)) = col_cand {
+                seed_r = rects[ci];
+                let (crs, cre, cx0, _, cx1, _) = row_bounds(ci);
+                rs = crs; re = cre; row_x0 = cx0; row_x1 = cx1;
+            }
+        }
+
+        // 3. Restrict outer-edge and inner scans strictly to visual rects on the selected row.
+        if x <= row_x0 || x >= row_x1 {
+            let left_side = x <= row_x0;
+            let mut edge_ci = rs;
+            let mut edge_x = if left_side { rects[rs][0] } else { rects[rs][0] + rects[rs][2] };
+            for ci in (rs + 1)..=re {
+                let r = rects[ci];
+                if !is_visual(r) || !same_visual_row(seed_r, r) { continue; }
                 if left_side {
                     if r[0] < edge_x { edge_x = r[0]; edge_ci = ci; }
                 } else {
@@ -368,9 +435,9 @@ impl PositionedText {
         }
 
         let mut best: Option<(f32, f32, f32, usize)> = None;
-        for ci in first..=last {
+        for ci in rs..=re {
             let r = rects[ci];
-            if !is_visual(r) { continue; }
+            if !is_visual(r) || !same_visual_row(seed_r, r) { continue; }
             let cand = (horiz_dist(r[0], r[0] + r[2], x), vert_dist(r[1], r[1] + r[3], y), (x - (r[0] + r[2] * 0.5)).abs(), ci);
             if best.is_none_or(|b| cmp2((cand.0, cand.1), (b.0, b.1)).then_with(|| cand.2.total_cmp(&b.2)).then(ci.cmp(&b.3)).is_lt()) {
                 best = Some(cand);
