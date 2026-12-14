@@ -20,7 +20,11 @@ fn key_hasher_distinguishes_every_single_bit_flip_across_short_exact_32_and_long
     for len in lengths {
         let mut buf: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
         let base = hash_slice(&buf);
-        assert_eq!(base, hash_slice(&buf), "hash must be deterministic for len={len}");
+        assert_eq!(
+            base,
+            hash_slice(&buf),
+            "hash must be deterministic for len={len}"
+        );
 
         let mut seen = HashSet::with_capacity(len * 8 + 1);
         seen.insert(base);
@@ -73,7 +77,11 @@ fn key_hasher_distinguishes_zero_lengths_write_boundaries_and_text_hashes() {
     ]
     .into_iter()
     .collect();
-    assert_eq!(boundary_set.len(), 5, "write boundary framing must produce distinct hashes");
+    assert_eq!(
+        boundary_set.len(),
+        5,
+        "write boundary framing must produce distinct hashes"
+    );
 
     // End-to-end text_hash sensitivity across short, exact-32B, and 400B strings.
     let style = TextStyle::new(14.0, 400.0);
@@ -86,7 +94,10 @@ fn key_hasher_distinguishes_zero_lengths_write_boundaries_and_text_hashes() {
             let alt_str = std::str::from_utf8(&bytes).unwrap();
             let alt = text_hash(alt_str, &[], style, 1.0, None);
             bytes[pos] = b'a';
-            assert_ne!(alt, base, "text_hash missed edit at pos={pos} in len={len} string");
+            assert_ne!(
+                alt, base,
+                "text_hash missed edit at pos={pos} in len={len} string"
+            );
         }
     }
 }
@@ -109,7 +120,11 @@ fn key_hasher_resists_operand_swap_lane_swap_and_zero_trap_collisions() {
     ]
     .into_iter()
     .collect();
-    assert_eq!(sample_hashes.len(), 4, "symmetric ASCII counterexamples must produce distinct hashes");
+    assert_eq!(
+        sample_hashes.len(),
+        4,
+        "symmetric ASCII counterexamples must produce distinct hashes"
+    );
 
     // Algebraic attacks on 32-byte chunks: swapping multiplication factors, swapping the two
     // 16-byte halves, and forcing zero-product operands must never collide.
@@ -156,7 +171,12 @@ fn key_hasher_resists_operand_swap_lane_swap_and_zero_trap_collisions() {
 
         // Swap old XOR-salted factors and swap 16-byte halves.
         assert_ne!(
-            hash_slice(&pack(w1 ^ init_s0 ^ HASH_K2, w0 ^ init_s0 ^ HASH_K2, w2, w3)),
+            hash_slice(&pack(
+                w1 ^ init_s0 ^ HASH_K2,
+                w0 ^ init_s0 ^ HASH_K2,
+                w2,
+                w3
+            )),
             base,
             "XOR-salted swap collided at i={i}"
         );
@@ -176,7 +196,44 @@ fn key_hasher_resists_operand_swap_lane_swap_and_zero_trap_collisions() {
         assert_ne!(
             hash_slice(&pack(w0, neg_k2, w2, w3)),
             hash_slice(&pack(w0 ^ 1, neg_k2, w2, w3)),
-            "zero-trap on w1 masked w0 change at i={i}"
+            "zero-trap on w1 (-HASH_K2) masked w0 change at i={i}"
+        );
+        assert_ne!(
+            hash_slice(&pack(w0, HASH_K2, w2, w3)),
+            hash_slice(&pack(w0 ^ 1, HASH_K2, w2, w3)),
+            "zero-trap on w1 (HASH_K2) masked w0 change at i={i}"
+        );
+
+        // Short (<=16-byte) early branch: zero-trap on both factors and factor swap must not collide.
+        let mut short = [0u8; 16];
+        let mut short_alt = [0u8; 16];
+        short[0..8].copy_from_slice(&HASH_K0.to_le_bytes());
+        short[8..16].copy_from_slice(&w1.to_le_bytes());
+        short_alt[0..8].copy_from_slice(&HASH_K0.to_le_bytes());
+        short_alt[8..16].copy_from_slice(&(w1 ^ 1).to_le_bytes());
+        assert_ne!(
+            hash_slice(&short),
+            hash_slice(&short_alt),
+            "short-path zero-trap on first lane masked second lane at i={i}"
+        );
+        let k1_len = HASH_K1 ^ 16;
+        short[0..8].copy_from_slice(&w0.to_le_bytes());
+        short[8..16].copy_from_slice(&k1_len.to_le_bytes());
+        short_alt[0..8].copy_from_slice(&(w0 ^ 1).to_le_bytes());
+        short_alt[8..16].copy_from_slice(&k1_len.to_le_bytes());
+        assert_ne!(
+            hash_slice(&short),
+            hash_slice(&short_alt),
+            "short-path zero-trap on second lane masked first lane at i={i}"
+        );
+        short[0..8].copy_from_slice(&w0.to_le_bytes());
+        short[8..16].copy_from_slice(&w1.to_le_bytes());
+        short_alt[0..8].copy_from_slice(&(w1 ^ HASH_K1 ^ 16 ^ HASH_K0).to_le_bytes());
+        short_alt[8..16].copy_from_slice(&(w0 ^ HASH_K0 ^ HASH_K1 ^ 16).to_le_bytes());
+        assert_ne!(
+            hash_slice(&short),
+            hash_slice(&short_alt),
+            "short-path factor swap collided at i={i}"
         );
     }
 }

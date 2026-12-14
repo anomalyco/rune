@@ -3,7 +3,6 @@
 
 //! Shaping of text.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -275,7 +274,7 @@ impl Shaper {
         let features_cap_before = self.features.capacity();
         let cluster_bytes_before = self.char_cluster.retained_bytes();
         let mut shaper_grew = false;
-        let text_is_ascii = text.is_ascii();
+        let text_is_plain_ascii = ascii_table::is_plain_ascii_text(text.as_bytes());
 
         let mut previous_item_end = 0;
         let mut itemizer = analysis.itemize(text);
@@ -298,7 +297,7 @@ impl Shaper {
                 if shape_segment(
                     self,
                     text,
-                    text_is_ascii,
+                    text_is_plain_ascii,
                     &segment,
                     &item.options,
                     &mut select_font,
@@ -391,7 +390,7 @@ fn resolve_run_metrics(
 fn shape_run(
     scx: &mut Shaper,
     text: &str,
-    text_is_ascii: bool,
+    text_is_plain_ascii: bool,
     segment: &Segment,
     options: &ShapeOptions<'_>,
     direction: harfrust::Direction,
@@ -435,6 +434,7 @@ fn shape_run(
         None
     };
 
+    let whole_text = range.byte_range.start == 0 && range.byte_range.end == text.len();
     let mut build_ascii_table = false;
     if let Some(used_mask) = run_ascii_mask {
         let plan_key = cache::ShapePlanKey::new(
@@ -450,7 +450,12 @@ fn shape_run(
         let mut need_insert_cold = false;
         match scx.ascii_table_cache.get_mut(&plan_key) {
             Some(cache::AsciiTableState::Ready(table)) => {
-                if table.can_shape(run_text.as_bytes(), used_mask, text_is_ascii) {
+                if table.can_shape(
+                    run_text.as_bytes(),
+                    used_mask,
+                    text_is_plain_ascii,
+                    whole_text,
+                ) {
                     let metrics = resolve_run_metrics(
                         &mut scx.run_metrics_cache,
                         font,
@@ -473,8 +478,11 @@ fn shape_run(
                     return;
                 }
             }
-            Some(cache::AsciiTableState::Cold) => {
-                build_ascii_table = true;
+            Some(cache::AsciiTableState::Cold(runs)) => {
+                *runs = runs.saturating_add(1);
+                if *runs >= cache::ASCII_TABLE_WARMUP_RUNS {
+                    build_ascii_table = true;
+                }
             }
             Some(cache::AsciiTableState::Ineligible) => {}
             None => {
@@ -488,8 +496,7 @@ fn shape_run(
     }
 
     // TODO: How do we want to handle errors like this?
-    let font_ref =
-        harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
+    let font_ref = harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
 
     // Create harfrust shaper
     let shaper_data = scx.shape_data_cache.entry(
@@ -566,13 +573,18 @@ fn shape_run(
         );
         if let Some(slot) = scx.ascii_table_cache.get_mut(&plan_key) {
             *slot = match built {
-                Some(table) => cache::AsciiTableState::Ready(Box::new(table)),
+                Some(table) => cache::AsciiTableState::Ready(table),
                 None => cache::AsciiTableState::Ineligible,
             };
             *shaper_grew = true;
             if let Some(used_mask) = run_ascii_mask
                 && let cache::AsciiTableState::Ready(table) = &*slot
-                && table.can_shape(run_text.as_bytes(), used_mask, text_is_ascii)
+                && table.can_shape(
+                    run_text.as_bytes(),
+                    used_mask,
+                    text_is_plain_ascii,
+                    whole_text,
+                )
             {
                 let metrics = resolve_run_metrics(
                     &mut scx.run_metrics_cache,
@@ -671,7 +683,7 @@ fn shape_run(
 fn shape_segment(
     scx: &mut Shaper,
     text: &str,
-    text_is_ascii: bool,
+    text_is_plain_ascii: bool,
     segment: &Segment,
     options: &ShapeOptions<'_>,
     select_font: &mut impl FontSelector,
@@ -722,6 +734,33 @@ fn shape_segment(
         .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
         .flatten();
 
+    // Opt-in single-face ASCII fast path: selectors that override `select_ascii_run` can
+    // verify segment-wide coverage in one `u128` check and skip per-grapheme `select_font`.
+    if let Some(used_mask) = seg_ascii_mask
+        && let Some(font) =
+            select_font.select_ascii_run(segment, options, segment_char_style_indices, used_mask)
+    {
+        let run_font: FontInstance = font.into();
+        shape_run(
+            scx,
+            text,
+            text_is_plain_ascii,
+            segment,
+            options,
+            direction,
+            hb_script,
+            language.as_ref(),
+            char_info,
+            char_style_indices,
+            &run_font,
+            segment.range.clone(),
+            Some(used_mask),
+            shaped_text,
+            shaper_grew,
+        );
+        return Ok(());
+    }
+
     // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
     // returns the same font.
     let mut run: Option<(FontInstance, TextRange)> = None;
@@ -768,7 +807,7 @@ fn shape_segment(
                 shape_run(
                     scx,
                     text,
-                    text_is_ascii,
+                    text_is_plain_ascii,
                     segment,
                     options,
                     direction,
@@ -787,11 +826,13 @@ fn shape_segment(
         }
     }
     if let Some((run_font, run_range)) = run {
-        let known_mask = (run_range == segment.range).then_some(seg_ascii_mask).flatten();
+        let known_mask = (run_range == segment.range)
+            .then_some(seg_ascii_mask)
+            .flatten();
         shape_run(
             scx,
             text,
-            text_is_ascii,
+            text_is_plain_ascii,
             segment,
             options,
             direction,
@@ -871,7 +912,14 @@ fn shape_platform_run(
     let weight = variations_iter(&font.synthesis, options.variations)
         .filter(|v| v.tag == wght)
         .last()
-        .map_or(if font.synthesis.embolden() { 700. } else { 400. }, |v| v.value);
+        .map_or(
+            if font.synthesis.embolden() {
+                700.
+            } else {
+                400.
+            },
+            |v| v.value,
+        );
     let rtl = segment.bidi_level.is_rtl();
     let mut glyphs = Vec::with_capacity(graphemes.len());
     shaper(
@@ -957,4 +1005,21 @@ pub trait FontSelector {
         options: &ShapeOptions<'_>,
         cluster: &mut CharCluster,
     ) -> Option<FontInstanceRef<'_>>;
+
+    /// Optional single-face fast path for plain-ASCII segments (Rune: `vendor/parley_engine.patch`).
+    ///
+    /// `used_mask` sets bit `b` for every ASCII byte (`0x20..=0x7E`, `\r`, `\n`) present in
+    /// `segment`. Returning `Some(font)` shapes the entire segment as one run without invoking
+    /// [`Self::select_font`] per grapheme. Returning `None` (the default) falls back to the
+    /// standard per-grapheme loop with zero duplicate callbacks.
+    fn select_ascii_run(
+        &mut self,
+        segment: &Segment,
+        options: &ShapeOptions<'_>,
+        char_style_indices: &[u16],
+        used_mask: u128,
+    ) -> Option<FontInstanceRef<'_>> {
+        let _ = (segment, options, char_style_indices, used_mask);
+        None
+    }
 }
