@@ -491,18 +491,10 @@ pub(crate) const EL_KEY_INLINE_CAP: usize = 10;
 
 #[cfg(not(debug_assertions))]
 #[derive(Clone)]
-enum ElKeyRepr {
-    None,
-    Shared(Rc<str>),
-    Inline { len: u8, buf: [u8; EL_KEY_INLINE_CAP] },
-}
-
+enum ElKeyRepr { None, Shared(Rc<str>), Inline { len: u8, buf: [u8; EL_KEY_INLINE_CAP] } }
 #[cfg(not(debug_assertions))]
 #[inline(always)]
-fn el_key_inline_str(len: u8, buf: &[u8; EL_KEY_INLINE_CAP]) -> &str {
-    std::str::from_utf8(&buf[..(len as usize).min(EL_KEY_INLINE_CAP)]).unwrap_or("")
-}
-
+fn el_key_inline_str(len: u8, buf: &[u8; EL_KEY_INLINE_CAP]) -> &str { std::str::from_utf8(&buf[..(len as usize).min(EL_KEY_INLINE_CAP)]).unwrap_or("") }
 #[cfg(not(debug_assertions))]
 #[inline]
 fn el_key_inline_repr(key: &str) -> ElKeyRepr {
@@ -555,6 +547,14 @@ impl ElKey {
     pub(crate) fn is_inline(&self) -> bool {
         #[cfg(debug_assertions)] { self.inner.is_inline() }
         #[cfg(not(debug_assertions))] { matches!(self.repr, ElKeyRepr::Inline { .. }) }
+    }
+
+    /// Borrows the key slice only when backed by a heap `Rc<str>` (`None` for `NONE` / inline).
+    #[inline(always)]
+    pub(crate) fn shared_str(&self) -> Option<&str> {
+        #[cfg(debug_assertions)] { self.inner.shared_str() }
+        #[cfg(not(debug_assertions))]
+        match &self.repr { ElKeyRepr::Shared(rc) => Some(rc), _ => None }
     }
 
     #[inline]

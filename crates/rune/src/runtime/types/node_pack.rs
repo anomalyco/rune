@@ -373,6 +373,24 @@ impl NodeKey {
         }
     }
 
+    /// Borrows the underlying slice only when backed by a heap `Rc<str>` (`None` for `NONE` / inline).
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn shared_str(&self) -> Option<&str> {
+        if (self.tag() & NODE_KEY_TAG_INLINE) == 0 {
+            // SAFETY: `tag < 0x80` implies `repr.shared` owns a live `Rc<str>` whose UTF-8
+            // bytes remain immutable for the lifetime of `&self`.
+            unsafe {
+                let raw = self.repr.shared;
+                let bytes = std::slice::from_raw_parts(raw.ptr, raw.len);
+                Some(std::str::from_utf8_unchecked(bytes))
+            }
+        } else {
+            None
+        }
+    }
+
     /// Consumes this key into an `Option<Rc<str>>`, moving the underlying `Rc<str>` zero-copy
     /// when shared or promoting an inline key.
     #[cfg(any(debug_assertions, test))]

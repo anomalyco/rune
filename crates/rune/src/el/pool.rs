@@ -61,8 +61,15 @@ const MAX_HANDLERS_POOL_LEN: usize = 16_384;
 /// Maximum exact UTF-8 byte length pooled for non-secure `TextStr::Owned` heap buffers.
 pub(crate) const MAX_EXACT_STR_BUF_LEN: usize = 96;
 
-/// Maximum combined heap bytes retained across parked exact-length `TextStr` byte buffers (`6 MiB`).
+/// Maximum combined heap bytes (payload + `Vec<u8>` bucket-entry metadata) retained across parked
+/// exact-length `TextStr` byte buffers (`6 MiB`).
 pub(crate) const MAX_EXACT_STR_POOL_BYTES: usize = 6 << 20;
+
+/// Maximum parked exact-length `TextStr` buffers per byte-length bucket.
+const MAX_EXACT_STR_PER_LEN: usize = 65_536;
+
+/// Per-entry `Vec<u8>` header metadata stored inside each `exact_str_bufs` bucket (`24 B` on 64-bit).
+const EXACT_STR_SLOT_BYTES: usize = std::mem::size_of::<Vec<u8>>();
 
 /// Warm floor kept per bucket / sub-pool on active `trim_unused` (`register_thread_trim_hook`).
 const TRIM_KEEP_CHILDREN_PER_BUCKET: usize = 64;
@@ -104,6 +111,7 @@ struct ElPool {
     handlers: Vec<Rc<Handlers>>,
     exact_str_bufs: [Vec<Vec<u8>>; MAX_EXACT_STR_BUF_LEN],
     exact_str_buf_bytes: usize,
+    exact_str_count: usize,
     lease: procwatch::Lease,
 }
 
@@ -118,6 +126,7 @@ impl ElPool {
             handlers: Vec::new(),
             exact_str_bufs: [const { Vec::new() }; MAX_EXACT_STR_BUF_LEN],
             exact_str_buf_bytes: 0,
+            exact_str_count: 0,
             lease: procwatch::Lease::empty(&EL_POOL_GAUGE),
         }
     }
@@ -132,7 +141,7 @@ impl ElPool {
         let mut str_bucket_vec_bytes = 0usize;
         for b in &self.exact_str_bufs {
             str_bucket_vec_bytes = str_bucket_vec_bytes
-                .saturating_add(b.capacity().saturating_mul(std::mem::size_of::<Vec<u8>>()));
+                .saturating_add(b.capacity().saturating_mul(EXACT_STR_SLOT_BYTES));
         }
         let text_bytes = self
             .text_specs
@@ -290,6 +299,7 @@ impl ElPool {
         debug_assert!((1..=MAX_EXACT_STR_BUF_LEN).contains(&len));
         let buf = self.exact_str_bufs[len - 1].pop()?;
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_sub(buf.capacity());
+        self.exact_str_count = self.exact_str_count.saturating_sub(1);
         self.sync_gauge();
         Some(buf)
     }
@@ -298,11 +308,19 @@ impl ElPool {
     fn park_exact_str_buf(&mut self, len: usize, buf: Vec<u8>) -> Option<Vec<u8>> {
         debug_assert!((1..=MAX_EXACT_STR_BUF_LEN).contains(&len));
         debug_assert!(buf.is_empty() && buf.capacity() == len);
-        if self.exact_str_buf_bytes.saturating_add(len) > MAX_EXACT_STR_POOL_BYTES {
+        let bucket = &mut self.exact_str_bufs[len - 1];
+        let used = self
+            .exact_str_buf_bytes
+            .saturating_add(self.exact_str_count.saturating_mul(EXACT_STR_SLOT_BYTES));
+        let entry_bytes = len.saturating_add(EXACT_STR_SLOT_BYTES);
+        if bucket.len() >= MAX_EXACT_STR_PER_LEN
+            || used.saturating_add(entry_bytes) > MAX_EXACT_STR_POOL_BYTES
+        {
             return Some(buf);
         }
         self.exact_str_buf_bytes = self.exact_str_buf_bytes.saturating_add(len);
-        self.exact_str_bufs[len - 1].push(buf);
+        self.exact_str_count = self.exact_str_count.saturating_add(1);
+        bucket.push(buf);
         self.sync_gauge();
         None
     }
@@ -453,10 +471,9 @@ pub(crate) fn recycle_children(mut children: Vec<El>) {
         }
         ensure_rest_hooks_registered();
         let rejected = EL_POOL
-            .try_with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .map_or(Some(children), |mut pool| pool.park_large_children(children))
+            .try_with(|cell| match cell.try_borrow_mut() {
+                Ok(mut pool) => pool.park_large_children(children),
+                Err(_) => Some(children),
             })
             .ok()
             .flatten();
@@ -465,10 +482,9 @@ pub(crate) fn recycle_children(mut children: Vec<El>) {
     }
     ensure_rest_hooks_registered();
     let rejected = EL_POOL
-        .try_with(|cell| {
-            cell.try_borrow_mut()
-                .ok()
-                .map_or(Some(children), |mut pool| pool.park_children(children))
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut pool) => pool.park_children(children),
+            Err(_) => Some(children),
         })
         .ok()
         .flatten();
@@ -525,10 +541,9 @@ fn recycle_text_str(content: TextStr) {
     buf.clear();
     ensure_rest_hooks_registered();
     let rejected = EL_POOL
-        .try_with(|cell| {
-            cell.try_borrow_mut()
-                .ok()
-                .map_or(Some(buf), |mut pool| pool.park_exact_str_buf(len, buf))
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut pool) => pool.park_exact_str_buf(len, buf),
+            Err(_) => Some(buf),
         })
         .ok()
         .flatten();
@@ -760,9 +775,11 @@ pub(crate) fn trim_pool() {
             }
             let mut drop_str_bufs = Vec::new();
             let mut released_str_bytes = 0usize;
+            let mut released_str_count = 0usize;
             for bucket in &mut p.exact_str_bufs {
                 if bucket.len() > TRIM_KEEP_STR_BUFS_PER_LEN {
                     let excess = bucket.split_off(TRIM_KEEP_STR_BUFS_PER_LEN);
+                    released_str_count = released_str_count.saturating_add(excess.len());
                     for v in &excess {
                         released_str_bytes = released_str_bytes.saturating_add(v.capacity());
                     }
@@ -773,6 +790,7 @@ pub(crate) fn trim_pool() {
                 }
             }
             p.exact_str_buf_bytes = p.exact_str_buf_bytes.saturating_sub(released_str_bytes);
+            p.exact_str_count = p.exact_str_count.saturating_sub(released_str_count);
             p.sync_gauge();
             Some((drop_children, drop_large, drop_text, drop_handlers, drop_str_bufs))
         })
@@ -802,6 +820,7 @@ pub(crate) fn clear_pool() {
                 [const { Vec::new() }; MAX_EXACT_STR_BUF_LEN],
             );
             p.exact_str_buf_bytes = 0;
+            p.exact_str_count = 0;
             p.sync_gauge();
             Some((children, large_children, text_specs, handlers, exact_str_bufs))
         })

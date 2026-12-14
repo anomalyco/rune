@@ -24,6 +24,12 @@ fn el_pool_preserves_locked_struct_sizes() {
         assert_eq!(std::mem::size_of::<Option<SharedBox<TextSpec>>>(), 8);
         assert_eq!(std::mem::size_of::<Cold<Handlers>>(), 8);
     }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(std::mem::size_of::<TextStr>(), 12, "TextStr must remain 12 bytes on 32-bit");
+        assert_eq!(std::mem::size_of::<ElKey>(), 12, "ElKey must remain 12 bytes on 32-bit");
+        assert_eq!(std::mem::size_of::<NodeKey>(), 8, "NodeKey must remain 8 bytes on 32-bit");
+    }
 }
 
 #[test]
