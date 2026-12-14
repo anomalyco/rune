@@ -668,14 +668,39 @@ fn segmented_ascii_oversized_scratch_shrinks_after_32_quiet_runs_and_updates_gau
     );
     assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &over_512, true);
 
-    // 31 consecutive <= 4,096-char quiet runs keep scratch warm; the 32nd shrinks it back down.
+    // 31 short calls -> 1 clean >4,096-char ASCII call -> 1 short call must reset the quiet
+    // counter on the large non-segmented call and NOT shrink until 32 truly consecutive short calls.
     for _ in 0..31 {
         let _ = shape_with_options(&mut warm, "quiet prose run", &inter, 14.0, &[]);
     }
     assert_eq!(
         warm.retained_bytes(),
         retained_peak,
-        "oversized segmented scratch must stay warm through 31 quiet runs after reset"
+        "oversized segmented scratch must stay warm through 31 quiet runs"
+    );
+    let large_clean = CLEAN_SEGMENT_GAP.repeat(33);
+    assert!(large_clean.len() >= 5_000);
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &large_clean, true);
+    assert_eq!(
+        warm.retained_bytes(),
+        retained_peak,
+        "5,000-char clean ASCII call must reset quiet streak without shrinking scratch"
+    );
+    let _ = shape_with_options(&mut warm, "quiet prose run", &inter, 14.0, &[]);
+    assert_eq!(
+        warm.retained_bytes(),
+        retained_peak,
+        "1 short call after a 5,000-char clean ASCII call must not shrink scratch"
+    );
+
+    // 30 more consecutive <= 4,096-char calls reach 31 total; the 32nd shrinks scratch back down.
+    for _ in 0..30 {
+        let _ = shape_with_options(&mut warm, "quiet prose run", &inter, 14.0, &[]);
+    }
+    assert_eq!(
+        warm.retained_bytes(),
+        retained_peak,
+        "oversized segmented scratch must stay warm through 31 consecutive quiet runs"
     );
 
     let _ = shape_with_options(&mut warm, "quiet prose run", &inter, 14.0, &[]);
