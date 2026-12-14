@@ -300,3 +300,85 @@ fn layout_heap_bytes_reflects_multi_span_runs_styles_and_wrapped_lines() {
     assert_eq!(text.layouts.total_bytes(), expected_sum);
     drop(styled_clone);
 }
+
+#[test]
+fn shared_blank_paragraphs_charge_layouts_gauge_once_and_leave_zero_detached_on_evict() {
+    let style = TextStyle::new(14.0, 400.0);
+    let doc_one = "heading\n\n";
+    let doc_many = format!("heading\n{}", "\n".repeat(100));
+
+    let mut text_one = TextSystem::default();
+    let mut spec_one = TextInput::plain(doc_one, &[], style);
+    spec_one.by_paragraph = true;
+    spec_one.by_line = true;
+    let TextLayout::Paragraphs(pl_one) =
+        text_one.layout_text(&spec_one, false, 1.0, Some(400.0), Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    let active_one = text_one.paragraphs.tracked_active_bytes();
+    let slru_one = text_one.paragraphs.total_bytes();
+    let cap_one = pl_one.paragraphs.capacity();
+    drop(pl_one);
+
+    let mut text = TextSystem::default();
+    let mut spec_many = TextInput::plain(&doc_many, &[], style);
+    spec_many.by_paragraph = true;
+    spec_many.by_line = true;
+    let tl1 = text.layout_text(&spec_many, false, 1.0, Some(400.0), Alignment::Start, None);
+    let shape = tl1.content_key().expect("paragraph shape key");
+    let TextLayout::Paragraphs(pl1) = tl1 else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl1.paragraphs.len(), 102);
+    let blank_rc = Rc::clone(&pl1.paragraphs[1].layout);
+    for p in &pl1.paragraphs[1..] {
+        assert_eq!(p.start, p.end);
+        assert!(Rc::ptr_eq(&blank_rc, &p.layout), "all blank separators must share one Rc");
+    }
+    let one_layouts = active_one.saturating_sub(cap_one * std::mem::size_of::<crate::Paragraph>());
+    let many_layouts = text
+        .paragraphs
+        .tracked_active_bytes()
+        .saturating_sub(pl1.paragraphs.capacity() * std::mem::size_of::<crate::Paragraph>());
+    assert_eq!(
+        many_layouts,
+        one_layouts,
+        "101 shared blank paragraphs must charge their shared Layout<Ink> only once",
+    );
+    assert!(
+        text.paragraphs.total_bytes() < slru_one + 32 * 1024,
+        "ParagraphLayout::cache_cost must charge shared blank base cost once (got {} vs 1-blank {})",
+        text.paragraphs.total_bytes(),
+        slru_one,
+    );
+
+    // Cache a second entry with the same `shape` (different `text_indent`) sharing the blank Rc,
+    // drop external handles + `last_paragraphs`, and supersede both entries in one eviction pass.
+    let mut spec_indented = spec_many;
+    spec_indented.text_indent = 12.0;
+    let TextLayout::Paragraphs(pl2) = text.layout_text(
+        &spec_indented,
+        false,
+        1.0,
+        Some(400.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&pl1))),
+    ) else {
+        panic!("expected second ParagraphLayout");
+    };
+    assert!(Rc::ptr_eq(&blank_rc, &pl2.paragraphs[1].layout));
+    assert_eq!(text.paragraphs.len(), 2);
+    drop(blank_rc);
+    drop(pl1);
+    drop(pl2);
+    text.end_commit();
+
+    text.supersede(shape);
+    text.end_commit();
+    assert_eq!(text.paragraphs.len(), 0);
+    assert_eq!(text.paragraphs.tracked_active_bytes(), 0);
+    assert_eq!(text.paragraphs.detached_count(), 0);
+    assert_eq!(text.paragraphs.detached_bytes(), 0);
+    assert_eq!(text.paragraphs.detached_gauge_bytes(), 0);
+}

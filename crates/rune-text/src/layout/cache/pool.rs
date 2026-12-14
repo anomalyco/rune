@@ -356,6 +356,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
             }
         }
+        self.prune_detached();
     }
 }
 

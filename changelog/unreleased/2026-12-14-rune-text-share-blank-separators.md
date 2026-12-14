@@ -1,0 +1,1 @@
+- Share a single `Rc<Layout<Ink>>` per layout pass across identical plain LTR blank separator paragraphs in `rune-text`, avoiding redundant shaping, rebreaking, `LAYOUTS_GAUGE` over-counting, and detached-cache churn when opening or resizing notes (#7199).

@@ -19,6 +19,8 @@ use crate::Block;
 use crate::{Direction, Flow, TextInput};
 
 #[cfg(test)]
+mod blank_tests;
+#[cfg(test)]
 mod certified_tests;
 mod flow;
 mod keying;
