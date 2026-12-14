@@ -138,8 +138,8 @@ impl LinuxMediaHost for MockGstHost {
         self.pulled_notes += 1;
     }
 
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)> {
-        self.next_frame.take()
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)> {
+        self.next_frame.take().map(|(frame, pts)| (frame, pts, alloc_id()))
     }
 
     fn push_frame(&mut self, _frame: ByteFrame, frame_id: u64) -> Result<(), String> {

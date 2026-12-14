@@ -656,12 +656,12 @@ fn completion_worker_request_exit_when_idle_stops_idle_and_drains_in_flight_poll
     );
     release_tx.send(()).ok();
     waker.wait_stopped();
+    assert!(busy_worker.is_stopped());
+    drop(busy_worker);
     assert!(
         released_busy.load(Ordering::SeqCst),
         "in-flight worker must exit and release its device once QueueEmpty arrives"
     );
-    assert!(busy_worker.is_stopped());
-    drop(busy_worker);
 }
 
 #[test]
@@ -800,15 +800,15 @@ fn callback_wake_after_retire_when_idle_drains_rewake_then_exits() {
     release_tx.send(()).ok();
 
     waker.wait_stopped();
+    assert!(worker.is_stopped());
+    drop(worker);
     assert!(
         released.load(Ordering::SeqCst),
         "worker must exit and release device after draining callback rewake"
     );
-    assert!(worker.is_stopped());
     assert_eq!(
         polls.load(Ordering::SeqCst),
         2,
         "callback rewake must still run its follow-up poll before exiting"
     );
-    drop(worker);
 }

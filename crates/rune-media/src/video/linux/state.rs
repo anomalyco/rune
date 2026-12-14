@@ -316,7 +316,7 @@ pub(super) trait LinuxMediaHost {
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
     fn note_pulled(&mut self, now: Instant);
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)>;
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)>;
     fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String>;
 }
 
@@ -588,9 +588,8 @@ pub(super) fn run_linux_turn(
     if c.kind == Kind::Video
         && push_video
         && !host.seeking()
-        && let Some((frame, pts)) = host.take_frame()
+        && let Some((frame, pts, id)) = host.take_frame(&mut || c.next_frame_id())
     {
-        let id = c.next_frame_id();
         match host.push_frame(frame, id) {
             Ok(()) => {
                 let clean_pts = sanitize_time(pts);

@@ -355,18 +355,6 @@ impl WorkerHandle {
         }
     }
 
-    /// Records the `frame_id` assigned to a pushed `pts == 0` frame so playback stays held until
-    /// `SurfaceRenderer::submit` actually draws it (preventing frame 1/2 from overwriting frame 0
-    /// while an async `SurfaceRenderer` finishes building).
-    pub(super) fn note_first_frame_pushed(&self, frame_id: u64) {
-        let now = rune_core::time::now();
-        let mut s = lock(&self.channel.state);
-        if s.hold_first_frame && s.first_frame_held_since.is_some() {
-            s.held_frame_id = Some(frame_id);
-            s.first_frame_held_since = Some(now);
-        }
-    }
-
     /// Releases `hold_first_frame` once `SurfaceRenderer::submit` has actually submitted the
     /// held `pts == 0` frame to the GPU.
     pub(super) fn note_frame_submitted(&self, frame_id: u64) {
@@ -387,12 +375,25 @@ impl WorkerHandle {
         }
     }
 
-    pub(super) fn take_frame(&self) -> Option<(ByteFrame, f64)> {
+    /// Pops the latest decoded frame and, when holding the `pts == 0` first frame, atomically
+    /// records its assigned `frame_id` in `held_frame_id` under the same mutex lock so the
+    /// worker thread can never observe a gap between `latest_frame` and `held_frame_id`.
+    pub(super) fn take_frame(
+        &self,
+        alloc_id: &mut dyn FnMut() -> u64,
+    ) -> Option<(ByteFrame, f64, u64)> {
         let now = rune_core::time::now();
         let (frame, wake) = {
             let mut s = lock(&self.channel.state);
             s.last_pulled_at = now;
-            let frame = s.latest_frame.take();
+            let frame = s.latest_frame.take().map(|(bytes, pts)| {
+                let id = alloc_id();
+                if s.hold_first_frame && s.first_frame_held_since.is_some() {
+                    s.held_frame_id = Some(id);
+                    s.first_frame_held_since = Some(now);
+                }
+                (bytes, pts, id)
+            });
             let mut wake = false;
             if s.undrawn_suppressed || s.undrawn_paused {
                 s.undrawn_suppressed = false;

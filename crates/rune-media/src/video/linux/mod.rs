@@ -161,14 +161,11 @@ impl LinuxMediaHost for GstHost<'_> {
         }
     }
 
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)> {
-        self.native.worker.as_ref().and_then(WorkerHandle::take_frame)
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)> {
+        self.native.worker.as_ref().and_then(|w| w.take_frame(alloc_id))
     }
 
     fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        if let Some(worker) = &self.native.worker {
-            worker.note_first_frame_pushed(frame_id);
-        }
         self.pending_push = Some((frame, frame_id));
         Ok(())
     }
