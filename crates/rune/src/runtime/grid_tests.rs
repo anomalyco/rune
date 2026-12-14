@@ -563,3 +563,197 @@ fn grid_row_byte_order_bypasses_bidi_while_default_matches_rich_ltr() {
     assert_eq!(placed_full(&rt_bo), placed_full(&rt_rich_bo), "byte_order(true) GridRow must match El::text_byte_order(true)");
     assert_ne!(placed_full(&rt_bo), placed_full(&rt_def), "byte_order(true) must suppress U+202E reversal");
 }
+
+#[test]
+fn grid_row_cell_build_allocates_no_per_cell_specs_or_text_cold() {
+    let style = TextStyle { family: crate::Family::Named("Menlo"), ..TextStyle::new(14.0, 400.0).lh(18.0) };
+    let bold = TextStyle { weight: 700.0, ..style };
+    let color = Color { r: 0.9, g: 0.8, b: 0.7, a: 1.0 };
+    // Pre-warm the thread-local StyleRef interner and keep both styles live across the measured build.
+    let _warm_base = GridRow::new("", Vec::new(), style);
+    let _warm_bold = GridRow::new("", Vec::new(), bold);
+
+    let before = crate::tooling::test_alloc::allocs();
+    let mut row = GridRow::new("   ", Vec::new(), style);
+    for col in 0..170u16 {
+        row = row.cell(col, 1, "ש", style, color);
+    }
+    let used = crate::tooling::test_alloc::allocs() - before;
+
+    assert!(row.line.cold.get().is_none(), "GridRow::new must keep TextSpec::cold unallocated");
+    assert_eq!(row.cells.len(), 170);
+    for cell in &row.cells {
+        assert!(crate::el::StyleRef::ptr_eq(&row.line.style_ref, &cell.style_ref), "pinned cell must reuse row line StyleRef");
+    }
+    assert!(used <= 8, "building 170 pinned cells must only allocate Vec<GridCell> growths (got {used})");
+
+    // Alternating bold/base cell styles must still share interned StyleRefs via the 2-slot fast path.
+    let before_alt = crate::tooling::test_alloc::allocs();
+    let mut alt = GridRow::new("   ", Vec::new(), style);
+    for col in 0..32u16 {
+        let cell_style = if col % 2 == 0 { bold } else { style };
+        alt = alt.cell(col, 1, "ש", cell_style, color);
+    }
+    let used_alt = crate::tooling::test_alloc::allocs() - before_alt;
+    assert!(used_alt <= 6, "alternating base/bold styles must only allocate Vec<GridCell> growths (got {used_alt})");
+    for (i, cell) in alt.cells.iter().enumerate() {
+        let expected = if i % 2 == 0 { &_warm_bold.line.style_ref } else { &alt.line.style_ref };
+        assert!(crate::el::StyleRef::ptr_eq(expected, &cell.style_ref));
+    }
+    drop((_warm_base, _warm_bold));
+}
+
+#[test]
+fn grid_cell_footprint_and_retained_bytes_account_for_owned_and_dedup_shared_cells() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::el::grid::GridCell>(), 56);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<crate::el::grid::GridCell>(), 36);
+
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    let make_grid = |row: Rc<GridRow>| crate::el::grid::Grid {
+        cols: 80,
+        cell: [8.0, 18.0],
+        rows: vec![row],
+        caret: None,
+    };
+
+    // Inline/static line with no cells must not double-count inline TextSpec bytes.
+    let bare = Rc::new(GridRow::new("abc", Vec::new(), style));
+    let bare_grid = make_grid(bare);
+    let expected_bare = std::mem::size_of::<crate::el::grid::Grid>()
+        + bare_grid.rows.capacity() * std::mem::size_of::<Rc<GridRow>>()
+        + rc_hdr
+        + std::mem::size_of::<GridRow>();
+    assert_eq!(
+        bare_grid.retained_bytes(),
+        expected_bare,
+        "bare GridRow must not double-count inline TextSpec bytes",
+    );
+
+    // Owned >22-byte cell string must be counted in addition to Vec<GridCell> capacity.
+    let owned_str = "x".repeat(64);
+    let owned_row = Rc::new(GridRow::new("abc", Vec::new(), style).cell(0, 1, owned_str, style, Color::WHITE));
+    let owned_cap = owned_row.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let owned_grid = make_grid(owned_row);
+    assert_eq!(
+        owned_grid.retained_bytes(),
+        expected_bare + owned_cap + 64,
+        "Owned >22-byte cell string must contribute its exact heap length",
+    );
+
+    // Shared Rc<str> cell strings must be deduplicated through `seen` across cells in the grid.
+    let shared: Rc<str> = Rc::from("y".repeat(80));
+    let shared_one = Rc::new(GridRow::new("abc", Vec::new(), style).cell(0, 1, Rc::clone(&shared), style, Color::WHITE));
+    let cap_one = shared_one.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let grid_one = make_grid(shared_one);
+
+    let shared_two = Rc::new(
+        GridRow::new("abc", Vec::new(), style)
+            .cell(0, 1, Rc::clone(&shared), style, Color::WHITE)
+            .cell(2, 1, Rc::clone(&shared), style, Color::WHITE),
+    );
+    let cap_two = shared_two.cells.capacity() * std::mem::size_of::<crate::el::grid::GridCell>();
+    let grid_two = make_grid(shared_two);
+
+    assert_eq!(grid_one.retained_bytes(), expected_bare + cap_one + rc_hdr + 80);
+    assert_eq!(
+        grid_two.retained_bytes() - cap_two,
+        grid_one.retained_bytes() - cap_one,
+        "shared Rc<str> cell content must be counted once across cells",
+    );
+}
+
+#[test]
+fn grid_row_pinned_cells_match_el_in_ltr_and_rtl_and_byte_order_is_order_independent() {
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let accent = TextStyle::new(14.0, 700.0).lh(18.0);
+    let line_text = "ab  cd  ef";
+    let cells: [(u16, u16, &'static str, TextStyle, Color); 4] = [
+        (2, 1, "Q", style, Color { r: 0.9, g: 0.3, b: 0.2, a: 1.0 }),
+        (6, 2, "漢", style, Color { r: 0.2, g: 0.8, b: 0.4, a: 1.0 }),
+        (10, 1, "e\u{0301}", accent, Color { r: 0.3, g: 0.5, b: 0.95, a: 1.0 }),
+        (14, 1, "ש", style, Color { r: 0.95, g: 0.85, b: 0.25, a: 1.0 }),
+    ];
+
+    let build_row = |bo: bool, bo_first: bool| -> Rc<GridRow> {
+        let mut row = GridRow::new(line_text, Vec::new(), style);
+        if bo && bo_first {
+            row = row.byte_order(true);
+        }
+        for &(c, w, txt, st, col_c) in &cells {
+            row = row.cell(c, w, txt, st, col_c);
+        }
+        if bo && !bo_first {
+            row = row.byte_order(true);
+        }
+        Rc::new(row)
+    };
+
+    fn grid_view((dir, row): &(crate::Direction, Rc<GridRow>), _: &mut Cx<(crate::Direction, Rc<GridRow>)>) -> El {
+        col().w(192.0).h(18.0).dir(*dir).child(grid(24, 8.0, 18.0, vec![row.clone()]).w(192.0).h(18.0))
+    }
+
+    #[derive(Clone)]
+    struct ElRef {
+        dir: crate::Direction,
+        bo: bool,
+        line_text: &'static str,
+        style: TextStyle,
+        cells: [(u16, u16, &'static str, TextStyle, Color); 4],
+    }
+
+    fn el_view(s: &ElRef, _: &mut Cx<ElRef>) -> El {
+        let mut line = crate::rich(s.line_text, Vec::new()).font(s.style).truncate_fade_width(0.0).w(192.0).h(18.0);
+        if s.bo {
+            line = line.text_byte_order(true);
+        }
+        let mut row_box = crate::el().w(192.0).h(18.0).child(line);
+        for &(col_idx, _, txt, st, col_c) in &s.cells {
+            let mut cell_el = crate::text(txt)
+                .font(st)
+                .color(col_c)
+                .absolute(f32::from(col_idx) * 8.0, 0.0)
+                .unmirrored();
+            if s.bo {
+                cell_el = cell_el.text_byte_order(true);
+            } else if s.dir == crate::Direction::Rtl {
+                cell_el = cell_el.align(crate::Align::End);
+            }
+            row_box = row_box.child(cell_el);
+        }
+        col().w(192.0).h(18.0).dir(s.dir).child(row_box)
+    }
+
+    for dir in [crate::Direction::Ltr, crate::Direction::Rtl] {
+        for bo in [false, true] {
+            let mut rt_grid = Runtime::new((dir, build_row(bo, false)), grid_view, (240.0, 40.0), Env::new(true, 1.0));
+            rt_grid.frame(0.0);
+
+            let mut rt_el = Runtime::new(
+                ElRef { dir, bo, line_text, style, cells },
+                el_view,
+                (240.0, 40.0),
+                Env::new(true, 1.0),
+            );
+            rt_el.frame(0.0);
+            assert_eq!(
+                placed_full(&rt_grid),
+                placed_full(&rt_el),
+                "GridRow pinned cells must match El composition (dir={dir:?}, byte_order={bo})",
+            );
+        }
+
+        // Calling `.byte_order(true)` before or after `.cell(...)` must render identically.
+        let mut rt_after = Runtime::new((dir, build_row(true, false)), grid_view, (240.0, 40.0), Env::new(true, 1.0));
+        rt_after.frame(0.0);
+        let mut rt_before = Runtime::new((dir, build_row(true, true)), grid_view, (240.0, 40.0), Env::new(true, 1.0));
+        rt_before.frame(0.0);
+        assert_eq!(
+            placed_full(&rt_after),
+            placed_full(&rt_before),
+            ".cell(...).byte_order(true) must match .byte_order(true).cell(...) (dir={dir:?})",
+        );
+    }
+}

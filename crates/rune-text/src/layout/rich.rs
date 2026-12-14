@@ -57,7 +57,8 @@ fn keep_cache(cache: bool) -> Keep {
 }
 
 impl<'a> TextInput<'a> {
-    pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
+    #[doc(hidden)]
+    pub fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
         Self {
             content,
             spans,

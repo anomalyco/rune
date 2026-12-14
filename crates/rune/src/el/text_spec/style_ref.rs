@@ -68,6 +68,22 @@ fn optical_bits_eq(a: OpticalSize, b: OpticalSize) -> bool {
     }
 }
 
+#[inline(always)]
+fn str_eq_fast(a: &'static str, b: &'static str) -> bool {
+    (a.as_ptr() == b.as_ptr() && a.len() == b.len()) || a == b
+}
+
+#[inline(always)]
+fn family_eq_fast(a: Family, b: Family) -> bool {
+    match (a, b) {
+        (Family::Sans, Family::Sans)
+        | (Family::Mono, Family::Mono)
+        | (Family::SystemMono, Family::SystemMono) => true,
+        (Family::Named(x), Family::Named(y)) => str_eq_fast(x, y),
+        _ => false,
+    }
+}
+
 #[inline]
 pub(super) fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
     // Exhaustive destructuring so adding a field to `TextStyle` fails to compile here instead of
@@ -100,9 +116,9 @@ pub(super) fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
         && a_tracking.to_bits() == b_tracking.to_bits()
         && a_italic == b_italic
         && optical_bits_eq(a_optical_size, b_optical_size)
-        && a_family == b_family
-        && a_variations == b_variations
-        && a_features == b_features
+        && family_eq_fast(a_family, b_family)
+        && str_eq_fast(a_variations, b_variations)
+        && str_eq_fast(a_features, b_features)
 }
 
 fn hash_style_bits(s: TextStyle) -> usize {
@@ -164,6 +180,20 @@ impl StyleRef {
             (None, None) => true,
             (Some(x), Some(y)) => Rc::ptr_eq(x, y),
             _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, style: TextStyle) -> bool {
+        style_bits_eq(self.as_box().style, style)
+    }
+
+    #[inline]
+    pub(crate) fn reuse_or_intern(&self, style: TextStyle) -> Self {
+        if style_bits_eq(self.as_box().style, style) {
+            self.clone()
+        } else {
+            Self::from_style(style)
         }
     }
 

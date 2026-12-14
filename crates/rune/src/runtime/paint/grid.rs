@@ -16,7 +16,7 @@
 use std::rc::Rc;
 
 use super::*;
-use crate::el::grid::{DrawnRow, Grid, GridRow, LaidRow};
+use crate::el::grid::{DrawnRow, Grid, GridCell, GridRow, LaidRow};
 
 impl state::PaintState {
     /// Paints node `node`'s grid inside its snapped box `r` (exact `r_exact`, device px edges).
@@ -149,12 +149,11 @@ impl state::PaintState {
 
             // Pinned cells: a `text` each, at its column's left edge and the row's top.
             for (cell, layout) in row.cells.iter().zip(laid.cells.iter()) {
-                let layout: &Rc<parley::Layout<crate::text::Ink>> = layout;
                 let cx = round(px(origin_pt[0] + f32::from(cell.col) * cw)) + shift[0];
                 let cell_flow = crate::el::Flow::of_layout(layout);
                 let w = layout.full_width().ceil();
-                let at = [text_x(&cell.spec, cx, cx + w, w, cell_flow), row_r[1]];
-                self.paint_grid_text(s, text, images, instances, &cell.spec, layout, at, clip, None, fade, o, glyph_count, &mut pages, &mut bounds);
+                let x = if cell_flow == crate::el::Flow::Rtl { (cx + w) - w } else { cx };
+                self.paint_grid_cell(s, text, images, instances, cell, layout, [x, row_r[1]], clip, fade, o, glyph_count, &mut pages, &mut bounds);
             }
 
             // The vector layer over the text, from its box's origin rounded to the device grid.
@@ -217,19 +216,23 @@ impl state::PaintState {
         // As commit lays a text node out: its direction from the element's flow (unless
         // byte-order), and its layout at its box's width when it wraps. Kept owned on `LaidRow`
         // so ephemeral terminal rows never churn `TextSystem`'s shared layout caches.
-        let shape = |text: &mut TextSystem, spec: &crate::el::TextSpec, wrap: Option<f32>| {
-            let dir = crate::el::step_text_dir(spec.dir(), crate::el::TextDirEvent::Flatten(Some(flow)));
-            if spec.dir() == dir && spec.shape().is_none() {
-                return text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(spec));
-            }
-            let mut spec = spec.clone();
-            spec.set_dir(dir);
-            spec.clear_shape();
-            text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(&spec))
-        };
-        let line = shape(text, &row.line, row.line.wrap.then_some(width_pt * s));
+        let dir = crate::el::step_text_dir(row.line.dir(), crate::el::TextDirEvent::Flatten(Some(flow)));
+        let mut line_in = row.line.as_text_input(s, false);
+        line_in.dir = dir;
+        let line = text.layout_grid_spec(&line_in, s, row.line.wrap.then_some(width_pt * s), line_alignment(&row.line));
         let line_epoch = text.text_epoch();
-        let cells: Vec<_> = row.cells.iter().map(|c| shape(text, &c.spec, None)).collect();
+        let cell_dir = if row.byte_order { crate::el::TextDir::ByteOrder } else { crate::el::TextDir::Fixed(flow) };
+        let pretty = crate::text::pretty_wrap();
+        let cells: Vec<_> = row
+            .cells
+            .iter()
+            .map(|c| {
+                let mut input = crate::text::TextInput::plain(c.content.as_str(), &[], c.style());
+                input.dir = cell_dir;
+                input.pretty = pretty;
+                text.layout_grid_spec(&input, s, None, parley::Alignment::Start)
+            })
+            .collect();
         let cached = text.text_epoch() == line_epoch;
         if cached {
             *row.laid.borrow_mut() = Some(LaidRow {
@@ -289,6 +292,67 @@ impl state::PaintState {
         let pad = 2.0 * em * s + 2.0;
         let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
         text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
+        let base = premul(spec.color, o, srgb);
+        let glyph_clip = text_clip.unwrap_or(clip);
+        self.emit_grid_glyphs(text, images, instances, layout, origin, clip, glyph_clip, fade, glyph_count, pages, bounds, |q| {
+            let span_color = (q.ink as usize).checked_sub(1).and_then(|idx| {
+                if let Some(cspans) = color_spans {
+                    cspans.get(idx).map(|sp| sp.color)
+                } else {
+                    spec.spans.get(idx).and_then(|sp| sp.color)
+                }
+            });
+            span_color.map_or(base, |c| premul(c, o, srgb))
+        });
+    }
+
+    /// One pinned cell's glyphs from `origin`: plain styled text with no spans or decorations.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_grid_cell(
+        &mut self,
+        s: f32,
+        text: &mut TextSystem,
+        images: &mut crate::pixels::ImageAtlas,
+        instances: &mut Vec<Instance>,
+        cell: &GridCell,
+        layout: &Rc<parley::Layout<crate::text::Ink>>,
+        origin: [f32; 2],
+        clip: [f32; 4],
+        fade: [f32; 4],
+        o: f32,
+        glyph_count: &mut usize,
+        pages: &mut Option<Vec<(u16, u32)>>,
+        bounds: &mut RowYBounds,
+    ) {
+        let srgb = self.srgb_blend;
+        self.glyph_scratch.clear();
+        text.set_glyph_inks(cell.color, &[]);
+        text.set_glide([0.0; 2]);
+        let style = cell.style();
+        let em = style.size.max(style.line_px());
+        let pad = 2.0 * em * s + 2.0;
+        let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
+        text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
+        let base = premul(cell.color, o, srgb);
+        self.emit_grid_glyphs(text, images, instances, layout, origin, clip, clip, fade, glyph_count, pages, bounds, |_| base);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_grid_glyphs(
+        &self,
+        text: &mut TextSystem,
+        images: &mut crate::pixels::ImageAtlas,
+        instances: &mut Vec<Instance>,
+        layout: &parley::Layout<crate::text::Ink>,
+        origin: [f32; 2],
+        clip: [f32; 4],
+        glyph_clip: [f32; 4],
+        fade: [f32; 4],
+        glyph_count: &mut usize,
+        pages: &mut Option<Vec<(u16, u32)>>,
+        bounds: &mut RowYBounds,
+        mut fill_for: impl FnMut(&crate::text::GlyphQuad) -> [f32; 4],
+    ) {
         if !self.glyph_scratch.is_empty() {
             for l in layout.lines() {
                 let base = l.metrics().baseline;
@@ -296,8 +360,6 @@ impl state::PaintState {
                 bounds.include_rel(base + 1.0);
             }
         }
-        let base = premul(spec.color, o, srgb);
-        let glyph_clip = text_clip.unwrap_or(clip);
         for q in &self.glyph_scratch {
             let [x0, y0] = [q.rect[0], q.rect[1]];
             let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
@@ -311,14 +373,7 @@ impl state::PaintState {
                 continue;
             }
             bounds.include_glyph_y(y0, y1, origin[1]);
-            let span_color = (q.ink as usize).checked_sub(1).and_then(|idx| {
-                if let Some(cspans) = color_spans {
-                    cspans.get(idx).map(|sp| sp.color)
-                } else {
-                    spec.spans.get(idx).and_then(|sp| sp.color)
-                }
-            });
-            let f = span_color.map_or(base, |c| premul(c, o, srgb));
+            let f = fill_for(q);
             instances.extend(glyph_or_image(q, text, images, f, glyph_clip, fade));
             *glyph_count += 1;
             if q.color != 0 || q.outline.is_some() {
