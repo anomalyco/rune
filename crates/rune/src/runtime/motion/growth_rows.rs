@@ -425,7 +425,7 @@ impl RuntimeCore {
                     continue;
                 }
                 let mut cur = self.tree.nodes[i].parent();
-                let mut applied = 0.0f32;
+                let mut applied: Option<f32> = None;
                 let mut carried_dy = if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact_at(i)
                 } else {
@@ -473,8 +473,8 @@ impl RuntimeCore {
                                     self.paint.row_dy_exact[i] += shift64;
                                 }
                             }
-                            if total_shift64.abs() > 1e-4 {
-                                applied = total_shift64 as f32;
+                            if total_shift64.abs() > 1e-4 || carried_dy.abs() > 1e-4 {
+                                applied = Some(total_shift64 as f32);
                             }
                         }
                         break;
@@ -487,8 +487,8 @@ impl RuntimeCore {
                     carried_phase += self.paint.row_phase_pt_at(anc);
                     cur = self.tree.nodes[anc].parent();
                 }
-                if applied != 0.0 {
-                    self.motion.ride_dy.insert(id, applied);
+                if let Some(total) = applied {
+                    self.motion.ride_dy.insert(id, total);
                 } else {
                     self.motion.ride_dy.remove(&id);
                 }
@@ -547,8 +547,8 @@ impl RuntimeCore {
     /// Aggregate causal pinned-growth phase (`pinned_lead + sum(pinned_after)`) across top-most
     /// live in-flow vertical growth stacks at or under `root`, stopping at nested scrollports,
     /// non-growth virtual lists, and exiting subtrees. Vertical containers sum child phases while
-    /// horizontal/parallel containers pick the tallest live in-flow child's phase (breaking ties
-    /// by larger magnitude) so side-by-side stacks never double-count.
+    /// horizontal/parallel containers compare `max(cur_h) - max(prev_h)` across live in-flow
+    /// children so neither overtaking nor side-by-side stacks overcount.
     fn subtree_pinned_after_delta(&self, root: usize) -> f64 {
         fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
             let mut end = idx + 1;
@@ -593,30 +593,30 @@ impl RuntimeCore {
             }
             let vertical = stacks_vertically(&core.commit.layout, node);
             let mut sum = 0.0f64;
-            let mut best_h = -1.0f64;
-            let mut best_phase = 0.0f64;
+            let mut max_cur_h = 0.0f64;
+            let mut max_prev_h = 0.0f64;
             let mut k = idx + 1;
             while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
                 let child = &nodes[k];
                 let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
-                let child_h = if !vertical && in_flow_live {
-                    f64::from((child.target[3] - child.target[1]).max(0.0))
+                let cur_h = if !vertical && in_flow_live {
+                    f64::from(child.local.h.max(0.0))
                 } else {
                     0.0
                 };
                 let (phase, next_k) = visit(core, k, limit);
                 if vertical {
                     sum += phase;
-                } else if in_flow_live
-                    && (child_h > best_h + 1e-4
-                        || ((child_h - best_h).abs() <= 1e-4 && phase.abs() > best_phase.abs()))
-                {
-                    best_h = child_h;
-                    best_phase = phase;
+                } else if in_flow_live {
+                    let prev_h = (cur_h - phase).max(0.0);
+                    max_cur_h = max_cur_h.max(cur_h);
+                    max_prev_h = max_prev_h.max(prev_h);
                 }
                 k = next_k;
             }
-            (if vertical { sum } else { best_phase }, k)
+            let combined = if vertical { sum } else { max_cur_h - max_prev_h };
+            let combined = if combined.abs() <= 1e-9 { 0.0 } else { combined };
+            (combined, k)
         }
         let nodes = &self.tree.nodes;
         if self.motion.stacks.is_empty() || root >= nodes.len() {
