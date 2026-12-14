@@ -135,40 +135,60 @@ pub(super) enum PrerollPullOutcome<T> {
 /// Pulls a preroll sample, automatically downgrading from dmabuf to system-memory caps and
 /// retrying up to [`PREROLL_DOWNGRADE_RETRIES`] times until a replacement frame arrives, EOS or a
 /// fatal error occurs, or renegotiation remains in flight.
+///
+/// Persists `*awaiting_cpu_replacement` across worker iterations:
+/// - Stays `true` if a replacement pull times out (preventing premature ready/seek-clear on
+///   subsequent `AsyncDone` messages while ensuring later iterations keep polling for the frame).
+/// - Fails cleanly with [`PrerollPullOutcome::Error`] if `on_downgrade` (e.g. flushing reseek)
+///   returns `Err`.
+/// - Clears `*awaiting_cpu_replacement` only when a usable replacement frame arrives, EOS ends the
+///   stream, or a fatal error occurs.
 pub(super) fn pull_preroll_with_downgrade<C, S, T>(
     ctx: &mut C,
+    awaiting_cpu_replacement: &mut bool,
     mut pull_next: impl FnMut(&mut C, bool) -> Option<S>,
     mut unpack: impl FnMut(&mut C, S) -> Result<Option<T>, String>,
-    mut on_downgrade: impl FnMut(&mut C),
+    mut on_downgrade: impl FnMut(&mut C) -> Result<(), String>,
     mut check_bus_abort: impl FnMut(&mut C, bool) -> Option<Result<(), String>>,
 ) -> PrerollPullOutcome<T> {
-    let mut downgraded = false;
+    let mut downgrade_triggered = *awaiting_cpu_replacement;
     for attempt in 0..=PREROLL_DOWNGRADE_RETRIES {
-        if let Some(abort) = check_bus_abort(ctx, downgraded) {
+        if let Some(abort) = check_bus_abort(ctx, *awaiting_cpu_replacement) {
+            *awaiting_cpu_replacement = false;
             return match abort {
                 Ok(()) => PrerollPullOutcome::Empty,
                 Err(err) => PrerollPullOutcome::Error(err),
             };
         }
-        let Some(sample) = pull_next(ctx, downgraded) else {
-            return if downgraded {
+        let Some(sample) = pull_next(ctx, *awaiting_cpu_replacement) else {
+            return if *awaiting_cpu_replacement {
                 PrerollPullOutcome::AwaitingRenegotiation
             } else {
                 PrerollPullOutcome::Empty
             };
         };
         match unpack(ctx, sample) {
-            Ok(Some(frame)) => return PrerollPullOutcome::Ready(frame),
+            Ok(Some(frame)) => {
+                *awaiting_cpu_replacement = false;
+                return PrerollPullOutcome::Ready(frame);
+            }
             Ok(None) => {
-                if !downgraded {
-                    downgraded = true;
-                    on_downgrade(ctx);
+                *awaiting_cpu_replacement = true;
+                if !downgrade_triggered {
+                    downgrade_triggered = true;
+                    if let Err(err) = on_downgrade(ctx) {
+                        *awaiting_cpu_replacement = false;
+                        return PrerollPullOutcome::Error(err);
+                    }
                 }
                 if attempt == PREROLL_DOWNGRADE_RETRIES {
                     return PrerollPullOutcome::AwaitingRenegotiation;
                 }
             }
-            Err(err) => return PrerollPullOutcome::Error(err),
+            Err(err) => {
+                *awaiting_cpu_replacement = false;
+                return PrerollPullOutcome::Error(err);
+            }
         }
     }
     PrerollPullOutcome::AwaitingRenegotiation

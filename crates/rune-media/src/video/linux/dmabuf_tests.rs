@@ -598,7 +598,7 @@ fn dmabuf_lifecycle_quarantines_incomplete_gpu_reads_and_downgrades_on_import_er
 }
 
 #[test]
-fn preroll_retries_after_dmabuf_downgrade_and_yields_replacement_frame_before_ready() {
+fn preroll_retries_after_dmabuf_downgrade_persists_pending_state_and_fails_on_reseek_error() {
     use std::collections::VecDeque;
 
     struct FakePreroll {
@@ -608,14 +608,16 @@ fn preroll_retries_after_dmabuf_downgrade_and_yields_replacement_frame_before_re
     }
 
     // 1. First preroll sample triggers dmabuf downgrade, retry pulls the replacement CPU frame
-    //    and yields Ready(replacement) instead of marking ready with no frame.
+    //    and yields Ready(replacement) with awaiting_cpu_replacement cleared.
     let mut state = FakePreroll {
         queue: VecDeque::from([Some("tiled-dmabuf"), Some("cpu-replacement")]),
         downgrades: 0,
         saw_downgraded_pull: false,
     };
+    let mut awaiting = false;
     let res = pull_preroll_with_downgrade(
         &mut state,
+        &mut awaiting,
         |s, downgraded| {
             if downgraded {
                 s.saw_downgraded_pull = true;
@@ -625,46 +627,123 @@ fn preroll_retries_after_dmabuf_downgrade_and_yields_replacement_frame_before_re
         |_s, sample| {
             if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) }
         },
-        |s| s.downgrades += 1,
+        |s| {
+            s.downgrades += 1;
+            Ok(())
+        },
         |_s, _downgraded| None,
     );
     assert_eq!(res, PrerollPullOutcome::Ready("cpu-replacement"));
+    assert!(!awaiting);
     assert_eq!(state.downgrades, 1);
     assert!(state.saw_downgraded_pull);
 
-    // 2. If renegotiation hasn't produced the replacement frame yet, returns AwaitingRenegotiation
-    //    so the worker keeps ready == false / seeking == true instead of landing on a blank frame.
+    // 2. Multi-iteration persistence:
+    //    - Iteration 1: dmabuf downgrade fires, replacement pull times out (None) -> stays
+    //      AwaitingRenegotiation with `awaiting == true`.
+    //    - Iteration 2 (e.g. a follow-up AsyncDone while still waiting): pull still returns None ->
+    //      MUST STILL return AwaitingRenegotiation (NEVER Empty / premature ready!).
+    //    - Iteration 3: replacement system-memory frame arrives -> yields Ready(replacement) and
+    //      clears `awaiting == false` without re-triggering downgrade!
     let mut pending = FakePreroll {
-        queue: VecDeque::from([Some("tiled-dmabuf"), None]),
+        queue: VecDeque::from([Some("tiled-dmabuf"), None, None, Some("cpu-replacement")]),
         downgrades: 0,
         saw_downgraded_pull: false,
     };
-    let res2 = pull_preroll_with_downgrade(
+    let mut awaiting2 = false;
+    let turn1 = pull_preroll_with_downgrade(
         &mut pending,
+        &mut awaiting2,
         |s, _| s.queue.pop_front().flatten(),
-        |_s, sample| {
-            if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) }
+        |_s, sample| if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) },
+        |s| {
+            s.downgrades += 1;
+            Ok(())
         },
-        |s| s.downgrades += 1,
         |_s, _downgraded| None,
     );
-    assert_eq!(res2, PrerollPullOutcome::AwaitingRenegotiation);
+    assert_eq!(turn1, PrerollPullOutcome::AwaitingRenegotiation);
+    assert!(awaiting2, "awaiting_cpu_replacement must persist after timeout");
     assert_eq!(pending.downgrades, 1);
 
-    // 3. Fatal bus error during renegotiation retry aborts cleanly.
+    let turn2 = pull_preroll_with_downgrade(
+        &mut pending,
+        &mut awaiting2,
+        |s, _| s.queue.pop_front().flatten(),
+        |_s, sample| if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) },
+        |s| {
+            s.downgrades += 1;
+            Ok(())
+        },
+        |_s, _downgraded| None,
+    );
+    assert_eq!(turn2, PrerollPullOutcome::AwaitingRenegotiation);
+    assert!(awaiting2, "subsequent empty poll/AsyncDone must not mark ready prematurely");
+    assert_eq!(pending.downgrades, 1);
+
+    let turn3 = pull_preroll_with_downgrade(
+        &mut pending,
+        &mut awaiting2,
+        |s, _| s.queue.pop_front().flatten(),
+        |_s, sample| if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) },
+        |s| {
+            s.downgrades += 1;
+            Ok(())
+        },
+        |_s, _downgraded| None,
+    );
+    assert_eq!(turn3, PrerollPullOutcome::Ready("cpu-replacement"));
+    assert!(!awaiting2, "awaiting_cpu_replacement must clear once replacement lands");
+    assert_eq!(pending.downgrades, 1);
+
+    // 3. Failed reseek during downgrade fails playback cleanly rather than hanging or marking
+    //    ready with a blank frame.
+    let mut reseek_fail = FakePreroll {
+        queue: VecDeque::from([Some("tiled-dmabuf"), Some("never-pulled")]),
+        downgrades: 0,
+        saw_downgraded_pull: false,
+    };
+    let mut awaiting3 = false;
+    let res_reseek = pull_preroll_with_downgrade(
+        &mut reseek_fail,
+        &mut awaiting3,
+        |s, _| s.queue.pop_front().flatten(),
+        |_s, _| Ok::<Option<&'static str>, String>(None),
+        |s| {
+            s.downgrades += 1;
+            Err("GStreamer failed to renegotiate system-memory video frame".into())
+        },
+        |_s, _downgraded| None,
+    );
+    assert_eq!(
+        res_reseek,
+        PrerollPullOutcome::Error(
+            "GStreamer failed to renegotiate system-memory video frame".into()
+        )
+    );
+    assert!(!awaiting3);
+    assert_eq!(reseek_fail.downgrades, 1);
+
+    // 4. Fatal bus error during renegotiation retry aborts cleanly.
     let mut failing = FakePreroll {
         queue: VecDeque::from([Some("tiled-dmabuf"), Some("never-read")]),
         downgrades: 0,
         saw_downgraded_pull: false,
     };
-    let res3 = pull_preroll_with_downgrade(
+    let mut awaiting4 = false;
+    let res_bus = pull_preroll_with_downgrade(
         &mut failing,
+        &mut awaiting4,
         |s, _| s.queue.pop_front().flatten(),
         |_s, _| Ok::<Option<&'static str>, String>(None),
-        |s| s.downgrades += 1,
+        |s| {
+            s.downgrades += 1;
+            Ok(())
+        },
         |_s, downgraded| downgraded.then(|| Err("pipeline renegotiation failed".into())),
     );
-    assert_eq!(res3, PrerollPullOutcome::Error("pipeline renegotiation failed".into()));
+    assert_eq!(res_bus, PrerollPullOutcome::Error("pipeline renegotiation failed".into()));
+    assert!(!awaiting4);
     assert_eq!(failing.downgrades, 1);
 }
 

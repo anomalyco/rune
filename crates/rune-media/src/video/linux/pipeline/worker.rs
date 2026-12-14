@@ -68,6 +68,7 @@ struct WorkerRun {
     stream_has_audio: Option<bool>,
     video_caps: Option<NegotiatedCaps>,
     dmabuf_disabled: bool,
+    awaiting_cpu_replacement: bool,
     fatal: bool,
 }
 
@@ -154,6 +155,7 @@ impl WorkerRun {
                     s.error = Some(msg);
                     s.seeking = false;
                 }
+                self.awaiting_cpu_replacement = false;
                 self.fatal = true;
                 wake_owner(weak, self.kind);
             }
@@ -169,6 +171,7 @@ impl WorkerRun {
                     }
                     s.position_at = None;
                 }
+                self.awaiting_cpu_replacement = false;
                 self.seeking = false;
                 self.eos = true;
                 wake_owner(weak, self.kind);
@@ -189,7 +192,6 @@ impl WorkerRun {
                 }
             }
             BusEvent::AsyncDone => {
-                let now = rune_core::time::now();
                 self.has_audio = pipe.detect_has_audio(self.kind, self.stream_has_audio);
                 if self.prerolling_unpark {
                     self.prerolling_unpark = false;
@@ -208,123 +210,126 @@ impl WorkerRun {
                         return;
                     }
                 }
-                let mut preroll_frame = None;
-                if self.kind == Kind::Video {
-                    let reneg_pos_ns = pipe
-                        .playbin
-                        .query_position_ns()
-                        .unwrap_or_else(|| secs_to_gst_ns(self.parked_position));
-                    struct PrerollCtx<'a> {
-                        run: &'a mut WorkerRun,
-                        pipe: &'a mut GstPipeline,
-                        reneg_pos_ns: i64,
-                    }
-                    let outcome = {
-                        let mut pctx = PrerollCtx { run: self, pipe, reneg_pos_ns };
-                        pull_preroll_with_downgrade(
-                        &mut pctx,
-                        |c, downgraded| {
-                            let timeout = if downgraded { POLL_NS } else { 0 };
-                            c.pipe.appsink.as_ref().and_then(|s| s.appsink_try_pull_preroll(timeout))
-                        },
-                        |c, sample| {
-                            match sample.unpack_frame(&c.pipe.import_formats, &c.pipe.dmabuf_lifecycle)? {
-                                SampleUnpack::Frame { frame, caps, pts } => {
-                                    Ok(Some((frame, caps, pts)))
-                                }
-                                SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
-                            }
-                        },
-                        |c| {
-                            c.pipe.downgrade_dmabuf();
-                            c.run.dmabuf_disabled = true;
-                            if !c.run.applied_playing {
-                                let _reseek = c.pipe.playbin.seek(
-                                    f64::from(c.run.applied_rate),
-                                    c.reneg_pos_ns,
-                                    true,
-                                );
-                            }
-                        },
-                        |c, downgraded| {
-                            if !downgraded {
-                                return None;
-                            }
-                            while let Some(bus_ev) = c.pipe.bus.pop() {
-                                match bus_ev {
-                                    BusEvent::Error(err) => return Some(Err(err)),
-                                    BusEvent::Eos => return Some(Ok(())),
-                                    _ => {}
-                                }
-                            }
-                            None
-                        },
-                    )
-                    };
-                    match outcome {
-                        PrerollPullOutcome::Ready((frame, caps, pts)) => {
-                            self.video_caps = Some(caps);
-                            let p = pts.unwrap_or_else(|| {
-                                pipe.playbin
-                                    .query_position_ns()
-                                    .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
-                            });
-                            preroll_frame = Some((frame, sanitize_time(p)));
-                        }
-                        PrerollPullOutcome::AwaitingRenegotiation => {
-                            // Do NOT mark ready or clear seeking until the renegotiated
-                            // system-memory replacement frame arrives.
-                            return;
-                        }
-                        PrerollPullOutcome::Empty => {}
-                        PrerollPullOutcome::Error(err) => {
-                            lock(&ch.state).error = Some(err);
-                            self.fatal = true;
-                            wake_owner(weak, self.kind);
-                            return;
-                        }
-                    }
-                }
-                self.ready = true;
-                self.seeking = false;
-                if !self.applied_playing {
-                    self.paused_since = Some(now);
-                }
-                let meta = self.build_meta(pipe);
-                let pos_ns = pipe.playbin.query_position_ns();
-                {
-                    let mut s = lock(&ch.state);
-                    let was_ready = s.ready;
-                    s.ready = true;
-                    s.parked = false;
-                    s.meta = Some(meta);
-                    s.seeking = false;
-                    if !was_ready {
-                        s.last_pulled_at = now;
-                    }
-                    if let Some((frame, pts)) = preroll_frame {
-                        s.latest_frame = Some((frame, pts));
-                        s.position = pts;
-                        self.parked_position = pts;
-                        if self.kind == Kind::Video && s.hold_first_frame {
-                            s.first_frame_held_since = Some(now);
-                            s.position_at = None;
-                        } else {
-                            s.position_at = Some(now);
-                        }
-                    } else if let Some(ns) = pos_ns {
-                        let pos = sanitize_time((ns as f64) / (GST_SECOND as f64));
-                        s.position = pos;
-                        self.parked_position = pos;
-                        if !(s.hold_first_frame && s.first_frame_held_since.is_some()) {
-                            s.position_at = Some(now);
-                        }
-                    }
-                }
-                wake_owner(weak, self.kind);
+                self.try_finish_preroll(pipe, ch, weak);
             }
             BusEvent::Other => {}
         }
+    }
+
+    fn downgrade_and_reseek(&mut self, pipe: &mut GstPipeline, pos_ns: i64) -> Result<(), String> {
+        pipe.downgrade_dmabuf();
+        self.dmabuf_disabled = true;
+        if !self.applied_playing
+            && !pipe.playbin.seek(f64::from(self.applied_rate), pos_ns, true)
+        {
+            return Err("GStreamer failed to renegotiate system-memory video frame".into());
+        }
+        Ok(())
+    }
+
+    fn try_finish_preroll(
+        &mut self,
+        pipe: &mut GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        let now = rune_core::time::now();
+        let mut preroll_frame = None;
+        if self.kind == Kind::Video {
+            let reneg_pos_ns = pipe
+                .playbin
+                .query_position_ns()
+                .unwrap_or_else(|| secs_to_gst_ns(self.parked_position));
+            let mut awaiting = self.awaiting_cpu_replacement;
+            let outcome = {
+                let mut pctx = (&mut *self, &mut *pipe, reneg_pos_ns);
+                pull_preroll_with_downgrade(
+                    &mut pctx,
+                    &mut awaiting,
+                    |c, downgraded| {
+                        let t = if downgraded { POLL_NS } else { 0 };
+                        c.1.appsink.as_ref().and_then(|s| s.appsink_try_pull_preroll(t))
+                    },
+                    |c, sample| {
+                        match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle)? {
+                            SampleUnpack::Frame { frame, caps, pts } => Ok(Some((frame, caps, pts))),
+                            SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
+                        }
+                    },
+                    |c| c.0.downgrade_and_reseek(c.1, c.2),
+                    |c, downgraded| {
+                        if !downgraded {
+                            return None;
+                        }
+                        while let Some(ev) = c.1.bus.pop() {
+                            match ev {
+                                BusEvent::Error(err) => return Some(Err(err)),
+                                BusEvent::Eos => { c.0.eos = true; return Some(Ok(())); }
+                                _ => {}
+                            }
+                        }
+                        None
+                    },
+                )
+            };
+            self.awaiting_cpu_replacement = awaiting;
+            match outcome {
+                PrerollPullOutcome::Ready((frame, caps, pts)) => {
+                    self.video_caps = Some(caps);
+                    let p = pts.unwrap_or_else(|| {
+                        pipe.playbin
+                            .query_position_ns()
+                            .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
+                    });
+                    preroll_frame = Some((frame, sanitize_time(p)));
+                }
+                PrerollPullOutcome::AwaitingRenegotiation => return,
+                PrerollPullOutcome::Empty => {}
+                PrerollPullOutcome::Error(err) => {
+                    lock(&ch.state).error = Some(err);
+                    self.fatal = true;
+                    wake_owner(weak, self.kind);
+                    return;
+                }
+            }
+        }
+        self.ready = true;
+        self.seeking = false;
+        if !self.applied_playing {
+            self.paused_since = Some(now);
+        }
+        let meta = self.build_meta(pipe);
+        let pos_ns = pipe.playbin.query_position_ns();
+        {
+            let mut s = lock(&ch.state);
+            let was_ready = s.ready;
+            s.ready = true;
+            s.parked = false;
+            s.meta = Some(meta);
+            s.seeking = false;
+            if !was_ready {
+                s.last_pulled_at = now;
+            }
+            if let Some((frame, pts)) = preroll_frame {
+                s.latest_frame = Some((frame, pts));
+                s.position = pts;
+                self.parked_position = pts;
+                if self.kind == Kind::Video && s.hold_first_frame {
+                    s.first_frame_held_since = Some(now);
+                    s.position_at = None;
+                } else {
+                    s.position_at = Some(now);
+                }
+            } else if let Some(ns) = pos_ns {
+                let pos = sanitize_time((ns as f64) / (GST_SECOND as f64));
+                s.position = pos;
+                self.parked_position = pos;
+                if !(s.hold_first_frame && s.first_frame_held_since.is_some()) {
+                    s.position_at = Some(now);
+                }
+            }
+        }
+        wake_owner(weak, self.kind);
     }
 }
 
@@ -367,6 +372,7 @@ pub(super) fn run_worker(
         stream_has_audio: None,
         video_caps: None,
         dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
+        awaiting_cpu_replacement: false,
         fatal: false,
     };
 
@@ -396,7 +402,8 @@ pub(super) fn run_worker(
             hold_state,
         ) = {
             let mut s = lock(&ch.state);
-            let seek = if run.ready && !run.prerolling_unpark { s.pending_seek.take() } else { None };
+            let can_seek = run.ready && !run.prerolling_unpark && !run.awaiting_cpu_replacement;
+            let seek = if can_seek { s.pending_seek.take() } else { None };
             let hold = if kind == Kind::Video {
                 check_first_frame_hold(
                     s.hold_first_frame,
@@ -428,10 +435,18 @@ pub(super) fn run_worker(
             return;
         }
 
-        if !run.ready || run.prerolling_unpark {
+        if !run.ready || run.prerolling_unpark || run.awaiting_cpu_replacement {
             if let Some(p) = pipe.as_mut() {
                 run.sync_audio_props(p, want_muted, want_volume);
-                if let Some(ev) = p.bus.timed_pop(POLL_NS) {
+                if run.awaiting_cpu_replacement {
+                    run.try_finish_preroll(p, &ch, &weak);
+                    if run.fatal {
+                        return;
+                    }
+                }
+                if (!run.ready || run.prerolling_unpark || run.awaiting_cpu_replacement)
+                    && let Some(ev) = p.bus.timed_pop(POLL_NS)
+                {
                     run.handle_bus_event(ev, p, &ch, &weak);
                     if run.fatal {
                         return;
@@ -567,6 +582,7 @@ pub(super) fn run_worker(
                 }
                 run.applied_playing = false;
                 run.seeking = false;
+                run.awaiting_cpu_replacement = false;
                 {
                     let mut s = lock(&ch.state);
                     s.parked = true;
@@ -739,15 +755,17 @@ pub(super) fn run_worker(
                         }
                     }
                     Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
-                        p.downgrade_dmabuf();
-                        run.dmabuf_disabled = true;
+                        let pos_ns = p
+                            .playbin
+                            .query_position_ns()
+                            .unwrap_or_else(|| secs_to_gst_ns(run.parked_position));
+                        if let Err(err) = run.downgrade_and_reseek(p, pos_ns) {
+                            lock(&ch.state).error = Some(err);
+                            wake_owner(&weak, kind);
+                            return;
+                        }
                         if !run.applied_playing && run.seeking {
-                            let pos_ns = p
-                                .playbin
-                                .query_position_ns()
-                                .unwrap_or_else(|| secs_to_gst_ns(run.parked_position));
-                            let _reseek =
-                                p.playbin.seek(f64::from(run.applied_rate), pos_ns, true);
+                            run.awaiting_cpu_replacement = true;
                         }
                     }
                     Err(err) => {
