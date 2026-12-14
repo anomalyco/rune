@@ -13,7 +13,9 @@ use crate::app::Shared;
 use crate::runtime::{Env, SharedState};
 use crate::window::geometry::WindowHooks;
 use crate::window::host::app::TypedWindowApp;
-use crate::window::startup::{admit_open_spec, collect_startup_errors, drain_host_shared_windows};
+use crate::window::startup::{
+    admit_open_spec, collect_startup_errors, drain_host_shared_windows, reject_pending_opens,
+};
 use crate::window::{AnyHost, WakeEvent, WindowHandle};
 use crate::{App, AppSpec, Cx, El, SharedWindowSpec, Tx, WindowSpec, el};
 
@@ -71,6 +73,16 @@ struct MockKeyedHost {
     shown: bool,
     finished: bool,
     startup_error: Option<String>,
+    pending_shared: Vec<crate::AnyWindowSpec>,
+}
+
+impl MockKeyedHost {
+    fn new(key: &'static str, keeps_loop: bool, shown: bool, finished: bool, startup_error: Option<String>) -> Self {
+        Self { key, keeps_loop, shown, finished, startup_error, pending_shared: Vec::new() }
+    }
+    fn with_pending(key: &'static str, keeps_loop: bool, finished: bool, pending_shared: Vec<crate::AnyWindowSpec>) -> Self {
+        Self { key, keeps_loop, shown: false, finished, startup_error: None, pending_shared }
+    }
 }
 
 impl AnyHost for MockKeyedHost {
@@ -80,6 +92,10 @@ impl AnyHost for MockKeyedHost {
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
     fn key(&self) -> Option<&str> { Some(self.key) }
+    fn has_pending_shared_windows(&self) -> bool { !self.pending_shared.is_empty() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        std::mem::take(&mut self.pending_shared)
+    }
     fn wake_deadline(&self) -> Option<crate::time::Instant> { None }
     fn terminate(&mut self) {}
     fn quit_hook(&mut self) {}
@@ -472,20 +488,8 @@ fn healthy_open_keeps_failure_none_and_does_not_fire_failure_hooks() {
 fn windowless_app_keeps_running_when_dynamic_window_fails_and_key_is_freed_for_retry() {
     let _drain = crate::windows::take_opened();
     let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
-        Some(Box::new(MockKeyedHost {
-            key: "main",
-            keeps_loop: true,
-            shown: false, // windowless primary host never showed a window
-            finished: false,
-            startup_error: None,
-        })),
-        Some(Box::new(MockKeyedHost {
-            key: "tool",
-            keeps_loop: true,
-            shown: false,
-            finished: false, // live right now
-            startup_error: None,
-        })),
+        Some(Box::new(MockKeyedHost::new("main", true, false, false, None))),
+        Some(Box::new(MockKeyedHost::new("tool", true, false, false, None))),
     ];
 
     // While "tool" is live, duplicate key is rejected and its returned handles are closed.
@@ -519,13 +523,9 @@ fn windowless_app_keeps_running_when_dynamic_window_fails_and_key_is_freed_for_r
     assert_eq!(empty_handle.failure().as_deref(), Some("empty window key"));
 
     // Simulate failed first create finishing "tool" while windowless "main" stays alive.
-    hosts[1] = Some(Box::new(MockKeyedHost {
-        key: "tool",
-        keeps_loop: true,
-        shown: false,
-        finished: true,
-        startup_error: Some("could not create the window tool: no surface".into()),
-    }));
+    hosts[1] = Some(Box::new(MockKeyedHost::new(
+        "tool", true, false, true, Some("could not create the window tool: no surface".into()),
+    )));
 
     let mut any_shown = false;
     let mut startup_error = None;
@@ -579,40 +579,6 @@ fn pending_shared_windows_close_when_parent_shared_closes() {
     shared.close_host();
     assert!(pending.is_closed());
     assert_eq!(pending.failure().as_deref(), Some("parent window is closed"));
-}
-
-struct MockPendingSharedHost {
-    key: &'static str,
-    keeps_loop: bool,
-    finished: bool,
-    pending_shared: Vec<crate::AnyWindowSpec>,
-}
-
-impl AnyHost for MockPendingSharedHost {
-    fn owns(&self, _: winit::window::WindowId) -> bool { false }
-    fn finished(&self) -> bool { self.finished }
-    fn has_shown(&self) -> bool { false }
-    fn take_startup_error(&mut self) -> Option<String> { None }
-    fn keeps_loop(&self) -> bool { self.keeps_loop }
-    fn key(&self) -> Option<&str> { Some(self.key) }
-    fn has_pending_shared_windows(&self) -> bool { !self.pending_shared.is_empty() }
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        std::mem::take(&mut self.pending_shared)
-    }
-    fn wake_deadline(&self) -> Option<crate::time::Instant> { None }
-    fn terminate(&mut self) {}
-    fn quit_hook(&mut self) {}
-    fn vanish(&mut self) {}
-    fn cancel_menus(&mut self) {}
-    fn reopen_hook(&mut self, _: &winit::event_loop::ActiveEventLoop, _: bool) -> bool { false }
-    fn apply_pending(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
-    fn reopen(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
-    fn new_events(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::event::StartCause) {}
-    fn about_to_wait(&mut self, _: &winit::event_loop::ActiveEventLoop) -> bool { false }
-    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
-    fn user_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: WakeEvent) {}
-    fn window_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::window::WindowId, _: winit::event::WindowEvent) {}
-    fn turn_ends(&mut self, _: &winit::event_loop::ActiveEventLoop, _: crate::time::Instant) {}
 }
 
 #[test]
@@ -695,20 +661,8 @@ fn shared_window_external_destroy_marks_closed_runs_on_close_once_flushes_clipbo
 
     // Same key "console" is immediately admitted once the destroyed host finished.
     let hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
-        Some(Box::new(MockKeyedHost {
-            key: "main",
-            keeps_loop: true,
-            shown: true,
-            finished: false,
-            startup_error: None,
-        })),
-        Some(Box::new(MockKeyedHost {
-            key: "console",
-            keeps_loop: false,
-            shown: true,
-            finished: true,
-            startup_error: None,
-        })),
+        Some(Box::new(MockKeyedHost::new("main", true, true, false, None))),
+        Some(Box::new(MockKeyedHost::new("console", false, true, true, None))),
     ];
     let reopen_handle = WindowHandle::new("console");
     let reopen_spec = crate::AnyWindowSpec::shared_secondary(
@@ -901,18 +855,8 @@ fn drain_host_shared_windows_drains_finished_host_while_primary_lives_and_reject
         reopen_handle.clone(),
     );
     let mut live_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
-        Some(Box::new(MockPendingSharedHost {
-            key: "main",
-            keeps_loop: true,
-            finished: false,
-            pending_shared: Vec::new(),
-        })),
-        Some(Box::new(MockPendingSharedHost {
-            key: "console",
-            keeps_loop: false,
-            finished: true,
-            pending_shared: vec![reopen_spec],
-        })),
+        Some(Box::new(MockKeyedHost::with_pending("main", true, false, Vec::new()))),
+        Some(Box::new(MockKeyedHost::with_pending("console", false, true, vec![reopen_spec]))),
     ];
     let drained = drain_host_shared_windows(&mut live_hosts, false);
     assert_eq!(drained.len(), 1);
@@ -928,18 +872,8 @@ fn drain_host_shared_windows_drains_finished_host_while_primary_lives_and_reject
         orphan_handle.clone(),
     );
     let mut dead_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
-        Some(Box::new(MockPendingSharedHost {
-            key: "main",
-            keeps_loop: true,
-            finished: true,
-            pending_shared: Vec::new(),
-        })),
-        Some(Box::new(MockPendingSharedHost {
-            key: "console",
-            keeps_loop: false,
-            finished: true,
-            pending_shared: vec![orphan_spec],
-        })),
+        Some(Box::new(MockKeyedHost::with_pending("main", true, true, Vec::new()))),
+        Some(Box::new(MockKeyedHost::with_pending("console", false, true, vec![orphan_spec]))),
     ];
     assert!(drain_host_shared_windows(&mut dead_hosts, false).is_empty());
     assert!(orphan_handle.is_closed());
@@ -953,22 +887,84 @@ fn drain_host_shared_windows_drains_finished_host_while_primary_lives_and_reject
         quitting_handle.clone(),
     );
     let mut quitting_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
-        Some(Box::new(MockPendingSharedHost {
-            key: "main",
-            keeps_loop: true,
-            finished: false,
-            pending_shared: Vec::new(),
-        })),
-        Some(Box::new(MockPendingSharedHost {
-            key: "console",
-            keeps_loop: false,
-            finished: true,
-            pending_shared: vec![quitting_spec],
-        })),
+        Some(Box::new(MockKeyedHost::with_pending("main", true, false, Vec::new()))),
+        Some(Box::new(MockKeyedHost::with_pending("console", false, true, vec![quitting_spec]))),
     ];
     assert!(drain_host_shared_windows(&mut quitting_hosts, true).is_empty());
     assert!(quitting_handle.is_closed());
     assert_eq!(quitting_handle.failure().as_deref(), Some("parent window is closed"));
+}
+
+#[test]
+fn on_close_queuing_open_shared_window_and_quit_rejects_pending_opens_without_leaking_unbound() {
+    let _drain = crate::windows::take_opened();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("console");
+    let primary_rt = crate::runtime::Runtime::new(
+        ProbeState { events: Arc::clone(&events), handle: handle.clone(), tag: "console" },
+        empty_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    let shared_state = SharedState::empty();
+    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+        Box::new(primary_rt),
+        Rc::clone(&shared_state),
+        Arc::new(|| {}),
+        crate::runtime::SharedWindowDefaults::default(),
+    );
+
+    fn on_close_reopen_and_quit(s: &mut ProbeState, tx: &mut Tx) {
+        s.handle = tx.open_shared_window(SharedWindowSpec::new("console", "Console", (220.0, 140.0), empty_view));
+        tx.quit();
+    }
+
+    let secondary_spec = SharedWindowSpec::new("console", "Console", (220.0, 140.0), empty_view)
+        .on_close(on_close_reopen_and_quit);
+    let mut typed = TypedWindowApp::from_shared_spec(secondary_spec, Rc::clone(&shared_state), Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    life.show();
+    let mut closed_for_quit_cleanup = false;
+    let mut popup = crate::popup_menu::Presenter::new(Arc::new(|| {}));
+    let mut file_dialog = crate::file_dialog::Presenter::new(Arc::new(|| {}));
+    let mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&mem);
+
+    let outcome = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: false,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(outcome, DestroyedOutcome::Finished { quit_after: Some(crate::quit::After::Exit) });
+    assert!(typed.has_pending_shared_windows());
+
+    let reopen_handle = primary_host.with_state_ref(|s| s.handle.clone());
+    assert!(!reopen_handle.is_closed(), "handle waits for turn cleanup until rejected");
+    let pending_specs = typed.take_pending_shared_windows();
+    assert_eq!(pending_specs.len(), 1);
+
+    let opened_handle = crate::open_window(WindowSpec::new("extra", AppSpec::new("Extra", (120.0, 80.0), || (), |_, _| el())));
+    let opened_specs = crate::windows::take_opened();
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockKeyedHost::with_pending("main", true, false, Vec::new()))),
+        Some(Box::new(MockKeyedHost::with_pending("console", false, true, pending_specs))),
+    ];
+
+    // Simulate cleanup.rs rejecting pending opens while event_loop.exiting() or quit_cleanup.is_active().
+    reject_pending_opens(&mut hosts, opened_specs);
+    assert!(reopen_handle.is_closed(), "shared handle queued alongside Tx::quit must not leak unbound");
+    assert_eq!(reopen_handle.failure().as_deref(), Some("parent window is closed"));
+    assert!(opened_handle.is_closed(), "open_window handle queued while exiting must close cleanly");
+    assert_eq!(opened_handle.failure().as_deref(), Some("parent window is closed"));
 }
 
 #[test]

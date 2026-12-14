@@ -205,6 +205,8 @@ impl Host {
                 let native = &mut w.native;
                 native.materials.teardown(native.mode.handover_mut());
             }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            w.native.native_views.detach_destroyed();
             #[cfg(target_os = "windows")]
             {
                 w.shutdown_cpu_presenter();
@@ -228,7 +230,7 @@ impl Host {
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         {
-            self.menus.detach_window();
+            self.menus.detach_destroyed();
             self.app.rt_mut().set_has_native_menubar(false);
         }
         self.clear_native_handle();

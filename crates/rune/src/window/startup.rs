@@ -58,6 +58,20 @@ pub(super) fn drain_host_shared_windows(
     Vec::new()
 }
 
+/// Drains and rejects pending host `pending_shared_windows` and `open_window` specs with
+/// `"parent window is closed"` when the event loop is exiting or quit cleanup is active so no
+/// returned `WindowHandle` leaks unbound.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reject_pending_opens(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    opened: Vec<AnyWindowSpec>,
+) {
+    let _ = drain_host_shared_windows(hosts, true);
+    for spec in crate::windows::flatten(opened) {
+        spec.reject("parent window is closed".into());
+    }
+}
+
 /// Collects startup creation errors from finished hosts and returns whether any loop-keeping host
 /// remains alive. When another loop-keeping host stays alive or one has already created a window,
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
@@ -241,6 +255,14 @@ impl Windows {
     pub(super) fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
         f(self);
     }
+    /// Drains and rejects any queued window/shared-window opens while exiting or running quit
+    /// cleanup so handles returned during teardown (such as `on_close` calling both
+    /// `Tx::open_shared_window` and `Tx::quit`) close immediately instead of leaking unbound.
+    pub(super) fn reject_requested_opens(&mut self) {
+        if self.factory.is_some() { return; }
+        reject_pending_opens(&mut self.hosts, crate::windows::take_opened());
+    }
+
     /// Starts the windows `crate::open_window` asked for this turn, in fresh slots, each like
     /// a window the factory returned but without `--scene` or `--size`, which describe the
     /// launch's windows.

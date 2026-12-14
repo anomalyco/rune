@@ -230,6 +230,17 @@ impl MenuGuard {
         self.placed = Placed::Fresh;
     }
 
+    /// Detaches any active per-window native menu bar for an already-destroyed native window,
+    /// skipping dead-XID X11 property deletes while still cleaning up D-Bus and local state.
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    pub(crate) fn detach_destroyed(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        if let Some(linux) = self.linux.as_mut() {
+            linux.mark_window_destroyed();
+        }
+        self.detach_window();
+    }
+
     /// Whether an OS native menu bar is currently attached or exported and visible for this window.
     ///
     /// - **macOS**: `true` for live (non-headless) windows, where AppKit owns the screen-top menu
