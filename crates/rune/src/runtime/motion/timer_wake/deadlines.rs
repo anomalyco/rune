@@ -144,6 +144,11 @@ impl FrameState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn virtual_wall_now(&self, clock: f64) -> Option<crate::time::SystemTime> {
+        self.wall_wakes.virtual_now(clock)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set_virtual_wall_time(
         &mut self,
         at: crate::time::SystemTime,
