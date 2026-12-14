@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, mem, ptr};
 
 use crate::utils::Lazy;
-use windows_sys::core::{HRESULT, PCWSTR};
-use windows_sys::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, POINT, RECT};
+use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, HMONITOR};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -198,8 +198,9 @@ pub(super) fn get_function_impl(library: &str, function: &str) -> Option<*const 
 
     // Library names we will use are ASCII so we can use the A version to avoid string conversion.
     // Rune: load Windows system DLLs from System32 only, not the app directory or CWD.
-    let module = unsafe { LoadLibraryExA(library.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if module == 0 {
+    let module =
+        unsafe { LoadLibraryExA(library.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
         return None;
     }
 
