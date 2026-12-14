@@ -166,22 +166,19 @@ impl RuntimeCore {
         rect[2] > 0.0 && rect[3] > 0.0 && rect[0] + rect[2] > clip[0] && rect[0] < clip[2] && rect[1] + rect[3] > clip[1] && rect[1] < clip[3]
     }
 
-    pub(in crate::runtime::paint) fn resolve_caret_paint(&mut self, i: usize, color: Color, clip: [f32; 4], caret: Option<[f32; 4]>) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
-        if caret.is_none() && self.paint.extra_carets_scratch.is_empty() { return None; }
-        let any_in_clip = caret.is_some_and(|r| Self::caret_rect_in_clip(r, clip))
-            || self.paint.extra_carets_scratch.iter().copied().any(|r| Self::caret_rect_in_clip(r, clip));
-        if !any_in_clip { self.paint.extra_carets_scratch.clear(); return None; }
+    pub(in crate::runtime::paint) fn resolve_caret_paint_in_clip(
+        &mut self,
+        i: usize,
+        color: Color,
+    ) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
         if self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some() {
-            let Some(inp) = &self.tree.nodes[i].input else {
-                self.paint.extra_carets_scratch.clear();
-                return None;
-            };
+            let inp = self.tree.nodes[i].input.as_ref()?;
             let c = if inp.caret_inked { inp.caret } else { color };
             return Some((c, 1.0, inp.caret_style));
         }
         let (c, target, allow_blink, style) = {
             let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text() else { self.paint.extra_carets_scratch.clear(); return None; };
+            let spec = n.text()?;
             match &n.input {
                 Some(inp) => (
                     if inp.caret_inked { inp.caret } else { color },
@@ -202,6 +199,16 @@ impl RuntimeCore {
         };
         let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
         Some((c, blink_alpha, style))
+    }
+
+    pub(in crate::runtime::paint) fn resolve_caret_paint(&mut self, i: usize, color: Color, clip: [f32; 4], caret: Option<[f32; 4]>) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
+        if caret.is_none() && self.paint.extra_carets_scratch.is_empty() { return None; }
+        let any_in_clip = caret.is_some_and(|r| Self::caret_rect_in_clip(r, clip))
+            || self.paint.extra_carets_scratch.iter().copied().any(|r| Self::caret_rect_in_clip(r, clip));
+        if !any_in_clip { self.paint.extra_carets_scratch.clear(); return None; }
+        let res = self.resolve_caret_paint_in_clip(i, color);
+        if res.is_none() { self.paint.extra_carets_scratch.clear(); }
+        res
     }
 
     pub(in crate::runtime) fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf) {

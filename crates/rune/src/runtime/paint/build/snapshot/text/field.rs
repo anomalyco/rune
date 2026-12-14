@@ -6,6 +6,41 @@ use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
 
+/// Snapshot-local caret geometry plus logical text-cell anchor metadata.
+#[derive(Clone, Copy)]
+pub(super) struct SnapshotCaret {
+    pub(super) rect: [f32; 4],
+    pub(super) line_index: Option<usize>,
+    pub(super) byte_offset: Option<usize>,
+    pub(super) anchor_x: Option<f32>,
+}
+
+/// Snapshot-local primary/browse and secondary carets collected for one text node (zero growth on
+/// live GPU `PaintState::extra_carets_scratch`).
+#[derive(Default)]
+pub(super) struct SnapshotCarets {
+    pub(super) primary: Option<SnapshotCaret>,
+    pub(super) secondary: Vec<SnapshotCaret>,
+}
+
+#[inline]
+fn flow_snapshot_caret(
+    flow: crate::text::TextFlow<'_>,
+    rect: [f32; 4],
+    drawn_byte: usize,
+    affinity: parley::Affinity,
+    origin_x: f32,
+    tk: f32,
+    inv_s: f32,
+) -> SnapshotCaret {
+    SnapshotCaret {
+        rect,
+        line_index: Some(flow.visual_line(drawn_byte, affinity).0),
+        byte_offset: Some(drawn_byte),
+        anchor_x: Some((origin_x + flow.caret(drawn_byte, affinity, 0.0).x0 as f32 * tk) * inv_s),
+    }
+}
+
 /// Trims `rect_pt`'s vertical extent against recent same-scope `PaintCommand::Fill` selection or
 /// highlight rects with matching `role` and `color` on a different visual line (mirroring
 /// `selectable::clamp_vertical_overlap` for `Runtime::frame_snapshot`).
@@ -147,7 +182,7 @@ impl RuntimeCore {
         read_only: bool,
         window_focused: bool,
         masked: Option<&super::redacted::MaskedSnapshotLayout>,
-        active_caret: &mut Option<[f32; 4]>,
+        carets: &mut SnapshotCarets,
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
         let Some(inp_check) = self.tree.nodes[i].input.as_ref() else { return };
@@ -352,10 +387,16 @@ impl RuntimeCore {
                         emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
                     }
                 }
-                if (a == b || e.is_composing()) && input_caret.is_some() {
-                    *active_caret = Some(Self::caret_rect_for_flow(
+                let masked_caret = || SnapshotCaret {
+                    rect: Self::caret_rect_for_flow(
                         flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
-                    ));
+                    ),
+                    line_index: Some(0),
+                    byte_offset: Some(mask_len),
+                    anchor_x: Some((origin[0] + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk) * inv_s),
+                };
+                if (a == b || e.is_composing()) && input_caret.is_some() {
+                    carets.primary = Some(masked_caret());
                 }
                 if e.has_extra_carets() && e.preedit().is_none() {
                     for (sa, sf, _) in e.secondary_carets() {
@@ -365,9 +406,7 @@ impl RuntimeCore {
                                 emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
                             }
                         } else if input_caret.is_some() {
-                            self.paint.extra_carets_scratch.push(Self::caret_rect_for_flow(
-                                flow, spec, mask_len, parley::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
-                            ));
+                            carets.secondary.push(masked_caret());
                         }
                     }
                 }
@@ -379,17 +418,57 @@ impl RuntimeCore {
         let shown_bytes = Self::field_shown_bytes(flow, shown, origin[1], tk);
 
         if e.focused && !departing {
-            if let Some(si) = Self::collect_field_selections_and_carets(
-                n, shown_bytes, origin, r[0], tk, s, gliding, window_focused, input_caret,
-                active_caret, &mut self.paint.extra_carets_scratch,
-                |flow, highlight, sa, sb| {
-                    let hl_color = scale_color_alpha(highlight, o);
-                    if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+            let content = spec.display_str(Some(inp));
+            let (a, b) = e.range();
+            let (highlight, ink) = inp
+                .selection_style
+                .map_or((inp.selection, None), |st| st.pick(window_focused));
+            let hl_color = scale_color_alpha(highlight, o);
+            if a != b && e.preedit().is_none() {
+                let (da, db) = e.display_selection_range(a, b);
+                if let Some((shown_a, shown_b)) = shown_bytes {
+                    let (sa, sb) = (da.max(shown_a), db.min(shown_b));
+                    if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                         emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
                     }
-                },
-            ) {
-                *selected_ink = Some(si);
+                }
+                if let Some(c) = ink {
+                    *selected_ink = Some((da, db, c));
+                }
+            }
+            if (a == b || e.is_composing()) && let Some(rect) = input_caret {
+                let drawn_byte = crate::runtime::caret_index(e, content).min(content.len());
+                carets.primary = Some(if let Some(g) = inp.geometry.as_deref() {
+                    SnapshotCaret {
+                        rect,
+                        line_index: crate::el::TextGeometryLine::visual_line(g, content, drawn_byte, e.affinity)
+                            .map(|(li, _)| li),
+                        byte_offset: Some(drawn_byte),
+                        anchor_x: crate::el::TextGeometryLine::caret(g, content, drawn_byte)
+                            .map(|c| (r[0] + c[0] * tk * s) * inv_s),
+                    }
+                } else {
+                    flow_snapshot_caret(flow, rect, drawn_byte, e.affinity, origin[0], tk, inv_s)
+                });
+            }
+            if e.has_extra_carets() && e.preedit().is_none() {
+                for (sa, sf, aff) in e.secondary_carets() {
+                    if sa != sf {
+                        if let Some((shown_a, shown_b)) = shown_bytes {
+                            let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+                            let (ca, cb) = (da.max(shown_a), db.min(shown_b));
+                            if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color);
+                            }
+                        }
+                    } else if input_caret.is_some() {
+                        let drawn_byte = e.display_index(sf).min(content.len());
+                        let rect = Self::caret_rect_for_flow(
+                            flow, spec, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
+                        );
+                        carets.secondary.push(flow_snapshot_caret(flow, rect, drawn_byte, aff, origin[0], tk, inv_s));
+                    }
+                }
             }
             if !is_secure && e.preedit().is_some()
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
@@ -423,10 +502,11 @@ impl RuntimeCore {
         if !departing
             && let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
         {
-            let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
-            *active_caret = Some(Self::caret_rect_for_flow(
-                flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
-            ));
+            let drawn_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
+            let rect = Self::caret_rect_for_flow(
+                flow, spec, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+            );
+            carets.primary = Some(flow_snapshot_caret(flow, rect, drawn_byte, side, origin[0], tk, inv_s));
         }
 
         // Spellcheck markers (emit flat underline rect with `role: "spelling"`).
@@ -485,7 +565,7 @@ impl RuntimeCore {
         window_focused: bool,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
-        active_caret: &mut Option<[f32; 4]>,
+        carets: &mut SnapshotCarets,
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
@@ -529,9 +609,10 @@ impl RuntimeCore {
             }
         } else if let Some((byte, affinity)) = browse {
             let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
-            *active_caret = Some(Self::caret_rect_for_flow(
+            let rect = Self::caret_rect_for_flow(
                 flow, spec, drawn_byte, affinity, spec.cold.caret_style, base_origin, r[0], tk, s, gliding,
-            ));
+            );
+            carets.primary = Some(flow_snapshot_caret(flow, rect, drawn_byte, affinity, base_origin[0], tk, inv_s));
         }
     }
 
@@ -609,9 +690,14 @@ impl RuntimeCore {
         o: f32,
         color: Color,
         clip: [f32; 4],
-        caret: Option<[f32; 4]>,
+        carets: SnapshotCarets,
     ) {
-        let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
+        let any_in_clip = carets.primary.is_some_and(|c| Self::caret_rect_in_clip(c.rect, clip))
+            || carets.secondary.iter().any(|c| Self::caret_rect_in_clip(c.rect, clip));
+        if !any_in_clip {
+            return;
+        }
+        let Some((c, blink_alpha, style)) = self.resolve_caret_paint_in_clip(i, color) else {
             return;
         };
         let resolved_style = style.unwrap_or(crate::CaretStyle::DEFAULT);
@@ -622,27 +708,26 @@ impl RuntimeCore {
         };
         let cc = scale_color_alpha(c, o * blink_alpha);
         if cc.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-            if let Some(rect) = caret && Self::caret_rect_in_clip(rect, clip) {
-                rec.push(PaintCommand::Caret {
-                    element_index: Some(i),
-                    rect: xywh_pt(rect, inv_s),
-                    color: cc,
-                    style: resolved_style,
-                    kind: primary_kind,
-                });
-            }
-            for rect in self.paint.extra_carets_scratch.iter().copied() {
-                if Self::caret_rect_in_clip(rect, clip) {
+            let mut emit = |caret: SnapshotCaret, kind: CaretKind| {
+                if Self::caret_rect_in_clip(caret.rect, clip) {
                     rec.push(PaintCommand::Caret {
                         element_index: Some(i),
-                        rect: xywh_pt(rect, inv_s),
+                        rect: xywh_pt(caret.rect, inv_s),
                         color: cc,
                         style: resolved_style,
-                        kind: CaretKind::Secondary,
+                        kind,
+                        line_index: caret.line_index,
+                        byte_offset: caret.byte_offset,
+                        anchor_x: caret.anchor_x,
                     });
                 }
+            };
+            if let Some(primary) = carets.primary {
+                emit(primary, primary_kind);
+            }
+            for secondary in carets.secondary {
+                emit(secondary, CaretKind::Secondary);
             }
         }
-        self.paint.extra_carets_scratch.clear();
     }
 }

@@ -150,13 +150,25 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                     "clusters": clusters,
                 })
             }
-            PaintCommand::Caret { element_index, rect, color, style, kind } => serde_json::json!({
+            PaintCommand::Caret {
+                element_index,
+                rect,
+                color,
+                style,
+                kind,
+                line_index,
+                byte_offset,
+                anchor_x,
+            } => serde_json::json!({
                 "op": "Caret",
                 "element_index": element_index,
                 "rect": rect,
                 "color": color_json(*color),
                 "style": format!("{style:?}"),
                 "kind": format!("{kind:?}"),
+                "line_index": line_index,
+                "byte_offset": byte_offset,
+                "anchor_x": anchor_x,
             }),
             PaintCommand::Icon { element_index, rect, name, svg, view_box, tint, rotation } => serde_json::json!({
                 "op": "Icon",
@@ -701,9 +713,26 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
         assert_eq!(runs.len(), 1);
         assert_valid_masked_run(runs[0], MULTILINE_SECURE_MASK);
     }
+    let caret_meta = |snap: &FrameSnapshot| -> (Option<usize>, Option<usize>, Option<f32>) {
+        snap.commands
+            .iter()
+            .find_map(|c| match *c {
+                PaintCommand::Caret { line_index, byte_offset, anchor_x, .. } => {
+                    Some((line_index, byte_offset, anchor_x))
+                }
+                _ => None,
+            })
+            .expect("expected Caret command in snapshot")
+    };
     let c_short = caret_rect(&snap_short);
     assert!(approx_rect(caret_rect(&snap_wide), c_short, 1e-3));
     assert!(approx_rect(caret_rect(&snap_long), c_short, 1e-3));
+    let m_short = caret_meta(&snap_short);
+    assert_eq!(m_short.0, Some(0));
+    assert_eq!(m_short.1, Some(MULTILINE_SECURE_MASK.len()));
+    assert!(m_short.2.is_some());
+    assert_eq!(caret_meta(&snap_wide), m_short);
+    assert_eq!(caret_meta(&snap_long), m_short);
     assert_eq!(snapshot_to_json(&snap_short), snapshot_to_json(&snap_long));
     assert_eq!(snapshot_to_json(&snap_wide), snapshot_to_json(&snap_long));
 
@@ -765,6 +794,48 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
         approx_rect(caret_rect(&m_snap_w), caret_rect(&m_snap_n), 1e-3),
         "multi-line revealed caret must pin to fixed MULTILINE_SECURE_MASK end regardless of text/line"
     );
+    let mw_meta = caret_meta(&m_snap_w);
+    assert_eq!(mw_meta.0, Some(0));
+    assert_eq!(mw_meta.1, Some(MULTILINE_SECURE_MASK.len()));
+    assert!(mw_meta.2.is_some());
+    assert_eq!(caret_meta(&m_snap_n), mw_meta);
+
+    // 4. Focused plain inputs inside a `.secure()` subtree also emit identical constant-mask
+    //    caret anchor metadata across short ("a") vs long ("hunter2-very-long-secret") secrets.
+    fn subtree_view(s: &SingleState, _: &mut Cx<SingleState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(280.0, 60.0).secure().child(
+            text_input(&s.field, style)
+                .key("pw")
+                .single_line()
+                .size(240.0, 32.0)
+                .on_edit(|st: &mut SingleState| &mut st.field),
+        )
+    }
+    let make_subtree = |secret: &str, pos: usize| {
+        let mut field = TextEdit::new(secret);
+        field.focused = true;
+        field.set_selection(pos, pos);
+        let mut rt = Runtime::with_text(
+            SingleState { field },
+            subtree_view,
+            (280.0, 60.0),
+            Env::new(true, 1.0),
+            inter_ts(),
+        );
+        rt.window_focus(true);
+        rt
+    };
+    let mut rt_sub_short = make_subtree("a", 0);
+    let mut rt_sub_long = make_subtree("hunter2-very-long-secret", 15);
+    let sub_short = rt_sub_short.frame_snapshot(0.0).snapshot;
+    let sub_long = rt_sub_long.frame_snapshot(0.0).snapshot;
+    let sub_meta = caret_meta(&sub_short);
+    assert_eq!(sub_meta.0, Some(0));
+    assert_eq!(sub_meta.1, Some(MULTILINE_SECURE_MASK.len()));
+    assert!(sub_meta.2.is_some());
+    assert_eq!(caret_meta(&sub_long), sub_meta);
+    assert_eq!(snapshot_to_json(&sub_short), snapshot_to_json(&sub_long));
 
     rt_mw.update(|s, _| s.field.set_selection(0, 3));
     rt_mn.update(|s, _| s.field.set_selection(0, 1));
