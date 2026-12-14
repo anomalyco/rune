@@ -81,9 +81,9 @@ pub(super) fn synced_lens(
     };
     let lens = lens.clone();
     let codec = codec.cloned();
-    NumberFieldLens::from_erased(move |s| {
-        let nf = lens.call(s);
+    NumberFieldLens::from_erased_opt(move |s| {
+        let nf = lens.try_call(s)?;
         sync_if_idle(nf, &ctrl, spec, codec.as_deref());
-        nf
+        Some(nf)
     })
 }

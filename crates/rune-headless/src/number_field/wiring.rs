@@ -198,8 +198,12 @@ impl NumberFieldWiring {
         if let Some(codec) = &self.codec {
             let (lens, codec) = (synced, Rc::clone(codec));
             return e.on_press(TxHandler::from_erased(move |mut s, tx| {
-                let (changed, committed, approx) =
-                    codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
+                let (changed, committed, approx) = {
+                    let Some(nf) = lens.try_call(s.reborrow()) else {
+                        return;
+                    };
+                    codec::step_codec_by(codec.as_ref(), nf, delta)
+                };
                 if let Some(t) = changed {
                     cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
                 }
@@ -209,7 +213,9 @@ impl NumberFieldWiring {
         let (lens, spec) = (synced, self.spec);
         e.on_press(TxHandler::from_erased(move |mut s, tx| {
             let (changed, committed, text) = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 let (ch, com) = spec.step_by(nf, delta);
                 (ch, com, nf.committed_text.clone())
             };
@@ -243,7 +249,9 @@ impl NumberFieldWiring {
             return base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
                 let event = drag_to_scrub_event(d, tx);
                 let effects = {
-                    let nf = lens.call(s.reborrow());
+                    let Some(nf) = lens.try_call(s.reborrow()) else {
+                        return;
+                    };
                     if matches!(d.phase, Phase::Down)
                         && let Some(c) = &ctrl
                     {
@@ -265,7 +273,9 @@ impl NumberFieldWiring {
         base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             let event = drag_to_scrub_event(d, tx);
             let effects = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 if matches!(d.phase, Phase::Down)
                     && let Some(c) = &ctrl
                 {
@@ -299,7 +309,9 @@ impl NumberFieldWiring {
             return e.on_pointer_move_local_handler(PointerHandler::from_erased(
                 move |mut s, p, tx| {
                     let effects = {
-                        let nf = lens.call(s.reborrow());
+                        let Some(nf) = lens.try_call(s.reborrow()) else {
+                            return;
+                        };
                         let ctx = CodecScrubContext {
                             codec: codec.as_ref(),
                             rate,
@@ -320,7 +332,9 @@ impl NumberFieldWiring {
         let (lens, spec) = (lens.clone(), self.spec);
         e.on_pointer_move_local_handler(PointerHandler::from_erased(move |mut s, p, tx| {
             let effects = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 let ctx = ScrubContext {
                     spec,
                     rate,
@@ -359,7 +373,9 @@ fn bind_f64_input(
         let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
             let changed = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 spec.apply_input_change(nf).map(|next| (next, nf.committed_text.clone()))
             };
             if let Some((next, text)) = changed {
@@ -371,7 +387,9 @@ fn bind_f64_input(
         let (lens, cbs) = (lens.clone(), cbs.clone());
         let h = TxHandler::from_erased(move |mut s, tx| {
             let (out, text) = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 let out = spec.commit(nf, force);
                 (out, nf.committed_text.clone())
             };
@@ -388,7 +406,9 @@ fn bind_f64_input(
         let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
             let (changed, committed, text) = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 let (ch, com) = spec.step_by(nf, delta);
                 (ch, com, nf.committed_text.clone())
             };
@@ -402,7 +422,9 @@ fn bind_f64_input(
         let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
             let applied = {
-                let nf = lens.call(s.reborrow());
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
                 spec.set_numeric(nf, target).map(|(ch, com)| (ch, com, nf.committed_text.clone()))
             };
             if let Some((changed, committed, text)) = applied {
@@ -430,7 +452,10 @@ fn bind_codec_input(
         let lens = lens.clone();
         e = e.chain_on_input_key_handler(KeyHandler::from_erased(move |s, ev, _| {
             if ev.key == Key::Escape && ev.mods == Mods::default() {
-                codec::cancel_codec_draft(lens.call(s));
+                let Some(nf) = lens.try_call(s) else {
+                    return false;
+                };
+                codec::cancel_codec_draft(nf);
             }
             false
         }));
@@ -438,9 +463,13 @@ fn bind_codec_input(
     {
         let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
-            if let Some((next_text, approx)) =
-                codec::apply_codec_input_change(codec.as_ref(), lens.call(s.reborrow()))
-            {
+            let changed = {
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
+                codec::apply_codec_input_change(codec.as_ref(), nf)
+            };
+            if let Some((next_text, approx)) = changed {
                 cbs.emit_change(s, approx, next_text.as_deref(), tx);
             }
         }));
@@ -448,7 +477,12 @@ fn bind_codec_input(
     for (force, is_submit) in [(true, true), (false, false)] {
         let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
         let h = TxHandler::from_erased(move |mut s, tx| {
-            let out = codec::commit_codec(codec.as_ref(), lens.call(s.reborrow()), force);
+            let out = {
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
+                codec::commit_codec(codec.as_ref(), nf, force)
+            };
             if let Some(t) = out.changed_text {
                 cbs.emit_change(s.reborrow(), out.approx_value, t.as_deref(), tx);
             }
@@ -461,8 +495,12 @@ fn bind_codec_input(
     {
         let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
-            let (changed, committed, approx) =
-                codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
+            let (changed, committed, approx) = {
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
+                codec::step_codec_by(codec.as_ref(), nf, delta)
+            };
             if let Some(t) = changed {
                 cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
             }
@@ -472,9 +510,13 @@ fn bind_codec_input(
     {
         let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
-            if let Some((changed, committed, approx)) =
-                codec::set_codec_numeric(codec.as_ref(), lens.call(s.reborrow()), target)
-            {
+            let applied = {
+                let Some(nf) = lens.try_call(s.reborrow()) else {
+                    return;
+                };
+                codec::set_codec_numeric(codec.as_ref(), nf, target)
+            };
+            if let Some((changed, committed, approx)) = applied {
                 if let Some(t) = changed {
                     cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
                 }
@@ -521,7 +563,9 @@ fn apply_scrub_effects(
             }
             ScrubEffect::Changed(value) => {
                 let text = {
-                    let nf = lens.call(state.reborrow());
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
                     spec.apply_scrub(nf, value);
                     nf.committed_text.clone()
                 };
@@ -539,7 +583,9 @@ fn apply_scrub_effects(
             }
             ScrubEffect::Ended(value) => {
                 let (committed, text) = {
-                    let nf = lens.call(state.reborrow());
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
                     (nf.value, nf.committed_text.clone())
                 };
                 if cbs.has_scrub() {
@@ -558,7 +604,9 @@ fn apply_scrub_effects(
             }
             ScrubEffect::Cancelled { start_numeric, restore_value, restore_text, changed } => {
                 let restored_text = {
-                    let nf = lens.call(state.reborrow());
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
                     spec.restore_scrub(nf, restore_value, restore_text);
                     nf.committed_text.clone()
                 };
@@ -579,7 +627,12 @@ fn apply_scrub_effects(
                     );
                 }
             }
-            ScrubEffect::FocusInput => focus_input_end(lens.call(state.reborrow())),
+            ScrubEffect::FocusInput => {
+                let Some(nf) = lens.try_call(state.reborrow()) else {
+                    return;
+                };
+                focus_input_end(nf);
+            }
         }
     }
 }
@@ -611,8 +664,12 @@ fn apply_codec_scrub_effects(
                 }
             }
             CodecScrubEffect::Changed(text) => {
-                let approx =
-                    codec::apply_codec_scrub(codec, lens.call(state.reborrow()), text.clone());
+                let approx = {
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
+                    codec::apply_codec_scrub(codec, nf, text.clone())
+                };
                 if cbs.has_scrub() {
                     cbs.emit_scrub(
                         state.reborrow(),
@@ -626,8 +683,14 @@ fn apply_codec_scrub_effects(
                 }
             }
             CodecScrubEffect::Ended(text) => {
-                let approx = codec::project_f64(codec, text.as_deref());
+                let (committed_val, committed_text) = {
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
+                    (nf.value, nf.committed_text.clone())
+                };
                 if cbs.has_scrub() {
+                    let approx = codec::project_f64(codec, text.as_deref());
                     cbs.emit_scrub(
                         state.reborrow(),
                         approx,
@@ -636,10 +699,6 @@ fn apply_codec_scrub_effects(
                         tx,
                     );
                 } else {
-                    let (committed_val, committed_text) = {
-                        let nf = lens.call(state.reborrow());
-                        (nf.value, nf.committed_text.clone())
-                    };
                     cbs.emit_commit(
                         state.reborrow(),
                         committed_val,
@@ -649,11 +708,12 @@ fn apply_codec_scrub_effects(
                 }
             }
             CodecScrubEffect::Cancelled { restore_committed, restore_value, changed } => {
-                codec::restore_codec_scrub(
-                    lens.call(state.reborrow()),
-                    restore_committed.clone(),
-                    restore_value,
-                );
+                {
+                    let Some(nf) = lens.try_call(state.reborrow()) else {
+                        return;
+                    };
+                    codec::restore_codec_scrub(nf, restore_committed.clone(), restore_value);
+                }
                 if cbs.has_scrub() {
                     cbs.emit_scrub(
                         state.reborrow(),
@@ -671,7 +731,12 @@ fn apply_codec_scrub_effects(
                     );
                 }
             }
-            CodecScrubEffect::FocusInput => focus_input_end(lens.call(state.reborrow())),
+            CodecScrubEffect::FocusInput => {
+                let Some(nf) = lens.try_call(state.reborrow()) else {
+                    return;
+                };
+                focus_input_end(nf);
+            }
         }
     }
 }

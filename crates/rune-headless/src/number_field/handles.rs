@@ -8,18 +8,28 @@ use rune::{EditLens, StateAccess, TextEdit, Tx};
 use super::NumberFieldState;
 use super::scrub::ScrubPhase;
 
-fn lens_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static>(f: F) -> F {
+fn lens_access_opt<
+    F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NumberFieldState> + 'static,
+>(
+    f: F,
+) -> F {
     f
 }
 
-fn edit_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static>(f: F) -> F {
+fn edit_access_opt<F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 'static>(
+    f: F,
+) -> F {
     f
 }
 
 /// Type-erased mutable projection from application state to [`NumberFieldState`].
+///
+/// Lenses built with [`Self::new_opt`] or [`Self::from_erased_opt`] may return `None` when the
+/// target [`NumberFieldState`] has gone away (for example a closed dialog or removed row); wired
+/// handlers then drop the event without mutating state.
 #[derive(Clone)]
 pub struct NumberFieldLens {
-    access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState>,
+    access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NumberFieldState>>,
 }
 
 impl NumberFieldLens {
@@ -27,23 +37,40 @@ impl NumberFieldLens {
     pub fn new<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))) }
+        Self { access: Rc::new(lens_access_opt(move |s| Some(f(s.downcast::<S>())))) }
+    }
+
+    /// Creates a fallible lens projecting `&mut S` to `Option<&mut NumberFieldState>`.
+    ///
+    /// Returning `None` declines the event or focus sync when the target [`NumberFieldState`] no
+    /// longer exists in `S`, as if the field were disabled.
+    pub fn new_opt<S: 'static>(
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut NumberFieldState> + 'static,
+    ) -> Self {
+        Self { access: Rc::new(lens_access_opt(move |s| f(s.downcast::<S>()))) }
     }
 
     /// Creates a lens directly over [`StateAccess`].
     pub fn from_erased(
         f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access(f)) }
+        Self { access: Rc::new(lens_access_opt(move |s| Some(f(s)))) }
     }
 
-    pub(super) fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut NumberFieldState {
+    /// Creates a fallible lens directly over [`StateAccess`].
+    pub fn from_erased_opt(
+        f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NumberFieldState> + 'static,
+    ) -> Self {
+        Self { access: Rc::new(lens_access_opt(f)) }
+    }
+
+    pub(super) fn try_call<'a>(&self, state: StateAccess<'a>) -> Option<&'a mut NumberFieldState> {
         (self.access)(state)
     }
 
     pub(super) fn to_edit_lens(&self) -> EditLens {
         let access = Rc::clone(&self.access);
-        EditLens::from_erased(edit_access(move |s| &mut access(s).edit))
+        EditLens::from_erased_opt(edit_access_opt(move |s| access(s).map(|nf| &mut nf.edit)))
     }
 }
 
