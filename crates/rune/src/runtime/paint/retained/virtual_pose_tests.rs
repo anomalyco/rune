@@ -652,7 +652,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
             let grid = el()
                 .key("g-obs")
                 .w_full()
-                .on_visible_rows(|_: &mut (), _| {})
+                .on_visible_rows(|_: &mut (), _| false)
                 .virtual_grid(
                     80,
                     (80.0, 40.0),
