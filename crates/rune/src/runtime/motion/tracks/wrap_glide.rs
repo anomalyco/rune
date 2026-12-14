@@ -44,7 +44,7 @@ impl Node {
     }
 }
 
-fn clusters(l: &Layout<Ink>, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> Option<usize> {
+fn clusters(l: &Layout<Ink>, bytes: usize, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> Option<usize> {
     let mut count = 0;
     for line in l.lines() {
         let m = line.metrics();
@@ -55,7 +55,9 @@ fn clusters(l: &Layout<Ink>, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> 
                 // Only whole clusters can be moved as one. A ligature that
                 // splits at a new break doesn't have a one-to-one mapping.
                 if !cluster.is_ligature_continuation() {
-                    if !visit(cluster.text_range().start, [x, m.baseline]) { return None; }
+                    let at = cluster.text_range().start;
+                    if at >= bytes { return Some(count); }
+                    if cluster.text_range().end > bytes || !visit(at, [x, m.baseline]) { return None; }
                     count += 1;
                 }
                 x += cluster.advance();
@@ -66,12 +68,13 @@ fn clusters(l: &Layout<Ink>, mut visit: impl FnMut(usize, [f32; 2]) -> bool) -> 
 }
 
 impl MotionState {
-    pub(in crate::runtime) fn track_wrap(&mut self, n: &Node, old: Option<&Node>, frame: MRect, scale: f32) {
+    pub(in crate::runtime) fn track_wrap(&mut self, n: &Node, old: Option<&Node>, frame: MRect, scale: f32, incoming: bool) {
         let prev = self.wrap_glides.remove(&n.id);
         let Some(old) = old else { return };
         let (Some(source), Some(target)) = (old.glide_layout(), n.glide_layout()) else { return };
         let (Some(before), Some(spec)) = (old.text_spec(), n.text_spec()) else { return };
-        if before.content_str() != spec.content_str() || before.style != spec.style { return; }
+        let (a, b) = (before.content_str(), spec.content_str());
+        if before.style != spec.style || (a != b && !(incoming && b.starts_with(a))) { return; }
         let end = [n.local.w, n.local.h];
         let prev = match prev.filter(|g| Rc::ptr_eq(source, &g.target)) {
             Some(g) if g.matches(n) => {
@@ -88,16 +91,17 @@ impl MotionState {
         let size = |l: &Layout<Ink>| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
         let from_size = prev.as_ref().map_or_else(|| size(source), WrapGlide::size);
         let from_ink = prev.as_ref().map_or(from_size, WrapGlide::ink_size);
-        // Equal byte lengths alone don't guarantee equal cluster boundaries.
-        // Consume every source origin exactly once, starting at the last painted pose.
-        let mut delta = vec![[f32::NAN; 2]; source.text_len()];
-        let Some(count) = clusters(source, |at, xy| {
+        // Match every source cluster exactly once. An appended suffix has
+        // no offset: it reveals in place as the clip opens.
+        let bytes = source.text_len();
+        let mut delta = vec![[f32::NAN; 2]; bytes];
+        let Some(count) = clusters(source, bytes, |at, xy| {
             let Some(d) = delta.get_mut(at) else { return false };
             *d = xy;
             true
         }) else { return };
         let mut same_wrap = true;
-        if clusters(target, |at, xy| {
+        if clusters(target, bytes, |at, xy| {
             let Some(d) = delta.get_mut(at) else { return false };
             same_wrap &= *d == xy;
             let shift = prev.as_ref().map_or([0.0; 2], |g| g.offset(at));

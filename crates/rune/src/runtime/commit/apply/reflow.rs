@@ -112,21 +112,32 @@ impl RuntimeCore {
         self.scene.store_mut().mark_reflow(node.id, prop::FRAME);
     }
 
-    pub(super) fn track_reflow_text(&mut self, n: &Node, old: Option<usize>, reflowing: bool, was: Option<MRect>) {
+    pub(super) fn track_reflow_text(&mut self, nodes: &[Node], i: usize, old: Option<usize>, reflowing: bool, was: Option<MRect>) {
+        let n = &nodes[i];
         let Some(spec) = n.text_spec().filter(|s| s.wrap) else { return };
         if !self.scene.store().is_animating(n.id, prop::FRAME) { return; }
         let old = old.map(|j| &self.tree.nodes[j]);
-        // A joining label has only its measured lines. Even a second width
-        // change must not re-break it at a width its row never measured.
-        let joined = reflowing && n.in_flow() && n.input.is_none() && n.has_zero_inset()
-            && !self.motion.reflow_widths.contains_key(&n.id);
-        if joined && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == n.local.w)) { return; }
+        let label = n.in_flow() && n.input.is_none() && n.has_zero_inset();
+        let joined = label && reflowing && !self.motion.reflow_widths.contains_key(&n.id);
+        let prefix = joined && self.motion.wrap_glides.contains_key(&n.id);
+        if joined && !prefix && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == n.local.w)) { return; }
+        let Some(frame) = self.scene.get(n.id, prop::FRAME) else { return };
+        // A token arriving with the width change has no departing line.
+        // Keep its measured break even when the prefix is already gliding.
+        let incoming = prefix || (label && frame.w < n.local.w && spec.reveal >= 0.0
+            && n.parent().is_some_and(|p| nodes[p].vis.clip.is_some() && compatible(n, &nodes[p]))
+            && spec.cold.live.is_none() && spec.cold.links.is_empty() && !text_layout::needs_inline_placement(spec)
+            && old.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| s.content_str() != spec.content_str()));
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
         let state = tracks::ReflowState { width: n.local.w, live };
-        if !joined { self.motion.reflow_widths.insert(n.id, state); }
-        if n.vis.glide_wrap && let Some(frame) = self.scene.get(n.id, prop::FRAME) {
-            self.motion.track_wrap(n, old, frame, self.env.scale);
-            if joined && self.motion.wrap_glides.contains_key(&n.id) {
+        if incoming {
+            self.motion.reflow_widths.remove(&n.id);
+        } else if !joined {
+            self.motion.reflow_widths.insert(n.id, state);
+        }
+        if n.vis.glide_wrap {
+            self.motion.track_wrap(n, old, frame, self.env.scale, incoming);
+            if joined && !incoming && self.motion.wrap_glides.contains_key(&n.id) {
                 self.motion.reflow_widths.insert(n.id, state);
             }
         }

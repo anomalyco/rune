@@ -273,3 +273,125 @@ fn a_reused_table_keeps_the_departing_wrap_until_a_mark_needs_line_boxes() {
     let lines = marked.text_size.unwrap()[1] / line;
     assert!((lines - lines.round()).abs() < 0.01, "the mark must follow real lines");
 }
+
+fn open_value(align: &str, value: &str, stretch: bool) -> Runtime<StreamDoc> {
+    let kit = Kit::neutral(true);
+    let mut rt = new_rt(
+        StreamDoc {
+            src: format!("| ID | Qty |\n|---|{align}|\n| 1 | {value}"),
+            style: MarkdownStyle::from_kit(&kit).table_card(&kit).table_full_width(stretch).text_width(680.0),
+            width: if stretch { 140.0 } else { 680.0 },
+            streaming: true,
+            streaming_motion: true,
+            scroll_wide: !stretch,
+        },
+        2.0,
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_outline_gliding(false);
+    rt
+}
+
+// The last cell of the only body row. Include partial masks at either
+// edge, even if the rounded card puts the cell's clip on a layer.
+// Report the mask origin, width and alpha in cell coordinates.
+fn value_ink(rt: &Runtime<StreamDoc>, tick: usize) -> Vec<[f32; 4]> {
+    let [x, y, w, h] = by_suffix(rt, "/r0/c1").rect;
+    rt.instances.iter().filter_map(|g| {
+        if g.params[1] != rune::render::KIND_GLYPH || g.fill[3] <= 0.0 { return None; }
+        let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
+        if gx + gw <= x || gy + gh <= y { return None; }
+        let [l, t, r, b] = g.clip.map(|v| v / 2.0);
+        assert!(gx >= x.max(l) - 0.25 && gx + gw <= (x + w).min(r) + 0.25
+            && gy >= y.max(t) - 0.25 && gy + gh <= (y + h).min(b) + 0.25,
+            "cut mask at {tick}: {:?} in {:?} ({:?})", g.rect, [x, y, w, h], rt.state.src);
+        Some([gx - x, gy - y, gw, g.fill[3]])
+    }).collect()
+}
+
+#[test]
+fn streamed_value_and_newline_together_keep_the_measured_line() {
+    for (align, value, chunk, count) in [
+        ("---", "", "8888888888 |\n", 10),
+        ("---:", "", "8888888888 |\n", 10),
+        ("---", "1", " 55555555 |\n", 9),
+        ("---", "1", " `55555555` |\n", 9),
+        ("---", "`1", " 55555555` |\n", 9),
+    ] {
+        let mut rt = open_value(align, value, false);
+        let before = by_suffix(&rt, "/r0/c1/#0");
+        let prefix = value_ink(&rt, 0);
+        assert_eq!(prefix.len(), usize::from(!value.is_empty()));
+        push_chunk(&mut rt, chunk);
+        let mut visible = prefix.len();
+        let mut moving = false;
+        for tick in 0..75 {
+            rt.frame(1.0 / 120.0);
+            let label = by_suffix(&rt, "/r0/c1/#0");
+            if tick == 0 {
+                assert_eq!(label.path, before.path);
+                assert!(before.rect[2] < label.rect[2] && label.rect[2] < label.target[2] - 20.0);
+            }
+            let ink = value_ink(&rt, tick);
+            assert_eq!(label.text_size.unwrap()[1], before.rect[3], "extra line at {tick}");
+            assert!(ink.len() >= visible && (ink.len() == prefix.len() || ink.len() == count),
+                "lost prefix or partial word at {tick}: {ink:?}");
+            assert!(ink.starts_with(&prefix), "prefix moved at {tick}: {ink:?}");
+            visible = ink.len();
+            if visible == count {
+                moving |= label.rect[2] < label.target[2] - 2.0;
+                if align == "---:" {
+                    let [x, _, w, _] = ink[count - 1];
+                    assert!((x + w - 12.0 - label.rect[2]).abs() < 2.0, "end drift at {tick}: {ink:?}");
+                }
+            }
+        }
+        assert!(moving && !rt.animating);
+    }
+}
+
+#[test]
+fn streamed_value_already_measured_at_both_widths_does_not_fade_again() {
+    let mut rt = open_value("---", "22 33 44 55", false);
+    let initial = value_ink(&rt, 0);
+    assert_eq!(initial.len(), 8);
+    push_chunk(&mut rt, " |\n");
+    for tick in 0..75 {
+        rt.frame(1.0 / 120.0);
+        let ink = value_ink(&rt, tick);
+        assert_eq!(ink.len(), initial.len());
+        assert!(ink.iter().zip(&initial).all(|(a, b)| a[3] == b[3]), "old word faded at {tick}");
+    }
+}
+
+#[test]
+fn streamed_value_appended_during_a_wrap_keeps_the_prefix_on_its_arc() {
+    let mut rt = open_value("---", "22 33 44", true);
+    let mut control = open_value("---", "22 33 44", true);
+    let initial = value_ink(&rt, 0);
+    assert!(initial[4][1] > initial[0][1] + 10.0);
+    for r in [&mut rt, &mut control] {
+        r.update(|d, tx| { tx.instant(); d.width = 400.0; d.src.push(' '); });
+    }
+    let mut visible = initial.len();
+    for tick in 0..75 {
+        if tick == 3 { push_chunk(&mut rt, "55555555"); }
+        if tick == 6 { push_chunk(&mut rt, " |\n"); }
+        rt.frame(1.0 / 120.0);
+        control.frame(1.0 / 120.0);
+        let ink = value_ink(&rt, tick);
+        let expected = value_ink(&control, tick);
+        assert!(ink.len() >= visible && matches!(ink.len(), 6 | 14), "partial word at {tick}: {ink:?}");
+        visible = ink.len();
+        if tick == 3 {
+            assert!(expected[4][0] > initial[4][0] && expected[4][1] > expected[0][1] + 5.0);
+        }
+        for (a, b) in ink.iter().zip(&expected) {
+            assert!((a[0] - b[0]).abs() < 0.55 && (a[1] - b[1]).abs() < 0.55,
+                "prefix jumped at {tick}: {a:?} vs {b:?}");
+        }
+        if visible == 14 { assert_eq!(ink[6][1], ink[0][1], "unmeasured line at {tick}"); }
+    }
+    assert_eq!(visible, 14);
+    assert!(!rt.animating);
+}

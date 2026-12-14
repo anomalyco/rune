@@ -556,7 +556,7 @@ impl RuntimeCore {
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
                     if reflow && nodes[i].has_text() {
-                        self.track_reflow_text(&nodes[i], old, reflowing, was);
+                        self.track_reflow_text(&nodes, i, old, reflowing, was);
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;
