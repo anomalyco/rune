@@ -294,61 +294,6 @@ mod tests {
 
     use super::*;
 
-    /// Runs `f` synchronously on UIKit's main thread, forwarding any panic back to the caller.
-    fn run_on_main_thread<F: FnOnce() + Send>(f: F) {
-        if objc2::MainThreadMarker::new().is_some() {
-            objc2::rc::autoreleasepool(|_| f());
-            return;
-        }
-
-        #[link(name = "System", kind = "dylib")]
-        unsafe extern "C" {
-            static _dispatch_main_q: u8;
-            fn dispatch_sync_f(
-                queue: *const u8,
-                context: *mut c_void,
-                work: extern "C" fn(*mut c_void),
-            );
-        }
-
-        struct SyncState<F> {
-            f: Option<F>,
-            panic: Option<Box<dyn std::any::Any + Send>>,
-        }
-
-        extern "C" fn trampoline<F: FnOnce()>(ctx: *mut c_void) {
-            // SAFETY: `ctx` points to the stack-pinned `SyncState<F>` alive for the full duration
-            // of `dispatch_sync_f`, which blocks the caller until `trampoline` returns.
-            let state = unsafe { &mut *ctx.cast::<SyncState<F>>() };
-            if let Some(f) = state.f.take() {
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    objc2::rc::autoreleasepool(|_| f());
-                }));
-                if let Err(payload) = res {
-                    state.panic = Some(payload);
-                }
-            }
-        }
-
-        let mut state = SyncState {
-            f: Some(f),
-            panic: None,
-        };
-        // SAFETY: `_dispatch_main_q` is libdispatch's process-lifetime main dispatch queue, and
-        // `dispatch_sync_f` blocks until `trampoline` returns so `&mut state` outlives the call.
-        // Because `MainThreadMarker::new().is_none()` above, we are not on the main thread and
-        // cannot deadlock against `_dispatch_main_q`.
-        unsafe {
-            dispatch_sync_f(
-                &raw const _dispatch_main_q,
-                (&raw mut state).cast::<c_void>(),
-                trampoline::<F>,
-            );
-        }
-        if let Some(payload) = state.panic {
-            std::panic::resume_unwind(payload);
-        }
-    }
 
     struct MockScrollTopApp {
         attach_calls: Arc<AtomicUsize>,
@@ -544,8 +489,8 @@ mod tests {
 
     impl Drop for DestroyViewOnDrop {
         fn drop(&mut self) {
-            // SAFETY: runs on UIKit's main thread inside `run_on_main_thread` to detach `RuneView`
-            // from its window and tear down observers, display link, and sentinel cleanly.
+            // SAFETY: runs on UIKit's verified main thread to detach `RuneView` from its window
+            // and tear down observers, display link, and sentinel cleanly.
             unsafe {
                 let _: () = msg_send![&*self.0, removeFromSuperview];
                 step_view_retained(&self.0, Event::Destroy);
@@ -554,8 +499,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run on the UIKit main thread (e.g. XCTest host or main-thread test runner)"]
     fn sentinel_accepts_status_bar_taps_without_stealing_hit_testing() {
-        run_on_main_thread(|| {
+        let _mtm = objc2::MainThreadMarker::new().expect(
+            "run UIKit tests on the main thread (e.g. XCTest host or main-thread test runner)",
+        );
+        objc2::rc::autoreleasepool(|_| {
             let frame = CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
                 size: CGSize {
@@ -563,6 +512,14 @@ mod tests {
                     height: 844.0,
                 },
             };
+            let window_cls = AnyClass::get(c"UIWindow").expect("UIWindow class available on iOS");
+            // SAFETY: `UIWindow.alloc.initWithFrame:` returns a +1 retained instance on main thread.
+            let window: Retained<AnyObject> = unsafe {
+                let alloc: *mut AnyObject = msg_send![window_cls, alloc];
+                let raw: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
+                Retained::from_raw(raw).expect("UIWindow initWithFrame: returned nil")
+            };
+
             let attach_calls = Arc::new(AtomicUsize::new(0));
             let scroll_top_calls = Arc::new(AtomicUsize::new(0));
             let app = MockScrollTopApp {
@@ -594,14 +551,6 @@ mod tests {
                     .as_ref()
                     .expect("sentinel delegate attached");
                 (Retained::clone(sv), Retained::clone(delegate))
-            };
-
-            let window_cls = AnyClass::get(c"UIWindow").expect("UIWindow class available on iOS");
-            // SAFETY: `UIWindow.alloc.initWithFrame:` returns a +1 retained instance on main thread.
-            let window: Retained<AnyObject> = unsafe {
-                let alloc: *mut AnyObject = msg_send![window_cls, alloc];
-                let raw: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
-                Retained::from_raw(raw).expect("UIWindow initWithFrame: returned nil")
             };
 
             let pt = CGPoint { x: 10.0, y: 0.5 };
