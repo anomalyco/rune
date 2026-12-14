@@ -296,12 +296,19 @@ fn async_fallback_arrival_during_ime_preedit_relayouts_without_rebuilding_view()
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         s.views.set(s.views.get() + 1);
-        col().size(320.0, 420.0).child(
-            text_input(&s.edit, TextStyle::new(14.0, 400.0))
-                .key("editor")
-                .w(240.0)
-                .on_edit(|s: &mut State| &mut s.edit),
-        )
+        col()
+            .size(320.0, 420.0)
+            .gap(8.0)
+            // Seed PUA U+E000 so Frame 0 shapes a `.notdef` glyph (without triggering an OS
+            // lookup) and deterministically arms `has_unresolved_fallback` even when a sibling
+            // test already warmed the process-wide CJK cache.
+            .child(text("A\u{E000}").key("arm").font(TextStyle::new(14.0, 400.0)))
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("editor")
+                    .w(240.0)
+                    .on_edit(|s: &mut State| &mut s.edit),
+            )
     }
 
     let doc: String = (0..32)
@@ -517,7 +524,7 @@ fn update_before_async_fallback_arrival_still_rebuilds_view() {
 }
 
 #[test]
-fn explicit_font_family_and_add_font_changes_still_rebuild_view() {
+fn explicit_set_font_families_still_rebuilds_view() {
     use std::cell::Cell;
 
     use crate::{Cx, El, TextStyle};
@@ -530,7 +537,7 @@ fn explicit_font_family_and_add_font_changes_still_rebuild_view() {
         s.views.set(s.views.get() + 1);
         col()
             .size(320.0, 120.0)
-            .child(text("Explicit font update").font(TextStyle::new(14.0, 400.0)))
+            .child(text("Explicit font family update").font(TextStyle::new(14.0, 400.0)))
     }
 
     let mut rt = Runtime::new(
@@ -543,7 +550,7 @@ fn explicit_font_family_and_add_font_changes_still_rebuild_view() {
     assert_eq!(rt.state.views.get(), 1);
     assert_eq!(rt.stats.rebuilds, 1);
 
-    // 1. Explicit `set_font_families` (`chosen == true`) must set `commit.dirty` and run `view()`.
+    // Explicit `set_font_families` (`chosen == true`) must set `commit.dirty` and run `view()`.
     let (orig_sans, orig_mono) = {
         let (s, m) = rt.font_families();
         (s.to_owned(), m.to_owned())
@@ -564,26 +571,78 @@ fn explicit_font_family_and_add_font_changes_still_rebuild_view() {
         "set_font_families must count as a Rebuild"
     );
 
-    // Restore original thread-local families before testing `add_font`.
+    // Restore original thread-local families so subsequent tests on this thread stay clean.
     rt.set_font_families(&orig_sans, &orig_mono);
     rt.frame(2.0 / 60.0);
+}
 
-    // 2. Explicit `add_font` (`faces == true`) must set `commit.dirty` and run `view()`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by explicit_add_font_still_rebuilds_view"]
+fn explicit_add_font_still_rebuilds_view_child() {
+    use std::cell::Cell;
+
+    use crate::{Cx, El, TextStyle};
+
+    struct State {
+        views: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(320.0, 120.0)
+            .child(text("Explicit add_font update").font(TextStyle::new(14.0, 400.0)))
+    }
+
+    let mut rt = Runtime::new(
+        State { views: Cell::new(0) },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.stats.rebuilds, 1);
+
+    // Explicit `add_font` (`faces == true`) mutates the process-wide font registry, so this runs
+    // in a dedicated child process to avoid causing unexpected rebuilds in parallel tests.
     const INTER_MEDIUM: &[u8] = include_bytes!("../../assets/Inter-Medium.ttf");
-    let views1 = rt.state.views.get();
-    let rebuilds1 = rt.stats.rebuilds;
+    let views0 = rt.state.views.get();
+    let rebuilds0 = rt.stats.rebuilds;
     let added = rt.add_font(INTER_MEDIUM.to_vec());
     assert!(!added.is_empty(), "Inter-Medium.ttf must register at least one family");
-    rt.frame(3.0 / 60.0);
+    rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.views.get(),
-        views1 + 1,
+        views0 + 1,
         "add_font must run view()"
     );
     assert_eq!(
         rt.stats.rebuilds,
-        rebuilds1 + 1,
+        rebuilds0 + 1,
         "add_font must count as a Rebuild"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_add_font_still_rebuilds_view() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "runtime::font_families::tests::explicit_add_font_still_rebuilds_view_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated add_font guard");
+    assert!(
+        out.status.success(),
+        "isolated add_font guard failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
     );
 }
 
@@ -593,10 +652,6 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
 
     use crate::text::{FontConfig, TextSystem, system_fonts_enabled};
     use crate::{Cx, El, TextStyle, row};
-
-    if !system_fonts_enabled() {
-        return;
-    }
 
     struct State {
         label: String,
@@ -623,7 +678,69 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
         [node.target[2], node.target[3]]
     }
 
-    let ts = TextSystem::with_config(
+    // 1. Deterministic bundled-font Pass 2 guard (zero host-font dependency, runs on every OS):
+    //    switch from bundled `Inter` to bundled `IBM Plex Mono` on 32 `'i'` glyphs (guaranteed
+    //    large width expansion) while leaving `commit.dirty == false` so `follow_font_families`
+    //    schedules a relayout-only commit (`text_epoch_behind`). Pass 1 runs `Relayout`, sees the
+    //    widened `target` box, and `settle_layout_reads` re-runs `view()` in Pass 2.
+    let deterministic_ts = TextSystem::with_config(
+        FontConfig::new()
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let mut det = Runtime::with_text(
+        State {
+            label: "i".repeat(32),
+            views: Cell::new(0),
+            seen_size: Cell::new(None),
+        },
+        view,
+        (480.0, 120.0),
+        Env::new(true, 1.0),
+        deterministic_ts,
+    );
+    det.frame(0.0);
+    let det_before = det
+        .state
+        .seen_size
+        .get()
+        .expect("layout_size must settle on Frame 0");
+    assert!(det.core_mut().text.set_families("IBM Plex Mono", "Inter"));
+    det.core_mut().commit.clear_memo();
+    det.core_mut().commit.layout.mark_all_dirty();
+    assert!(
+        !det.core().commit.dirty,
+        "relayout-only epoch advance must leave commit.dirty false"
+    );
+    let det_views_before = det.state.views.get();
+    let det_rebuilds_before = det.stats.rebuilds;
+
+    det.frame(1.0 / 60.0);
+    let det_after = target_size(&det);
+    assert!(
+        (det_after[0] - det_before[0]).abs() > 10.0,
+        "bundled Inter -> IBM Plex Mono on 32 'i' glyphs must widen label box: {det_before:?} -> {det_after:?}"
+    );
+    assert_eq!(
+        det.state.views.get(),
+        det_views_before + 1,
+        "changed Cx::layout_size during relayout-only font epoch commit must re-run view() in Pass 2"
+    );
+    assert_eq!(
+        det.stats.rebuilds,
+        det_rebuilds_before + 1,
+        "Pass 2 layout-read settle must commit as Rebuild"
+    );
+    assert_eq!(det.state.seen_size.get(), Some(det_after));
+
+    // 2. Live async system-fallback arrival path: when host system fonts are enabled and an
+    //    async fallback arrives for `"に".repeat(20)`, verify `follow_font_families` drains the
+    //    inbox cleanly and re-runs `view()` in Pass 2 whenever the host fallback alters the box
+    //    (or stays cleanly on Relayout / no-op if the host lacks CJK or has identical metrics).
+    if !system_fonts_enabled() {
+        return;
+    }
+    let async_ts = TextSystem::with_config(
         FontConfig::new()
             .families("Inter", "ui-monospace")
             .system_fonts(true),
@@ -637,7 +754,7 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
         view,
         (480.0, 120.0),
         Env::new(true, 1.0),
-        ts,
+        async_ts,
     );
     let (tx, rx) = mpsc::channel();
     rt.set_live_waker(Arc::new(move || {
@@ -664,52 +781,28 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
 
         rt.frame(2.0 / 60.0);
         assert!(!rt.text.async_fallbacks_ready());
-        assert!(rt.text.text_epoch() > epoch0);
         let size_after = target_size(&rt);
-        assert!(
-            (size_after[0] - size_before[0]).abs() > 0.5
-                || (size_after[1] - size_before[1]).abs() > 0.5,
-            "20-glyph CJK fallback reshape must change intrinsic label box: {size_before:?} -> {size_after:?}"
-        );
-        assert_eq!(
-            rt.state.views.get(),
-            views_before + 1,
-            "changed Cx::layout_size during fallback Relayout must re-run view() in Pass 2"
-        );
-        assert_eq!(
-            rt.stats.rebuilds,
-            rebuilds_before + 1,
-            "Pass 2 layout-read settle must commit as Rebuild"
-        );
-        assert_eq!(rt.state.seen_size.get(), Some(size_after));
-    } else {
-        // Prewarmed synchronous CJK hit: verify the identical Relayout -> Pass 2 path directly
-        // by advancing `text_epoch` on a relayout-only commit without dirtying `commit.dirty`.
-        rt.update(|s, _| s.label = "i".repeat(32));
-        rt.frame(2.0 / 60.0);
-        let size_before = rt
-            .state
-            .seen_size
-            .get()
-            .expect("layout_size must settle on Frame 2");
-        assert!(rt.core_mut().text.set_families("monospace", "ui-monospace"));
-        rt.core_mut().commit.layout.mark_all_dirty();
-        rt.core_mut().commit.relayout = true;
-        let views_before = rt.state.views.get();
-        let rebuilds_before = rt.stats.rebuilds;
-
-        rt.frame(3.0 / 60.0);
-        let size_after = target_size(&rt);
-        assert!(
-            (size_after[0] - size_before[0]).abs() > 0.5,
-            "switching Inter to monospace on 32 'i' glyphs must widen label box"
-        );
-        assert_eq!(
-            rt.state.views.get(),
-            views_before + 1,
-            "changed Cx::layout_size during epoch Relayout must re-run view() in Pass 2"
-        );
-        assert_eq!(rt.stats.rebuilds, rebuilds_before + 1);
-        assert_eq!(rt.state.seen_size.get(), Some(size_after));
+        let box_moved = (size_after[0] - size_before[0]).abs() > 0.5
+            || (size_after[1] - size_before[1]).abs() > 0.5;
+        if box_moved {
+            assert_eq!(
+                rt.state.views.get(),
+                views_before + 1,
+                "changed Cx::layout_size during async fallback Relayout must re-run view() in Pass 2"
+            );
+            assert_eq!(
+                rt.stats.rebuilds,
+                rebuilds_before + 1,
+                "Pass 2 layout-read settle must commit as Rebuild"
+            );
+            assert_eq!(rt.state.seen_size.get(), Some(size_after));
+        } else {
+            assert_eq!(
+                rt.state.views.get(),
+                views_before,
+                "unchanged Cx::layout_size during async fallback arrival must not rebuild view()"
+            );
+            assert_eq!(rt.stats.rebuilds, rebuilds_before);
+        }
     }
 }
