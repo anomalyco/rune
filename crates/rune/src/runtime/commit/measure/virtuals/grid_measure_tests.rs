@@ -263,24 +263,48 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         )
     }
 
-    // 1. Virtual grid populates >64 children per frame via EL_POOL and measures cleanly on single-list fast path.
+    // 1. Virtual grid (> 256 mounted cells) recycles its large Vec<El> buffer through EL_POOL.
     let mut rt = Runtime::new(S { tick: 0, eager: false }, view, (1400.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    for step in 1..10 {
+        if !rt.frame(step as f64 / 60.0) {
+            break;
+        }
+    }
     crate::el::pool::reset_pool_stats();
-    rt.update(|s, _| s.tick = 1);
-    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    rt.frame(1.0);
     let stats_grid = crate::el::pool::pool_stats();
     assert!(
-        stats_grid.children_hits > 0,
-        "virtual grid populate_virtual_children must reuse EL_POOL (stats={stats_grid:?})"
+        stats_grid.large_children_hits > 0 && stats_grid.large_children_misses == 0,
+        "steady virtual grid must reuse parked large Vec<El> from EL_POOL (stats={stats_grid:?})"
     );
     assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("g-0")));
+
+    // Direct buffer pointer & capacity reuse check for oversized (> 256) virtual child buffers.
+    crate::el::pool::clear_pool();
+    let mut first_buf = Vec::new();
+    crate::el::pool::extend_children(&mut first_buf, (0..400).map(|_| row().size(64.0, 28.0)));
+    let first_ptr = first_buf.as_ptr();
+    let first_cap = first_buf.capacity();
+    crate::el::pool::recycle_children(first_buf);
+    let mut second_buf = Vec::new();
+    crate::el::pool::extend_children(&mut second_buf, (0..400).map(|_| row().size(64.0, 28.0)));
+    assert_eq!(second_buf.as_ptr(), first_ptr, "pooled large children buffer must reuse exact pointer");
+    assert_eq!(second_buf.capacity(), first_cap, "pooled large children buffer must preserve capacity");
+    crate::el::pool::recycle_children(second_buf);
 
     // 2. Eager `.virtualize(..)` filters mounted children through EL_POOL and recycles prior Vec<El>.
     let mut ert = Runtime::new(S { tick: 0, eager: true }, view, (600.0, 320.0), Env::new(true, 1.0));
     ert.frame(0.0);
     crate::el::pool::reset_pool_stats();
-    ert.update(|s, _| s.tick = 1);
+    ert.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
     ert.frame(1.0 / 60.0);
     let stats_eager = crate::el::pool::pool_stats();
     assert!(
@@ -289,8 +313,27 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     );
     assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
 
-    // 3. Single-list resize updates measured viewport cleanly.
+    // 3. Single-list resize updates measured viewport and mounted rows identically to a fresh runtime.
     ert.set_viewport((800.0, 480.0), 1.0);
     ert.frame(2.0 / 60.0);
-    assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
+    ert.frame(3.0 / 60.0);
+    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 480.0), Env::new(true, 1.0));
+    fresh_ert.frame(0.0);
+    fresh_ert.frame(1.0 / 60.0);
+    let resized_rows: Vec<_> = ert
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    let fresh_rows: Vec<_> = fresh_ert
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("e-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    assert!(resized_rows.len() > 10, "resized viewport must mount > 10 rows");
+    assert_eq!(resized_rows, fresh_rows, "single-list resize must match freshly mounted rows & rects");
 }

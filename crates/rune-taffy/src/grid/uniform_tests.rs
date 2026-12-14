@@ -5,7 +5,10 @@ use taffy::tree::LayoutOutput;
 use crate::prelude::*;
 use crate::{BaselineLayoutStore, LayoutStore};
 
-use super::{reset_uniform_grid_hits, uniform_grid_hits};
+use super::{
+    reset_uniform_grid_hits, uniform_grid_cache_hits, uniform_grid_child_computes,
+    uniform_grid_hits,
+};
 
 fn assert_box_bit_eq(a: BoxLayout, b: BoxLayout, label: &str) {
     assert_eq!(
@@ -414,6 +417,16 @@ fn uniform_auto_rows_virtual_grid_shape_matches_baseline_and_skips_clean_childre
         uniform_grid_hits() > 0,
         "virtual grid shape must hit uniform fast path"
     );
+    assert_eq!(
+        uniform_grid_child_computes(),
+        cell_count as u64,
+        "cold layout must compute all {cell_count} cells"
+    );
+    assert_eq!(
+        uniform_grid_cache_hits(),
+        0,
+        "cold layout must have 0 cache hits"
+    );
     let (br0, bc0, bl0) = build_baseline(&mut base, &[]);
     assert_box_bit_eq(
         comp.box_layout(cr0),
@@ -439,6 +452,16 @@ fn uniform_auto_rows_virtual_grid_shape_matches_baseline_and_skips_clean_childre
     assert!(
         uniform_grid_hits() > 0,
         "warm virtual grid must still hit uniform fast path"
+    );
+    assert_eq!(
+        uniform_grid_cache_hits(),
+        (cell_count - 2) as u64,
+        "198 clean cells must hit cache_get directly"
+    );
+    assert_eq!(
+        uniform_grid_child_computes(),
+        2,
+        "only the 2 mutated cells must recurse compute_child_layout"
     );
     assert!(
         comp.last_computed_nodes() <= 10,

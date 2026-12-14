@@ -39,6 +39,8 @@ use super::{MAX_FAST_GRID_TRACKS, SimplePlace, parse_simple_placement};
 #[cfg(test)]
 thread_local! {
     static UNIFORM_GRID_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static UNIFORM_GRID_CACHE_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static UNIFORM_GRID_CHILD_COMPUTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -47,8 +49,20 @@ pub(crate) fn uniform_grid_hits() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) fn uniform_grid_cache_hits() -> u64 {
+    UNIFORM_GRID_CACHE_HITS.with(core::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn uniform_grid_child_computes() -> u64 {
+    UNIFORM_GRID_CHILD_COMPUTES.with(core::cell::Cell::get)
+}
+
+#[cfg(test)]
 pub(crate) fn reset_uniform_grid_hits() {
     UNIFORM_GRID_HITS.with(|c| c.set(0));
+    UNIFORM_GRID_CACHE_HITS.with(|c| c.set(0));
+    UNIFORM_GRID_CHILD_COMPUTES.with(|c| c.set(0));
 }
 
 pub(super) struct UniformGridCtx {
@@ -601,8 +615,12 @@ where
                 vertical_margins_are_collapsible: Line::FALSE,
             };
             let mut layout_output = if let Some(cached) = view.cache_get(child, &child_input) {
+                #[cfg(test)]
+                UNIFORM_GRID_CACHE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
                 cached
             } else {
+                #[cfg(test)]
+                UNIFORM_GRID_CHILD_COMPUTES.with(|c| c.set(c.get().wrapping_add(1)));
                 view.compute_child_layout(child, child_input)
             };
 

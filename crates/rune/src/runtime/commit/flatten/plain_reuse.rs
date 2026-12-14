@@ -47,14 +47,28 @@ fn keyed_path_matches(old_path: &str, parent_path: &str, key: &str) -> bool {
 }
 
 #[inline(always)]
+fn color_bits_eq(a: Color, b: Color) -> bool {
+    a.r.to_bits() == b.r.to_bits()
+        && a.g.to_bits() == b.g.to_bits()
+        && a.b.to_bits() == b.b.to_bits()
+        && a.a.to_bits() == b.a.to_bits()
+}
+
+#[inline(always)]
 fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
-    a.fill == b.fill
+    color_bits_eq(a.fill, b.fill)
         && a.radius.to_bits() == b.radius.to_bits()
         && a.opacity.to_bits() == b.opacity.to_bits()
         && a.cold.is_empty()
         && b.cold.is_empty()
-        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold)
-            || *a.box_paint() == *b.box_paint())
+        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) || {
+            let (ab, bb) = (a.box_paint(), b.box_paint());
+            color_bits_eq(ab.border, bb.border)
+                && color_bits_eq(ab.hover, bb.hover)
+                && color_bits_eq(ab.press, bb.press)
+                && ab.corners.map(f32::to_bits) == bb.corners.map(f32::to_bits)
+                && ab.border_width.to_bits() == bb.border_width.to_bits()
+        })
 }
 
 #[inline]
@@ -114,8 +128,8 @@ fn plain_text_eq(
         _ => *color,
     };
     expected_flags == old_t.flags
-        && old_t.color == expected_color
-        && (TextSpec::style_ptr_eq(new_t, old_t) || new_t.style == old_t.style)
+        && color_bits_eq(old_t.color, expected_color)
+        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches(new_t.style))
         && *max_lines == old_t.max_lines
         && reveal.to_bits() == old_t.reveal.to_bits()
         && *align == old_t.align
@@ -240,6 +254,15 @@ pub(super) fn try_reuse_plain_same_slot(
         || old_root.key.as_deref() != Some(key)
         || !keyed_path_matches(old_root.path.as_str(), t.path_buf, key)
     {
+        return None;
+    }
+    // Reject reuse if the old parent was a text node (e.g. `line_widgets` parent promoting
+    // children into hit targets) or was already moved, matching `keep_epoch.rs`.
+    let old_parent_plain = old_root
+        .parent()
+        .and_then(|p| old_nodes.get(p))
+        .is_some_and(|p| !p.is_moved_stub() && p.text().is_none());
+    if !old_parent_plain {
         return None;
     }
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {

@@ -810,12 +810,15 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     let mut rt = crate::Runtime::new(base_state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    // Toggle 2 cells out of 200: 198 unchanged cells reuse their same-slot spans cleanly.
+    // Switch active pair [0, 1] -> [2, 3] (4 cells change fill, 196 unchanged): 196 cells reuse.
     plain_reuse::reset_plain_slot_reuse_hits();
-    rt.update(|s, _| s.active = [2, 3]);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = [2, 3];
+    });
     rt.frame(1.0 / 60.0);
     let hits = plain_reuse::plain_slot_reuse_hits();
-    assert!(hits >= 196, "expected >= 196 reused cells when toggling 2/200, got {hits}");
+    assert_eq!(hits, 196, "expected exact 196 reused cells when switching [0, 1] -> [2, 3]");
 
     let mut fresh = crate::Runtime::new(rt.state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     fresh.frame(0.0);
@@ -916,4 +919,55 @@ fn plain_same_slot_reuse_handles_multi_leaf_rows() {
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "multi-leaf-rows");
     assert_eq!(rt.a11y_json(), fresh.a11y_json());
+
+    // Signed-zero float bit change (-0.0 vs +0.0) in fill must NOT reuse the mutated cell.
+    struct ZeroS {
+        neg: bool,
+    }
+    fn zero_view(s: &ZeroS, _: &mut crate::Cx<ZeroS>) -> El {
+        let r = if s.neg { -0.0 } else { 0.0 };
+        col().key("z-root").size(100.0, 40.0).child(
+            row()
+                .key("z-cell")
+                .size(80.0, 24.0)
+                .fill(Color { r, g: 0.0, b: 0.0, a: 1.0 }),
+        )
+    }
+    let mut zrt = crate::Runtime::new(ZeroS { neg: false }, zero_view, (100.0, 40.0), Env::new(true, 1.0));
+    zrt.frame(0.0);
+    plain_reuse::reset_plain_slot_reuse_hits();
+    zrt.update(|s, tx| {
+        tx.instant();
+        s.neg = true;
+    });
+    zrt.frame(1.0 / 60.0);
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 0, "signed-zero color bit mutation must miss reuse");
+
+    // Moving a keyed child from a line-widget text parent to a plain container at the same path
+    // must NOT opportunistically reuse the old slot (matching `keep_epoch.rs`).
+    struct LwS {
+        as_text_parent: bool,
+    }
+    fn lw_view(s: &LwS, _: &mut crate::Cx<LwS>) -> El {
+        let kid = row().key("lw-kid").size(80.0, 20.0).fill(Color::WHITE);
+        let host = if s.as_text_parent {
+            text("host").key("lw-host").size(120.0, 60.0).line_widget(0, 20.0, kid)
+        } else {
+            col().key("lw-host").size(120.0, 60.0).child(kid)
+        };
+        col().key("lw-root").size(120.0, 60.0).child(host)
+    }
+    let mut lrt = crate::Runtime::new(LwS { as_text_parent: true }, lw_view, (120.0, 60.0), Env::new(true, 1.0));
+    lrt.frame(0.0);
+    plain_reuse::reset_plain_slot_reuse_hits();
+    lrt.update(|s, tx| {
+        tx.instant();
+        s.as_text_parent = false;
+    });
+    lrt.frame(1.0 / 60.0);
+    assert_eq!(
+        plain_reuse::plain_slot_reuse_hits(),
+        0,
+        "child whose old parent had line_widget must not reuse across parent change"
+    );
 }
