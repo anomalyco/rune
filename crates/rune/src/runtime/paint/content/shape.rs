@@ -277,6 +277,7 @@ impl RuntimeCore {
         }
         self.note_atlas_miss_recovery();
         self.images.end_frame();
+        self.motion.or_non_text_fill_animating(build_anim);
         if was_idle && self.motion.flights().is_empty() {
             let sources = self.motion.anim_sources();
             let other_anim = self.animating

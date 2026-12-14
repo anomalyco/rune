@@ -240,14 +240,12 @@ impl PresentedMeta {
 impl Presented {
     /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
     /// keeps its stamp-vector heap capacity alive for the next idle settle.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn is_valid(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.valid)
     }
 
     /// Whether `this` holds the digest of the most recently presented frame (resting or active).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn has_shown(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.shown)
@@ -255,7 +253,6 @@ impl Presented {
 
     /// Promotes an already-shown frame digest to resting (`valid = true`) after an unchanged quiet
     /// `DisplayTick` confirms all motion has settled.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn mark_valid(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut()
@@ -267,7 +264,6 @@ impl Presented {
 
     /// Clears `valid` while keeping any already-recorded `shown` digest alive when an unchanged
     /// frame stays active (e.g. active trackpad gesture, pending dirty/live work, or tracing).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn clear_valid(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut() {
@@ -517,6 +513,19 @@ impl Presented {
         Self::record_surface(this, rt, config, PresentedSurface::default(), composed);
     }
 
+    /// Records the shown frame digest (`shown = true, valid = false`) so an active tick whose
+    /// visible pixels are identical can still skip acquiring and presenting a duplicate surface.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn record_shown_core(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        composed: bool,
+    ) {
+        Self::record_surface_inner(this, rt, config, PresentedSurface::default(), composed, false);
+    }
+
     #[inline(always)]
     pub(crate) fn record_surface(
         this: &mut Option<Self>,
@@ -652,7 +661,7 @@ impl Presented {
     /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
     /// same pixels already on screen (0 px movement, no pending work) and can skip acquiring and
     /// presenting a duplicate frame.
-    #[cfg(test)]
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn unchanged_tick_core(
         &self,
@@ -662,7 +671,6 @@ impl Presented {
         self.unchanged_tick_surface(rt, config, PresentedSurface::default())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn unchanged_tick_surface(
         &self,
         rt: &RuntimeCore,

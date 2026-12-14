@@ -678,20 +678,22 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        let mut animating = self.step_motion(app, dt, instant_scroll)
-            || live_animating
-            || live_size.layout_reads_moved
-            || self.host.keyboard_inset_animating();
+        let mut animating = self.step_motion(app, dt, instant_scroll);
+        let mut extra_anim =
+            live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() {
             let _motion = StageGuard::enter(FrameStage::Motion);
-            animating |= self.step_retained_present_after_motion();
+            extra_anim |= self.step_retained_present_after_motion();
         }
+        animating |= extra_anim;
+        let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.paint.fast.frame_quiet = false;
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
+        self.motion.or_non_text_fill_animating(prev_non_text_fill);
         if tx.cold().is_some_and(|cold| !cold.highlight_reads.is_empty()) {
             let _motion = StageGuard::enter(FrameStage::Motion);
             self.run_post_layout_highlight_reads(app, &mut tx);
@@ -722,9 +724,11 @@ impl RuntimeCore {
         }
         if self.time_scale <= 0.0 {
             self.motion.set_anim_sources(0);
+            self.motion.set_non_text_fill_animating(false);
         }
         if filling {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
+            self.motion.or_non_text_fill_animating(true);
         }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         self.finish_keep_frame_telemetry(

@@ -65,6 +65,10 @@ pub(crate) struct MotionState {
     /// Cached from `TreeState::has_secure_nodes` in `apply_node_flags` so `record_rewind` skips
     /// per-node security checks when the tree contains zero secure nodes.
     pub(super) has_secure_nodes: bool,
+    /// Any animation source other than `AnimSource::TEXT_FILL` (including unflagged sources such
+    /// as `build_anim`, `drawn_rect_wrote`, edge scroll, reports, or host keyboard insets) kept
+    /// the last frame animating.
+    non_text_fill_animating: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
     pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
@@ -150,6 +154,7 @@ impl MotionState {
             time_scaled: false,
             motion_needs_cause: false,
             has_secure_nodes: false,
+            non_text_fill_animating: false,
             loops: HashMap::default(),
             retreating_shadows: HashMap::default(),
             loop_wake: None,
@@ -427,6 +432,21 @@ impl MotionState {
     #[inline]
     pub(in crate::runtime) fn add_anim_sources(&mut self, bits: u16) {
         self.anim_sources |= bits;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn non_text_fill_animating(&self) -> bool {
+        self.non_text_fill_animating
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_non_text_fill_animating(&mut self, animating: bool) {
+        self.non_text_fill_animating = animating;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn or_non_text_fill_animating(&mut self, animating: bool) {
+        self.non_text_fill_animating |= animating;
     }
 
     #[inline]
