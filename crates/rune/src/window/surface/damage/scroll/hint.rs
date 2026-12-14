@@ -10,10 +10,7 @@ use crate::render::{Instance, Kind};
 use super::super::diff::{area_u64, bounds, intersect_rect, join};
 use super::geom::{clamp_blit_dst, moved_by, safe_clip_rect};
 use super::super::MANY;
-use super::{
-    MAX_DIRTY_PCT_DEN, MAX_DIRTY_PCT_NUM, MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan,
-    is_scroll_voter,
-};
+use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter};
 
 const RESYNC_INITIAL: usize = 512;
 const RESYNC_DIAG: usize = 64;
@@ -56,89 +53,67 @@ fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> 
     moved_by(n, o, idx, idy).then_some((idx, idy))
 }
 
-/// Result of the O(1) bounded-sample fast scroll delta probe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) enum FastDeltaProbe {
-    /// Dominant rigid axis-aligned scroll delta `(dx, dy)` detected.
-    Delta { dx: i32, dy: i32, saw_vertical: bool },
-    /// Stratified same-index voters split across competing non-zero rigid deltas whose non-dominant
-    /// moving footprint already exceeds `MAX_DIRTY_PCT_NUM` (`45%`) of the viewport — no single
-    /// rigid `ScrollBlit` can pass the dirty-area gate, so post-diff `vote_axis` can be skipped.
-    BimodalRejected,
-    /// No dominant delta detected by the O(1) probe.
-    None,
-}
-/// Result of [`super::plan_scroll_hinted`], carrying early bimodal rejection alongside `None`.
+/// Result of [`super::plan_scroll_hinted`], distinguishing a delta that was actually tested and
+/// rejected by `plan_scroll_for_delta` from a hinted vote-rect collection that produced no
+/// candidate without running `plan_scroll_for_delta`.
 pub(in super::super) enum HintedScrollOutcome {
     Planned(ScrollPlan),
-    BimodalRejected,
-    Rejected,
+    /// `plan_scroll_for_delta` ran on the hinted `(dx, dy)` and returned `None`.
+    RejectedAfterDelta,
+    /// Pre-check or hinted vote-rect collection failed before running `plan_scroll_for_delta`.
+    NoCandidate,
 }
 
-/// Optional pre-diff probe context forwarded into [`super::plan_scroll_with_context`] so
-/// post-diff scroll planning never re-runs `plan_scroll_for_delta` on an already-rejected delta,
-/// skips `Axis::Vertical` when the sampled probe saw only horizontal motion (`dy == 0`), and
-/// bails before `vote_axis` when competing moving panes already exceed `MAX_DIRTY_PCT_NUM`.
+/// Fixed-size set of deltas already evaluated and rejected by `plan_scroll_for_delta` within the
+/// current frame so post-diff planning never re-runs `plan_scroll_for_delta` on the same `(dx, dy)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct ScrollPlanContext {
-    pub tested_delta: Option<(i32, i32)>,
-    pub skip_vertical: bool,
-    pub bimodal_rejected: bool,
+    tested_deltas: [(i32, i32); 4],
+    tested_len: u8,
 }
 
-/// Checks whether the stratified same-index probe tally shows at least two distinct non-zero
-/// rigid deltas whose voter bounding footprints each cover `>= MAX_DIRTY_PCT_NUM` (`45%`) of the
-/// viewport. When true, whichever single delta `ScrollBlit` picks, the competing moving pane alone
-/// dirties `>= 45%` of the viewport and guarantees rejection.
-fn competing_deltas_exceed_dirty_cap(
-    tally: &[(i32, i32, u32, Option<[u32; 4]>); 4],
-    size: (u32, u32),
-) -> bool {
-    let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
-    if viewport_area == 0 {
-        return false;
+impl ScrollPlanContext {
+    /// Returns `true` if `delta` has already been tested and rejected by `plan_scroll_for_delta`.
+    #[inline]
+    pub(super) fn was_tested(&self, delta: (i32, i32)) -> bool {
+        self.tested_deltas[..usize::from(self.tested_len)].contains(&delta)
     }
-    let cap_lhs = viewport_area.saturating_mul(MAX_DIRTY_PCT_NUM);
-    let mut significant = 0usize;
-    let mut first_area = 0u64;
-    let mut second_area = 0u64;
-    for &(_, _, count, rect) in tally {
-        if count >= MIN_SCROLL_VOTES
-            && let Some(r) = rect
-        {
-            let a = area_u64(r);
-            if a > first_area {
-                second_area = first_area;
-                first_area = a;
-            } else if a > second_area {
-                second_area = a;
-            }
-            significant += 1;
+
+    /// Records `delta` as already tested and rejected by `plan_scroll_for_delta` (deduplicated,
+    /// without overwriting earlier recorded deltas).
+    #[inline]
+    pub(in super::super) fn record_tested(&mut self, delta: (i32, i32)) {
+        if self.was_tested(delta) {
+            return;
+        }
+        let idx = usize::from(self.tested_len);
+        if idx < self.tested_deltas.len() {
+            self.tested_deltas[idx] = delta;
+            self.tested_len += 1;
         }
     }
-    significant >= 2 && second_area.saturating_mul(MAX_DIRTY_PCT_DEN) >= cap_lhs
 }
 
-/// O(1) bounded-sample probe classifying whether `old[prefix..old_end]` -> `new[prefix..new_end]`
-/// has a dominant rigid scroll delta, a provably un-blittable bimodal split-velocity slide, or no
-/// fast delta before running `changed_inner_inline` or `vote_axis`.
-pub(in super::super) fn probe_fast_scroll_delta(
+/// O(1) bounded-sample probe detecting a dominant axis-aligned integer scroll delta `(dx, dy)`
+/// across `old[prefix..old_end]` -> `new[prefix..new_end]` before running `changed_inner_inline`
+/// or `vote_axis`. Checks both same-index pairs and bounded-offset anchors (for virtualized lists).
+pub(in super::super) fn detect_fast_scroll_delta(
     old: &[Instance],
     new: &[Instance],
     prefix: usize,
     suffix: usize,
     size: (u32, u32),
-) -> FastDeltaProbe {
+) -> Option<(i32, i32)> {
     if size.0 < 64
         || size.1 < 64
         || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
-        return FastDeltaProbe::None;
+        return None;
     }
     let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
     let min_len = old_mid.len().min(new_mid.len());
     if min_len < MIN_SCROLL_VOTES as usize {
-        return FastDeltaProbe::None;
+        return None;
     }
     let (max_dx, max_dy) = (
         (size.0 as f32).min(i32::MAX as f32),
@@ -161,8 +136,7 @@ pub(in super::super) fn probe_fast_scroll_delta(
             *best = Some(cand);
         }
     };
-    let mut tally = [(0i32, 0i32, 0u32, None::<[u32; 4]>); 4];
-    let mut saw_vertical = false;
+    let mut tally = [(0i32, 0i32, 0u32); 4];
     let samples = min_len.min(32);
     for k in 0..samples {
         let idx = stratified_probe_index(k, min_len, samples);
@@ -173,34 +147,20 @@ pub(in super::super) fn probe_fast_scroll_delta(
         let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
             continue;
         };
-        if dy != 0 {
-            saw_vertical = true;
-        }
-        let nb = bounds(n, size);
         for slot in &mut tally {
             if slot.2 == 0 || (slot.0 == dx && slot.1 == dy) {
                 slot.0 = dx;
                 slot.1 = dy;
-                if let Some(r) = nb {
-                    slot.3 = Some(slot.3.map_or(r, |prev| join(prev, r)));
-                }
                 slot.2 += 1;
                 break;
             }
         }
     }
-    if competing_deltas_exceed_dirty_cap(&tally, size) {
-        return FastDeltaProbe::BimodalRejected;
-    }
-    for &(dx, dy, count, _) in &tally {
+    for &(dx, dy, count) in &tally {
         consider(&mut best, count, dx, dy);
     }
     if best.is_some_and(|(hits, _, _, _)| hits.saturating_mul(8) >= (samples as u32).saturating_mul(7)) {
-        return best.map_or(FastDeltaProbe::None, |(_, _, dx, dy)| FastDeltaProbe::Delta {
-            dx,
-            dy,
-            saw_vertical: saw_vertical || dy != 0,
-        });
+        return best.map(|(_, _, dx, dy)| (dx, dy));
     }
     let probes = new_mid.len().min(32);
     let mut tested = [(0isize, 0i32, 0i32); 24];
@@ -247,9 +207,6 @@ pub(in super::super) fn probe_fast_scroll_delta(
                 let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
                     continue;
                 };
-                if dy != 0 {
-                    saw_vertical = true;
-                }
                 let shift = oi as isize - nj as isize;
                 if tested[..tested_len].contains(&(shift, dx, dy)) {
                     continue;
@@ -274,56 +231,16 @@ pub(in super::super) fn probe_fast_scroll_delta(
                 if best.is_some_and(|(h, _, _, _)| {
                     h.saturating_mul(8) >= (probes as u32).saturating_mul(7)
                 }) {
-                    return best.map_or(FastDeltaProbe::None, |(_, _, bdx, bdy)| {
-                        FastDeltaProbe::Delta {
-                            dx: bdx,
-                            dy: bdy,
-                            saw_vertical: saw_vertical || bdy != 0,
-                        }
-                    });
+                    return best.map(|(_, _, bdx, bdy)| (bdx, bdy));
                 }
             }
         }
     }
-    best.map_or(FastDeltaProbe::None, |(_, _, dx, dy)| FastDeltaProbe::Delta {
-        dx,
-        dy,
-        saw_vertical: saw_vertical || dy != 0,
-    })
-}
-
-/// O(1) bounded-sample probe returning the dominant axis-aligned integer scroll delta `(dx, dy)`
-/// across `old[prefix..old_end]` -> `new[prefix..new_end]`, if any.
-#[cfg(test)]
-pub(in super::super) fn detect_fast_scroll_delta(
-    old: &[Instance],
-    new: &[Instance],
-    prefix: usize,
-    suffix: usize,
-    size: (u32, u32),
-) -> Option<(i32, i32)> {
-    match probe_fast_scroll_delta(old, new, prefix, suffix, size) {
-        FastDeltaProbe::Delta { dx, dy, .. } => Some((dx, dy)),
-        FastDeltaProbe::BimodalRejected | FastDeltaProbe::None => None,
-    }
-}
-
-/// Outcome of [`collect_hinted_vote_rect`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HintedVoteRect {
-    /// Valid hinted vote rect covering at least `MIN_SCROLL_VOTES` matching voters.
-    Matched([u32; 4]),
-    /// The linear scan observed competing moving voters at a different delta whose combined
-    /// bounding footprint already covers `>= MAX_DIRTY_PCT_NUM` (`45%`) of the viewport alongside
-    /// the hinted delta, proving no single rigid `ScrollBlit` can succeed.
-    BimodalRejected,
-    /// Insufficient voters matched `(dx, dy)` without proving bimodal rejection.
-    None,
+    best.map(|(_, _, dx, dy)| (dx, dy))
 }
 
 /// Computes the exact `vote_rect` for a hinted integer scroll delta `(dx, dy)` in one linear
-/// two-pointer pass over `[prefix..end)`, avoiding `vote_axis`'s sort + hash map on clean scrolls,
-/// while tracking competing moving voters to detect bimodal split-velocity slides early.
+/// two-pointer pass over `[prefix..end)`, avoiding `vote_axis`'s sort + hash map on clean scrolls.
 pub(super) fn collect_hinted_vote_rect(
     old: &[Instance],
     new: &[Instance],
@@ -332,41 +249,14 @@ pub(super) fn collect_hinted_vote_rect(
     dx: i32,
     dy: i32,
     size: (u32, u32),
-) -> HintedVoteRect {
+) -> Option<[u32; 4]> {
     let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
     let (mut oi, mut nj) = (prefix, prefix);
     let mut acc: Option<[u32; 4]> = None;
     let mut votes = 0u32;
-    let mut competing_acc: Option<[u32; 4]> = None;
-    let mut competing_votes = 0u32;
-    let mut competing_delta: Option<(i32, i32)> = None;
     let mut remaining_probes = MAX_HINT_RESYNC_PROBES;
-    let (max_dx, max_dy) = (
-        (size.0 as f32).min(i32::MAX as f32),
-        (size.1 as f32).min(i32::MAX as f32),
-    );
     let shifted_voter = |o: &Instance, n: &Instance| {
         is_scroll_voter(o) && is_scroll_voter(n) && moved_by(n, o, dx, dy)
-    };
-    let mut note_competing = |o: &Instance, n: &Instance| {
-        if !is_scroll_voter(o) || !is_scroll_voter(n) {
-            return;
-        }
-        let Some((cdx, cdy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
-            return;
-        };
-        if (cdx, cdy) == (dx, dy) {
-            return;
-        }
-        match competing_delta {
-            None => competing_delta = Some((cdx, cdy)),
-            Some(prev) if prev != (cdx, cdy) => return,
-            Some(_) => {}
-        }
-        if let Some(nb) = bounds(n, size) {
-            competing_acc = Some(competing_acc.map_or(nb, |a| join(a, nb)));
-            competing_votes += 1;
-        }
     };
     while oi < old_end && nj < new_end {
         if shifted_voter(&old[oi], &new[nj]) {
@@ -382,10 +272,9 @@ pub(super) fn collect_hinted_vote_rect(
             nj += 1;
             continue;
         }
-        note_competing(&old[oi], &new[nj]);
         if remaining_probes == 0 {
-            if votes == 0 && competing_votes < MIN_SCROLL_VOTES {
-                return HintedVoteRect::None;
+            if votes == 0 {
+                return None;
             }
             oi += 1;
             nj += 1;
@@ -432,26 +321,8 @@ pub(super) fn collect_hinted_vote_rect(
             nj += 1;
         }
     }
-    let Some(rect) = acc else {
-        return HintedVoteRect::None;
-    };
-    if votes < MIN_SCROLL_VOTES || rect[2] <= rect[0] || rect[3] <= rect[1] {
-        return HintedVoteRect::None;
-    }
-    if competing_votes >= MIN_SCROLL_VOTES
-        && let Some(comp) = competing_acc
-    {
-        let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
-        if viewport_area > 0
-            && area_u64(comp).saturating_mul(MAX_DIRTY_PCT_DEN)
-                >= viewport_area.saturating_mul(MAX_DIRTY_PCT_NUM)
-            && area_u64(rect).saturating_mul(MAX_DIRTY_PCT_DEN)
-                >= viewport_area.saturating_mul(MAX_DIRTY_PCT_NUM)
-        {
-            return HintedVoteRect::BimodalRejected;
-        }
-    }
-    HintedVoteRect::Matched(rect)
+    let rect = acc?;
+    (votes >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
 }
 
 /// Zero-allocation, pairwise-disjoint `8×8` cell lower bound on the partial-damage pixel area

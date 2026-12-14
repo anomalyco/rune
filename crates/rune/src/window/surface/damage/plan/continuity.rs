@@ -119,9 +119,8 @@ fn scroll_beats_area(
 }
 
 /// Pre-diff scroll state carried from [`preplan_scroll_for_frame`] into [`postplan_scroll_for_frame`]
-/// so post-diff planning can reuse a deferred plan, skip `Axis::Vertical` when sampled `dy == 0`,
-/// avoid re-running `plan_scroll_for_delta` on an already-rejected `(dx, dy)`, or bail before
-/// `vote_axis` on bimodal split-velocity slides.
+/// so post-diff planning can reuse a deferred plan and skip re-running `plan_scroll_for_delta` on
+/// any `(dx, dy)` already evaluated and rejected in pre-diff planning.
 pub(super) struct PreplanState {
     prev_delta: Option<(i32, i32)>,
     deferred: Option<(scroll::ScrollPlan, Option<usize>)>,
@@ -150,7 +149,8 @@ fn scroll_image_damage_slice(
 
 /// Attempts the pre-diff hinted `ScrollBlit` probe using fast delta detection or previous-frame
 /// scroll continuity (`prev_delta`), caching `ImageDamage` across subsequent damage stages and
-/// returning probe context (`tested_delta`, `skip_vertical`, `bimodal_rejected`) on rejection.
+/// recording `(hdx, hdy)` in `ScrollPlanContext` only when `plan_scroll_for_delta` actually ran
+/// and rejected it.
 #[allow(clippy::too_many_arguments)]
 fn try_preplan_scroll(
     last: &[Instance],
@@ -170,23 +170,10 @@ fn try_preplan_scroll(
     if last.len() - start - end < 64 || instances.len() - start - end < 64 {
         return PreplanScroll::None(ctx);
     }
-    let (hdx, hdy) = match scroll::probe_fast_scroll_delta(last, instances, start, end, size) {
-        scroll::FastDeltaProbe::BimodalRejected => {
-            ctx.bimodal_rejected = true;
-            return PreplanScroll::None(ctx);
-        }
-        scroll::FastDeltaProbe::Delta { dx, dy, saw_vertical } => {
-            if !saw_vertical && dy == 0 {
-                ctx.skip_vertical = true;
-            }
-            (dx, dy)
-        }
-        scroll::FastDeltaProbe::None => {
-            let Some((pdx, pdy)) = prev_delta else {
-                return PreplanScroll::None(ctx);
-            };
-            (pdx, pdy)
-        }
+    let Some((hdx, hdy)) =
+        scroll::detect_fast_scroll_delta(last, instances, start, end, size).or(prev_delta)
+    else {
+        return PreplanScroll::None(ctx);
     };
     let dmg = super::cached_image_damage(
         image_damage_cache,
@@ -210,13 +197,11 @@ fn try_preplan_scroll(
         scroll_scratch,
     ) {
         scroll::HintedScrollOutcome::Planned(sp) => sp,
-        scroll::HintedScrollOutcome::BimodalRejected => {
-            ctx.bimodal_rejected = true;
-            ctx.tested_delta = Some((hdx, hdy));
+        scroll::HintedScrollOutcome::RejectedAfterDelta => {
+            ctx.record_tested((hdx, hdy));
             return PreplanScroll::None(ctx);
         }
-        scroll::HintedScrollOutcome::Rejected => {
-            ctx.tested_delta = Some((hdx, hdy));
+        scroll::HintedScrollOutcome::NoCandidate => {
             return PreplanScroll::None(ctx);
         }
     };
@@ -243,8 +228,7 @@ fn try_preplan_scroll(
 }
 
 /// Evaluates post-diff scroll planning (reusing `preplanned` or forwarding `ctx` into
-/// `scroll::plan_scroll_with_context` so rejected deltas, zero-`dy` vertical scans, and bimodal
-/// slides never repeat wasted work).
+/// `scroll::plan_scroll_with_context` so already-rejected deltas never re-run `plan_scroll_for_delta`).
 #[allow(clippy::too_many_arguments)]
 fn try_postplan_scroll(
     preplanned: Option<(scroll::ScrollPlan, Option<usize>)>,
@@ -262,9 +246,6 @@ fn try_postplan_scroll(
 ) -> Option<(scroll::ScrollPlan, Option<usize>)> {
     if let Some((sp, img_first_idx)) = preplanned {
         return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
-    }
-    if ctx.bimodal_rejected {
-        return None;
     }
     let dmg = super::cached_image_damage(
         image_damage_cache,

@@ -32,13 +32,11 @@ use geom::{
     stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
 use occlude::{collect_stationary_occluders, subtract_later_occluders};
-#[cfg(test)]
-pub(super) use hint::detect_fast_scroll_delta;
 pub(super) use hint::{
-    FastDeltaProbe, HintedScrollOutcome, ScrollPlanContext, prefer_scroll_over_area,
-    probe_fast_scroll_delta, should_fast_accept_scroll, worth_trying_scroll,
+    HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta, prefer_scroll_over_area,
+    should_fast_accept_scroll, worth_trying_scroll,
 };
-use hint::{HintedVoteRect, collect_hinted_vote_rect};
+use hint::collect_hinted_vote_rect;
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -240,7 +238,8 @@ fn vote_axis(
 }
 
 /// Plans a GPU [`ScrollBlit`] using precomputed `(prefix, suffix)` and hinted `(dx, dy)` without
-/// `vote_axis`, surfacing early bimodal rejection when competing moving panes exceed `45%`.
+/// `vote_axis`, distinguishing a rejected `plan_scroll_for_delta` run from a failed pre-check or
+/// hinted vote-rect collection so callers only deduplicate deltas that were actually evaluated.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_scroll_hinted(
     old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, dx: i32, dy: i32,
@@ -250,21 +249,19 @@ pub(super) fn plan_scroll_hinted(
     if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
         || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
-        return HintedScrollOutcome::Rejected;
+        return HintedScrollOutcome::NoCandidate;
     }
-    let vote_rect = match collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size) {
-        HintedVoteRect::Matched(r) => r,
-        HintedVoteRect::BimodalRejected => return HintedScrollOutcome::BimodalRejected,
-        HintedVoteRect::None => return HintedScrollOutcome::Rejected,
+    let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size) else {
+        return HintedScrollOutcome::NoCandidate;
     };
     let (Some((ol, oh)), Some((nl, nh))) = (validate_stream(old, size), validate_stream(new, size)) else {
-        return HintedScrollOutcome::Rejected;
+        return HintedScrollOutcome::NoCandidate;
     };
     let (has_layers, has_hazards) = (ol || nl, oh || nh);
     if has_layers { map_all_layer_ends(old, new, s); }
     match plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
         Some(plan) => HintedScrollOutcome::Planned(plan),
-        None => HintedScrollOutcome::Rejected,
+        None => HintedScrollOutcome::RejectedAfterDelta,
     }
 }
 
@@ -278,16 +275,16 @@ pub(super) fn plan_scroll(
     plan_scroll_with_context(old, new, size, extra_dirty, skip_prefix, hint, ScrollPlanContext::default(), s)
 }
 
-/// Like [`plan_scroll`], reusing pre-diff probe context (`ctx`) to bail before `vote_axis` on
-/// bimodal slides, skip `Axis::Vertical` when sampled `dy == 0`, and never re-run
-/// `plan_scroll_for_delta` on an already-rejected `(dx, dy)`.
+/// Like [`plan_scroll`], reusing pre-diff context (`ctx`) so post-diff planning never re-runs
+/// `plan_scroll_for_delta` on any delta that already ran and returned `None` (across both hinted
+/// and `vote_axis` candidates), while preserving full exactness across both axes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_scroll_with_context(
     old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
-    skip_prefix: usize, hint: Option<(i32, i32)>, ctx: ScrollPlanContext, s: &mut ScrollScratch,
+    skip_prefix: usize, hint: Option<(i32, i32)>, mut ctx: ScrollPlanContext, s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     s.idle_frames = 0;
-    if ctx.bimodal_rejected || size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
+    if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
         || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
         return None;
@@ -297,26 +294,22 @@ pub(super) fn plan_scroll_with_context(
     let (has_layers, has_hazards) = (ol || nl, oh || nh);
     let (prefix, suffix) = trim_common_edges(old, new, skip_prefix);
     if has_layers { map_all_layer_ends(old, new, s); }
-    let mut rejected = ctx.tested_delta;
-    if let Some((hdx, hdy)) = hint && rejected != Some((hdx, hdy)) {
-        match collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size) {
-            HintedVoteRect::BimodalRejected => return None,
-            HintedVoteRect::Matched(vote_rect) => {
-                if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
-                    return Some(plan);
-                }
-                rejected = Some((hdx, hdy));
-            }
-            HintedVoteRect::None => {}
+    if let Some((hdx, hdy)) = hint
+        && !ctx.was_tested((hdx, hdy))
+        && let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size)
+    {
+        if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
+            return Some(plan);
         }
+        ctx.record_tested((hdx, hdy));
     }
-    let axes: &[Axis] = if ctx.skip_vertical { &[Axis::Horizontal] } else { &[Axis::Vertical, Axis::Horizontal] };
-    for &axis in axes {
+    for axis in [Axis::Vertical, Axis::Horizontal] {
         let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else { continue };
-        if rejected == Some((dx, dy)) { continue; }
+        if ctx.was_tested((dx, dy)) { continue; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }
+        ctx.record_tested((dx, dy));
     }
     None
 }

@@ -28,8 +28,8 @@ pub(super) enum FastDiffOutcome {
     /// Exact partial-damage result computed without touching `Scratch::counts`.
     Done(InlineArea, usize),
     /// `> MANY` slice whose sampled mismatches translate rigidly across one or more deltas AND
-    /// whose streaming window is provably guaranteed to exceed `MANY` net additions without
-    /// populating `Scratch::counts`.
+    /// whose complete-`old` Bloom prefilter proves `new` contains `> MANY` unmatched additions
+    /// without populating `Scratch::counts`.
     BulkShifted,
     /// Delegate to the general streaming multiset diff.
     DelegateGeneral,
@@ -75,19 +75,21 @@ fn looks_like_bulk_shift(old: &[Instance], new: &[Instance], diffs: &[usize]) ->
     false
 }
 
-/// Zero-allocation stack Bloom filter proof that `changed_general` is mathematically guaranteed to
-/// hit `added > MANY` on equal-length `old` / `new` slices (`old.len() > MANY`).
+/// Zero-allocation stack Bloom prefilter proof that `changed_general` is mathematically guaranteed
+/// to exceed `MANY` net additions on equal-length trimmed slices (`old.len() == new.len()`).
 ///
-/// Mirrors `changed_inner_inline`'s exact streaming window `old_next < matched + MANY + 1`:
-/// inserting every `old[k]` hash into a 4096-bit stack Bloom filter (zero false negatives) lets us
-/// treat every `!bloom.contains(hash(&new[i]))` as a certified miss (`added_lb += 1`) and every
-/// potential hit as a conservative match (`matched_ub += 1`). Because `added_lb <= true_added` and
-/// `matched_ub >= true_matched` hold invariant at every step, reaching `added_lb > MANY` proves
-/// `true_added > MANY` with 100% losslessness and zero `Scratch::counts` HashMap allocations.
+/// Inserts **every** element of `old` into a 65,536-bit stack Bloom filter (`[u64; 1024]`, 8 KiB,
+/// `k = 2` hashes) before probing `new`. Because a Bloom filter has zero false negatives against
+/// the complete `old` multiset, any `inst` in `new` that misses either bit is 100% guaranteed not
+/// to appear *anywhere* in `old`, so it is a genuine unmatched addition regardless of element
+/// ordering or duplicates (for example `A×1025, B×1024 -> B×1024, A, C, A×1023` records only `1`
+/// miss for `C` and stays on the exact general path). Once `misses > MANY`, `changed_general` is
+/// mathematically guaranteed to overflow `max_added = MANY` and return
+/// `middle_union_with_occlude(..., Area::Many)` without allocating `Scratch::counts`.
 fn proves_many_added_bloom(old: &[Instance], new: &[Instance]) -> bool {
-    const WORDS: usize = 64; // 4,096 bits = 512 bytes on the stack
+    const WORDS: usize = 1024; // 65,536 bits = 8 KiB on the stack
     const BIT_MASK: usize = WORDS * 64 - 1;
-    const MAX_NEW_PROBES: usize = MANY + 1 + 256;
+    const MAX_BLOOM_OLD: usize = 32_768;
     #[inline]
     fn mix(h: u64) -> (usize, usize) {
         let mut x = h ^ (h >> 33);
@@ -97,32 +99,25 @@ fn proves_many_added_bloom(old: &[Instance], new: &[Instance]) -> bool {
         x ^= x >> 33;
         ((x as usize) & BIT_MASK, ((x >> 16) as usize) & BIT_MASK)
     }
-    if old.len() <= MANY {
+    if old.len() <= MANY || new.len() <= MANY || old.len() > MAX_BLOOM_OLD {
         return false;
     }
     let mut bits = [0u64; WORDS];
-    let mut old_next = 0usize;
-    let mut matched_ub = 0usize;
-    let mut added_lb = 0usize;
-    let limit = new.len().min(MAX_NEW_PROBES);
-    for inst in &new[..limit] {
-        let target_old = matched_ub.saturating_add(MANY + 1).min(old.len());
-        while old_next < target_old {
-            let (b0, b1) = mix(hash(&old[old_next]));
-            bits[b0 >> 6] |= 1u64 << (b0 & 63);
-            bits[b1 >> 6] |= 1u64 << (b1 & 63);
-            old_next += 1;
-        }
+    for inst in old {
+        let (b0, b1) = mix(hash(inst));
+        bits[b0 >> 6] |= 1u64 << (b0 & 63);
+        bits[b1 >> 6] |= 1u64 << (b1 & 63);
+    }
+    let mut misses = 0usize;
+    for inst in new {
         let (b0, b1) = mix(hash(inst));
         if (bits[b0 >> 6] & (1u64 << (b0 & 63))) == 0
             || (bits[b1 >> 6] & (1u64 << (b1 & 63))) == 0
         {
-            added_lb += 1;
-            if added_lb > MANY {
+            misses += 1;
+            if misses > MANY {
                 return true;
             }
-        } else {
-            matched_ub += 1;
         }
     }
     false
