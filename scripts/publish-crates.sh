@@ -307,9 +307,9 @@ if [ "$rewritten_count" -lt 7 ]; then
   exit 1
 fi
 
-# Copy canonical WGSL shader sources into staged crates/rune-paint/shaders/ so rune-paint's
-# build.rs derives shader_consts strictly inside the packaged .crate archive.
-echo "==> Copying WGSL shader sources into staged rune-ui-paint"
+# Verify crate-local WGSL shader copies in crates/rune-paint/shaders/ exist and match the
+# canonical shaders in crates/rune-render/src/shaders/ (byte-exact after CRLF -> LF).
+echo "==> Verifying crate-local WGSL shader sources in staged rune-ui-paint"
 PAINT_SHADER_FILES=(
   "clip.wgsl"
   "shader.wgsl"
@@ -318,12 +318,36 @@ PAINT_SHADER_FILES=(
   "backdrop_blur.wgsl"
   "backdrop_composite.wgsl"
 )
-mkdir -p "$SRC/crates/rune-paint/shaders"
+if python3 -c 'import sys' >/dev/null 2>&1; then
+  shader_cmp_mode="python3"
+elif command -v perl >/dev/null 2>&1; then
+  shader_cmp_mode="perl"
+else
+  echo "error: python3 or perl is required to verify CRLF-normalized shader parity" >&2
+  exit 1
+fi
+shaders_equal_lf() {
+  case "$shader_cmp_mode" in
+    python3)
+      python3 -c 'import pathlib, sys; a, b = (pathlib.Path(p).read_bytes().replace(b"\r\n", b"\n") for p in sys.argv[1:3]); sys.exit(0 if a == b else 1)' "$1" "$2"
+      ;;
+    perl)
+      perl -0777 -e '
+        sub rd { open my $fh, "<:raw", $_[0] or exit 2; local $/; my $s = <$fh>; $s =~ s/\r\n/\n/g; $s }
+        exit(rd($ARGV[0]) eq rd($ARGV[1]) ? 0 : 1);
+      ' "$1" "$2"
+      ;;
+  esac
+}
 for rel in "${PAINT_SHADER_FILES[@]}"; do
   src_f="$SRC/crates/rune-render/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
   [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  cp "$src_f" "$dst_f"
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-paint shader missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  if ! shaders_equal_lf "$src_f" "$dst_f"; then
+    printf 'error: crates/rune-paint/shaders/%s differs from crates/rune-render/src/shaders/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    exit 1
+  fi
 done
 
 # Copy MIT LICENSE into each MIT crate folder so every .crate tarball includes its license text.
