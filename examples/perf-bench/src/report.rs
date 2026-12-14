@@ -37,7 +37,7 @@ pub(crate) struct BaselineRow {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Scorecard {
-    pub git_rev: String,
+    pub git_rev: &'static str,
     pub platform: String,
     pub profile: &'static str,
     pub results: Vec<BenchResult>,
@@ -150,26 +150,22 @@ pub(crate) fn format_delta_bytes(delta: f64) -> String {
     format!("{sign}{}", format_bytes(delta.abs()))
 }
 
-pub(crate) fn git_rev() -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+pub(crate) const fn build_git_rev() -> &'static str {
+    match option_env!("RUNE_BENCH_GIT_REV") {
+        Some(rev) if !rev.is_empty() => rev,
+        _ => "unknown",
+    }
 }
 
 pub(crate) fn platform_label() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-pub(crate) fn build_profile() -> &'static str {
-    if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "optimized"
+pub(crate) const fn build_profile() -> &'static str {
+    match option_env!("RUNE_BENCH_PROFILE") {
+        Some(profile) if !profile.is_empty() => profile,
+        _ if cfg!(debug_assertions) => "debug",
+        _ => "release",
     }
 }
 
@@ -202,8 +198,10 @@ pub(crate) fn to_json_value(card: &Scorecard) -> Value {
     json!({
         "schema": SCHEMA,
         "gitRev": card.git_rev,
+        "binaryRev": card.git_rev,
         "platform": card.platform,
         "profile": card.profile,
+        "binaryProfile": card.profile,
         "results": rows,
     })
 }

@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Cross-platform reproducible benchmark runner for Rune.
+"""Cross-platform reproducible benchmark runner for Rune (Python 3.10+ stdlib only).
 
 Runs `examples/perf-bench` (building with `--profile perf` or reusing an existing
-`--binary`), optionally adds `examples/shelf-bench` metrics when present
-(`--with-shelf`), and optionally collects Cargo dependency / build / artifact
-size metrics (`--build-metrics`). Emits a single unified JSON scorecard and
-Markdown summary table, with `--compare <prev.json>` diffing every row.
-
-Python 3 standard library only (macOS, Windows, Linux).
+`--profile perf` `--binary`), optionally adds `examples/shelf-bench` metrics when
+present (`--with-shelf`), and optionally collects Cargo dependency, build, and
+artifact-size metrics (`--build-metrics`). Emits a single unified JSON scorecard
+and Markdown summary table, with `--compare <prev.json>` diffing every row.
 """
 
 from __future__ import annotations
@@ -25,12 +23,20 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from typing import Any
+
+from perf_binary import perf_binary
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCHEMA = "rune.bench.suite.v1"
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+TIME_TO_NS: dict[str, float] = {
+    "ns": 1.0,
+    "us": 1e3,
+    "ms": 1e6,
+    "s": 1e9,
+}
 
 
 def git_rev(root: pathlib.Path) -> str:
@@ -52,15 +58,22 @@ def platform_label() -> str:
     return f"{sys_name}-{machine}"
 
 
-def target_dir(root: pathlib.Path) -> pathlib.Path:
-    env_dir = os.environ.get("CARGO_TARGET_DIR")
+def resolve_binary_path(path: pathlib.Path) -> pathlib.Path:
+    """Appends `.exe` on Windows when missing and validates `--profile perf` layout."""
+    candidate = path
+    if os.name == "nt" and not candidate.is_file() and candidate.suffix.lower() != ".exe":
+        with_exe = candidate.with_name(candidate.name + ".exe")
+        if with_exe.is_file():
+            candidate = with_exe
+    return perf_binary(candidate)
+
+
+def target_dir(root: pathlib.Path, env: dict[str, str] | None = None) -> pathlib.Path:
+    src_env = env if env is not None else os.environ
+    env_dir = src_env.get("CARGO_TARGET_DIR")
     if env_dir:
         return pathlib.Path(env_dir).resolve()
     return root / "target"
-
-
-def perf_binary_path(root: pathlib.Path, name: str) -> pathlib.Path:
-    return target_dir(root) / "perf" / f"{name}{EXE_SUFFIX}"
 
 
 def run_cmd(
@@ -86,15 +99,44 @@ def run_cmd(
     return proc, elapsed_s
 
 
-def build_perf_binary(root: pathlib.Path, package: str, bin_name: str | None = None) -> pathlib.Path:
-    cmd = ["cargo", "build", "--profile", "perf", "-p", package]
+def build_perf_binary(
+    root: pathlib.Path,
+    package: str,
+    bin_name: str | None = None,
+    target: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[pathlib.Path, float]:
+    """Builds `package` with `--profile perf` and resolves Cargo's exact emitted executable path."""
+    cmd = ["cargo", "build", "--profile", "perf", "-p", package, "--message-format=json-render-diagnostics"]
     if bin_name:
         cmd.extend(["--bin", bin_name])
-    run_cmd(cmd, cwd=root)
-    path = perf_binary_path(root, bin_name or package)
-    if not path.is_file():
-        raise FileNotFoundError(f"expected built binary at {path}")
-    return path
+    if target:
+        cmd.extend(["--target", target])
+    proc, elapsed_s = run_cmd(cmd, cwd=root, env=env)
+    want_name = bin_name or package
+    emitted: pathlib.Path | None = None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        exe = msg.get("executable")
+        if not exe:
+            continue
+        target_info = msg.get("target") or {}
+        if target_info.get("name") == want_name:
+            emitted = pathlib.Path(exe)
+    if emitted is None:
+        base = target_dir(root, env)
+        emitted = (base / target / "perf" if target else base / "perf") / f"{want_name}{EXE_SUFFIX}"
+    if not emitted.is_file():
+        raise FileNotFoundError(f"expected built binary at {emitted}")
+    return perf_binary(emitted), elapsed_s
 
 
 def run_perf_bench(
@@ -107,9 +149,17 @@ def run_perf_bench(
     if filt:
         cmd.extend(["--filter", filt])
     proc, _ = run_cmd(cmd, cwd=ROOT)
+    if proc.stderr.strip():
+        sys.stderr.write(proc.stderr)
     data = json.loads(proc.stdout)
     if not isinstance(data, dict) or "results" not in data:
         raise RuntimeError(f"unexpected perf-bench JSON output:\n{proc.stdout[:500]}")
+    profile = data.get("binaryProfile") or data.get("profile")
+    if profile and profile != "perf":
+        raise RuntimeError(
+            f"refusing to accept non-perf binary output from {binary}: binaryProfile={profile!r}. "
+            "Rebuild with `cargo build --profile perf -p perf-bench`."
+        )
     return data
 
 
@@ -186,11 +236,11 @@ def _run_shelf_probe(binary: pathlib.Path, flag: str, runs: int) -> dict[str, An
     return out
 
 
-def collect_shelf_bench(root: pathlib.Path, runs: int) -> dict[str, Any]:
+def collect_shelf_bench(root: pathlib.Path, runs: int, target: str | None = None) -> dict[str, Any]:
     shelf_dir = root / "examples" / "shelf-bench"
     if not shelf_dir.is_dir():
         return {"available": False, "reason": "examples/shelf-bench not present"}
-    binary = build_perf_binary(root, "shelf-bench")
+    binary, _ = build_perf_binary(root, "shelf-bench", target=target)
     probes = [
         ("shelf_first_pixels", "--first-pixels", "ms"),
         ("shelf_idle_ram", "--idle-ram", "MiB"),
@@ -214,73 +264,63 @@ def collect_shelf_bench(root: pathlib.Path, runs: int) -> dict[str, Any]:
     return {"available": True, "binary": str(binary), "results": rows}
 
 
-def parse_cargo_lock_stats(root: pathlib.Path) -> dict[str, int]:
-    lock_path = root / "Cargo.lock"
-    if not lock_path.is_file():
-        return {
-            "totalPackages": 0,
-            "workspacePackages": 0,
-            "thirdPartyCrates": 0,
-            "procMacroCrates": 0,
-            "buildScriptCrates": 0,
-        }
-    with lock_path.open("rb") as fh:
-        lock_data = tomllib.load(fh)
-    packages = lock_data.get("package", [])
-    total = len(packages)
-    workspace_count = 0
+def collect_dependency_stats(root: pathlib.Path) -> dict[str, Any]:
+    """Queries `cargo metadata --locked --format-version 1` for exact dependency classification.
+
+    Never falls back to heuristic name/dependency guesses: returns `available: false` and `null`
+    counts if `cargo metadata` fails.
+    """
+    unavailable: dict[str, Any] = {
+        "available": False,
+        "status": "unavailable",
+        "totalPackages": None,
+        "workspacePackages": None,
+        "vendoredPathCrates": None,
+        "thirdPartyCrates": None,
+        "procMacroCrates": None,
+        "buildScriptCrates": None,
+    }
+    try:
+        full_proc, _ = run_cmd(
+            ["cargo", "metadata", "--locked", "--format-version", "1"],
+            cwd=root,
+            timeout=180,
+        )
+        meta = json.loads(full_proc.stdout)
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        unavailable["error"] = str(exc)
+        return unavailable
+
+    ws_ids = set(meta.get("workspace_members", []))
+    packages = meta.get("packages", [])
+    vendored_path = 0
     third_party = 0
-    proc_macro_names: set[str] = set()
-    build_script_names: set[str] = set()
+    proc_macro = 0
+    build_script = 0
 
     for pkg in packages:
-        source = pkg.get("source")
-        if source is None:
-            workspace_count += 1
+        if pkg.get("id") in ws_ids:
+            continue
+        if pkg.get("source") is None:
+            vendored_path += 1
         else:
             third_party += 1
-        name = pkg.get("name", "")
-        deps = pkg.get("dependencies", [])
-        dep_names = {d.split()[0] for d in deps}
-        if "proc-macro2" in dep_names or "syn" in dep_names or name.endswith("-derive") or name.endswith("-macros") or name.endswith("-macro"):
-            if source is not None:
-                proc_macro_names.add(name)
-        if any(d in dep_names for d in ("cc", "bindgen", "pkg-config", "cmake", "autocfg", "rustc_version", "version_check")):
-            if source is not None:
-                build_script_names.add(name)
+        targets = pkg.get("targets", [])
+        if any("proc-macro" in t.get("kind", []) for t in targets):
+            proc_macro += 1
+        if any("custom-build" in t.get("kind", []) for t in targets):
+            build_script += 1
 
-    # Enrich with exact cargo metadata when available (still zero compilation).
-    try:
-        proc, _ = run_cmd(["cargo", "metadata", "--format-version", "1"], cwd=root, timeout=180)
-        meta = json.loads(proc.stdout)
-        ws_ids = set(meta.get("workspace_members", []))
-        exact_proc = 0
-        exact_build = 0
-        exact_third = 0
-        for pkg in meta.get("packages", []):
-            if pkg.get("id") in ws_ids:
-                continue
-            exact_third += 1
-            targets = pkg.get("targets", [])
-            if any("proc-macro" in t.get("kind", []) for t in targets):
-                exact_proc += 1
-            if any("custom-build" in t.get("kind", []) for t in targets):
-                exact_build += 1
-        return {
-            "totalPackages": total,
-            "workspacePackages": len(ws_ids),
-            "thirdPartyCrates": exact_third,
-            "procMacroCrates": exact_proc,
-            "buildScriptCrates": exact_build,
-        }
-    except (OSError, RuntimeError, json.JSONDecodeError):
-        return {
-            "totalPackages": total,
-            "workspacePackages": workspace_count,
-            "thirdPartyCrates": third_party,
-            "procMacroCrates": len(proc_macro_names),
-            "buildScriptCrates": len(build_script_names),
-        }
+    return {
+        "available": True,
+        "status": "ok",
+        "totalPackages": len(packages),
+        "workspacePackages": len(ws_ids),
+        "vendoredPathCrates": vendored_path,
+        "thirdPartyCrates": third_party,
+        "procMacroCrates": proc_macro,
+        "buildScriptCrates": build_script,
+    }
 
 
 def dir_size_bytes(path: pathlib.Path) -> int:
@@ -298,52 +338,55 @@ def dir_size_bytes(path: pathlib.Path) -> int:
     return total
 
 
-def stripped_size_bytes(binary: pathlib.Path) -> int:
-    if not binary.is_file():
-        return 0
+def try_stripped_size_bytes(binary: pathlib.Path | None) -> int | None:
+    """Returns the stripped executable byte size when `strip` succeeds, else `None`."""
+    if binary is None or not binary.is_file():
+        return None
+    if os.name == "nt":
+        return None
     strip_tool = shutil.which("strip")
-    if not strip_tool or os.name == "nt":
-        return binary.stat().st_size
+    if not strip_tool:
+        return None
     with tempfile.TemporaryDirectory(prefix="rune-strip-") as tmp:
         copy = pathlib.Path(tmp) / binary.name
         shutil.copy2(binary, copy)
         res = subprocess.run([strip_tool, str(copy)], capture_output=True)
         if res.returncode == 0 and copy.is_file():
             return copy.stat().st_size
-    return binary.stat().st_size
+    return None
 
 
-def collect_build_metrics(root: pathlib.Path, package: str) -> dict[str, Any]:
-    lock_stats = parse_cargo_lock_stats(root)
+def collect_build_metrics(root: pathlib.Path, package: str, target: str | None = None) -> dict[str, Any]:
+    dep_stats = collect_dependency_stats(root)
     with tempfile.TemporaryDirectory(prefix="rune-bench-build-") as tmp:
         tmp_target = pathlib.Path(tmp) / "target"
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = str(tmp_target)
 
-        _, cold_debug_s = run_cmd(
-            ["cargo", "build", "-p", package],
-            cwd=root,
-            env=env,
-        )
+        debug_cmd = ["cargo", "build", "-p", package]
+        if target:
+            debug_cmd.extend(["--target", target])
+        _, cold_debug_s = run_cmd(debug_cmd, cwd=root, env=env)
         debug_target_bytes = dir_size_bytes(tmp_target)
 
-        _, clean_perf_s = run_cmd(
-            ["cargo", "build", "--profile", "perf", "-p", package],
-            cwd=root,
-            env=env,
-        )
-        perf_bin = tmp_target / "perf" / f"{package}{EXE_SUFFIX}"
-        raw_bin_bytes = perf_bin.stat().st_size if perf_bin.is_file() else 0
-        strip_bin_bytes = stripped_size_bytes(perf_bin)
+        perf_bin: pathlib.Path | None = None
+        try:
+            perf_bin, clean_perf_s = build_perf_binary(root, package, target=target, env=env)
+        except FileNotFoundError:
+            clean_perf_s = 0.0
+            perf_bin = None
+
+        binary_bytes = perf_bin.stat().st_size if (perf_bin and perf_bin.is_file()) else None
+        stripped_bytes = try_stripped_size_bytes(perf_bin)
         total_target_bytes = dir_size_bytes(tmp_target)
 
     return {
         "package": package,
-        "cargoLock": lock_stats,
+        "dependencies": dep_stats,
         "coldDebugBuildSeconds": round(cold_debug_s, 3),
-        "cleanPerfBuildSeconds": round(clean_perf_s, 3),
-        "perfBinaryBytes": raw_bin_bytes,
-        "strippedBinaryBytes": strip_bin_bytes,
+        "cleanPerfBuildSeconds": round(clean_perf_s, 3) if perf_bin is not None else None,
+        "binaryBytes": binary_bytes,
+        "strippedBinaryBytes": stripped_bytes,
         "debugTargetBytes": debug_target_bytes,
         "totalTargetBytes": total_target_bytes,
     }
@@ -367,7 +410,9 @@ def format_delta_bytes(delta: float) -> str:
     return f"{sign}{format_bytes(abs(delta))}"
 
 
-def format_value(value: float, unit: str) -> str:
+def format_value(value: float | None, unit: str) -> str:
+    if value is None:
+        return "n/a"
     if unit == "ms":
         return f"{value:.3f} ms"
     if unit == "us":
@@ -385,61 +430,103 @@ def format_value(value: float, unit: str) -> str:
     return f"{value:.3f} {unit}".strip()
 
 
+def to_ns(value: float, unit: str) -> float | None:
+    scale = TIME_TO_NS.get(unit)
+    return value * scale if scale is not None else None
+
+
 def unified_rows(scorecard: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     perf = scorecard.get("perfBench") or {}
     for r in perf.get("results", []):
+        unit = r.get("unit", "ms")
+        median = float(r.get("median", 0.0))
+        median_ns = float(r["medianNs"]) if "medianNs" in r else (to_ns(median, unit) or 0.0)
+        p95 = float(r.get("p95", 0.0))
         rows.append(
             {
                 "name": r["name"],
-                "unit": r.get("unit", "ms"),
-                "value": float(r.get("median", 0.0)),
-                "p95": float(r.get("p95", 0.0)),
+                "unit": unit,
+                "value": median,
+                "medianNs": median_ns,
+                "p95": p95,
                 "allocs": float(r.get("allocs", 0.0)),
                 "allocBytes": float(r.get("allocBytes", 0.0)),
                 "heapLiveBytes": int(r.get("heapLiveBytes", 0)),
-                "lowerIsBetter": True,
             }
         )
     shelf = scorecard.get("shelfBench") or {}
     for r in shelf.get("results", []):
-        rows.append(
-            {
-                "name": r["name"],
-                "unit": r.get("unit", "ms"),
-                "value": float(r.get("median", 0.0)),
-                "lowerIsBetter": True,
-            }
-        )
+        unit = r.get("unit", "ms")
+        median = float(r.get("median", 0.0))
+        row: dict[str, Any] = {
+            "name": r["name"],
+            "unit": unit,
+            "value": median,
+        }
+        ns_val = to_ns(median, unit)
+        if ns_val is not None:
+            row["medianNs"] = ns_val
+        rows.append(row)
     bm = scorecard.get("buildMetrics")
     if isinstance(bm, dict):
-        lock = bm.get("cargoLock", {})
+        deps = bm.get("dependencies") or bm.get("cargoLock") or {}
         extras = [
-            ("build_third_party_crates", "count", lock.get("thirdPartyCrates")),
-            ("build_proc_macro_crates", "count", lock.get("procMacroCrates")),
-            ("build_script_crates", "count", lock.get("buildScriptCrates")),
+            ("build_third_party_crates", "count", deps.get("thirdPartyCrates")),
+            ("build_vendored_path_crates", "count", deps.get("vendoredPathCrates")),
+            ("build_proc_macro_crates", "count", deps.get("procMacroCrates")),
+            ("build_script_crates", "count", deps.get("buildScriptCrates")),
             ("build_cold_debug_s", "s", bm.get("coldDebugBuildSeconds")),
             ("build_clean_perf_s", "s", bm.get("cleanPerfBuildSeconds")),
+            ("build_binary_bytes", "bytes", bm.get("binaryBytes")),
             ("build_stripped_binary_bytes", "bytes", bm.get("strippedBinaryBytes")),
             ("build_target_bytes", "bytes", bm.get("totalTargetBytes")),
         ]
         for name, unit, val in extras:
+            row = {
+                "name": name,
+                "unit": unit,
+                "value": float(val) if val is not None else None,
+            }
             if val is not None:
-                rows.append(
-                    {
-                        "name": name,
-                        "unit": unit,
-                        "value": float(val),
-                        "lowerIsBetter": True,
-                    }
-                )
+                ns_val = to_ns(float(val), unit)
+                if ns_val is not None:
+                    row["medianNs"] = ns_val
+            rows.append(row)
     return rows
 
 
+def format_diff_col(b: dict[str, Any], r: dict[str, Any]) -> str:
+    b_val = b.get("value")
+    c_val = r.get("value")
+    if b_val is None or c_val is None:
+        return "n/a"
+    b_unit = b.get("unit") or ""
+    c_unit = r.get("unit") or ""
+    b_ns = b.get("medianNs") if "medianNs" in b else to_ns(float(b_val), b_unit)
+    c_ns = r.get("medianNs") if "medianNs" in r else to_ns(float(c_val), c_unit)
+    if b_ns is not None and c_ns is not None:
+        return f"{b_ns / c_ns:.2f}x" if c_ns > 0 else "n/a"
+    if b_unit == "bytes" and c_unit == "bytes":
+        pct = ((float(c_val) - float(b_val)) / float(b_val) * 100.0) if float(b_val) > 0 else 0.0
+        return f"{format_delta_bytes(float(c_val) - float(b_val))} ({pct:+.1f}%)"
+    if b_unit == "MiB" and c_unit == "MiB":
+        delta = float(c_val) - float(b_val)
+        pct = (delta / float(b_val) * 100.0) if float(b_val) > 0 else 0.0
+        return f"{delta:+.2f} MiB ({pct:+.1f}%)"
+    if b_unit == "count" and c_unit == "count":
+        delta = float(c_val) - float(b_val)
+        return f"{delta:+.0f}"
+    delta = float(c_val) - float(b_val)
+    return f"{delta:+.2f} {c_unit}".strip()
+
+
 def render_markdown(scorecard: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
+    bin_rev = scorecard.get("binaryRev") or scorecard.get("gitRev", "unknown")
+    bin_profile = scorecard.get("binaryProfile", "unknown")
     header = (
         f"### Rune Benchmark Scorecard (`{scorecard.get('platform', 'unknown')}`, "
-        f"rev `{scorecard.get('gitRev', 'unknown')}`)\n"
+        f"binary rev `{bin_rev}`, profile `{bin_profile}`)\n"
     )
     rows = unified_rows(scorecard)
     if baseline is None:
@@ -471,17 +558,7 @@ def render_markdown(scorecard: dict[str, Any], baseline: dict[str, Any] | None =
                 f"| `{r['name']}` | — | {format_value(r['value'], r['unit'])} | new | — | — |"
             )
             continue
-        unit = b.get("unit") or r["unit"]
-        b_val = float(b["value"])
-        c_val = float(r["value"])
-        if unit in ("ms", "us", "ns", "s"):
-            diff_col = f"{b_val / c_val:.2f}x" if c_val > 0 else "n/a"
-        elif unit == "bytes":
-            pct = ((c_val - b_val) / b_val * 100.0) if b_val > 0 else 0.0
-            diff_col = f"{format_delta_bytes(c_val - b_val)} ({pct:+.1f}%)"
-        else:
-            delta = c_val - b_val
-            diff_col = f"{delta:+.0f}"
+        diff_col = format_diff_col(b, r)
         if "allocs" in r and "allocs" in b:
             alloc_col = (
                 f"{r['allocs'] - b['allocs']:+.1f} "
@@ -494,7 +571,7 @@ def render_markdown(scorecard: dict[str, Any], baseline: dict[str, Any] | None =
         else:
             heap_col = "—"
         lines.append(
-            f"| `{r['name']}` | {format_value(b_val, unit)} | {format_value(c_val, unit)} | "
+            f"| `{r['name']}` | {format_value(b['value'], b['unit'])} | {format_value(r['value'], r['unit'])} | "
             f"{diff_col} | {alloc_col} | {heap_col} |"
         )
     return "\n".join(lines) + "\n"
@@ -502,13 +579,18 @@ def render_markdown(scorecard: dict[str, Any], baseline: dict[str, Any] | None =
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Rune perf-bench and optional shelf-bench / build metrics.",
+        description="Run Rune perf-bench and optional shelf-bench / build metrics (Python 3.10+).",
     )
     parser.add_argument(
         "--binary",
         type=pathlib.Path,
         default=None,
-        help="Path to an existing perf-bench binary (skips `cargo build --profile perf -p perf-bench`).",
+        help="Path to an existing `--profile perf` perf-bench binary (skips cargo build).",
+    )
+    parser.add_argument(
+        "--target",
+        default=None,
+        help="Optional Cargo `--target <triple>` for building perf-bench / build-metrics.",
     )
     parser.add_argument(
         "--filter",
@@ -518,8 +600,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--runs",
         type=int,
-        default=15,
-        help="Measured iterations per benchmark passed to perf-bench (default: 15).",
+        default=11,
+        help="Measured iterations per benchmark passed to perf-bench (default: 11).",
     )
     parser.add_argument(
         "--with-shelf",
@@ -529,7 +611,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-metrics",
         action="store_true",
-        help="Also measure Cargo.lock crate counts, cold debug / clean perf build times, binary size, and target/ size.",
+        help="Also measure cargo metadata dependency counts, cold debug / clean perf build times, binary size, and target/ size.",
     )
     parser.add_argument(
         "--build-package",
@@ -571,7 +653,18 @@ def normalize_baseline(raw: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     args = parse_args(argv)
 
     baseline: dict[str, Any] | None = None
@@ -579,25 +672,31 @@ def main(argv: list[str] | None = None) -> int:
         raw_base = json.loads(args.compare.read_text(encoding="utf-8"))
         baseline = normalize_baseline(raw_base)
 
-    binary = args.binary.resolve() if args.binary else build_perf_binary(ROOT, "perf-bench")
-    if not binary.is_file():
-        print(f"bench-suite: perf-bench binary not found: {binary}", file=sys.stderr)
-        return 2
+    if args.binary is not None:
+        binary = resolve_binary_path(args.binary)
+    else:
+        binary, _ = build_perf_binary(ROOT, "perf-bench", target=args.target)
 
     perf_data = run_perf_bench(binary, runs=args.runs, filt=args.filter)
+    binary_rev = perf_data.get("binaryRev") or perf_data.get("gitRev") or "unknown"
+    binary_profile = perf_data.get("binaryProfile") or perf_data.get("profile") or "unknown"
+
     scorecard: dict[str, Any] = {
         "schema": SCHEMA,
         "timestampUtc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "gitRev": git_rev(ROOT),
+        "checkoutGitRev": git_rev(ROOT),
+        "binaryRev": binary_rev,
+        "binaryProfile": binary_profile,
+        "binaryPath": str(binary),
         "platform": platform_label(),
         "perfBench": perf_data,
     }
 
     if args.with_shelf:
-        scorecard["shelfBench"] = collect_shelf_bench(ROOT, runs=args.runs)
+        scorecard["shelfBench"] = collect_shelf_bench(ROOT, runs=args.runs, target=args.target)
 
     if args.build_metrics:
-        scorecard["buildMetrics"] = collect_build_metrics(ROOT, args.build_package)
+        scorecard["buildMetrics"] = collect_build_metrics(ROOT, args.build_package, target=args.target)
 
     json_text = json.dumps(scorecard, indent=2) + "\n"
     if args.out is not None:

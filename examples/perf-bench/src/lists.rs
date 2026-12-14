@@ -8,10 +8,30 @@ use rune::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, 
 
 use crate::report::{BenchResult, measure};
 
-const BG: Color = Color { r: 0.015, g: 0.017, b: 0.022, a: 1.0 };
-const CARD_BG: Color = Color { r: 0.045, g: 0.052, b: 0.068, a: 1.0 };
-const BORDER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.09 };
-const ACCENT: Color = Color { r: 0.30, g: 0.58, b: 0.98, a: 1.0 };
+const BG: Color = Color {
+    r: 0.015,
+    g: 0.017,
+    b: 0.022,
+    a: 1.0,
+};
+const CARD_BG: Color = Color {
+    r: 0.045,
+    g: 0.052,
+    b: 0.068,
+    a: 1.0,
+};
+const BORDER: Color = Color {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.09,
+};
+const ACCENT: Color = Color {
+    r: 0.30,
+    g: 0.58,
+    b: 0.98,
+    a: 1.0,
+};
 const ROW_H: f32 = 34.0;
 const LIST_50K: usize = 50_000;
 const CHURN_ROWS: usize = 10_000;
@@ -48,7 +68,9 @@ fn scroll_shell(viewport_key: &'static str, content: El) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(content);
     col().w_full().h_full().fill(BG).child(vp)
 }
@@ -98,8 +120,19 @@ fn static_view(s: &StaticState, _: &mut Cx<StaticState>) -> El {
             .child(header)
             .child(body)
     });
-    let grid = row().key("card-grid").w_full().flex_wrap().gap(12.0).children(cards);
-    col().key("static-root").w_full().h_full().fill(BG).padding(16.0).child(grid)
+    let grid = row()
+        .key("card-grid")
+        .w_full()
+        .flex_wrap()
+        .gap(12.0)
+        .children(cards);
+    col()
+        .key("static-root")
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .padding(16.0)
+        .child(grid)
 }
 
 pub(crate) fn run_static_repaint(runs: usize) -> BenchResult {
@@ -132,7 +165,10 @@ pub(crate) fn run_static_repaint(runs: usize) -> BenchResult {
         },
         String::new(),
     );
-    BenchResult { notes: format!("48 cards, {instances} instances"), ..res }
+    BenchResult {
+        notes: format!("48 cards, {instances} instances"),
+        ..res
+    }
 }
 
 // ── 2, 3 & 6. list rebuild (50k) and resize (10k) ────────────────────────────
@@ -167,46 +203,81 @@ fn build_list_row(item: &ListItem, detail_text: String, bg: Color) -> El {
         .grow(1.0)
         .shrink()
         .truncate();
-    let meta = text(detail_text).font(TextStyle::new(12.0, 400.0)).color(Color::WHITE.alpha(0.65));
-    row().w_full().h(ROW_H).px(12.0).gap(10.0).center_y().fill(bg).child(title).child(meta)
+    let meta = text(detail_text)
+        .font(TextStyle::new(12.0, 400.0))
+        .color(Color::WHITE.alpha(0.65));
+    row()
+        .w_full()
+        .h(ROW_H)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(bg)
+        .child(title)
+        .child(meta)
 }
 
 fn list_row_for(s: &ListState, i: usize) -> El {
     let item = &s.items[i];
     let hi = !s.versioned && i == (s.tick as usize) % s.items.len();
-    let bg = if hi { ACCENT.alpha(0.16) } else { Color::WHITE.alpha(0.03) };
-    let detail = if s.versioned { item.detail.clone() } else { format!("{} #{}", item.detail, s.tick) };
+    let bg = if hi {
+        ACCENT.alpha(0.16)
+    } else {
+        Color::WHITE.alpha(0.03)
+    };
+    let detail = if s.versioned {
+        item.detail.clone()
+    } else {
+        format!("{} #{}", item.detail, s.tick)
+    };
     build_list_row(item, detail, bg)
 }
 
 fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
     let content = if s.virtualized {
-        let list = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
-            s.items.len(),
-            ROW_H,
-            |s: &ListState, i| Cow::Borrowed(s.items[i].key.as_str()),
-            list_row_for,
-        );
-        if s.versioned { list.virtual_rows_version(0u64) } else { list }
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.items.len(),
+                ROW_H,
+                |s: &ListState, i| Cow::Borrowed(s.items[i].key.as_str()),
+                list_row_for,
+            );
+        if s.versioned {
+            list.virtual_rows_version(0u64)
+        } else {
+            list
+        }
     } else {
-        col().key("rows").w_full().children(
-            (0..s.items.len()).map(|i| list_row_for(s, i).key(s.items[i].key.as_str())),
-        )
+        col()
+            .key("rows")
+            .w_full()
+            .children((0..s.items.len()).map(|i| list_row_for(s, i).key(s.items[i].key.as_str())))
     };
     scroll_shell("viewport", content)
 }
 
 fn run_rebuild_50k(virtualized: bool, runs: usize) -> BenchResult {
-    let (name, eff_runs, warmup) =
-        if virtualized { ("rebuild_50k_virt", runs, 3) } else { ("rebuild_50k_eager", runs.min(5).max(1), 1) };
-    let state = ListState { items: make_list_items(LIST_50K), tick: 0, virtualized, versioned: false };
+    let name = if virtualized {
+        "rebuild_50k_virt"
+    } else {
+        "rebuild_50k_eager"
+    };
+    let state = ListState {
+        items: make_list_items(LIST_50K),
+        tick: 0,
+        virtualized,
+        versioned: false,
+    };
     let mut rt = make_runtime(state, list_view, (1120.0, 760.0));
     let res = measure(
         name,
         "list",
         "ms",
-        warmup,
-        eff_runs,
+        2,
+        runs,
         1,
         |_| {
             rt.state.tick += 1;
@@ -216,7 +287,10 @@ fn run_rebuild_50k(virtualized: bool, runs: usize) -> BenchResult {
         },
         String::new(),
     );
-    BenchResult { notes: format!("50,000 rows, {} layout nodes", rt.stats.layout_nodes), ..res }
+    BenchResult {
+        notes: format!("50,000 rows, {} layout nodes", rt.stats.layout_nodes),
+        ..res
+    }
 }
 
 pub(crate) fn run_rebuild_50k_virt(runs: usize) -> BenchResult {
@@ -228,16 +302,24 @@ pub(crate) fn run_rebuild_50k_eager(runs: usize) -> BenchResult {
 }
 
 pub(crate) fn run_resize_10k(virtualized: bool, runs: usize) -> BenchResult {
-    let (name, eff_runs, warmup) =
-        if virtualized { ("resize_10k_virt", runs, 3) } else { ("resize_10k_eager", runs.min(7).max(1), 1) };
-    let state = ListState { items: make_list_items(RESIZE_ROWS), tick: 0, virtualized, versioned: true };
+    let name = if virtualized {
+        "resize_10k_virt"
+    } else {
+        "resize_10k_eager"
+    };
+    let state = ListState {
+        items: make_list_items(RESIZE_ROWS),
+        tick: 0,
+        virtualized,
+        versioned: true,
+    };
     let mut rt = make_runtime(state, list_view, (960.0, 760.0));
     let res = measure(
         name,
         "resize",
         "ms",
-        warmup,
-        eff_runs,
+        2,
+        runs,
         1,
         |step| {
             let width = if step % 2 == 0 { 1280.0 } else { 960.0 };
@@ -248,7 +330,10 @@ pub(crate) fn run_resize_10k(virtualized: bool, runs: usize) -> BenchResult {
         String::new(),
     );
     BenchResult {
-        notes: format!("10,000 rows 960px<->1280px, {} layout nodes", rt.stats.layout_nodes),
+        notes: format!(
+            "10,000 rows 960px<->1280px, {} layout nodes",
+            rt.stats.layout_nodes
+        ),
         ..res
     }
 }
@@ -285,8 +370,18 @@ fn churn_view(s: &ChurnState, _: &mut Cx<ChurnState>) -> El {
                     .grow(1.0)
                     .shrink()
                     .truncate();
-                let rev = text(format!("r{}", item.rev)).font(TextStyle::new(12.0, 500.0)).color(ACCENT);
-                row().w_full().h(ROW_H).px(12.0).gap(8.0).center_y().fill(bg).child(label).child(rev)
+                let rev = text(format!("r{}", item.rev))
+                    .font(TextStyle::new(12.0, 500.0))
+                    .color(ACCENT);
+                row()
+                    .w_full()
+                    .h(ROW_H)
+                    .px(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(bg)
+                    .child(label)
+                    .child(rev)
             },
         )
         .virtual_rows_version(s.version);
@@ -301,7 +396,11 @@ pub(crate) fn run_dynamic_list_churn_virt(runs: usize) -> BenchResult {
             rev: 0,
         })
         .collect();
-    let state = ChurnState { items, next_id: CHURN_ROWS, version: 0 };
+    let state = ChurnState {
+        items,
+        next_id: CHURN_ROWS,
+        version: 0,
+    };
     let mut rt = make_runtime(state, churn_view, (1120.0, 760.0));
     let res = measure(
         "dynamic_list_churn_virt",
@@ -328,8 +427,10 @@ pub(crate) fn run_dynamic_list_churn_virt(runs: usize) -> BenchResult {
             s.items.swap(0, 5);
             let target = (step * 3) % 12;
             s.items[target].rev += 1;
-            s.items[target].label =
-                format!("Mutated record {} rev {}", s.items[target].key, s.items[target].rev);
+            s.items[target].label = format!(
+                "Mutated record {} rev {}",
+                s.items[target].key, s.items[target].rev
+            );
             s.version += 1;
             rt.invalidate();
             rt.frame(1.0 / 120.0);

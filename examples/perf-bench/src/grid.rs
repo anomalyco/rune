@@ -112,10 +112,10 @@ fn grid_view(s: &GridState, _: &mut Cx<GridState>) -> El {
 }
 
 pub(crate) fn run_grid_13k(virtualized: bool, runs: usize) -> BenchResult {
-    let (name, eff_runs, warmup) = if virtualized {
-        ("grid_13k_virt", runs, 3)
+    let name = if virtualized {
+        "grid_13k_virt"
     } else {
-        ("grid_13k_eager", runs.min(5).max(1), 1)
+        "grid_13k_eager"
     };
     let keys = (0..GRID_CELLS).map(|i| format!("g-{i}")).collect();
     let labels = (0..GRID_CELLS)
@@ -144,8 +144,8 @@ pub(crate) fn run_grid_13k(virtualized: bool, runs: usize) -> BenchResult {
         name,
         "grid",
         "ms",
-        warmup,
-        eff_runs,
+        2,
+        runs,
         1,
         |_| {
             rt.state.tick += 1;

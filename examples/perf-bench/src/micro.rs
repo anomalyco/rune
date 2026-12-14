@@ -3,7 +3,7 @@
 use std::hint::black_box;
 
 use rune::text::{TextSystem, move_line};
-use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, Cx, El, Env, Pick, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
 use crate::report::{BenchResult, measure};
 
@@ -23,7 +23,7 @@ fn warmed_text() -> TextSystem {
     ts
 }
 
-// ── micro_point_hit ──────────────────────────────────────────────────────────
+// ── micro_point_hit / micro_point_hit_all ────────────────────────────────────
 
 struct HitState {
     rows: usize,
@@ -64,7 +64,7 @@ fn hit_view(s: &HitState, _: &mut Cx<HitState>) -> El {
     )
 }
 
-pub(crate) fn run_micro_point_hit(runs: usize) -> BenchResult {
+fn make_hit_runtime() -> Runtime<HitState> {
     let mut rt = Runtime::with_text(
         HitState { rows: 240 },
         hit_view,
@@ -78,10 +78,39 @@ pub(crate) fn run_micro_point_hit(runs: usize) -> BenchResult {
             break;
         }
     }
+    rt
+}
+
+pub(crate) fn run_micro_point_hit(runs: usize) -> BenchResult {
+    let rt = make_hit_runtime();
+    const OPS: usize = 256;
+    let elements = rt.elements().len();
+    let pick = Pick::new().interactive(true);
+    measure(
+        "micro_point_hit",
+        "micro",
+        "ns",
+        3,
+        runs,
+        OPS,
+        |step| {
+            for k in 0..OPS {
+                let x = 32.0 + (((step * 17 + k * 29) % 860) as f32);
+                let y = 12.0 + (((step * 13 + k * 19) % 690) as f32);
+                let picked = rt.element_at_with(x, y, pick);
+                black_box(picked);
+            }
+        },
+        format!("interactive hit-test ({elements} mounted elements)"),
+    )
+}
+
+pub(crate) fn run_micro_point_hit_all(runs: usize) -> BenchResult {
+    let rt = make_hit_runtime();
     const OPS: usize = 256;
     let elements = rt.elements().len();
     measure(
-        "micro_point_hit",
+        "micro_point_hit_all",
         "micro",
         "ns",
         3,
@@ -95,7 +124,7 @@ pub(crate) fn run_micro_point_hit(runs: usize) -> BenchResult {
                 black_box(picked);
             }
         },
-        format!("{elements} mounted elements"),
+        format!("full-tree pick including passive layers ({elements} mounted elements)"),
     )
 }
 
@@ -128,32 +157,41 @@ pub(crate) fn run_micro_warm_shape(runs: usize) -> BenchResult {
 pub(crate) fn run_micro_cold_wrap(runs: usize) -> BenchResult {
     let mut ts = warmed_text();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
-    // Prebuild distinct strings so every measured op misses the layout cache without timing
-    // string formatting inside the loop.
-    let total = (runs + 4) * 32;
+    const WARMUP: usize = 2;
+    const OPS: usize = 16;
+    // Strictly distinct strings across every warmup and measured op so none hit the cache.
+    let total = (WARMUP + runs.max(1)) * OPS;
     let corpus: Vec<String> = (0..total)
-        .map(|i| format!("[{i:04}] {PARAGRAPH}"))
+        .map(|i| format!("[{i:06}] {PARAGRAPH}"))
         .collect();
     let mut cursor = 0usize;
-    const OPS: usize = 16;
-    measure(
+    let shaped_before = ts.shaped;
+    let res = measure(
         "micro_cold_wrap",
         "micro",
         "us",
-        2,
+        WARMUP,
         runs,
         OPS,
         |_| {
             for _ in 0..OPS {
-                let idx = cursor % corpus.len();
+                let layout = ts.layout_rich(&corpus[cursor], &[], style, 2.0, Some(840.0));
                 cursor += 1;
-                let layout = ts.layout_rich(&corpus[idx], &[], style, 2.0, Some(840.0));
                 black_box(layout.len());
             }
             ts.end_commit();
         },
         "uncached paragraph shape + wrap".into(),
-    )
+    );
+    let shaped_delta = ts.shaped.saturating_sub(shaped_before);
+    assert!(
+        shaped_delta as usize >= total,
+        "micro_cold_wrap expected >= {total} cold shapes, observed {shaped_delta}"
+    );
+    BenchResult {
+        notes: format!("uncached paragraph shape + wrap ({shaped_delta} shaped)"),
+        ..res
+    }
 }
 
 // ── micro_rewrap ─────────────────────────────────────────────────────────────
@@ -161,28 +199,51 @@ pub(crate) fn run_micro_cold_wrap(runs: usize) -> BenchResult {
 pub(crate) fn run_micro_rewrap(runs: usize) -> BenchResult {
     let mut ts = warmed_text();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
-    // Prime the shaped run once; sweeping distinct widths exercises shape-reuse line rebreaking.
-    let _ = ts.layout_rich(PARAGRAPH, &[], style, 2.0, Some(960.0));
-    let mut step_w = 0usize;
+    const WARMUP: usize = 2;
     const OPS: usize = 32;
-    measure(
+    let total_ops = (WARMUP + runs.max(1)) * OPS;
+    // Prime the shaped run once at a width outside the measured sweep; every subsequent width is
+    // strictly distinct (and end_commit evicts stale widths between runs) so every op rebreaks
+    // without re-shaping or hitting a cached width.
+    let _ = ts.layout_rich(PARAGRAPH, &[], style, 2.0, Some(1600.0));
+    let shaped_after_prime = ts.shaped;
+    let rebroken_before = ts.rebroken;
+    let mut width_step = 0usize;
+    let res = measure(
         "micro_rewrap",
         "micro",
         "us",
-        2,
+        WARMUP,
         runs,
         OPS,
         |_| {
             for _ in 0..OPS {
-                let width = 420.0 + ((step_w * 7) % 520) as f32;
-                step_w += 1;
+                // Monotonic sub-pixel step keeps every f32 width bit-distinct across arbitrary
+                // `--runs` values while staying inside realistic paragraph widths (~320..960 px
+                // for typical runs, and never wrapping back onto an earlier bit pattern).
+                let band = (width_step % 640) as f32;
+                let epoch = (width_step / 640) as f32;
+                let width = 320.0 + band + epoch * 0.00390625; // exact 1/256 px shift per band pass
+                width_step += 1;
                 let layout = ts.layout_rich(PARAGRAPH, &[], style, 2.0, Some(width));
                 black_box(layout.len());
             }
             ts.end_commit();
         },
-        "width-change rebreak on shaped paragraph".into(),
-    )
+        String::new(),
+    );
+    let rebroken_delta = ts.rebroken.saturating_sub(rebroken_before);
+    let extra_shapes = ts.shaped.saturating_sub(shaped_after_prime);
+    assert!(
+        rebroken_delta as usize >= total_ops,
+        "micro_rewrap expected >= {total_ops} uncached rebreaks, observed {rebroken_delta} (extra_shapes={extra_shapes})"
+    );
+    BenchResult {
+        notes: format!(
+            "uncached width-change rebreak ({rebroken_delta} rebroken, {extra_shapes} extra shapes)"
+        ),
+        ..res
+    }
 }
 
 // ── micro_caret_move ─────────────────────────────────────────────────────────

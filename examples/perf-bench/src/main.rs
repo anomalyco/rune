@@ -13,7 +13,7 @@ mod report;
 use std::path::PathBuf;
 
 use report::{
-    BenchResult, Scorecard, build_profile, git_rev, load_baseline, platform_label,
+    BenchResult, Scorecard, build_git_rev, build_profile, load_baseline, platform_label,
     render_comparison, render_table, to_json_value,
 };
 
@@ -45,6 +45,7 @@ const BENCHMARKS: &[(&str, BenchFn)] = &[
     ("resize_10k_eager", run_resize_eager),
     ("editor_typing", editor::run_editor_typing),
     ("micro_point_hit", micro::run_micro_point_hit),
+    ("micro_point_hit_all", micro::run_micro_point_hit_all),
     ("micro_warm_shape", micro::run_micro_warm_shape),
     ("micro_cold_wrap", micro::run_micro_cold_wrap),
     ("micro_rewrap", micro::run_micro_rewrap),
@@ -71,7 +72,7 @@ fn usage() -> &'static str {
     "Usage: perf-bench [options]\n\n\
      Options:\n  \
        --filter <substr>        Run benchmarks whose name contains <substr>\n  \
-       --runs <N>               Measured iterations per benchmark (default: 15)\n  \
+       --runs <N>               Measured iterations per benchmark (default: 11)\n  \
        --json                   Emit machine-readable JSON (schema: rune.bench.v1)\n  \
        --out <path>             Write JSON scorecard to <path>\n  \
        --compare <baseline.json> Compare results against a prior JSON file\n  \
@@ -83,7 +84,7 @@ fn parse_args() -> Result<Cli, String> {
     let mut args = std::env::args().skip(1);
     let mut cli = Cli {
         filter: None,
-        runs: 15,
+        runs: 11,
         json: false,
         out: None,
         compare: None,
@@ -151,9 +152,10 @@ fn main() {
         return;
     }
 
-    if cfg!(debug_assertions) {
+    if build_profile() != "perf" {
         eprintln!(
-            "perf-bench: warning: running debug build; use `cargo build --profile perf -p perf-bench` for comparable numbers."
+            "perf-bench: warning: running '{}' profile build; use `cargo build --profile perf -p perf-bench` for comparable numbers.",
+            build_profile()
         );
     }
 
@@ -188,7 +190,7 @@ fn main() {
     }
 
     let scorecard = Scorecard {
-        git_rev: git_rev(),
+        git_rev: build_git_rev(),
         platform: platform_label(),
         profile: build_profile(),
         results,
