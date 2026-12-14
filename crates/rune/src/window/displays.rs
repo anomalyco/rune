@@ -85,7 +85,7 @@ pub(crate) fn primary_display_metrics() -> PrimaryDisplayMetrics {
 }
 
 /// Forgets the previous run's windows and displays, at the start of a run.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 pub(crate) fn reset() {
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
@@ -118,13 +118,13 @@ pub(crate) fn remember(displays: &[Display]) {
 /// Saves and restores the thread-local `LAST` display list on drop (including during unwind) so
 /// scoped headless `try_run*` calls never leak virtual displays into later calls on the same
 /// thread.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct DisplaysGuard {
     prev: Vec<Display>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl DisplaysGuard {
     pub(crate) fn enter() -> Self {
         let prev = LAST.with(|last| last.borrow().clone());

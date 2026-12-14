@@ -5,8 +5,17 @@
 //! inline `Cache`, dual 92-byte `Layout`s, and per-node child `Vec`s with 152-byte dense
 //! `RetainedSlot`s, 48-byte `CompactStyle`, 64-byte `CompactCache`, and flat child arenas.
 
-// Every module except Windows' `SetThreadStackGuarantee` FFI in `stack` forbids `unsafe`.
-#![cfg_attr(not(windows), forbid(unsafe_code))]
+// Every module except native OS stack continuation in `stack` forbids `unsafe`.
+#![cfg_attr(
+    not(any(
+        windows,
+        all(
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )),
+    forbid(unsafe_code)
+)]
 
 mod aspect;
 #[cfg(test)]
@@ -27,6 +36,8 @@ mod scratch;
 #[cfg(test)]
 mod scratch_tests;
 mod stack;
+#[cfg(test)]
+mod stack_tests;
 mod store;
 mod style;
 #[cfg(test)]

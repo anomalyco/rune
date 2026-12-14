@@ -624,7 +624,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
-        self.trim_metal_spares_at_rest();
+        self.trim_unused_volatile_at_rest();
         self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();

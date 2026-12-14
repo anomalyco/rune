@@ -105,7 +105,7 @@ impl RuntimeCore {
                 );
                 let tail_pinned = pinned
                     && !v.passed()
-                    && (v.viewport <= 0.0 || v.tail < v.viewport)
+                    && (v.viewport <= 0.0 || v.tail < f64::from(v.viewport))
                     && v.mounted_row_range().end >= v.row_count();
                 let reader = !(list_pinned || tail_pinned);
                 Some((reader, pinned))

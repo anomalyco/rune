@@ -245,7 +245,7 @@ impl RuntimeCore {
                     let v = *self.tree.node_index.get(&id)?;
                     estimated = true;
                     let left =
-                        f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
+                        list.top + f64::from(list.pad_left) + list.item_offset(index);
                     let width = f64::from(list.item_extent(index));
                     Some((v, left, width, f64::from(list.viewport)))
                 });

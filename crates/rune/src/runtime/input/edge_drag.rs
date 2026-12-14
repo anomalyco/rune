@@ -71,7 +71,9 @@ impl RuntimeCore {
                 break;
             }
             let n = &self.tree.nodes[i];
-            if let Some(drags) = n.handlers.edge_drags.as_deref() {
+            if !self.node_disabled(i)
+                && let Some(drags) = n.handlers.edge_drags.as_deref()
+            {
                 let t = n.target;
                 let [lx, ly] = self.to_local(i, x, y);
                 if (0.0..=t[2] - t[0]).contains(&lx) && (0.0..=t[3] - t[1]).contains(&ly) {
@@ -150,7 +152,7 @@ impl RuntimeCore {
         match phase {
             Phase::Down => {
                 let Some(&i) = self.tree.node_index.get(&id) else { return };
-                if self.subtree_exiting(i) || !self.allowed(i) { return; }
+                if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) { return; }
                 let Some((_, handler)) = self.tree.nodes[i].handlers.edge_drags.as_deref().and_then(|e| e.get(edge)) else { return };
                 let handler = handler.clone();
                 let path = self.tree.nodes[i].path.clone();
@@ -180,7 +182,7 @@ impl RuntimeCore {
             Phase::Move => {
                 let Some((path, press_mods)) = self.pointer.touch.active_edge.as_ref().map(|a| (a.path.clone(), a.last_drag.press_mods)) else { return };
                 let live = self.live_index(&path).filter(|&i| {
-                    self.allowed(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(edge).is_some())
+                    self.allowed(i) && !self.node_disabled(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(edge).is_some())
                 });
                 let Some(i) = live else {
                     self.cancel_edge_drag();
@@ -203,7 +205,7 @@ impl RuntimeCore {
             Phase::Up => {
                 let Some(mut active) = self.pointer.touch.active_edge.take() else { return };
                 let live = self.live_index(&active.path).filter(|&i| {
-                    self.allowed(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(active.edge).is_some())
+                    self.allowed(i) && !self.node_disabled(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(active.edge).is_some())
                 });
                 let (event_time, runtime_now) = (self.pointer.touch.event_time, self.input_clock());
                 let time = active.vel.clock_for(event_time, runtime_now);
@@ -296,6 +298,7 @@ impl RuntimeCore {
         let Some((path, edge)) = self.pointer.touch.active_edge.as_ref().map(|a| (a.path.clone(), a.edge)) else { return };
         if let Some(i) = self.live_index(&path)
             && self.allowed(i)
+            && !self.node_disabled(i)
             && let Some((_, fresh)) = self.tree.nodes[i].handlers.edge_drags.as_deref().and_then(|e| e.get(edge))
         {
             let fresh = fresh.clone();

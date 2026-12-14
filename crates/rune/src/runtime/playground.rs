@@ -2,7 +2,7 @@
 //! and what a new stage leaves behind.
 
 use super::*;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::playground::{FILTER, Moved, Nav, Region, Request};
 
 impl RuntimeCore {
@@ -25,7 +25,7 @@ impl RuntimeCore {
     }
 }
 
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl RuntimeCore {
     /// Moves a Tx's playground requests to the runtime, for the next commit to apply before its
     /// view.
@@ -325,7 +325,7 @@ impl RuntimeCore {
     }
 }
 
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 impl RuntimeCore {
     #[inline(always)]
     pub(super) fn latch_playground(&mut self, _: &mut dyn AppDriver, _: &mut Tx) {}

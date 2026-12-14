@@ -11,7 +11,7 @@ name = "rune"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { workspace = true }
+rune-core = { workspace = true }
 miniz_oxide = { workspace = true }
 notify = "8.2"
 quote = "1"

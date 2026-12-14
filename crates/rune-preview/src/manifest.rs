@@ -71,7 +71,7 @@ fn invalid(args: std::fmt::Arguments<'_>) -> String {
 
 /// Computes the canonical 64-character lowercase hex `blake3` digest of `bytes`.
 pub fn content_hash(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().as_str().to_owned()
+    crate::blake3::hash_hex(bytes)
 }
 
 /// Returns `true` when `digest` is a 64-character lowercase ASCII hexadecimal string.

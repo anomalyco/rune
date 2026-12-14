@@ -28,7 +28,7 @@ impl Host {
         if self.life.finished() || self.gpu_loss_failed() || self.win.is_none() || self.app.has_window_event() {
             return false;
         }
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if self.window_script.is_some() { return false; }
         let rt = self.app.rt();
         if rt.has_active_pointer_interaction() || rt.any_button_down() || rt.diverts_pointer_input() || rt.touching() {

@@ -143,7 +143,7 @@ pub(crate) enum WakeEvent {
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
     /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     #[cfg_attr(not(unix), allow(dead_code))]
     InspectSocket,
 }
@@ -209,13 +209,13 @@ pub(crate) trait AnyHost {
     /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
     fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
     /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
     /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }

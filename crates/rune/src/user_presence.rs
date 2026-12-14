@@ -126,6 +126,7 @@ impl UserPresenceOptions {
         Ok(())
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = serde_json::json!({
             "reason": self.reason.trim(),

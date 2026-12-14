@@ -30,7 +30,7 @@ pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_styles, child_bounds_x, child_bounds_x_styles, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
-pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
 pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
@@ -170,7 +170,7 @@ pub(crate) struct VirtualList {
     /// [`VirtualList::prepare_for_park`] alongside `heights_cache.measured_env` so returning to
     /// a parked tab seeds the scrollport extent before layout instead of the full window extent.
     pub(crate) last_measured_viewport: f32,
-    pub top: f32,
+    pub top: f64,
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
     /// section of a long list, itself long): it windows against that viewport where the row
     /// places it ([`VirtualList::top`]), and only that viewport, not this list, is pinned to its
@@ -178,7 +178,7 @@ pub(crate) struct VirtualList {
     pub nested: bool,
     /// How far the viewport's content runs on under a nested list, as last laid out: where its
     /// window stands while the viewport is pinned to its end.
-    pub tail: f32,
+    pub tail: f64,
     /// A nested list wholly above the viewport's top holds no reader, so it anchors nothing:
     /// its rows changing height move the rows under it, which the list around it anchors.
     passed: bool,
@@ -217,7 +217,7 @@ pub(crate) struct VirtualList {
     instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u32, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -460,6 +460,15 @@ impl VirtualList {
     /// The furthest the rows can scroll: their extent less the viewport.
     pub fn max_offset(&self) -> f64 {
         (self.extent() - f64::from(self.viewport)).max(0.0)
+    }
+
+    /// The furthest camera offset along this list's axis that keeps content in view: includes
+    /// trailing scrollport content (`self.tail`) for nested or shared-viewport lists so window
+    /// queries and anchors do not clamp short nested lists to `0.0`.
+    #[inline]
+    pub(crate) fn camera_max_offset(&self) -> f64 {
+        let tail = if self.nested || !self.sole_scroll_child { self.tail } else { 0.0 };
+        (self.extent() + tail - f64::from(self.viewport)).max(0.0)
     }
 
     /// The item index whose row span contains `pos_in_list` (points from the list's start,

@@ -42,7 +42,7 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let made = make(&module(VERTEX, "vs"), &module(FRAGMENT, "fs"));
-    let refused = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop()));
+    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     let Some(error) = refused else { return Some(made) };
     static SAID: std::sync::Once = std::sync::Once::new();
     let mut diag = None;
@@ -69,7 +69,7 @@ fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mut diag = None;
     let is_fresh = *FRESH.get_or_init(|| {
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = rune_core::blake3::Hasher::new();
         for (i, part) in super::pipeline::WGSL.split("\r\n").enumerate() {
             if i > 0 {
                 hasher.update(b"\n");

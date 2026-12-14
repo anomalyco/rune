@@ -724,6 +724,7 @@ pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
 }
 
 /// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
     super::dump::json(&accessibility_tree(view), false)
 }

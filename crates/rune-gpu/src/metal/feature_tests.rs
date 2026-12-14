@@ -11,14 +11,14 @@ const WANTED: wgpu::Features = wgpu::Features::FLOAT32_FILTERABLE
     .union(wgpu::Features::SHADER_F16);
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
@@ -27,7 +27,7 @@ fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (w
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
 }
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -144,7 +144,7 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     assert_eq!(rg11.flags.contains(F::BLENDABLE | F::MULTISAMPLE_RESOLVE), supports_rg11);
 
     // Requesting a feature the native backend does not offer must fail cleanly.
-    let rejected = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let rejected = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::POLYGON_MODE_LINE,
         required_limits: adapter.limits(),
         ..Default::default()

@@ -661,4 +661,15 @@ impl Tx {
     pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
         crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
+
+    /// Clears motion and commit-mode fields on a `Tx::live_only` transaction so a handler that
+    /// asks for no commit cannot alter another handler's animation or commit mode when merged.
+    #[inline]
+    pub(crate) fn strip_live_only_motion(&mut self) {
+        self.commit = Commit::Animate;
+        self.asked_motion = false;
+        self.motion = None;
+        self.follow_edge = false;
+        self.color_motion = None;
+    }
 }

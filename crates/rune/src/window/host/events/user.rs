@@ -319,7 +319,7 @@ impl Host {
             WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             WakeEvent::InspectSocket => {}
             WakeEvent::Reopen
             | WakeEvent::Turn

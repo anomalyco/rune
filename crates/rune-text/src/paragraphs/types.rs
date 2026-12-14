@@ -3,7 +3,10 @@
 use super::*;
 
 mod piece;
+mod pool;
 pub(super) use piece::{inside, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
+pub(crate) use pool::clear_paragraph_vec_pool;
+pub(super) use pool::{recycle_paragraph_vec, take_paragraph_vec};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -258,99 +261,6 @@ pub struct ParagraphLayout {
     pub(super) lazy: Option<Rc<Lazy>>,
 }
 
-const PARAGRAPH_POOL_SLOTS: usize = 4;
-const PARAGRAPH_POOL_MIN_CAP: usize = 8;
-const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
-
-#[derive(Default)]
-struct ParagraphVecPool {
-    slots: [Vec<Paragraph>; PARAGRAPH_POOL_SLOTS],
-    lease: crate::layout::cache::CacheLease,
-}
-
-impl ParagraphVecPool {
-    fn sync_lease(&mut self) {
-        let bytes: usize = self
-            .slots
-            .iter()
-            .map(|v| v.capacity().saturating_mul(size_of::<Paragraph>()))
-            .sum();
-        self.lease.set(bytes);
-    }
-}
-
-thread_local! {
-    static PARAGRAPH_VEC_POOL: std::cell::RefCell<ParagraphVecPool> =
-        std::cell::RefCell::new(ParagraphVecPool::default());
-}
-
-pub(crate) fn clear_paragraph_vec_pool() {
-    PARAGRAPH_VEC_POOL
-        .try_with(|cell| {
-            if let Ok(mut pool) = cell.try_borrow_mut() {
-                pool.slots = Default::default();
-                pool.lease.set(0);
-            }
-        })
-        .ok();
-}
-
-pub(super) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph> {
-    let mut recycled = PARAGRAPH_VEC_POOL
-        .try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return Vec::new();
-            };
-            let best = pool
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.capacity() >= min_cap)
-                .min_by_key(|(_, v)| v.capacity())
-                .or_else(|| {
-                    pool.slots
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| v.capacity() > 0)
-                        .max_by_key(|(_, v)| v.capacity())
-                })
-                .map(|(i, _)| i);
-            let taken = best.map(|i| std::mem::take(&mut pool.slots[i])).unwrap_or_default();
-            pool.sync_lease();
-            taken
-        })
-        .unwrap_or_default();
-    if recycled.capacity() < min_cap {
-        recycled.reserve(min_cap);
-    }
-    recycled
-}
-
-pub(super) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
-    v.clear();
-    let cap = v.capacity();
-    if !(PARAGRAPH_POOL_MIN_CAP..=PARAGRAPH_POOL_MAX_CAP).contains(&cap) {
-        return;
-    }
-    PARAGRAPH_VEC_POOL
-        .try_with(|cell| {
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
-            };
-            if let Some(slot) = pool.slots.iter_mut().find(|s| s.capacity() == 0) {
-                *slot = v;
-                pool.sync_lease();
-                return;
-            }
-            if let Some(smallest) = pool.slots.iter_mut().min_by_key(|s| s.capacity())
-                && smallest.capacity() < cap
-            {
-                *smallest = v;
-                pool.sync_lease();
-            }
-        })
-        .ok();
-}
 
 impl ParagraphLayout {
     /// Records the most recent `TextEdit` model id, revision, content hash, and single-range
@@ -369,11 +279,42 @@ impl ParagraphLayout {
         super::keying::note_edit_hint(ptr, len, model_id, rev, text_hash, last_edit);
     }
 
-    /// Binds a commit-certified `shape_key` to a previously noted edit hint for
-    /// `(ptr, len, text_hash)` so `reuse_bounds` verifies document identity in O(1).
+    /// Records an active IME preedit display buffer `(ptr, len)` alongside its model identity,
+    /// committed revision, committed base hash, preedit splice `(display_hash, at, removed, inserted)`,
+    /// and optional `last_edit` splice so incremental layout preserves unchanged paragraphs without
+    /// retaining a duplicate `Rc<str>` copy.
     #[doc(hidden)]
-    pub fn certify_edit_hint_shape(ptr: usize, len: usize, text_hash: u64, shape_key: u64) {
-        super::keying::certify_edit_hint_shape(ptr, len, text_hash, shape_key);
+    pub fn note_preedit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        text_hash: u64,
+        preedit: (u64, u32, u32, u32),
+        last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_preedit_hint(ptr, len, model_id, rev, text_hash, preedit, last_edit);
+    }
+
+    /// Binds a commit-certified `shape_key` to a previously noted edit or preedit hint for
+    /// `(ptr, len, content_hash)` so `reuse_bounds` verifies document identity in O(1).
+    #[doc(hidden)]
+    pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {
+        super::keying::certify_edit_hint_shape(ptr, len, content_hash, shape_key);
+    }
+
+    /// Returns the registered content hash (committed base hash for direct buffers, spliced
+    /// display hash for active preedit buffers) when an edit hint matches `content`'s `(ptr, len)`.
+    #[doc(hidden)]
+    pub fn hint_content_hash(content: &str) -> Option<u64> {
+        super::keying::hint_content_hash(content)
+    }
+
+    /// Evicts any cached edit/preedit hints belonging to `model_id` (for example when a field
+    /// transitions to `.secure()`).
+    #[doc(hidden)]
+    pub fn evict_model_edit_hints(model_id: u64) {
+        super::keying::evict_model_edit_hints(model_id);
     }
 
     /// Process-monotonic non-zero identity of this layout, stamped whenever a layout is built,

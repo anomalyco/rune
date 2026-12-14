@@ -135,6 +135,21 @@ impl L1Cache {
         }
     }
 }
+/// Deferred-touch state machine for [`TextSystem::touch_kept_layouts`], amortizing steady-state
+/// O(N) cache scans while guaranteeing an immediate flush before eviction or trimming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeptTouchState {
+    #[default]
+    Untouched,
+    Fresh {
+        last_gen: u32,
+    },
+    Deferred {
+        last_gen: u32,
+        pending_gen: u32,
+    },
+}
+
 /// `shape_key -> layout_key` index for width-only re-breaks, attributing its hashbrown bucket
 /// capacity to `rune.text.caches` (`CACHES_GAUGE`).
 #[derive(Default)]
@@ -146,6 +161,7 @@ pub(crate) struct ShapeIndex {
     /// `layouts.retain(...)` during `rest()`), forcing the next `retain_shapes` or superseded pass
     /// to run a full retain+repoint sweep even if `map.len() == layouts.len()`.
     pub(super) untracked: bool,
+    kept_touch: KeptTouchState,
 }
 
 pub(crate) struct ShapeEntry<'a> {
@@ -243,7 +259,55 @@ impl ShapeIndex {
         self.map.clear();
         self.evict_debt = 0;
         self.untracked = false;
+        self.kept_touch = KeptTouchState::Untouched;
         self.sync_gauge();
+    }
+
+    #[inline]
+    pub(super) fn try_defer_kept_touch(&mut self, g: u32, max_commits: u32) -> bool {
+        match self.kept_touch {
+            KeptTouchState::Fresh { last_gen } | KeptTouchState::Deferred { last_gen, .. }
+                if g.wrapping_sub(last_gen) < max_commits =>
+            {
+                self.kept_touch = KeptTouchState::Deferred {
+                    last_gen,
+                    pending_gen: g,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_kept_touch_fresh(&mut self, g: u32) {
+        self.kept_touch = KeptTouchState::Fresh { last_gen: g };
+    }
+
+    #[inline]
+    pub(super) fn has_pending_kept_touch(&self) -> bool {
+        matches!(self.kept_touch, KeptTouchState::Deferred { .. })
+    }
+
+    #[inline]
+    pub(super) fn take_pending_kept_touch(&mut self) -> Option<(u32, u32)> {
+        match self.kept_touch {
+            KeptTouchState::Deferred {
+                last_gen,
+                pending_gen,
+            } => {
+                self.kept_touch = KeptTouchState::Fresh {
+                    last_gen: pending_gen,
+                };
+                Some((last_gen, pending_gen))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset_kept_touch(&mut self) {
+        self.kept_touch = KeptTouchState::Untouched;
     }
 
     #[inline]
@@ -374,30 +438,38 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T) -> bool) {
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32) -> bool) {
         if self.map.is_empty() {
             return;
         }
+        let target_gen = if self.used_gen.wrapping_sub(g) < (1u32 << 31) {
+            self.used_gen
+        } else {
+            g
+        };
         let mut used_g = 0u64;
         let mut has_prob = false;
         let mut oldest_prob = 0u32;
         let mut prob_bytes = 0u64;
         for e in self.map.values_mut() {
-            if pred(&e.value) {
+            let advance = g.wrapping_sub(e.used);
+            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used) {
                 e.touch(g);
             }
-            if e.used == g {
+            if e.used == target_gen {
                 used_g = used_g.saturating_add(e.cost as u64);
             }
             if !e.is_promoted() {
-                if !has_prob || g.wrapping_sub(e.used) > g.wrapping_sub(oldest_prob) {
+                if !has_prob
+                    || target_gen.wrapping_sub(e.used) > target_gen.wrapping_sub(oldest_prob)
+                {
                     has_prob = true;
                     oldest_prob = e.used;
                 }
                 prob_bytes = prob_bytes.saturating_add(e.cost as u64);
             }
         }
-        self.used_gen = g;
+        self.used_gen = target_gen;
         self.used_gen_bytes = used_g;
         self.sync_prob_scan(has_prob, oldest_prob, prob_bytes);
     }

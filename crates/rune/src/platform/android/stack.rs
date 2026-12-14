@@ -36,7 +36,7 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
 mod lifecycle;
 mod saved_state;

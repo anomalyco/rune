@@ -391,7 +391,7 @@ impl RuntimeCore {
             self.instances.push(marker);
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
-        self.maybe_open_drop_shadow_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
+        let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pcold, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = &self.tree.nodes[i];
         let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
@@ -540,19 +540,25 @@ impl RuntimeCore {
             }
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
-        let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
+        let mut o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
         let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
-        if presence_blur::try_fold_turn_layer(
+        let folded_turn = presence_blur::try_fold_turn_layer(
             &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
             paint_own * pinh.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
             rounded.is_some(), *fade != [0.0; 4], turned_layer_idx,
-        ) {
-            // Folded opacity (and presence blur when gpu_presence_k is active) onto turned_layer_idx.
-        } else if !skip_paint && *isolate {
+        );
+        let ds_absorbs_opacity = !folded_turn && !skip_paint && paint_visible_alpha && clip_non_empty
+            && !effect_emitted && drop_shadow_layer_idx.is_some();
+        if ds_absorbs_opacity && let Some(ds_idx) = drop_shadow_layer_idx {
+            self.instances[ds_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+            *isolate = true;
+            o = 1.0;
+        }
+        if !folded_turn && !skip_paint && if ds_absorbs_opacity { p.blur > 0.0 || non_opacity_except_blur } else { *isolate } {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
-                crate::render::LayerSpec { opacity: paint_own * pinh.paint_opacity,
+                crate::render::LayerSpec { opacity: if ds_absorbs_opacity { 1.0 } else { paint_own * pinh.paint_opacity },
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
@@ -602,7 +608,7 @@ impl RuntimeCore {
                 loop_vis,
                 blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
                     || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
-                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight,
+                    || additive_parent || shader_isolate || blend_mode_isolate || is_flight || ds_absorbs_opacity,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             (*fade, *fade_origin) = ([0.0; 4], NO_CLIP);
@@ -639,6 +645,12 @@ impl RuntimeCore {
                     (hit_clip[2] + m).min(vp[2] + m).ceil(),
                     (hit_clip[3] + m).min(vp[3] + m).ceil(),
                 ];
+                let in_scroll_fade_blur = layers.iter().any(|&(_, idx, _)| {
+                    self.instances
+                        .get(idx)
+                        .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+                });
+                let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
                         let est_edges = [
@@ -651,8 +663,8 @@ impl RuntimeCore {
                             || (est_edges[3] - est_edges[1]) > crate::render::MAX_CACHE_DIM as f32;
                         let is_tiled = oversized || self.text.atlas.resident_cache_tiles.contains_key(&node_id.0);
                         let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature)
-                            && (!is_tiled || crate::render::tiled_cache_resident(
-                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis));
+                            && (!is_tiled || (allow_tiled && crate::render::tiled_cache_resident(
+                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis)));
                         let allow_scale_elide = !is_tiled && !entry.has_screen_units && !has_screen_units;
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
@@ -671,7 +683,7 @@ impl RuntimeCore {
                     size: [w, h],
                     outer_clip: hit_clip,
                     outer_vis,
-                    allow_tiled: !self.host.renderer_kind.is_cpu(),
+                    allow_tiled,
                     vp,
                     outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
