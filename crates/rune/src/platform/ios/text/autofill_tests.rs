@@ -26,7 +26,7 @@ const ALL_VARIANTS: [(Autofill, Option<&str>); 14] = [
 
 #[test]
 fn ios_autofill_maps_every_variant_and_none() {
-    let none = TextTraits::from_field(InputMode::Numeric, true, false, None).unwrap();
+    let none = TextTraits::from_field(InputMode::Numeric, true, false, false, None, None).unwrap();
     assert_eq!(none.autofill, None);
     assert_eq!(none.text_content_type_symbol(), None);
 
@@ -36,12 +36,16 @@ fn ios_autofill_maps_every_variant_and_none() {
             expected_symbol,
             "unexpected UIKit symbol for {variant:?}",
         );
-        let plain = TextTraits::from_field(InputMode::Text, true, false, Some(variant)).unwrap();
+        let plain =
+            TextTraits::from_field(InputMode::Text, true, false, false, None, Some(variant))
+                .unwrap();
         assert_eq!(plain.autofill, Some(variant));
         assert_eq!(plain.text_content_type_symbol(), expected_symbol);
 
         // Secure fields must also preserve autofill (passwords and secure OTPs).
-        let secure = TextTraits::from_field(InputMode::Numeric, true, true, Some(variant)).unwrap();
+        let secure =
+            TextTraits::from_field(InputMode::Numeric, true, true, false, None, Some(variant))
+                .unwrap();
         assert!(secure.secure_text_entry);
         assert_eq!(secure.autofill, Some(variant));
         assert_eq!(secure.text_content_type_symbol(), expected_symbol);
@@ -49,7 +53,14 @@ fn ios_autofill_maps_every_variant_and_none() {
 
     // InputMode::None still suppresses the soft keyboard even with an autofill hint.
     assert_eq!(
-        TextTraits::from_field(InputMode::None, true, false, Some(Autofill::OneTimeCode)),
+        TextTraits::from_field(
+            InputMode::None,
+            true,
+            false,
+            false,
+            None,
+            Some(Autofill::OneTimeCode),
+        ),
         None,
     );
 
@@ -62,12 +73,20 @@ fn ios_autofill_maps_every_variant_and_none() {
 
 #[test]
 fn ios_traits_equality_detects_autofill_changes() {
-    let plain_num = TextTraits::from_field(InputMode::Numeric, true, false, None).unwrap();
-    let otp_num =
-        TextTraits::from_field(InputMode::Numeric, true, false, Some(Autofill::OneTimeCode))
-            .unwrap();
+    let plain_num =
+        TextTraits::from_field(InputMode::Numeric, true, false, false, None, None).unwrap();
+    let otp_num = TextTraits::from_field(
+        InputMode::Numeric,
+        true,
+        false,
+        false,
+        None,
+        Some(Autofill::OneTimeCode),
+    )
+    .unwrap();
     let off_num =
-        TextTraits::from_field(InputMode::Numeric, true, false, Some(Autofill::Off)).unwrap();
+        TextTraits::from_field(InputMode::Numeric, true, false, false, None, Some(Autofill::Off))
+            .unwrap();
 
     assert_eq!(otp_num.keyboard_type, UI_KEYBOARD_TYPE_NUMBER_PAD);
     assert_ne!(plain_num, otp_num);
@@ -75,8 +94,15 @@ fn ios_traits_equality_detects_autofill_changes() {
     assert_ne!(otp_num, off_num);
     assert_eq!(
         otp_num,
-        TextTraits::from_field(InputMode::Numeric, true, false, Some(Autofill::OneTimeCode))
-            .unwrap(),
+        TextTraits::from_field(
+            InputMode::Numeric,
+            true,
+            false,
+            false,
+            None,
+            Some(Autofill::OneTimeCode),
+        )
+        .unwrap(),
     );
 }
 

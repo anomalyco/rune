@@ -128,6 +128,31 @@ impl RuntimeCore {
         self.focused_input()?.autofill
     }
 
+    /// Whether a plain Return key inserts a newline in the currently focused editable field.
+    ///
+    /// Matches `rune-edit`'s `Key::Enter` rule: `false` on single-line fields; `true` on
+    /// multi-line secure fields; otherwise the view's `El::return_inserts_newline` override or
+    /// the app-owned `TextEdit::return_inserts_newline()` flag.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn focused_editable_return_inserts_newline(&self) -> bool {
+        if self.focused_editable_input().is_none() {
+            return false;
+        }
+        self.focused_input().is_some_and(|i| {
+            !i.single_line
+                && (i.edit.is_secure()
+                    || i.return_inserts_newline_override
+                        .unwrap_or_else(|| i.edit.return_inserts_newline()))
+        })
+    }
+
+    /// Explicit virtual-keyboard Enter/Return action hint of the currently focused editable field.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn focused_editable_enter_key_hint(&self) -> Option<crate::EnterKeyHint> {
+        self.focused_editable_input()?;
+        self.focused_input()?.enter_key_hint
+    }
+
     /// Physical-pixel bounding box `[left, top, right, bottom]` of the currently focused editable
     /// text field relative to the window origin, for anchoring Android's virtual autofill popup.
     /// Returns `None` when no editable field is focused or layout has empty/non-finite bounds.
