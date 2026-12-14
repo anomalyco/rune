@@ -134,13 +134,13 @@ impl RuntimeCore {
     }
 
     /// Computes constant-mask caret anchor metadata `(line_index, byte_offset, anchor_x)` for a
-    /// hidden secure field so single-line hidden passwords never leak secret length through
-    /// `PaintCommand::Caret`'s `byte_offset` or `anchor_x`.
+    /// hidden secure field strictly from its left content origin `x0` and constant-mask layout
+    /// width with `single_line_scroll = 0.0` (zero dependence on actual bullet count, auto-sized
+    /// field width, or variable horizontal scroll).
     pub(super) fn hidden_secure_caret_anchor(
         &mut self,
         i: usize,
         x0: f32,
-        x1: f32,
         s: f32,
         inv_s: f32,
         tk: f32,
@@ -149,17 +149,15 @@ impl RuntimeCore {
         let spec = self.tree.nodes[i].text()?;
         let flow = crate::text::TextFlow::Single(&m.layout);
         let mask_len = m.text.len();
-        let mut origin_x = crate::runtime::commit::text_layout::text_x_flow(
+        let masked_w = crate::runtime::text_width(flow.full_width() * tk);
+        let origin_x = crate::runtime::commit::text_layout::text_x_flow(
             spec,
             x0,
-            x1,
-            crate::runtime::text_width(flow.full_width() * tk),
+            x0 + masked_w,
+            masked_w,
             flow,
             tk,
         );
-        if let Some((raw_scroll, _)) = self.masked_single_scroll(i, &m, x0, x1, s, tk) {
-            origin_x -= raw_scroll * tk;
-        }
         let anchor_x =
             (origin_x + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk)
                 * inv_s;

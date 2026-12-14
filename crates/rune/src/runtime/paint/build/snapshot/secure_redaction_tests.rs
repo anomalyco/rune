@@ -881,6 +881,62 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     assert_eq!(rt_hid_short.core().text.cached_layout_count(), 0);
     assert_eq!(rt_hid_long.core().text.cached_layout_count(), 0);
 
+    // 6. Auto-sized hidden single-line secure inputs (no fixed width) must also emit bit-identical
+    //    constant-mask caret metadata across short ("a") vs long ("hunter2-very-long-secret")
+    //    secrets despite differing auto-sized box widths.
+    fn auto_hidden_view(s: &SingleState, _: &mut Cx<SingleState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(320.0, 80.0).items_start().child(
+            text_input(&s.field, style)
+                .key("pw")
+                .single_line()
+                .secure()
+                .padding(6.0)
+                .on_edit(|st: &mut SingleState| &mut st.field),
+        )
+    }
+    let make_auto_hidden = |secret: &str, pos: usize| {
+        let mut field = TextEdit::new(secret).secure();
+        field.focused = true;
+        field.set_selection(pos, pos);
+        let mut rt = Runtime::with_text(
+            SingleState { field },
+            auto_hidden_view,
+            (320.0, 80.0),
+            Env::new(true, 1.0),
+            inter_ts(),
+        );
+        rt.window_focus(true);
+        rt
+    };
+    let mut rt_ah_short = make_auto_hidden("a", 1);
+    let mut rt_ah_long = make_auto_hidden("hunter2-very-long-secret", 15);
+    let ah_short = rt_ah_short.frame_snapshot(0.0).snapshot;
+    let ah_long = rt_ah_long.frame_snapshot(0.0).snapshot;
+    let ah_w_short = rt_ah_short
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("pw"))
+        .unwrap()
+        .rect[2];
+    let ah_w_long = rt_ah_long
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("pw"))
+        .unwrap()
+        .rect[2];
+    assert!(
+        ah_w_long - ah_w_short > 40.0,
+        "expected auto-sized hidden fields to differ in width ({ah_w_short} vs {ah_w_long})"
+    );
+    let ah_meta = caret_meta(&ah_short);
+    assert_eq!(ah_meta.0, Some(0));
+    assert_eq!(ah_meta.1, Some(MULTILINE_SECURE_MASK.len()));
+    assert!(ah_meta.2.is_some());
+    assert_eq!(caret_meta(&ah_long), ah_meta);
+    assert_eq!(rt_ah_short.core().text.cached_layout_count(), 0);
+    assert_eq!(rt_ah_long.core().text.cached_layout_count(), 0);
+
     rt_mw.update(|s, _| s.field.set_selection(0, 3));
     rt_mn.update(|s, _| s.field.set_selection(0, 1));
     let ms_w = rt_mw.frame_snapshot(1.0 / 60.0).snapshot;

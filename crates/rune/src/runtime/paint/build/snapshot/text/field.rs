@@ -400,7 +400,7 @@ impl RuntimeCore {
                 && input_caret.is_some())
                 || self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some())
         {
-            self.hidden_secure_caret_anchor(i, x0, x1, s, inv_s, tk)
+            self.hidden_secure_caret_anchor(i, x0, s, inv_s, tk)
         } else {
             None
         };
