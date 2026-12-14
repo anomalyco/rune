@@ -184,7 +184,7 @@ impl RuntimeCore {
         let Some(header) = self.motion.fold_headers.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.hold.as_ref().is_some_and(|h| h.path == *header)) {
             if let Some(h) = &mut k.hold {
-                h.just_finished_shut = true;
+                h.just_finished_shut_frames = 2;
             }
         }
     }
@@ -207,7 +207,7 @@ impl RuntimeCore {
             if h.just_finished_give || self.fold_header_giving(&h.path) {
                 return Some(st.laid().unwrap_or(st.max));
             }
-            if !(h.just_finished_shut || self.fold_header_shut(&h.path)) {
+            if !(h.just_finished_shut_frames > 0 || self.fold_header_shut(&h.path)) {
                 continue;
             }
             let Some(hi) = self.live_index(&h.path) else { continue };

@@ -534,7 +534,9 @@ impl Glides {
         self.rigid_tracks
             .entry(id)
             .and_modify(|tr| {
-                snapped_y = tr.snapped[1] || (raw[1] - tr.last_raw[1]).abs() > RIGID_EPS;
+                snapped_y = tr.snapped_y_frame == Some(frame)
+                    || tr.snapped[1]
+                    || (raw[1] - tr.last_raw[1]).abs() > RIGID_EPS;
                 tr.last_raw = raw;
                 tr.corr = rest_corr;
                 tr.phase = [RigidPhase::Rest; 2];
