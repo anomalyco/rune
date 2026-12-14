@@ -110,10 +110,20 @@ impl RuntimeCore {
             if nodes[anc].scroll.is_some() && nodes[anc].scroll_axes.y() {
                 break;
             }
-            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id)
-                && g_anc.shutting_fold()
-            {
-                g_anc.cut_nested_above(cut);
+            if let Some(g_anc) = self.motion.grows.get_mut(&nodes[anc].id) {
+                if g_anc.shutting_fold() {
+                    g_anc.cut_nested_above(cut);
+                } else if nodes[anc].parent().is_some_and(|p| nodes[p].growth.is_some()) {
+                    // Bottom-up `apply_growth_stacks` cuts inner folds before outer stacks run:
+                    // subtract the offscreen cut from the enclosing row now so outer delegation
+                    // sees only the animated nested deficit.
+                    let new_h = (nodes[anc].target[3] - nodes[anc].target[1]).max(0.0);
+                    let take = cut.min((g_anc.h - new_h).max(0.0));
+                    if take > 0.0 {
+                        g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
+                        g_anc.target = (f64::from(g_anc.target) - f64::from(take)).max(f64::from(new_h)) as f32;
+                    }
+                }
             }
         }
     }

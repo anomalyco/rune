@@ -420,6 +420,9 @@ pub(super) struct Stack {
     pub(super) tops: HashMap<NodeId, f32>,
     /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
     pub(super) margins: HashMap<NodeId, RowMargin>,
+    /// Per-row signed height deficit (`layout_h - presented_h`, points) delegated to descendant
+    /// growth stacks; empty (zero allocation) for flat stacks.
+    pub(super) nested_deficits: HashMap<NodeId, f64>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,

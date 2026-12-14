@@ -328,19 +328,51 @@ impl RuntimeCore {
                 let scroll_id = self.tree.nodes[scroll_idx].id;
                 let st = self.scroll.scrolls.get(&scroll_id)?;
                 let paint_idx = st.paint_scroll_idx.filter(|&si| si == scroll_idx)?;
-                let pinned_tracking = st.pinned()
-                    && !st.user_hand_moving()
-                    && st.slack.height() == 0.0
-                    && self.pointer.touch_scroll().is_none_or(|ts| ts.id() != scroll_id || ts.horizontal());
+                let touch_y = self
+                    .pointer
+                    .touch_scroll()
+                    .is_some_and(|ts| ts.id() == scroll_id && !ts.horizontal());
+                let scroll_driven = matches!(
+                    st.mode,
+                    scroll_mode::ScrollMode::Wheel { .. }
+                        | scroll_mode::ScrollMode::Glide { .. }
+                        | scroll_mode::ScrollMode::Momentum { .. }
+                ) || st.slack.height() != 0.0
+                    || touch_y;
+                let pinned_tracking = st.pinned() && !st.user_hand_moving() && !scroll_driven;
                 let self_cancelled = own_phase != 0.0 || anc_had_phase || (pinned_tracking && (own_rdy != 0.0 || anc_had_dy));
                 let quant_cancel = if self_cancelled { 0.0 } else { st.paint_drawn_y - st.paint_exact_y };
                 let dh_row = f64::from(row_h) - f64::from(rest_h);
-                let stationary = pinned_tracking
-                    && self.viewport_pinned_aim_y(paint_idx, st).is_some_and(|aim| {
-                        ((st.paint_exact_y - aim) - (cum_row_dy + dh_row)).abs() * f64::from(scale)
-                            <= f64::from(pixel_snap::RIGID_EPS)
-                    });
-                Some((after_delta, quant_cancel, stationary))
+                let aim_y = if pinned_tracking { self.viewport_pinned_aim_y(paint_idx, st) } else { None };
+                let rem_after_pt = aim_y.map(|aim| (st.paint_exact_y - aim) - (cum_row_dy + dh_row));
+                let stationary = rem_after_pt.is_some_and(|rem| {
+                    rem.abs() * f64::from(scale) <= f64::from(pixel_snap::RIGID_EPS)
+                });
+                let after_corr = if !stationary && pcold.rigid_gliding[1] {
+                    rem_after_pt.and_then(|rem| {
+                        let s64 = f64::from(scale);
+                        let mut b_cold = *pcold;
+                        let rigid_shift_px = (after_delta + quant_cancel) * s64;
+                        let exact_shift_px = after_delta * s64;
+                        if rigid_shift_px.is_finite() && exact_shift_px.is_finite() {
+                            combine_phase_quad(&mut b_cold, wrap_phase_quad(rigid_shift_px, exact_shift_px, 0));
+                        }
+                        let mut b_rigid_pt = pinh.rigid[1];
+                        let mut b_rigid_err = b_cold.scroll_rigid_err;
+                        add_f32_err(&mut b_rigid_pt, &mut b_rigid_err, row_h - rest_h);
+                        let target_px = (f64::from(b_rigid_pt) + b_rigid_err + rem) * s64
+                            + f64::from(b_cold.snap_phase)
+                            + b_cold.snap_phase_err;
+                        target_px.is_finite().then(|| {
+                            let b_target_raw = quantize_px_f64(target_px);
+                            let tc = (b_target_raw + 0.5).floor() - b_target_raw;
+                            if tc.abs() < pixel_snap::RIGID_EPS { 0.0 } else { tc }
+                        })
+                    })
+                } else {
+                    None
+                };
+                Some((after_delta, quant_cancel, stationary, after_corr))
             })
         } else {
             None
@@ -635,7 +667,7 @@ fn growth_row_snapped_bottom_with(
     pinh: &Inh,
     pcold: &InhCold,
     rigid_px_y: f32,
-    after_phase: Option<(f64, f64, bool)>,
+    after_phase: Option<(f64, f64, bool, Option<f32>)>,
     scale: f32,
 ) -> Option<f32> {
     if row_h < 0.0 || scale <= 0.0 || !scale.is_finite() {
@@ -647,7 +679,8 @@ fn growth_row_snapped_bottom_with(
     }
     let mut b_cold = *pcold;
     let mut after_stationary = false;
-    if let Some((after_delta, quant_cancel, stationary)) = after_phase {
+    let mut after_corr = None;
+    if let Some((after_delta, quant_cancel, stationary, corr)) = after_phase {
         let s64 = f64::from(scale);
         let rigid_shift_px = (after_delta + quant_cancel) * s64;
         let exact_shift_px = after_delta * s64;
@@ -655,6 +688,7 @@ fn growth_row_snapped_bottom_with(
             combine_phase_quad(&mut b_cold, wrap_phase_quad(rigid_shift_px, exact_shift_px, 0));
         }
         after_stationary = stationary;
+        after_corr = corr;
     }
     let mut b_rigid_pt = pinh.rigid[1];
     let mut b_rigid_err = b_cold.scroll_rigid_err;
@@ -671,7 +705,7 @@ fn growth_row_snapped_bottom_with(
         scale,
     );
     let b_eff_shift = if b_cold.rigid_gliding[1] && !after_stationary {
-        b_rigid_px + b_cold.rigid_corr[1]
+        b_rigid_px + after_corr.unwrap_or(b_cold.rigid_corr[1])
     } else {
         (b_rigid_px + 0.5).floor()
     };

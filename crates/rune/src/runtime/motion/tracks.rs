@@ -89,6 +89,8 @@ pub(crate) struct MotionState {
     pub(super) flight_clips: flight_clip::FlightClips,
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
+    /// Reusable bottom-up traversal scratch for `step_growth` and `place_growth_rows` (zero per-frame allocs).
+    pub(in crate::runtime::motion) order_scratch: Vec<(usize, NodeId)>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
     pub(in crate::runtime) fold_headers: HashMap<NodeId, String>,
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
@@ -164,6 +166,7 @@ impl MotionState {
             flight_clips: Default::default(),
             grows: HashMap::default(),
             stacks: HashMap::default(),
+            order_scratch: Vec::new(),
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
             reflow_widths: HashMap::default(),
@@ -206,6 +209,7 @@ impl MotionState {
             shrink_map(&mut stack.closing, 8);
             shrink_map(&mut stack.tops, 16);
             shrink_map(&mut stack.margins, 16);
+            shrink_map(&mut stack.nested_deficits, 8);
             shrink_map(&mut stack.pending_heights, 8);
             shrink_map(&mut stack.layout_slots, 16);
             shrink_map(&mut stack.pinned_after, 16);
@@ -216,6 +220,7 @@ impl MotionState {
             shrink_vec(&mut stack.shut_exits, 8);
         }
         shrink_map(&mut self.stacks, 16);
+        shrink_clear(&mut self.order_scratch, 16);
         self.fold_headers
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);

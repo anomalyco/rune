@@ -614,30 +614,34 @@ impl RuntimeCore {
                 let mut extra_dy = exact_dy_of(cur_j);
                 let mut extra_phase = self.paint.row_phase_pt_at(cur_j);
                 let mut extra_settled = cur_entry.settled;
-                let mut found_stack = None;
-                for _ in 0..8 {
-                    let Some(child) = live_children(probe).last() else { break };
-                    let cn = &self.tree.nodes[child];
-                    if cn.scroll.is_some() { break; }
-                    extra_y64 += f64::from(cn.local.y);
-                    if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
-                        extra_y64 += v.layout_origin;
+                let mut found_stack = (self.tree.nodes[cur_j].growth.is_some()
+                    && self.motion.stacks.contains_key(&self.tree.nodes[cur_j].id))
+                    .then_some(cur_j);
+                if found_stack.is_none() {
+                    for _ in 0..8 {
+                        let Some(child) = live_children(probe).last() else { break };
+                        let cn = &self.tree.nodes[child];
+                        if cn.scroll.is_some() { break; }
+                        extra_y64 += f64::from(cn.local.y);
+                        if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
+                            extra_y64 += v.layout_origin;
+                        }
+                        let c_dy = exact_dy_of(child);
+                        let c_rh = self.paint.row_h_at(child);
+                        extra_dy += c_dy;
+                        extra_phase += self.paint.row_phase_pt_at(child);
+                        extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4);
+                        if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
+                            found_stack = Some(child);
+                            break;
+                        }
+                        probe = child;
                     }
-                    let c_dy = exact_dy_of(child);
-                    let c_rh = self.paint.row_h_at(child);
-                    extra_dy += c_dy;
-                    extra_phase += self.paint.row_phase_pt_at(child);
-                    extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4);
-                    if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
-                        found_stack = Some(child);
-                        break;
-                    }
-                    probe = child;
                 }
                 let Some(nested) = found_stack else { break };
                 (anc_base_y64, anc_row_dy, anc_phase) = (anc_base_y64 + extra_y64, anc_row_dy + extra_dy, anc_phase + extra_phase);
                 anc_settled &= extra_settled;
-                let (next_node, next_last) = if pinned {
+                let (next_node, mut next_last) = if pinned {
                     let mut last_idx = None;
                     for j in live_children(nested) {
                         rows.push(row_entry(j, anc_base_y64, anc_row_dy, anc_phase, anc_settled));
@@ -649,6 +653,30 @@ impl RuntimeCore {
                     (last_idx, last_idx.map(|j| row_entry(j, anc_base_y64, anc_row_dy, anc_phase, anc_settled)))
                 };
                 if next_node.is_none() { break; }
+                // Preserve any non-delegated outer-row `bottom_dy` and `after_phase_pt` residual
+                // when descending into a nested stack.
+                let cur_in_outer_stack = self.tree.nodes[cur_j]
+                    .parent()
+                    .is_some_and(|p| self.motion.stacks.contains_key(&self.tree.nodes[p].id));
+                if cur_in_outer_stack
+                    && self.paint.row_h_at(cur_j) >= 0.0
+                    && let Some(ref mut nl) = next_last
+                {
+                    let bottom_res = cur_entry.bottom_dy - nl.bottom_dy;
+                    if bottom_res.abs() > 1e-6 {
+                        nl.bottom_dy += bottom_res;
+                    }
+                    let after_res = cur_entry.after_phase_pt - nl.after_phase_pt;
+                    if after_res.abs() > 1e-6 {
+                        nl.after_phase_pt += after_res;
+                        nl.edges.bottom -= after_res;
+                    }
+                    nl.h_settled &= cur_entry.h_settled;
+                    nl.settled &= cur_entry.settled;
+                    if pinned && let Some(back) = rows.last_mut() {
+                        *back = *nl;
+                    }
+                }
                 (tail_node, last) = (next_node, next_last);
             }
         }

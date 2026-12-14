@@ -103,3 +103,169 @@ fn causal_pinned_deltas_walk_order_top_to_bottom_across_grow_and_close() {
     assert_eq!(prefix_at_mid, 20.0);
     assert_eq!(prefix_after_lower, 0.0);
 }
+
+#[test]
+fn bottom_up_nested_growth_delegation_keeps_outer_row_settled_and_tracks_deficit() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner_fold = col()
+            .key("inner-fold")
+            .w_full()
+            .fold_glide(Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(24.0).fill(Color::WHITE));
+        if s.open {
+            inner_fold = inner_fold.child(el().key("body").w_full().h(64.0).fill(Color::WHITE));
+        }
+        let inner_stack = col()
+            .key("inner-stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(inner_fold)
+            .child(el().key("sib").w_full().h(28.0).fill(Color::WHITE));
+        let outer_stack = col()
+            .key("outer-stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("lead").w_full().h(300.0).fill(Color::WHITE))
+            .child(col().key("outer-row").w_full().child(inner_stack));
+        col()
+            .key("vp")
+            .size(300.0, 240.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(outer_stack)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    // Open inner fold: outer-row delegates the +64 pt deficit to inner-stack instead of starting
+    // its own spring or feather clip.
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
+    let outer_g = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
+    let outer_stack = rt.core().motion.stacks.get(&outer_stack_id).unwrap();
+    let deficit_open = outer_stack.nested_deficits.get(&outer_row_id).copied().unwrap_or(0.0);
+    assert!(!outer_g.moving(), "outer row track must stay settled while inner fold opens: {outer_g:?}");
+    assert!((deficit_open - 64.0).abs() <= 1e-3, "expected +64 pt nested deficit at dt=0, got {deficit_open}");
+    assert!(
+        rt.core().paint.row_mask_at(outer_row_idx) < 0.0,
+        "delegating outer row must not clip/feather stationary siblings"
+    );
+    assert!(
+        (rt.core().paint.row_h_at(outer_row_idx) - 52.0).abs() <= 1e-3,
+        "outer row presented height must stay 52.0 at dt=0, got {}",
+        rt.core().paint.row_h_at(outer_row_idx)
+    );
+
+    // Settle open, then close: outer row delegates the -64 pt closing deficit cleanly too.
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+        if !rt.animating {
+            break;
+        }
+    }
+    assert!(
+        rt.core().motion.stacks.get(&outer_stack_id).unwrap().nested_deficits.is_empty(),
+        "nested_deficits must clear once inner fold settles"
+    );
+
+    rt.update(|s, tx| {
+        s.open = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    let outer_g_close = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
+    let deficit_close = rt.core().motion.stacks.get(&outer_stack_id).unwrap()
+        .nested_deficits.get(&outer_row_id).copied().unwrap_or(0.0);
+    assert!(!outer_g_close.moving(), "outer row track must stay settled while inner fold closes");
+    assert!((deficit_close + 64.0).abs() <= 1e-3, "expected -64 pt closing deficit at dt=0, got {deficit_close}");
+    assert!(
+        rt.core().paint.row_mask_at(outer_row_idx) < 0.0,
+        "delegating outer row must not clip stationary sibling during close"
+    );
+}
+
+#[test]
+fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row};
+
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner_fold = col()
+            .key("inner-fold")
+            .w(120.0)
+            .fold_glide(Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(20.0).fill(Color::WHITE));
+        if s.open {
+            inner_fold = inner_fold.child(el().key("body").w_full().h(80.0).fill(Color::WHITE));
+        }
+        let inner_stack = col()
+            .key("inner-stack")
+            .w(120.0)
+            .growth(GrowthSpec::default())
+            .child(inner_fold);
+        // Side-by-side in a horizontal row: growing 100 pt inner stack beside a stationary
+        // 200 pt sibling. Opening the inner stack must yield 0.0 nested deficit on the outer row.
+        let split_row = row()
+            .key("outer-row")
+            .w_full()
+            .child(inner_stack)
+            .child(el().key("tall-sib").w(120.0).h(200.0).fill(Color::WHITE));
+        let outer = col()
+            .key("outer-stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("lead").w_full().h(260.0).fill(Color::WHITE))
+            .child(split_row);
+        col()
+            .key("vp")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(outer)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
+    let (deficit, moving, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes,
+        &rt.commit.layout,
+        &rt.commit.virtuals,
+        &rt.motion,
+        |nid| rt.core().is_exiting(nid),
+        outer_row_idx,
+    );
+    assert!(moving, "inner stack must still report moving while opening");
+    assert_eq!(deficit, 0.0, "100 pt growing stack beside 200 pt sibling must yield 0.0 deficit");
+    assert!(
+        !rt.core().motion.stacks.get(&outer_stack_id).unwrap().nested_deficits.contains_key(&outer_row_id),
+        "zero parallel deficit must not populate nested_deficits"
+    );
+    assert!(
+        (rt.core().paint.row_h_at(outer_row_idx) - 200.0).abs() <= 1e-3,
+        "outer row must stay 200.0 pt tall, got {}",
+        rt.core().paint.row_h_at(outer_row_idx)
+    );
+}
