@@ -3,26 +3,28 @@
 use super::*;
 
 /// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
-enum TipCap {
-    Text(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
+pub(in crate::runtime) enum TipCap {
+    Text(Arc<str>, std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
     Icon { icon: &'static crate::Icon, size: f32, width: f32 },
 }
 
 impl TipCap {
     #[inline]
-    fn width(&self) -> f32 { match *self { TipCap::Text(_, w) | TipCap::Icon { width: w, .. } => w } }
+    pub(in crate::runtime) fn width(&self) -> f32 {
+        match *self { TipCap::Text(_, _, w) | TipCap::Icon { width: w, .. } => w }
+    }
 }
 
 /// One row of a tooltip as laid out: its words (when it has any) `tw` by `th` points, its
 /// keycaps and their width with the lead before them, and the row's height.
-struct TipRow {
-    words: bool,
-    layout: std::rc::Rc<parley::Layout<crate::text::Ink>>,
-    tw: f32,
-    th: f32,
-    ch: f32,
-    caps: Vec<TipCap>,
-    keys_w: f32,
+pub(in crate::runtime) struct TipRow {
+    pub(in crate::runtime) words_text: Arc<str>,
+    pub(in crate::runtime) layout: std::rc::Rc<parley::Layout<crate::text::Ink>>,
+    pub(in crate::runtime) tw: f32,
+    pub(in crate::runtime) th: f32,
+    pub(in crate::runtime) ch: f32,
+    pub(in crate::runtime) caps: Vec<TipCap>,
+    pub(in crate::runtime) keys_w: f32,
 }
 
 impl RuntimeCore {
@@ -59,7 +61,7 @@ impl RuntimeCore {
                     let label = if key.upper { k.to_uppercase() } else { k.to_owned() };
                     let l = self.text.layout_rich(&label, &[], key.font, s, None);
                     let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
-                    TipCap::Text(l, w)
+                    TipCap::Text(Arc::from(label), l, w)
                 }
             }).collect();
             let keys_w = if caps.is_empty() { 0.0 } else {
@@ -68,7 +70,7 @@ impl RuntimeCore {
             let layout = self.text.layout_rich(words, &[], look.font, s, Some((wrap - keys_w).max(1.0) * s));
             let (tw, th) = if words.is_empty() { (0.0, 0.0) } else { ((layout.full_width() / s).ceil(), (layout.height() / s).ceil()) };
             let ch = if caps.is_empty() { th } else { th.max(key.height) };
-            rows.push(TipRow { words: !words.is_empty(), layout, tw, th, ch, caps, keys_w });
+            rows.push(TipRow { words_text: Arc::from(words), layout, tw, th, ch, caps, keys_w });
         }
         let gaps = look.row_gap * rows.len().saturating_sub(1) as f32;
         let w = rows.iter().map(|r| r.tw + r.keys_w).fold(0.0, f32::max) + 2.0 * pad_x;
@@ -77,7 +79,7 @@ impl RuntimeCore {
         // On a line (`HelpLook::sit_on_line`), how far under its place the tooltip sits: the
         // line's baseline less its first row's, where the row centres its words beside keycaps.
         let drop = look.line.and_then(|strut| {
-            let first = rows.first().filter(|r| r.words)?;
+            let first = rows.first().filter(|r| !r.words_text.is_empty())?;
             let line = self.text.layout_rich(" ", &[], strut, s, None).lines().next()?.metrics().baseline;
             let words = first.layout.lines().next()?.metrics().baseline;
             let base = pad_y * s + ((first.ch - first.th) * 0.5 * s).round() + words;
@@ -129,7 +131,15 @@ impl RuntimeCore {
         if let Some(slot) = self.pointer.help.drawn_surfaces.iter_mut().find(|slot| slot.is_none()) {
             *slot = crate::runtime::elements::tooltip_occluder(r, look.radius * k, look.fill, alpha, s);
         }
-        if self.paint.is_snapshot() { return self.snapshot_tooltip(r, [x, y, w, h], look.radius * k, look.fill, look.ring, alpha, s, look.shadows.iter().flatten().any(|sh| sh.color.a > 0.0), look.arrow > 0.0, !rows.is_empty()); }
+        if self.paint.is_snapshot() {
+            if d.secure {
+                return [x, y, w, h];
+            }
+            let has_shadow = look.shadows.iter().flatten().any(|sh| sh.color.a > 0.0);
+            let out = self.snapshot_tooltip(r, [x, y, w, h], look.radius * k, look.fill, look.ring, alpha, s, has_shadow, look.arrow > 0.0, false);
+            self.snapshot_tooltip_rows(&rows, full, pivot, wrap, k, alpha, s, &look);
+            return out;
+        }
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
         let cast = super::super::shadow_paint::Caster {
@@ -207,7 +217,7 @@ impl RuntimeCore {
         for row in &rows {
             let mut at = full[0] + pad_x * s;
             let words_at = if rtl { full[0] + full[2] - pad_x * s - row.tw * s } else { at };
-            if row.words {
+            if !row.words_text.is_empty() {
                 // Right-to-left words align to the right of the width they broke at: back into the box.
                 let shift = if row.layout.is_rtl() { (wrap - row.keys_w).max(1.0) * s - row.layout.full_width() } else { 0.0 };
                 self.draw_tip_text(&row.layout, at_k([words_at - shift, top + ((row.ch - row.th) * 0.5 * s).round()]), k, look.ink, alpha);
@@ -229,7 +239,7 @@ impl RuntimeCore {
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
                 });
                 match cap_item {
-                    TipCap::Text(l, _) => {
+                    TipCap::Text(_, l, _) => {
                         let lw = l.full_width();
                         let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
                         self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
@@ -298,3 +308,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "draw_snapshot_tests.rs"]
+mod snapshot_tests;

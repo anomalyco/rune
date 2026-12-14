@@ -699,4 +699,87 @@ impl RuntimeCore {
         self.paint.bare_all_scratch.clear();
     }
 
+    /// Emits shaped text runs, keycap fills, keycap text runs, and keycap icons for a tooltip's
+    /// laid-out rows in [`Runtime::frame_snapshot`] without rasterizing into any atlas.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn snapshot_tooltip_rows(
+        &mut self,
+        rows: &[crate::runtime::input::help::draw::TipRow],
+        full: [f32; 4],
+        pivot: [f32; 2],
+        wrap: f32,
+        k: f32,
+        alpha: f32,
+        s: f32,
+        look: &crate::HelpLook,
+    ) {
+        use crate::runtime::input::help::draw::TipCap;
+        if self.paint.fast.snapshot.is_none() || alpha <= 0.0005 { return; }
+        let (inv_s, [pad_x, pad_y], key) = (inv_scale(s), look.padding, look.key);
+        let at_k = |p: [f32; 2]| [pivot[0] + (p[0] - pivot[0]) * k, pivot[1] + (p[1] - pivot[1]) * k];
+        let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
+        let words_fb: Arc<str> = Arc::from(self.text.resolved_family(look.font.family).as_deref().unwrap_or(self.text.families().0));
+        let key_fb: Arc<str> = Arc::from(self.text.resolved_family(key.font.family).as_deref().unwrap_or(self.text.families().0));
+        let emit_text = |rec: &mut SnapshotRecorder, layout: &std::rc::Rc<parley::Layout<Ink>>, text: &Arc<str>, line_base: usize, origin: [f32; 2], style: crate::TextStyle, fb: &Arc<str>, ink: Color| {
+            let fam = crate::text::resolved_family_of(&TextLayout::Single(layout.clone())).map(Arc::<str>::from).unwrap_or_else(|| fb.clone());
+            let start = rec.commands.len();
+            emit_layout_runs(
+                rec, layout, 0..layout.len(), line_base, origin, k, inv_s, NO_CLIP,
+                None, &None, text, None, style, &fam, &fam, &[], ink, alpha,
+                false, false, false, &|_: usize, c: Option<Color>| c, &|_: usize, _: bool| RunDeco::default(), &|_: usize| None,
+            );
+            if (k - 1.0).abs() > 1e-4 {
+                for cmd in &mut rec.commands[start..] {
+                    if let PaintCommand::Text(run) = cmd { run.style.size *= k; }
+                }
+            }
+        };
+        let (mut top, rtl, mut row_line) = (full[1] + pad_y * s, crate::labels::rtl(), 0usize);
+        for row in rows {
+            let mut at = full[0] + pad_x * s;
+            let words_at = if rtl { full[0] + full[2] - pad_x * s - row.tw * s } else { at };
+            if !row.words_text.is_empty() {
+                if scale_color_alpha(look.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                    let shift = if row.layout.is_rtl() { (wrap - row.keys_w).max(1.0) * s - row.layout.full_width() } else { 0.0 };
+                    let origin = at_k([words_at - shift, top + ((row.ch - row.th) * 0.5 * s).round()]);
+                    emit_text(rec, &row.layout, &row.words_text, row_line, origin, look.font, &words_fb, look.ink);
+                }
+                row_line += row.layout.len().max(1);
+                if !rtl { at += (row.tw + key.lead) * s; }
+            }
+            if rtl { at = words_at - row.keys_w * s; }
+            for cap_item in &row.caps {
+                let cw = cap_item.width();
+                let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
+                let (cap_r, cap_fill) = (rect_k(cap), scale_color_alpha(key.fill, alpha));
+                if cap_r[2] > 0.0 && cap_r[3] > 0.0 && cap_fill.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                    rec.push(PaintCommand::Fill {
+                        element_index: None, key: None, role: "tooltip_keycap",
+                        shape: rounded_box_pt(cap_r, [key.radius * s * k; 4], inv_s),
+                        color: cap_fill, text_line_index: None, decoration_style: None,
+                    });
+                }
+                match cap_item {
+                    TipCap::Text(label, layout, _) => {
+                        if !label.is_empty() && scale_color_alpha(key.ink, alpha).a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                            let origin = [cap[0] + ((cap[2] - layout.full_width()) * 0.5).round(), cap[1] + ((cap[3] - layout.height()) * 0.5).round()];
+                            emit_text(rec, layout, label, 0, at_k(origin), key.font, &key_fb, key.ink);
+                        }
+                    }
+                    TipCap::Icon { icon, size, .. } => {
+                        let (exact, drawn, icon_o) = (*size * s, *size * s * k, (key.ink.a * alpha).clamp(0.0, 1.0));
+                        if exact > 1e-4 && drawn > 1e-4 && icon_o > 0.0005 {
+                            let pos = at_k([cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()]);
+                            let kind = crate::runtime::hooks::icon_kind(&mut self.text, *icon);
+                            if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                                emit_snapshot_inline_icon(rec, None, *icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
+                            }
+                        }
+                    }
+                }
+                at += (cw + key.gap) * s;
+            }
+            top += (row.ch + look.row_gap) * s;
+        }
+    }
 }
