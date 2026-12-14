@@ -105,6 +105,13 @@ pub(super) fn printable(s: &[u8]) -> bool {
 }
 
 impl AsciiLine {
+    /// Whether an ASCII line of summed or bounded advance `width` still fits on one line at
+    /// `max_width` with headroom for kerning and ligatures.
+    #[inline]
+    pub(super) fn fits_one_line(width: f32, max_width: Option<f32>) -> bool {
+        width.is_finite() && width >= 0.0 && max_width.is_none_or(|m| width * 1.03 + 2.0 <= m)
+    }
+
     /// `words`' height and width when they're printable ASCII that fits on one line at
     /// `max_width`, with room to spare for what kerning and ligatures do to the sum. A line no
     /// wider than `floor` however wide its characters (a wider line beside it, whose width only
@@ -112,7 +119,7 @@ impl AsciiLine {
     /// are known to be printable ASCII already (a line keying read once).
     pub(super) fn one_line(&self, words: &str, max_width: Option<f32>, floor: f32, printable_known: bool) -> Option<(f32, f32)> {
         let bound = words.len() as f32 * self.widest;
-        if bound <= floor && max_width.is_none_or(|m| bound * 1.03 + 2.0 <= m) && (printable_known || printable(words.as_bytes())) {
+        if bound <= floor && Self::fits_one_line(bound, max_width) && (printable_known || printable(words.as_bytes())) {
             return Some((self.height, floor));
         }
         let mut w = 0.0f32;
@@ -120,7 +127,7 @@ impl AsciiLine {
             if !(0x20..0x7f).contains(&b) { return None; }
             w += self.advance[(b - 0x20) as usize];
         }
-        max_width.is_none_or(|m| w * 1.03 + 2.0 <= m).then_some((self.height, w))
+        Self::fits_one_line(w, max_width).then_some((self.height, w))
     }
 
     /// Whether `max_width` is a genuine min-content probe (`Some(0.0)`): no line it breaks there

@@ -14,6 +14,22 @@ pub(crate) fn clear_paragraph_scratch() {
     splice::clear_dirty_scratch();
 }
 
+#[cfg(test)]
+thread_local! {
+    static REBREAK_RUN_RESCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_rebreak_run_rescan() {
+    #[cfg(test)]
+    REBREAK_RUN_RESCANS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(super) fn take_rebreak_run_rescans() -> usize {
+    REBREAK_RUN_RESCANS.with(|c| c.replace(0))
+}
+
 enum PrevLayout<'a> {
     None,
     Borrowed(&'a TextLayout),
@@ -275,6 +291,8 @@ impl TextSystem {
             }
             _ => (Vec::new(), None, 0isize, start_flow),
         };
+        let retained_head = if prev.is_some() { bounds.map_or(0, |b| b.head_len) } else { 0 };
+        let mut retained_tail = 0usize;
         let at = found.last().map_or(0, |f| next_line_start(bytes, f.1));
         let tail_first_start = prev
             .zip(tail_range.as_ref())
@@ -285,14 +303,18 @@ impl TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too,
         // however few: none of them is shown, and its run held them as one record.
         let measuring = prev.is_some_and(|p| p.waiting()) && max_width == Some(0.0) && !spec.wrap_anywhere;
-        let ascii = (can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN))
-            .then(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)).flatten()
-            .filter(|a| !spec.by_line || a.fixed_pitch);
+        let mut ascii: Option<Option<Rc<AsciiLine>>> = None;
+        if can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN) {
+            ascii = Some(
+                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                    .filter(|a| !spec.by_line || a.fixed_pitch),
+            );
+        }
         // Read-only `by_line` blocks keep only the final line eager (for streaming `stream_height_lag`),
         // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
         // editable inputs keep `(EAGER_START, EAGER_END)` because `fill_visible_by_line` skips inputs.
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
-        let runs = ascii.as_deref().map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e) });
+        let runs = ascii.as_ref().and_then(|a| a.as_deref()).map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e) });
         match tail_first_start {
             Some(t) => {
                 let sep = if t >= 2 && bytes.get(t - 2) == Some(&b'\r') { 2 } else { 1 };
@@ -302,16 +324,24 @@ impl TextSystem {
                 if found.last().map(|f| f.2) == Some(entering)
                     && let (Some(p), Some(range)) = (prev, tail_range)
                 {
+                    retained_tail = range.len();
                     found.extend(p.paragraphs[range].iter().map(|q| {
                         let s = (q.start_byte() as isize + tail_delta) as usize;
                         let e = (q.end_byte() as isize + tail_delta) as usize;
                         (s, e, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines)))
                     }));
                 } else {
-                    let tail_ascii = (can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN))
-                        .then(|| ascii.clone().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)))
-                        .flatten();
-                    let tail_runs = tail_ascii.as_deref().map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(found.len()), eager_e) });
+                    let tail_runs = if can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN) {
+                        ascii
+                            .get_or_insert_with(|| {
+                                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                                    .filter(|a| !spec.by_line || a.fixed_pitch)
+                            })
+                            .as_deref()
+                            .map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(found.len()), eager_e) })
+                    } else {
+                        None
+                    };
                     key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), start_flow, forced, tail_runs, &mut self.line_scan, &mut found);
                 }
             }
@@ -328,18 +358,60 @@ impl TextSystem {
             }
         }
         let line = style.line_px() * scale;
-        // Each record found with the one the last layout had for it. A waiting one broken at
-        // another width is keyed again there: its lines may not all fit any more.
+        let can_keep_waiting_runs = rebreak
+            && !rebreak_first
+            && can_defer
+            && !spec.by_line
+            && layout_spans.is_empty()
+            && line.fract() == 0.0
+            && prev.is_some_and(|p| {
+                p.shaped_epoch == self.shaped_epoch
+                    && p.text_indent == 0.0
+                    && p.hanging_indent == spec.hanging_indent
+                    && p.line_layouts.is_empty()
+                    && p.line_widgets.is_empty()
+                    && p.lazy.as_deref().is_some_and(|l| {
+                        l.has_config_parity(spec, scale, style_key, forced, start_flow)
+                            && !l.ascii.narrow(p.max_width)
+                            && !l.ascii.narrow(max_width)
+                            && l.ascii.height.fract() == 0.0
+                    })
+            });
+        // Each record found with the one the last layout had for it. A waiting run whose widest
+        // line still fits at `max_width` stays as-is; otherwise it is keyed again at the new width.
         let mut items: Vec<(Found, Option<(usize, &Paragraph)>)> = Vec::with_capacity(n);
+        let mut again: Vec<Found> = Vec::new();
         for (k, f) in found.into_iter().enumerate() {
             let kept = if k < before { Some((k, &old[k])) } else if k >= n - after { let oi = old.len() - (n - k); Some((oi, &old[oi])) } else { None };
             match kept {
-                Some((_, o)) if !o.is_shaped() && rebreak => {
-                    let m = can_defer.then(|| ascii.clone().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))).flatten();
-                    let mut again = Vec::new();
+                Some((oi, o)) if !o.is_shaped() && rebreak => {
                     let from = items.last().map_or(start_flow, |(f, _)| f.2);
-                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, m.as_deref().map(|m| Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e) }), &mut self.line_scan, &mut again);
-                    items.extend(again.into_iter().map(|f| (f, None)));
+                    let prev_from = oi.checked_sub(1).map_or(start_flow, |i| old[i].flow());
+                    let in_bounds = k < retained_head || k >= n - retained_tail;
+                    if can_keep_waiting_runs
+                        && in_bounds
+                        && o.is_run()
+                        && o.height.fract() == 0.0
+                        && from == prev_from
+                        && lazy::AsciiLine::fits_one_line(o.widths[0], max_width)
+                    {
+                        items.push((f, kept));
+                        continue;
+                    }
+                    let m = if can_defer {
+                        ascii
+                            .get_or_insert_with(|| {
+                                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                                    .filter(|a| !spec.by_line || a.fixed_pitch)
+                            })
+                            .as_deref()
+                    } else {
+                        None
+                    };
+                    again.clear();
+                    note_rebreak_run_rescan();
+                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, m.map(|m| Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e) }), &mut self.line_scan, &mut again);
+                    items.extend(again.drain(..).map(|f| (f, None)));
                 }
                 _ => items.push((f, kept)),
             }
@@ -387,9 +459,19 @@ impl TextSystem {
             let blocks: &[Block] = if block == Block::Paragraph { &[] } else { std::slice::from_ref(&block) };
             // A waiting record kept at the same width stays as it was; a run found here waits.
             let wait = match (kept, run) {
-                (Some(o), _) if !o.is_shaped() && can_defer => ascii.clone().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))
+                (Some(o), _) if !o.is_shaped() && can_defer => ascii
+                    .get_or_insert_with(|| {
+                        self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                            .filter(|a| !spec.by_line || a.fixed_pitch)
+                    })
+                    .as_deref()
                     .map(|m| (m.height, o.height, o.widths[0], o.lines, o.layout.clone(), o.is_run())),
-                (None, Some((height, w, lines))) => ascii.clone().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))
+                (None, Some((height, w, lines))) => ascii
+                    .get_or_insert_with(|| {
+                        self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                            .filter(|a| !spec.by_line || a.fixed_pitch)
+                    })
+                    .as_deref()
                     .map(|m| (m.height, height, w, lines, m.empty.clone(), true)),
                 _ => None,
             };
@@ -587,7 +669,15 @@ impl TextSystem {
         // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
         let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         let id = types::ParagraphLayoutId::next();
-        let lazy = (waiting > 0).then(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)).flatten().map(|ascii| {
+        let lazy = (waiting > 0)
+            .then(|| {
+                ascii
+                    .take()
+                    .flatten()
+                    .or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features))
+            })
+            .flatten()
+            .map(|ascii| {
             let t_new = tail_first_start.unwrap_or(content.len());
             let lazy_content = if let (Some(p), Some(b)) = (prev, bounds)
                 && let (Some(pl), Some(pk)) = (p.lazy.as_deref(), p.keyed.as_ref())
