@@ -4,7 +4,7 @@ use super::*;
 use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::render::KIND_GLYPH;
 use crate::{
-    Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, col, el,
+    Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
     text_input,
 };
 
@@ -20,6 +20,43 @@ fn make_lines(count: usize) -> String {
 
 fn embedded_text_system() -> crate::text::TextSystem {
     crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"))
+}
+
+/// Commits the initial view, presents the scene, and runs a direct paint pass without invoking
+/// the 1.5 ms background `fill_text()` timer so synchronous prepaint assertions are 100%
+/// timing-independent across fast and slow CPUs.
+fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
+    rt.commit(&Tx::default());
+    let _ = rt.core_mut().scene.frame();
+    rt.core_mut().paint.keep.off_once = true;
+    rt.build();
+}
+
+/// Jumps `scroll_key` to `target` (verifying it is within scrollable bounds) and paints directly
+/// via `build()` without running the 1.5 ms background `fill_text()` pass.
+fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64) -> f64 {
+    let sid = scroll_id(rt, scroll_key);
+    let st = rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap();
+    let clamped = target.clamp(0.0, st.max.max(0.0));
+    assert!(
+        (clamped - target).abs() <= 1.0,
+        "target offset {target} exceeded scrollable max {}",
+        st.max
+    );
+    st.offset = target;
+    rt.core_mut().paint.keep.off_once = true;
+    rt.build();
+    rt.core().scroll.scrolls[&sid].offset
+}
+
+fn editor_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.named(key))
+        .expect("named editor node")
+        .id
 }
 
 fn editor_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::ParagraphLayout> {
@@ -61,6 +98,19 @@ fn shaped_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .count()
 }
 
+fn is_line_shaped<S: 'static>(rt: &Runtime<S>, key: &str, target_line: usize) -> bool {
+    let p = editor_layout(rt, key);
+    let mut line_no = 0usize;
+    for q in &p.paragraphs {
+        let next = line_no + q.lines as usize;
+        if target_line >= line_no && target_line < next {
+            return q.is_shaped();
+        }
+        line_no = next;
+    }
+    false
+}
+
 fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
@@ -85,6 +135,67 @@ fn glyph_quads(instances: &[Instance]) -> Vec<([u32; 4], [u32; 4], [u32; 4])> {
         .collect()
 }
 
+/// Verifies that `scroll_key` sits at `target_offset` (`<= 1.0 pt`), that every paragraph covering
+/// the core visible viewport band is individually shaped, and that `paint.text_rows` covers that
+/// band whenever waiting paragraphs remain. Returns the 0-based visible source line indices.
+fn assert_visible_rows_shaped_at<S: 'static>(
+    rt: &Runtime<S>,
+    scroll_key: &str,
+    editor_key: &str,
+    target_offset: f64,
+    scale: f32,
+    viewport_h: f32,
+    label: &str,
+) -> Vec<usize> {
+    let sid = scroll_id(rt, scroll_key);
+    let actual = rt.core().scroll.scrolls[&sid].offset;
+    assert!(
+        (actual - target_offset).abs() <= 1.0,
+        "{label}: actual scroll offset {actual} != requested {target_offset}"
+    );
+    let eid = editor_id(rt, editor_key);
+    let p = editor_layout(rt, editor_key);
+    let target_y_px = target_offset as f32 * scale;
+    let band_lo = target_y_px + 20.0 * scale;
+    let band_hi = target_y_px + (viewport_h - 20.0) * scale;
+    let mut visible_indices = Vec::new();
+    let mut line_no = 0usize;
+    for q in &p.paragraphs {
+        if q.y + q.height > band_lo && q.y < band_hi {
+            assert!(
+                q.is_shaped(),
+                "{label}: visible paragraph at line {line_no} (y={}..{}, band={band_lo}..{band_hi}) must be shaped",
+                q.y,
+                q.y + q.height
+            );
+            assert_eq!(
+                q.lines, 1,
+                "{label}: visible shaped paragraph at line {line_no} must be unpacked (lines=1)"
+            );
+            visible_indices.push(line_no);
+        }
+        line_no += q.lines as usize;
+    }
+    assert!(
+        !visible_indices.is_empty(),
+        "{label}: expected shaped visible paragraphs in band {band_lo}..{band_hi}"
+    );
+    if p.waiting() {
+        let rows = rt
+            .core()
+            .paint
+            .text_rows
+            .get(&eid)
+            .copied()
+            .unwrap_or_else(|| panic!("{label}: waiting editor must record paint.text_rows"));
+        assert!(
+            rows.0 <= band_lo && rows.1 >= band_hi,
+            "{label}: paint.text_rows ({rows:?}) must cover visible band ({band_lo}..{band_hi})"
+        );
+    }
+    visible_indices
+}
+
 #[test]
 fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales() {
     struct EditorState {
@@ -107,7 +218,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
     }
 
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let body = make_lines(2_048);
+    let body = make_lines(4_096);
 
     for scale in [1.0_f32, 1.25_f32, 2.0_f32] {
         let mut rt = Runtime::with_text(
@@ -119,23 +230,55 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             Env::new(true, scale),
             embedded_text_system(),
         );
-        rt.frame(0.0);
+        init_without_bg_fill(&mut rt);
         let top_glyphs = glyph_quads(&rt.instances);
         assert!(
             !top_glyphs.is_empty(),
             "scale={scale}: frame 0 must emit visible top glyphs"
         );
+        let top_vis = assert_visible_rows_shaped_at(
+            &rt,
+            "scroll",
+            "editor",
+            0.0,
+            scale,
+            200.0,
+            "top-initial",
+        );
+        assert!(
+            *top_vis.first().unwrap() < 10,
+            "scale={scale}: initial top lines must start near line 0 (got {top_vis:?})"
+        );
         assert!(
             editor_layout(&rt, "editor").waiting(),
-            "scale={scale}: 2,048-line editor must keep distant lines waiting on frame 0"
+            "scale={scale}: 4,096-line editor must keep distant lines waiting on frame 0"
+        );
+        assert!(
+            shaped_count(&rt, "editor") < 80,
+            "scale={scale}: synchronous initial paint must stay bounded"
         );
 
-        let sid = scroll_id(&rt, "scroll");
-
-        // 1. Forward jump deep into the waiting interior: first jump frame must emit complete
-        //    visible glyphs matching the settled viewport byte-for-byte while distant lines stay waiting.
-        rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 28_000.0;
-        rt.frame(1.0 / 60.0);
+        // 1. Forward jump deep into the waiting interior (`28_000.0`): first jump paint must emit
+        //    complete visible glyphs matching the settled viewport byte-for-byte while distant lines
+        //    remain waiting.
+        assert!(
+            !is_line_shaped(&rt, "editor", 1_555),
+            "scale={scale}: forward jump target must start unshaped"
+        );
+        jump_and_paint(&mut rt, "scroll", 28_000.0);
+        let fwd_vis = assert_visible_rows_shaped_at(
+            &rt,
+            "scroll",
+            "editor",
+            28_000.0,
+            scale,
+            200.0,
+            "forward-jump",
+        );
+        assert!(
+            fwd_vis.iter().all(|&l| (1_400..=1_650).contains(&l)),
+            "scale={scale}: forward jump visible lines out of expected band: {fwd_vis:?}"
+        );
         let fwd_first = glyph_quads(&rt.instances);
         assert!(
             !fwd_first.is_empty(),
@@ -144,6 +287,10 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
         assert!(
             editor_layout(&rt, "editor").waiting(),
             "scale={scale}: forward jump must preserve waiting offscreen lines"
+        );
+        assert!(
+            shaped_count(&rt, "editor") < 120,
+            "scale={scale}: forward jump prepaint must shape only visible rows"
         );
         rt.core_mut().fill_text_near();
         rt.core_mut().paint.keep.off_once = true;
@@ -154,9 +301,25 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: forward jump first-frame glyphs must match settled viewport byte-for-byte"
         );
 
-        // 2. Reverse jump into another waiting region: identical first-frame completeness.
-        rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 14_000.0;
-        rt.frame(1.0 / 60.0);
+        // 2. Reverse jump (`14_000.0`) into another waiting region: identical first-frame parity.
+        assert!(
+            !is_line_shaped(&rt, "editor", 777),
+            "scale={scale}: reverse jump target must start unshaped"
+        );
+        jump_and_paint(&mut rt, "scroll", 14_000.0);
+        let rev_vis = assert_visible_rows_shaped_at(
+            &rt,
+            "scroll",
+            "editor",
+            14_000.0,
+            scale,
+            200.0,
+            "reverse-jump",
+        );
+        assert!(
+            rev_vis.iter().all(|&l| (700..=850).contains(&l)),
+            "scale={scale}: reverse jump visible lines out of expected band: {rev_vis:?}"
+        );
         let rev_first = glyph_quads(&rt.instances);
         assert!(
             !rev_first.is_empty(),
@@ -175,23 +338,65 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: reverse jump first-frame glyphs must match settled viewport byte-for-byte"
         );
 
-        // 3. Semantic snapshot after a jump into an unshaped region must emit non-empty text runs.
+        // 3. Semantic snapshot jump (`21_000.0`): `frame_snapshot()` must emit `PaintCommand::Text`
+        //    runs matching the jumped source lines (not stale top lines).
+        assert!(
+            !is_line_shaped(&rt, "editor", 1_166),
+            "scale={scale}: snapshot jump target must start unshaped"
+        );
+        let sid = scroll_id(&rt, "scroll");
         rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 21_000.0;
         let snap = rt.frame_snapshot(1.0 / 60.0);
-        let has_editor_text = snap.snapshot.commands.iter().any(|cmd| {
-            matches!(cmd, PaintCommand::Text(run) if run.key.as_deref() == Some("editor") && !run.display.is_empty())
-        });
+        let snap_vis = assert_visible_rows_shaped_at(
+            &rt,
+            "scroll",
+            "editor",
+            21_000.0,
+            scale,
+            200.0,
+            "snapshot-jump",
+        );
         assert!(
-            has_editor_text,
-            "scale={scale}: frame_snapshot after jump must emit non-empty PaintCommand::Text"
+            snap_vis.iter().all(|&l| (1_050..=1_250).contains(&l)),
+            "scale={scale}: snapshot jump visible lines out of expected band: {snap_vis:?}"
+        );
+        let snap_texts: Vec<&str> = snap
+            .snapshot
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PaintCommand::Text(run) if run.key.as_deref() == Some("editor") => {
+                    Some(&run.display[run.bytes.clone()])
+                }
+                _ => None,
+            })
+            .collect();
+        let snap_concat = snap_texts.concat();
+        let expected_line = format!("line {:04} ok", snap_vis[snap_vis.len() / 2]);
+        assert!(
+            snap_concat.contains(&expected_line),
+            "scale={scale}: frame_snapshot at 21_000.0 must emit jumped line {expected_line:?}, got {snap_texts:?}"
+        );
+        assert!(
+            !snap_concat.contains("line 0000 ok"),
+            "scale={scale}: frame_snapshot at 21_000.0 must not emit stale top line 0000"
         );
 
-        // 4. Return to top (0.0): already shaped on frame 0, so repainting performs zero extra shaping.
-        rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 0.0;
+        // 4. Return to top (`0.0`): already shaped on frame 0, so repainting performs zero extra
+        //    shaping and restores identical top glyphs.
         let shaped_before = shaped_count(&rt, "editor");
         let gen_before = rt.core().tree.text_fill_gen;
-        rt.core_mut().paint.keep.off_once = true;
-        rt.build();
+        jump_and_paint(&mut rt, "scroll", 0.0);
+        let top_ret = assert_visible_rows_shaped_at(
+            &rt,
+            "scroll",
+            "editor",
+            0.0,
+            scale,
+            200.0,
+            "return-to-top",
+        );
+        assert_eq!(top_ret, top_vis);
         assert_eq!(
             shaped_count(&rt, "editor"),
             shaped_before,
@@ -241,7 +446,7 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
     }
 
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let body = make_lines(2_048);
+    let body = make_lines(4_096);
 
     // 1. Collapsed `El::scale(0.0)` produces non-finite `rows` (`tk <= 1e-4`): must stay bounded.
     let mut rt_collapsed = Runtime::with_text(
@@ -253,23 +458,14 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
         Env::new(true, 1.0),
         embedded_text_system(),
     );
-    rt_collapsed.frame(0.0);
-    assert!(
-        editor_layout(&rt_collapsed, "editor").waiting(),
-        "scale(0.0) editor must keep waiting paragraphs unshaped"
-    );
-    let sid = scroll_id(&rt_collapsed, "scroll");
-    rt_collapsed
-        .core_mut()
-        .scroll
-        .scrolls
-        .get_mut(&sid)
-        .unwrap()
-        .offset = 28_000.0;
+    init_without_bg_fill(&mut rt_collapsed);
     let shaped_before = shaped_count(&rt_collapsed, "editor");
+    assert!(
+        editor_layout(&rt_collapsed, "editor").waiting() && shaped_before < 64,
+        "scale(0.0) editor must keep waiting paragraphs unshaped (shaped={shaped_before})"
+    );
     let gen_before = rt_collapsed.core().tree.text_fill_gen;
-    rt_collapsed.core_mut().paint.keep.off_once = true;
-    rt_collapsed.build();
+    jump_and_paint(&mut rt_collapsed, "scroll", 28_000.0);
     assert_eq!(
         shaped_count(&rt_collapsed, "editor"),
         shaped_before,
@@ -288,12 +484,12 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
         Env::new(true, 1.0),
         embedded_text_system(),
     );
-    rt_rotated.frame(0.0);
-    assert!(
-        editor_layout(&rt_rotated, "editor").waiting(),
-        "unclipped rotate(0.1) editor must keep waiting paragraphs unshaped"
-    );
+    init_without_bg_fill(&mut rt_rotated);
     let shaped_rot = shaped_count(&rt_rotated, "editor");
+    assert!(
+        editor_layout(&rt_rotated, "editor").waiting() && shaped_rot < 64,
+        "unclipped rotate(0.1) editor must keep waiting paragraphs unshaped (shaped={shaped_rot})"
+    );
     let gen_rot = rt_rotated.core().tree.text_fill_gen;
     rt_rotated.core_mut().paint.keep.off_once = true;
     rt_rotated.build();
@@ -345,17 +541,32 @@ fn retained_layer_editor_fills_visible_viewport_while_preserving_partial_coverag
         Env::new(true, 1.0),
         embedded_text_system(),
     );
-    rt.frame(0.0);
+    init_without_bg_fill(&mut rt);
     assert!(
         editor_layout(&rt, "editor").waiting(),
         "800-line retained editor must leave offscreen paragraphs waiting on frame 0"
     );
+    assert!(
+        !is_line_shaped(&rt, "editor", 402),
+        "mid-document target in retained layer must start unshaped"
+    );
 
-    // Jump into the middle of the retained layer: on-screen rows must shape and emit glyphs on
-    // jump frame 1 while offscreen overscan stays waiting and coverage stays partial/bounded.
-    let sid = scroll_id(&rt, "scroller");
-    rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 7_200.0;
-    rt.frame(1.0 / 60.0);
+    // Jump into the middle of the retained layer without invoking 1.5 ms background fill: on-screen
+    // rows must shape and emit glyphs on jump frame 1 while offscreen overscan stays waiting.
+    jump_and_paint(&mut rt, "scroller", 7_200.0);
+    let ret_vis = assert_visible_rows_shaped_at(
+        &rt,
+        "scroller",
+        "editor",
+        7_200.0,
+        1.0,
+        120.0,
+        "retained-jump",
+    );
+    assert!(
+        ret_vis.iter().all(|&l| (380..=430).contains(&l)),
+        "retained layer jump visible lines out of expected band: {ret_vis:?}"
+    );
 
     let content = rt
         .present_layer_content(LAYER_ID)
@@ -370,8 +581,8 @@ fn retained_layer_editor_fills_visible_viewport_while_preserving_partial_coverag
     );
     let shaped = shaped_count(&rt, "editor");
     assert!(
-        shaped < 500,
-        "retained layer jump must keep synchronous fill bounded to viewport (shaped={shaped})"
+        shaped < 120,
+        "retained layer jump must keep synchronous fill strictly bounded to viewport (shaped={shaped})"
     );
     let cov = content.painted_coverage;
     assert!(
@@ -417,17 +628,14 @@ fn editor_jump_preserves_inplace_rc_cow_snapshot_ime_edit_and_settles_to_idle() 
         Env::new(true, 1.0),
         embedded_text_system(),
     );
-    rt.frame(0.0);
+    init_without_bg_fill(&mut rt);
     assert!(editor_layout(&rt, "editor").waiting());
 
-    let sid = scroll_id(&rt, "scroll");
-
-    // 1. Sole-owner in-place `Rc::as_ptr` reuse on scroll jump.
-    rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 8_000.0;
+    // 1. Sole-owner in-place `Rc::as_ptr` reuse on scroll jump (isolated from background fill).
+    assert!(!is_line_shaped(&rt, "editor", 446));
     let (ptr0, id0) = editor_ptr_id(&rt, "editor");
     let shaped0 = shaped_count(&rt, "editor");
-    rt.core_mut().paint.keep.off_once = true;
-    rt.build();
+    jump_and_paint(&mut rt, "scroll", 8_000.0);
     let (ptr1, id1) = editor_ptr_id(&rt, "editor");
     assert_eq!(
         ptr1, ptr0,
@@ -436,15 +644,23 @@ fn editor_jump_preserves_inplace_rc_cow_snapshot_ime_edit_and_settles_to_idle() 
     assert!(id1 > id0, "in-place prepaint fill must advance ParagraphLayoutId");
     assert!(shaped_count(&rt, "editor") > shaped0);
     assert!(!glyph_quads(&rt.instances).is_empty());
+    let _ = assert_visible_rows_shaped_at(
+        &rt,
+        "scroll",
+        "editor",
+        8_000.0,
+        1.0,
+        100.0,
+        "inplace-jump",
+    );
 
     // 2. Held external `Rc<ParagraphLayout>` triggers CoW and keeps the snapshot immutable.
-    rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = 5_400.0;
+    assert!(!is_line_shaped(&rt, "editor", 302));
     let held = editor_layout(&rt, "editor");
     let held_ptr = Rc::as_ptr(&held);
     let held_id = held.id();
     let held_shaped = held.paragraphs.iter().filter(|q| q.is_shaped()).count();
-    rt.core_mut().paint.keep.off_once = true;
-    rt.build();
+    jump_and_paint(&mut rt, "scroll", 5_400.0);
     let (ptr2, id2) = editor_ptr_id(&rt, "editor");
     assert_ne!(
         ptr2, held_ptr,
@@ -456,6 +672,15 @@ fn editor_jump_preserves_inplace_rc_cow_snapshot_ime_edit_and_settles_to_idle() 
         held.paragraphs.iter().filter(|q| q.is_shaped()).count(),
         held_shaped,
         "held ParagraphLayout snapshot must remain completely immutable"
+    );
+    let _ = assert_visible_rows_shaped_at(
+        &rt,
+        "scroll",
+        "editor",
+        5_400.0,
+        1.0,
+        100.0,
+        "cow-jump",
     );
     drop(held);
 
