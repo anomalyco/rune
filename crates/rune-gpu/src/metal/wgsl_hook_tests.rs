@@ -5,9 +5,10 @@ use super::shader::{missing_wgsl_compiler_error, source_hash};
 use super::builtin;
 
 #[test]
-fn builtin_table_contains_46_unique_sorted_shader_hashes() {
+fn builtin_table_contains_core_unique_sorted_shader_hashes() {
     let hashes = builtin::source_hashes();
-    assert_eq!(hashes.len(), 46, "expected 46 precompiled built-in Metal shaders");
+    let expected = if cfg!(target_os = "macos") { 22 } else { 24 };
+    assert_eq!(hashes.len(), expected, "expected {expected} core precompiled built-in Metal shaders");
     for pair in hashes.windows(2) {
         assert!(pair[0] < pair[1], "builtin SOURCES must be strictly sorted: {:?} >= {:?}", pair[0], pair[1]);
     }

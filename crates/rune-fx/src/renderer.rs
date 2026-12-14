@@ -231,6 +231,7 @@ impl FxRenderer {
         opts: FxOptions,
         pipeline_cache: Option<&wgpu::PipelineCache>,
     ) -> FxRenderer {
+        crate::metal::register_builtin_library();
         let pipeline_cache = pipeline_cache.cloned();
         let allowed = device.limits().max_storage_buffers_per_shader_stage;
         if allowed < crate::support::FRAGMENT_STORAGE_BUFFERS {

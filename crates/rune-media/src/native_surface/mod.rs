@@ -41,6 +41,9 @@ mod importer_tests;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
