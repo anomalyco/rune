@@ -4,13 +4,14 @@
 
 use rune_motion::{NodeId, Vec2, snap::grid};
 
+mod auto_pose;
+
 use crate::el::virtual_list::VirtualList;
-use rune_paint::Kind;
 
 use crate::present::{
     ArmedPoseLayer, ClipProvenance, OpenRetainedCapture, POSE_MAX_RETAINED_INSTANCES,
-    POSE_VIRTUAL_REBASE_LIMIT_PT, PaintedCoverage, PopulatedRange, PoseRejectReason, PresentBridge,
-    PresentRect, RetainedLayerId, RetainedLayerSpec, ScrollConfig, VirtualWindowCertificate,
+    POSE_VIRTUAL_REBASE_LIMIT_PT, PaintedCoverage, PopulatedRange, PoseRejectReason, PresentRect,
+    RetainedLayerId, RetainedLayerSpec, ScrollConfig, VirtualWindowCertificate,
 };
 
 /// Synthetic `RetainedLayerId` for an implicitly auto-armed vertical scrollport.
@@ -455,7 +456,7 @@ impl RuntimeCore {
         let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-        let subtree_digest = self.scrollport_subtree_digest(cap.node_index, list_idx);
+        let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
@@ -539,7 +540,7 @@ impl RuntimeCore {
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else { return Err(PoseRejectReason::GenerationMismatch) };
         let vp_node = &self.tree.nodes[vi];
         let list_node = &self.tree.nodes[list_idx];
-        let live_digest = self.scrollport_subtree_digest(vi, list_idx);
+        let live_digest = self.scrollport_scoped_digest(vi, list_idx);
         let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
         let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
         let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
@@ -623,164 +624,4 @@ impl RuntimeCore {
         Ok(())
     }
 
-    /// Returns `true` when `vp_idx` is an eligible single vertical `El::scroll` viewport owning
-    /// an eligible `virtual_rows` / `virtual_grid` list without an explicit `.retained_layer(...)`.
-    pub(super) fn is_auto_pose_virtual_viewport(&self, vp_idx: usize) -> bool {
-        let Some(n) = self.tree.nodes.get(vp_idx) else { return false };
-        if n.hidden()
-            || n.inert()
-            || self.subtree_exiting(vp_idx)
-            || n.vis_flags.cache()
-            || n.scroll.is_none()
-            || n.scroll_axes != crate::el::ScrollAxes::Y
-            || n.scroll_snap.is_some()
-            || n.cold.get().and_then(|c| c.retained_layer.as_deref()).is_some()
-            || !self.scroll.scrolls.get(&n.id).is_some_and(|st| st.max > 0.5)
-            || !self.viewport_root_observers_clean(vp_idx, None)
-            || self.has_continuous_pose_blocker_for(Some(n.id))
-        {
-            return false;
-        }
-        matches!(self.structural_virtual_list_for_viewport(vp_idx), Ok(Some(_)))
-    }
-
-    /// Returns the explicit `RetainedLayerSpec` on `idx`, or synthesizes an implicit stationary
-    /// vertical scrollport spec when `idx` is the active lazy auto-armed virtual scrollport.
-    #[inline]
-    pub(super) fn retained_layer_spec_for_node(&self, idx: usize) -> Option<RetainedLayerSpec> {
-        let node = self.tree.nodes.get(idx)?;
-        if let Some(spec) = node.cold.get().and_then(|c| c.retained_layer.as_deref()).cloned() {
-            return Some(spec);
-        }
-        (self.auto_pose_viewport() == Some(node.id) && self.is_auto_pose_virtual_viewport(idx))
-            .then(|| {
-                RetainedLayerSpec::new(auto_retained_layer_id(node.id))
-                    .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0))
-            })
-    }
-
-    /// Lazily activates an implicit retained scrollport for a single scrolling vertical
-    /// `virtual_rows` / `virtual_grid` viewport (keeping stationary frames zero-overhead).
-    pub(super) fn sync_auto_pose_scrollport_for_paint(&mut self) {
-        if self.paint.is_snapshot() { return; }
-        let h = self.retained_hints();
-        let (cg, ng) = (self.commit.commit_gen(), self.tree.nodes_gen());
-        let has_explicit = self.tree.has_retained_layer
-            && (!h.auto_pose_set_tree_flag
-                || ((h.auto_pose_commit_gen != cg || h.auto_pose_nodes_gen != ng)
-                    && self.tree.nodes.iter().any(|n| n.cold.get().is_some_and(|c| c.retained_layer.is_some()))));
-        let clear = |this: &mut Self, reset_tree: bool| {
-            if reset_tree { this.tree.has_retained_layer = false; }
-            this.update_retained_hints(|x| {
-                x.auto_pose_viewport = None;
-                x.auto_pose_set_tree_flag = false;
-                x.auto_pose_commit_gen = cg;
-                x.auto_pose_nodes_gen = ng;
-            });
-        };
-        if has_explicit {
-            if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, false); }
-            return;
-        }
-        if self.commit.virtuals.is_empty() {
-            if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
-            return;
-        }
-        let now = self.now_clock();
-        let mut chosen: Option<(NodeId, bool)> = None;
-        for v in self.commit.virtuals.values() {
-            let Some(&vp_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
-            let Some(&vi) = self.tree.node_index.get(&vp_id) else { continue };
-            if chosen.is_some_and(|(cid, _)| cid == vp_id) || !self.is_auto_pose_virtual_viewport(vi) {
-                continue;
-            }
-            let st_active = self.scroll.scrolls.get(&vp_id).is_some_and(|st| {
-                st.moving() || st.user_hand_moving() || self.scroll.wheel_phased_carries(vp_id, now)
-            });
-            let keep = h.auto_pose_viewport == Some(vp_id)
-                && (st_active
-                    || self.paint.present.as_deref().is_some_and(|b| {
-                        b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
-                            || (b.wants_lazy_pose_arm() && h.lazy_arm_viewport == Some(vp_id))
-                    }));
-            if !(st_active || keep) { continue; }
-            if chosen.is_some() { chosen = None; break; }
-            chosen = Some((vp_id, st_active));
-        }
-        let Some((vp_id, st_active)) = chosen else {
-            if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
-            return;
-        };
-        self.tree.has_retained_layer = true;
-        self.update_retained_hints(|x| {
-            x.auto_pose_viewport = Some(vp_id);
-            x.auto_pose_set_tree_flag = true;
-            x.auto_pose_commit_gen = cg;
-            x.auto_pose_nodes_gen = ng;
-        });
-        if st_active {
-            self.note_lazy_pose_arm_viewport(Some(vp_id));
-            let bridge = self.ensure_present_bridge(false);
-            if bridge.armed_pose_layer().is_none()
-                && !bridge.wants_lazy_pose_arm()
-                && bridge.consecutive_zero_pose_arms() < PresentBridge::MAX_ZERO_YIELD_REARMS
-            {
-                bridge.request_lazy_pose_arm();
-            }
-        }
-    }
-
-    /// Returns `true` when pending `ImageAtlas` writes are either empty or strictly disjoint
-    /// offscreen shelf writes that neither recreate/replace a bound page texture nor overlap any
-    /// armed visible or retained instance's sampled texel slot (fail-closed otherwise).
-    pub(crate) fn dirty_images_safe_for_pose_only(&self) -> bool {
-        let rects = match self.images.dirty_images() {
-            crate::pixels::DirtyImages::None => return true,
-            crate::pixels::DirtyImages::Whole => return false,
-            crate::pixels::DirtyImages::Rects(r) => r,
-        };
-        let Some(bridge) = self.paint.present.as_deref() else { return false };
-        if bridge.contents.len() != 1 { return false; }
-        let content = &bridge.contents[0];
-        for d in &rects {
-            let Some(page) = self.images.pages.get(d.page) else { return false };
-            if !page.is_active()
-                || page.width == 0
-                || page.height == 0
-                || page.block_meta().is_some()
-                || page.standalone_meta().is_some()
-                || page.needs_upload_retry()
-            {
-                return false;
-            }
-            let full_page = d.rect == [0, 0, page.width, page.height] && d.slot == [0, 0, page.width, page.height];
-            if full_page && page.is_shown() { return false; }
-            let mut page_sampled = false;
-            for inst in bridge.base_instances.iter().chain(content.instances.iter()) {
-                if inst.kind() != Some(Kind::Image) { continue; }
-                let p = inst.params[0];
-                if !p.is_finite() || p < 0.0 || p.fract() != 0.0 { return false; }
-                if p as usize != d.page { continue; }
-                page_sampled = true;
-                if full_page { return false; }
-                let [u0, v0, uw, vh] = inst.uv;
-                if !inst.uv.iter().all(|v| v.is_finite()) || uw < 0.0 || vh < 0.0 { return false; }
-                if uw == 0.0 || vh == 0.0 { continue; }
-                let ([dx, dy, dw, dh], [sx, sy, sw, sh]) = (d.rect, d.slot);
-                if dw == 0 || dh == 0 || sw == 0 || sh == 0 { continue; }
-                let (du0, dv0) = ((dx as f32 - 1.0).max(sx as f32), (dy as f32 - 1.0).max(sy as f32));
-                let (du1, dv1) = (
-                    (dx.saturating_add(dw) as f32 + 1.0).min(sx.saturating_add(sw) as f32),
-                    (dy.saturating_add(dh) as f32 + 1.0).min(sy.saturating_add(sh) as f32),
-                );
-                if u0.max(du0) < (u0 + uw).min(du1) && v0.max(dv0) < (v0 + vh).min(dv1) {
-                    return false;
-                }
-            }
-            if !full_page && (page_sampled || page.is_shown()) && !self.images.page_writes_all_disjoint(d.page) {
-                return false;
-            }
-        }
-        true
-    }
 }

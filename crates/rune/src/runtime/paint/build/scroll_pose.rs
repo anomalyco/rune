@@ -233,7 +233,13 @@ impl RuntimeCore {
             return;
         }
         let anc_cancelled = anc_had_phase || (aim_y.is_some() && anc_had_dy);
-        let quant_cancel = if anc_cancelled { 0.0 } else { drawn_now - exact_now };
+        let quant_cancel = if anc_cancelled {
+            0.0
+        } else {
+            let u_exact = exact_now - cum_row_dy - row_phase_pt;
+            let u_drawn = crate::runtime::scroll::drawn::grid_f64(u_exact, s);
+            (drawn_now - exact_now) - (u_drawn - u_exact)
+        };
         let exact_shift_px = row_phase_pt * s64;
         let rigid_shift_px = (row_phase_pt + quant_cancel) * s64;
         let pc = pcold_buf.get_or_insert(cur_cold);
@@ -341,8 +347,14 @@ impl RuntimeCore {
                     || touch_y;
                 let pinned_tracking = st.pinned() && !st.user_hand_moving() && !scroll_driven;
                 let self_cancelled = own_phase != 0.0 || anc_had_phase || (pinned_tracking && (own_rdy != 0.0 || anc_had_dy));
-                let quant_cancel = if self_cancelled { 0.0 } else { st.paint_drawn_y - st.paint_exact_y };
                 let dh_row = f64::from(row_h) - f64::from(rest_h);
+                let quant_cancel = if self_cancelled {
+                    0.0
+                } else {
+                    let u_exact = st.paint_exact_y - (cum_row_dy + dh_row) - after_delta;
+                    let u_drawn = crate::runtime::scroll::drawn::grid_f64(u_exact, scale);
+                    (st.paint_drawn_y - st.paint_exact_y) - (u_drawn - u_exact)
+                };
                 let aim_y = if pinned_tracking { self.viewport_pinned_aim_y(paint_idx, st) } else { None };
                 let rem_after_pt = aim_y.map(|aim| (st.paint_exact_y - aim) - (cum_row_dy + dh_row));
                 let stationary = rem_after_pt.is_some_and(|rem| {

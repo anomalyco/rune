@@ -104,7 +104,7 @@ impl RuntimeCore {
     /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
     /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
     /// eligibility is already checked in `detect_subtree_traits`).
-    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
+    pub(super) fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
         let node = &self.tree.nodes[vp_idx];
         let Some(sc) = node.scroll else {
             return false;
@@ -128,7 +128,7 @@ impl RuntimeCore {
     /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
-    fn close_ineligible_memo(
+    pub(super) fn close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         baked_offset: Vec2,
@@ -735,7 +735,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
+    pub(super) fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
         self.retained_hints()
             .chrome_memo_keys
             .into_iter()

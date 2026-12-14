@@ -113,12 +113,13 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         );
     }
 
-    // 2. Crossing the first blink deadline (`Visible -> Hidden`) patches the caret in place
-    //    without a full build and arms the next blink deadline without marking `cycles.mixed`.
-    let dt_to_toggle = (blink_due - fast.core().clock) + 0.01;
+    // 2. Reaching the first blink deadline (`Visible -> Hidden`) in one exact step patches the
+    //    caret in place without a full build and arms the next blink deadline without marking `cycles.mixed`.
+    let dt_to_toggle = (blink_due - fast.core().clock).max(0.0);
     reference.core_mut().paint.fast.idle_stamp = None;
     assert!(fast.frame(dt_to_toggle));
     assert!(reference.frame(dt_to_toggle));
+    assert!(!fast.core().edit.caret_blink.is_visible());
     assert_eq!(
         fast.core().tree.build_gen,
         build0,
@@ -150,11 +151,12 @@ fn focused_hard_blink_caret_allows_quiet_loop_patch_until_blink_due() {
         assert_bit_identical(&fast, &reference, &format!("hard blink hidden step {step}"));
     }
 
-    // 4. Crossing the second blink deadline (`Hidden -> Visible`) flips the caret back on in place.
-    let dt_to_toggle_2 = (blink_due_2 - fast.core().clock) + 0.01;
+    // 4. Reaching the second blink deadline (`Hidden -> Visible`) in one exact step flips the caret back on in place.
+    let dt_to_toggle_2 = (blink_due_2 - fast.core().clock).max(0.0);
     reference.core_mut().paint.fast.idle_stamp = None;
     assert!(fast.frame(dt_to_toggle_2));
     assert!(reference.frame(dt_to_toggle_2));
+    assert!(fast.core().edit.caret_blink.is_visible());
     assert_eq!(
         fast.core().tree.build_gen,
         build1,
@@ -523,14 +525,16 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
     }
 
     let find_caret = |rt: &Runtime<HardOnlyScene>| -> usize {
+        let want = crate::runtime::paint::blend::premul(
+            CARET_COLOR,
+            1.0,
+            rt.core().paint.srgb_blend(),
+        );
         rt.instances
             .iter()
             .position(|q| {
                 q.params[1] == KIND_RECT
-                    && q.fill[0] > 0.8
-                    && q.fill[1] < 0.35
-                    && q.fill[2] < 0.35
-                    && q.fill[3] > 0.9
+                    && (0..4).all(|k| (q.fill[k] - want[k]).abs() < 1e-3)
             })
             .expect("visible hard-blink caret rect")
     };

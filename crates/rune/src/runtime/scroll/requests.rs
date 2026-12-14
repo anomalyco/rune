@@ -187,6 +187,11 @@ impl ScrollTables {
     }
 
     #[inline]
+    pub(in crate::runtime) fn wheel_precise_on(&self, id: NodeId, now: f64) -> bool {
+        self.wheel_lock.wheel_precise_on(id, now)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn wheel_phased_carrying(&self, now: f64) -> bool {
         self.wheel_lock.phased_carrying(now)
     }
@@ -391,7 +396,7 @@ impl Requests {
     pub fn keeps_mut(&mut self) -> impl Iterator<Item = &mut Keep> { self.keeps.iter_mut() }
     pub fn reveals(&self) -> impl Iterator<Item = &Reveal> { self.reveals.iter() }
 
-    #[cfg(test)]
+    #[inline]
     pub(in crate::runtime) fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
 
     #[inline]

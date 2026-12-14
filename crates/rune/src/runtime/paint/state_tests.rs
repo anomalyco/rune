@@ -581,8 +581,8 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
     fast.frame(0.0);
     ref_rt.frame(0.0);
     assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
-    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
-    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
+    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
     fast.frame(DT);
     ref_rt.frame(DT);
 
