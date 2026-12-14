@@ -771,6 +771,9 @@ mod scroll_horizontal_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "damage/scroll_nested_tests.rs"]
 mod scroll_nested_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "damage/bimodal_slide_tests.rs"]
+mod bimodal_slide_tests;
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod tests;
