@@ -6551,7 +6551,7 @@ index 4fb95db..b455749 100644
      }
  }
 diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
-index dd2ccd1..36fa150 100644
+index dd2ccd1..fb5de8e 100644
 --- a/src/platform_impl/macos/app_state.rs
 +++ b/src/platform_impl/macos/app_state.rs
 @@ -4,18 +4,18 @@ use std::rc::Weak;
@@ -6651,7 +6651,7 @@ index dd2ccd1..36fa150 100644
              run_loop: RunLoop::main(mtm),
              event_handler: EventHandler::new(),
              stop_on_launch: Cell::new(false),
-@@ -94,12 +100,41 @@ impl ApplicationDelegate {
+@@ -94,12 +100,43 @@ impl ApplicationDelegate {
              is_running: Cell::new(false),
              exit: Cell::new(false),
              control_flow: Cell::new(ControlFlow::default()),
@@ -6668,8 +6668,10 @@ index dd2ccd1..36fa150 100644
 +    /// With `init_before_finish_launching`: the default menu and the init events now, so the
 +    /// app's first window is made and drawn before AppKit's own launch work (on macOS 27 about
 +    /// 30,000 to 55,000 µs between this notification and `applicationDidFinishLaunching:`).
-+    /// Only where `did_finish_launching` leaves the activation policy alone, a bundled app
-+    /// that names none: any other app's windows wait for the policy it sets after the launch.
++    /// For unbundled executables with no explicit activation policy, promotes the process to
++    /// `NSApplicationActivationPolicy::Regular` here so the first window can order in and draw
++    /// before `finishLaunching` completes; explicit policies (`Accessory` / `Prohibited`) and app
++    /// activation still wait for `did_finish_launching`.
 +    fn will_finish_launching(&self, _notification: &NSNotification) {
 +        trace_scope!("applicationWillFinishLaunching:");
 +        if !self.ivars().init_before_finish_launching
@@ -6678,12 +6680,12 @@ index dd2ccd1..36fa150 100644
 +        {
 +            return;
 +        }
-+        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
-+        if !is_bundled {
-+            return;
-+        }
 +        let mtm = MainThreadMarker::from(self);
 +        let app = NSApplication::sharedApplication(mtm);
++        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
++        if !is_bundled {
++            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
++        }
 +        if self.ivars().default_menu {
 +            menu::initialize(&app);
 +        }
@@ -6694,7 +6696,16 @@ index dd2ccd1..36fa150 100644
      }
  
      // NOTE: This will, globally, only be run once, no matter how many
-@@ -132,20 +167,25 @@ impl ApplicationDelegate {
+@@ -117,7 +154,7 @@ impl ApplicationDelegate {
+         // to allow the package manifest to define behavior via LSUIElement.
+         if let Some(activation_policy) = self.ivars().activation_policy {
+             app.setActivationPolicy(activation_policy);
+-        } else {
++        } else if !self.ivars().init_dispatched.get() {
+             // If no activation policy is explicitly provided, and the application
+             // is bundled, do not set the activation policy at all, to allow the
+             // package manifest to define the behavior via LSUIElement.
+@@ -132,20 +169,25 @@ impl ApplicationDelegate {
              }
          }
  
@@ -6731,7 +6742,7 @@ index dd2ccd1..36fa150 100644
  
          // If the application is being launched via `EventLoop::pump_app_events()` then we'll
          // want to stop the app once it is launched (and return to the external loop)
-@@ -173,11 +213,10 @@ impl ApplicationDelegate {
+@@ -173,11 +215,10 @@ impl ApplicationDelegate {
  
      pub fn get(mtm: MainThreadMarker) -> Retained<Self> {
          let app = NSApplication::sharedApplication(mtm);
@@ -6746,7 +6757,7 @@ index dd2ccd1..36fa150 100644
          } else {
              panic!("tried to get a delegate that was not the one Winit has registered")
          }
-@@ -262,6 +301,20 @@ impl ApplicationDelegate {
+@@ -262,6 +303,20 @@ impl ApplicationDelegate {
          self.ivars().control_flow.get()
      }
  
@@ -6767,7 +6778,7 @@ index dd2ccd1..36fa150 100644
      pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
          self.maybe_queue_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
      }
-@@ -412,6 +465,15 @@ impl ApplicationDelegate {
+@@ -412,6 +467,15 @@ impl ApplicationDelegate {
      }
  }
  
@@ -6783,7 +6794,7 @@ index dd2ccd1..36fa150 100644
  #[derive(Debug)]
  pub(crate) struct HandlePendingUserEvents;
  
-@@ -444,3 +506,20 @@ fn window_activation_hack(app: &NSApplication) {
+@@ -444,3 +508,20 @@ fn window_activation_hack(app: &NSApplication) {
          }
      })
  }

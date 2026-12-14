@@ -88,20 +88,16 @@ impl Host {
             }
             self.shell(event_loop);
         }
-        // The launch's menu bar, which waited for that frame: winit's default menu, the
-        // standard items, then this window's own.
+        // Defer post-flush Turn-0 chores (launch menu bar, Window-menu listing, DisplayLink,
+        // deferred accessibility adapter, and drag-and-drop registration) to the very first
+        // `Host::about_to_wait_in_turn` so `[NSApp run]` enters `CFRunLoop` immediately after
+        // `flush_launch_transaction()`.
         #[cfg(target_os = "macos")]
         {
-            if crate::native_menu::bar_ready() && visible && let Some(w) = &self.win { crate::native_menu::list_window(&w.window); }
-            self.menus.drain();
-            // The display link that waited for the first frame, or for a window not drawn here.
-            if let Some(w) = self.win.as_mut() && w.native.pacing.is_none() && !w.native.mode.cpu_draws() {
-                w.native.pacing = crate::platform::display_link::DisplayLink::new(&w.window, self.frame_wake.clone())
-                    .map(|p| self.pacing_config.apply(p));
-            }
-            // Install deferred macOS accessibility adapter (when no screen reader was active at
-            // creation) and drag-and-drop registration after Frame 1 has flushed to WindowServer.
-            self.finish_macos_post_frame_setup();
+            let _ = step_mac_post_frame_chores(
+                &mut self.mac_chores,
+                MacPostFrameEvent::Schedule { visible },
+            );
         }
         // Direct-GPU windows on Windows and Linux X11 already have a live, configured swapchain
         // right after `create()`: draw Frame 1 immediately instead of waiting an extra
@@ -153,6 +149,40 @@ impl Host {
         }
         if !drew && (visible || launcher) && let Some(w) = &self.win {
             w.request_redraw();
+        }
+    }
+
+    /// Steps [`MacPostFrameChores`] on the very first `Host::about_to_wait_in_turn`, running the
+    /// deferred menu bar / Window-menu sync, `DisplayLink` creation, accessibility adapter, and
+    /// drag-and-drop registration once per window creation.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn run_macos_post_frame_chores(&mut self) {
+        if self.life.finished() || self.win.is_none() {
+            let _ = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::Cancel);
+            return;
+        }
+        let effects = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::AboutToWait);
+        for effect in effects {
+            let MacPostFrameEffect::RunChores { visible } = effect;
+            let _ = crate::native_menu::bar_ready();
+            if visible && let Some(w) = &self.win {
+                crate::native_menu::list_window(&w.window);
+            }
+            self.menus.drain();
+            // The display link that waited for the first frame, or for a window not drawn here.
+            if let Some(w) = self.win.as_mut()
+                && w.native.pacing.is_none()
+                && !w.native.mode.cpu_draws()
+            {
+                w.native.pacing = crate::platform::display_link::DisplayLink::new(
+                    &w.window,
+                    self.frame_wake.clone(),
+                )
+                .map(|p| self.pacing_config.apply(p));
+            }
+            // Install deferred macOS accessibility adapter (when no screen reader was active at
+            // creation) and drag-and-drop registration after Frame 1 has flushed to WindowServer.
+            self.finish_macos_post_frame_setup();
         }
     }
 

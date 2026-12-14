@@ -40,6 +40,8 @@ use crate::window::{WakeEvent, sync_screen_origin_core};
 mod a11y;
 mod first_frame;
 mod gpu;
+#[cfg(any(target_os = "macos", test))]
+mod mac_post_frame;
 mod plan;
 mod recovery;
 mod surface;
@@ -58,6 +60,10 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
+#[cfg(target_os = "macos")]
+pub(in crate::window) use mac_post_frame::{
+    MacPostFrameChores, MacPostFrameEffect, MacPostFrameEvent, step_mac_post_frame_chores,
+};
 #[cfg(target_os = "windows")]
 pub(in crate::window) use recovery::{HandoverStatus, handle_rebind_commit_failure};
 pub(in crate::window) use recovery::{

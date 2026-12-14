@@ -652,6 +652,8 @@ impl Host {
             dynamic,
             #[cfg(target_os = "windows")]
             chores: Default::default(),
+            #[cfg(target_os = "macos")]
+            mac_chores: Default::default(),
             ends_app: false,
             closed_for_quit_cleanup: false,
             turn: any_host::Turn::Between,

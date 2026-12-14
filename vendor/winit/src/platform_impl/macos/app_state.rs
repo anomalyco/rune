@@ -112,8 +112,10 @@ impl ApplicationDelegate {
     /// With `init_before_finish_launching`: the default menu and the init events now, so the
     /// app's first window is made and drawn before AppKit's own launch work (on macOS 27 about
     /// 30,000 to 55,000 µs between this notification and `applicationDidFinishLaunching:`).
-    /// Only where `did_finish_launching` leaves the activation policy alone, a bundled app
-    /// that names none: any other app's windows wait for the policy it sets after the launch.
+    /// For unbundled executables with no explicit activation policy, promotes the process to
+    /// `NSApplicationActivationPolicy::Regular` here so the first window can order in and draw
+    /// before `finishLaunching` completes; explicit policies (`Accessory` / `Prohibited`) and app
+    /// activation still wait for `did_finish_launching`.
     fn will_finish_launching(&self, _notification: &NSNotification) {
         trace_scope!("applicationWillFinishLaunching:");
         if !self.ivars().init_before_finish_launching
@@ -122,12 +124,12 @@ impl ApplicationDelegate {
         {
             return;
         }
-        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
-        if !is_bundled {
-            return;
-        }
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
+        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
+        if !is_bundled {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
         if self.ivars().default_menu {
             menu::initialize(&app);
         }
@@ -152,7 +154,7 @@ impl ApplicationDelegate {
         // to allow the package manifest to define behavior via LSUIElement.
         if let Some(activation_policy) = self.ivars().activation_policy {
             app.setActivationPolicy(activation_policy);
-        } else {
+        } else if !self.ivars().init_dispatched.get() {
             // If no activation policy is explicitly provided, and the application
             // is bundled, do not set the activation policy at all, to allow the
             // package manifest to define the behavior via LSUIElement.

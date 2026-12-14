@@ -112,20 +112,100 @@ fn promotes_foreground_for_activating_launches_even_when_unbundled_or_plain() {
 }
 
 #[test]
-fn defaults_to_post_launch_window_creation_for_all_apps() {
-    // Standard `applicationDidFinishLaunching:` order is the default for regular and accessory apps.
-    assert!(!should_init_before_finish_launching(false, false, false));
+fn early_init_defaults_on_for_unbundled_and_stays_post_launch_for_bundled() {
+    // Unbundled binaries initialize in `applicationWillFinishLaunching:` by default so Frame 0
+    // overlaps `-[NSApplication finishLaunching]`, while accessory and `RUNE_WINDOW_AFTER_LAUNCH`
+    // stay on post-launch order.
+    assert!(should_init_before_finish_launching_for(false, false, false, false));
+    assert!(should_init_before_finish_launching_for(false, false, false, true));
+    assert!(!should_init_before_finish_launching_for(false, true, false, false));
+    assert!(!should_init_before_finish_launching_for(false, true, false, true));
+    assert!(!should_init_before_finish_launching_for(false, false, true, false));
+    assert!(!should_init_before_finish_launching_for(false, false, true, true));
+    assert!(!should_init_before_finish_launching_for(false, true, true, false));
+    assert!(!should_init_before_finish_launching_for(false, true, true, true));
+
+    // Bundled `.app` apps keep macOS 27 post-launch ordering by default; `RUNE_WINDOW_BEFORE_LAUNCH`
+    // opts non-accessory bundled apps into early init unless `RUNE_WINDOW_AFTER_LAUNCH` is also set.
+    assert!(!should_init_before_finish_launching_for(true, false, false, false));
+    assert!(should_init_before_finish_launching_for(true, false, false, true));
+    assert!(!should_init_before_finish_launching_for(true, true, false, false));
+    assert!(!should_init_before_finish_launching_for(true, true, false, true));
+    assert!(!should_init_before_finish_launching_for(true, false, true, false));
+    assert!(!should_init_before_finish_launching_for(true, false, true, true));
+    assert!(!should_init_before_finish_launching_for(true, true, true, false));
+    assert!(!should_init_before_finish_launching_for(true, true, true, true));
+
+    // Wrapper follows the current process's bundle status (unit-test binaries are unbundled).
+    let expected_default =
+        !std::env::current_exe().ok().is_some_and(|exe| bundle_of(&exe).is_some());
+    assert_eq!(should_init_before_finish_launching(false, false, false), expected_default);
     assert!(!should_init_before_finish_launching(true, false, false));
-
-    // `RUNE_WINDOW_BEFORE_LAUNCH` opts non-accessory apps back into early init.
     assert!(should_init_before_finish_launching(false, false, true));
-    assert!(!should_init_before_finish_launching(true, false, true));
-
-    // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
-    assert!(!should_init_before_finish_launching(false, true, false));
     assert!(!should_init_before_finish_launching(false, true, true));
-    assert!(!should_init_before_finish_launching(true, true, false));
-    assert!(!should_init_before_finish_launching(true, true, true));
+}
+
+#[test]
+fn vendored_winit_macos_will_finish_launching_supports_unbundled_and_patch_is_synced() {
+    let app_state = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/app_state.rs"
+    ))
+    .expect("read vendor/winit macOS app_state.rs");
+    let will_start = app_state
+        .find("fn will_finish_launching")
+        .expect("will_finish_launching in vendor/winit macOS app_state.rs");
+    let did_start = app_state
+        .find("fn did_finish_launching")
+        .expect("did_finish_launching in vendor/winit macOS app_state.rs");
+    let will_body = &app_state[will_start..did_start];
+
+    assert!(
+        will_body.contains("if !is_bundled {"),
+        "will_finish_launching must handle unbundled binaries",
+    );
+    assert!(
+        will_body.contains("app.setActivationPolicy(NSApplicationActivationPolicy::Regular);"),
+        "will_finish_launching must promote unbundled binaries to Regular before dispatching init",
+    );
+    let policy_pos = will_body
+        .find("app.setActivationPolicy(NSApplicationActivationPolicy::Regular);")
+        .unwrap();
+    let dispatch_pos = will_body.find("self.dispatch_init_events();").unwrap();
+    assert!(
+        policy_pos < dispatch_pos,
+        "setActivationPolicy(Regular) must run before dispatch_init_events()",
+    );
+
+    let did_end = app_state[did_start..]
+        .find("fn will_terminate")
+        .map(|off| did_start + off)
+        .expect("end of did_finish_launching");
+    let did_body = &app_state[did_start..did_end];
+    assert!(
+        did_body.contains("else if !self.ivars().init_dispatched.get() {"),
+        "did_finish_launching must skip duplicate activation policy lookup once will_finish_launching ran",
+    );
+    assert!(
+        did_body.contains("if !self.ivars().init_dispatched.get() {"),
+        "did_finish_launching must guard against re-dispatching init events",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    for needle in [
+        "+        if !is_bundled {",
+        "+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);",
+        "+        } else if !self.ivars().init_dispatched.get() {",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves unbundled early init",
+        );
+    }
 }
 
 #[test]
