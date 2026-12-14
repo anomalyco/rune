@@ -613,7 +613,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
                 saw_origin_step = true;
             } else if now_range.start != prev_range.start {
                 copied_window_moves += 1;
-                let boundary_rows = 2 * ((delta.abs() / 40.0_f32).ceil() as usize + 1);
+                let boundary_rows = 2 * ((delta.abs() / 40.0_f32).ceil() as usize + 1) + 1;
                 let interior_surviving_rows = now_range
                     .clone()
                     .filter(|r| prev_range.contains(r) && r % 100 != 0)

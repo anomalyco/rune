@@ -168,7 +168,15 @@ impl RuntimeCore {
     fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool) {
         let n = &self.tree.nodes[i];
         let id = n.id;
-        let stack_moving = self.viewport_growth_moving(i);
+        let hold_spine_moving = n.scroll.is_some()
+            && self.scroll.requests.has_keeps()
+            && self.scroll.requests.keeps().any(|k| {
+                k.viewport == n.path.as_str()
+                    && k.hold
+                        .as_ref()
+                        .is_some_and(|h| self.fold_hold_spine_moving(&h.path, n.path.as_str()))
+            });
+        let stack_moving = self.viewport_growth_moving(i) || hold_spine_moving;
         let touch_y = self
             .pointer
             .touch_scroll()
