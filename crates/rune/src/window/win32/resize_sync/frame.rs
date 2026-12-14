@@ -17,7 +17,7 @@ use crate::frame::stage::{FrameStage, HostObservability, StageGuard};
 use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use crate::tooling::Trace;
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
@@ -41,13 +41,13 @@ pub(super) struct DragFrameConsumers<'a> {
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
     pub damage: &'a mut Damage,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace: &'a mut Option<Trace>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_start: Option<Instant>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_frames: &'a mut usize,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_limit: Option<usize>,
     pub frame_moving: bool,
     pub idle: &'a mut bool,
@@ -349,7 +349,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         .record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
@@ -378,7 +378,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     } else {
         false
     };
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     let trace_finished = false;
 
     consumers.damage.reset();
@@ -432,9 +432,9 @@ impl Host {
         let next_tick = l.next_tick(now);
         let base_format = l.config.format;
         let frame_moving = FrameMove::moving(&self.frame_move);
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_limit = self.args.frames;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_start = self.trace_start;
 
         l.timer_frame.drawn();
@@ -461,13 +461,13 @@ impl Host {
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
                 damage: &mut damage,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace: &mut self.trace,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_start,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_frames: &mut self.trace_frames,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_limit,
                 frame_moving,
                 idle: &mut self.idle,

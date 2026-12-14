@@ -197,9 +197,9 @@ pub(super) struct Host {
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_intent: Option<String>,
     #[cfg(feature = "accessibility")]
     pub(super) a11y: crate::a11y::android::Adapter,
@@ -233,9 +233,9 @@ impl Host {
             native_window: ptr::null_mut(),
             bridge,
             waker,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect: None,
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_intent: None,
             #[cfg(feature = "accessibility")]
             a11y,

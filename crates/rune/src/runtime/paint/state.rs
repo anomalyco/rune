@@ -227,7 +227,7 @@ pub(crate) struct PaintState {
     pub(super) icon_aprons: Vec<[u32; 3]>,
     /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
     /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(in crate::runtime) pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
@@ -353,7 +353,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),

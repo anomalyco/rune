@@ -177,7 +177,7 @@ impl Measurement<'_> {
             let overscroll = self.nodes[scroll_idx].scroll_edges.overscroll(horizontal);
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
+            let raw_offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
                 self.nodes,
@@ -185,12 +185,14 @@ impl Measurement<'_> {
                 scroll_idx,
                 self.motion,
                 v,
-                offset,
+                raw_offset,
                 held,
                 virtual_list::enclosing_growth::TreeGrowthMode::Applied,
             );
-            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
-            if held {
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
+            let v = self.virtuals.get_mut(&path).expect("virtual list");
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor { None } else { v.first_visible(offset, |_| true) };
+            if held || !can_anchor {
                 v.anchor_offset = None;
             }
             let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
@@ -215,7 +217,7 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
-            if held {
+            if held || !can_anchor {
                 v.anchor = None;
                 v.anchor_offset = None;
             }

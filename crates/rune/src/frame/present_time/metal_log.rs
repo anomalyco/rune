@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "json", target_arch = "wasm32", test)))]
 use super::Presented;
 use super::{instant_at, metal_presented_instant};
 use crate::frame::stage::CompletedPresentTime;
@@ -448,7 +448,7 @@ impl Log {
     }
 
     /// Drains traced completions into `out` using `clock`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "json", target_arch = "wasm32", test)))]
     pub(super) fn take_with(
         &self,
         out: &mut Vec<Presented>,

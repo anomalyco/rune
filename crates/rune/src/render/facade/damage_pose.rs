@@ -198,7 +198,7 @@ impl Renderer {
         ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
-        #[cfg_attr(not(any(feature = "tooling", debug_assertions, test)), allow(dead_code))]
+        #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
         core pub(crate) fn note_first_frame_submitted(&self);
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);

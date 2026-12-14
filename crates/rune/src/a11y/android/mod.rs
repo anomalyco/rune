@@ -302,3 +302,28 @@ mod bridge {
 
 #[cfg(all(feature = "accessibility", target_os = "android"))]
 pub(crate) use bridge::{Adapter, SyncOutcome};
+
+#[cfg_attr(
+    not(any(all(target_os = "android", feature = "accessibility"), test)),
+    allow(dead_code)
+)]
+pub(super) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < '\u{20}' => {
+                write!(out, "\\u{:04x}", c as u32).ok();
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

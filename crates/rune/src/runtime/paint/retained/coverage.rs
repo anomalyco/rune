@@ -104,7 +104,7 @@ impl RuntimeCore {
         let cur = v.mounted_row_range();
         let rows = v.row_count();
         let pad = v.pad_start_f64();
-        let top = f64::from(v.top);
+        let top = v.top;
         let mounted_lo = (cur.start > 0).then(|| (top + pad + v.row_end(cur.start)) as f32);
         let mounted_hi = (cur.end < rows).then(|| (top + pad + v.prefix(cur.end)) as f32);
         Some((overscan_vp, mounted_lo, mounted_hi))

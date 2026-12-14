@@ -239,7 +239,7 @@ impl RuntimeCore {
         if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
             return false;
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return false;
@@ -332,7 +332,7 @@ impl RuntimeCore {
         }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             let empty_opacity = fast::OpacityPlan {
                 track_updates: Vec::new(),

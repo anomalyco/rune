@@ -87,7 +87,7 @@ impl PointerQueue {
         self.len = 0;
     }
 
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(super) fn is_empty(&self) -> bool { self.len == 0 }
 
     #[cfg(test)]
