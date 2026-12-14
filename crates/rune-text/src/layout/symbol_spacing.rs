@@ -182,7 +182,8 @@ fn guarded_symbol_span(text: &str) -> Option<Range<usize>> {
             let end = at + ch.len_utf8();
             if fallback::is_collision_guarded_symbol(ch) {
                 let left_ws = at == 0 || is_ascii_ws_byte(bytes[at - 1]);
-                let right_ws = end == bytes.len() || is_ascii_ws_byte(bytes[end]);
+                let right_ws = end == bytes.len()
+                    || (is_ascii_ws_byte(bytes[end]) && bytes.get(end + 1).is_none_or(|&b| b < 0x80));
                 if ch == '\u{20E3}' || !(left_ws && right_ws) {
                     min_byte = min_byte.min(at);
                     max_byte = max_byte.max(end);
@@ -609,7 +610,7 @@ impl<'a> RunMarkY<'a> {
                 None => g.y,
             };
         }
-        if g.advance > 0.0 {
+        if g.advance != 0.0 {
             self.last_base = Some((g.id, g.y));
             self.env_ready = false;
             return g.y;
@@ -694,7 +695,7 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRun<'_, Ink>) -> Option<Vec<f3
     for step in 0..glyphs.len() {
         let idx = if reverse { glyphs.len() - 1 - step } else { step };
         let g = glyphs[idx];
-        if g.advance > 0.0 {
+        if g.advance != 0.0 {
             last_base = Some((g.id, g.y));
             env_ready = false;
             continue;

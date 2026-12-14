@@ -815,3 +815,86 @@ fn text_scan_flags_guarded_symbol_has_zero_false_negatives() {
         );
     }
 }
+
+#[test]
+fn run_mark_y_matches_reference_under_negative_tracking() {
+    use super::{RunMarkY, glyph_bounds_calls, reset_glyph_bounds_calls};
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let neg_style = TextStyle::new(14.0, 400.0).mono().tracking(-20.0);
+
+    // 1. Ordinary text under negative tracking (`g.advance < 0.0`) must treat every glyph as a
+    // base glyph, matching `run_mark_y_offsets` (`None`) with 0 `glyph_bounds` calls.
+    let layout = ts.layout_rich("abcd", &[], neg_style, 1.5, None);
+    let mut saw_negative_advance = false;
+    reset_glyph_bounds_calls();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let mut mark_y = RunMarkY::new(&gr);
+            for g in gr.glyphs() {
+                if g.advance < 0.0 {
+                    saw_negative_advance = true;
+                }
+                assert_eq!(mark_y.next_y(&gr, g).to_bits(), g.y.to_bits());
+            }
+            assert!(run_mark_y_offsets(&gr).is_none());
+        }
+    }
+    assert!(saw_negative_advance, "expected negative glyph advance under -20.0 tracking");
+    assert_eq!(glyph_bounds_calls(), 0, "negative-advance base glyphs must not invoke glyph_bounds");
+
+    // 2. Stacked marks following a negatively-tracked base glyph match `run_mark_y_offsets`.
+    let stacked = ts.layout_rich("a\u{0308}\u{0304}b", &[], neg_style, 1.5, None);
+    for line in stacked.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let reference = run_mark_y_offsets(&gr);
+            let mut mark_y = RunMarkY::new(&gr);
+            let streamed: Vec<u32> = gr.glyphs().map(|g| mark_y.next_y(&gr, g).to_bits()).collect();
+            let expected: Vec<u32> = gr
+                .glyphs()
+                .enumerate()
+                .map(|(gi, g)| reference.as_ref().and_then(|ys| ys.get(gi).copied()).unwrap_or(g.y).to_bits())
+                .collect();
+            assert_eq!(streamed, expected, "RunMarkY mismatch under negative tracking with stacked marks");
+        }
+    }
+}
+
+#[test]
+fn guarded_symbol_followed_by_space_combining_mark_is_not_skipped() {
+    use super::{guarded_symbol_span, merge_symbol_spacing};
+
+    let sample = "\u{2192} \u{0301}";
+    assert_eq!(
+        guarded_symbol_span(sample),
+        Some(0..'\u{2192}'.len_utf8()),
+        "space + combining mark after guarded symbol must not be treated as whitespace-isolated"
+    );
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0).mono();
+    for text in [sample, " \u{2192} \u{0301} "] {
+        let layout = ts.layout_rich(text, &[], style, 1.5, None);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        merge_symbol_spacing(&layout, text, 1.5, &mut actual, |_| 0.0);
+        reference_merge_symbol_spacing(&layout, text, 1.5, &mut expected, |_| 0.0);
+        assert_eq!(actual.len(), expected.len(), "count mismatch for {text:?}");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.0, e.0);
+            assert_eq!(a.1.to_bits(), e.1.to_bits());
+        }
+    }
+}
