@@ -340,12 +340,13 @@ pub(super) enum FirstFrameHold {
     Expired,
 }
 
-/// Evaluates whether the worker should hold the queued `pts == 0` first frame instead of
-/// overwriting `latest_frame` with frame 1/2 before the first or post-loop redraw.
+/// Evaluates whether the worker should hold the `pts == 0` first frame (while queued in
+/// `latest_frame` or pushed to `NativeSurface` awaiting its first GPU submit) instead of
+/// advancing to frame 1/2 before frame 0 is drawn.
 pub(super) fn check_first_frame_hold(
     hold_first_frame: bool,
     held_since: Option<Instant>,
-    has_queued_frame: bool,
+    awaiting_first_present: bool,
     now: Instant,
 ) -> FirstFrameHold {
     if !hold_first_frame {
@@ -354,7 +355,7 @@ pub(super) fn check_first_frame_hold(
     let Some(since) = held_since else {
         return FirstFrameHold::Inactive;
     };
-    if !has_queued_frame {
+    if !awaiting_first_present {
         return FirstFrameHold::Inactive;
     }
     let elapsed = now.saturating_duration_since(since);
@@ -380,8 +381,11 @@ pub(super) enum WorkerDrive {
     /// paused or because a muted/silent video became undrawn) and start the `PARK_IDLE` timer.
     PausePipeline { undrawn: bool },
     /// Pipeline is `Paused` within the `PARK_IDLE` (3 s) grace window: sleep once for the
-    /// remaining duration on `cv.wait_timeout`.
-    WaitBeforePark(Duration),
+    /// remaining duration on `cv.wait_timeout`. `undrawn` is true when a muted/silent playing
+    /// clip entered paused wait without going through `PausePipeline` (for example after
+    /// `hold_first_frame` expired while off-screen), so the worker marks `undrawn_suppressed`
+    /// before sleeping and wakes immediately on `note_pulled()`.
+    WaitBeforePark { remaining: Duration, undrawn: bool },
     /// `PARK_IDLE` (3 s) elapsed while paused or muted-undrawn: drop the pipeline to
     /// `GST_STATE_NULL` so GStreamer tears down demux, multiqueue, and decoder threads.
     ParkToNull,
@@ -459,7 +463,10 @@ pub(super) fn decide_worker_drive(input: WorkerDriveInput) -> WorkerDrive {
     if elapsed >= PARK_IDLE {
         WorkerDrive::ParkToNull
     } else {
-        WorkerDrive::WaitBeforePark(PARK_IDLE - elapsed)
+        WorkerDrive::WaitBeforePark {
+            remaining: PARK_IDLE - elapsed,
+            undrawn: input.want_playing && !input.eos,
+        }
     }
 }
 

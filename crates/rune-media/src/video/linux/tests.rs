@@ -617,11 +617,14 @@ fn paused_video_waits_3s_then_parks_to_null_waits_forever_and_unparks_on_resume_
     input.paused_since = Some(t0);
 
     // Within 3 s grace window: single bounded wait for the remaining duration.
-    assert_eq!(decide_worker_drive(input), WorkerDrive::WaitBeforePark(PARK_IDLE));
+    assert_eq!(
+        decide_worker_drive(input),
+        WorkerDrive::WaitBeforePark { remaining: PARK_IDLE, undrawn: false }
+    );
     input.now = t0 + Duration::from_secs(1);
     assert_eq!(
         decide_worker_drive(input),
-        WorkerDrive::WaitBeforePark(Duration::from_secs(2))
+        WorkerDrive::WaitBeforePark { remaining: Duration::from_secs(2), undrawn: false }
     );
 
     // At 3 s elapsed: tear down pipeline to GST_STATE_NULL.
@@ -683,7 +686,10 @@ fn muted_and_silent_undrawn_video_pauses_parks_and_resumes_when_pulled() {
         // Once paused while still undrawn: single 3 s countdown, then park to Null, then wait forever.
         input.applied_playing = false;
         input.paused_since = Some(t_pause);
-        assert_eq!(decide_worker_drive(input), WorkerDrive::WaitBeforePark(PARK_IDLE));
+        assert_eq!(
+            decide_worker_drive(input),
+            WorkerDrive::WaitBeforePark { remaining: PARK_IDLE, undrawn: true }
+        );
 
         input.now = t_pause + PARK_IDLE;
         assert_eq!(decide_worker_drive(input), WorkerDrive::ParkToNull);
@@ -806,4 +812,79 @@ fn run_linux_turn_notes_pulled_only_for_video_pull_not_drive() {
     let mut audio_host = MockGstHost::new();
     let _ = run_linux_turn(&mut audio_ctl, &source, &[], &mut audio_host, t0, true);
     assert_eq!(audio_host.pulled_notes, 0);
+}
+
+#[test]
+fn hold_first_frame_expiry_into_muted_undrawn_wait_sets_undrawn_and_wakes_on_pull() {
+    let t0 = rune_core::time::now();
+
+    // Off-screen muted video started playing right away: hold_first_frame holds frame 0 in Paused
+    // (`applied_playing == false`, `paused_since == Some(t0)`) until FIRST_FRAME_HOLD_MAX expires.
+    let t_expire = t0 + FIRST_FRAME_HOLD_MAX;
+    assert_eq!(
+        check_first_frame_hold(true, Some(t0), true, t_expire),
+        FirstFrameHold::Expired
+    );
+
+    // Immediately after hold expiry, `now - last_pulled_at == 500 ms > UNDRAWN_PAUSE`, yet
+    // `applied_playing` is STILL false (never entered Playing). `decide_worker_drive` MUST return
+    // `WaitBeforePark { undrawn: true }` so the worker sets `undrawn_suppressed = true` before
+    // sleeping and wakes immediately when the video returns onscreen.
+    let mut input = base_drive_input(t_expire);
+    input.want_playing = true;
+    input.want_muted = true;
+    input.applied_playing = false;
+    input.paused_since = Some(t0);
+    input.last_pulled_at = t0;
+    assert_eq!(
+        decide_worker_drive(input),
+        WorkerDrive::WaitBeforePark {
+            remaining: PARK_IDLE - FIRST_FRAME_HOLD_MAX,
+            undrawn: true,
+        }
+    );
+
+    // Returning onscreen calls note_pulled(t_return), immediately switching back to PlayUnpack.
+    let t_return = t_expire + Duration::from_millis(100);
+    input.now = t_return;
+    input.last_pulled_at = t_return;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::PlayUnpack);
+}
+
+#[test]
+fn hold_first_frame_stays_held_after_take_frame_until_gpu_submit_clears_it() {
+    let t0 = rune_core::time::now();
+    // Phase 1: frame 0 queued in latest_frame (awaiting take_frame).
+    let latest_queued = true;
+    let held_frame_id: Option<u64> = None;
+    assert_eq!(
+        check_first_frame_hold(
+            true,
+            Some(t0),
+            latest_queued || held_frame_id.is_some(),
+            t0 + Duration::from_millis(16),
+        ),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+
+    // Phase 2: take_frame popped latest_frame and pushed frame_id = 1 to NativeSurface while an
+    // async SurfaceRenderer is still compiling shaders: hold MUST stay active so frame 1/2 cannot
+    // overwrite frame 0 before SurfaceRenderer::submit draws it.
+    let latest_queued = false;
+    let held_frame_id = Some(1u64);
+    assert_eq!(
+        check_first_frame_hold(
+            true,
+            Some(t0),
+            latest_queued || held_frame_id.is_some(),
+            t0 + Duration::from_millis(80),
+        ),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(80))
+    );
+
+    // Phase 3: SurfaceRenderer::submit submits frame_id = 1, clearing hold_first_frame + held_frame_id.
+    assert_eq!(
+        check_first_frame_hold(false, None, false, t0 + Duration::from_millis(90)),
+        FirstFrameHold::Inactive
+    );
 }

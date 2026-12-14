@@ -166,6 +166,9 @@ impl LinuxMediaHost for GstHost<'_> {
     }
 
     fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
+        if let Some(worker) = &self.native.worker {
+            worker.note_first_frame_pushed(frame_id);
+        }
         self.pending_push = Some((frame, frame_id));
         Ok(())
     }
@@ -307,6 +310,13 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         return false;
     }
     active
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
+    if let Some(worker) = &lock(&shared.native).worker {
+        worker.note_frame_submitted(frame_id);
+    }
 }
 
 #[cfg(target_os = "linux")]

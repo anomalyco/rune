@@ -766,3 +766,49 @@ fn surface_renderer_spawns_completion_lazily_and_stops_on_idle_trim_and_drop() {
     );
     drop(renderer);
 }
+
+#[test]
+fn callback_wake_after_retire_when_idle_drains_rewake_then_exits() {
+    let released = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let witness = DeviceWitness(released.clone());
+    let polls_for = polls.clone();
+    let worker = CompletionWorker::spawn_with(move || {
+        let _ = &witness;
+        let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            entered_tx.send(()).ok();
+            release_rx.recv().ok();
+        }
+        Ok(wgpu::PollStatus::QueueEmpty)
+    });
+
+    let waker = worker.waker();
+    worker.wake();
+    entered_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("worker entered first poll");
+
+    // Idle retirement requested while a GPU poll is still in flight.
+    assert!(!worker.request_exit_when_idle());
+
+    // A late timestamp callback wakes the worker while retirement is pending: it must drain the
+    // callback's follow-up poll WITHOUT cancelling `exit_when_idle`, then exit cleanly.
+    waker.wake_for_callback();
+    release_tx.send(()).ok();
+
+    waker.wait_stopped();
+    assert!(
+        released.load(Ordering::SeqCst),
+        "worker must exit and release device after draining callback rewake"
+    );
+    assert!(worker.is_stopped());
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "callback rewake must still run its follow-up poll before exiting"
+    );
+    drop(worker);
+}

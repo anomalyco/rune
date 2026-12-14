@@ -541,10 +541,18 @@ fn frameless_surface_draws_do_not_build_surface_renderer_until_first_frame_arriv
         "prepare_surfaces must not eagerly construct SurfaceRenderer for frameless draws"
     );
 
-    // Once the surface actually publishes a frame, prepare_surfaces builds SurfaceRenderer.
+    // Once frame 0 arrives, build_surfaces starts async compilation and fires its follow-up wake,
+    // and prepare_surfaces installs SurfaceRenderer once ready.
     surface
         .push_bytes(solid_byte_frame(8, 8, [0, 255, 0, 255]), 1)
         .unwrap();
+    let (built_tx, built_rx) = std::sync::mpsc::sync_channel(1);
+    renderer.build_surfaces(&device, std::slice::from_ref(&draw), move || {
+        built_tx.send(()).ok();
+    });
+    built_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("build_surfaces must fire follow-up wake once frame 0 triggers pipeline build");
     renderer.prepare_surfaces(&device, &queue, &[draw], size);
     assert!(
         renderer.surfaces.is_some(),

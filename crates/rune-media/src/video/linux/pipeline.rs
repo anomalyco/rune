@@ -146,6 +146,9 @@ struct WorkerState {
     undrawn_suppressed: bool,
     hold_first_frame: bool,
     first_frame_held_since: Option<Instant>,
+    /// `frame_id` of the pushed `pts == 0` frame awaiting its first GPU submit in
+    /// `SurfaceRenderer::submit` so async pipeline compilation cannot overwrite frame 0.
+    held_frame_id: Option<u64>,
     position: f64,
     position_at: Option<Instant>,
     latest_frame: Option<(ByteFrame, f64)>,
@@ -178,6 +181,7 @@ impl WorkerChannel {
                 undrawn_suppressed: false,
                 hold_first_frame: kind == Kind::Video,
                 first_frame_held_since: None,
+                held_frame_id: None,
                 position: 0.0,
                 position_at: None,
                 latest_frame: None,
@@ -284,6 +288,7 @@ impl WorkerHandle {
             s.last_pulled_at = now;
             s.hold_first_frame = is_start_seek(clean_at, false);
             s.first_frame_held_since = None;
+            s.held_frame_id = None;
         });
     }
 
@@ -302,6 +307,7 @@ impl WorkerHandle {
             s.last_pulled_at = now;
             s.hold_first_frame = true;
             s.first_frame_held_since = None;
+            s.held_frame_id = None;
         });
     }
 
@@ -336,8 +342,40 @@ impl WorkerHandle {
         let wake = {
             let mut s = lock(&self.channel.state);
             s.last_pulled_at = now;
-            if s.undrawn_suppressed || (s.parked && s.want_playing) {
+            if s.undrawn_suppressed || s.undrawn_paused || (s.parked && s.want_playing) {
                 s.undrawn_suppressed = false;
+                s.cmd_gen = s.cmd_gen.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if wake {
+            self.channel.cv.notify_all();
+        }
+    }
+
+    /// Records the `frame_id` assigned to a pushed `pts == 0` frame so playback stays held until
+    /// `SurfaceRenderer::submit` actually draws it (preventing frame 1/2 from overwriting frame 0
+    /// while an async `SurfaceRenderer` finishes building).
+    pub(super) fn note_first_frame_pushed(&self, frame_id: u64) {
+        let now = rune_core::time::now();
+        let mut s = lock(&self.channel.state);
+        if s.hold_first_frame && s.first_frame_held_since.is_some() {
+            s.held_frame_id = Some(frame_id);
+            s.first_frame_held_since = Some(now);
+        }
+    }
+
+    /// Releases `hold_first_frame` once `SurfaceRenderer::submit` has actually submitted the
+    /// held `pts == 0` frame to the GPU.
+    pub(super) fn note_frame_submitted(&self, frame_id: u64) {
+        let wake = {
+            let mut s = lock(&self.channel.state);
+            if s.hold_first_frame && s.held_frame_id.is_some_and(|id| frame_id >= id) {
+                s.hold_first_frame = false;
+                s.held_frame_id = None;
+                s.first_frame_held_since = None;
                 s.cmd_gen = s.cmd_gen.wrapping_add(1);
                 true
             } else {
@@ -356,13 +394,7 @@ impl WorkerHandle {
             s.last_pulled_at = now;
             let frame = s.latest_frame.take();
             let mut wake = false;
-            if frame.is_some() && s.hold_first_frame && s.first_frame_held_since.is_some() {
-                s.hold_first_frame = false;
-                s.first_frame_held_since = None;
-                s.cmd_gen = s.cmd_gen.wrapping_add(1);
-                wake = true;
-            }
-            if s.undrawn_suppressed {
+            if s.undrawn_suppressed || s.undrawn_paused {
                 s.undrawn_suppressed = false;
                 s.cmd_gen = s.cmd_gen.wrapping_add(1);
                 wake = true;

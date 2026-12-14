@@ -39,21 +39,39 @@ pub(crate) struct CompletionWake {
 }
 
 impl CompletionWake {
+    /// Wakes the completion worker for a new submission, cancelling any pending idle retirement.
     pub(crate) fn wake(&self) {
+        self.wake_inner(true);
+    }
+
+    /// Wakes the completion worker from an in-flight GPU completion callback (e.g. a deferred
+    /// timestamp resolve) so it drains the follow-up work WITHOUT cancelling a pending
+    /// `exit_when_idle` retirement request.
+    pub(crate) fn wake_for_callback(&self) {
+        self.wake_inner(false);
+    }
+
+    fn wake_inner(&self, clear_exit: bool) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         match state.signal {
             Signal::Idle => {
-                state.exit_when_idle = false;
+                if clear_exit {
+                    state.exit_when_idle = false;
+                }
                 state.signal = Signal::Pending;
                 self.shared.condvar.notify_one();
             }
             Signal::Polling { rewake: false } => {
-                state.exit_when_idle = false;
+                if clear_exit {
+                    state.exit_when_idle = false;
+                }
                 state.signal = Signal::Polling { rewake: true };
                 self.shared.condvar.notify_one();
             }
             Signal::Polling { rewake: true } | Signal::Pending => {
-                state.exit_when_idle = false;
+                if clear_exit {
+                    state.exit_when_idle = false;
+                }
             }
             Signal::Stopped => {}
         }

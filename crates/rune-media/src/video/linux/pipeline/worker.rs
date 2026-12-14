@@ -118,6 +118,7 @@ impl WorkerRun {
                 let mut s = lock(&ch.state);
                 s.hold_first_frame = true;
                 s.first_frame_held_since = None;
+                s.held_frame_id = None;
             } else {
                 let play_after = seek.restart || want_playing;
                 if play_after != self.applied_playing {
@@ -131,6 +132,7 @@ impl WorkerRun {
             s.seeking = false;
             s.hold_first_frame = false;
             s.first_frame_held_since = None;
+            s.held_frame_id = None;
             self.seeking = false;
         }
     }
@@ -337,7 +339,7 @@ pub(super) fn run_worker(
                 check_first_frame_hold(
                     s.hold_first_frame,
                     s.first_frame_held_since,
-                    s.latest_frame.is_some(),
+                    s.latest_frame.is_some() || s.held_frame_id.is_some(),
                     now,
                 )
             } else {
@@ -346,6 +348,7 @@ pub(super) fn run_worker(
             if hold == FirstFrameHold::Expired {
                 s.hold_first_frame = false;
                 s.first_frame_held_since = None;
+                s.held_frame_id = None;
             }
             (
                 s.stop,
@@ -388,7 +391,7 @@ pub(super) fn run_worker(
             if !guard.stop
                 && guard.hold_first_frame
                 && guard.first_frame_held_since.is_some()
-                && guard.latest_frame.is_some()
+                && (guard.latest_frame.is_some() || guard.held_frame_id.is_some())
                 && guard.pending_seek.is_none()
                 && guard.cmd_gen == run.applied_gen
             {
@@ -419,6 +422,15 @@ pub(super) fn run_worker(
                 run.applied_muted = want_muted;
                 run.applied_volume = want_volume;
                 let mut guard = lock(&ch.state);
+                if kind == Kind::Video && guard.want_playing && !guard.eos {
+                    if now.saturating_duration_since(guard.last_pulled_at) <= UNDRAWN_PAUSE {
+                        guard.undrawn_paused = false;
+                        guard.undrawn_suppressed = false;
+                        continue;
+                    }
+                    guard.undrawn_paused = true;
+                    guard.undrawn_suppressed = true;
+                }
                 while !guard.stop
                     && guard.cmd_gen == run.applied_gen
                     && guard.pending_seek.is_none()
@@ -465,6 +477,7 @@ pub(super) fn run_worker(
                     {
                         s.hold_first_frame = true;
                         s.first_frame_held_since = None;
+                        s.held_frame_id = None;
                     }
                 }
                 pipe = Some(fresh);
@@ -515,7 +528,7 @@ pub(super) fn run_worker(
                 }
                 continue;
             }
-            WorkerDrive::WaitBeforePark(remaining) => {
+            WorkerDrive::WaitBeforePark { remaining, undrawn } => {
                 if let Some(p) = &pipe {
                     run.sync_audio_props(p, want_muted, want_volume);
                 }
@@ -523,7 +536,17 @@ pub(super) fn run_worker(
                 if run.paused_since.is_none() {
                     run.paused_since = Some(now);
                 }
-                let guard = lock(&ch.state);
+                let mut guard = lock(&ch.state);
+                if undrawn && guard.want_playing && !guard.eos {
+                    // Re-check under the lock so a `pull()` racing with wait entry never stalls.
+                    if now.saturating_duration_since(guard.last_pulled_at) <= UNDRAWN_PAUSE {
+                        guard.undrawn_paused = false;
+                        guard.undrawn_suppressed = false;
+                        continue;
+                    }
+                    guard.undrawn_paused = true;
+                    guard.undrawn_suppressed = true;
+                }
                 if !guard.stop && guard.cmd_gen == run.applied_gen && guard.pending_seek.is_none() {
                     let (_guard, _) =
                         ch.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());

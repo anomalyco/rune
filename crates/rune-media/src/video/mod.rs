@@ -265,6 +265,11 @@ pub(crate) fn playback_enabled() -> bool {
     PLAYBACK.load(Ordering::Acquire)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
+    linux::note_surface_submitted(shared, frame_id);
+}
+
 /// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
 #[derive(Default)]
 struct Headless {
