@@ -43,7 +43,9 @@ pub(in crate::runtime) struct PlaceSummary {
 fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
     let Some(tn) = n.cold.text_ref() else { return true };
     let spec = &tn.spec;
-    tn.layout.is_some() && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
+    let Some(layout) = tn.layout.as_ref() else { return false };
+    !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+        && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
         && n.input.is_none() && !spec.redacted && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none() && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
 }

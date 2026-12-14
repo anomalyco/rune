@@ -374,6 +374,8 @@ pub(super) fn try_reuse_plain_same_slot(
         let slot = &mut t.memo_ctx.old_nodes[oi + k];
         t.taffy.reuse_slot(slot.taffy, new_idx as u32);
         let mut n = Node::take_moved(slot);
+        n.flags.set(types::NodeFlags::REBUILT, true);
+        n.flags.set(types::NodeFlags::REPAINTED, false);
         n.set_scale_track(false);
         n.set_group_fade(false);
         n.set_virtual_mount(if k == 0 { new_vm } else { false });

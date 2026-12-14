@@ -771,7 +771,10 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
         .iter()
         .find(|n| n.key.as_deref() == Some("pair"))
         .unwrap();
-    assert!(!pair_steady.rebuilt(), "steady-state pair must not rebuild");
+    assert!(
+        pair_steady.rebuilt() && !pair_steady.repainted(),
+        "steady-state plain-reused pair is marked rebuilt without repaint"
+    );
 
     reset_plain_slot_reuse_hits();
     srt.update(|s, tx| {
@@ -812,16 +815,90 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
         "child 1 must rebuild with IN_WHOLE_ROWS = true"
     );
     assert!(
-        !c0_after.rebuilt() && c0_after.in_whole_rows(),
-        "unchanged keyed c0 reuses independently"
+        c0_after.rebuilt() && !c0_after.repainted() && c0_after.in_whole_rows(),
+        "unchanged keyed c0 plain-reuses independently without repaint"
     );
     assert!(
-        !tick_after.rebuilt(),
-        "unchanged keyed tick reuses independently"
+        tick_after.rebuilt() && !tick_after.repainted(),
+        "unchanged keyed tick plain-reuses independently without repaint"
     );
     assert_eq!(
         plain_slot_reuse_hits(),
         2,
         "c0 and tick must independently reuse after pair misses"
+    );
+}
+
+#[test]
+fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() {
+    struct State {
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut crate::Cx<State>) -> El {
+        let _ = s.tick;
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(
+                row()
+                    .key("plain-row")
+                    .size(160.0, 28.0)
+                    .child(text("Static").key("plain-leaf").color(Color::WHITE)),
+            )
+            .child(text("Other").key("plain-solo").color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(State { tick: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let row_epoch_before = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("plain-row"))
+        .unwrap()
+        .epoch();
+
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick = 1;
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(plain_slot_reuse_hits(), 2, "plain-row and plain-solo must both hit plain slot reuse");
+    let row_epoch_after = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("plain-row"))
+        .unwrap()
+        .epoch();
+    assert_eq!(row_epoch_after, row_epoch_before, "plain reuse must keep epoch intact for PaintKeep");
+    assert_eq!(
+        rt.core().commit.memo.last_reused_nodes,
+        0,
+        "plain reuse without memo(...) must not count toward MemoCache::last_reused_nodes"
+    );
+    let dmg = rt.frame_damage();
+    assert!(
+        dmg.rebuilt.iter().any(|p| p.ends_with("plain-row")),
+        "FrameDamage::rebuilt must include plain-reused wrapper (got {:?})",
+        dmg.rebuilt
+    );
+    assert!(
+        dmg.rebuilt.iter().any(|p| p.ends_with("plain-leaf")),
+        "FrameDamage::rebuilt must include plain-reused child (got {:?})",
+        dmg.rebuilt
+    );
+    assert!(
+        dmg.rebuilt.iter().any(|p| p.ends_with("plain-solo")),
+        "FrameDamage::rebuilt must include plain-reused leaf (got {:?})",
+        dmg.rebuilt
+    );
+    assert!(
+        dmg.repainted.is_empty(),
+        "FrameDamage::repainted must stay empty when no node changes paint state (got {:?})",
+        dmg.repainted
     );
 }

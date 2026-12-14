@@ -570,6 +570,7 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if epoch_stale
+        || matches!(layout, TextLayout::Paragraphs(p) if p.waiting())
         || reflow.is_some_and(|r| r.live)
         || node.input.is_some()
         || spec.redacted
