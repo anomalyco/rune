@@ -265,6 +265,17 @@ impl RuntimeCore {
                 .collect(),
             None => return cb_dirty,
         };
+        let has_deeper_lost_scoped = self.kbd.pending_focus_step.is_none()
+            && self.focused_index().is_none()
+            && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
+                layers.iter().any(|&(idx, sc)| {
+                    sc && self.tree.nodes.get(idx).is_some_and(|n| {
+                        self.kbd.modal_holds(&n.path)
+                            && p.strip_prefix(n.path.as_str())
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    })
+                })
+            });
         for (i, scoped) in layers {
             let Some(node) = self.tree.nodes.get(i) else { continue };
             let path = node.path.clone();
@@ -283,7 +294,10 @@ impl RuntimeCore {
                 }
             } else if !scoped {
                 let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_index().is_none();
-                if !defer_step && !self.focused_index().is_some_and(|j| self.allowed(j)) {
+                if !defer_step
+                    && !has_deeper_lost_scoped
+                    && !self.focused_index().is_some_and(|j| self.allowed(j))
+                {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             } else {

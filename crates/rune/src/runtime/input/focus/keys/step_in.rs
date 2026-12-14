@@ -71,6 +71,15 @@ impl RuntimeCore {
             return false;
         };
         let Some(scope) = self.resolve_focus_step_scope(&scope_key, lost_from.as_deref()) else {
+            if self.focused_index().is_none()
+                && let Some(m) = lost_modal
+                    .as_deref()
+                    .and_then(|mp| self.live(mp))
+                    .filter(|&m| self.is_active_modal(m))
+            {
+                let modal_path = self.tree.nodes[m].path.to_string();
+                return self.set_focus_notifying_with_select(app, Some(modal_path), ring, false).1;
+            }
             return false;
         };
         let scope_path = self.tree.nodes[scope].path.to_string();
@@ -158,9 +167,24 @@ impl RuntimeCore {
             }
         }
 
+        let rescue_lost_modal = |core: &mut Self, app: &mut dyn AppDriver| -> bool {
+            let Some(m) = lost_modal
+                .as_deref()
+                .and_then(|mp| core.live(mp))
+                .filter(|&m| core.is_active_modal(m))
+            else {
+                return false;
+            };
+            if core.focused_index().is_some() {
+                return false;
+            }
+            let modal_path = core.tree.nodes[m].path.to_string();
+            core.set_focus_notifying_with_select(app, Some(modal_path), ring, false).1
+        };
+
         let order = self.filtered_tab_order(&tab_ctx);
         if order.is_empty() {
-            return false;
+            return rescue_lost_modal(self, app);
         }
 
         let current = order
@@ -203,7 +227,7 @@ impl RuntimeCore {
             (None, None) => Some(0),
         };
         let Some(next) = next else {
-            return false;
+            return rescue_lost_modal(self, app);
         };
 
         let target = if self.commit.defaults.tab_into_view {
