@@ -91,6 +91,7 @@ pub enum ImePurpose {
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
+    crate::runtime::hooks::register_edit();
     let model_flags = InputModelFlags::of(edit);
     let mut spec = if edit.is_secure() {
         InputSpec::evict_model_from_pool(edit.model_id());
@@ -152,6 +153,7 @@ pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
 /// Pins a closure to the signature [`El::on_edit`] needs, so Rust ties the returned borrow to
 /// the state: `.on_edit(edit_access(move |s: &mut App| &mut s.rows[i].name))`.
 pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
+    crate::runtime::hooks::register_edit();
     f
 }
 
@@ -588,6 +590,7 @@ impl El {
     /// into the element without cloning `edit.text` a second time.
     #[doc(hidden)]
     pub fn text_input_owned(mut edit: TextEdit, style: TextStyle) -> El {
+        crate::runtime::hooks::register_edit();
         let model_flags = InputModelFlags::of(&edit);
         edit.set_single_line(false);
         edit.sync_invariants();

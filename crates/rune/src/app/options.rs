@@ -12,6 +12,9 @@ macro_rules! app_setters {
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
     };
+    (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ ; $hook:path; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$($f).+ = Some($a); self } )*
+    };
     (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
     };

@@ -441,7 +441,7 @@ impl RuntimeCore {
 
     /// Checks an in-flight `PendingCaretMove` against the committed tree and executes its
     /// effects until it lands or returns to `Idle`. Never leaves idle wakeups behind.
-    pub(in crate::runtime) fn drive_pending_caret(&mut self, app: &mut dyn AppDriver) {
+    pub(in crate::runtime) fn drive_pending_caret_impl(&mut self, app: &mut dyn AppDriver) {
         for _ in 0..=pending::MAX_SEEK_HOPS + 1 {
             let Some(target) = self.edit.selectable.pending_move.target().cloned() else {
                 return;

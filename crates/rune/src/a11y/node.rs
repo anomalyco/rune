@@ -213,6 +213,12 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
     has_role.then_some(desc)
 }
 
+/// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHasher) {
+    g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
+    g.caret.hash(h);
+}
+
 /// Hashes everything [`build_node`] and its text/grid sub-nodes read of node `i` (besides its
 /// children and [`content_prints`]), paired with a narrower `text_sub_print` covering only the
 /// inputs read by [`text::text_nodes`] (`0` when `i` has no reusable non-`lines_box` sub-nodes).
@@ -325,7 +331,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             input.spellcheck.hash(&mut h);
             if input.spellcheck && !long_field {
                 input.spellcheck_skip.hash(&mut h);
-                crate::spell::revision().hash(&mut h);
+                crate::runtime::hooks::spell_revision().hash(&mut h);
                 if e.focused {
                     view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
                 }
@@ -386,8 +392,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {
-        g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
-        g.caret.hash(&mut h);
+        crate::runtime::hooks::a11y_hash_grid_node(g, &mut h);
     }
     let sub_print = text::text_sub_print(view, i, w, long_field, text_content_hash);
     (h.finish(), sub_print)

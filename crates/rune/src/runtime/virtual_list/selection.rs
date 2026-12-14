@@ -516,7 +516,7 @@ impl RuntimeCore {
 
     /// After a commit: drop a selection whose texts went away, stopped being selectable or
     /// changed what it selected, or whose texts between its ends changed.
-    pub(crate) fn prune_text_selection(&mut self) {
+    pub(in crate::runtime) fn prune_text_selection_impl(&mut self) {
         if self.is_host_selection() { self.prune_host_selection(); return; }
         if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
         let mut rebind = false;

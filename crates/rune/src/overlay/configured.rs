@@ -281,17 +281,26 @@ impl<T: 'static> OverlaySpec<T> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut T, crate::ClockChangeKind, &mut crate::Tx)) => runtime.on_clock_change;
-        /// Fallback handler for text-field menus when native pop-ups are unavailable, like
-        /// [`App::on_field_menu`](crate::App::on_field_menu).
-        ///
-        /// ```no_run
-        /// use rune::{FieldMenuRequest, OverlayOptions, OverlaySpec, Tx, el};
-        ///
-        /// let _overlay = OverlaySpec::new("quick", (320.0, 200.0), |_: &(), _| el())
-        ///     .options(OverlayOptions::default())
-        ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
-        /// ```
-        on_field_menu(f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) => runtime.on_field_menu;
+    }
+
+    /// Fallback handler for text-field menus when native pop-ups are unavailable, like
+    /// [`App::on_field_menu`](crate::App::on_field_menu).
+    ///
+    /// ```no_run
+    /// use rune::{FieldMenuRequest, OverlayOptions, OverlaySpec, Tx, el};
+    ///
+    /// let _overlay = OverlaySpec::new("quick", (320.0, 200.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
+    /// ```
+    #[inline]
+    pub fn on_field_menu(mut self, f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) -> Self {
+        crate::runtime::hooks::register_edit();
+        self.runtime.on_field_menu = Some(f);
+        self
+    }
+
+    overlay_setters! { @opt
         /// Fallback handler for pop-up and context menus when native pop-ups are unavailable (such as
         /// Linux), like [`App::on_popup_menu`](crate::App::on_popup_menu).
         ///

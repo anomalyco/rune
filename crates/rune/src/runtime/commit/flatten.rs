@@ -278,7 +278,7 @@ fn flatten_node<E: FlattenEl>(
             );
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) =
-                    crate::runtime::selectable::freeze::apply_frozen_in_flatten(
+                    crate::runtime::hooks::apply_frozen_in_flatten(
                         frozen_map,
                         path.as_str(),
                         freeze_while_selected,

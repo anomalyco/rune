@@ -497,7 +497,7 @@ impl RuntimeCore {
         let (Some(input), Some((x, y))) = (n.input.as_deref(), self.pointer.pos) else { return false };
         if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
         let Some(caret) = self.input_hit_at(i, &input.edit, x, y, input.single_line).map(|h| h.caret) else { return false };
-        crate::spell::misspelled_at(&input.edit.text, caret)
+        hooks::spell_misspelled_at(&input.edit.text, caret)
             .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
     }
 

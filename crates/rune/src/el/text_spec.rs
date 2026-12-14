@@ -213,6 +213,7 @@ impl TextSpec {
     /// leaving `content` empty so view builds copy zero bytes).
     pub(crate) fn new_positioned(positioned: crate::text::PositionedText) -> TextSpec {
         crate::clipboard::register_clipboard();
+        crate::runtime::hooks::register_selection();
         let mut spec = TextSpec::new(TextStr::EMPTY);
         spec.selectable = true;
         spec.flags.set(TextFlags::SELECTABLE_CURSOR, true);

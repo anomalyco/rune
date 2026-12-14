@@ -142,7 +142,7 @@ impl RuntimeCore {
 
     /// Sets a caret-browsing selection across mounted selectable texts, called from assistive
     /// technology (`AccessKit::Action::SetTextSelection`).
-    pub(crate) fn set_caret_browse_selection(
+    pub(in crate::runtime) fn set_caret_browse_selection_impl(
         &mut self,
         app: &mut dyn AppDriver,
         host_path: &str,
@@ -417,7 +417,7 @@ impl RuntimeCore {
 
     /// Handles a keyboard navigation key while a `caret_browsing(true)` host holds focus.
     /// Never intercepts when a text input is focused.
-    pub(in crate::runtime) fn caret_browse_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn caret_browse_key_impl(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input().is_some() {
             return false;
         }
@@ -438,7 +438,7 @@ impl RuntimeCore {
     /// PageUp/PageDown), matching Chrome's page-selection behaviour without requiring
     /// `El::caret_browsing(true)`. Leaves keys untouched when no selection is active or when a
     /// text input holds focus.
-    pub(in crate::runtime) fn selection_extend_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn selection_extend_key_impl(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input().is_some() {
             return false;
         }

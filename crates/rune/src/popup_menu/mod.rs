@@ -261,6 +261,7 @@ impl Tx {
     /// });
     /// ```
     pub fn resolve_field_menu(&mut self, id: Option<&str>) {
+        crate::runtime::hooks::register_edit();
         self.cold_mut().field_menu_resolution = Some(id.map(str::to_owned));
     }
 }

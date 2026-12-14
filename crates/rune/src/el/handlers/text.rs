@@ -234,6 +234,7 @@ impl El {
         build: FieldMenuBuildHandler,
         on_pick: FieldMenuPickHandler,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self
             .cold
             .get_mut_if_some()

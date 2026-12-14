@@ -83,7 +83,7 @@ impl RuntimeCore {
             .then_some((wa, wb))
     }
 
-    pub(in crate::runtime) fn build_field_menu(
+    pub(in crate::runtime) fn build_field_menu_impl(
         &self,
         app: &mut dyn AppDriver,
         i: usize,
@@ -183,7 +183,7 @@ impl RuntimeCore {
         Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
     }
 
-    pub(in crate::runtime) fn field_menu(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
         let field_key = self.tree.nodes[i].key.clone();
@@ -319,7 +319,7 @@ impl RuntimeCore {
     /// Dismissals (`None`) cancel immediately. Picks (`Some(id)`) run immediately when the target
     /// field is currently reachable, or defer until right after the commit when an active modal
     /// (such as a closing in-window `rune_kit::Menu`) currently blocks `self.live(&field.path)`.
-    pub(in crate::runtime) fn latch_field_menu_resolution(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
+    pub(in crate::runtime) fn latch_field_menu_resolution_impl(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
         if let Some(id) = picked.as_deref() {
             let Some(item) = pending.menu.find(id) else { return };
@@ -337,7 +337,7 @@ impl RuntimeCore {
     /// Resolves a deferred `Tx::resolve_field_menu(Some(id))` right after a commit unmounts the
     /// modal menu that covered the target field, latching its clipboard/focus effects and
     /// committing any state change in the same frame.
-    pub(in crate::runtime) fn finish_deferred_field_menu(
+    pub(in crate::runtime) fn finish_deferred_field_menu_impl(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
@@ -408,7 +408,7 @@ impl RuntimeCore {
     }
 
     /// Does what `picked` in field menu `menu` asks, on its field.
-    pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
+    pub(in crate::runtime) fn field_menu_pick_impl(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
         let menu_path = menu.path;
         if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
             self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);

@@ -22,6 +22,7 @@ impl El {
     /// start a new one. Focusable controls inside don't take focus either. The press still
     /// reaches `on_press` and the other handlers.
     pub fn keeps_text_selection(mut self) -> Self {
+        crate::runtime::hooks::register_selection();
         self.cold_mut().focus.preserve_on_press.selection = true;
         self
     }
@@ -385,7 +386,7 @@ impl RuntimeCore {
 
     /// Like [`Self::press_selection`] with an explicit `touch` modality so a mouse click arriving
     /// while a finger is down still applies `CLICK_SLOP`.
-    pub(in crate::runtime) fn press_selection_for(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
+    pub(in crate::runtime) fn press_selection_for_impl(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
         if target.or_else(|| self.top_hit(x, y)).is_some_and(|t| self.press_keeps_selection(t)) { return; }
         let wait_slop = !touch && target.is_some_and(|t| self.tree.nodes[t].handlers.click_slop.is_some());
         if let Some(i) = self.selectable_at(x, y) {

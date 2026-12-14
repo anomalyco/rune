@@ -29,6 +29,7 @@ impl El {
             if self.cold.input.is_some() || t.redacted || t.has_text_path() { return self; }
             if on {
                 crate::clipboard::register_clipboard();
+                crate::runtime::hooks::register_selection();
             }
             t.selectable = on;
             if on && self.handlers.cursor.is_none() {
@@ -48,6 +49,9 @@ impl El {
     /// for, after any [`El::copy_prefix`]), or a tab between texts side by side (table cells). Double- and triple-clicks still take a word or paragraph of one text. Text that
     /// isn't selectable (a list marker) is skipped. Outside a group each text is its own.
     pub fn selection_group(mut self, on: bool) -> Self {
+        if on {
+            crate::runtime::hooks::register_selection();
+        }
         self.flags.set(ElFlags::SELECTION_GROUP, on);
         self
     }
@@ -72,6 +76,9 @@ impl El {
     ///     .child(text("Second paragraph").selectable(true));
     /// ```
     pub fn caret_browsing(mut self, on: bool) -> Self {
+        if on {
+            crate::runtime::hooks::register_selection();
+        }
         if on || self.cold.get().is_some() {
             self.cold_mut().focus.caret_browsing = on;
         }
@@ -99,6 +106,7 @@ impl El {
     /// [`TextSelection::text`]: crate::TextSelection::text
     /// [`TextSelection::truncated`]: crate::TextSelection::truncated
     pub fn selection_copy(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
+        crate::runtime::hooks::register_selection();
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
@@ -117,6 +125,7 @@ impl El {
     /// # ;
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
+        crate::runtime::hooks::register_selection();
         self.handlers.selection_copy_html = Some(Rc::new(f));
         self
     }
@@ -184,6 +193,7 @@ impl El {
         revision: u64,
         f: impl Fn(&crate::VirtualDocumentCopyRange) -> Option<String> + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_selection();
         self.handlers.virtual_document_copy = Some(VirtualDocumentCopy {
             revision,
             call: Rc::new(f),
@@ -238,6 +248,7 @@ impl El {
     ///
     /// [`SelectionChange`]: crate::SelectionChange
     pub fn on_selection_change<S: 'static>(mut self, f: impl Fn(&mut S, &crate::SelectionChange, &mut Tx) + 'static) -> Self {
+        crate::runtime::hooks::register_selection();
         self.handlers.on_selection_change = Some(Rc::new(move |s, change, tx| f(downcast::<S>(s), change, tx)));
         self
     }
@@ -301,5 +312,6 @@ impl El {
 /// [`EditLens::new_opt`] need, so Rust ties the returned borrow to the state:
 /// `.on_edit_opt(edit_access_opt(move |s: &mut App| s.rows.get_mut(i)))`.
 pub fn edit_access_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit>>(f: F) -> F {
+    crate::runtime::hooks::register_edit();
     f
 }

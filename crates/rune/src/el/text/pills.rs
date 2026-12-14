@@ -101,6 +101,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.on_input_press = Some(Rc::new(move |s, press, tx| f(downcast::<S>(s), press, tx)));
         }
@@ -264,6 +265,7 @@ impl El {
         build: impl Fn(&mut S, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &crate::FieldMenuContext, &mut Tx) + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             let build: FieldMenuBuildFn = Rc::new(move |s, ctx, menu| build(downcast::<S>(s), ctx, menu));
             let on_pick: FieldMenuPickFn = Rc::new(move |s, id, ctx, tx| on_pick(downcast::<S>(s), id, ctx, tx));

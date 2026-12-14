@@ -208,6 +208,7 @@ impl Tx {
     /// The range is clamped to the text and its character boundaries; Cmd+C then copies it and Cmd+A selects all of its text or group.
     /// Nothing happens when `key` (the element's final key; a [`memo`](crate::memo())'s id replaces one set inside) names no selectable text.
     pub fn select_text(&mut self, key: impl Into<String>, range: std::ops::Range<usize>) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Range(key.into(), range));
         cold.select_from_change = false;
@@ -218,6 +219,7 @@ impl Tx {
     /// does (including from the first to the last row of a virtual list): `select_all_text("note")`
     /// on a selectable `Markdown` keyed `note` selects the whole document. After this handler's commit, as [`Tx::select_text`], with its `key` rules.
     pub fn select_all_text(&mut self, key: impl Into<String>) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::All(key.into()));
         cold.select_from_change = false;
@@ -225,6 +227,7 @@ impl Tx {
 
     /// Clear the [`El::selectable`] text selection, as a click elsewhere does.
     pub fn clear_text_selection(&mut self) {
+        crate::runtime::hooks::register_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Clear);
         cold.select_from_change = false;

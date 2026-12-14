@@ -57,7 +57,7 @@ impl RuntimeCore {
     }
 
     /// Whether a host responder editing action can run right now without reading the OS clipboard.
-    pub(crate) fn can_perform_edit_action(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+    pub(in crate::runtime) fn can_perform_edit_action_impl(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
         match action {
             EditAction::Copy => {
                 if self.focused_input().is_some() {
@@ -89,7 +89,7 @@ impl RuntimeCore {
     /// Executes a host responder editing action directly against the focused field or selection,
     /// latching any resulting `copy_request` or `paste_request` immediately so the host can flush
     /// its clipboard client without waiting for the next frame tick.
-    pub(crate) fn perform_edit_action(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+    pub(in crate::runtime) fn perform_edit_action_impl(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
         match action {
             EditAction::Copy => {
                 if self.focused_input().is_some() {

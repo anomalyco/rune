@@ -262,8 +262,17 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
-        /// Handles IME events for a custom editor in this window.
-        on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
+    }
+
+    /// Handles IME events for a custom editor in this window.
+    #[inline]
+    pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
+        crate::runtime::hooks::register_edit();
+        self.on_ime = Some(f);
+        self
+    }
+
+    spec_setters! { @opt
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
         /// Intercepts user-initiated close requests on this window.

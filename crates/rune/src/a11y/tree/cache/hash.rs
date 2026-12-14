@@ -254,7 +254,7 @@ pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
     let mut h = FxHasher::default();
     let spell_state = (!e.is_secure() && input.spellcheck).then(|| {
         (
-            crate::spell::revision(),
+            crate::runtime::hooks::spell_revision(),
             if e.focused {
                 view.spell_pause_caret(&n.path, e.range())
             } else {
