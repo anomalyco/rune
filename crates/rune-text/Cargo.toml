@@ -7,7 +7,13 @@ license = "MIT AND OFL-1.1"
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["embedded-fonts", "png", "svg", "rune-image/default"]
+default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
+# `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
+# SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
+# no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
+# non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
+web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Native Inter faces are DEFLATE-packed at build time (~0.57 MiB
 # compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when AppSpec::fonts
@@ -89,13 +95,13 @@ miniz_oxide = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
 brotli-decompressor = { workspace = true }
-js-sys = { workspace = true }
+js-sys = { workspace = true, optional = true }
 # `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `Intl.Segmenter`'s words,
 # and `platform::set_platform_face` for browser-drawn fallback runs.
 parley_engine = { workspace = true }
-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
 # Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `svg` is off.
-web-sys = { workspace = true, features = [
+web-sys = { workspace = true, optional = true, features = [
     "CanvasGradient",
     "CanvasRenderingContext2d",
     "CanvasWindingRule",

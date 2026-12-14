@@ -16,9 +16,15 @@ pub(crate) mod lazy_pua;
 #[doc(hidden)]
 pub mod on_demand;
 pub(crate) mod optical_scale;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 #[doc(hidden)]
 pub mod platform_face;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+#[doc(hidden)]
+pub mod platform_face {
+    #[doc(hidden)]
+    pub fn bump_generation() {}
+}
 pub(crate) mod script_fonts;
 #[doc(hidden)]
 pub mod system_fonts;

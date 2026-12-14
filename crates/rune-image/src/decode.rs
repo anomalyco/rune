@@ -61,7 +61,7 @@ use crate::DecodeFailure;
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, State, MAX_SIDE};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::MAX_ALLOC;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::from_url;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -441,21 +441,17 @@ fn decode_jobs() {
 /// raster formats (including PNG and ICNS's embedded PNG) decode in the browser. Without `svg`
 /// on browser `wasm32`, SVG and SVGZ bytes also route to native browser `<img>` + Canvas 2D
 /// rasterization.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png", feature = "svg"))]
-    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png"), feature = "svg"))]
-    { !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png", not(feature = "svg")))]
-    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !crate::ktx2::is_ktx2(bytes) }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png"), not(feature = "svg")))]
-    { !crate::ktx2::is_ktx2(bytes) }
+    if !cfg!(feature = "web-browser") { return false; }
+    let rust_png = cfg!(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"));
+    let rust_svg = cfg!(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg"));
+    !(rust_png && (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"icns")))
+        && !(rust_svg && is_svg(bytes))
+        && !crate::ktx2::is_ktx2(bytes)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn decode_encoded_in_browser(
     bytes: &[u8],
     limits: ImageLimits,

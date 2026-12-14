@@ -81,7 +81,7 @@ pub(crate) fn eager_frame_bytes(width: u32, height: u32) -> u64 {
 }
 
 /// Maximum total bytes an eager animation may retain under `limits`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn eager_animation_budget(limits: ImageLimits) -> u64 {
     let cap = BUDGET.min(limits.max_alloc());
     limits.stream_animations_over().map_or(cap, |t| t.min(cap))

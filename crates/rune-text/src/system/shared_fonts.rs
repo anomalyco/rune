@@ -14,7 +14,7 @@ use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
 use crate::fonts::face_weights::{self, FaceWeights};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::fonts::platform_face;
 use crate::fonts::system_fonts::LoadedFiles;
 
@@ -142,7 +142,7 @@ impl SharedDefaultFonts {
             fonts,
             faces,
         );
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
         // Promote to a shared collection after initial registration so the template's local
         // `CommonData` starts synchronized with the shared backing store at version 0.

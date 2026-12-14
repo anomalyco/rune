@@ -24,9 +24,9 @@ pub(crate) use spans::ResolvedSpanStyles;
 pub(super) use variations::resolve_variations;
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 const PLATFORM_FAMILY: &[&str] = &[];
 
 fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {

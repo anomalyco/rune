@@ -380,7 +380,7 @@ impl GpuOnlyImage {
                 self.clear_reloading();
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         {
             let handle = Arc::clone(self);
             wasm_bindgen_futures::spawn_local(async move {
@@ -400,6 +400,24 @@ impl GpuOnlyImage {
                     wake();
                 }
             });
+        }
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+        {
+            let handle = Arc::clone(self);
+            let guard = ReloadGuard::new(Arc::clone(&handle));
+            let weak = handle.state.clone();
+            let alive = || crate::decode::wanted(&weak);
+            if !alive() {
+                return;
+            }
+            if let Some(Ok(decoded)) = input.decode(&alive)
+                && decoded.motion.is_none()
+                && decoded.is_non_empty()
+            {
+                let wake = handle.reload.waker.clone();
+                guard.finish(Arc::new(decoded));
+                wake();
+            }
         }
     }
 }

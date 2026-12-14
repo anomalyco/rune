@@ -519,7 +519,11 @@ pub(crate) enum Input {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     FileResized(Box<(std::path::PathBuf, ResizeTarget, ImageLimits)>),
     /// `ImageCache::url`, and `ImageCache::file` on web.
-    Url(String, u32),
+    Url(
+        String,
+        #[cfg_attr(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")), allow(dead_code))]
+        u32,
+    ),
     /// `ImageCache::file_with_limits` on web.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     UrlLimited(Box<(String, u32, ImageLimits)>),
@@ -568,6 +572,11 @@ impl Input {
         self,
         alive: &dyn Fn() -> bool,
     ) -> Option<Result<Decoded, DecodeFailure>> {
+        const URL_MSG: &str = if cfg!(feature = "web-browser") {
+            "fetched, not decoded"
+        } else {
+            "browser URL fetching requires rune-image's `web-browser` feature"
+        };
         if !alive() { return None; }
         match self {
             Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
@@ -597,10 +606,10 @@ impl Input {
             }
             Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
-            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
-            Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", limited.0))))),
-            Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", scaled.0))))),
-            Input::UrlResized(resized) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", resized.0))))),
+            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: {URL_MSG}"))))),
+            Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", limited.0))))),
+            Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", scaled.0))))),
+            Input::UrlResized(resized) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", resized.0))))),
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
         }
