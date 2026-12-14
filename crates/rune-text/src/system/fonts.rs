@@ -209,21 +209,22 @@ impl TextSystem {
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let layout_tracker = layout::cache::LayoutTracker::shared();
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
-            layouts: Default::default(),
+            layouts: Cache::with_tracker(layout_tracker.clone()),
             shapes: Default::default(),
             superseded: Default::default(),
-            elisions: Default::default(),
-            paragraphs: Default::default(),
+            elisions: Cache::with_tracker(layout_tracker.clone()),
+            paragraphs: Cache::with_tracker(layout_tracker.clone()),
             last_paragraphs: None,
             last_diff: None,
             line_scan: None,
             ascii: FxHashMap::default(),
             tabular: Default::default(),
-            runs: Default::default(),
+            runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,
             has_unresolved_fallback: false,

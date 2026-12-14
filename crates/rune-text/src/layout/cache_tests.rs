@@ -225,9 +225,11 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
 
     // `evict` overflowing `STALE_BYTES` on age == 1 removes >= `SHAPES_RETAIN_DEBT` layouts and runs `shapes.retain`.
     let pad = "x".repeat(4000);
-    let entry_cost = (9 + pad.len()) * super::LAYOUT_PER_BYTE + super::LAYOUT_BASE;
+    let sample = text.layout_rich(&format!("bulk 000 {pad}"), &[], style, 1.0, None);
+    let entry_cost = super::layout_heap_bytes(&sample);
+    drop(sample);
     let bulk_count = super::STALE_BYTES / entry_cost + super::SHAPES_RETAIN_DEBT + 16;
-    for i in 0..bulk_count {
+    for i in 1..bulk_count {
         text.layout_rich(&format!("bulk {i:03} {pad}"), &[], style, 1.0, None);
     }
     text.end_commit();

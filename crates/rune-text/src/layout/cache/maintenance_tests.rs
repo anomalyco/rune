@@ -827,7 +827,7 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
 
     // (P2 #5a) In-place rebreak must preserve the recycled buffer's retained capacity estimate.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(60); // ~80 KB est
+    let big = "Long streaming paragraph content ".repeat(80); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
     drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
     ts.end_commit();
