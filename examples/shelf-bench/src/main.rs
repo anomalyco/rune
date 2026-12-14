@@ -19,15 +19,15 @@ use rune::{
 };
 
 use crate::layout::{
-    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_PAD, STRIP_H,
-    UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card, shelf_columns,
+    CARD_FOOTER_H, CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_PAD,
+    STRIP_H, UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card, shelf_columns,
 };
 use crate::probes::{
     FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
     ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_json, idle_ram_json,
     parse_args,
 };
-use crate::tiles::{Catalog, ITEM_COUNT, TAGS, format_prefixed_usize};
+use crate::tiles::{Catalog, ITEM_COUNT, TAGS, format_prefixed_usize, tile_mask_bit};
 
 const TAG_KEYS: [&str; 8] = [
     "tag-Architecture",
@@ -53,6 +53,8 @@ struct AppState {
     filter_version: u64,
     selected_id: Option<usize>,
     masonry: RefCell<MasonryPlan>,
+    viewport_size: Cell<(f32, f32)>,
+    scroll_y: Cell<f32>,
     status_cache: RefCell<Option<((LayoutMode, usize, Option<usize>), Rc<str>)>>,
     handle: AppHandle<AppState>,
     probe: ProbeState,
@@ -78,6 +80,7 @@ impl AppState {
         Self {
             catalog, mode, search: TextEdit::new(""), last_query: String::new(), tag_filter: None,
             visible, filter_version: 1, selected_id: None, masonry: RefCell::new(masonry),
+            viewport_size: Cell::new((WINDOW_W, WINDOW_H)), scroll_y: Cell::new(0.0),
             status_cache: RefCell::new(None), handle, probe: ProbeState::from_kind(probe),
             recorder, exit_code, boot_instant, boot_age,
         }
@@ -99,6 +102,7 @@ impl AppState {
     fn set_mode(&mut self, next: LayoutMode, tx: &mut Tx) {
         if self.mode != next {
             self.mode = next;
+            self.scroll_y.set(0.0);
             tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
             tx.instant();
         }
@@ -107,6 +111,7 @@ impl AppState {
     fn toggle_tag(&mut self, tag: Option<u8>, tx: &mut Tx) {
         self.tag_filter = if self.tag_filter == tag { None } else { tag };
         self.rebuild_filter();
+        self.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
     }
 
@@ -114,7 +119,66 @@ impl AppState {
         self.search = TextEdit::new("");
         self.tag_filter = None;
         self.rebuild_filter();
+        self.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
+    }
+
+    /// Keeps `scroll_y` tracked across interactive wheel/scrollbar remounts without attaching a
+    /// scrollport observer that would block `PoseOnly`.
+    fn note_mounted_band(&self, band_y: f32, band_h: f32) {
+        let vp_h = (self.viewport_size.get().1 - HEADER_H - FILTER_BAR_H).max(1.0);
+        let cur = self.scroll_y.get();
+        if band_y > cur + vp_h * 3.0 {
+            self.scroll_y.set((band_y - vp_h * 2.0).max(0.0));
+        } else if band_y + band_h < cur - vp_h * 2.0 {
+            self.scroll_y.set((band_y + vp_h * 1.5).max(0.0));
+        }
+    }
+
+    /// Bitmask of procedural tile indices intersecting the currently visible shelf viewport.
+    fn visible_tile_mask(&self) -> u128 {
+        let (win_w, win_h) = self.viewport_size.get();
+        let vp_h = (win_h - HEADER_H - FILTER_BAR_H).max(0.0);
+        let scroll_y = self.scroll_y.get().max(0.0);
+        let vis_top = scroll_y - SHELF_PAD;
+        let vis_bot = scroll_y + vp_h - SHELF_PAD;
+        if vis_bot <= 0.0 || self.visible.is_empty() {
+            return 0;
+        }
+        let mut mask = 0u128;
+        match self.mode {
+            LayoutMode::Masonry => {
+                let plan = self.masonry.borrow();
+                let first = ((vis_top.max(0.0) / STRIP_H).floor() as usize).min(plan.strips.len());
+                let last = ((vis_bot / STRIP_H).ceil() as usize).min(plan.strips.len());
+                for strip in &plan.strips[first.saturating_sub(1)..last] {
+                    for placed in &plan.cards[strip.start..strip.end] {
+                        if placed.y < vis_bot && placed.y + placed.media_h + CARD_FOOTER_H > vis_top {
+                            mask |= tile_mask_bit(self.catalog.items[placed.catalog_idx].tile_index);
+                        }
+                    }
+                }
+            }
+            LayoutMode::Uniform => {
+                let avail_w = (win_w - SHELF_PAD * 2.0).max(320.0);
+                let (cols, _) = shelf_columns(avail_w);
+                let stride = UNIFORM_CARD_H + CARD_GAP;
+                let total_rows = self.visible.len().div_ceil(cols);
+                let first = (((vis_top - UNIFORM_CARD_H).max(0.0) / stride).floor() as usize).min(total_rows);
+                let last = ((vis_bot / stride).ceil() as usize).min(total_rows);
+                for row in first..last {
+                    let row_top = row as f32 * stride;
+                    if row_top < vis_bot && row_top + UNIFORM_CARD_H > vis_top {
+                        let start = row * cols;
+                        let end = (start + cols).min(self.visible.len());
+                        for &cat_idx in &self.visible[start..end] {
+                            mask |= tile_mask_bit(self.catalog.items[cat_idx].tile_index);
+                        }
+                    }
+                }
+            }
+        }
+        mask
     }
 
     fn status_text(&self, cols: usize) -> Rc<str> {
@@ -217,6 +281,7 @@ fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
     s.recorder.borrow_mut().commit_presented();
     match machine.next_step() {
         ScrollStep::MoveTo { y, kind } => {
+            s.scroll_y.set(y);
             s.recorder.borrow_mut().current_kind = kind;
             tx.scroll_to_y(SHELF_SCROLL_KEY, y);
             tx.after_presented(on_scroll_presented);
@@ -273,6 +338,7 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if s.search.text != s.last_query {
         s.rebuild_filter();
+        s.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
         changed = true;
     }
@@ -313,6 +379,12 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn on_rest(s: &mut AppState, _tx: &mut Tx) -> bool {
+    let visible = s.visible_tile_mask();
+    s.catalog.prune_unshown_tiles(visible);
+    false
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         if ev.key == Key::Escape && !s.search.text.is_empty() {
@@ -322,7 +394,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
-        Key::Home => { tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0); true }
+        Key::Home => { s.scroll_y.set(0.0); tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0); true }
         Key::Escape if s.selected_id.is_some() => { s.selected_id = None; true }
         Key::Escape if !s.search.text.is_empty() || s.tag_filter.is_some() => { s.clear_filters(tx); true }
         Key::Text(ch) if ch == "1" => { s.set_mode(LayoutMode::Masonry, tx); true }
@@ -380,7 +452,7 @@ fn header_bar(s: &AppState, p: Palette) -> El {
     let top_btn = row().key("jump-top").h(32.0).px(12.0).center().radius(8.0)
         .fill(p.pill_bg).border(1.0, p.card_border).hover(oklcha(1.0, 0.0, 0.0, 0.06))
         .cursor(Cursor::Pointer)
-        .on_press(|_: &mut AppState, tx: &mut Tx| tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0))
+        .on_press(|s: &mut AppState, tx: &mut Tx| { s.scroll_y.set(0.0); tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0); })
         .child(text("Top").font(TextStyle::new(12.0, 500.0)).color(p.text));
 
     row().key("header").w_full().h(HEADER_H).px(SHELF_PAD).gap(14.0).items_center().justify_between()
@@ -417,7 +489,9 @@ fn tag_chip(key: &'static str, label: &'static str, tag: Option<u8>, active: boo
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Palette::dark();
-    let avail_w = (cx.window_size().0 - SHELF_PAD * 2.0).max(320.0);
+    let win = cx.window_size();
+    s.viewport_size.set(win);
+    let avail_w = (win.0 - SHELF_PAD * 2.0).max(320.0);
     let (uniform_cols, uniform_col_w) = shelf_columns(avail_w);
     let active_cols = match s.mode {
         LayoutMode::Masonry => {
@@ -464,6 +538,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 (uniform_col_w, UNIFORM_CARD_H),
                 |s: &AppState, i| Cow::Borrowed(s.catalog.uniform_key(s.visible[i])),
                 move |s: &AppState, i| {
+                    if i % uniform_cols == 0 {
+                        let row_y = SHELF_PAD + (i / uniform_cols) as f32 * (UNIFORM_CARD_H + CARD_GAP);
+                        s.note_mounted_band(row_y, UNIFORM_CARD_H);
+                    }
                     let item = &s.catalog.items[s.visible[i]];
                     let id = item.id;
                     let pixels = s.catalog.tile(item.tile_index);
@@ -492,6 +570,7 @@ fn build_masonry_strip(s: &AppState, strip_idx: usize, p: Palette) -> El {
     let Some(strip) = plan.strips.get(strip_idx).copied() else {
         return el().w_full().h(STRIP_H);
     };
+    s.note_mounted_band(SHELF_PAD + strip.y, strip.h);
     let cards: Vec<El> = plan.cards[strip.start..strip.end]
         .iter()
         .map(|placed| {
@@ -527,7 +606,7 @@ fn main() {
         ],
         ..AppSpec::without_init("Shelf Bench", (WINDOW_W, WINDOW_H), view)
     };
-    let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
+    let mut app = App::new(spec).color_scheme(ColorScheme::Dark).on_rest(on_rest);
     app = if cfg.probe.is_benchmark() {
         app.cpu_first(CpuFirst::Off).args(Vec::new())
     } else {

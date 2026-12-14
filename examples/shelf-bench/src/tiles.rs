@@ -10,6 +10,13 @@ pub const ITEM_COUNT: usize = 7_300;
 
 /// Number of distinct procedural RGBA artwork tiles shared across the catalog.
 pub const TILE_POOL_SIZE: usize = 128;
+const _: () = assert!(TILE_POOL_SIZE <= u128::BITS as usize);
+
+/// Bitmask entry for tile `index` in `Catalog::prune_unshown_tiles`.
+#[inline]
+pub const fn tile_mask_bit(index: usize) -> u128 {
+    if index < TILE_POOL_SIZE { 1u128 << index } else { 0 }
+}
 
 /// Category tags assigned deterministically across the 7,300 catalog items.
 pub const TAGS: [&str; 8] = [
@@ -268,6 +275,19 @@ impl Catalog {
         for index in 0..self.tiles.len() {
             let _ = self.tile(index);
         }
+    }
+
+    /// Drops cached offscreen/unshown tile handles absent from `visible_mask` via
+    /// `OnceCell::take`, keeping explicitly visible tiles warm even when their CPU RGBA bytes
+    /// remain resident (such as during upload handover or CPU rendering).
+    pub fn prune_unshown_tiles(&mut self, visible_mask: u128) -> usize {
+        let mut pruned = 0usize;
+        for (index, cell) in self.tiles.iter_mut().enumerate() {
+            if (visible_mask & tile_mask_bit(index)) == 0 && cell.take().is_some() {
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     /// Returns the pre-computed `"u-{id}"` row key for uniform grid items with zero allocation.
@@ -586,5 +606,24 @@ mod tests {
         assert!(arch.iter().all(|&i| catalog.items[i].tag_index == 0));
         let single = catalog.filter_indices("#0001", None);
         assert_eq!(single, vec![0]);
+    }
+
+    #[test]
+    fn prune_unshown_tiles_keeps_explicitly_visible_tiles_even_with_cpu_bytes_and_drops_offscreen() {
+        let mut catalog = Catalog::build();
+        let visible_uploaded_sig = catalog.tile(0).signature();
+        let visible_cpu_sig = catalog.tile(1).signature();
+        let offscreen_sig = catalog.tile(2).signature();
+        assert_eq!(catalog.materialized_tile_count(), 3);
+
+        // Tile 1 still holds CPU RGBA bytes (e.g. CPU renderer or upload handover) yet stays warm
+        // because it is explicitly in `visible_mask`; only offscreen tile 2 is cleared.
+        assert!(catalog.tile(1).with_rgba(|_, _, _| ()).is_some());
+        let visible_mask = tile_mask_bit(0) | tile_mask_bit(1);
+        assert_eq!(catalog.prune_unshown_tiles(visible_mask), 1);
+        assert_eq!(catalog.materialized_tile_count(), 2);
+        assert_eq!(catalog.tile(0).signature(), visible_uploaded_sig);
+        assert_eq!(catalog.tile(1).signature(), visible_cpu_sig);
+        assert_ne!(catalog.tile(2).signature(), offscreen_sig);
     }
 }

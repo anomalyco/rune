@@ -312,12 +312,12 @@ impl Renderer {
             (d.policy, d.retained.is_suppressed_unfocused())
         };
         let gate_cap = policy.exceeds_cap_for(size, format);
-        let synthetic_empty = kind == ArmKind::SyntheticEmpty && policy == RetainedDamagePolicy::AppleTbdr;
-        let gate_pixels = (!scroll_blit && !synthetic_empty && !gate_cap && policy.gates_small_area_for(size, format))
+        let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let gate_skip = gate_cap
             || (!scroll_blit && suppressed_unfocused)
-            || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
+            || (kind != ArmKind::SyntheticEmpty
+                && gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
             self.arm_damage_target(device, queue, rects, target, gate_pixels, kind);
             return;
@@ -688,10 +688,12 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .policy;
         let arm_kind = if synthetic_present { ArmKind::SyntheticEmpty } else { ArmKind::Normal };
-        let gate_pixels = (!(synthetic_present && policy == RetainedDamagePolicy::AppleTbdr)
-            && policy.gates_small_area_for(size, format))
+        let gate_pixels = policy
+            .gates_small_area_for(size, format)
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
-        if gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+        if !synthetic_present
+            && gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px))
+        {
             #[cfg(not(target_arch = "wasm32"))]
             if geom_changed {
                 lock(&self.damage).loop_units.recycle();
