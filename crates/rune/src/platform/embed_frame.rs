@@ -253,7 +253,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {
         match reason {
             ReacquireReason::Reblend => self.surface.reblend(),
-            #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,

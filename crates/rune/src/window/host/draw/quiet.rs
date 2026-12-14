@@ -339,6 +339,15 @@ impl WindowFrame<'_> {
                     .paint
                     .set_windows_acrylic_materials(l.native.materials.native());
             }
+            #[cfg(target_os = "windows")]
+            {
+                let suppress = crate::window::win32::under_alpha::should_suppress_under_punch(
+                    l.native.mode.handover().is_some(),
+                    l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    l.native.under_alpha.is_refused(),
+                );
+                self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
+            }
             if self.host.frame_reports.wanted() {
                 self.host.frame_reports.set_refresh(display_hz(l));
             }

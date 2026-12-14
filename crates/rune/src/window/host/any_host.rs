@@ -141,11 +141,16 @@ impl AnyHost for Host {
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
         #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_opaque = None;
+        #[cfg(target_os = "windows")]
+        let under_opaque = win.and_then(|w| w.native.under_alpha.opaque_deadline());
+        #[cfg(not(target_os = "windows"))]
+        let under_opaque = None;
         runtime.into_iter()
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
             .chain(video_opaque)
+            .chain(under_opaque)
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))

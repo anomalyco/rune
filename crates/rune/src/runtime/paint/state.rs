@@ -37,6 +37,10 @@ pub(crate) struct PaintState {
     /// so Acrylic supplies the theme-aware system tint).
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     pub(super) windows_acrylic_materials: bool,
+    /// Suppresses `BlendMode::DstOut` hole punches for `NativeViewPlacement::Under` draws while
+    /// still recording them in `native_views` (CPU-boot / pre-alpha-rebind frames on Windows,
+    /// and isolated drag-preview passes). Defaults to `false`.
+    pub(super) suppress_under_punch: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
     /// Wall milliseconds spent opening or decoding virtual-clock media during the current frame.
@@ -231,6 +235,7 @@ impl PaintState {
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
+            suppress_under_punch: false,
             videos_active: false,
             video_decode_ms: 0.0,
             shader_clocks_active: false,
@@ -499,6 +504,17 @@ impl PaintState {
     #[inline]
     pub(crate) fn set_windows_acrylic_materials(&mut self, on: bool) {
         self.windows_acrylic_materials = on;
+    }
+
+    #[inline]
+    pub(crate) fn suppress_under_punch(&self) -> bool {
+        self.suppress_under_punch
+    }
+
+    #[cfg(any(test, target_os = "windows"))]
+    #[inline]
+    pub(crate) fn set_suppress_under_punch(&mut self, suppress: bool) {
+        self.suppress_under_punch = suppress;
     }
 
     #[inline]

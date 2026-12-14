@@ -384,6 +384,14 @@ impl VideoLayers {
         self.opaque = Opaque::Idle;
     }
 
+    /// Whether any video clip currently requires or is actively transitioning onto a premultiplied
+    /// DirectComposition layer (used by `WinUnderAlpha` to avoid downgrading alpha underneath an
+    /// active video layer).
+    pub(in crate::window) fn wants_premultiplied(&self) -> bool {
+        self.pending_alpha == Some(true)
+            || self.entries.iter().any(|e| !matches!(e.phase, Phase::Drawn))
+    }
+
     /// Keeps the swap chain premultiplied (`hold`).
     pub(in crate::window) fn hold_premultiplied(&mut self, on: bool) {
         self.hold = on;

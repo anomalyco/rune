@@ -266,12 +266,17 @@ pub(in crate::window::host) fn submit_and_present_window(
     {
         let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
-        let nv_empty = nv_draws.is_empty();
+        let nv_empty = nv_draws.is_empty() && !l.native.native_views.has_active_under_visuals();
         if native_views_need_sync(nv_key, nv_empty)
             && let Some(hwnd) = crate::platform::win32::hwnd(&l.window)
         {
-            l.native.native_views.sync(hwnd, nv_draws);
-            record_native_views_synced(nv_key, nv_empty);
+            let native = &mut l.native;
+            native
+                .native_views
+                .sync_with_handover(hwnd, nv_draws, native.mode.handover());
+            let empty_after =
+                nv_draws.is_empty() && !native.native_views.has_active_under_visuals();
+            record_native_views_synced(nv_key, empty_after);
         }
     }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

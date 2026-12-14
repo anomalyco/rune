@@ -25,10 +25,14 @@ mod plan_tests;
 #[cfg(target_os = "windows")]
 mod backend;
 #[cfg(target_os = "windows")]
+mod dcomp;
+#[cfg(target_os = "windows")]
 mod focus;
 #[cfg(target_os = "windows")]
 mod wndproc;
 
+#[cfg(all(test, target_os = "windows"))]
+mod dcomp_tests;
 #[cfg(all(test, target_os = "windows"))]
 mod tests;
 
@@ -49,10 +53,14 @@ mod host {
         SWP_SHOWWINDOW, SetWindowPos,
     };
 
+    use crate::platform::win32::dcomp_handover::Handover;
     use crate::platform::win32::is_live_hwnd;
 
     use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
-    use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices};
+    use super::super::{
+        NativeViewDraw, NativeViewId, NativeViewInner, NativeViewPlacement, dedup_last_indices,
+    };
+    use super::dcomp::UnderVisualHost;
     use super::focus::{FocusHook, ParentHook, WinDispatch};
     use super::plan::{
         PhysicalRect, SlotDiff, WinAppliedState, shown_matches_win_draws, z_order_matches,
@@ -88,6 +96,7 @@ mod host {
         parent: Option<HWND>,
         tracked: Vec<Tracked>,
         shown: Vec<WinAppliedState>,
+        under: UnderVisualHost,
         inbox: Rc<FocusInbox>,
         dispatch: Rc<WinDispatch>,
         parent_hook: Option<ParentHook>,
@@ -102,6 +111,7 @@ mod host {
                 parent: None,
                 tracked: Vec::new(),
                 shown: Vec::new(),
+                under: UnderVisualHost::default(),
                 inbox,
                 dispatch,
                 parent_hook: None,
@@ -160,14 +170,28 @@ mod host {
             self.dispatch.set_slots(slots);
         }
 
+        /// Whether any DirectComposition `Under` visual is currently attached beneath the UI.
+        #[inline]
+        pub(crate) fn has_active_under_visuals(&self) -> bool {
+            self.under.has_active()
+        }
+
+        /// Detaches and releases all DirectComposition `Under` visuals before `handover` is
+        /// replaced or torn down.
+        pub(crate) fn clear_under_visuals(&mut self, handover: Option<&Handover>) {
+            self.under.clear(handover);
+        }
+
         fn needs_reparent_or_prune(&self, parent: HWND, draws: &[NativeViewDraw]) -> bool {
             if self.tracked.iter().any(|t| t.weak.strong_count() == 0) {
                 return true;
             }
-            draws.iter().any(|d| {
-                d.upgrade_inner().is_some_and(|inner| {
-                    inner.backend.is_backed() && !inner.backend.is_in_parent(parent)
-                })
+            dedup_last_indices(draws).into_iter().any(|idx| {
+                let d = &draws[idx];
+                d.placement == NativeViewPlacement::Above
+                    && d.upgrade_inner().is_some_and(|inner| {
+                        inner.backend.is_backed() && !inner.backend.is_in_parent(parent)
+                    })
             })
         }
 
@@ -184,18 +208,37 @@ mod host {
             })
         }
 
-        /// Synchronizes hosted Win32 child `HWND`s inside `parent` to match `draws` in physical
-        /// pixels, batching clip placement, show, and Z-order updates via `DeferWindowPos`.
+        /// Synchronizes hosted Win32 child `HWND`s inside `parent` without a DirectComposition
+        /// handover (CPU-boot frames, plain HWND swap chains, and tests).
         pub(crate) fn sync(&mut self, parent: HWND, draws: &[NativeViewDraw]) {
+            self.sync_with_handover(parent, draws, None);
+        }
+
+        /// Synchronizes both DirectComposition `Under` visuals (when `handover` is present) and
+        /// hosted Win32 child `HWND`s (`Above`) inside `parent` to match `draws` in physical
+        /// pixels, batching clip placement, show, and Z-order updates via `DeferWindowPos`.
+        pub(crate) fn sync_with_handover(
+            &mut self,
+            parent: HWND,
+            draws: &[NativeViewDraw],
+            handover: Option<&Handover>,
+        ) {
             if !is_live_hwnd(parent) {
+                self.under.clear(handover);
                 self.detach_all();
                 return;
             }
             if self.parent.is_some_and(|p| p != parent) {
+                self.under.clear(handover);
                 self.detach_all();
             }
+            self.under.sync(draws, handover);
             self.tracked.retain(|t| t.weak.strong_count() > 0);
-            if draws.is_empty() && self.shown.is_empty() {
+            let winners = dedup_last_indices(draws);
+            let has_above = winners
+                .iter()
+                .any(|&idx| draws[idx].placement == NativeViewPlacement::Above);
+            if !has_above && self.shown.is_empty() {
                 return;
             }
             if self.parent == Some(parent)
@@ -207,7 +250,7 @@ mod host {
             }
 
             let mut needs_reclaim = false;
-            if draws.is_empty() {
+            if !has_above {
                 for entry in &mut self.tracked {
                     if entry.applied.take().is_some()
                         && let Some(inner) = entry.weak.upgrade()
@@ -225,7 +268,6 @@ mod host {
             }
 
             self.ensure_hooks(parent);
-            let winners = dedup_last_indices(draws);
             let mut next_shown = Vec::with_capacity(winners.len());
             let mut placements = Vec::with_capacity(winners.len());
             let mut post_clip_regions = Vec::new();
@@ -356,6 +398,7 @@ mod host {
         /// Detaches every tracked clip wrapper back to its hidden parking window (without
         /// destroying live [`NativeView`](super::super::NativeView) slots) and removes Win32 hooks.
         pub(crate) fn detach_all(&mut self) {
+            self.under.clear(None);
             self.focus_hook = None;
             self.parent_hook = None;
             if let Some(parent) = self.parent.take() {

@@ -527,7 +527,11 @@ impl state::PaintState {
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
         let acrylic = 0;
-        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic | ((self.native_dot_cycles as u8) << 3)
+        (self.native_materials as u8)
+            | ((self.wayland_blur_materials as u8) << 1)
+            | acrylic
+            | ((self.native_dot_cycles as u8) << 3)
+            | ((self.suppress_under_punch as u8) << 4)
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.

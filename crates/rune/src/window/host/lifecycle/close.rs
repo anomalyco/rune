@@ -103,6 +103,11 @@ impl Host {
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
                 self.app.rt_mut().set_has_native_menubar(false);
@@ -213,6 +218,11 @@ impl Host {
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 w.native.native_views.detach_all();
             }
             self.native_handle.clear_concealed_on_hide(false);
