@@ -386,11 +386,8 @@ impl Host {
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         #[cfg(x11)]
-        crate::platform::x11::drag_source::pump();
-        if self.poll_gpu_loss() {
-            self.drain_terminal(event_loop, wake);
-            return;
-        }
+        crate::drag_out::pump_x11();
+        if self.poll_gpu_loss() { self.drain_terminal(event_loop, wake); return; }
         if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {
             self.run_immediate_dispatch(event_loop);
             if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() { return; }
@@ -405,6 +402,8 @@ impl Host {
         let captured = self.frame_capture.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut()) | self.app.rt_mut().take_share_answers();
         let producer_only = !(clipboard || captured || answered);
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        if self.menus.needs_window_attach() && let Some(w) = &self.win { self.menus.attach_window(&w.window, self.wake.clone()); }
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
         let poll_only = requests.poll_only();
         let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
@@ -631,8 +630,8 @@ impl Host {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
-                self.app.share_cancel();
-                self.app.user_presence_cancel();
+                if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+                if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
                 return;
             }
             if self.gpu_loss_failed() {
@@ -664,7 +663,7 @@ impl Host {
                 if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
-                if self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
+                if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
             } else {
                 self.refuse_offscreen_in_shell();
             }

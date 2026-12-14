@@ -257,10 +257,21 @@ pub(crate) fn register_edit() {
     register_edit_cold();
 }
 
+fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    rune_edit::TextEdit::from_html(html)
+        .pills()
+        .map(|(r, id)| (r, id.to_owned()))
+        .collect()
+}
+
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
     register_selection();
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
+    crate::drag_out::register_drag_out();
+    rune_transfer::clipboard::register_html_pill_extractor(extract_html_pills_impl);
     EDIT_HOOK.register(EditHooks {
         with_focused_state_dyn: RuntimeCore::with_focused_state_dyn_impl,
         copy_or_cut_focused: RuntimeCore::copy_or_cut_focused_impl,

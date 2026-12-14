@@ -397,7 +397,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
-        crate::platform::x11::drag_source::shutdown();
+        crate::drag_out::shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
