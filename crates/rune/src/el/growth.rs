@@ -43,6 +43,15 @@ impl El {
         self.flags.set(ElFlags::STREAMING, on);
         self
     }
+    /// Follow the cadence of wrapped text on a [streaming](Self::streaming) growth row.
+    /// Slow lines get a shallower feather. Closely spaced lines share one continuous
+    /// climb. `clearance` is empty space the caller reserves below the row, in points:
+    /// only the feather can extend into it, never layout or hit targets. Use zero
+    /// when the next row has no gap. Keep this on the row while the last line lands.
+    pub fn adaptive_stream(mut self, clearance: f32) -> Self {
+        self.vis.cold_mut().adaptive_stream = Some(clearance.max(0.0));
+        self
+    }
     /// A growth-stack row whose content arrives complete, like a sent message: its height
     /// changes glide on the growth spring alone, without the speed limits that pace streaming
     /// text, so a large insert and the pinned viewport following it move in one quick glide.
