@@ -26,7 +26,6 @@ const ALL_COMPRESSION: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
 const BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::PIPELINE_CACHE)
     .union(wgpu::Features::CLEAR_TEXTURE)
     .union(wgpu::Features::EXTERNAL_TEXTURE);
 
@@ -124,6 +123,7 @@ fn desc_2d(
 #[test]
 fn metal_features_constant_includes_baseline_float_f16_and_compression_features() {
     assert!(METAL_FEATURES.contains(BASELINE));
+    assert!(METAL_FEATURES.contains(wgpu::Features::PIPELINE_CACHE));
     assert!(METAL_FEATURES.contains(wgpu::Features::EXTERNAL_TEXTURE));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
@@ -201,15 +201,15 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
     assert_eq!(metal_features(m1), expected);
 
     // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering`,
-    // `supportsBCTextureCompression`, or `architecture`; `Mac2` guarantees float/BC and
-    // absent `architecture` falls back to `PIPELINE_CACHE` enabled.
+    // `supportsBCTextureCompression`, or `architecture`; `Mac2` guarantees float/BC while
+    // unknown `binary_archive` (`None`) fails closed so `PIPELINE_CACHE` stays off.
     let capture_proxy = MetalCapabilities {
         float32_filtering: None,
         bc_texture_compression: None,
         binary_archive: None,
         ..m1
     };
-    assert_eq!(metal_features(capture_proxy), expected);
+    assert_eq!(metal_features(capture_proxy), expected - wgpu::Features::PIPELINE_CACHE);
 }
 
 #[test]
@@ -358,6 +358,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
     };
     let intel_features = metal_features(intel_mac2);
     assert!(intel_features.contains(ALL_THREE | F::INDIRECT_FIRST_INSTANCE));
+    assert!(!intel_features.contains(F::PIPELINE_CACHE));
     assert!(!intel_features.contains(F::MULTI_DRAW_INDIRECT_COUNT));
     assert!(intel_features.contains(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
     assert!(!intel_features.intersects(
