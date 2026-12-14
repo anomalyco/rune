@@ -530,3 +530,139 @@ fn scroll_hint_continuity_and_coalesced_dirty_image_pages_preserve_scroll_blit()
     dmg.reset();
     assert_eq!(dmg.scroll_continuity.peek(1, size), None);
 }
+
+#[test]
+fn dirty_image_inside_pointwise_mask_and_fade_layers_stays_partial_and_rejects_cache_or_blur() {
+    use bytemuck::Zeroable;
+    use crate::pixels::DirtyAtlasRect;
+    use crate::render::{
+        Instance, KIND_IMAGE, KIND_RECT, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM,
+        LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SHADER_PARAM, LayerSpec, NO_CLIP,
+    };
+    use super::InlinePlan;
+
+    let size = (1280u32, 800u32);
+    let clear = [0.05, 0.06, 0.08, 1.0];
+    let atlas = GlyphAtlas::default();
+    let layer_clip = [100.0, 120.0, 300.0, 260.0];
+    let dirty = [DirtyAtlasRect { page: 0, rect: [0, 0, 128, 128], slot: [0, 0, 128, 128] }];
+
+    let build = |layer: Instance| -> Vec<Instance> {
+        vec![
+            Instance {
+                rect: [0.0, 0.0, 1280.0, 800.0],
+                fill: clear,
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            layer,
+            // Image intentionally extends outside `layer_clip` (`x = 80..360, y = 100..300`) so we
+            // assert that localized damage is clipped to the enclosing layer clip (`[99, 119, 301, 261]`).
+            Instance {
+                rect: [80.0, 100.0, 280.0, 200.0],
+                fill: [0.0, 0.0, 0.0, 1.0],
+                params: [0.0, KIND_IMAGE, 1.0, 1.0],
+                uv: [0.0, 0.0, 128.0, 128.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::end_layer(),
+        ]
+    };
+
+    // 1. Pointwise non-cached `LAYER_MASK_PARAM` (rounded/linear mask) and `LAYER_FADE_STOPS_PARAM`
+    //    (scroll-edge fade) layers localize `DirtyAtlasRect` to `InlinePlan::Part` clipped to the
+    //    enclosing layer clip, and leave the following unchanged frame on `InlinePlan::Part` (no
+    //    whole-frame `"image"` -> `"kept behind"` cascade).
+    for (label, param3) in [
+        ("LAYER_MASK_PARAM", LAYER_MASK_PARAM),
+        ("LAYER_FADE_STOPS_PARAM", LAYER_FADE_STOPS_PARAM),
+    ] {
+        let mut layer = Instance::begin_layer(
+            [80.0, 100.0, 280.0, 200.0],
+            layer_clip,
+            LayerSpec { clip_radius: 12.0, ..LayerSpec::default() },
+        );
+        layer.params[3] = param3;
+        let frame = build(layer);
+
+        let mut dmg = Damage::default();
+        let baseline = dmg.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            None, &frame, size, clear, 1, atlas, [0.0; 2], true, false, &[], &[], 0, true,
+        );
+        assert_eq!(baseline.plan, InlinePlan::All("no previous frame"));
+
+        let dirty_plan = dmg.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            Some(&frame), &frame, size, clear, 1, atlas, [0.0; 2], true, false, &dirty, &[], 0, true,
+        );
+        assert_eq!(
+            dirty_plan.first_dirty_image,
+            Some(2),
+            "{label}: visible dirty image must record first_dirty_image"
+        );
+        assert_eq!(
+            dirty_plan.plan,
+            InlinePlan::Part {
+                draw: super::RectList::single([99, 119, 202, 142]),
+                present: super::RectList::single([99, 119, 301, 261]),
+            },
+            "{label}: dirty image must stay InlinePlan::Part clipped to layer_clip",
+        );
+
+        let next_plan = dmg.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            Some(&frame), &frame, size, clear, 1, atlas, [0.0; 2], true, false, &[], &[], 0, true,
+        );
+        assert_eq!(
+            next_plan.plan,
+            InlinePlan::Part {
+                draw: super::RectList::single([0, 0, 1, 1]),
+                present: super::RectList::single([0, 0, 1, 1]),
+            },
+            "{label}: follow-up unchanged frame must remain partial without whole-redraw recovery",
+        );
+    }
+
+    // 2. Non-pointwise / cached layers (`El::cache`, blur, shader, motion blur, drop shadow,
+    //    turned) must still fail closed to `InlinePlan::All("image")`.
+    let make_param_layer = |p3: f32| {
+        let mut l = Instance::begin_layer([80.0, 100.0, 280.0, 200.0], layer_clip, LayerSpec::default());
+        l.params[3] = p3;
+        l
+    };
+    let rejected: [(&str, Instance); 6] = [
+        ("El::cache (params[3] == 1.0)", make_param_layer(1.0)),
+        (
+            "blur (params[2] > 0.0)",
+            Instance::begin_layer(
+                [80.0, 100.0, 280.0, 200.0],
+                layer_clip,
+                LayerSpec { blur: 4.0, ..LayerSpec::default() },
+            ),
+        ),
+        ("LAYER_SHADER_PARAM", make_param_layer(LAYER_SHADER_PARAM)),
+        ("LAYER_MOTION_BLUR_PARAM", make_param_layer(LAYER_MOTION_BLUR_PARAM)),
+        ("LAYER_DROP_SHADOW_PARAM", make_param_layer(LAYER_DROP_SHADOW_PARAM)),
+        (
+            "turned layer",
+            Instance::begin_layer([80.0, 100.0, 280.0, 200.0], layer_clip, LayerSpec::default())
+                .turned(0.25, [220.0, 200.0]),
+        ),
+    ];
+    for (label, layer) in rejected {
+        let frame = build(layer);
+        let mut dmg = Damage::default();
+        let _ = dmg.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            None, &frame, size, clear, 1, atlas, [0.0; 2], true, false, &[], &[], 0, true,
+        );
+        let planned = dmg.plan_with_images_surfaces_and_whole_prefix_scroll_inline(
+            Some(&frame), &frame, size, clear, 1, atlas, [0.0; 2], true, false, &dirty, &[], 0, true,
+        );
+        assert_eq!(
+            planned.plan,
+            InlinePlan::All("image"),
+            "{label}: dirty image must fail closed to InlinePlan::All(\"image\")",
+        );
+        assert_eq!(planned.first_dirty_image, None);
+    }
+}
