@@ -192,11 +192,11 @@ class WebBuildSnippetsTests(unittest.TestCase):
                 "memShared",
                 b"\x02\x03" + enc_u32(1) + enc_u32(16),
             ),
-            # 0x02 memory: custom page size (flags=0x09: has_max + has_page_size)
+            # 0x02 memory: custom page size (flags=0x09: has_max + has_page_size, page_size_log2=0)
             enc_import(
                 f"./snippets/{old_dir}/src/page.js",
                 "memPage",
-                b"\x02\x09" + enc_u32(1) + enc_u32(8) + enc_u32(1),
+                b"\x02\x09" + enc_u32(1) + enc_u32(8) + enc_u32(0),
             ),
             # 0x03 global: snippets/ without ./ prefix, i32 immutable
             enc_import(f"snippets/{old_dir}/src/glob.js", "g0", b"\x03\x7f\x00"),
@@ -460,7 +460,32 @@ class WebBuildSnippetsTests(unittest.TestCase):
             (
                 "invalid_limits_flags",
                 HEADER + enc_import_section([enc_import("env", "mem", b"\x02\x10\x01")]),
-                "unsupported wasm limits flags",
+                "unsupported wasm memory limits flags",
+            ),
+            (
+                "table_custom_page_size_flag",
+                HEADER + enc_import_section([enc_import("env", "tbl", b"\x01\x70\x08\x01\x00")]),
+                "unsupported wasm table limits flags",
+            ),
+            (
+                "table_shared_flag",
+                HEADER + enc_import_section([enc_import("env", "tbl", b"\x01\x70\x03\x01\x04")]),
+                "unsupported wasm table limits flags",
+            ),
+            (
+                "memory_invalid_page_size_exponent",
+                HEADER + enc_import_section([enc_import("env", "mem", b"\x02\x09\x01\x08\x01")]),
+                "unsupported wasm memory page size exponent",
+            ),
+            (
+                "unknown_section_id_trailing_ff_00",
+                HEADER + enc_import_section([valid_imp]) + b"\xff\x00",
+                "unsupported wasm section id: 255",
+            ),
+            (
+                "unknown_section_id_14",
+                HEADER + enc_import_section([valid_imp]) + b"\x0e\x00",
+                "unsupported wasm section id: 14",
             ),
             (
                 "shared_memory_without_max",
@@ -555,6 +580,87 @@ class WebBuildSnippetsTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "missing snippet file"):
                 mod.content_address_snippets_dir(d5, "app")
+
+    def test_double_quoted_snippet_path_with_apostrophe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bindgen_dir = Path(tmp) / "bindgen"
+            old_dir = "foo-1234567890abcdef"
+            snip_dir = bindgen_dir / "snippets" / old_dir
+            snip_dir.mkdir(parents=True)
+            (snip_dir / "it's.js").write_text("export function ok() { return 7; }\n", encoding="utf-8")
+            expected_dir = f"foo-{mod.hash_tree(snip_dir)}"
+
+            (bindgen_dir / "app.js").write_text(
+                f'import * as i0 from "./snippets/{old_dir}/it\'s.js";\n'
+                "function __wbg_get_imports() {\n"
+                f'  return {{ "./snippets/{old_dir}/it\'s.js": i0 }};\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            (bindgen_dir / "app.d.ts").write_text(
+                f'import "./snippets/{old_dir}/it\'s.js";\n',
+                encoding="utf-8",
+            )
+            wasm = HEADER + enc_section(1, enc_u32(1) + b"\x60\x00\x00") + enc_import_section(
+                [enc_import(f"./snippets/{old_dir}/it's.js", "ok", b"\x00\x00")]
+            )
+            (bindgen_dir / "app_bg.wasm").write_bytes(wasm)
+
+            renames = mod.content_address_snippets_dir(bindgen_dir, "app")
+            self.assertEqual(renames, {old_dir: expected_dir})
+            self.assertTrue((bindgen_dir / "snippets" / expected_dir / "it's.js").is_file())
+
+            js = (bindgen_dir / "app.js").read_text(encoding="utf-8")
+            self.assertIn(f'"./snippets/{expected_dir}/it\'s.js"', js)
+            self.assertNotIn(old_dir, js)
+
+            dts = (bindgen_dir / "app.d.ts").read_text(encoding="utf-8")
+            self.assertIn(f'"./snippets/{expected_dir}/it\'s.js"', dts)
+
+            self.assertEqual(
+                parse_import_modules((bindgen_dir / "app_bg.wasm").read_bytes()),
+                [(f"./snippets/{expected_dir}/it's.js", "ok")],
+            )
+
+    def test_validates_wasm_and_js_when_snippets_dir_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Valid wasm & js with no snippets/ dir succeeds cleanly.
+            d_ok = root / "ok-no-snippets"
+            d_ok.mkdir()
+            (d_ok / "app.js").write_text("export default async function init() {}\n", encoding="utf-8")
+            (d_ok / "app_bg.wasm").write_bytes(HEADER)
+            self.assertEqual(mod.content_address_snippets_dir(d_ok, "app"), {})
+
+            # 2. Missing snippets/ with corrupt _bg.wasm fails loudly.
+            d_corrupt = root / "corrupt-no-snippets"
+            d_corrupt.mkdir()
+            (d_corrupt / "app.js").write_text("export default async function init() {}\n", encoding="utf-8")
+            (d_corrupt / "app_bg.wasm").write_bytes(HEADER + b"\xff\x00")
+            with self.assertRaisesRegex(ValueError, "unsupported wasm section id: 255"):
+                mod.content_address_snippets_dir(d_corrupt, "app")
+
+            # 3. Missing snippets/ with dangling snippet import in _bg.wasm fails loudly.
+            d_wasm_dangling = root / "dangling-wasm-no-snippets"
+            d_wasm_dangling.mkdir()
+            (d_wasm_dangling / "app.js").write_text("export default async function init() {}\n", encoding="utf-8")
+            (d_wasm_dangling / "app_bg.wasm").write_bytes(
+                HEADER + enc_import_section([enc_import("./snippets/ghost-0123456789abcdef/a.js", "f", b"\x00\x00")])
+            )
+            with self.assertRaisesRegex(ValueError, "unresolved wasm snippet import"):
+                mod.content_address_snippets_dir(d_wasm_dangling, "app")
+
+            # 4. Missing snippets/ with dangling snippet import in app.js fails loudly.
+            d_js_dangling = root / "dangling-js-no-snippets"
+            d_js_dangling.mkdir()
+            (d_js_dangling / "app.js").write_text(
+                "import './snippets/ghost-0123456789abcdef/a.js';\n",
+                encoding="utf-8",
+            )
+            (d_js_dangling / "app_bg.wasm").write_bytes(HEADER)
+            with self.assertRaisesRegex(ValueError, "unresolved snippet import"):
+                mod.content_address_snippets_dir(d_js_dangling, "app")
 
     def test_e2e_web_build_sh_patches_before_wasm_opt_and_hashes_patched_wasm(self) -> None:
         bash = find_bash()

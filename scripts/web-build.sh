@@ -791,7 +791,6 @@ PY
 # snippet when JS changes under the same crate hash and keeping wasm import descriptors in sync.
 content_address_snippets() {
     local bindgen_dir=$1 out_name=$2
-    [[ -d "$bindgen_dir/snippets" || -L "$bindgen_dir/snippets" ]] || return 0
     python3 - "$bindgen_dir" "$out_name" <<'PY'
 import hashlib
 import os
@@ -802,7 +801,16 @@ import sys
 
 WASM_MAGIC = b"\x00asm"
 WASM_VERSION = b"\x01\x00\x00\x00"
-SNIPPET_SPEC_RE = re.compile(r"""(['"])((?:\./)?snippets/)([^/'"]+)/([^'"]+)\1""")
+SNIPPET_SPEC_RE = re.compile(
+    r"'((?:\./)?snippets/)([^/'\r\n]+)/([^'\r\n]+)'"
+    r'|"((?:\./)?snippets/)([^/"\r\n]+)/([^"\r\n]+)"'
+)
+
+
+def _unpack_snippet_match(match: re.Match[str]) -> tuple[str, str, str, str]:
+    if match.group(1) is not None:
+        return "'", match.group(1), match.group(2), match.group(3)
+    return '"', match.group(4), match.group(5), match.group(6)
 
 
 def hash_tree(root: pathlib.Path) -> str:
@@ -907,24 +915,28 @@ def skip_val_type(buf: bytes, pos: int, end: int) -> int:
     return skip_ref_type(buf, pos, end)
 
 
-def skip_limits(buf: bytes, pos: int, end: int) -> int:
+def skip_limits(buf: bytes, pos: int, end: int, *, is_memory: bool) -> int:
     if pos >= end:
         raise ValueError("truncated wasm limits")
     flags = buf[pos]
     pos += 1
-    if flags & ~0x0F:
-        raise ValueError(f"unsupported wasm limits flags: 0x{flags:02x}")
+    allowed_mask = 0x0F if is_memory else 0x05
+    if flags & ~allowed_mask:
+        kind_label = "memory" if is_memory else "table"
+        raise ValueError(f"unsupported wasm {kind_label} limits flags: 0x{flags:02x}")
     has_max = bool(flags & 0x01)
     is_shared = bool(flags & 0x02)
-    is_mem64 = bool(flags & 0x04)
+    is_64 = bool(flags & 0x04)
     has_page_size = bool(flags & 0x08)
     if is_shared and not has_max:
         raise ValueError("invalid wasm shared limits without maximum")
-    pos = skip_u64_leb128(buf, pos, end) if is_mem64 else read_u32_leb128(buf, pos, end)[1]
+    pos = skip_u64_leb128(buf, pos, end) if is_64 else read_u32_leb128(buf, pos, end)[1]
     if has_max:
-        pos = skip_u64_leb128(buf, pos, end) if is_mem64 else read_u32_leb128(buf, pos, end)[1]
+        pos = skip_u64_leb128(buf, pos, end) if is_64 else read_u32_leb128(buf, pos, end)[1]
     if has_page_size:
-        _, pos = read_u32_leb128(buf, pos, end)
+        page_size_log2, pos = read_u32_leb128(buf, pos, end)
+        if page_size_log2 not in (0, 16):
+            raise ValueError(f"unsupported wasm memory page size exponent: {page_size_log2}")
     return pos
 
 
@@ -938,9 +950,9 @@ def skip_import_desc(buf: bytes, pos: int, end: int) -> int:
         return pos
     if kind == 0x01:
         pos = skip_ref_type(buf, pos, end)
-        return skip_limits(buf, pos, end)
+        return skip_limits(buf, pos, end, is_memory=False)
     if kind == 0x02:
-        return skip_limits(buf, pos, end)
+        return skip_limits(buf, pos, end, is_memory=True)
     if kind == 0x03:
         pos = skip_val_type(buf, pos, end)
         if pos >= end:
@@ -992,6 +1004,8 @@ def rewrite_wasm_snippet_imports(
     while pos < total:
         section_start = pos
         sid = buf[pos]
+        if sid > 13:
+            raise ValueError(f"unsupported wasm section id: {sid}")
         pos += 1
         section_size, payload_start = read_u32_leb128(buf, pos, total)
         payload_end = payload_start + section_size
@@ -1081,64 +1095,67 @@ def content_address_snippets_dir(bindgen_dir: pathlib.Path, out_name: str) -> di
         raise ValueError(
             f"refusing symlink in wasm-bindgen snippets: {snippets_dir.relative_to(bindgen_dir).as_posix()}"
         )
-    if not snippets_dir.is_dir():
-        return {}
-
-    for dirpath, dirnames, filenames in os.walk(snippets_dir, followlinks=False):
-        for name in sorted(dirnames) + sorted(filenames):
-            p = pathlib.Path(dirpath) / name
-            if p.is_symlink():
-                raise ValueError(
-                    f"refusing symlink in wasm-bindgen snippets: {p.relative_to(bindgen_dir).as_posix()}"
-                )
+    if snippets_dir.exists() and not snippets_dir.is_dir():
+        raise ValueError(
+            f"wasm-bindgen snippets path is not a directory: {snippets_dir.relative_to(bindgen_dir).as_posix()}"
+        )
 
     renames: dict[str, str] = {}
-    staged: list[tuple[pathlib.Path, str, str]] = []
-    entries = sorted(
-        (d for d in snippets_dir.iterdir() if d.is_dir()),
-        key=lambda d: d.name,
-    )
-    stage_idx = 0
-    for d in entries:
-        digest = hash_tree(d)
-        prefix = re.sub(r"-[0-9a-f]{16}$", "", d.name)
-        new_name = f"{prefix}-{digest}"
-        if new_name == d.name:
-            continue
-        while True:
-            stage_path = snippets_dir / f".stage-{stage_idx}"
-            stage_idx += 1
-            if not stage_path.exists() and not stage_path.is_symlink():
-                break
-        d.rename(stage_path)
-        staged.append((stage_path, d.name, new_name))
-        renames[d.name] = new_name
+    valid_dirs: set[str] = set()
 
-    for stage_path, _old_name, new_name in staged:
-        target = snippets_dir / new_name
-        if target.exists():
-            shutil.rmtree(stage_path)
-        else:
-            stage_path.rename(target)
+    if snippets_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(snippets_dir, followlinks=False):
+            for name in sorted(dirnames) + sorted(filenames):
+                p = pathlib.Path(dirpath) / name
+                if p.is_symlink():
+                    raise ValueError(
+                        f"refusing symlink in wasm-bindgen snippets: {p.relative_to(bindgen_dir).as_posix()}"
+                    )
 
-    valid_dirs = {d.name for d in snippets_dir.iterdir() if d.is_dir()}
+        staged: list[tuple[pathlib.Path, str, str]] = []
+        entries = sorted(
+            (d for d in snippets_dir.iterdir() if d.is_dir()),
+            key=lambda d: d.name,
+        )
+        stage_idx = 0
+        for d in entries:
+            digest = hash_tree(d)
+            prefix = re.sub(r"-[0-9a-f]{16}$", "", d.name)
+            new_name = f"{prefix}-{digest}"
+            if new_name == d.name:
+                continue
+            while True:
+                stage_path = snippets_dir / f".stage-{stage_idx}"
+                stage_idx += 1
+                if not stage_path.exists() and not stage_path.is_symlink():
+                    break
+            d.rename(stage_path)
+            staged.append((stage_path, d.name, new_name))
+            renames[d.name] = new_name
+
+        for stage_path, _old_name, new_name in staged:
+            target = snippets_dir / new_name
+            if target.exists():
+                shutil.rmtree(stage_path)
+            else:
+                stage_path.rename(target)
+
+        valid_dirs = {d.name for d in snippets_dir.iterdir() if d.is_dir()}
+
+    def _replace_snippet(match: re.Match[str]) -> str:
+        quote, prefix, folder, rel = _unpack_snippet_match(match)
+        return f"{quote}{prefix}{renames.get(folder, folder)}/{rel}{quote}"
 
     for fname in (f"{out_name}.js", f"{out_name}.d.ts"):
         fpath = bindgen_dir / fname
         if not fpath.is_file():
             continue
         text = fpath.read_text(encoding="utf-8")
-        if renames:
-            updated = SNIPPET_SPEC_RE.sub(
-                lambda m: f"{m.group(1)}{m.group(2)}{renames.get(m.group(3), m.group(3))}/{m.group(4)}{m.group(1)}",
-                text,
-            )
-        else:
-            updated = text
+        updated = SNIPPET_SPEC_RE.sub(_replace_snippet, text) if renames else text
         for m in SNIPPET_SPEC_RE.finditer(updated):
-            folder, rel = m.group(3), m.group(4)
+            _quote, prefix, folder, rel = _unpack_snippet_match(m)
             if folder not in valid_dirs:
-                raise ValueError(f"unresolved snippet import {m.group(2)}{folder}/{rel!r} in {fname}")
+                raise ValueError(f"unresolved snippet import {prefix}{folder}/{rel!r} in {fname}")
             resolve_snippet_file(snippets_dir, folder, rel)
         if updated != text:
             fpath.write_text(updated, encoding="utf-8", newline="\n")
@@ -1151,7 +1168,7 @@ def content_address_snippets_dir(bindgen_dir: pathlib.Path, out_name: str) -> di
         wasm_bytes,
         renames,
         valid_dirs=valid_dirs,
-        snippets_dir=snippets_dir,
+        snippets_dir=snippets_dir if snippets_dir.is_dir() else None,
     )
     if wasm_changed:
         wasm_path.write_bytes(updated_wasm)
