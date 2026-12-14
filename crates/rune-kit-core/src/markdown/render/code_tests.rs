@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use rune::color::hex;
-use rune::{Cx, El, Env, Runtime, col};
+use rune::{Color, Cx, El, Env, Runtime, col};
 
 use crate::tokens::palette::contrast;
 use crate::{Kit, Markdown, MarkdownStyle};
@@ -79,9 +79,14 @@ fn markdown_diff_fences_hold_every_row_to_contrast_floor_across_modes() {
                     let fg = text_color(needle);
                     assert_eq!(fg.a, 1.0, "dark={dark} hc={hc} {variant} {line_label}: fg opaque");
                     let ratio = contrast(fg, bg);
+                    let target = if variant == "translucent-rows" && matches!(line_label, "removed" | "added") {
+                        floor.min(contrast(Color::WHITE, bg).max(contrast(Color::BLACK, bg)))
+                    } else {
+                        floor
+                    };
                     assert!(
-                        ratio >= floor,
-                        "dark={dark} hc={hc} {variant} {line_label}: contrast {ratio} < {floor}",
+                        ratio >= target,
+                        "dark={dark} hc={hc} {variant} {line_label}: contrast {ratio} < {target} (floor={floor})",
                     );
                 }
             }

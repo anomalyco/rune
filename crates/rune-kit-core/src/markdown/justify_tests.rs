@@ -75,14 +75,21 @@ fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
     )
 }
 
+fn strip_isolates(s: &str) -> String {
+    s.chars().filter(|c| !('\u{2066}'..='\u{2069}').contains(c)).collect()
+}
+
 fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f32) -> (Vec<usize>, f32) {
-    let Some(info) = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.text.as_deref() == Some(expected_text))
-    else {
+    let expected_plain = strip_isolates(expected_text);
+    let Some(info) = rt.elements().into_iter().find(|e| {
+        !e.exiting
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t == expected_text || strip_isolates(t) == expected_plain)
+    }) else {
         panic!("missing text element for {expected_text:?}");
     };
+    let actual_text = info.text.as_deref().unwrap_or("");
     let n = (info.rect[3] / line_px).round().max(1.0) as usize;
     let mut starts = Vec::with_capacity(n);
     for k in 0..n {
@@ -90,7 +97,8 @@ fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f
         let Some(at) = rt.text_offset_at(&info.path, info.rect[0], y) else {
             panic!("missing text_offset_at on line {k} of {:?}", info.path);
         };
-        starts.push(at);
+        let at = actual_text.floor_char_boundary(at.min(actual_text.len()));
+        starts.push(strip_isolates(&actual_text[..at]).len());
     }
     (starts, info.rect[3])
 }

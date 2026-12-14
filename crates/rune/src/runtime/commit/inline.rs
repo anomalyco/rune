@@ -118,7 +118,7 @@ fn place_inline_children_inner(
     let x1 = (nodes[parent_idx].local.w - pins[2]).max(x0);
     let y0 = pins[1];
     let y1 = (nodes[parent_idx].local.h - pins[3]).max(y0);
-    let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / scale, flow.flow());
+    let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / scale, flow, 1.0 / scale);
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
 

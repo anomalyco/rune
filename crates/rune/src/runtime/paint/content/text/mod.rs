@@ -142,7 +142,7 @@ impl RuntimeCore {
             let (x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
             let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
             let origin = [
-                text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()),
+                text_x_flow(spec, x0, x1, text_width(flow.full_width() * tk), flow, tk),
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let still_origin = still_r.map(|sr| {
@@ -150,7 +150,7 @@ impl RuntimeCore {
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [
-                    text_x(spec, sx0, sx1, text_width(flow.full_width() * raster), flow.flow()),
+                    text_x_flow(spec, sx0, sx1, text_width(flow.full_width() * raster), flow, raster),
                     text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
                 ]
             });

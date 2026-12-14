@@ -453,7 +453,7 @@ impl RuntimeCore {
             let (x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
             let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
             let origin = [
-                text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()),
+                text_x_flow(spec, x0, x1, text_width(flow.full_width() * tk), flow, tk),
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let (glide, off) = if gliding && cover.is_none() && scale_motion == ScaleMotion::Still {

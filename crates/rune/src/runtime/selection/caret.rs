@@ -376,7 +376,7 @@ impl RuntimeCore {
         let ins = self.tree.tables.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
-        let mut x = text_x(spec, x0, x1, tw, layout.flow());
+        let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
             x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), layout, s, (x1 - x0) * s) / s;

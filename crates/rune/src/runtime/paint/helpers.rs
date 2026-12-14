@@ -129,7 +129,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
     // The text scales with its box, so the caret does too.
-    let mut x = text_x(spec, x0, x1, text_width(layout.full_width() * scale), layout.flow());
+    let mut x = text_x_flow(spec, x0, x1, text_width(layout.full_width() * scale), layout, scale);
     let y = text_y(spec, y0, y1, text_height(spec, layout, s) * scale);
     if input.single_line && (laid.single().is_some() || laid.custom().is_some()) {
         x -= single_line_scroll(scrolls, &n.path, input, content, layout, s, (x1 - x0) / scale.max(1e-4)) * scale;

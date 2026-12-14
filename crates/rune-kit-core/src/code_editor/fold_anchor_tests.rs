@@ -451,12 +451,25 @@ fn code_view_folds_hide_body_keep_source_numbers_align_wrapped_buttons_and_toggl
     // Wrapped header row count drives button y positions.
     let hdr0_rows = nums.split("11").next().unwrap().matches('\n').count();
     assert!(hdr0_rows >= 2);
+    let code_w = find(&rt, "code").unwrap().rect[2];
+    let snap = CodeLayoutSnapshot::build(
+        &src,
+        &rt.state.folds,
+        CodeLayoutOptions {
+            style,
+            first_line: 10,
+            pad_y: PAD_Y,
+            wrap_width: Some(code_w),
+            wrap_anywhere: true,
+            line_starts: None,
+        },
+    );
     let f0 = find(&rt, "fold-0").unwrap();
     let f1 = find(&rt, "fold-1").unwrap();
     let f5 = find(&rt, "fold-5").unwrap();
     assert!((f0.rect[1] - (g_rect[1] + PAD_Y)).abs() < 0.5);
-    assert!((f1.rect[1] - (g_rect[1] + PAD_Y + hdr0_rows as f32 * line_px)).abs() < 0.5);
-    assert!((f5.rect[1] - (g_rect[1] + PAD_Y + (hdr0_rows + 2) as f32 * line_px)).abs() < 0.5);
+    assert!((f1.rect[1] - (g_rect[1] + PAD_Y + snap.visible_lines()[1].y)).abs() < 0.5);
+    assert!((f5.rect[1] - (g_rect[1] + PAD_Y + snap.visible_lines()[3].y)).abs() < 0.5);
     assert_eq!(f0.role, "button");
     assert_eq!(f0.label.as_deref(), Some("Collapse fold at line 10"));
     assert_eq!(f1.label.as_deref(), Some("Expand fold at line 11"));

@@ -556,6 +556,18 @@ impl RuntimeCore {
         let key_platform = self.kbd.key_platform;
         let Some(c @ ('c' | 'a')) = ev.edit_command_on(key_platform) else { return false };
         if crate::edit::held(ev.mods, key_platform) != crate::edit::PRIMARY || self.focused_input().is_some() || (c == 'c' && self.edit.selectable.phase.selection().is_none()) { return false; }
+        if c == 'c' && self.is_host_selection() {
+            if !self.has_nonempty_host_selection() {
+                return false;
+            }
+            let Some((text, html)) = self.copy_host_content(app) else { return false };
+            if let Some(list_path) = self.host_selection_list_path() {
+                let list_path = list_path.to_owned();
+                log_event!(self, "copy {list_path}");
+            }
+            tx.copy_text_or_html(text, html);
+            return true;
+        }
         let holder = self.selection_holder_end();
         if holder.is_none() { self.clear_text_selection(); }
         if c == 'a' { return self.select_all_key(app); }
