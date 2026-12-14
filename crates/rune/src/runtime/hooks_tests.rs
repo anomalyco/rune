@@ -527,8 +527,8 @@ fn edit_constructors_register_edit_and_selection_hooks_and_dispatch_identically(
     let _ = El::text_input_owned(TextEdit::new("owned"), TextStyle::new(14.0, 400.0));
     let secret = SecretInput::new("secret");
     let _ = secret_input(&secret, TextStyle::new(14.0, 400.0));
-    let _ = edit_access(|s: &mut EditState| &mut s.body);
-    let _ = edit_access_opt(|s: &mut EditState| Some(&mut s.body));
+    let _access = edit_access(|s: &mut EditState| &mut s.body);
+    let _access_opt = edit_access_opt(|s: &mut EditState| Some(&mut s.body));
     let _ = el().ime_cursor();
     let _ = App::new(AppSpec::new("ime", (100.0, 60.0), || (), |_, _| el()))
         .on_ime(|_, _, _| false)
