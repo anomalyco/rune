@@ -425,20 +425,23 @@ pub(in crate::clipboard) fn read_image() -> ImageRead {
         }
         read_format_bytes(CF_DIBV5, MAX_DIB_BYTES)
     };
-    let mut unsupported = false;
     if let Some(raw) = dibv5 {
-        if let Some((w, h, rgba)) = unpack_dib(&raw) {
+        let decoded = unpack_dib(&raw)
+            .or_else(|| dib_allows_fallback(&raw).then(|| unpack_legacy_dib(&raw)).flatten());
+        if let Some((w, h, rgba)) = decoded {
             drop(raw);
             if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
-        } else { unsupported = dib_allows_fallback(&raw); }
+        }
     }
-    if let Some(raw) = OpenClipboard::acquire().and_then(|_| read_format_bytes(CF_DIB, MAX_DIB_BYTES))
-        && let Some((w, h, rgba)) = unpack_dib(&raw)
-    {
-        drop(raw);
-        if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+    if let Some(raw) = OpenClipboard::acquire().and_then(|_| read_format_bytes(CF_DIB, MAX_DIB_BYTES)) {
+        let decoded = unpack_dib(&raw)
+            .or_else(|| dib_allows_fallback(&raw).then(|| unpack_legacy_dib(&raw)).flatten());
+        if let Some((w, h, rgba)) = decoded {
+            drop(raw);
+            if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+        }
     }
-    if unsupported && !has_png { ImageRead::Unsupported } else { ImageRead::None }
+    ImageRead::None
 }
 
 /// Reads Windows `CF_HTML` (`HTML Format`) directly so `-1` offsets and
