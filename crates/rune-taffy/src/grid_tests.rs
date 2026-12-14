@@ -896,3 +896,52 @@ fn expand_explicit_axis_fifty_column_repeat_and_mixed_tracks_match_baseline_bit_
         assert_eq!(comp.box_layout(ck2[i]), base.box_layout(bk2[i]), "mixed cell {i}");
     }
 }
+
+#[test]
+fn css_grid_hook_registers_from_setters_and_matches_baseline_with_oof() {
+    let mut grid = CompactStyle::rune_base(FlexDirection::Row);
+    grid.set_width(length(320.0));
+    grid.set_height(length(140.0));
+    grid.set_grid_columns(&[(80.0, 0.0), (0.0, 1.0)]);
+    grid.set_grid_rows(&[(40.0, 0.0), (0.0, 1.0)]);
+    assert!(
+        crate::view::css_grid_hook_registered(),
+        "CSS Grid setters must register CSS_GRID_HOOK"
+    );
+
+    let mut c0 = CompactStyle::rune_base(FlexDirection::Column);
+    c0.set_height(length(40.0));
+    let mut c1 = CompactStyle::rune_base(FlexDirection::Column);
+    c1.set_height(length(40.0));
+    let mut c2 = CompactStyle::rune_base(FlexDirection::Column);
+    c2.set_height(length(60.0));
+    let mut oof = CompactStyle::rune_base(FlexDirection::Row);
+    oof.set_absolute_inset(taffy::geometry::Rect {
+        left: length(10.0),
+        top: length(12.0),
+        right: auto(),
+        bottom: auto(),
+    });
+    oof.set_width(length(50.0));
+    oof.set_height(length(20.0));
+    let kids = [c0, c1, c2, oof];
+
+    let room = Size {
+        width: AvailableSpace::Definite(320.0),
+        height: AvailableSpace::Definite(140.0),
+    };
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+    let (cr, ck) = layout_compact_custom(&mut comp, grid.clone(), &kids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, grid, &kids, room);
+
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..kids.len() {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "hooked grid child {i}");
+    }
+    assert!(
+        comp.last_computed_nodes() > kids.len(),
+        "CSS_GRID_HOOK must propagate computed_nodes back to LayoutStore (got {})",
+        comp.last_computed_nodes()
+    );
+}

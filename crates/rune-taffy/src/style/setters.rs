@@ -141,6 +141,7 @@ macro_rules! compact_setters {
             #[doc = concat!("A grid of these ", $axis, " using full CSS Grid [`TrackSizingFunction`]s (`auto`,\n`min-content`, `max-content`, `fit-content`, `fr`, fixed lengths, or `minmax`). Existing\n", $other, " tracks are preserved (or remain automatic).")]
             #[inline(always)]
             pub fn $tracks(&mut self, tracks: &[TrackSizingFunction]) {
+                crate::register_css_grid_layout();
                 self.modify_cold(|s| {
                     s.display = Display::Grid;
                     s.$field = tracks.iter().copied().map(GridTemplateComponent::Single).collect();
@@ -200,6 +201,7 @@ impl CompactStyle {
 
     #[inline(always)]
     fn modify_grid_preserve_hidden(&mut self, f: impl FnOnce(&mut Style)) {
+        crate::register_css_grid_layout();
         self.modify_cold(|s| {
             if s.display != Display::None {
                 s.display = Display::Grid;

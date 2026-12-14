@@ -90,6 +90,9 @@ pub use decode::{RgbaImage, RgbaPixel};
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
 #[cfg(feature = "png")]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes_srgb;
+#[cfg(feature = "png")]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

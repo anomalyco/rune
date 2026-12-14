@@ -182,6 +182,9 @@ impl CompactStyle {
     }
 
     pub fn from_style(s: Style) -> Self {
+        if s.display == Display::Grid {
+            crate::register_css_grid_layout();
+        }
         let (mut out, tier) = Self::pack_inline(&s);
         out.extra = match tier {
             ColdTier::Inline => None,
@@ -194,6 +197,9 @@ impl CompactStyle {
     /// Packs `s` by reference, avoiding allocating a 552-byte `taffy::Style` unless full cold
     /// fields (such as CSS Grid tracks or exotic layout keywords) require [`ColdStyle::Full`].
     pub fn from_style_ref(s: &Style) -> Self {
+        if s.display == Display::Grid {
+            crate::register_css_grid_layout();
+        }
         let (mut out, tier) = Self::pack_inline(s);
         out.extra = match tier {
             ColdTier::Inline => None,
@@ -206,6 +212,9 @@ impl CompactStyle {
     /// Re-packs an already-boxed `Style`, reusing its `Box<Style>` allocation when
     /// [`ColdStyle::Full`] is still required, or demoting to [`ColdStyle::BoxModel`] / inline.
     pub(super) fn from_boxed_style(b: Box<Style>) -> Self {
+        if b.display == Display::Grid {
+            crate::register_css_grid_layout();
+        }
         let (mut out, tier) = Self::pack_inline(&b);
         out.extra = match tier {
             ColdTier::Inline => None,

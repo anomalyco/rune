@@ -25,7 +25,11 @@ pub use snapshot::{
 };
 #[cfg(test)]
 pub(crate) use snapshot::{BODY_MARK, CSS_MARK};
-pub(crate) use snapshot::{StaticHtmlReadFn, fill_template};
+#[cfg(test)]
+pub(crate) use snapshot::static_html_snapshot_hook_registered;
+pub(crate) use snapshot::{
+    StaticHtmlReadFn, dispatch_static_html_snapshot, fill_template, register_static_html_snapshot,
+};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]

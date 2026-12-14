@@ -349,9 +349,12 @@ fn png_buffer_to_rgba8_depth(
     }
 }
 
-/// Decodes a PNG into straight-alpha sRGB [`RgbaImage`] using only the `png` crate, converting
-/// embedded Display P3 / BT.2020 `cICP` tags and RGB ICC profiles (when `icc` is enabled) to sRGB.
-pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
+type IccConvertRgbaFn = fn(Option<&[u8]>, &mut [u8]);
+
+fn png_rgba8_with_icc(
+    bytes: &[u8],
+    convert_icc: Option<IccConvertRgbaFn>,
+) -> Result<RgbaImage, ImageError> {
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(bytes),
         png::Limits { bytes: crate::MAX_ALLOC as usize },
@@ -386,7 +389,9 @@ pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
     let out_info = reader.next_frame(&mut raw).map_err(|e| ImageError(e.to_string()))?;
     raw.truncate(out_info.buffer_size());
 
-    let icc_profile = reader.info().icc_profile.as_deref().map(<[u8]>::to_vec);
+    let icc_profile = convert_icc
+        .and_then(|_| reader.info().icc_profile.as_deref())
+        .map(<[u8]>::to_vec);
     let cicp = reader
         .info()
         .coding_independent_code_points
@@ -405,15 +410,34 @@ pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
         Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
         Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
         Some(ColorGamut::Srgb) => {}
-        None => icc::convert_rgba_to_srgb(icc_profile.as_deref(), &mut rgba),
+        None => {
+            if let Some(convert) = convert_icc {
+                convert(icc_profile.as_deref(), &mut rgba);
+            }
+        }
     }
     Ok(RgbaImage::new(w, h, rgba))
 }
 
-/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` (used by `rune-text`
-/// for `sbix`/`CBDT` emoji strikes).
+/// Decodes a PNG into straight-alpha sRGB [`RgbaImage`] using only the `png` crate, converting
+/// embedded Display P3 / BT.2020 `cICP` tags and RGB ICC profiles (when `icc` is enabled) to sRGB.
+pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
+    png_rgba8_with_icc(bytes, Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn))
+}
+
+/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` with full embedded
+/// `cICP` and RGB ICC profile conversion to sRGB.
 pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = png_rgba8(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
+/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` converting PNG3
+/// `cICP` Display P3 / BT.2020 tags via pure-Rust math without rooting `moxcms` ICC transforms
+/// (used by `rune-text` for `sbix`/`CBDT` bitmap emoji strikes).
+pub fn png_rgba_bytes_srgb(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = png_rgba8_with_icc(bytes, None).ok()?;
     let (w, h) = img.dimensions();
     Some((w, h, img.into_raw()))
 }

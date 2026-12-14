@@ -852,3 +852,30 @@ fn image_pixels_and_atlas_placed_propagate_color_gamut() {
     assert_eq!(p3_img.to_rgba(), expected);
     assert_eq!(p3_img.pixels().to_rgba(), expected);
 }
+
+#[test]
+fn png_rgba_bytes_srgb_skips_moxcms_preserves_cicp_and_png_rgba_keeps_full_icc() {
+    let adobe_raw = vec![200, 120, 60, 255, 10, 10, 10, 255];
+    let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
+    let expected_srgb = vec![224, 121, 53, 255, 2, 2, 2, 255];
+
+    // Text bitmap strike helper skips moxcms ICC conversion so text-only apps never root moxcms.
+    assert_eq!(
+        png_rgba_bytes_srgb(&adobe_png),
+        Some((2, 1, adobe_raw)),
+        "png_rgba_bytes_srgb must leave non-cICP ICC pixels unconverted"
+    );
+
+    // Pure-Rust PNG3 cICP Display P3 -> sRGB conversion stays active without moxcms (`[200, 120, 60]` -> 42.36 -> 42).
+    let p3_pixel = vec![200, 120, 60, 255];
+    let untagged_png = encode_png_rgba(1, 1, &p3_pixel, None);
+    let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
+    assert_eq!(
+        png_rgba_bytes_srgb(&cicp_p3_png),
+        Some((1, 1, vec![213, 115, 42, 255])),
+    );
+
+    // Public png_rgba_bytes and png_rgba8 keep unconditional full moxcms ICC conversion.
+    assert_eq!(png_rgba_bytes(&adobe_png), Some((2, 1, expected_srgb.clone())));
+    assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), expected_srgb);
+}
