@@ -105,6 +105,7 @@ fn register_user_presence_cold() {
 }
 
 /// Returns whether any user-presence API has registered `USER_PRESENCE_HOOK`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline(always)]
 pub(crate) fn user_presence_registered() -> bool {
     USER_PRESENCE_HOOK.get().is_some()
