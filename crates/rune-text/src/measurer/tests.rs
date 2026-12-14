@@ -871,61 +871,85 @@ fn styled_decorations_custom_preserves_metrics_clamps_max_lines_and_clips_rows()
 fn custom_text_layout_leases_real_vec_capacity_on_layouts_gauge_and_releases_on_drop() {
     use std::rc::Rc;
 
-    let mut lines = Vec::with_capacity(8);
-    for row in 0..3usize {
-        let mut clusters = Vec::with_capacity(16);
-        let mut carets = Vec::with_capacity(17);
-        for col in 0..4usize {
-            let start = row * 5 + col;
-            clusters.push(VisualCluster { bytes: start..start + 1, x: (col as f32 * 8.0)..((col + 1) as f32 * 8.0) });
-            carets.push(CaretStop { byte: start, side: CaretSide::Downstream, x: col as f32 * 8.0 });
-        }
-        carets.push(CaretStop { byte: row * 5 + 4, side: CaretSide::Upstream, x: 32.0 });
-        lines.push(MeasuredLine {
-            bytes: (row * 5)..(row * 5 + 4),
-            end: if row < 2 { LineEnd::HardBreak } else { LineEnd::EndOfText },
-            top: row as f32 * 16.0,
-            height: 16.0,
-            baseline: row as f32 * 16.0 + 12.0,
-            advance: 32.0,
-            full_advance: 32.0,
-            clusters,
-            carets,
-        });
-    }
-    let expected = std::mem::size_of::<CustomTextLayout>()
-        + lines.capacity() * std::mem::size_of::<MeasuredLine>()
-        + lines
-            .iter()
-            .map(|l| {
-                l.clusters.capacity() * std::mem::size_of::<VisualCluster>()
-                    + l.carets.capacity() * std::mem::size_of::<CaretStop>()
-            })
-            .sum::<usize>();
+    static TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.custom_text_layout");
 
-    let custom = Rc::new(CustomTextLayout::new(MeasuredText { lines }, 2.0));
+    let build_measured = || {
+        let mut lines = Vec::with_capacity(8);
+        for row in 0..3usize {
+            let mut clusters = Vec::with_capacity(16);
+            let mut carets = Vec::with_capacity(17);
+            for col in 0..4usize {
+                let start = row * 5 + col;
+                clusters.push(VisualCluster { bytes: start..start + 1, x: (col as f32 * 8.0)..((col + 1) as f32 * 8.0) });
+                carets.push(CaretStop { byte: start, side: CaretSide::Downstream, x: col as f32 * 8.0 });
+            }
+            carets.push(CaretStop { byte: row * 5 + 4, side: CaretSide::Upstream, x: 32.0 });
+            lines.push(MeasuredLine {
+                bytes: (row * 5)..(row * 5 + 4),
+                end: if row < 2 { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                top: row as f32 * 16.0,
+                height: 16.0,
+                baseline: row as f32 * 16.0 + 12.0,
+                advance: 32.0,
+                full_advance: 32.0,
+                clusters,
+                carets,
+            });
+        }
+        let expected = std::mem::size_of::<CustomTextLayout>()
+            + lines.capacity() * std::mem::size_of::<MeasuredLine>()
+            + lines
+                .iter()
+                .map(|l| {
+                    l.clusters.capacity() * std::mem::size_of::<VisualCluster>()
+                        + l.carets.capacity() * std::mem::size_of::<CaretStop>()
+                })
+                .sum::<usize>();
+        (MeasuredText { lines }, expected)
+    };
+
+    // Exact 0 -> expected -> expected (Rc::clone) -> 0 (last Rc drop) lifecycle on an isolated gauge.
+    let (measured_iso, expected) = build_measured();
+    assert!(expected > std::mem::size_of::<CustomTextLayout>());
+    assert_eq!(TEST_GAUGE.get(), 0);
+    let iso = Rc::new(CustomTextLayout::new_with_gauge(measured_iso, 2.0, &TEST_GAUGE));
+    assert!(iso.heap_bytes() > 0);
     assert_eq!(
-        custom.heap_bytes(),
+        iso.heap_bytes(),
         expected,
-        "CustomTextLayout must measure real Vec capacities of lines, clusters, and carets",
+        "CustomTextLayout must measure exact Vec capacities of lines, clusters, and carets",
     );
     if procwatch::gauges_enabled() {
-        assert!(
-            crate::layout::cache::LAYOUTS_GAUGE.get() >= expected as i64,
-            "CustomTextLayout must lease its heap bytes on rune.text.layouts",
-        );
+        assert_eq!(TEST_GAUGE.get(), expected as i64);
+    }
+    let iso_shared = Rc::clone(&iso);
+    assert_eq!(iso_shared.heap_bytes(), expected);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "Rc::clone must not double-count lease");
+    }
+    drop(iso_shared);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "lease stays active while one Rc remains");
+    }
+    drop(iso);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), 0, "dropping final Rc must release exact lease bytes to 0");
     }
 
-    // Cloning the `Rc` shares the single lease; cloning by value leases the compacted clone's real capacity.
-    let shared = Rc::clone(&custom);
-    assert_eq!(shared.heap_bytes(), expected);
+    // Verify `CustomTextLayout::new` routes to `rune.text.layouts` (`LAYOUTS_GAUGE`) and deep
+    // `Clone` leases the compacted clone's real capacity cleanly.
+    let (measured_live, live_expected) = build_measured();
+    let custom = Rc::new(CustomTextLayout::new(measured_live, 2.0));
+    assert!(custom.heap_bytes() > 0);
+    assert_eq!(custom.heap_bytes(), live_expected);
+    if procwatch::gauges_enabled() {
+        assert!(
+            crate::layout::cache::LAYOUTS_GAUGE.get() >= live_expected as i64,
+            "CustomTextLayout::new must lease its heap bytes on rune.text.layouts",
+        );
+    }
     let deep_clone = (*custom).clone();
-    assert!(deep_clone.heap_bytes() > 0 && deep_clone.heap_bytes() <= expected);
+    assert!(deep_clone.heap_bytes() > 0 && deep_clone.heap_bytes() <= live_expected);
     drop(deep_clone);
-    drop(shared);
     drop(custom);
-    assert!(
-        crate::layout::cache::LAYOUTS_GAUGE.get() >= 0,
-        "dropping CustomTextLayout leases must never underflow LAYOUTS_GAUGE",
-    );
 }

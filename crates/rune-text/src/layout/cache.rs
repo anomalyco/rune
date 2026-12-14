@@ -2,9 +2,11 @@
 
 mod maintenance;
 mod pool;
-use pool::{DetachedPool, LayoutPool};
-pub(crate) use pool::{CacheValue, layout_heap_bytes};
+mod tracker;
+use pool::LayoutPool;
+pub(crate) use tracker::{CacheValue, LayoutTracker, layout_heap_bytes};
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune_core::HashMap;
@@ -45,24 +47,32 @@ pub(super) const SHAPES_RETAIN_DEBT: usize = 64;
 pub(crate) struct Cache<T> {
     map: HashMap<u64, Entry<T>>,
     bytes: u64,
+    direct_bytes: u64,
     gauge: procwatch::Lease,
+    tracker: Rc<RefCell<LayoutTracker>>,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
-    detached: Option<Box<DetachedPool>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
+}
+
+impl<T> Cache<T> {
+    pub(crate) fn with_tracker(tracker: Rc<RefCell<LayoutTracker>>) -> Self {
+        Self {
+            hints: None,
+            recycle: None,
+            ghost: None,
+            map: HashMap::default(),
+            bytes: 0,
+            direct_bytes: 0,
+            gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
+            tracker,
+        }
+    }
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
-        Self {
-            hints: None,
-            recycle: None,
-            detached: None,
-            ghost: None,
-            map: HashMap::default(),
-            bytes: 0,
-            gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
-        }
+        Self::with_tracker(LayoutTracker::shared())
     }
 }
 
@@ -205,7 +215,9 @@ impl<T> Cache<T> {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.heap_bytes());
+        self.gauge.set(
+            (self.direct_bytes.min(usize::MAX as u64) as usize).saturating_add(self.map_bytes()),
+        );
     }
 
     #[inline]
@@ -216,7 +228,15 @@ impl<T> Cache<T> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn gauge_bytes(&self) -> usize {
-        self.gauge.bytes()
+        self.gauge
+            .bytes()
+            .saturating_add(self.tracker.borrow().active_gauge_bytes())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn tracked_active_bytes(&self) -> usize {
+        self.tracker.borrow().active_gauge_bytes()
     }
 
     #[inline]
@@ -248,26 +268,26 @@ impl<T> Cache<T> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_bytes(&self) -> usize {
-        self.detached.as_ref().map_or(0, |d| d.bytes())
+        self.tracker.borrow().detached_bytes()
     }
 
     /// Prunes evicted `Weak` layout handles whose last external `Rc` has dropped, releasing their
     /// `LAYOUTS_GAUGE` bytes promptly.
     #[inline]
     pub(crate) fn prune_detached(&mut self) {
-        DetachedPool::prune(&mut self.detached);
+        self.tracker.borrow_mut().prune_detached();
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_count(&self) -> usize {
-        self.detached.as_ref().map_or(0, |d| d.len())
+        self.tracker.borrow().detached_len()
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_gauge_bytes(&self) -> usize {
-        self.detached.as_ref().map_or(0, |d| d.gauge_bytes())
+        self.tracker.borrow().detached_gauge_bytes()
     }
 
     #[inline]

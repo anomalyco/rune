@@ -69,6 +69,20 @@ impl CustomTextLayout {
         Self { measured, scale: s, width, full_width, height, lease }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_gauge(
+        measured: MeasuredText,
+        scale: f32,
+        gauge: &'static procwatch::Gauge,
+    ) -> Self {
+        let s = sanitize_scale(scale);
+        let width = measured.width() * s;
+        let full_width = measured.full_width() * s;
+        let height = measured.height() * s;
+        let lease = gauge.track(measured_heap_bytes(&measured));
+        Self { measured, scale: s, width, full_width, height, lease }
+    }
+
     /// Real Rust-heap bytes accounted to `rune.text.layouts` for this custom layout.
     #[inline]
     pub fn heap_bytes(&self) -> usize {

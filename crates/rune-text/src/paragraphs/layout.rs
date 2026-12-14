@@ -100,7 +100,7 @@ impl TextSystem {
                 return TextLayout::Paragraphs(cached.clone());
             }
             let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
-            e.value = updated.clone();
+            self.paragraphs.replace_value(&key, updated.clone());
             return TextLayout::Paragraphs(updated);
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
