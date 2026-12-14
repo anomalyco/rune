@@ -14,7 +14,7 @@ use super::FileDialogError;
     feature = "native-file-dialog",
     not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
 ))]
-use super::{native, native_files, native_save};
+use super::{native, native_files, native_folders, native_save};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use super::{portal_show_outcome, portal_show_standalone_outcome};
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
@@ -228,6 +228,8 @@ fn show_over(
         let _ = window;
         if multiple && kind == FileDialogKind::Open {
             Box::pin(async move { native_files(options).await.map(DialogAnswer::Many) })
+        } else if multiple && kind == FileDialogKind::Folder {
+            Box::pin(async move { native_folders(options).await.map(DialogAnswer::Many) })
         } else if kind == FileDialogKind::Save {
             Box::pin(async move { native_save(options).await.map(DialogAnswer::Saved) })
         } else {
@@ -261,6 +263,8 @@ fn show_standalone(
     return {
         if multiple && kind == FileDialogKind::Open {
             Box::pin(async move { native_files(options).await.map(DialogAnswer::Many) })
+        } else if multiple && kind == FileDialogKind::Folder {
+            Box::pin(async move { native_folders(options).await.map(DialogAnswer::Many) })
         } else if kind == FileDialogKind::Save {
             Box::pin(async move { native_save(options).await.map(DialogAnswer::Saved) })
         } else {
@@ -463,6 +467,34 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.folder, Some(Ok(Some(PathBuf::from("/abs/dir")))));
 
+        // 4b. `open_folders` stays pending with `multiple: true` and resolves via `paths`.
+        rt.state.many = None;
+        rt.update(|_, tx| {
+            tx.open_folders(FileDialogOptions::default(), |s: &mut State, res, _| {
+                s.many = Some(res.map_err(|e| e.to_string()));
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!presenter.open_core_with(rt.core_mut(), |_, _, _| {
+            native_calls += 1;
+            Box::pin(std::future::pending::<DialogOutcome>())
+        }));
+        assert_eq!(native_calls, 0);
+        let tree = tree_json_core(rt.core(), rt.core().clock);
+        assert_eq!(tree["fileDialog"]["kind"], "folder");
+        assert_eq!(tree["fileDialog"]["multiple"], true);
+        let (res, _) = dispatch_inspect_raw(
+            &mut rt,
+            &mut presenter,
+            r#"{"jsonrpc":"2.0","id":41,"method":"input","params":{"type":"file-dialog","paths":["/abs/dir-a","/abs/dir-b"]}}"#,
+        );
+        assert_eq!(res.expect("resolve open_folders"), 1);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.many,
+            Some(Ok(Some(vec![PathBuf::from("/abs/dir-a"), PathBuf::from("/abs/dir-b")])))
+        );
+
         // 5. `pick_photos` also stays pending (matching headless) rather than immediately Unsupported.
         rt.update(|_, tx| {
             tx.pick_photos(PhotoPickerOptions::default(), |s: &mut State, res, _| {
@@ -508,6 +540,7 @@ mod tests {
         #[derive(Default)]
         struct State {
             single: Option<Result<Option<PathBuf>, String>>,
+            folders: Option<Result<Option<Vec<PathBuf>>, String>>,
             photos: Option<PhotoPickerError>,
         }
         fn view(_: &State, _: &mut Cx<State>) -> El {
@@ -541,6 +574,29 @@ mod tests {
         assert_eq!(seen, vec![(FileDialogKind::Open, false, "Native Open".to_owned())]);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.single, Some(Ok(Some(PathBuf::from("/native/picked.rs")))));
+
+        // 1b. Normal window forwards `open_folders` with `(Folder, true)` and delivers `Many`.
+        rt.update(|_, tx| {
+            let opts = FileDialogOptions { title: "Native Folders".into(), ..Default::default() };
+            tx.open_folders(opts, |s: &mut State, res, _| {
+                s.folders = Some(res.map_err(|e| e.to_string()));
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let answered = presenter.open_core_with(rt.core_mut(), |kind, multiple, opts| {
+            seen.push((kind, multiple, opts.title));
+            Box::pin(std::future::ready(DialogOutcome::Ok(DialogAnswer::Many(Some(vec![
+                PathBuf::from("/native/a"),
+                PathBuf::from("/native/b"),
+            ])))))
+        });
+        assert!(answered);
+        assert_eq!(seen.last(), Some(&(FileDialogKind::Folder, true, "Native Folders".to_owned())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.folders,
+            Some(Ok(Some(vec![PathBuf::from("/native/a"), PathBuf::from("/native/b")])))
+        );
 
         // 2. Normal window still propagates immediate portal errors unchanged.
         rt.state.single = None;

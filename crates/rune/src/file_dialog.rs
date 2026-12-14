@@ -2,8 +2,8 @@
 //! Native futures use rfd and AppKit `NSOpenPanel` on macOS, Win32 `IFileDialog` on Windows,
 //! and the XDG desktop portal's FileChooser over zbus on Linux.
 //!
-//! A handler can also ask with [`Tx::open_file`], [`Tx::open_files`], [`Tx::save_file`] or
-//! [`Tx::open_folder`]: the window shows the dialog once the handler's frame is done, and the
+//! A handler can also ask with [`Tx::open_file`], [`Tx::open_files`], [`Tx::save_file`],
+//! [`Tx::open_folder`] or [`Tx::open_folders`]: the window shows the dialog once the handler's frame is done, and the
 //! answer runs the callback as an action on a later frame. Headless runs keep the dialog open in
 //! `--tree` (`fileDialog`) until a script's `{"type": "file-dialog", "path": …}`,
 //! `{"type": "file-dialog", "paths": […]}` or `{"type": "file-dialog-cancel"}` answers it.
@@ -40,24 +40,26 @@ mod portal_format;
 pub(crate) use portal::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{
-    show as native, show_files as native_files, show_outcome as portal_show_outcome,
-    show_save as native_save, show_standalone_outcome as portal_show_standalone_outcome,
+    show as native, show_files as native_files, show_folders as native_folders,
+    show_outcome as portal_show_outcome, show_save as native_save,
+    show_standalone_outcome as portal_show_standalone_outcome,
 };
 
 #[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), test)))]
 mod macos;
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 use macos::{
-    show as native, show_files as native_files, show_outcome as macos_show_outcome,
-    show_save as native_save, show_standalone_outcome as macos_show_standalone_outcome,
+    show as native, show_files as native_files, show_folders as native_folders,
+    show_outcome as macos_show_outcome, show_save as native_save,
+    show_standalone_outcome as macos_show_standalone_outcome,
 };
 
 #[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(test, target_os = "windows")))]
 mod windows;
 #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
 use windows::{
-    show as native, show_files as native_files, show_outcome as windows_show_outcome,
-    show_save as native_save,
+    show as native, show_files as native_files, show_folders as native_folders,
+    show_outcome as windows_show_outcome, show_save as native_save,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,7 +163,7 @@ impl FileDialogOptions {
     /// Defaults to `false`. Honored on macOS (`NSOpenPanel` sets both `canChooseFiles = YES`
     /// and `canChooseDirectories = YES` on Open dialogs); a no-op on Windows, Linux (XDG desktop
     /// portal), iOS, Android, and web, where native pickers separate file and folder selection
-    /// (use [`Tx::open_folder`] for a folder-only dialog), and on Save / Folder dialogs.
+    /// (use [`Tx::open_folder`] or [`Tx::open_folders`] for folder-only dialogs), and on Save / Folder dialogs.
     pub fn allow_directories(mut self, allow: bool) -> Self {
         self.allow_directories = allow;
         self
@@ -297,6 +299,28 @@ impl FileDialogs {
         }).collect();
         Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
     }
+    /// Headless fixture for [`FileDialogs::open_folders`]: each entry is a list of chosen folder
+    /// paths, or `None` for cancellation.
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::{FileDialogOptions, FileDialogs};
+    /// let dialogs = FileDialogs::scripted_folders([
+    ///     Some(vec![PathBuf::from("/fixture/a"), PathBuf::from("/fixture/b")]),
+    ///     None,
+    /// ]);
+    /// # let _ = (dialogs, FileDialogOptions::default());
+    /// ```
+    pub fn scripted_folders(responses: impl IntoIterator<Item = Option<Vec<PathBuf>>>) -> Self {
+        let entries = responses.into_iter().map(|paths| ScriptedEntry {
+            kind: FileDialogKind::Folder,
+            multiple: true,
+            paths,
+            handles: None,
+            filter_index: None,
+        }).collect();
+        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
+    }
     /// Headless fixture for [`FileDialogs::save_with_filter`]: each entry is a chosen
     /// [`SaveFileChoice`] (path plus optional zero-based index into
     /// [`FileDialogOptions::filters`]), or `None` for cancellation. Out-of-range filter indices
@@ -380,6 +404,36 @@ impl FileDialogs {
     pub async fn open_folder(&self, options: FileDialogOptions) -> FileDialogResult {
         self.show(FileDialogKind::Folder, options).await
     }
+    /// Show a Folder dialog that lets the user pick multiple folders at once. Returns `Ok(None)`
+    /// when cancelled.
+    ///
+    /// ```no_run
+    /// # use std::path::PathBuf;
+    /// # use rune::{FileDialogError, FileDialogOptions, FileDialogs};
+    /// # fn add_workspace(_: PathBuf) {}
+    /// # async fn example(dialogs: FileDialogs) -> Result<(), FileDialogError> {
+    /// let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
+    /// if let Some(paths) = dialogs.open_folders(options).await? {
+    ///     for path in paths { add_workspace(path); }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_folders(&self, options: FileDialogOptions) -> FileDialogFilesResult {
+        match &self.0 {
+            Backend::Scripted(responses) => {
+                let mut responses = crate::sync::lock_unpoisoned(responses);
+                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
+                if response.kind != FileDialogKind::Folder || !response.multiple {
+                    return Err(FileDialogError(format!("expected {:?} dialog, received multi-folder Folder", response.kind)));
+                }
+                let _ = options;
+                Ok(responses.pop_front().unwrap().paths)
+            }
+            #[cfg(feature = "native-file-dialog")]
+            Backend::Native => native_folders(options).await,
+        }
+    }
     /// Show an Open dialog that returns a platform-neutral [`FileHandle`], or `Ok(None)` when
     /// cancelled.
     pub async fn pick_file(&self, options: FileDialogOptions) -> FileHandleResult {
@@ -458,6 +512,10 @@ async fn native_files(_: FileDialogOptions) -> FileDialogFilesResult {
     Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
 }
 #[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
+async fn native_folders(_: FileDialogOptions) -> FileDialogFilesResult {
+    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
+}
+#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
 async fn native_save(_: FileDialogOptions) -> SaveFileDialogResult {
     Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
 }
@@ -483,8 +541,9 @@ pub struct SaveFileChoice {
 /// chosen [`SaveFileChoice`], `Ok(None)` when the user cancels, or why no dialog could show.
 pub type SaveFileDialogResult = Result<Option<SaveFileChoice>, FileDialogError>;
 
-/// What a [`Tx::open_files`] or [`FileDialogs::open_files`] call returns: the chosen paths,
-/// `Ok(None)` when the user cancels, or why no dialog could show.
+/// What a [`Tx::open_files`], [`Tx::open_folders`], [`FileDialogs::open_files`] or
+/// [`FileDialogs::open_folders`] call returns: the chosen paths, `Ok(None)` when the user cancels,
+/// or why no dialog could show.
 ///
 /// ```
 /// # use std::path::PathBuf;
