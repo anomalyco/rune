@@ -139,6 +139,7 @@ pub(super) struct ShiftPlan {
     pub(super) outer_snap_steady_x: f32,
     pub(super) outer_snap_contain_x: f32,
     pub(super) snap_layer: u32,
+    pub(super) edge_clipped: bool,
 }
 
 #[inline(always)]
@@ -552,7 +553,7 @@ pub(super) fn plan(
 
     let vp = rt.paint.retained_capture_cull_px().unwrap_or(k.vp);
     let vis_clip = pinh_paint_clip;
-    let mode = if (sr.flags & ANY_SEEN) == 0 {
+    let (mode, edge_clipped) = if (sr.flags & ANY_SEEN) == 0 {
         if (sr.flags & SHIFT_OFF) == 0
             || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
             || r.inst[0] != r.inst[1]
@@ -575,7 +576,7 @@ pub(super) fn plan(
                 return None;
             }
         }
-        ShiftMode::Offscreen
+        (ShiftMode::Offscreen, false)
     } else {
         let no_inner_clip_or_layer = (sr.flags & (INNER_CLIP | HAS_LAYER)) == 0;
         if (sr.flags & SHIFT_VIS) == 0
@@ -599,7 +600,7 @@ pub(super) fn plan(
                 return None;
             }
         }
-        if !contain::visible_safe_bounds(
+        let edge_clipped = if contain::visible_safe_bounds(
             sr, pcold, vp,
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
@@ -607,9 +608,19 @@ pub(super) fn plan(
             (clip_changed, fade_origin_changed, clip_edges | fade_edges),
             (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
+            false
+        } else if contain::edge_clip_flat_rect_ok(
+            rt, i, o, sr, pcold, vp,
+            (old_outer_clip, old_outer_paint_clip),
+            (pinh_clip, vis_clip),
+            (clip_changed, fade_origin_changed),
+            (ddx_px, ddy_px, shift_x, shift_y),
+        ) {
+            true
+        } else {
             return None;
-        }
-        ShiftMode::Visible
+        };
+        (ShiftMode::Visible, edge_clipped)
     };
 
     Some(ShiftPlan {
@@ -649,6 +660,7 @@ pub(super) fn plan(
         outer_snap_steady_x: contain_plan.outer_snap_steady_x,
         outer_snap_contain_x: contain_plan.outer_snap_contain_x,
         snap_layer: contain_plan.snap_layer,
+        edge_clipped,
     })
 }
 

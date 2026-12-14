@@ -347,3 +347,122 @@ fn hinted_scroll_blit_does_not_override_cheaper_suffix_occluded_partial_damage()
         "partial damage must exclude static sheet interior: {present:?}",
     );
 }
+
+#[test]
+fn scroll_hint_continuity_and_coalesced_dirty_image_pages_preserve_scroll_blit() {
+    use bytemuck::Zeroable;
+    use crate::pixels::DirtyAtlasRect;
+    use crate::render::{Instance, KIND_IMAGE, KIND_RECT, NO_CLIP};
+    use super::InlinePlan;
+
+    let size = (1080u32, 1920u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [0.0, 0.0, 1080.0, 1920.0];
+
+    // 4 cols × 10 rows = 40 cards × 2 instances/card (background + image) = 80 shifted instances
+    // (`64 <= 80 <= MANY = 1024`), so pre-diff fast accept depends directly on `scrolling_hint`
+    // continuity when `st.scrolling()` clears mid-glide.
+    let build = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(1 + 40 * 2);
+        out.push(Instance {
+            rect: [0.0, 0.0, 1080.0, 1920.0],
+            fill: clear,
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        });
+        for row in 0..10usize {
+            let y = row as f32 * 220.0 - scroll_y;
+            for col in 0..4usize {
+                let x = 20.0 + col as f32 * 260.0;
+                let idx = row * 4 + col;
+                let page = (idx / 4) as f32; // 10 distinct pages (pages 0..10)
+                let slot_col = (idx % 4) as f32;
+                out.push(Instance {
+                    rect: [x, y, 240.0, 200.0],
+                    radii: [8.0; 4],
+                    fill: [0.12 + (idx % 7) as f32 * 0.01, 0.14, 0.18, 1.0],
+                    params: [0.0, KIND_RECT, 0.0, 1.0],
+                    clip: vp_clip,
+                    ..Zeroable::zeroed()
+                });
+                out.push(Instance {
+                    rect: [x + 8.0, y + 8.0, 224.0, 140.0],
+                    fill: [0.0, 0.0, 0.0, 1.0],
+                    params: [page, KIND_IMAGE, 1.0, 1.0],
+                    uv: [slot_col * 128.0, 0.0, 128.0, 128.0],
+                    clip: vp_clip,
+                    ..Zeroable::zeroed()
+                });
+            }
+        }
+        out
+    };
+
+    let f0 = build(0.0);
+    let f1 = build(48.0);
+    let f2 = build(96.0);
+
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &f0, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+
+    // Frame 1: hinted scroll (`scrolling_hint = true`) establishes ScrollBlit continuity.
+    let p1 = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    let InlinePlan::ScrollBlit { blit: b1, .. } = p1.plan else {
+        panic!("expected ScrollBlit on hinted scroll frame, got {:?}", p1.plan);
+    };
+    assert_eq!(b1.delta(), (0, -48));
+
+    // Frame 2: coasting tick where `scrolling_hint` transiently cleared (`false`) AND newly landed
+    // thumbnails emit redundant/subsumed dirty rects on page 2 plus an unrelated offscreen page 99.
+    // Must stay on `ScrollBlit`, repainting ONLY the affected page-2 cards without running
+    // `classify_changed_from_inline` or aborting `ScrollBlit` across unaffected pages.
+    let dirty_landing = [
+        DirtyAtlasRect { page: 2, rect: [0, 0, 128, 128], slot: [0, 0, 128, 128] },
+        DirtyAtlasRect { page: 2, rect: [0, 0, 128, 128], slot: [0, 0, 128, 128] },
+        DirtyAtlasRect { page: 2, rect: [0, 0, 512, 512], slot: [0, 0, 512, 512] },
+        DirtyAtlasRect { page: 99, rect: [0, 0, 512, 512], slot: [0, 0, 512, 512] },
+    ];
+    let p2 = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f1), &f2, size, clear, 1, atlas, [0.0; 2], true, &dirty_landing, &[], 0, true, false,
+    );
+    let InlinePlan::ScrollBlit { blit: b2, draw, .. } = p2.plan else {
+        panic!(
+            "coasting scroll tick with localized dirty image page must stay on ScrollBlit, got {:?}",
+            p2.plan
+        );
+    };
+    assert_eq!(b2.delta(), (0, -48));
+    assert!(
+        p2.first_dirty_image.is_some(),
+        "visible page-2 landing must report first_dirty_image"
+    );
+    // Page 2 holds row 2 (`y = 440 - 96 = 344`, image `y = 352..492`): dirty draw strips must
+    // cover row 2's image band while leaving unaffected mid-viewport rows (e.g. row 5 `y = 1004..1160`)
+    // untouched so GPU ScrollBlit copies them without redrawing.
+    let row2_covered = draw
+        .iter()
+        .any(|&[x, y, w, h]| x <= 28 && x + w >= 252 && y <= 352 && y + h >= 492);
+    assert!(row2_covered, "page-2 dirty thumbnail must be covered in draw={draw:?}");
+    let row5_touched = draw
+        .iter()
+        .any(|&[_, y, _, h]| y < 1152 && y + h > 1012);
+    assert!(!row5_touched, "unaffected page-5 cards must stay out of dirty draw={draw:?}");
+    // Pre-diff fast acceptance bypassed `classify_changed_from_inline` completely.
+    assert!(
+        dmg.scratch.counts_is_empty(),
+        "scroll-hint continuity must fast-accept ScrollBlit without running multiset diff"
+    );
+
+    // `reset()` clears scroll continuity cleanly.
+    dmg.reset();
+    assert_eq!(
+        super::continuity::peek(std::ptr::from_ref(&dmg).addr(), 1, size),
+        None
+    );
+}

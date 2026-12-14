@@ -619,6 +619,27 @@ impl RuntimeCore {
         self.paint.fast.prev_frame_missed_glyphs = missed_now;
     }
 
+    /// Whether any scroll viewport has active coasting animation (`AnimSource::SCROLL`,
+    /// `WheelEase`, `Momentum`, `Glide`, horizontal wheel/momentum/glide, or elastic edge-return)
+    /// that will advance on the next display tick.
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn has_active_scroll_coast(&self) -> bool {
+        (self.motion.anim_sources() & AnimSource::SCROLL) != 0
+            || self.scroll.scrolls.values().any(|st| {
+                st.mode.wheel().is_some()
+                    || st.glide().is_some()
+                    || st.coast().abs() > 1.0
+                    || st.x.coast().abs() > 1.0
+                    || st.x.carried()
+                    || st.coast_elastic[0]
+                    || st.coast_elastic[1]
+            })
+    }
+
     /// Whether a pending or scheduled poll wake is already due at the current clock.
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]

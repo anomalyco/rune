@@ -678,3 +678,142 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
         assert_bit_exact(&copy, &fresh, &format!("half_quantum_zero_crossing step={step}"));
     }
 }
+
+#[test]
+fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_and_layered_cards_repaint() {
+    fn edge_cards_view(_: &(), _: &mut Cx<()>) -> El {
+        // Place the scrollport at y = 80..240 so straddling the top edge (y = 80) stays strictly
+        // positive (avoiding the y = 0 sign-flip guard) and exercises both top and bottom edges.
+        let flat_card = el()
+            .key("flat-edge-card")
+            .absolute(12.0, 20.0)
+            .size(110.0, 120.0)
+            .radius(8.0)
+            .fill(rgb(0.18, 0.24, 0.34))
+            .border(1.0, rgb(0.35, 0.45, 0.60))
+            .child(
+                el().key("flat-edge-media")
+                    .absolute(8.0, 8.0)
+                    .size(94.0, 104.0)
+                    .radius(4.0)
+                    .fill(rgb(0.45, 0.62, 0.85)),
+            );
+
+        let rounded_card = el()
+            .key("rounded-edge-card")
+            .absolute(136.0, 20.0)
+            .size(110.0, 120.0)
+            .clip_rounded(10.0)
+            .fill(rgb(0.28, 0.18, 0.26))
+            .child(
+                el().absolute(8.0, 8.0)
+                    .size(94.0, 104.0)
+                    .fill(rgb(0.80, 0.42, 0.56)),
+            );
+
+        let layered_card = el()
+            .key("layered-edge-card")
+            .absolute(260.0, 20.0)
+            .size(110.0, 120.0)
+            .opacity(0.65)
+            .fill(rgb(0.16, 0.28, 0.22))
+            .child(
+                el().absolute(8.0, 8.0)
+                    .size(94.0, 50.0)
+                    .fill(rgb(0.30, 0.72, 0.52)),
+            )
+            .child(
+                el().absolute(8.0, 62.0)
+                    .size(94.0, 50.0)
+                    .fill(rgb(0.22, 0.56, 0.40)),
+            );
+
+        col()
+            .size(400.0, 320.0)
+            .child(el().size(400.0, 80.0).fill(rgb(0.10, 0.10, 0.12)))
+            .child(
+                col()
+                    .key("vp")
+                    .size(400.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        el().size(400.0, 800.0)
+                            .child(flat_card)
+                            .child(rounded_card)
+                            .child(layered_card),
+                    ),
+            )
+    }
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut strict = Runtime::new((), edge_cards_view, (400.0, 320.0), Env::new(true, scale));
+        let mut copy = Runtime::new((), edge_cards_view, (400.0, 320.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), edge_cards_view, (400.0, 320.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+
+        // Start scrolled at y = 40 so all three cards (content y = 20..140 -> screen y = 60..180)
+        // straddle the scrollport top edge at screen y = 80.
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            r.update_if(|_, tx| {
+                tx.scroll_to_instant("vp", 0.0, 40.0);
+                false
+            });
+            r.frame(1.0 / 60.0);
+        }
+        copy.paint.keep.force_copy = true;
+
+        // Scroll across multiple steps while cards remain straddling the top clip edge (screen y = 80).
+        for y in [56.0f32, 72.0, 48.0] {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("vp", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+
+            assert_eq!(
+                strict.paint_keep_mismatches(),
+                0,
+                "scale={scale} y={y}: edge-straddling shift must stay bit-exact under strict verification"
+            );
+            #[cfg(debug_assertions)]
+            {
+                let flat_idx = node_idx_by_key(&strict, "flat-edge-card");
+                let round_idx = node_idx_by_key(&strict, "rounded-edge-card");
+                let layer_idx = node_idx_by_key(&strict, "layered-edge-card");
+                let plan = strict.paint.keep.verify_shift[flat_idx]
+                    .expect("flat rectangular edge-straddling card must reuse PaintKeep::shift");
+                assert!(
+                    plan.edge_clipped,
+                    "scale={scale} y={y}: flat card straddling scrollport edge must use edge_clipped shift"
+                );
+                assert!(
+                    strict.paint.keep.verify_shift[round_idx].is_none(),
+                    "scale={scale} y={y}: rounded-clipped edge-straddling card must repaint conservatively"
+                );
+                assert!(
+                    strict.paint.keep.verify_shift[layer_idx].is_none(),
+                    "scale={scale} y={y}: layered edge-straddling card must repaint conservatively"
+                );
+            }
+            // Verify every instance in the flat card keeps the exact scrollport clip rect.
+            let flat_copy_idx = node_idx_by_key(&copy, "flat-edge-card");
+            let rec = copy.paint.keep.recs[flat_copy_idx];
+            assert!(rec.inst[1] > rec.inst[0]);
+            let expected_clip = [0.0, 80.0 * scale, 400.0 * scale, 240.0 * scale];
+            for q in &copy.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+                assert_eq!(
+                    q.clip, expected_clip,
+                    "scale={scale} y={y}: shifted flat card instance must keep exact scrollport clip"
+                );
+            }
+            assert_bit_exact(&copy, &fresh, &format!("flat_edge_clip scale={scale} y={y}"));
+        }
+    }
+}

@@ -178,9 +178,10 @@ pub(super) fn resolve_pose_frame_decision(
 /// Whether an untouched pacing redraw may enter `Gate::QuietTimer` (`quiet_tick`) to step before
 /// acquiring a drawable.
 ///
-/// Never hijacks [`crate::window::surface::FrameDecision::PoseOnly`]: an armed 16-byte GPU
-/// pose-only retained-layer scroll frame must run through `Gate::Draw` so `select_quiet_or_draw`
-/// never downgrades `PoseOnly` to `Full` or disarms the GPU pose fast path.
+/// Never hijacks [`crate::window::surface::FrameDecision::PoseOnly`] or active scroll coasting
+/// (`AnimSource::SCROLL` / wheel ease / momentum / glide): coasting frames route straight to
+/// `Gate::Draw` (preserving `loop_step` for valid `cycles.scrolls` and avoiding `QuietTimer`'s
+/// `PassiveShapeMode::Hold` + full `Presented::instances_digest` + post-acquire rebuild).
 #[inline]
 pub(super) fn quiet_tick_eligible(
     rt: &RuntimeCore,
@@ -190,6 +191,7 @@ pub(super) fn quiet_tick_eligible(
 ) -> bool {
     host_ready
         && frame_decision != crate::window::surface::FrameDecision::PoseOnly
+        && !rt.has_active_scroll_coast()
         && !rt.paint.has_compositor_markers()
         && rt.live_visible()
         && !rt.has_pending_input()
@@ -789,7 +791,102 @@ pub(in crate::window::host) fn quiet_frame_unchanged(
 
 #[cfg(test)]
 mod tests {
-    use super::desktop_quiet_redraw_eligible;
+    use super::{desktop_quiet_redraw_eligible, quiet_tick_eligible};
+
+    #[test]
+    fn quiet_tick_declines_active_scroll_coasting_without_scroll_slots_and_re_admits_at_rest() {
+        use crate::window::surface::FrameDecision;
+        use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, WheelEvent, col, el};
+
+        // Scrollport with `on_scroll_offset` declines `cycles.scrolls` recording, matching
+        // virtualized / observer-driven scrollports that cannot step via `loop_step`.
+        fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+            let rows = (0..40).map(|i| {
+                el().key(format!("row-{i}"))
+                    .size(240.0, 32.0)
+                    .fill(if i % 2 == 0 {
+                        Color::WHITE
+                    } else {
+                        Color::WHITE.alpha(0.5)
+                    })
+            });
+            col().size(240.0, 160.0).child(
+                col()
+                    .key("list")
+                    .size(240.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .on_scroll_offset(|_| {})
+                    .gap(4.0)
+                    .children(rows),
+            )
+        }
+
+        let mut rt = Runtime::new((), scroll_view, (240.0, 160.0), Env::new(true, 1.0));
+        rt.set_live_visible(true);
+        rt.frame(0.0);
+        let srgb = rt.core().srgb_blend();
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "resting scrollport must remain eligible for Gate::QuietTimer"
+        );
+
+        // 1. Notched wheel ease (`WheelEase` + `AnimSource::SCROLL`): untouched coasting tick
+        //    must decline `Gate::QuietTimer` for both `LoopOnly` and `Full`.
+        rt.wheel_event(WheelEvent::new(0.0, -48.0).at(120.0, 80.0).notch(true));
+        rt.frame(1.0 / 120.0);
+        assert!(
+            rt.core().has_active_scroll_coast(),
+            "notched wheel ease must report active scroll coasting mid-glide"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "active WheelEase coasting must decline Gate::QuietTimer on LoopOnly ticks"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb),
+            "active WheelEase coasting must decline Gate::QuietTimer on Full ticks"
+        );
+
+        // Settle the wheel ease to rest -> `quiet_tick_eligible` re-admits cleanly.
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!rt.core().has_active_scroll_coast());
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "settled scrollport must re-admit Gate::QuietTimer after WheelEase finishes"
+        );
+
+        // 2. Momentum fling (`ScrollMode::Momentum` + `AnimSource::SCROLL`): must likewise
+        //    decline `Gate::QuietTimer` while coasting and re-admit once settled.
+        rt.update(|_, tx| tx.fling("list", [0.0, -900.0]));
+        rt.frame(1.0 / 120.0);
+        assert!(
+            rt.core().has_active_scroll_coast(),
+            "active fling momentum must report active scroll coasting"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "active Momentum coasting must decline Gate::QuietTimer"
+        );
+        assert!(
+            !quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb),
+            "active Momentum coasting must decline Gate::QuietTimer on Full ticks"
+        );
+
+        for _ in 0..240 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!rt.core().has_active_scroll_coast());
+        assert!(
+            quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb),
+            "settled scrollport must re-admit Gate::QuietTimer after Momentum finishes"
+        );
+    }
 
     #[test]
     fn desktop_quiet_redraw_admits_resting_non_expose_and_rejects_expose_or_unshown() {
