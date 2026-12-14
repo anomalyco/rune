@@ -360,7 +360,7 @@ impl Cache<Rc<ParagraphLayout>> {
                     *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
                 }
                 if let Some(tr) = tr.as_deref_mut() {
-                    e.value.tracker_release(tr);
+                    e.release_from_tracker(tr);
                 }
                 evicted.push(e.value);
             }

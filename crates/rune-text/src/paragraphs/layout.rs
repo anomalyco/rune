@@ -175,8 +175,12 @@ impl TextSystem {
                 } else {
                     span::is_slice_sorted_disjoint(spec.spans)
                 };
-                let want_proof = SpanProof::from_resolved(cached.span_proof.is_paint_only(), want_disjoint);
-                if cached.disjoint_spans == want_disjoint && cached.span_proof == want_proof {
+                let want_proof = SpanProof::from_resolved(cached.span_proof.get().is_paint_only(), want_disjoint);
+                if cached.disjoint_spans.get() == want_disjoint && cached.span_proof.get() == want_proof {
+                    return TextLayout::Paragraphs(cached.clone());
+                }
+                if !want_disjoint || cached.disjoint_spans.get() {
+                    cached.update_span_proof_in_place(want_disjoint, want_proof);
                     return TextLayout::Paragraphs(cached.clone());
                 }
                 let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
@@ -277,7 +281,9 @@ impl TextSystem {
         let no_pills_or_blocks = trimmed_ll.is_empty() && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
         let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
-        let hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
+        let raw_hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
+        let valid_hint = keying::validate_hint(raw_hint, content, spec.shape_key);
+        let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
@@ -291,14 +297,14 @@ impl TextSystem {
                 .map(|l| &l.content);
             prev
                 .filter(|_| no_pills_or_blocks)
-                .and_then(|p| reuse_bounds(p, content, hint, lazy_source, rebreak || rebreak_first, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
+                .and_then(|p| keying::reuse_bounds_validated(p, content, raw_hint.is_some(), valid_hint, lazy_source, rebreak || rebreak_first, &layout_spans, layout_disjoint, style_key, forced, start_flow, &mut self.last_diff))
         };
         if let Some(b) = bounds
             && prev_rc.is_some()
             && !rebreak
             && !rebreak_first
         {
-            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
+            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
                 splice::SpliceOutcome::Spliced(spliced) => return spliced,
                 splice::SpliceOutcome::RejectBounds => bounds = None,
                 splice::SpliceOutcome::Fallback => {}
@@ -741,7 +747,7 @@ impl TextSystem {
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
         // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
             k.set_fallback_summary(final_primary_face, unclean_shaped);
             #[cfg(debug_assertions)]
@@ -785,7 +791,7 @@ impl TextSystem {
         });
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
-        ParagraphLayout { id, paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
+        ParagraphLayout { id: std::cell::Cell::new(id), paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans: std::cell::Cell::new(disjoint_spans), span_proof: std::cell::Cell::new(span_proof), keyed, lazy }
     }
 
 }

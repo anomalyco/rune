@@ -95,7 +95,7 @@ fn assert_flows_identical(
     assert_eq!(got_pl.full_width, want_pl.full_width, "full_width");
     assert_eq!(got_pl.height, want_pl.height, "height");
     assert_eq!(
-        got_pl.disjoint_spans, want_pl.disjoint_spans,
+        got_pl.disjoint_spans.get(), want_pl.disjoint_spans.get(),
         "disjoint_spans"
     );
     assert_eq!(
@@ -601,7 +601,7 @@ fn single_weighted_italic_decorated_or_non_disjoint_span_invalidates_proof_and_m
             None,
         );
         assert!(
-            !unwrap_paragraphs(&tl_cert).disjoint_spans,
+            !unwrap_paragraphs(&tl_cert).disjoint_spans.get(),
             "{label}: ParagraphLayout cache hit must not retain stale disjoint_spans=true",
         );
         assert_eq!(

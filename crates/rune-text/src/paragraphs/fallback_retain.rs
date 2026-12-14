@@ -340,43 +340,48 @@ impl TextSystem {
         } else {
             span::is_slice_sorted_disjoint(spec.spans)
         };
-        let want_proof = SpanProof::from_resolved(probe.span_proof.is_paint_only(), want_disjoint);
+        let want_proof = SpanProof::from_resolved(probe.span_proof.get().is_paint_only(), want_disjoint);
 
         // Tier 1 / zero-dirty promotion: strictly O(1) via interior-mutable `shaped_epoch`,
-        // zero `Vec<Paragraph>` clones (even when shared), and zero `Entry::cost` re-scaling.
+        // `id`, `disjoint_spans`, and `span_proof` — zero `Vec<Paragraph>` clones, zero
+        // `Entry::cost` re-scaling, and O(1) whole-container tracking on uncached re-insertion.
         if dirty_indices.is_empty() {
             if let Some(meta) = cached_meta {
-                if newly_clean.is_empty() || !meta.sole_owner {
-                    probe.shaped_epoch.set(self.shaped_epoch);
-                    refresh_keyed_hint(&probe, spec);
-                    if probe.disjoint_spans == want_disjoint && probe.span_proof == want_proof {
-                        return Some(probe);
-                    }
-                    let updated = Rc::new(probe.with_span_proof(want_disjoint, want_proof));
-                    self.paragraphs.replace_value(&key, updated.clone());
-                    return Some(updated);
+                if !newly_clean.is_empty() && meta.sole_owner {
+                    drop(probe);
+                    if meta.same_owned_prev { *prev = layout::PrevLayout::None; }
+                    if meta.in_last { self.last_paragraphs = None; }
+                    let pl_rc = {
+                        let entry = self.paragraphs.get_mut(&key)?;
+                        let pl = Rc::get_mut(&mut entry.value)?;
+                        for i in newly_clean { pl.paragraphs[i].set_base_clean(true); }
+                        if let Some(k) = pl.keyed.as_mut() { k.unclean_shaped = 0; }
+                        refresh_keyed_hint(pl, spec);
+                        pl.shaped_epoch.set(self.shaped_epoch);
+                        if pl.disjoint_spans.get() != want_disjoint || pl.span_proof.get() != want_proof {
+                            let old_id = pl.id.get();
+                            let new_id = pl.update_span_proof_in_place(want_disjoint, want_proof);
+                            if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
+                                Rc::make_mut(lz).cost_stats.0 = new_id;
+                            }
+                        }
+                        entry.value.clone()
+                    };
+                    if meta.in_last { self.last_paragraphs = Some(pl_rc.clone()); }
+                    return Some(pl_rc);
                 }
-                drop(probe);
-                if meta.same_owned_prev { *prev = layout::PrevLayout::None; }
-                if meta.in_last { self.last_paragraphs = None; }
-                let entry = self.paragraphs.remove_for_inplace(&key)?;
-                let (raw_cost, mut pl_rc) = (entry.cost, entry.value);
-                let pl = Rc::make_mut(&mut pl_rc);
-                for i in newly_clean { pl.paragraphs[i].set_base_clean(true); }
-                if let Some(k) = pl.keyed.as_mut() { k.unclean_shaped = 0; }
-                refresh_keyed_hint(pl, spec);
-                pl.shaped_epoch.set(self.shaped_epoch);
-                if pl.disjoint_spans != want_disjoint || pl.span_proof != want_proof {
-                    let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
-                    (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                    if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                        Rc::make_mut(lz).cost_stats.0 = new_id;
-                    }
+                probe.shaped_epoch.set(self.shaped_epoch);
+                refresh_keyed_hint(&probe, spec);
+                if probe.disjoint_spans.get() == want_disjoint && probe.span_proof.get() == want_proof {
+                    return Some(probe);
                 }
-                let pl_whole = pl_rc.whole;
-                self.paragraphs.insert(key, Entry::with_raw_cost(pl_rc.clone(), g, raw_cost, pl_whole).with_promoted(meta.was_promoted));
-                if meta.in_last { self.last_paragraphs = Some(pl_rc.clone()); }
-                return Some(pl_rc);
+                if meta.sole_owner || !want_disjoint || probe.disjoint_spans.get() {
+                    probe.update_span_proof_in_place(want_disjoint, want_proof);
+                    return Some(probe);
+                }
+                let updated = Rc::new(probe.with_span_proof(want_disjoint, want_proof));
+                self.paragraphs.replace_value(&key, updated.clone());
+                return Some(updated);
             }
             drop(probe);
             let mut pl_rc = match std::mem::replace(prev, layout::PrevLayout::None) {
@@ -386,8 +391,13 @@ impl TextSystem {
             };
             pl_rc.shaped_epoch.set(self.shaped_epoch);
             refresh_keyed_hint(&pl_rc, spec);
-            if pl_rc.disjoint_spans != want_disjoint || pl_rc.span_proof != want_proof {
-                pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
+            if pl_rc.disjoint_spans.get() != want_disjoint || pl_rc.span_proof.get() != want_proof {
+                let sole = Rc::strong_count(&pl_rc) == 1 && Rc::weak_count(&pl_rc) == 0;
+                if sole || !want_disjoint || pl_rc.disjoint_spans.get() {
+                    pl_rc.update_span_proof_in_place(want_disjoint, want_proof);
+                } else {
+                    pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
+                }
             }
             let cost = pl_rc.keyed.as_ref().map(|k| k.cost_units.get() as usize).filter(|&c| c > 0).unwrap_or_else(|| {
                 let c = pl_rc.cache_cost_fast();
@@ -395,7 +405,7 @@ impl TextSystem {
                 c
             });
             let pl_whole = pl_rc.whole;
-            self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole));
+            self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_tracked_whole());
             return Some(pl_rc);
         }
 
@@ -521,10 +531,12 @@ impl TextSystem {
             && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0)
             && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0);
         let next_unclean = pl.paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count().min(u32::MAX as usize) as u32;
-        let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
-        (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);
+        let (old_id, new_id) = (pl.id.get(), types::ParagraphLayoutId::next());
+        pl.id.set(new_id);
+        (pl.width, pl.full_width, pl.height) = (width_top2.max, full_width_top2.max, total_h);
         pl.shaped_epoch.set(self.shaped_epoch);
-        (pl.disjoint_spans, pl.span_proof) = (want_disjoint, want_proof);
+        pl.disjoint_spans.set(want_disjoint);
+        pl.span_proof.set(want_proof);
         if let Some(k) = pl.keyed.as_mut() {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
             k.set_fallback_summary(Some(primary), next_unclean);

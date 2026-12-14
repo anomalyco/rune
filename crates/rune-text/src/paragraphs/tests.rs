@@ -746,7 +746,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
     let mut indented_paras = pl0.paragraphs.clone();
     indented_paras[0].set_shaped(false);
     let indented_waiting = ParagraphLayout {
-        id: types::ParagraphLayoutId::next(),
+        id: std::cell::Cell::new(types::ParagraphLayoutId::next()),
         paragraphs: indented_paras,
         line_widgets: Vec::new(),
         width: pl0.width,
@@ -764,8 +764,8 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         shaped_epoch: pl0.shaped_epoch.clone(),
         newline: pl0.newline,
         blank_box: pl0.blank_box,
-        disjoint_spans: pl0.disjoint_spans,
-        span_proof: pl0.span_proof,
+        disjoint_spans: pl0.disjoint_spans.clone(),
+        span_proof: pl0.span_proof.clone(),
         keyed: pl0.keyed.clone(),
         lazy: pl0.lazy.clone(),
     };

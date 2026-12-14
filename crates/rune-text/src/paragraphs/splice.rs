@@ -237,7 +237,7 @@ impl TextSystem {
             .count();
 
         let epoch_start = self.shaped_epoch;
-        let prev_id = prev_ref.id;
+        let prev_id = prev_ref.id.get();
         let prev_height = prev_ref.height;
         let prev_text_indent_px = prev_ref.text_indent_px;
         let prev_newline = prev_ref.newline;
@@ -576,7 +576,7 @@ impl TextSystem {
             lz
         });
         SpliceOutcome::Spliced(ParagraphLayout {
-            id: new_id,
+            id: std::cell::Cell::new(new_id),
             paragraphs,
             line_widgets: Vec::new(),
             width,
@@ -594,8 +594,8 @@ impl TextSystem {
             shaped_epoch: std::cell::Cell::new(stamped_epoch),
             newline: prev_newline,
             blank_box: prev_blank_box,
-            disjoint_spans,
-            span_proof,
+            disjoint_spans: std::cell::Cell::new(disjoint_spans),
+            span_proof: std::cell::Cell::new(span_proof),
             keyed: Some(keyed),
             lazy: next_lazy,
         })

@@ -185,9 +185,12 @@ impl Measurement<'_> {
         let prior_list_extent = v.extent();
         let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, v, raw_scroll_offset, held,
+            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
+        let top_known = list.is_some() || !self.pass.trusts_estimates();
+        let can_anchor = nested_anchor::list_may_own_anchor(self.virtuals, path, top_known, raw_scroll_offset);
+        let v = self.virtuals.get_mut(path).expect("inserted above");
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
         if source.is_some() {
@@ -239,10 +242,10 @@ impl Measurement<'_> {
                 {
                     undo.promote_full(path, v);
                 }
-                v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed()).then_some(offset))
+                v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed() && can_anchor).then_some(offset))
             });
         let appended_from = appended.as_ref().map(|_| prev_len);
-        let anchor_offset = (!held && !pinned && !v.passed()).then_some(offset);
+        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let spliced = if !same
             && appended.is_none()
             && (!el.cold.virtual_rows_append_only || prefix_invariant)
@@ -293,7 +296,7 @@ impl Measurement<'_> {
             None
         };
         let anchor = if same {
-            if held || pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+            if held || pinned || v.passed() || v.no_anchor || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
             anchor
         } else if let Some(anchor) = spliced {
@@ -425,12 +428,13 @@ impl Measurement<'_> {
         );
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, v, raw_scroll_offset, held,
+            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
+        let v = self.virtuals.get_mut(path).expect("inserted above");
         offset = post_offset;
         pinned = post_pinned;
-        if held {
+        if held || !can_anchor {
             v.anchor = None;
             v.anchor_offset = None;
         } else {
@@ -492,7 +496,7 @@ impl Measurement<'_> {
         } else {
             v.select_with(offset, pinned, budget, self.committing);
         }
-        if held {
+        if held || !can_anchor {
             v.anchor = None;
             v.anchor_offset = None;
         }

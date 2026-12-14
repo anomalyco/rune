@@ -599,7 +599,8 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         None,
     );
     let active_after_build = ts.paragraphs.tracked_active_bytes();
-    assert!(active_after_build > 0);
+    let total_bytes_after_build = ts.paragraphs.total_bytes();
+    assert!(active_after_build > 0 && total_bytes_after_build > 0);
     register_synthetic_cjk(&mut ts);
     let clean1 = ts.layout_text_owned(
         &editor_input(&clean_doc, &[], style),
@@ -610,12 +611,17 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         Some(clean0),
     );
     assert_eq!(
+        ts.paragraphs.total_bytes(),
+        total_bytes_after_build,
+        "Tier 1 promotion must preserve Entry::cost (total_bytes) without double-scaling"
+    );
+    assert_eq!(
         ts.paragraphs.tracked_active_bytes(),
         active_after_build,
-        "Tier 1 promotion must preserve Entry::cost without double-scaling"
+        "Tier 1 promotion must keep tracked_active_bytes invariant"
     );
     // Hold an external snapshot across a second arrival: Cell<u64> epoch promotion must stay O(1)
-    // with identical Rc pointer (zero Vec<Paragraph> clone) and invariant tracked bytes.
+    // with identical Rc pointer (zero Vec<Paragraph> clone) and invariant total_bytes / tracked bytes.
     let snapshot = clean1.clone();
     register_synthetic_arabic(&mut ts);
     let clean2 = ts.layout_text_owned(
@@ -631,12 +637,33 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         "shared-snapshot Tier 1 promotion must bump epoch via Cell<u64> with zero Vec<Paragraph> clone"
     );
     assert_eq!(
+        ts.paragraphs.total_bytes(),
+        total_bytes_after_build,
+        "repeated Tier 1 promotions must keep total_bytes invariant"
+    );
+    assert_eq!(
         ts.paragraphs.tracked_active_bytes(),
         active_after_build,
         "repeated Tier 1 promotions must keep tracked_active_bytes invariant"
     );
+    // Evict from `self.paragraphs` and promote from `prev` (uncached O(1) whole-tracked re-insert).
     drop(snapshot);
-    drop(clean2);
+    ts.paragraphs.clear();
+    ts.invalidate_for_system_fallback();
+    let clean3 = ts.layout_text_owned(
+        &editor_input(&clean_doc, &[], style),
+        true,
+        1.0,
+        max_w,
+        Alignment::Start,
+        Some(clean2),
+    );
+    assert_eq!(
+        ts.paragraphs.total_bytes(),
+        total_bytes_after_build,
+        "uncached Tier 1 promotion must preserve total_bytes via Keyed::cost_units"
+    );
+    drop(clean3);
 
     // Tier 2 partial refresh with superseded `.notdef` layout recycling.
     let mut mixed_lines: Vec<String> = (0..25)

@@ -140,7 +140,7 @@ impl RuntimeCore {
                             enclosing_growth::TreeGrowthMode::Applied,
                         );
                         if proj.unsettled {
-                            let top = f64::from(v_ref.top);
+                            let top = v_ref.top;
                             let eff_top = (top + proj.dy).max(0.0);
                             (s.offset - (eff_top - top), false)
                         } else if s.pinned() {

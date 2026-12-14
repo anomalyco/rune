@@ -98,7 +98,7 @@ fn list_path<S>(rt: &Runtime<S>) -> String {
 fn offset<S>(rt: &Runtime<S>, path: &str) -> (f64, bool) {
     let v = &rt.commit.virtuals[path];
     let s = rt.tree.path_ids.get(v.scroll_path.as_str()).and_then(|id| rt.scroll.scrolls.get(id));
-    s.map_or((0.0, false), |s| ((s.offset - f64::from(v.top)).max(0.0), s.pinned()))
+    s.map_or((0.0, false), |s| ((s.offset - v.top).max(0.0), s.pinned()))
 }
 
 #[test]
