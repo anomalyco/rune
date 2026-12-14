@@ -112,10 +112,10 @@ pub(super) fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>
     }));
 }
 
-/// Serializes in-process `gpu_loss` tests that emit diagnostics while asserting exact per-tap
+/// Serializes in-process tests that emit or reset diagnostics while asserting exact per-tap
 /// deduplication/muting counts, preventing parallel threads from consuming sibling tap slots.
 #[cfg(test)]
-pub(super) static DIAGNOSTIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static DIAGNOSTIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 static INSTALL_UNCAPTURED_IN_TEST: AtomicBool = AtomicBool::new(false);

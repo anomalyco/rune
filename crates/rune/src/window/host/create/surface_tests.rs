@@ -40,6 +40,7 @@ fn surface_recovery_sites_emit_window_scoped_diagnostics() {
 
 #[test]
 fn install_gpu_resets_device_loss_diagnostic_budget_for_repeated_losses() {
+    let _diag_lock = crate::render::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;
     };

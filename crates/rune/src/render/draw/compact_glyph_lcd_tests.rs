@@ -84,31 +84,33 @@ fn render_frame(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn assert_lcd_pixels_match(got: &[u8], want: &[u8], label: &str) {
+fn assert_dual_lcd_pixels_match(got: &[u8], want: &[u8], width: u32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
-    // On Apple Metal, default fast-math lowers `pow(x, 1.0)` in monolithic `uber.fs-dual` to
-    // `exp2(log2(x))`, which can drift by 1-2 ULP from `x` in compact/pinned LCD shaders and flip
-    // exact half-LSB boundaries (e.g. `0.5 * 255 = 127.5`) by 1 LSB. Non-Apple backends stay 0-LSB.
-    let limit = u8::from(cfg!(target_vendor = "apple"));
-    if limit == 0 {
+    if !cfg!(target_vendor = "apple") {
         assert_eq!(got, want, "{label}");
         return;
     }
-    let mut worst = 0u8;
-    let mut worst_at = 0usize;
+    // On Apple Metal, default fast-math lowers `pow(x, 1.0)` in monolithic `uber.fs-dual` to
+    // `exp2(log2(x))`, which can drift by 1-2 ULP from `x` in compact/pinned LCD shaders and flip
+    // half-LSB rounding boundaries (e.g. `0.5 * 255 = 127.5`) by 1 LSB on unit-gamma (`gamma == 1.0`)
+    // LCD rows (`y in 16..32` and `88..104`). Non-unit gamma (`gamma == 1.25`, `y in 36..52`),
+    // background, and separator pixels stay strictly 0-LSB even on Apple Metal.
+    let stride = (width * 4) as usize;
     for (idx, (&a, &b)) in got.iter().zip(want).enumerate() {
         let d = a.abs_diff(b);
-        if d > worst {
-            worst = d;
-            worst_at = idx;
+        if d == 0 {
+            continue;
         }
+        let y = idx / stride;
+        let x = (idx % stride) / 4;
+        let in_unit_gamma_lcd = (16..32).contains(&y) || (88..104).contains(&y);
+        let limit = u8::from(in_unit_gamma_lcd);
+        assert!(
+            d <= limit,
+            "{label}: channel delta {d} > {limit} at ({x}, {y}) ch {} (got={a}, want={b})",
+            idx % 4,
+        );
     }
-    assert!(
-        worst <= limit,
-        "{label}: max channel delta {worst} > {limit} at byte {worst_at} (got={}, want={})",
-        got[worst_at],
-        want[worst_at],
-    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -331,9 +333,10 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     );
     assert_eq!(stats.compact_drawn_runs, 1, "14-glyph LCD run must draw via 24 B compact LCD");
     assert_eq!(stats.compact_drawn_glyphs, 14);
-    assert_lcd_pixels_match(
+    assert_dual_lcd_pixels_match(
         &compact_px,
         &wide_px,
+        w,
         "compact LCD + pinned glyph_lcd_atlas must match monolithic uber.fs-dual",
     );
 
@@ -357,10 +360,9 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let _ = seed_mask(&mut text_bgra);
     let target_bgra_w = Offscreen::with_format(&gpu.device, w, h, bgra);
     let px_bgra_w = render_frame(&gpu, &mut wide_bgra, &mut text_bgra.atlas, &target_bgra_w, &instances, true);
-    assert_lcd_pixels_match(
-        &px_bgra_c,
-        &px_bgra_w,
-        "set_format after compact LCD prepare must fall back to grayscale",
+    assert_eq!(
+        px_bgra_c, px_bgra_w,
+        "set_format after compact LCD prepare must fall back to grayscale 0-LSB",
     );
 
     // `prepare(LCD on A) -> set_format(B) -> draw_range(A)`: former primary format A moved into
@@ -407,10 +409,9 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let _ = seed_mask(&mut text_old_w);
     let target_old_w = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
     let px_old_w = render_frame(&gpu, &mut wide_old, &mut text_old_w.atlas, &target_old_w, &instances, true);
-    assert_lcd_pixels_match(
-        &px_old_c,
-        &px_old_w,
-        "prepare(LCD on A) -> set_format(B) -> draw_range(A) must match wide grayscale",
+    assert_eq!(
+        px_old_c, px_old_w,
+        "prepare(LCD on A) -> set_format(B) -> draw_range(A) must match wide grayscale 0-LSB",
     );
 
     // `add_format(B) -> prepare(LCD on A) -> draw_range(B)`: registering secondary format B
@@ -474,10 +475,9 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let _ = seed_mask(&mut text_lin_w);
     let target_lin_w = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT_LINEAR);
     let px_lin_w = render_frame(&gpu, &mut wide_lin, &mut text_lin_w.atlas, &target_lin_w, &instances, false);
-    assert_lcd_pixels_match(
-        &px_lin_c,
-        &px_lin_w,
-        "add_format(B) -> prepare(LCD on A) -> draw_range(B) must match wide grayscale",
+    assert_eq!(
+        px_lin_c, px_lin_w,
+        "add_format(B) -> prepare(LCD on A) -> draw_range(B) must match wide grayscale 0-LSB",
     );
 
     // Unchanged gray-only scene with `lcd_frame == true` must stabilize in `SyncBasis` with

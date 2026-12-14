@@ -302,10 +302,15 @@ fn worker_panic_settles_in_flight_wakes_and_recovers_for_next_job() {
     assert_eq!(wakes.load(Ordering::Acquire), 1);
 
     // Enqueuing a new job after panic respawns the worker cleanly.
+    let (entered8_tx, entered8_rx) = mpsc::channel();
     assert_eq!(
-        worker.enqueue(key(8), Priority::Demand, None, false, |k, _, _| Ok(k.content_hash)),
+        worker.enqueue(key(8), Priority::Demand, None, false, move |k, _, _| {
+            entered8_tx.send(()).ok();
+            Ok(k.content_hash)
+        }),
         EnqueueStatus::Pending,
     );
+    entered8_rx.recv().expect("key 8 in flight");
     assert_eq!(worker.wait_for(key(8)), WaitOutcome::Settled);
     let done2 = worker.drain_completed();
     assert_eq!(done2.len(), 1);

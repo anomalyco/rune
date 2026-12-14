@@ -611,6 +611,11 @@ impl SurfaceRenderer {
         if let Some(extras) = self.staging.as_deref_mut() {
             extras.byte_rings.clear();
         }
+        // Reject cross-device importers so cached textures from another wgpu::Device are never reused.
+        if importer.device() != self.importer.device() {
+            importer.clear();
+            return;
+        }
         self.importer = importer;
     }
 

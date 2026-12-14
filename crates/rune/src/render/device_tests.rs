@@ -622,7 +622,7 @@ fn headless_run_rejected_shader_child() {
     use super::super::shader_check;
     let _turn = crate::tooling::headless_run::test_turn();
     let path = crate::env::var("RUNE_TEST_HEADLESS_SNAP").expect("snap path env");
-    crate::tooling::args::with_process_exit_allowed(|| {
+    crate::tooling::with_process_exit_allowed(|| {
         shader_check::with_uber_shaders_refused(true, || {
             crate::tooling::run_windows_with_args(
                 crate::RunOptions::default(),
