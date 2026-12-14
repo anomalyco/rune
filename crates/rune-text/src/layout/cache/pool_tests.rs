@@ -173,6 +173,8 @@ fn layout_heap_bytes_reflects_multi_span_runs_styles_and_wrapped_lines() {
     // Verify `Rc::clone` keeps cache accounting exact without double-counting.
     let expected_sum: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected_sum);
-    let _ = Rc::clone(&styled);
+    let styled_clone = Rc::clone(&styled);
+    assert!(Rc::ptr_eq(&styled_clone, &styled));
     assert_eq!(text.layouts.total_bytes(), expected_sum);
+    drop(styled_clone);
 }
