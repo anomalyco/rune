@@ -84,6 +84,45 @@ fn render_frame(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn assert_dual_lcd_pixels_match(got: &[u8], want: &[u8], width: u32, instances: &[Instance], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
+    if !cfg!(target_vendor = "apple") {
+        assert_eq!(got, want, "{label}");
+        return;
+    }
+    // On Apple Metal, default fast-math lowers `pow(x, 1.0)` in monolithic `uber.fs-dual` to
+    // `exp2(log2(x))`, which can drift by 1-2 ULP from `x` in compact/pinned LCD shaders and flip
+    // half-LSB rounding boundaries (e.g. `0.5 * 255 = 127.5`) by 1 LSB inside unit-gamma
+    // (`gamma == 1.0`) LCD glyph rects. Non-unit gamma glyphs, background pixels (even on the same
+    // rows between glyphs), and separator rects stay strictly 0-LSB even on Apple Metal.
+    let stride = (width * 4) as usize;
+    for (idx, (&a, &b)) in got.iter().zip(want).enumerate() {
+        let d = a.abs_diff(b);
+        if d == 0 {
+            continue;
+        }
+        let y = idx / stride;
+        let x = (idx % stride) / 4;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let in_unit_gamma_lcd = instances.iter().any(|inst| {
+            inst.params[1] == KIND_GLYPH
+                && inst.radii[0] > 0.5
+                && inst.params[3] == 1.0
+                && px >= inst.rect[0]
+                && px < inst.rect[0] + inst.rect[2]
+                && py >= inst.rect[1]
+                && py < inst.rect[1] + inst.rect[3]
+        });
+        let limit = u8::from(in_unit_gamma_lcd);
+        assert!(
+            d <= limit,
+            "{label}: channel delta {d} > {limit} at ({x}, {y}) ch {} (got={a}, want={b})",
+            idx % 4,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn pack_explicit_stops(s0: (f32, f32), s1: (f32, f32), s2: (f32, f32)) -> [f32; 2] {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 200.0).round() as u32;
     let lo = q(s0.0) | (q(s0.1) << 8) | (q(s1.0) << 16);
@@ -303,9 +342,12 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     );
     assert_eq!(stats.compact_drawn_runs, 1, "14-glyph LCD run must draw via 24 B compact LCD");
     assert_eq!(stats.compact_drawn_glyphs, 14);
-    assert_eq!(
-        compact_px, wide_px,
-        "compact LCD + pinned glyph_lcd_atlas must match monolithic uber.fs-dual 0-LSB",
+    assert_dual_lcd_pixels_match(
+        &compact_px,
+        &wide_px,
+        w,
+        &instances,
+        "compact LCD + pinned glyph_lcd_atlas must match monolithic uber.fs-dual",
     );
 
     // `prepare(lcd) -> set_format(Bgra8Unorm) -> draw` without intervening `prepare` must render

@@ -23,6 +23,8 @@ use report::{
     report_device_lost, should_log_uncaptured,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use report::DIAGNOSTIC_TEST_LOCK;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
 
 /// Shared callback state owned by a [`Gpu`] and cloned into a [`super::Renderer`]'s [`GpuHost`].

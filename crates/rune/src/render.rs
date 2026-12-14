@@ -12,6 +12,8 @@ use crate::text::Atlas;
 mod device;
 mod facade;
 mod gpu_loss;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use gpu_loss::DIAGNOSTIC_TEST_LOCK;
 pub(crate) mod loss_latch;
 mod offscreen;
 #[cfg(target_os = "macos")]

@@ -354,6 +354,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     let s_sink = stages.clone();
     let e_sink = encoded.clone();
     let app = App::new(AppSpec::new("stage-headless", (32.0, 24.0), || (), |_, _| el().child(text("hi"))))
+        .cpu_first(crate::CpuFirst::Off)
         .on_frame_stage(move |e| s_sink.borrow_mut().push(e.clone()))
         .on_frame_encoded(move |f| e_sink.borrow_mut().push((f.seq(), f.outcome())));
     let snap = std::env::temp_dir().join(format!("rune-stage-headless-{}.png", std::process::id()));

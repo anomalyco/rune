@@ -587,7 +587,9 @@ fn backdrop_blur_reads_prevent_edge_tile_culling() {
     let (px1, _) = paint_cpu(&blur_visible, size, CLEAR, 1);
     let (px2, _) = paint_cpu(&blur_visible, size, CLEAR, 2);
     assert_eq!(px1, px2, "1-thread and 2-thread backdrop blur on odd viewport must match bit-for-bit");
-    let sample = ((44 * size.0 + 84) * 4) as usize;
+    // Sample at the green/red stripe boundary (x=80) inside the blur rect [72..96]: with sigma=2,
+    // x=84 sits 4 px (2σ) deep inside the 8 px red stripe [80..88], whereas x=80 mixes both stripes.
+    let sample = ((44 * size.0 + 80) * 4) as usize;
     let bgra = &px1[sample..sample + 4];
     // Blurred mix of red ([0.9, 0.1, 0.1]) and green ([0.1, 0.85, 0.2]) stripes has both R and G > 50.
     assert!(

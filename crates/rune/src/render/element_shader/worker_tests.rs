@@ -277,11 +277,13 @@ fn worker_drop_cancels_queued_jobs_and_joins_in_flight_before_returning() {
 
 #[test]
 fn worker_panic_settles_in_flight_wakes_and_recovers_for_next_job() {
+    let (entered_tx, entered_rx) = mpsc::channel();
     let (wake, wakes, wake_rx) = counting_wake();
     let mut worker: WorkerCore<bool, u64> = WorkerCore::default();
 
     assert_eq!(
-        worker.enqueue(key(7), Priority::Demand, Some(Arc::clone(&wake)), true, |k, &should_panic, _| {
+        worker.enqueue(key(7), Priority::Demand, Some(Arc::clone(&wake)), true, move |k, &should_panic, _| {
+            entered_tx.send(()).ok();
             if should_panic {
                 panic!("simulated shader compile panic");
             }
@@ -289,6 +291,7 @@ fn worker_panic_settles_in_flight_wakes_and_recovers_for_next_job() {
         }),
         EnqueueStatus::Pending,
     );
+    entered_rx.recv().expect("key 7 in flight");
 
     // Synchronous wait must wake cleanly on worker panic without deadlocking.
     assert_eq!(worker.wait_for(key(7)), WaitOutcome::Settled);
@@ -299,10 +302,15 @@ fn worker_panic_settles_in_flight_wakes_and_recovers_for_next_job() {
     assert_eq!(wakes.load(Ordering::Acquire), 1);
 
     // Enqueuing a new job after panic respawns the worker cleanly.
+    let (entered8_tx, entered8_rx) = mpsc::channel();
     assert_eq!(
-        worker.enqueue(key(8), Priority::Demand, None, false, |k, _, _| Ok(k.content_hash)),
+        worker.enqueue(key(8), Priority::Demand, None, false, move |k, _, _| {
+            entered8_tx.send(()).ok();
+            Ok(k.content_hash)
+        }),
         EnqueueStatus::Pending,
     );
+    entered8_rx.recv().expect("key 8 in flight");
     assert_eq!(worker.wait_for(key(8)), WaitOutcome::Settled);
     let done2 = worker.drain_completed();
     assert_eq!(done2.len(), 1);

@@ -108,6 +108,8 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
         (192.0, 192.0),
         Env::new(true, 1.0),
     );
+    rt.images.set_backing(crate::pixels::Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(dev_key));
 
     // Draw each of images 0..19 until uploaded and rendered.
     for img in &imgs {
