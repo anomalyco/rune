@@ -600,7 +600,7 @@ fn shared_window_external_destroy_marks_closed_runs_on_close_once_flushes_clipbo
     );
 
     fn on_close_copy(s: &mut ProbeState, tx: &mut Tx) {
-        tx.copy_text_or_html("destroyed-copy", None);
+        tx.copy_text_or_html("destroyed-copy".to_owned(), None);
         s.tag = "destroyed";
         s.events.lock().unwrap().push("close".into());
     }
