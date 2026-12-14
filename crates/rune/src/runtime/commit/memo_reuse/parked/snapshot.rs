@@ -230,6 +230,7 @@ fn build_parked_subtree(
     nested_flats: Box<[NestedFlat]>,
     memo_owned: &HashSet<usize>,
     local_seen: &mut HashSet<usize>,
+    probe_seen: &mut HashSet<usize>,
     max_bytes: usize,
 ) -> Option<ParkedFlatSubtree> {
     let slice = &old_nodes[flat.start..flat.start + flat.len];
@@ -383,7 +384,7 @@ fn build_parked_subtree(
         parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
     let snap_bytes = layout_snap.as_ref().map_or(0, ParkedLayoutSnap::estimated_bytes);
     let estimated_bytes = size_of::<ParkedFlatCore>()
-        .saturating_add(estimate_nodes_backing_bytes(&nodes, memo_owned, local_seen))
+        .saturating_add(estimate_nodes_backing_bytes(&nodes, memo_owned, local_seen, probe_seen))
         .saturating_add(
             nodes
                 .len()
@@ -552,6 +553,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     let mut max_covered_end = 0usize;
     let mut memo_owned: Option<HashSet<usize>> = None;
     let mut local_seen: HashSet<usize> = HashSet::default();
+    let mut probe_seen: HashSet<usize> = HashSet::default();
 
     for (key, start, len) in candidates {
         if memo.park_staging.len() >= MAX_PARKED_SUBTREES
@@ -611,6 +613,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             nested,
             owned,
             &mut local_seen,
+            &mut probe_seen,
             max_bytes.saturating_sub(staged_bytes),
         ) {
             staged_nodes += parked.core.nodes.len();

@@ -266,7 +266,10 @@ impl Measurement<'_> {
                     skip_anchor_on_reorder,
                     |dropped_key| {
                         if committing {
-                            memo.note_dropped_virtual_row(crate::memo::virtual_row_tag(path, dropped_key));
+                            crate::memo::note_dropped_virtual_row_active(
+                                memo,
+                                crate::memo::virtual_row_tag(path, dropped_key),
+                            );
                         }
                     },
                 )
@@ -312,7 +315,22 @@ impl Measurement<'_> {
             if let Some(undo) = self.splice_undo.as_mut() {
                 undo.promote_full(path, v);
             }
-            let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
+            let memo = &mut *self.memo;
+            let notify_dropped = self.committing && source.is_some();
+            let (anchor, renamed) = v.set_keys_deduping_notifying(
+                keys,
+                self.commits,
+                anchor_offset,
+                skip_anchor_on_reorder,
+                |dropped_key| {
+                    if notify_dropped {
+                        crate::memo::note_dropped_virtual_row_active(
+                            memo,
+                            crate::memo::virtual_row_tag(path, dropped_key),
+                        );
+                    }
+                },
+            );
             if !renamed.is_empty() {
                 let sibling_count = v.keys.len();
                 let duplicates: Vec<_> = renamed.iter().map(|(_, key)| {

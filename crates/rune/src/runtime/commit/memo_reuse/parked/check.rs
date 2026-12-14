@@ -180,13 +180,48 @@ pub(super) fn validate_flat_slice(
     true
 }
 
+/// Runs a nested byte-accounting helper (`&mut HashSet<usize> -> usize`) against both immutable
+/// `memo_owned` and reusable `local_seen` without cloning `memo_owned`.
+///
+/// When `memo_owned` is non-empty, discovers the helper's touched `Rc` addresses in a tiny cleared
+/// `probe` scratch set, pre-seeds any address already present in `memo_owned` into `local_seen`,
+/// and returns the exact deduplicated byte count (identical to cloning `memo_owned`).
+#[inline]
+fn measure_dedup_against_memo(
+    memo_owned: &HashSet<usize>,
+    local_seen: &mut HashSet<usize>,
+    probe: &mut HashSet<usize>,
+    mut measure: impl FnMut(&mut HashSet<usize>) -> usize,
+) -> usize {
+    if memo_owned.is_empty() {
+        return measure(local_seen);
+    }
+    probe.clear();
+    let raw = measure(probe);
+    let mut needs_rerun = false;
+    for &addr in probe.iter() {
+        if memo_owned.contains(&addr) {
+            local_seen.insert(addr);
+            needs_rerun = true;
+        } else if local_seen.contains(&addr) {
+            needs_rerun = true;
+        }
+    }
+    if !needs_rerun {
+        local_seen.extend(probe.drain());
+        return raw;
+    }
+    measure(local_seen)
+}
+
 /// Estimates backing bytes of `nodes`, deduplicating `Rc`s already owned by `memo_owned` (read
-/// immutably with zero cloning) and within this subtree using a reusable cleared `local_seen`
-/// scratch set.
+/// immutably with zero cloning) and within this subtree using reusable cleared `local_seen` and
+/// `probe` scratch sets.
 pub(super) fn estimate_nodes_backing_bytes(
     nodes: &[Node],
     memo_owned: &HashSet<usize>,
     local_seen: &mut HashSet<usize>,
+    probe: &mut HashSet<usize>,
 ) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     local_seen.clear();
@@ -207,17 +242,24 @@ pub(super) fn estimate_nodes_backing_bytes(
         if let Some(h) = n.handlers.get() {
             let addr = std::ptr::from_ref(h).addr();
             if !memo_owned.contains(&addr) && local_seen.insert(addr) {
+                let inline_bytes = measure_dedup_against_memo(memo_owned, local_seen, probe, |s| {
+                    h.inline_closure_heap_bytes_dedup(s)
+                });
                 bytes = bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(size_of_val(h))
-                    .saturating_add(h.inline_closure_heap_bytes_dedup(local_seen));
+                    .saturating_add(inline_bytes);
                 if let Some(r) = h.rare.get() {
                     let r_addr = std::ptr::from_ref(r).addr();
                     if !memo_owned.contains(&r_addr) && local_seen.insert(r_addr) {
+                        let rare_bytes =
+                            measure_dedup_against_memo(memo_owned, local_seen, probe, |s| {
+                                r.closure_heap_bytes_dedup(s)
+                            });
                         bytes = bytes
                             .saturating_add(rc_hdr)
                             .saturating_add(size_of_val(r))
-                            .saturating_add(r.closure_heap_bytes_dedup(local_seen));
+                            .saturating_add(rare_bytes);
                     }
                 }
             }
@@ -248,15 +290,21 @@ pub(super) fn estimate_nodes_backing_bytes(
                 let spec: &crate::el::TextSpec = &tn.spec;
                 let addr = std::ptr::from_ref(spec).addr();
                 if !memo_owned.contains(&addr) && local_seen.insert(addr) {
-                    bytes = bytes
-                        .saturating_add(rc_hdr)
-                        .saturating_add(spec.retained_bytes(local_seen));
+                    let spec_bytes =
+                        measure_dedup_against_memo(memo_owned, local_seen, probe, |s| {
+                            spec.retained_bytes(s)
+                        });
+                    bytes = bytes.saturating_add(rc_hdr).saturating_add(spec_bytes);
                 }
             }
             if let Some(c) = ex.cold.get() {
                 let addr = std::ptr::from_ref(c).addr();
                 if !memo_owned.contains(&addr) && local_seen.insert(addr) {
-                    bytes = bytes.saturating_add(c.retained_bytes(local_seen, false));
+                    let cold_bytes =
+                        measure_dedup_against_memo(memo_owned, local_seen, probe, |s| {
+                            c.retained_bytes(s, false)
+                        });
+                    bytes = bytes.saturating_add(cold_bytes);
                 }
             }
         }

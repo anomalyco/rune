@@ -811,3 +811,84 @@ fn virtual_row_cold_entries_use_isolated_budget_drop_on_removal_and_protect_tabs
     );
     assert_cold_gauge_exact(&cache);
 }
+
+#[test]
+fn live_runtime_virtual_rows_evict_dropped_row_memos_on_splice_and_full_rekey() {
+    use std::borrow::Cow;
+
+    use crate::{Cx, El, GrowthSpec, Runtime, ScrollSpec, VirtualFill};
+
+    struct ListState {
+        keys: Vec<String>,
+    }
+
+    fn view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_rows(
+                                s.keys.len(),
+                                24.0,
+                                |s: &ListState, i| Cow::Borrowed(s.keys[i].as_str()),
+                                |s: &ListState, i| {
+                                    let k = &s.keys[i];
+                                    memo(format!("row-{k}"), 1u32, || text(k.as_str()).h(24.0))
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        ListState { keys: (0..40).map(|i| format!("k{i}")).collect() },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let has_row_memo = |rt: &Runtime<ListState>, suffix: &str| {
+        rt.commit.memo.entries.keys().any(|id| id.ends_with(suffix))
+    };
+    assert!(has_row_memo(&rt, "/row-k2"), "k2 memo must be live after initial mount");
+    assert!(has_row_memo(&rt, "/row-k3"), "k3 memo must be live after initial mount");
+
+    // 1. Bounded splice deletion (1 of 40 keys <= 25%) routes through live TLS MemoCache and
+    //    evicts k2 immediately on keep_since instead of retaining it cold.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys.remove(2);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !has_row_memo(&rt, "/row-k2"),
+        "bounded splice deletion must evict dropped virtual-row memo from live MemoCache",
+    );
+    assert!(has_row_memo(&rt, "/row-k3"), "surviving mounted row k3 stays cached");
+    assert_cold_gauge_exact(&rt.commit.memo);
+
+    // 2. Full rekey (> 25% keys replaced) also routes dropped keys to the live TLS MemoCache and
+    //    evicts dropped mounted row k3 immediately.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys = (0..40).map(|i| format!("fresh-{i}")).collect();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !has_row_memo(&rt, "/row-k3"),
+        "full rekey must evict dropped virtual-row memo from live MemoCache",
+    );
+    assert!(has_row_memo(&rt, "/row-fresh-0"), "new mounted row fresh-0 is cached");
+    assert_cold_gauge_exact(&rt.commit.memo);
+}

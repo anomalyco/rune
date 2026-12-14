@@ -508,3 +508,85 @@ fn inline_row_key_drawn_shown_and_entering_allocate_zero_heap_for_short_keys() {
     assert!(v.entering.iter().all(RowKey::is_inline));
     assert!(v.estimated_bytes() > 0);
 }
+
+#[test]
+fn places_splice_range_handles_forward_and_backward_shifts_across_hash_collisions() {
+    let hash_fn = |k: &str| -> u32 {
+        if k.starts_with("col-tail-") {
+            0xCAFE_0001
+        } else if k.starts_with("col-head-") {
+            0xCAFE_0002
+        } else {
+            Places::hash(k)
+        }
+    };
+
+    let assert_all_indexed = |places: &Places, keys: &[RowKey], step: &str| {
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(
+                places.get_hashed(keys, k, hash_fn(k)),
+                Some(i),
+                "{step}: key {k:?} must resolve to index {i}",
+            );
+        }
+        let expected_heap: usize = keys.iter().map(RowKey::heap_bytes).sum();
+        assert_eq!(places.keys_heap_bytes(), expected_heap, "{step}: keys_heap_bytes");
+    };
+
+    // 64 keys so `small_side_limit = by_hash.len() / 8 >= 7`, guaranteeing small-prefix and
+    // small-suffix shift branches run on the 3-key colliding clusters at both ends.
+    let mut keys: Vec<RowKey> = Vec::with_capacity(64);
+    for i in 0..3 {
+        keys.push(RowKey::from(format!("col-head-{i}")));
+    }
+    for i in 3..61 {
+        keys.push(RowKey::from(format!("mid-{i}")));
+    }
+    for i in 0..3 {
+        keys.push(RowKey::from(format!("col-tail-{i}")));
+    }
+    let (mut places, renamed) = Places::from_keys_deduping_with(&mut keys, hash_fn);
+    assert!(renamed.is_empty());
+    assert_eq!(places.collided_len(), 4, "2 collided keys per 3-key colliding cluster");
+    assert_all_indexed(&places, &keys, "initial");
+
+    // 1. Near-tail forward shift (+1, then +2) directly before adjacent hash-colliding keys.
+    let tail_start = keys.len() - 3;
+    places.splice_range_with(&mut keys, tail_start..tail_start, vec![RowKey::from("ins-t0")], hash_fn);
+    assert_all_indexed(&places, &keys, "near-tail-insert-1");
+
+    let tail_start = keys.len() - 3;
+    places.splice_range_with(
+        &mut keys,
+        tail_start..tail_start,
+        vec![RowKey::from("ins-t1"), RowKey::from("ins-t2")],
+        hash_fn,
+    );
+    assert_all_indexed(&places, &keys, "near-tail-insert-2");
+
+    // 2. Near-tail backward shift (-2) right before the colliding tail cluster.
+    let tail_start = keys.len() - 3;
+    places.splice_range_with(&mut keys, tail_start - 2..tail_start, Vec::new(), hash_fn);
+    assert_all_indexed(&places, &keys, "near-tail-delete-2");
+
+    // 3. Near-front delete (-2, so prefix raw indices shift forward by +2) right after the
+    //    colliding head cluster.
+    places.splice_range_with(&mut keys, 3..5, Vec::new(), hash_fn);
+    assert_all_indexed(&places, &keys, "near-front-delete-2");
+
+    // 4. Near-front insert (+2, so prefix raw indices shift backward by -2) right after the
+    //    colliding head cluster.
+    places.splice_range_with(
+        &mut keys,
+        3..3,
+        vec![RowKey::from("ins-h0"), RowKey::from("ins-h1")],
+        hash_fn,
+    );
+    assert_all_indexed(&places, &keys, "near-front-insert-2");
+
+    // 5. Removing the primary occupant of a colliding bucket promotes a surviving secondary key.
+    let tail_start = keys.len() - 3;
+    places.splice_range_with(&mut keys, tail_start..tail_start + 1, Vec::new(), hash_fn);
+    assert_all_indexed(&places, &keys, "remove-colliding-primary");
+    assert_eq!(places.get_hashed(&keys, "col-tail-0", hash_fn("col-tail-0")), None);
+}

@@ -141,3 +141,22 @@ impl MemoCache {
             .count()
     }
 }
+
+/// Marks `tag` (`virtual_row_tag(list_path, row_key)`) dropped on the live active [`MemoCache`]
+/// inside the thread-local memo scope (used during `measure` while `Measurement::memo` holds an
+/// empty placeholder), falling back to `fallback` when no memo scope is active.
+pub(crate) fn note_dropped_virtual_row_active(fallback: &mut MemoCache, tag: u64) {
+    if tag == 0 {
+        return;
+    }
+    let routed = super::super::SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else {
+            return false;
+        };
+        s.cache.note_dropped_virtual_row(tag);
+        true
+    });
+    if !routed {
+        fallback.note_dropped_virtual_row(tag);
+    }
+}

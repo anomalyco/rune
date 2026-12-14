@@ -318,35 +318,37 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     fn view(s: &ListTabState, _: &mut Cx<ListTabState>) -> El {
         let _ = s.tick;
         let body = if s.tab == 0 {
-            col()
-                .key("scroll-host")
-                .w_full()
-                .h(200.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(
-                    col()
-                        .key("rows")
-                        .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_fill(VirtualFill::Eager)
-                        .virtual_overscan(0.5, 0.25)
-                        .virtual_rows(
-                            120,
-                            24.0,
-                            |_: &ListTabState, i| Cow::Owned(format!("r-{i}")),
-                            |_: &ListTabState, i| {
-                                // 5-node row memo (>= MIN_PARK_LEN = 4) inside a live virtual list.
-                                memo(format!("vrow-{i}"), 1u32, || {
-                                    row().w_full().h(24.0).children([
-                                        text(format!("{i}")).key("n"),
-                                        el().size(2.0, 14.0).fill(Color::WHITE).key("bar"),
-                                        text("item").key("lbl"),
-                                        text("meta").key("meta"),
-                                    ])
-                                })
-                            },
-                        ),
-                )
+            crate::memo::region("list-tab", || {
+                col()
+                    .key("scroll-host")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_overscan(0.5, 0.25)
+                            .virtual_rows(
+                                120,
+                                24.0,
+                                |_: &ListTabState, i| Cow::Owned(format!("r-{i}")),
+                                |_: &ListTabState, i| {
+                                    // 5-node row memo (>= MIN_PARK_LEN = 4) inside a live virtual list.
+                                    memo(format!("vrow-{i}"), 1u32, || {
+                                        row().w_full().h(24.0).children([
+                                            text(format!("{i}")).key("n"),
+                                            el().size(2.0, 14.0).fill(Color::WHITE).key("bar"),
+                                            text("item").key("lbl"),
+                                            text("meta").key("meta"),
+                                        ])
+                                    })
+                                },
+                            ),
+                    )
+            })
         } else {
             col().key("other-tab").w_full().h(200.0).child(text("Other").key("o"))
         };

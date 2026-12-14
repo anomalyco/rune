@@ -208,14 +208,14 @@ impl Places {
 
     /// Removes `key` from `self` while `keys` still holds pre-splice indices, promoting any
     /// surviving collided key with the same 32-bit hash back into `by_hash`.
-    fn remove_key(&mut self, keys: &[RowKey], key: &RowKey) {
+    fn remove_key_with(&mut self, keys: &[RowKey], key: &RowKey, hash_fn: &impl Fn(&str) -> u32) {
         let heap = key.heap_bytes();
         self.keys_heap_bytes = self.keys_heap_bytes.saturating_sub(heap);
         if self.collided.remove(key.as_str()).is_some() {
             self.collided_heap_bytes = self.collided_heap_bytes.saturating_sub(heap);
             return;
         }
-        let hash = Self::hash(key);
+        let hash = hash_fn(key);
         let Some(&raw) = self.by_hash.get(&hash) else { return };
         let i = self.decode(raw);
         if keys[i].as_bytes() != key.as_bytes() {
@@ -225,7 +225,7 @@ impl Places {
             self.by_hash.remove(&hash);
             return;
         }
-        let promote = self.collided.keys().find(|ck| Self::hash(ck) == hash).cloned();
+        let promote = self.collided.keys().find(|ck| hash_fn(ck) == hash).cloned();
         if let Some(ck) = promote
             && let Some(c_raw) = self.collided.remove(&ck)
         {
@@ -237,25 +237,44 @@ impl Places {
         }
     }
 
+    /// Updates a single surviving key's stored index by `add_raw`. Checks `collided` BEFORE
+    /// `by_hash` because `by_hash` and `collided` are strictly disjoint: checking `collided`
+    /// first guarantees a colliding secondary key never matches an already-shifted primary bucket.
     #[inline]
-    fn adjust_live_index(&mut self, key: &RowKey, live_i: usize, add_raw: u32) {
-        let head = self.head_offset;
-        let hash = Self::hash(key);
-        if let Some(raw) = self.by_hash.get_mut(&hash)
-            && (raw.wrapping_add(head) as usize) == live_i
+    fn adjust_live_index_with(
+        &mut self,
+        key: &RowKey,
+        live_i: usize,
+        add_raw: u32,
+        hash_fn: &impl Fn(&str) -> u32,
+    ) {
+        if !self.collided.is_empty()
+            && let Some(raw) = self.collided.get_mut(key.as_str())
         {
             *raw = raw.wrapping_add(add_raw);
             return;
         }
-        if let Some(raw) = self.collided.get_mut(key.as_str()) {
+        let head = self.head_offset;
+        let hash = hash_fn(key);
+        if let Some(raw) = self.by_hash.get_mut(&hash)
+            && (raw.wrapping_add(head) as usize) == live_i
+        {
             *raw = raw.wrapping_add(add_raw);
         }
     }
 
     /// Shifts surviving indices after `keys[prefix..old_hi]` have been removed and before
     /// `keys.splice` runs: `O(1)` for prepend/pop-front/append/truncate, `O(min(prefix, suffix))`
-    /// near either end, and a zero-alloc linear `values_mut` sweep for deep mid-list edits.
-    fn shift_after_remove(&mut self, keys: &[RowKey], prefix: usize, old_hi: usize, delta: isize) {
+    /// near either end (iterating in the collision-free direction), and a zero-alloc linear
+    /// `values_mut` sweep for deep mid-list edits.
+    fn shift_after_remove_with(
+        &mut self,
+        keys: &[RowKey],
+        prefix: usize,
+        old_hi: usize,
+        delta: isize,
+        hash_fn: &impl Fn(&str) -> u32,
+    ) {
         if delta == 0 {
             return;
         }
@@ -271,15 +290,27 @@ impl Places {
         let small_side_limit = self.by_hash.len() / 8;
         if prefix < suffix && prefix <= small_side_limit {
             let neg_delta = delta_u32.wrapping_neg();
-            for (i, key) in keys[..prefix].iter().enumerate() {
-                self.adjust_live_index(key, i, neg_delta);
+            if delta < 0 {
+                for i in (0..prefix).rev() {
+                    self.adjust_live_index_with(&keys[i], i, neg_delta, hash_fn);
+                }
+            } else {
+                for (i, key) in keys[..prefix].iter().enumerate() {
+                    self.adjust_live_index_with(key, i, neg_delta, hash_fn);
+                }
             }
             self.head_offset = self.head_offset.wrapping_add(delta_u32);
             return;
         }
         if suffix <= small_side_limit {
-            for (off, key) in keys[old_hi..].iter().enumerate() {
-                self.adjust_live_index(key, old_hi + off, delta_u32);
+            if delta > 0 {
+                for i in (old_hi..keys.len()).rev() {
+                    self.adjust_live_index_with(&keys[i], i, delta_u32, hash_fn);
+                }
+            } else {
+                for (off, key) in keys[old_hi..].iter().enumerate() {
+                    self.adjust_live_index_with(key, old_hi + off, delta_u32, hash_fn);
+                }
             }
             return;
         }
@@ -305,20 +336,31 @@ impl Places {
         range: Range<usize>,
         new_keys: Vec<RowKey>,
     ) {
+        self.splice_range_with(keys, range, new_keys, Self::hash);
+    }
+
+    pub(super) fn splice_range_with(
+        &mut self,
+        keys: &mut Vec<RowKey>,
+        range: Range<usize>,
+        new_keys: Vec<RowKey>,
+        hash_fn: impl Fn(&str) -> u32,
+    ) {
         let old_len = keys.len();
         let added = new_keys.len();
         let new_len = old_len - range.len() + added;
         assert_row_count_fits_u32(new_len);
         let delta = added as isize - range.len() as isize;
         for key in &keys[range.clone()] {
-            self.remove_key(keys, key);
+            self.remove_key_with(keys, key, &hash_fn);
         }
-        self.shift_after_remove(keys, range.start, range.end, delta);
+        self.shift_after_remove_with(keys, range.start, range.end, delta, &hash_fn);
         keys.splice(range.clone(), new_keys);
         if added > 0 {
             self.reserve(added);
             for idx in range.start..range.start + added {
-                self.insert(keys, &keys[idx], idx);
+                let hash = hash_fn(&keys[idx]);
+                self.insert_hashed(keys, &keys[idx], hash, idx);
             }
         }
         if delta < 0 {

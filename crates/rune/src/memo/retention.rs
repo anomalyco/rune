@@ -12,7 +12,7 @@ use super::{Built, MemoCache};
 mod slru;
 mod vrow;
 
-pub(crate) use vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+pub(crate) use vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, note_dropped_virtual_row_active};
 
 pub(super) static MEMO_LIVE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.live");
 pub(super) static MEMO_COLD_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.cold");
@@ -606,14 +606,12 @@ impl MemoCache {
                 vrow_max_bytes,
             );
         }
-        let view_max_cold = max_cold.saturating_sub(vrow_cold_count);
-        let view_max_bytes = max_cold_bytes.saturating_sub(vrow_cold_bytes);
-        if view_cold_count > view_max_cold || view_cold_bytes > view_max_bytes {
+        if view_cold_count > max_cold || view_cold_bytes > max_cold_bytes {
             self.evict_cold_slru(
                 &mut view_cold_count,
                 &mut view_cold_bytes,
-                view_max_cold,
-                view_max_bytes,
+                max_cold,
+                max_cold_bytes,
             );
         }
         if self.entries.len() + self.digest_entries.len() < before {
