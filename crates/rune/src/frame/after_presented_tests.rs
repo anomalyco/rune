@@ -521,3 +521,37 @@ fn tracker_drawable_supersession_all_discarded_delivers_discarded_and_early_pres
     assert_eq!(out, vec![(50, PresentedOutcome::Discarded)]);
     assert!(tracker.is_empty());
 }
+
+#[test]
+fn tracker_surface_replacement_discards_old_generation_waiters_and_isolates_new_surface() {
+    let t_new = crate::time::now() + Duration::from_millis(24);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Surface gen 0 arms callback 10 on Drawable(1) and carries forward onto Drawable(2).
+    assert!(tracker.push(WaitKind::Drawable(1), vec![10]).is_empty());
+    tracker.rearm_drawable(2);
+    assert!(tracker.has_pending_drawable());
+
+    // GPU recovery or same-device surface recreation replaces the surface: old-generation waiters
+    // MUST be discarded immediately and can never receive `Presented` from a replacement surface.
+    tracker.on_surface_replaced(&mut out);
+    assert_eq!(out, vec![(10, PresentedOutcome::Discarded)]);
+    assert!(tracker.is_empty());
+    assert!(!tracker.has_pending_drawable());
+    out.clear();
+
+    // Late completions arriving for old-surface seqs after replacement are ignored.
+    tracker.complete_drawable(1, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    tracker.complete_drawable(2, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    assert!(out.is_empty());
+
+    // A waiter pushed on the replacement surface (gen 1) carries forward and completes normally.
+    assert!(tracker.push(WaitKind::Drawable(3), vec![30]).is_empty());
+    tracker.rearm_drawable(4);
+    tracker.complete_drawable(3, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    tracker.complete_drawable(4, PresentedOutcome::Presented(Some(t_new)), &mut out);
+    assert_eq!(out, vec![(30, PresentedOutcome::Presented(Some(t_new)))]);
+    assert!(tracker.is_empty());
+}

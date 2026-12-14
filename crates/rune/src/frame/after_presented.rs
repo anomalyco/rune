@@ -16,9 +16,12 @@
 //!   batch's last tracked sequence is discarded with no newer feedback armed, the host makes at
 //!   most one bounded follow-up commit attempt per batch while the surface stays shown, then
 //!   waits quietly for a future real commit if that retry is also discarded.
-//! - macOS windows: Metal drawable presentation feedback (`Presented(Some(at))` when displayed,
-//!   `Discarded` when Metal skips the drawable with `presentedTime == 0`), falling back to the
-//!   event-loop turn after present (`Presented(None)`) if the Metal layer cannot be hooked.
+//! - macOS windows: Metal drawable presentation feedback (`Presented(Some(at))` when displayed),
+//!   carrying pending callbacks forward across superseding commits on the same live, shown
+//!   surface so a superseded drawable reporting `presentedTime == 0` stays armed for the newer
+//!   drawable's scanout timestamp; delivers `Discarded` when hidden, closed, the surface is
+//!   replaced, or all in-flight tracked drawables discard, and falls back to the event-loop turn
+//!   after present (`Presented(None)`) if the Metal layer cannot be hooked.
 //! - Windows windows: DXGI presentation feedback when active, else the event-loop turn after
 //!   present (`Presented(None)`).
 //! - Other hosts (X11, non-Wayland overlays, CPU renderers, web, headless): next turn after
@@ -86,10 +89,13 @@ impl Tx {
     /// [`PresentedOutcome::Presented(Some(at))`](PresentedOutcome::Presented), carrying callbacks
     /// forward across superseding commits while the surface stays shown) and falls back to
     /// `wl_surface.frame` done on layer-shell surfaces (`Presented(None)`). On macOS, uses Metal
-    /// drawable presentation feedback
-    /// (`Presented(Some(at))` when displayed, [`PresentedOutcome::Discarded`] when Metal skips
-    /// the drawable with `presentedTime == 0`), falling back to the next event-loop turn
-    /// (`Presented(None)`) when the layer cannot be hooked. On Windows, uses DXGI presentation
+    /// drawable presentation feedback (`Presented(Some(at))` when displayed), carrying pending
+    /// callbacks forward across superseding commits on the same live, shown surface so a
+    /// superseded drawable reporting `presentedTime == 0` waits for the newer drawable's scanout
+    /// timestamp; reports [`PresentedOutcome::Discarded`] when the window hides or closes, its
+    /// surface is replaced, or all tracked in-flight drawables discard, and falls back to the next
+    /// event-loop turn (`Presented(None)`) when the layer cannot be hooked. On Windows, uses DXGI
+    /// presentation
     /// feedback when active and the event-loop turn after present (`Presented(None)`) otherwise.
     ///
     /// Frames with no queued callback pay zero cost (no feedback object is requested and
@@ -245,18 +251,18 @@ enum TrackedWait {
     /// while `Presented(_)` on any tracked sequence completes immediately and discarding the last
     /// tracked sequence reports `PresentedOutcome::Discarded`.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
-    Drawable { seqs: VecDeque<u64> },
+    Drawable { seqs: VecDeque<u64>, surface_gen: u64 },
     /// Waiting for the next event-loop turn after `present` returned (`Presented(None)`).
     NextTurn { ready: bool },
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-impl From<WaitKind> for TrackedWait {
-    fn from(wait: WaitKind) -> Self {
+impl TrackedWait {
+    fn from_wait(wait: WaitKind, surface_gen: u64) -> Self {
         match wait {
             WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: VecDeque::from([seq]), retries: 0 },
             WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
-            WaitKind::Drawable(seq) => Self::Drawable { seqs: VecDeque::from([seq]) },
+            WaitKind::Drawable(seq) => Self::Drawable { seqs: VecDeque::from([seq]), surface_gen },
             WaitKind::NextTurn { ready } => Self::NextTurn { ready },
         }
     }
@@ -275,6 +281,7 @@ struct InFlight {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct AfterPresentedTracker {
     in_flight: VecDeque<InFlight>,
+    surface_gen: u64,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -290,7 +297,7 @@ impl AfterPresentedTracker {
         } else {
             Vec::new()
         };
-        self.in_flight.push_back(InFlight { wait: wait.into(), ids });
+        self.in_flight.push_back(InFlight { wait: TrackedWait::from_wait(wait, self.surface_gen), ids });
         evicted
     }
 
@@ -388,8 +395,10 @@ impl AfterPresentedTracker {
     /// `PresentedOutcome::Discarded`.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn rearm_drawable(&mut self, seq: u64) {
+        let current_gen = self.surface_gen;
         for entry in &mut self.in_flight {
-            if let TrackedWait::Drawable { seqs } = &mut entry.wait
+            if let TrackedWait::Drawable { seqs, surface_gen } = &mut entry.wait
+                && *surface_gen == current_gen
                 && !seqs.contains(&seq)
             {
                 if seqs.len() >= MAX_PENDING {
@@ -511,11 +520,13 @@ impl AfterPresentedTracker {
         outcome: PresentedOutcome,
         out: &mut Vec<(u64, PresentedOutcome)>,
     ) {
+        let current_gen = self.surface_gen;
         let mut i = 0;
         while i < self.in_flight.len() {
             let matched = matches!(
                 &self.in_flight[i].wait,
-                TrackedWait::Drawable { seqs } if seqs.contains(&drawable_seq)
+                TrackedWait::Drawable { seqs, surface_gen }
+                    if *surface_gen == current_gen && seqs.contains(&drawable_seq)
             );
             if !matched {
                 i += 1;
@@ -528,7 +539,7 @@ impl AfterPresentedTracker {
                     }
                 }
                 PresentedOutcome::Discarded => {
-                    let empty = if let TrackedWait::Drawable { seqs } = &mut self.in_flight[i].wait {
+                    let empty = if let TrackedWait::Drawable { seqs, .. } = &mut self.in_flight[i].wait {
                         seqs.retain(|&s| s != drawable_seq);
                         seqs.is_empty()
                     } else {
@@ -550,7 +561,9 @@ impl AfterPresentedTracker {
     #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
         for entry in &self.in_flight {
-            if let TrackedWait::Drawable { seqs } = &entry.wait {
+            if let TrackedWait::Drawable { seqs, surface_gen } = &entry.wait
+                && *surface_gen == self.surface_gen
+            {
                 for &seq in seqs {
                     if !out.contains(&seq) {
                         out.push(seq);
@@ -576,6 +589,16 @@ impl AfterPresentedTracker {
         }
     }
 
+    /// Advances the surface generation when a window's surface is dropped or replaced (GPU
+    /// recovery, same-device surface recreation, or swap-chain alpha rebind) and drains every
+    /// in-flight batch from the replaced surface with [`PresentedOutcome::Discarded`], ensuring
+    /// an old surface's waiters never carry forward onto or receive `Presented` from a
+    /// replacement surface.
+    pub(crate) fn on_surface_replaced(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
+        self.surface_gen = self.surface_gen.wrapping_add(1);
+        self.discard_all(out);
+    }
+
     /// Drains every in-flight batch with [`PresentedOutcome::Discarded`] (for hide, close,
     /// surface loss, or GPU device loss).
     pub(crate) fn discard_all(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
@@ -587,6 +610,7 @@ impl AfterPresentedTracker {
     /// Clears in-flight tracking without emitting completions (used when teardown cancels all
     /// callbacks directly through [`AfterPresentedQueue::take_all_unanswered_ids`]).
     pub(crate) fn clear(&mut self) {
+        self.surface_gen = self.surface_gen.wrapping_add(1);
         self.in_flight.clear();
     }
 }
