@@ -550,11 +550,7 @@ impl RuntimeCore {
         let mut ime_tx = self.transaction(app);
         let finished = self.finish_ime(app, &mut ime_tx, true);
         if finished && std::mem::take(&mut ime_tx.live_only) {
-            ime_tx.commit = Commit::Animate;
-            ime_tx.asked_motion = false;
-            ime_tx.motion = None;
-            ime_tx.follow_edge = false;
-            ime_tx.color_motion = None;
+            ime_tx.strip_live_only_motion();
         }
         merge(one, ime_tx);
     }
@@ -573,11 +569,7 @@ impl RuntimeCore {
                     crate::runtime::fold_live(&mut live, took, &clear_tx);
                     crate::runtime::fold_local(&mut local, took, &clear_tx);
                     if took && clear_tx.live_only {
-                        clear_tx.commit = Commit::Animate;
-                        clear_tx.asked_motion = false;
-                        clear_tx.motion = None;
-                        clear_tx.follow_edge = false;
-                        clear_tx.color_motion = None;
+                        clear_tx.strip_live_only_motion();
                     }
                     merge(one, clear_tx);
                     cleared |= took;
@@ -592,11 +584,7 @@ impl RuntimeCore {
         crate::runtime::fold_live(&mut live, took, &ev_tx);
         crate::runtime::fold_local(&mut local, took, &ev_tx);
         if took && ev_tx.live_only {
-            ev_tx.commit = Commit::Animate;
-            ev_tx.asked_motion = false;
-            ev_tx.motion = None;
-            ev_tx.follow_edge = false;
-            ev_tx.color_motion = None;
+            ev_tx.strip_live_only_motion();
         }
         merge(one, ev_tx);
         let ran = cleared | took;
