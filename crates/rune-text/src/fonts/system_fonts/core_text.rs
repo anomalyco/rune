@@ -62,6 +62,19 @@ fn path_of(url: Option<CFRetained<CFType>>) -> Option<PathBuf> {
     Some(PathBuf::from(url.file_system_path(CFURLPathStyle::CFURLPOSIXPathStyle)?.to_string()))
 }
 
+/// The family name of `font` via CoreText's nullable `kCTFontFamilyNameAttribute`, or `None` when
+/// the font's `name` table lacks a family name or is empty. Calling `CTFont::family_name()` panics
+/// in `objc2-core-text` when `CTFontCopyFamilyName` returns `NULL`.
+unsafe fn font_family_name(font: &CTFont) -> Option<String> {
+    // SAFETY: `font` is a live `CTFont` and `kCTFontFamilyNameAttribute` is CoreText's
+    // read-only family-name attribute key.
+    unsafe { font.attribute(kCTFontFamilyNameAttribute) }?
+        .downcast::<CFString>()
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Every available public font family from CoreText's font collection, read from CoreText's
 /// descriptor metadata without walking font directories or opening font files.
 pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
@@ -306,9 +319,9 @@ fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
         // SAFETY: a font made from CoreText's descriptor, read for its name and file only.
         let (family, path) = unsafe {
             let font = CTFont::with_font_descriptor(&descriptor, 0.0, std::ptr::null());
-            (font.family_name().to_string(), path_of(font.attribute(kCTFontURLAttribute)))
+            (font_family_name(&font), path_of(font.attribute(kCTFontURLAttribute)))
         };
-        if is_pingfang(&family, path.as_deref()) {
+        if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
             return Vec::new();
         }
         if let Some(path) = path
@@ -423,8 +436,9 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
             .filter_map(|i| list.get(i))
             .filter_map(|descriptor| {
                 let font = CTFont::with_font_descriptor(&descriptor, 0.0, std::ptr::null());
+                let family = font_family_name(&font);
                 let path = path_of(font.attribute(kCTFontURLAttribute));
-                if is_pingfang(&font.family_name().to_string(), path.as_deref()) {
+                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
                     return None;
                 }
                 let via = path.is_none().then(|| {
@@ -456,9 +470,10 @@ fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CFRetain
                 Some(via) => CTFont::for_string(via, text, CFRange { location: 0, length: text.length() }),
                 None => entry.font.clone(),
             };
-            let family = font.family_name().to_string();
+            let family = font_family_name(&font);
+            let fam = family.as_deref().unwrap_or("");
             let path = path_of(font.attribute(kCTFontURLAttribute))?;
-            (!is_pingfang(&family, Some(&path)) && !is_last_resort(&family)).then_some(font)
+            (!is_pingfang(fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
         }
     })
 }
@@ -475,7 +490,26 @@ fn fallback_family_files_with(
     chars: &[char],
     locale: Option<&str>,
     chinese: &mut ChineseStore<'_>,
+    resolve_public: impl FnMut(&CTFont) -> Option<String>,
+) -> Vec<PathBuf> {
+    with_autorelease_pool(|| {
+        // SAFETY: queries the system UI font as CoreText's fallback base only.
+        let Some(base) =
+            (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) })
+        else {
+            return Vec::new();
+        };
+        fallback_family_files_for_base(&base, chars, locale, chinese, resolve_public, family_paths)
+    })
+}
+
+fn fallback_family_files_for_base(
+    base: &CTFont,
+    chars: &[char],
+    locale: Option<&str>,
+    chinese: &mut ChineseStore<'_>,
     mut resolve_public: impl FnMut(&CTFont) -> Option<String>,
+    mut resolve_family: impl FnMut(&str) -> Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     with_autorelease_pool(|| {
         let mut out: Vec<PathBuf> = Vec::new();
@@ -485,24 +519,32 @@ fn fallback_family_files_with(
         let mut seen: Vec<String> = Vec::new();
         // SAFETY: CoreText fonts made for the lookup and read for their names and files only.
         unsafe {
-            let Some(base) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
-            else {
-                return out;
+            let base_name = font_family_name(base);
+            let base_path = path_of(base.attribute(kCTFontURLAttribute));
+            let skip = |family: &Option<String>, path: &Option<PathBuf>, seen: &[String]| {
+                match family.as_deref() {
+                    Some(fam) => {
+                        base_name.as_deref() == Some(fam)
+                            || is_last_resort(fam)
+                            || seen.iter().any(|s| s == fam)
+                    }
+                    None => path.is_none() || *path == base_path,
+                }
             };
-            let base_name = base.family_name().to_string();
             let language = locale.map(CFString::from_str);
             for ch in chars {
                 let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
                 let range = CFRange { location: 0, length: text.length() };
                 let mut font =
-                    CTFont::for_string_with_language(&base, &text, range, language.as_deref());
-                let mut family = font.family_name().to_string();
+                    CTFont::for_string_with_language(base, &text, range, language.as_deref());
+                let mut family = font_family_name(&font);
+                let mut path = path_of(font.attribute(kCTFontURLAttribute));
                 // The system font itself (`.AppleSystemUIFont`, which is hidden too) already
                 // covered the character, and `.LastResort` means no installed font covers it
                 // (loading it as a fallback face would box every later fallback symbol). Check
                 // both before `resolve_public`, which reads every face name in the file (369 faces
                 // in `SFNS.ttf`).
-                if family == base_name || is_last_resort(&family) || seen.contains(&family) {
+                if skip(&family, &path, &seen) {
                     continue;
                 }
                 // PingFang (CoreText's Chinese fallback) draws with `hvgl` outlines, which no
@@ -512,14 +554,17 @@ fn fallback_family_files_with(
                 // the character goes to the first font of CoreText's cascade that has it and isn't
                 // PingFang, or to none. `chinese` remembers the family and the cascade, so only
                 // the first Chinese character of a kind asks CoreText for them.
-                if is_pingfang(&family, path_of(font.attribute(kCTFontURLAttribute)).as_deref()) {
-                    if let Some(files) =
-                        chinese.family(cjk_candidates(&family, locale), chinese_family_paths)
-                    {
-                        seen.push(family);
-                        for path in files {
-                            if !out.contains(&path) {
-                                out.push(path);
+                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+                    if let Some(files) = chinese.family(
+                        cjk_candidates(family.as_deref().unwrap_or(""), locale),
+                        chinese_family_paths,
+                    ) {
+                        if let Some(fam) = family {
+                            seen.push(fam);
+                        }
+                        for file in files {
+                            if !out.contains(&file) {
+                                out.push(file);
                             }
                         }
                         continue;
@@ -528,34 +573,44 @@ fn fallback_family_files_with(
                     // Chinese characters can fall back to different cascade fonts (or one to none
                     // and the next to a Japanese font).
                     let fonts =
-                        chinese.cascade(locale, || cascade_fonts(&base, language.as_deref()));
+                        chinese.cascade(locale, || cascade_fonts(base, language.as_deref()));
                     let Some(other) = stand_in(&fonts, *ch, &text) else {
                         continue;
                     };
-                    family = other.family_name().to_string();
+                    family = font_family_name(&other);
+                    path = path_of(other.attribute(kCTFontURLAttribute));
                     font = other;
-                    if family == base_name || is_last_resort(&family) || seen.contains(&family) {
+                    if skip(&family, &path, &seen) {
                         continue;
                     }
                 }
+                // A nameless fallback font has no family to deduplicate or match by name: load its
+                // file directly without calling `resolve_public` (which could pick a sibling face's
+                // family in a font collection) or `matching("")`.
+                let Some(family) = family else {
+                    if let Some(file) = path
+                        && !out.contains(&file)
+                    {
+                        out.push(file);
+                    }
+                    continue;
+                };
                 seen.push(family.clone());
                 // A hidden family (`.Hiragino Kaku Gothic Interface`, CoreText's Japanese
                 // fallback) can't be asked for by name, so its weights would never load: take the
                 // family of its file's first public face instead (Hiragino Sans, W0-W9). A file
                 // with no public face (`.SF Arabic`'s) is loaded from its own file only.
                 let family = if is_hidden(&family) {
-                    resolve_public(&font).unwrap_or(family)
+                    resolve_public(&font).filter(|s| !s.is_empty()).unwrap_or(family)
                 } else {
                     family
                 };
-                if family == base_name || families.contains(&family) {
+                if base_name.as_deref() == Some(family.as_str()) || families.contains(&family) {
                     continue;
                 }
-                for path in
-                    fallback_files(path_of(font.attribute(kCTFontURLAttribute)), &family, family_paths)
-                {
-                    if !out.contains(&path) {
-                        out.push(path);
+                for file in fallback_files(path, &family, &mut resolve_family) {
+                    if !out.contains(&file) {
+                        out.push(file);
                     }
                 }
                 families.push(family);
@@ -641,7 +696,7 @@ fn scan_public_family(url: &CFURL) -> Option<String> {
         let faces: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(faces);
         (0..faces.len()).filter_map(|i| faces.get(i)).find_map(|d| {
             let name = d.attribute(kCTFontFamilyNameAttribute)?.downcast::<CFString>().ok()?.to_string();
-            (!is_hidden(&name)).then_some(name)
+            (!name.is_empty() && !is_hidden(&name)).then_some(name)
         })
     }
 }

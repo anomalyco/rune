@@ -1,0 +1,1 @@
+- **IME composition in settled multi-line text fields no longer requeues shaped paragraphs.** Starting, updating, committing, or canceling an IME preedit (as well as unhinted display transitions and multi-edit revision jumps on settled layouts) now splices only the edited paragraph in place without copying the full document string or re-deferring unchanged shaped lines.

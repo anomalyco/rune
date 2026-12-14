@@ -37,7 +37,7 @@ use objc2_metal::{
     MTLCounterSamplingPoint, MTLCounterSet, MTLDevice, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLResourceOptions, MTLStorageMode, MTLVisibilityResultMode,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use crate::query_check::{

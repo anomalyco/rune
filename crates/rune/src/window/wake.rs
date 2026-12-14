@@ -76,6 +76,9 @@ pub(crate) enum WakeEvent {
     /// Windows: `WM_EXITSIZEMOVE` arrived on a window using `RUNE_RESIZE_SYNC` (`resize_sync`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ResizeSync(usize),
+    /// Windows: `WM_PASTE` (`0x0302`) arrived on a window (`platform::win32::wm_paste`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Paste(usize),
     /// Wayland: native `wl_data_device` drop events or pipe reads are ready for `Host::flush_files`.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     FileDrop,

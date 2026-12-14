@@ -569,7 +569,12 @@ impl Stack {
             if *id == target_id {
                 return Some(y);
             }
-            y += f64::from(g.h) + f64::from(mb);
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
         }
         None
     }

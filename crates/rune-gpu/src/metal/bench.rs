@@ -23,8 +23,8 @@ fn instructions() -> u64 {
 }
 
 pub(super) fn gpu() -> (wgpu::Device, wgpu::Queue) {
-    let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
-    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
+    rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
 }
 
 pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'e> {

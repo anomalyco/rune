@@ -94,7 +94,9 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     crate::runtime::hooks::register_edit();
     let model_flags = InputModelFlags::of(edit);
     let mut spec = if edit.is_secure() {
-        InputSpec::evict_model_from_pool(edit.model_id());
+        let model_id = edit.model_id();
+        InputSpec::evict_model_from_pool(model_id);
+        crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
         edit.refresh_view_snapshot_into(&mut pooled.edit);
@@ -106,20 +108,18 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
     spec.edit.set_single_line(false);
     spec.edit.sync_invariants();
-    let direct = register_direct_hint(&mut spec.edit);
-    let mut e = text(if direct {
-        TextStr::EMPTY
-    } else {
-        TextStr::from(spec.edit.display().0)
-    })
-    .font(style);
+    // `sync_input_content` borrows `spec.edit.text` directly on plain fields (certifying its
+    // edit hint) and stores an exact-fit preedit `Box<str>` with a certified preedit hint while
+    // composing, keeping settled multi-line paragraphs intact across IME lifecycles.
+    let mut e = text(TextStr::EMPTY)
+        .font(style);
     e.role = RoleTag::TEXTBOX;
     e.cold_mut().a11y.secure = spec.edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
         t.set_wrap_anywhere(spec.edit.is_secure());
         t.redacted = spec.edit.is_secure();
-        t.set_input_plain_content(direct);
+        t.sync_input_content(&mut spec.edit);
         if spec.edit.is_byte_order() {
             t.set_dir(TextDir::ByteOrder);
         }
@@ -447,12 +447,12 @@ impl El {
     /// Pair with [`revealed`](Self::revealed) to toggle plaintext display.
     pub fn secure(mut self) -> Self {
         self.cold_mut().a11y.secure = true;
-        if let Some(input) = self
-            .cold
+        if let Some(input) = self.cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
         {
             InputSpec::evict_model_from_pool(input.edit.model_id());
+            crate::text::ParagraphLayout::evict_model_edit_hints(input.edit.model_id());
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
@@ -504,7 +504,7 @@ impl El {
             input.edit.set_revealed(revealed);
             input.revealed_override = Some(revealed);
             if let Some(text) = &mut self.text {
-                text.sync_input_content(&input.edit);
+                text.sync_input_content(&mut input.edit);
             }
             self.sync_input_pills();
             self.sync_input_rich();
@@ -566,25 +566,6 @@ impl El {
     }
 }
 
-fn register_direct_hint(edit: &mut TextEdit) -> bool {
-    let direct = edit.is_direct_display();
-    if direct && !edit.text.is_empty() && !edit.is_secure() {
-        let text_hash = edit.certify_text_hash();
-        let last = edit
-            .last_edit()
-            .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted));
-        crate::text::ParagraphLayout::note_edit_hint(
-            edit.text.as_ptr().addr(),
-            edit.text.len(),
-            edit.model_id(),
-            edit.content_revision(),
-            text_hash,
-            last,
-        );
-    }
-    direct
-}
-
 impl El {
     /// Owned counterpart of [`text_input`]: moves an already-detached [`TextEdit`] view snapshot
     /// into the element without cloning `edit.text` a second time.
@@ -594,21 +575,22 @@ impl El {
         let model_flags = InputModelFlags::of(&edit);
         edit.set_single_line(false);
         edit.sync_invariants();
-        let direct = register_direct_hint(&mut edit);
-        let mut e = text(if direct { TextStr::EMPTY } else { TextStr::from(edit.display().0) }).font(style);
+        let mut e = text(TextStr::EMPTY).font(style);
         e.role = RoleTag::TEXTBOX;
         e.cold_mut().a11y.secure = edit.is_secure();
         if let Some(t) = &mut e.text {
             t.wrap = true;
             t.set_wrap_anywhere(edit.is_secure());
             t.redacted = edit.is_secure();
-            t.set_input_plain_content(direct);
+            t.sync_input_content(&mut edit);
             if edit.is_byte_order() {
                 t.set_dir(TextDir::ByteOrder);
             }
         }
         let spec = if edit.is_secure() {
-            InputSpec::evict_model_from_pool(edit.model_id());
+            let model_id = edit.model_id();
+            InputSpec::evict_model_from_pool(model_id);
+            crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
             pooled.edit = edit;

@@ -13,6 +13,18 @@ pub(crate) fn norm_f32_bits(v: f32) -> u32 {
     }
 }
 
+/// Normalizes an `f64` into canonical comparison bits (`-0.0` -> `0.0`, non-finite -> `u64::MAX`).
+#[inline]
+pub(crate) fn norm_f64_bits(v: f64) -> u64 {
+    if !v.is_finite() {
+        u64::MAX
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 #[inline]
 pub(in crate::el::virtual_list) fn normalize_known_height(h: Option<f32>, whole_rows: bool) -> Option<f32> {
     let h = h.filter(|v| v.is_finite())?.max(0.0);

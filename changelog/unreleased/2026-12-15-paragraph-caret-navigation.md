@@ -1,0 +1,1 @@
+- Added standard paragraph caret navigation (`Option+Up/Down` on macOS, `Ctrl+Up/Down` on Windows/Linux, with `+Shift` selection extension) in `rune-edit` (`TextEdit`) and `rune` caret browsing (`El::caret_browsing(true)`).

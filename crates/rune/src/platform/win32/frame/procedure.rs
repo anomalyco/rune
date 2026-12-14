@@ -63,6 +63,22 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
                 }
                 return 0;
             }
+            WM_NCCALCSIZE => {
+                let rect = nccalcsize::NcCalcRect::from_lparam(lparam);
+                let outer = rect.get();
+                DefSubclassProc(hwnd, message, wparam, lparam);
+                let mut client = nccalcsize_restored(outer, rect.get());
+                if IsZoomed(hwnd) != 0 {
+                    fit_maximized(hwnd, &outer, &mut client);
+                }
+                rect.set(client);
+                return 0;
+            }
+            // Suppress oleacc/UIA's synthesized non-client TitleBar proxy (Rune's client tree owns
+            // custom caption controls).
+            WM_GETOBJECT if (lparam as i32) == OBJID_TITLEBAR => {
+                return windows_sys::Win32::Foundation::E_NOINTERFACE as LRESULT;
+            }
             WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| hit_test(state, hwnd, point)),
             // The default procedure would paint the classic frame's background first.
             WM_ERASEBKGND => return 1,

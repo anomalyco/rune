@@ -89,10 +89,35 @@ impl DeviceInterface for MetalDevice {
         DispatchExternalTexture::custom(super::super::external_texture::MetalExternalTexture::new(&self.shared, self.features, desc, planes))
     }
     fn create_blas(&self, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
-        super::super::ray_query::create_blas(&self.shared, desc, sizes)
+        #[cfg(feature = "metal-ray-query")]
+        {
+            super::super::ray_query::create_blas(&self.shared, desc, sizes)
+        }
+        #[cfg(not(feature = "metal-ray-query"))]
+        {
+            let _ = sizes;
+            let label = desc.label.unwrap_or("BLAS");
+            self.shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("{label}: requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)"),
+            );
+            (None, super::invalid_blas(&self.shared, label))
+        }
     }
     fn create_tlas(&self, desc: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
-        super::super::ray_query::create_tlas(&self.shared, desc)
+        #[cfg(feature = "metal-ray-query")]
+        {
+            super::super::ray_query::create_tlas(&self.shared, desc)
+        }
+        #[cfg(not(feature = "metal-ray-query"))]
+        {
+            let label = desc.label.unwrap_or("TLAS");
+            self.shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("{label}: requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)"),
+            );
+            DispatchTlas::custom(super::InvalidTlas)
+        }
     }
     fn create_sampler(&self, desc: &wgpu::SamplerDescriptor<'_>) -> DispatchSampler {
         DispatchSampler::custom(MetalSampler::new(&self.shared, desc))

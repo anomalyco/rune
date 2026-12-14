@@ -781,3 +781,192 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         .present_arm_pose_headless([240, 240])
         .expect("re-admitted scrollport past offending row must arm PoseOnly");
 }
+#[test]
+fn motion_blur_and_orthogonal_scroll_fade_blur_fallback_while_alpha_fade_stays_eligible() {
+    use crate::{Live, MotionBlur, ScrollFade, row};
+
+    fn root_idx_of<S>(rt: &Runtime<S>, key: &str) -> usize {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing retained root {key:?}"))
+    }
+
+    // 1. Static El::motion_blur inside a retained layer disqualifies retention & flags static fallback.
+    let mut rt_mb = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(420)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            );
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("rl-mb")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        el().size(120.0, 32.0)
+                            .fill(CARD_A)
+                            .motion_blur(MotionBlur::shutter(16.0, 0.0)),
+                    )
+                    .child(el().size(120.0, 400.0).fill(CARD_B))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt_mb.set_system_reduced_motion(false);
+    let _ = rt_mb.frame(0.0);
+    assert!(
+        rt_mb.present_layer_content(RetainedLayerId(420)).is_none(),
+        "El::motion_blur descendant must disqualify retained layer"
+    );
+    assert!(
+        rt_mb.core().subtree_has_static_fallback_trait(root_idx_of(&rt_mb, "rl-mb")),
+        "subtree_has_static_fallback_trait must flag El::motion_blur"
+    );
+
+    // 2. Stationary El::live_motion_blur still disqualifies retention & flags static fallback.
+    let live_vel = Live::new([0.0f32, 0.0]);
+    let mut rt_lmb = Runtime::new(
+        live_vel,
+        |v: &Live<[f32; 2]>, _: &mut Cx<Live<[f32; 2]>>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(421)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            );
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("rl-lmb")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(el().size(120.0, 32.0).fill(CARD_A).live_motion_blur(v))
+                    .child(el().size(120.0, 400.0).fill(CARD_B))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt_lmb.set_system_reduced_motion(false);
+    let _ = rt_lmb.frame(0.0);
+    assert!(
+        rt_lmb.present_layer_content(RetainedLayerId(421)).is_none(),
+        "El::live_motion_blur descendant must disqualify retained layer even when stationary"
+    );
+    assert!(
+        rt_lmb.core().subtree_has_static_fallback_trait(root_idx_of(&rt_lmb, "rl-lmb")),
+        "subtree_has_static_fallback_trait must flag El::live_motion_blur"
+    );
+
+    // 3. Stationary El::live_motion_blur_affine still disqualifies retention & flags static fallback.
+    let live_aff = Live::new([0.0f32, 0.0, 0.0, 0.0]);
+    let mut rt_lmba = Runtime::new(
+        live_aff,
+        |a: &Live<[f32; 4]>, _: &mut Cx<Live<[f32; 4]>>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(422)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            );
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("rl-lmba")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(el().size(120.0, 32.0).fill(CARD_A).live_motion_blur_affine(a))
+                    .child(el().size(120.0, 400.0).fill(CARD_B))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt_lmba.set_system_reduced_motion(false);
+    let _ = rt_lmba.frame(0.0);
+    assert!(
+        rt_lmba.present_layer_content(RetainedLayerId(422)).is_none(),
+        "El::live_motion_blur_affine descendant must disqualify retained layer even when stationary"
+    );
+    assert!(
+        rt_lmba.core().subtree_has_static_fallback_trait(root_idx_of(&rt_lmba, "rl-lmba")),
+        "subtree_has_static_fallback_trait must flag El::live_motion_blur_affine"
+    );
+
+    // 4. Orthogonal inner scroll_x with ScrollFade::blur disqualifies retention & flags static fallback.
+    let mut rt_sfb = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(423)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            );
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("rl-sfb")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        row()
+                            .size(180.0, 40.0)
+                            .scroll_x()
+                            .scroll_fade(ScrollFade::strength(24.0).blur(4.0))
+                            .child(el().size(400.0, 32.0).fill(CARD_A)),
+                    )
+                    .child(el().size(180.0, 400.0).fill(CARD_B))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_sfb.frame(0.0);
+    assert!(
+        rt_sfb.present_layer_content(RetainedLayerId(423)).is_none(),
+        "orthogonal ScrollFade::blur must disqualify retained layer"
+    );
+    assert!(
+        rt_sfb.core().subtree_has_static_fallback_trait(root_idx_of(&rt_sfb, "rl-sfb")),
+        "subtree_has_static_fallback_trait must flag orthogonal ScrollFade::blur"
+    );
+
+    // 5. Plain alpha orthogonal ScrollFade (no .blur()) remains eligible & does not flag static fallback.
+    let mut rt_alpha = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let spec = RetainedLayerSpec::new(RetainedLayerId(424)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            );
+            el().w_full().h_full().fill(BG).child(
+                col()
+                    .key("rl-alpha")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        row()
+                            .size(180.0, 40.0)
+                            .scroll_x()
+                            .scroll_fade(ScrollFade::strength(24.0))
+                            .child(el().size(400.0, 32.0).fill(CARD_A)),
+                    )
+                    .child(el().size(180.0, 400.0).fill(CARD_B))
+                    .retained_layer(spec),
+            )
+        },
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_alpha.frame(0.0);
+    assert!(
+        rt_alpha.present_layer_content(RetainedLayerId(424)).is_some(),
+        "plain alpha orthogonal ScrollFade must remain eligible for retention"
+    );
+    assert!(
+        !rt_alpha.core().subtree_has_static_fallback_trait(root_idx_of(&rt_alpha, "rl-alpha")),
+        "plain alpha orthogonal ScrollFade must not flag subtree_has_static_fallback_trait"
+    );
+}

@@ -90,10 +90,11 @@ pub(crate) struct EditHooks {
         &mut Tx,
         Option<&mut frame::EndOfFrameRequests>,
     ),
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(in crate::runtime) can_perform_edit_action:
         fn(&RuntimeCore, &mut dyn AppDriver, field_menu::EditAction) -> bool,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     pub(in crate::runtime) perform_edit_action:
         fn(&mut RuntimeCore, &mut dyn AppDriver, field_menu::EditAction) -> bool,
     pub(in crate::runtime) run_ime:
@@ -284,9 +285,9 @@ fn register_edit_cold() {
         field_menu_pick: RuntimeCore::field_menu_pick_impl,
         latch_field_menu_resolution: RuntimeCore::latch_field_menu_resolution_impl,
         finish_deferred_field_menu: RuntimeCore::finish_deferred_field_menu_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         can_perform_edit_action: RuntimeCore::can_perform_edit_action_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         perform_edit_action: RuntimeCore::perform_edit_action_impl,
         run_ime: RuntimeCore::run_ime_impl,
         finish_ime: RuntimeCore::finish_ime_impl,

@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
-    Color, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextStyle,
-    col, el, text, text_input,
+    Color, Cx, Direction, El, Env, GrowthSpec, Key, KeyEvent, KeyPlatform, Mods, Runtime, ScrollSpec, TextEdit,
+    TextStyle, col, el, row, text, text_input,
 };
 
 fn style() -> TextStyle {
@@ -652,4 +652,203 @@ fn accessibility_tree_and_web_mirror_publish_caret_and_selection() {
     ));
     rt.frame(0.0);
     assert_eq!(rt.selected_text().as_deref(), Some("Alpha beta\nGamma"));
+}
+
+#[test]
+fn caret_browsing_paragraph_navigation_across_nodes_and_shift_selection() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .child(
+                col()
+                    .key("doc")
+                    .w(300.0)
+                    .selection_group(true)
+                    .caret_browsing(true)
+                    .child(text("Alpha one\nBeta two").key("p1").font(style()).selectable(true))
+                    .child(text("Gamma three\r\nDelta four").key("p2").font(style()).selectable(true)),
+            )
+    }
+
+    let focus_of = |rt: &Runtime<()>| -> (&'static str, usize) {
+        let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
+        let k = match rt.core().tree.nodes[node].key.as_deref() {
+            Some("p1") => "p1",
+            Some("p2") => "p2",
+            other => panic!("unexpected caret node: {other:?}"),
+        };
+        (k, byte)
+    };
+
+    let ctrl_cmd = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let ctrl_shift = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
+    let opt = Mods { alt: true, ..Mods::default() };
+    let opt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+
+    let mut rt = Runtime::new((), view, (360.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(plain(Key::Tab));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("p1", 0));
+
+    // Windows/Linux: Ctrl+Down lands at start of each next paragraph (including across p1 -> p2 and CRLF).
+    rt.set_key_platform(KeyPlatform::Linux);
+    for exp in [("p1", 10), ("p2", 0), ("p2", 13), ("p2", 23)] {
+        rt.key(KeyEvent { key: Key::Down, mods: ctrl_cmd });
+        rt.frame(0.0);
+        assert_eq!(focus_of(&rt), exp);
+    }
+
+    // Ctrl+Shift+Up extends selection backward across paragraph and sibling-node boundaries.
+    for (exp, sel) in [
+        (("p2", 13), "Delta four"),
+        (("p2", 0), "Gamma three\r\nDelta four"),
+        (("p1", 10), "Beta two\nGamma three\r\nDelta four"),
+    ] {
+        rt.key(KeyEvent { key: Key::Up, mods: ctrl_shift });
+        rt.frame(0.0);
+        assert_eq!(focus_of(&rt), exp);
+        assert_eq!(rt.selected_text().as_deref(), Some(sel));
+    }
+
+    // macOS: Option+Down lands at paragraph ends; Option+Shift+Down extends across p1 -> p2.
+    rt.set_key_platform(KeyPlatform::Mac);
+    rt.key(KeyEvent { key: Key::Up, mods: opt });
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("p1", 0));
+    for (exp, sel) in [
+        (("p1", 9), "Alpha one"),
+        (("p1", 18), "Alpha one\nBeta two"),
+        (("p2", 11), "Alpha one\nBeta two\nGamma three"),
+    ] {
+        rt.key(KeyEvent { key: Key::Down, mods: opt_shift });
+        rt.frame(0.0);
+        assert_eq!(focus_of(&rt), exp);
+        assert_eq!(rt.selected_text().as_deref(), Some(sel));
+    }
+}
+
+#[test]
+fn caret_browsing_virtual_paragraph_boundaries_and_offscreen_focus() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("list")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.0, 0.0)
+            .virtual_rows(
+                30,
+                40.0,
+                |_: &(), i| format!("r{i}").into(),
+                |_: &(), i| {
+                    row()
+                        .w_full()
+                        .h(40.0)
+                        .gap(8.0)
+                        .child(text(format!("R{i}A1\nR{i}A2")).key(format!("a{i}")).font(style()).selectable(true))
+                        .child(text(format!("R{i}B1\nR{i}B2")).key(format!("b{i}")).font(style()).selectable(true))
+                },
+            );
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("viewport")
+                    .w(360.0)
+                    .h(120.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().key("doc").w_full().selection_group(true).caret_browsing(true).child(list)),
+            )
+    }
+
+    let focus_of = |rt: &Runtime<()>| -> (String, usize) {
+        let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
+        (rt.core().tree.nodes[node].key.as_deref().unwrap().to_owned(), byte)
+    };
+    let vrange = |rt: &Runtime<()>| {
+        let p = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone();
+        rt.core().commit.virtuals[p.as_str()].range.clone()
+    };
+
+    let opt = Mods { alt: true, ..Mods::default() };
+    let ctrl_cmd = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let mut rt = Runtime::new((), view, (360.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(vrange(&rt), 0..3);
+
+    rt.key(plain(Key::Tab));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("a0".into(), 0));
+
+    // macOS Option+Down across mounted rows 0..3 into unmounted row 3 must land on `a3` first
+    // paragraph's end ("R3A1|" = byte 4), not `b3`'s end.
+    rt.set_key_platform(KeyPlatform::Mac);
+    for _ in 0..12 {
+        rt.key(KeyEvent { key: Key::Down, mods: opt });
+        rt.frame(0.0);
+    }
+    assert_eq!(focus_of(&rt), ("b2".into(), 9));
+    assert!(!vrange(&rt).contains(&3));
+    rt.key(KeyEvent { key: Key::Down, mods: opt });
+    rt.frame(0.0);
+    assert!(vrange(&rt).contains(&3));
+    assert_eq!(focus_of(&rt), ("a3".into(), 4));
+
+    // Backward Up across an unmounted row boundary must land on the previous row's last text's
+    // last paragraph start (`b{prev}` at "|R{prev}B2"), not `a{prev}:0`.
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.key(KeyEvent { key: Key::End, mods: ctrl_cmd });
+    rt.frame(0.0);
+    let mut boundary_row = None;
+    for _ in 0..20 {
+        let r = vrange(&rt).start;
+        if r > 0 && focus_of(&rt) == (format!("a{r}"), 0) {
+            boundary_row = Some(r);
+            break;
+        }
+        rt.key(KeyEvent { key: Key::Up, mods: ctrl_cmd });
+        rt.frame(0.0);
+    }
+    let boundary_row = boundary_row.expect("reached top mounted row boundary");
+    assert!(!vrange(&rt).contains(&(boundary_row - 1)));
+    rt.key(KeyEvent { key: Key::Up, mods: ctrl_cmd });
+    rt.frame(0.0);
+    let prev = boundary_row - 1;
+    assert_eq!(focus_of(&rt), (format!("b{prev}"), format!("R{prev}B1\n").len()));
+
+    // Offscreen focus Down (macOS): row 0 at `a0:2`, wheel-scroll row 0 offscreen, Option+Down
+    // remounts row 0 and lands on `a0:4` ("R0A1|") instead of jumping to row 1.
+    rt.key(KeyEvent { key: Key::Home, mods: ctrl_cmd });
+    rt.frame(0.0);
+    rt.key(plain(Key::Right));
+    rt.key(plain(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("a0".into(), 2));
+    rt.wheel(180.0, 60.0, -600.0);
+    rt.frame(0.0);
+    assert!(!vrange(&rt).contains(&0));
+    rt.set_key_platform(KeyPlatform::Mac);
+    rt.key(KeyEvent { key: Key::Down, mods: opt });
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("a0".into(), 4));
+
+    // Offscreen focus Up (Linux): row 0 at `b0:7` ("R0B1\nR0|B2"), wheel-scroll row 0 offscreen,
+    // Ctrl+Up remounts row 0 and steps to `b0:5` ("|R0B2") instead of row 0 start.
+    rt.set_key_platform(KeyPlatform::Linux);
+    rt.key(KeyEvent { key: Key::Down, mods: ctrl_cmd });
+    rt.key(KeyEvent { key: Key::Down, mods: ctrl_cmd });
+    rt.key(KeyEvent { key: Key::Down, mods: ctrl_cmd });
+    rt.key(plain(Key::Right));
+    rt.key(plain(Key::Right));
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("b0".into(), 7));
+    rt.wheel(180.0, 60.0, -600.0);
+    rt.frame(0.0);
+    assert!(!vrange(&rt).contains(&0));
+    rt.key(KeyEvent { key: Key::Up, mods: ctrl_cmd });
+    rt.frame(0.0);
+    assert_eq!(focus_of(&rt), ("b0".into(), 5));
 }

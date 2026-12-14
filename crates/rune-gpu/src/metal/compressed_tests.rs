@@ -14,7 +14,7 @@ const COMPRESSION_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION
     .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -22,7 +22,7 @@ fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(
@@ -34,7 +34,7 @@ fn device_with(
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
 }
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -802,7 +802,7 @@ fn compressed_texture_validation_rejects_invalid_usages_and_missing_features_wit
             usage: sample_copy,
             view_formats: &[],
         });
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_some(), "{fmt:?} must report a Validation error without panicking");
         // Follow-up view creation on the invalid handle must also not panic.
         let _view = invalid.create_view(&Default::default());
@@ -841,7 +841,7 @@ fn compressed_texture_validation_rejects_invalid_usages_and_missing_features_wit
             usage,
             view_formats: &[],
         });
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_some(), "{label} must report Validation error for {test_fmt:?}");
         let _view = invalid.create_view(&Default::default());
     }
@@ -872,7 +872,7 @@ fn compressed_texture_validation_rejects_invalid_usages_and_missing_features_wit
         multiview_mask: None,
         cache: None,
     });
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(err.is_some(), "render pipeline targeting {test_fmt:?} must fail validation");
 
     // Device and queue remain completely healthy afterwards.

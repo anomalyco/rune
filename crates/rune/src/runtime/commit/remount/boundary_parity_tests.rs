@@ -199,7 +199,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: virtual window at {path:?}"
         );
         assert_eq!(
-            [
+            (
                 va.viewport.to_bits(),
                 va.top.to_bits(),
                 va.tail.to_bits(),
@@ -207,8 +207,8 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 va.pad_end().to_bits(),
                 va.taffy_before().to_bits(),
                 va.taffy_after().to_bits(),
-            ],
-            [
+            ),
+            (
                 vb.viewport.to_bits(),
                 vb.top.to_bits(),
                 vb.tail.to_bits(),
@@ -216,7 +216,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
                 vb.pad_end().to_bits(),
                 vb.taffy_before().to_bits(),
                 vb.taffy_after().to_bits(),
-            ],
+            ),
             "{label}: virtual padding/extents at {path:?}"
         );
         assert_eq!(
