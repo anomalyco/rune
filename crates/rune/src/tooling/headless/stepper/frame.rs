@@ -340,11 +340,13 @@ impl<S: 'static> HeadlessStepper<S> {
             },
         ) {
             Ok(out) => out,
-            Err((batch, err)) => {
-                self.fail_pending_captures(batch, &err);
+            Err(err) => {
+                if err.fail_captures {
+                    self.fail_pending_captures(err.batch, &err.message);
+                }
                 frame_scope.end();
                 self.reports.end_attempt(saved_attempt);
-                return Err(err);
+                return Err(err.message);
             }
         };
 

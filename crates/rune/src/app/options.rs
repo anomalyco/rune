@@ -346,7 +346,8 @@ impl<S: 'static> App<S> {
     /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
     #[inline]
     pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
-        set_family_features_css(&mut self.runtime.family_features, family.as_ref(), css.as_ref());
+        let css = css.as_ref();
+        set_family_features_css(&mut self.runtime.family_features, family.as_ref(), css);
         self
     }
 
@@ -358,8 +359,10 @@ impl<S: 'static> App<S> {
         family: impl AsRef<str>,
         features: impl IntoIterator<Item = ([u8; 4], u16)>,
     ) -> Self {
-        let feats = crate::text::normalize_feature_list(features);
-        set_family_features_slot(&mut self.runtime.family_features, family.as_ref(), feats);
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            apply_family_features_slot(&mut self.runtime.family_features, key, feats);
+        }
         self
     }
 
@@ -541,21 +544,21 @@ fn set_family_features_css(
     css: &str,
 ) {
     let feats = crate::text::parse_css_features(css);
-    set_family_features_slot(map, family, feats);
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        apply_family_features_slot(map, key, feats);
+    }
 }
 
 #[inline(never)]
-fn set_family_features_slot(
+fn apply_family_features_slot(
     map: &mut crate::text::FamilyFeatureMap,
-    family: &str,
+    key: String,
     feats: Vec<([u8; 4], u16)>,
 ) {
-    if let Some(key) = crate::text::normalize_family_feature_key(family) {
-        if feats.is_empty() {
-            map.remove(&key);
-        } else {
-            map.insert(key, feats);
-        }
+    if feats.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, feats);
     }
 }
 

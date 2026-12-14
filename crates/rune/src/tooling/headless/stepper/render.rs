@@ -293,6 +293,12 @@ pub(super) struct SubmitOut {
     pub(super) gpu_ms: Option<f64>,
 }
 
+pub(super) struct SubmitErr {
+    pub(super) fail_captures: bool,
+    pub(super) batch: Option<crate::frame::capture::GpuCaptureBatch>,
+    pub(super) message: String,
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit_and_deliver_core(
@@ -312,7 +318,7 @@ pub(super) fn submit_and_deliver_core(
     #[cfg(not(target_arch = "wasm32"))] target_has_readback_frame: &mut bool,
     #[cfg(not(target_arch = "wasm32"))] cached_raw_readback: &mut Option<Vec<u8>>,
     mut args: SubmitArgs,
-) -> Result<SubmitOut, (Option<crate::frame::capture::GpuCaptureBatch>, String)> {
+) -> Result<SubmitOut, SubmitErr> {
     #[cfg(not(target_arch = "wasm32"))]
     if recorded_gpu_timestamps && let Some(timer) = gpu_timer.as_ref() {
         timer.resolve_into(&mut args.encoder);
@@ -322,7 +328,11 @@ pub(super) fn submit_and_deliver_core(
         driver.encode_hdr_frame(&gpu.device, &gpu.queue, &mut args.encoder, &target.view, gf);
         if let Err(err) = driver.before_submit(&mut args.encoder, &gf.request) {
             *sink_failed = true;
-            return Err((args.capture_batch, err));
+            return Err(SubmitErr {
+                fail_captures: true,
+                batch: args.capture_batch,
+                message: err,
+            });
         }
     }
 
@@ -354,7 +364,11 @@ pub(super) fn submit_and_deliver_core(
     }
     if let Some(err) = gpu_sink_err {
         *sink_failed = true;
-        return Err((None, err));
+        return Err(SubmitErr {
+            fail_captures: true,
+            batch: None,
+            message: err,
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -376,7 +390,11 @@ pub(super) fn submit_and_deliver_core(
         {
             let _ = (alpha, target, frame_sink, frame_sink_used);
             *sink_failed = true;
-            return Err((None, "blocking GPU readback is unsupported on web".into()));
+            return Err(SubmitErr {
+                fail_captures: false,
+                batch: None,
+                message: "blocking GPU readback is unsupported on web".into(),
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -399,7 +417,11 @@ pub(super) fn submit_and_deliver_core(
                 && let Err(err) = sink.frame(captured)
             {
                 *sink_failed = true;
-                return Err((None, err));
+                return Err(SubmitErr {
+                    fail_captures: true,
+                    batch: None,
+                    message: err,
+                });
             }
             *frame_sink_used = true;
         }

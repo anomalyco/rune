@@ -201,16 +201,16 @@ pub(super) fn init_gpu_stepper_core(
 #[inline(never)]
 pub(super) fn drop_sinks_core(
     sink_failed: bool,
-    gpu_sink: Option<GpuSinkDriver>,
-    frame_sink: Option<Box<dyn FrameSink>>,
+    gpu_sink: &mut Option<GpuSinkDriver>,
+    frame_sink: &mut Option<Box<dyn FrameSink>>,
     frame_sink_used: bool,
     device: &wgpu::Device,
 ) {
     if !sink_failed {
-        if let Some(driver) = gpu_sink {
+        if let Some(driver) = gpu_sink.take() {
             drop(driver.finish_all(device));
         }
-        if let Some(mut sink) = frame_sink
+        if let Some(mut sink) = frame_sink.take()
             && frame_sink_used
         {
             drop(sink.finish());

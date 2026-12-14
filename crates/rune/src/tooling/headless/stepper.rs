@@ -88,8 +88,8 @@ impl<S: 'static> Drop for HeadlessStepper<S> {
     fn drop(&mut self) {
         core::drop_sinks_core(
             self.sink_failed,
-            self.gpu_sink.take(),
-            self.frame_sink.take(),
+            &mut self.gpu_sink,
+            &mut self.frame_sink,
             self.frame_sink_used,
             &self.gpu.device,
         );
@@ -494,15 +494,6 @@ impl<S: 'static> HeadlessStepper<S> {
     pub fn renderer(&self) -> &Renderer { &self.renderer }
 
     #[inline]
-    pub(super) fn capture_plan(&self) -> CapturePlan {
-        resolve_stepper_capture_plan(
-            self.gpu_sink.as_ref(),
-            self.config.pixel_format,
-            Some(self.rt.srgb_blend()),
-        )
-    }
-
-    #[inline]
     pub(super) fn gpu_encode(&self) -> CaptureEncode {
         self.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
     }
@@ -510,19 +501,6 @@ impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     pub(super) fn has_hdr_gpu_encode(&self) -> bool {
         self.gpu_encode().is_hdr()
-    }
-
-    #[inline]
-    pub(super) fn make_target(&self, width: u32, height: u32) -> Offscreen {
-        core::make_target_core(
-            &self.gpu.device,
-            self.target_format,
-            self.gpu_sink.as_ref(),
-            self.frame_sink.is_some(),
-            self.active_shutter().is_some(),
-            width,
-            height,
-        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]

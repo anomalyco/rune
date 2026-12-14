@@ -36,20 +36,27 @@ impl<S: 'static> Runtime<S> {
     /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
     /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
     /// clipped outside its ancestors' clips and the viewport.
-    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
-        self.try_click_with(|core, app| core.try_click_core(app, key))
+    const SYNTHETIC_ACTION_DT: f64 = 1.0 / 60.0;
+
+    #[inline]
+    fn settle_and_frame(&mut self) {
+        self.settle_all();
+        self.frame(Self::SYNTHETIC_ACTION_DT);
     }
 
-    fn try_click_with<E>(
-        &mut self,
-        f: impl FnOnce(&mut RuntimeCore, &mut AppRefMut<'_, S>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.drain_headless_handle_updates();
-        let out = self.with_scoped_driver(f);
-        self.drain_headless_shared_windows();
-        self.run_headless_on_ready();
-        self.poll_headless_quit_cleanup();
-        out
+    #[inline]
+    fn click_point(&mut self, x: f32, y: f32) {
+        self.pointer_move(x, y);
+        self.pointer_down(x, y);
+        self.pointer_up(x, y);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point(key)?;
+        self.click_point(x, y);
+        Ok(())
     }
 
     /// Calls [`Self::try_click`] and panics with its error message if `key` cannot be clicked.
@@ -118,7 +125,10 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), ClickError> {
-        self.try_click_with(|core, app| core.try_click_by_role_core(app, within, role, name))
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point_by_role(within, role, name)?;
+        self.click_point(x, y);
+        Ok(())
     }
 
     /// Finishes active animations, renders a frame, and clicks the visible centre of the single
@@ -166,7 +176,10 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), RoleQueryError> {
-        self.try_click_with(|core, app| core.try_focus_by_role_core(app, within, role, name))
+        self.settle_and_frame();
+        self.core_mut().queue_focus_by_role(within, role, name)?;
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+        Ok(())
     }
 
     /// Finishes active animations, renders a frame, and moves keyboard focus to the single live
@@ -408,55 +421,4 @@ impl<S: 'static> Runtime<S> {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn surface_dark(&self) -> bool { self.core().surface_dark() }
-}
-
-impl RuntimeCore {
-    const SYNTHETIC_ACTION_DT: f64 = 1.0 / 60.0;
-
-    #[inline(never)]
-    fn click_point_core(&mut self, app: &mut dyn AppDriver, x: f32, y: f32) {
-        self.pointer_move(app, x, y);
-        self.pointer_down(app, x, y);
-        self.pointer_up(app, x, y);
-        self.frame(app, Self::SYNTHETIC_ACTION_DT);
-    }
-
-    #[inline(never)]
-    pub(crate) fn try_click_core(&mut self, app: &mut dyn AppDriver, key: &str) -> Result<(), ClickError> {
-        self.settle_all();
-        self.frame(app, Self::SYNTHETIC_ACTION_DT);
-        let (x, y) = self.find_click_point(key)?;
-        self.click_point_core(app, x, y);
-        Ok(())
-    }
-
-    #[inline(never)]
-    pub(crate) fn try_click_by_role_core(
-        &mut self,
-        app: &mut dyn AppDriver,
-        within: Option<&str>,
-        role: &str,
-        name: &str,
-    ) -> Result<(), ClickError> {
-        self.settle_all();
-        self.frame(app, Self::SYNTHETIC_ACTION_DT);
-        let (x, y) = self.find_click_point_by_role(within, role, name)?;
-        self.click_point_core(app, x, y);
-        Ok(())
-    }
-
-    #[inline(never)]
-    pub(crate) fn try_focus_by_role_core(
-        &mut self,
-        app: &mut dyn AppDriver,
-        within: Option<&str>,
-        role: &str,
-        name: &str,
-    ) -> Result<(), RoleQueryError> {
-        self.settle_all();
-        self.frame(app, Self::SYNTHETIC_ACTION_DT);
-        self.queue_focus_by_role(within, role, name)?;
-        self.frame(app, Self::SYNTHETIC_ACTION_DT);
-        Ok(())
-    }
 }
