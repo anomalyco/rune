@@ -706,7 +706,7 @@ fn window_drag_only_never_double_clicks_preserves_drag_touch_menu_and_packing() 
         let mut rt = Runtime::new(S::default(), view, (400.0, 120.0), Env::new(true, 1.0));
         rt.frame.set_test_clock(crate::ManualClock::new(60.0));
         rt.double_click_interval = 0.5;
-        rt.set_defer_titlebar_drag(defer);
+        rt.core_mut().set_defer_titlebar_drag(defer);
         rt.frame(0.0);
 
         // Double-press on .window_drag_only() [80..200]: [Drag, Drag] immediate, [None, None] deferred.
