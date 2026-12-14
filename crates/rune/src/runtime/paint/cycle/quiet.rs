@@ -27,6 +27,78 @@ impl RuntimeCore {
             && self.paint.keep.moved.iter().copied().all(only_slides)
     }
 
+    /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
+    /// `CyclePaint::slides` subtrees (always true when empty).
+    #[inline]
+    pub(in crate::runtime) fn quiet_moved_clean(&self) -> bool {
+        let slides = &self.paint.keep.cycles.slides;
+        if slides.is_empty() {
+            return self.paint.keep.moved.is_empty();
+        }
+        let nodes = &self.tree.nodes;
+        let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
+        self.paint.keep.moved.iter().copied().all(only_slides)
+    }
+
+    /// Whether any painted [`crate::render::ElementShaderDraw`] lacks a unique owning mounted
+    /// static (non-clock, non-`Live`, non-texture) `El::shader` node or fails marker/spec
+    /// verification.
+    pub(in crate::runtime) fn has_dynamic_or_unowned_element_shader(&self) -> bool {
+        let draws = self.paint.element_shaders();
+        if draws.is_empty() {
+            return false;
+        }
+        let recs = &self.paint.keep.recs;
+        if !self.paint.keep.is_recording()
+            || self.paint.has_active_retained_layers()
+            || recs.len() != self.tree.nodes.len()
+        {
+            return true;
+        }
+        for (draw_idx, draw) in draws.iter().enumerate() {
+            let layer_idx = draw.layer_instance;
+            if draws[..draw_idx]
+                .iter()
+                .any(|prev| prev.layer_instance == layer_idx)
+            {
+                return true;
+            }
+            let Some(inst) = self.instances.get(layer_idx as usize) else {
+                return true;
+            };
+            if inst.kind() != Some(crate::render::Kind::Layer)
+                || inst.params[3] != crate::render::LAYER_SHADER_PARAM
+                || inst.uv != crate::render::pack_u64_f32(draw.state_hash)
+            {
+                return true;
+            }
+            // In DFS pre-order, the highest-index node whose base-stream instance span contains
+            // `layer_idx` is the exact innermost owner that emitted that layer marker.
+            let Some(owner) = recs.iter().enumerate().rev().find_map(|(i, rec)| {
+                (rec.capture_slot == 0 && rec.inst[0] <= layer_idx && layer_idx < rec.inst[1])
+                    .then_some(i)
+            }) else {
+                return true;
+            };
+            let node = &self.tree.nodes[owner];
+            if recs[owner].id != node.id || node.hidden() {
+                return true;
+            }
+            let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else {
+                return true;
+            };
+            if shader.has_live()
+                || shader.has_textures()
+                || shader.uses_clock()
+                || draw.time != 0.0
+                || shader.spec().content_hash() != draw.spec.content_hash()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether the last completed paint pass recorded only `loop_step`-patchable loops, animated
     /// SVG icons, and/or a pulsing caret slot, with zero mixed deadlines, zero retained-layer
     /// conflicts, no hard-blink caret toggle due at `self.clock`, and every active slot intact and

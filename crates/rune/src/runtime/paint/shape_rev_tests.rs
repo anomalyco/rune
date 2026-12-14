@@ -243,6 +243,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     assert!(rect_widths(&rt).contains(&10.0));
 
     // Unchanged rev: entire tree is kept (debug verify mode passes with 0 mismatches).
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
     assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
@@ -250,6 +251,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
 
     // Also test with force_copy enabled (mirrors release keep_copy behavior).
     rt.core_mut().set_paint_keep_force_copy(true);
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
     assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
@@ -263,6 +265,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     assert!(!rt.core().animating, "mutating rev must not set animating");
 
     // Next real frame: only root + chart-wrap + chart (3 nodes) repaint; all 4 sibling nodes copy!
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits_before, "passive rev update must not trigger commit/layout");
     assert_eq!(calls.get(), 2);
@@ -272,6 +275,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     // Re-enable debug verify pass and bump rev again: 0 strict PaintKeep mismatches.
     rt.core_mut().set_paint_keep_force_copy(false);
     rev.set(2);
+    rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 3);
     assert_eq!(rt.core().paint.keep.last_kept, 4);
