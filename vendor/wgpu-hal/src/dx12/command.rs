@@ -286,6 +286,11 @@ pub(super) struct BarrierBatch {
     /// exact `ResourceBarrier` call boundaries (preventing duplicate-subresource D3D12
     /// validation errors if back-to-back calls transition the same subresource).
     ends: Vec<u32>,
+    /// High-water marks recorded during the current submission cycle (reset in `reset_all`)
+    /// so batches returned mid-recording (e.g. from `materialize_list` or `discard_encoding`)
+    /// preserve steady-state capacity instead of shrinking back to the floor every frame.
+    peak_barriers: usize,
+    peak_ends: usize,
 }
 
 impl fmt::Debug for BarrierBatch {
@@ -306,6 +311,8 @@ impl BarrierBatch {
         self.ends.push(
             u32::try_from(self.barriers.len()).expect("D3D12 resource barrier count overflow"),
         );
+        self.peak_barriers = self.peak_barriers.max(self.barriers.len());
+        self.peak_ends = self.peak_ends.max(self.ends.len());
     }
 
     pub(super) fn emit(&self, list: &Direct3D12::ID3D12GraphicsCommandList) {
@@ -322,13 +329,20 @@ impl BarrierBatch {
         self.barriers.len()
     }
 
-    fn clear_with_hysteresis(&mut self, used_barriers: usize, used_ends: usize) {
+    fn clear_elements(&mut self) {
+        self.barriers.clear();
+        self.ends.clear();
+    }
+
+    fn trim_after_submission(&mut self) {
+        let peak_barriers = mem::take(&mut self.peak_barriers);
+        let peak_ends = mem::take(&mut self.peak_ends);
         clear_vec_with_hysteresis(
             &mut self.barriers,
-            used_barriers,
+            peak_barriers,
             TEMP_BARRIER_RETAIN_CAPACITY,
         );
-        clear_vec_with_hysteresis(&mut self.ends, used_ends, TEMP_BARRIER_RETAIN_CAPACITY);
+        clear_vec_with_hysteresis(&mut self.ends, peak_ends, TEMP_BARRIER_RETAIN_CAPACITY);
     }
 }
 
@@ -349,6 +363,9 @@ pub(super) enum EncodingState {
     Active {
         raw: Direct3D12::ID3D12GraphicsCommandList,
         list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+        /// Length of `CommandEncoder::intermediate_copy_bufs` when this encoding materialized,
+        /// so `discard_encoding` frees only buffers created by the abandoned list.
+        intermediate_buf_start: usize,
     },
     /// Deferred error from lazy `CreateCommandList` / `set_name`, returned by `end_encoding`.
     Failed(crate::DeviceError),
@@ -542,6 +559,7 @@ impl Drop for super::CommandEncoder {
         use crate::CommandEncoder;
         unsafe { self.discard_encoding() }
         self.close_deferred_open();
+        self.free_intermediate_copy_bufs_from(0);
         self.free_temp_rtv_handles();
 
         self.counters.command_encoders.sub(1);
@@ -549,6 +567,19 @@ impl Drop for super::CommandEncoder {
 }
 
 impl super::CommandEncoder {
+    /// Releases intermediate copy buffers created at or after `start` via
+    /// `DeviceAllocationContext::free_resource`, returning placed allocations to
+    /// `gpu-allocator` and decrementing `counters.buffer_memory` while preserving
+    /// `self.intermediate_copy_bufs` capacity.
+    fn free_intermediate_copy_bufs_from(&mut self, start: usize) {
+        while self.intermediate_copy_bufs.len() > start {
+            if let Some(buf) = self.intermediate_copy_bufs.pop() {
+                super::suballocation::DeviceAllocationContext::from(&*self)
+                    .free_resource(buf.resource, buf.allocation);
+            }
+        }
+    }
+
     /// Releases transient 3D-texture RTV handles back to the device CPU pool.
     /// Fast-paths without locking `rtv_pool` when no transient RTVs were allocated.
     fn free_temp_rtv_handles(&mut self) {
@@ -573,9 +604,7 @@ impl super::CommandEncoder {
     }
 
     fn recycle_barrier_batch(&mut self, mut batch: BarrierBatch) {
-        let used_barriers = batch.barriers.len();
-        let used_ends = batch.ends.len();
-        batch.clear_with_hysteresis(used_barriers, used_ends);
+        batch.clear_elements();
         if self.free_barrier_batches.len() < FREE_BARRIER_BATCH_RETAIN {
             self.free_barrier_batches.push(batch);
         }
@@ -679,7 +708,12 @@ impl super::CommandEncoder {
             self.recycle_barrier_batch(batch);
         }
 
-        self.encoding = EncodingState::Active { raw, list2 };
+        let intermediate_buf_start = self.intermediate_copy_bufs.len();
+        self.encoding = EncodingState::Active {
+            raw,
+            list2,
+            intermediate_buf_start,
+        };
         Ok(())
     }
 
@@ -1121,6 +1155,7 @@ impl super::CommandEncoder {
     {
         debug_assert!(matches!(self.encoding, EncodingState::Idle));
         let submission = mem::take(&mut self.current_submission);
+        self.end_of_pass_timer_query = None;
         // Drop our extra `Arc` reference to any deferred-open list (closing if unsubmitted)
         // before resetting or replacing `self.allocator`.
         self.close_deferred_open();
@@ -1139,6 +1174,7 @@ impl super::CommandEncoder {
         match self.allocator_trim.step(AllocatorTrimEvent::Reset(submission)) {
             AllocatorTrimEffect::ResetInPlace | AllocatorTrimEffect::None => {
                 let intermediate_used = self.intermediate_copy_bufs.len();
+                self.free_intermediate_copy_bufs_from(0);
                 clear_vec_with_hysteresis(
                     &mut self.intermediate_copy_bufs,
                     intermediate_used,
@@ -1151,13 +1187,14 @@ impl super::CommandEncoder {
                     rtv_used,
                     TEMP_RTV_RETAIN_CAPACITY,
                 );
-                // Any cached barrier batch left untouched across the entire submission trims
-                // burst capacity back to the steady floor before recycling this frame's buffers.
-                for batch in &mut self.free_barrier_batches {
-                    batch.clear_with_hysteresis(0, 0);
-                }
                 for cmd_buf in command_buffers {
                     self.recycle_command_buffer(cmd_buf, false);
+                }
+                // Trim all pooled barrier batches once per submission using each batch's
+                // recorded per-submission peak (so batches returned mid-recording from
+                // `materialize_list` keep warm steady-state capacity).
+                for batch in &mut self.free_barrier_batches {
+                    batch.trim_after_submission();
                 }
                 self.trim_steady_scratch(submission.scratch);
                 // SAFETY: caller guarantees this encoder is closed and all command lists
@@ -1171,7 +1208,7 @@ impl super::CommandEncoder {
                     if let Some(ref label) = self.allocator_label {
                         let _ = new_allocator.set_name(label);
                     }
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
                     self.free_temp_rtv_handles();
                     // Drop all encoder-owned command-list references bound to the old
                     // allocator BEFORE replacing `self.allocator` (`Queue::submit` clears
@@ -1205,7 +1242,7 @@ impl super::CommandEncoder {
                     log::warn!(
                         "ID3D12Device::CreateCommandAllocator() failed during trim, falling back to Reset(): {e}"
                     );
-                    self.intermediate_copy_bufs.clear();
+                    self.free_intermediate_copy_bufs_from(0);
                     self.free_temp_rtv_handles();
                     // Drop unused encoder-owned pooled lists from the prior spike, reclaim
                     // oversized scratch capacity under OOM pressure, and keep only the
@@ -1251,20 +1288,27 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn discard_encoding(&mut self) {
         self.temp.clear();
         self.pass.reset_reusing_capacity();
+        self.end_of_pass_timer_query = None;
         match mem::replace(&mut self.encoding, EncodingState::Idle) {
             EncodingState::Idle | EncodingState::Lazy { .. } | EncodingState::Failed(_) => {}
             EncodingState::BarriersOnly { batch, .. } => {
                 self.recycle_barrier_batch(batch);
             }
-            EncodingState::Active { raw, list2 } => {
+            EncodingState::Active {
+                raw,
+                list2,
+                intermediate_buf_start,
+            } => {
                 if unsafe { raw.Close() }.is_ok() {
                     self.free_lists.push((raw, list2));
                 }
+                self.free_intermediate_copy_bufs_from(intermediate_buf_start);
             }
         }
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         self.temp.clear();
+        self.end_of_pass_timer_query = None;
         match mem::replace(&mut self.encoding, EncodingState::Idle) {
             EncodingState::Idle => unreachable!("CommandEncoder is not encoding"),
             EncodingState::Lazy { .. } => Ok(super::CommandBuffer {
@@ -1273,7 +1317,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             EncodingState::BarriersOnly { batch, .. } => Ok(super::CommandBuffer {
                 inner: super::CommandBufferInner::BarriersOnly(batch),
             }),
-            EncodingState::Active { raw, list2 } => {
+            EncodingState::Active { raw, list2, .. } => {
                 debug_assert!(self.deferred_open.is_none());
                 let shared = Arc::new(Mutex::new(ListState::Open { raw, list2 }));
                 self.deferred_open = Some(Arc::clone(&shared));
@@ -1834,9 +1878,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     self.write_timestamp(timestamp_writes.query_set, index);
                 }
             }
-            self.end_of_pass_timer_query = timestamp_writes
-                .end_of_pass_write_index
-                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
         }
 
         let mut color_views =
@@ -1874,6 +1915,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
         }
         drop(rtv_pool);
+
+        if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
+            self.end_of_pass_timer_query = timestamp_writes
+                .end_of_pass_write_index
+                .map(|index| (timestamp_writes.query_set.raw.clone(), index));
+        }
 
         let ds_view = desc.depth_stencil_attachment.as_ref().map(|ds| {
             if ds.target.usage == wgt::TextureUses::DEPTH_STENCIL_WRITE {
@@ -3811,5 +3858,24 @@ mod allocator_trim_tests {
         assert!(pass.dynamic_storage_buffer_offsets.is_empty());
         assert_eq!(pass.dynamic_storage_buffer_offsets.as_ptr(), ptr_before);
         assert_eq!(pass.dynamic_storage_buffer_offsets.capacity(), cap_before);
+
+        // BarrierBatch returned mid-recording preserves steady-state capacity at reset_all,
+        // then shrinks back to the steady floor on an idle submission.
+        let mut batch = BarrierBatch::default();
+        let steady_barriers = alloc::vec![
+            Direct3D12::D3D12_RESOURCE_BARRIER::default();
+            TEMP_BARRIER_RETAIN_CAPACITY + 32
+        ];
+        batch.push_slice(&steady_barriers);
+        let warm_cap = batch.barriers.capacity();
+        assert!(warm_cap >= steady_barriers.len());
+        // Simulate mid-recording return from `materialize_list` before `reset_all`.
+        batch.clear_elements();
+        assert!(batch.barriers.is_empty());
+        batch.trim_after_submission();
+        assert_eq!(batch.barriers.capacity(), warm_cap);
+        // Next submission does not touch this pooled batch -> shrinks back to floor.
+        batch.trim_after_submission();
+        assert!(batch.barriers.capacity() <= TEMP_BARRIER_RETAIN_CAPACITY);
     }
 }
