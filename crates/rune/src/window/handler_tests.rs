@@ -1,3 +1,4 @@
+use super::lifecycle::{TurnCleanupHostFlags, needs_turn_cleanup};
 use super::{
     DeviceEventListenEffect, DeviceEventListenEvent, DeviceEventListenState,
     HoverCoalesceEffect, HoverCoalesceEvent, HoverCoalesceState, PendingDisplayTicks,
@@ -97,4 +98,27 @@ fn device_event_listen_transitions_only_when_raw_motion_demand_changes() {
 
     assert!(step_device_event_listen(&mut state, DeviceEventListenEvent::Reset).is_empty());
     assert_eq!(state, DeviceEventListenState::Unknown);
+}
+
+#[test]
+fn needs_turn_cleanup_reconciles_pending_shared_and_opened_windows_before_waiting() {
+    let idle = TurnCleanupHostFlags::default();
+    assert!(!needs_turn_cleanup([], false, false, false));
+    assert!(!needs_turn_cleanup([idle, idle], false, false, false));
+
+    assert!(needs_turn_cleanup([idle], true, false, false), "open_window queue must trigger cleanup");
+    assert!(
+        needs_turn_cleanup(
+            [idle, TurnCleanupHostFlags { pending_shared_windows: true, ..idle }],
+            false,
+            false,
+            false,
+        ),
+        "pending shared windows must trigger cleanup before ControlFlow::Wait",
+    );
+    assert!(needs_turn_cleanup([TurnCleanupHostFlags { finished: true, ..idle }], false, false, false));
+    assert!(needs_turn_cleanup([TurnCleanupHostFlags { pending_overlays: true, ..idle }], false, false, false));
+    assert!(needs_turn_cleanup([TurnCleanupHostFlags { pending_focus_window: true, ..idle }], false, false, false));
+    assert!(needs_turn_cleanup([idle], false, true, false));
+    assert!(needs_turn_cleanup([idle], false, false, true));
 }

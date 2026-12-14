@@ -582,7 +582,7 @@ impl Host {
         self.clear_native_handle();
     }
 
-    fn clear_backdrop_runtime_state(&mut self) {
+    pub(super) fn clear_backdrop_runtime_state(&mut self) {
         let rt = self.app.rt_mut();
         rt.set_window_backdrop(WindowBackdrop::None);
         #[cfg(any(

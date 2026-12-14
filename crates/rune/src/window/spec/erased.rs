@@ -37,7 +37,7 @@ pub(crate) fn take_opened() -> Vec<AnyWindowSpec> {
 }
 
 /// Whether `open_window` queued any window since the last `take_opened`.
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn has_opened() -> bool {
     OPENED.with(|o| !o.borrow().is_empty())
 }

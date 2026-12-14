@@ -13,7 +13,7 @@ use crate::app::Shared;
 use crate::runtime::{Env, SharedState};
 use crate::window::geometry::WindowHooks;
 use crate::window::host::app::TypedWindowApp;
-use crate::window::startup::{admit_open_spec, collect_startup_errors};
+use crate::window::startup::{admit_open_spec, collect_startup_errors, drain_host_shared_windows};
 use crate::window::{AnyHost, WakeEvent, WindowHandle};
 use crate::{App, AppSpec, Cx, El, SharedWindowSpec, Tx, WindowSpec, el};
 
@@ -579,6 +579,396 @@ fn pending_shared_windows_close_when_parent_shared_closes() {
     shared.close_host();
     assert!(pending.is_closed());
     assert_eq!(pending.failure().as_deref(), Some("parent window is closed"));
+}
+
+struct MockPendingSharedHost {
+    key: &'static str,
+    keeps_loop: bool,
+    finished: bool,
+    pending_shared: Vec<crate::AnyWindowSpec>,
+}
+
+impl AnyHost for MockPendingSharedHost {
+    fn owns(&self, _: winit::window::WindowId) -> bool { false }
+    fn finished(&self) -> bool { self.finished }
+    fn has_shown(&self) -> bool { false }
+    fn take_startup_error(&mut self) -> Option<String> { None }
+    fn keeps_loop(&self) -> bool { self.keeps_loop }
+    fn key(&self) -> Option<&str> { Some(self.key) }
+    fn has_pending_shared_windows(&self) -> bool { !self.pending_shared.is_empty() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        std::mem::take(&mut self.pending_shared)
+    }
+    fn wake_deadline(&self) -> Option<crate::time::Instant> { None }
+    fn terminate(&mut self) {}
+    fn quit_hook(&mut self) {}
+    fn vanish(&mut self) {}
+    fn cancel_menus(&mut self) {}
+    fn reopen_hook(&mut self, _: &winit::event_loop::ActiveEventLoop, _: bool) -> bool { false }
+    fn apply_pending(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn reopen(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn new_events(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::event::StartCause) {}
+    fn about_to_wait(&mut self, _: &winit::event_loop::ActiveEventLoop) -> bool { false }
+    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn user_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: WakeEvent) {}
+    fn window_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::window::WindowId, _: winit::event::WindowEvent) {}
+    fn turn_ends(&mut self, _: &winit::event_loop::ActiveEventLoop, _: crate::time::Instant) {}
+}
+
+#[test]
+fn shared_window_external_destroy_marks_closed_runs_on_close_once_flushes_clipboard_and_frees_key() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("console");
+    let primary_rt = crate::runtime::Runtime::new(
+        ProbeState { events: Arc::clone(&events), handle: handle.clone(), tag: "console" },
+        empty_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    let shared_state = SharedState::empty();
+    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+        Box::new(primary_rt),
+        Rc::clone(&shared_state),
+        Arc::new(|| {}),
+        crate::runtime::SharedWindowDefaults::default(),
+    );
+
+    fn on_close_copy(s: &mut ProbeState, tx: &mut Tx) {
+        tx.copy_text_or_html("destroyed-copy", None);
+        s.tag = "destroyed";
+        s.events.lock().unwrap().push("close".into());
+    }
+
+    let secondary_spec = SharedWindowSpec::new("console", "Console", (240.0, 160.0), empty_view)
+        .on_close(on_close_copy);
+    let mut typed = TypedWindowApp::from_shared_spec(secondary_spec, Rc::clone(&shared_state), Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    shared_core.set_visible(true);
+    handle.set_shown(true);
+
+    let mut life = Life::Unopened;
+    life.show();
+    let mut closed_for_quit_cleanup = false;
+    let mut popup = crate::popup_menu::Presenter::new(Arc::new(|| {}));
+    let mut file_dialog = crate::file_dialog::Presenter::new(Arc::new(|| {}));
+    let mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&mem);
+
+    let outcome = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: false,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+
+    assert_eq!(outcome, DestroyedOutcome::Finished { quit_after: None });
+    assert!(life.finished());
+    assert!(closed_for_quit_cleanup);
+    assert!(handle.is_closed(), "external destroy must mark non-keep_running handle closed");
+    assert_eq!(handle.failure(), None);
+    assert_eq!(*events.lock().unwrap(), vec!["close"]);
+    assert_eq!(mem.text().as_deref().map(String::as_str), Some("destroyed-copy"));
+    assert_eq!(primary_host.with_state_ref(|s| s.tag), "destroyed");
+
+    // Second call is idempotent and must not re-fire on_close.
+    let second = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: false,
+        window_existed: false,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(second, DestroyedOutcome::Finished { quit_after: None });
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // Same key "console" is immediately admitted once the destroyed host finished.
+    let hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockKeyedHost {
+            key: "main",
+            keeps_loop: true,
+            shown: true,
+            finished: false,
+            startup_error: None,
+        })),
+        Some(Box::new(MockKeyedHost {
+            key: "console",
+            keeps_loop: false,
+            shown: true,
+            finished: true,
+            startup_error: None,
+        })),
+    ];
+    let reopen_handle = WindowHandle::new("console");
+    let reopen_spec = crate::AnyWindowSpec::shared_secondary(
+        SharedWindowSpec::new("console", "Console", (240.0, 160.0), empty_view),
+        Rc::clone(&shared_state),
+        reopen_handle.clone(),
+    );
+    assert!(admit_open_spec(&hosts, reopen_spec, |h| h.finished(), |h| h.key()).is_some());
+    assert!(!reopen_handle.is_closed());
+    assert_eq!(reopen_handle.failure(), None);
+}
+
+#[test]
+fn keep_running_external_destroy_matrix_preserves_handle_and_recreates_on_reveal() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("panel");
+    let app = probe_app("Panel", (260.0, 180.0), Arc::clone(&events), handle.clone(), "panel")
+        .keep_running()
+        .on_close(on_close_probe);
+    let mut typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut popup = crate::popup_menu::Presenter::new(Arc::new(|| {}));
+    let mut file_dialog = crate::file_dialog::Presenter::new(Arc::new(|| {}));
+    let mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&mem);
+
+    // Shown -> Hidden: runs on_close once, clears visible/shown flags, keeps handle open.
+    let mut life = Life::Unopened;
+    life.show();
+    shared_core.set_visible(true);
+    handle.set_shown(true);
+    let mut closed_for_quit_cleanup = false;
+    let shown_out = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: true,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(shown_out, DestroyedOutcome::KeptRunning { quit_after: None });
+    let hidden_stamp = life.hidden_at().expect("Shown must transition to Hidden");
+    assert!(!shared_core.is_visible());
+    assert!(!handle.native.shown.load(Ordering::Acquire));
+    assert!(!handle.is_closed());
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // Hidden -> Hidden: preserves stamp and does not re-fire on_close.
+    let hidden_out = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: true,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(hidden_out, DestroyedOutcome::KeptRunning { quit_after: None });
+    assert_eq!(life, Life::Hidden { at: hidden_stamp });
+    assert!(!handle.is_closed());
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // Unopened -> Unopened: keeps handle open and does not fire on_close.
+    let mut unopened = Life::Unopened;
+    let unopened_out = finish_destroyed_core(FinishDestroyedState {
+        life: &mut unopened,
+        keep_running: true,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(unopened_out, DestroyedOutcome::KeptRunning { quit_after: None });
+    assert_eq!(unopened, Life::Unopened);
+    assert!(!handle.is_closed());
+    assert_eq!(events.lock().unwrap().len(), 1);
+
+    // With self.win cleared, next open()/show() sees Found::Missing and recreates the window.
+    let open_effects: Vec<_> = Reveal::Open.effects(Found::Missing).into_iter().collect();
+    let show_effects: Vec<_> = Reveal::Show.effects(Found::Missing).into_iter().collect();
+    assert!(open_effects.contains(&RevealEffect::Create));
+    assert!(show_effects.contains(&RevealEffect::Create));
+}
+
+#[test]
+fn external_destroy_suppresses_duplicate_on_close_and_surfaces_quit_or_relaunch() {
+    let make_case = |on_close: fn(&mut ProbeState, &mut Tx)| {
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handle = WindowHandle::new("doc");
+        let app = probe_app("Doc", (200.0, 140.0), Arc::clone(&events), handle.clone(), "doc")
+            .on_close(on_close);
+        let typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+        let mem = crate::clipboard::memory();
+        let mut clipboard = crate::clipboard::Client::default();
+        clipboard.use_memory(&mem);
+        (events, handle, typed, mem, clipboard)
+    };
+
+    // closed_for_quit_cleanup == true suppresses duplicate on_close.
+    let (events, handle, mut typed, _mem, mut clipboard) = make_case(on_close_probe);
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    life.show();
+    let mut closed_for_quit_cleanup = true;
+    let mut popup = crate::popup_menu::Presenter::new(Arc::new(|| {}));
+    let mut file_dialog = crate::file_dialog::Presenter::new(Arc::new(|| {}));
+    let out = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life,
+        keep_running: false,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+        shared: &shared_core,
+        native_handle: &handle,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed,
+        clipboard: &mut clipboard,
+    });
+    assert_eq!(out, DestroyedOutcome::Finished { quit_after: None });
+    assert!(life.finished());
+    assert!(handle.is_closed());
+    assert!(events.lock().unwrap().is_empty(), "already-run quit-cleanup close must not re-fire on_close");
+
+    // Tx::quit() inside on_close surfaces After::Exit.
+    fn on_close_quit(_: &mut ProbeState, tx: &mut Tx) { tx.quit(); }
+    let (_events_q, handle_q, mut typed_q, _mem_q, mut clipboard_q) = make_case(on_close_quit);
+    let shared_q = Arc::clone(&typed_q.shared.core);
+    let mut life_q = Life::Unopened;
+    life_q.show();
+    let mut cleaned_q = false;
+    let out_q = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life_q,
+        keep_running: false,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut cleaned_q,
+        shared: &shared_q,
+        native_handle: &handle_q,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed_q,
+        clipboard: &mut clipboard_q,
+    });
+    assert_eq!(out_q, DestroyedOutcome::Finished { quit_after: Some(crate::quit::After::Exit) });
+
+    // Tx::relaunch() inside on_close on keep_running surfaces After::Relaunch.
+    fn on_close_relaunch(_: &mut ProbeState, tx: &mut Tx) { tx.relaunch(); }
+    let (_events_r, handle_r, mut typed_r, _mem_r, mut clipboard_r) = make_case(on_close_relaunch);
+    let shared_r = Arc::clone(&typed_r.shared.core);
+    let mut life_r = Life::Unopened;
+    life_r.show();
+    let mut cleaned_r = false;
+    let out_r = finish_destroyed_core(FinishDestroyedState {
+        life: &mut life_r,
+        keep_running: true,
+        window_existed: true,
+        closed_for_quit_cleanup: &mut cleaned_r,
+        shared: &shared_r,
+        native_handle: &handle_r,
+        popup: &mut popup,
+        file_dialog: &mut file_dialog,
+        app: &mut typed_r,
+        clipboard: &mut clipboard_r,
+    });
+    assert_eq!(out_r, DestroyedOutcome::KeptRunning { quit_after: Some(crate::quit::After::Relaunch) });
+    assert!(!handle_r.is_closed());
+}
+
+#[test]
+fn drain_host_shared_windows_drains_finished_host_while_primary_lives_and_rejects_otherwise() {
+    let shared_state: Rc<SharedState<()>> = SharedState::empty();
+
+    // While a loop-keeping primary host is alive and not quitting, a finished host's pending
+    // shared window (queued in on_close) is drained and admissible under the same key.
+    let reopen_handle = WindowHandle::new("console");
+    let reopen_spec = crate::AnyWindowSpec::shared_secondary(
+        SharedWindowSpec::new("console", "Console", (220.0, 140.0), |_, _| el()),
+        Rc::clone(&shared_state),
+        reopen_handle.clone(),
+    );
+    let mut live_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockPendingSharedHost {
+            key: "main",
+            keeps_loop: true,
+            finished: false,
+            pending_shared: Vec::new(),
+        })),
+        Some(Box::new(MockPendingSharedHost {
+            key: "console",
+            keeps_loop: false,
+            finished: true,
+            pending_shared: vec![reopen_spec],
+        })),
+    ];
+    let drained = drain_host_shared_windows(&mut live_hosts, false);
+    assert_eq!(drained.len(), 1);
+    assert!(!reopen_handle.is_closed());
+    let spec = drained.into_iter().next().unwrap();
+    assert!(admit_open_spec(&live_hosts, spec, |h| h.finished(), |h| h.key()).is_some());
+
+    // When no loop-keeping host remains alive, queued shared windows are rejected cleanly.
+    let orphan_handle = WindowHandle::new("console");
+    let orphan_spec = crate::AnyWindowSpec::shared_secondary(
+        SharedWindowSpec::new("console", "Console", (220.0, 140.0), |_, _| el()),
+        Rc::clone(&shared_state),
+        orphan_handle.clone(),
+    );
+    let mut dead_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockPendingSharedHost {
+            key: "main",
+            keeps_loop: true,
+            finished: true,
+            pending_shared: Vec::new(),
+        })),
+        Some(Box::new(MockPendingSharedHost {
+            key: "console",
+            keeps_loop: false,
+            finished: true,
+            pending_shared: vec![orphan_spec],
+        })),
+    ];
+    assert!(drain_host_shared_windows(&mut dead_hosts, false).is_empty());
+    assert!(orphan_handle.is_closed());
+    assert_eq!(orphan_handle.failure().as_deref(), Some("parent window is closed"));
+
+    // When quitting is already in progress, queued shared windows are also rejected cleanly.
+    let quitting_handle = WindowHandle::new("console");
+    let quitting_spec = crate::AnyWindowSpec::shared_secondary(
+        SharedWindowSpec::new("console", "Console", (220.0, 140.0), |_, _| el()),
+        Rc::clone(&shared_state),
+        quitting_handle.clone(),
+    );
+    let mut quitting_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockPendingSharedHost {
+            key: "main",
+            keeps_loop: true,
+            finished: false,
+            pending_shared: Vec::new(),
+        })),
+        Some(Box::new(MockPendingSharedHost {
+            key: "console",
+            keeps_loop: false,
+            finished: true,
+            pending_shared: vec![quitting_spec],
+        })),
+    ];
+    assert!(drain_host_shared_windows(&mut quitting_hosts, true).is_empty());
+    assert!(quitting_handle.is_closed());
+    assert_eq!(quitting_handle.failure().as_deref(), Some("parent window is closed"));
 }
 
 #[test]
