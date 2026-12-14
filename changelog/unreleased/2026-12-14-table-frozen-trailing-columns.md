@@ -1,0 +1,1 @@
+- Add `Table::frozen_trailing_columns` to pin trailing visible columns to the trailing viewport edge with `El::sticky_right`, opaque fills, inward divider shadows, RTL mirroring, and `Table::virtual_columns` windowing support.

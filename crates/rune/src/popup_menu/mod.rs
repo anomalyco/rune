@@ -43,8 +43,12 @@ pub use style::PopupMenuStyle;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as host;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::will_suppress_left_mouse_down;
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
+    POPUP_MENU_HOOK
+        .get()
+        .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
+}
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
@@ -73,10 +77,54 @@ mod host {
 /// instead.
 pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 
-/// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
-/// menus hold the event loop in a modal loop of their own while they track.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn start(turn: Waker) { host::start(turn); }
+struct PopupMenuHooks {
+    show: fn(&Arc<Window>, Show, bool, Rc<Session>, Option<Waker>) -> bool,
+    stop: fn(host::Tracking),
+    #[cfg(target_os = "macos")]
+    will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+/// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
+#[inline]
+pub(crate) fn register_popup_menu() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if POPUP_MENU_HOOK.get().is_some() {
+            return;
+        }
+        register_popup_menu_cold();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn register_popup_menu_cold() {
+    POPUP_MENU_HOOK.register(PopupMenuHooks {
+        show: host::show,
+        stop: host::stop,
+        #[cfg(target_os = "macos")]
+        will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn popup_menu_hook_registered() -> bool {
+    POPUP_MENU_HOOK.get().is_some()
+}
+
+/// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
+/// menus hold the event loop in a modal loop of their own while they track (including Win32
+/// system titlebar menus and native menu bars).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start(turn: Waker) {
+    host::start(turn);
+}
 
 /// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
 /// point in window points, such as a context menu's [`PointerPress`].
@@ -167,6 +215,7 @@ impl Tx {
         anchor: impl Into<PopupAnchor>,
         on_pick: impl FnOnce(&mut S, Option<&str>, &mut Tx) + 'static,
     ) {
+        register_popup_menu();
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
@@ -188,6 +237,7 @@ impl Tx {
         anchor: impl Into<PopupAnchor>,
         on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
     ) {
+        register_popup_menu();
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             on_pick(crate::states::StateAccess::new(s), picked, tx);
         });
@@ -398,9 +448,13 @@ impl Presenter {
                 // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
                 let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
-                if host::show(window, show, dark, session.clone(), self.wake.clone()) {
-                    self.session = Some(session);
-                    return true;
+                if let Some(h) = POPUP_MENU_HOOK.get() {
+                    if (h.show)(window, show, dark, session.clone(), self.wake.clone()) {
+                        self.session = Some(session);
+                        return true;
+                    }
+                } else {
+                    debug_assert!(false, "PopupMenu shown without popup menu hook registered");
                 }
             }
             rt.resolve_popup(app, None).ok();
@@ -431,7 +485,11 @@ impl Presenter {
 
     fn stop(&mut self) {
         let Some(session) = self.session.take() else { return };
-        if let Some(menu) = session.cancel() { host::stop(menu); }
+        if let Some(menu) = session.cancel()
+            && let Some(h) = POPUP_MENU_HOOK.get()
+        {
+            (h.stop)(menu);
+        }
     }
 }
 

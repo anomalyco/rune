@@ -127,18 +127,15 @@ pub(super) fn build_row_el(
             ColumnItem::Spacer { key, width } => {
                 r = r.child(window::spacer_el(key, *width));
             }
-            &ColumnItem::Col { index: j, sticky_left, frozen_last, in_base_window } => {
+            &ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree).key(c.id.clone());
                 if spec.plan.grid_coords {
                     el = el.column_index(j + 1);
                 }
-                if let Some(inset) = sticky_left {
-                    el = el.sticky_left(inset).fill(frozen_fill);
-                    if frozen_last {
-                        el = el.stuck_shadow(window::frozen_divider(style.rule));
-                    }
+                if let Some(pin) = frozen {
+                    el = window::apply_frozen(el, pin, frozen_fill, style.rule);
                 }
                 if spec.plan.windowing_active {
                     el = bind_focus(el, &c.id, in_base_window);
@@ -230,7 +227,7 @@ pub(super) fn header_row(
     let last = columns.len().saturating_sub(1);
     let header_bg = Color { a: 1.0, ..k.c.bg_base };
     for item in &plan.items {
-        let &ColumnItem::Col { index: j, sticky_left, frozen_last, .. } = item else {
+        let &ColumnItem::Col { index: j, frozen, .. } = item else {
             if let ColumnItem::Spacer { key, width } = item {
                 h = h.child(window::spacer_el(key, *width));
             }
@@ -277,14 +274,11 @@ pub(super) fn header_row(
             cell = cell.column_index(j + 1);
         }
         cell = bind.bind_header_layout(cell, c.id.clone(), plan.windowing_active);
-        if let Some(inset) = sticky_left {
-            cell = cell.sticky_left(inset).fill(header_bg);
-            if frozen_last {
-                cell = cell.stuck_shadow(window::frozen_divider(style.rule));
-            }
+        if let Some(pin) = frozen {
+            cell = window::apply_frozen(cell, pin, header_bg, style.rule);
         }
         if c.sortable {
-            let hover = if sticky_left.is_some() { window::opaque_over(header_bg, k.c.hover) } else { k.c.hover };
+            let hover = if frozen.is_some() { window::opaque_over(header_bg, k.c.hover) } else { k.c.hover };
             cell = bind.bind_header_sort(k.apply_hover_motion(cell.cursor(Cursor::Pointer).hover(hover)), c.id.clone());
         }
         cell = bind.bind_header_secondary_press(cell, c.id.clone());

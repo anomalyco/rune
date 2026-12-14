@@ -475,6 +475,13 @@ impl RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     pub(super) fn icon_slots_ready(&self) -> bool {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return true;
+        }
+        crate::runtime::hooks::icon_slots_ready(self)
+    }
+
+    pub(in crate::runtime) fn icon_slots_ready_impl(&self) -> bool {
         self.paint.keep.cycles.icons.iter().all(|s| {
             self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
@@ -484,6 +491,13 @@ impl RuntimeCore {
     /// Updates the in-place double-buffered atlas tiles without mutating stored playback clocks so
     /// the ordinary frame running immediately after advances identically and reuses the tile slot.
     fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return;
+        }
+        crate::runtime::hooks::predict_icon_slots(self, t, predicted);
+    }
+
+    pub(in crate::runtime) fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]) {
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx].clone();
@@ -507,6 +521,13 @@ impl RuntimeCore {
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
     /// and returning the earliest next animated-icon sample timestamp (in animation time).
     pub(super) fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
+        if self.paint.keep.cycles.icons.is_empty() {
+            return None;
+        }
+        crate::runtime::hooks::sample_icon_slots(self, patched)
+    }
+
+    pub(in crate::runtime) fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
             return None;
         }

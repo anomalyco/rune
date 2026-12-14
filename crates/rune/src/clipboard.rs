@@ -111,9 +111,58 @@ pub(crate) mod web_file {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct ClipboardHooks {
+    flush_native: fn(&Client, &mut crate::runtime::RuntimeCore),
+    shutdown: fn(),
+    #[cfg(target_os = "windows")]
+    clear_secret_now: fn(),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static CLIPBOARD_HOOK: crate::runtime::hooks::HookSlot<ClipboardHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shutdown_impl() {
+    ensure_host_hooks();
+    rune_transfer::clipboard::shutdown();
+}
+
+/// Registers the native OS clipboard hooks on first clipboard API, `text_input`,
+/// `El::selectable`, or `El::on_paste*` use.
+#[inline]
+pub(crate) fn register_clipboard() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if CLIPBOARD_HOOK.get().is_some() {
+            return;
+        }
+        register_clipboard_cold();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn register_clipboard_cold() {
+    CLIPBOARD_HOOK.register(ClipboardHooks {
+        flush_native: Client::flush_native_impl,
+        shutdown: shutdown_impl,
+        #[cfg(target_os = "windows")]
+        clear_secret_now: rune_transfer::clipboard::clear_secret_now,
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn clipboard_hook_registered() -> bool {
+    CLIPBOARD_HOOK.get().is_some()
+}
+
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
 pub fn revision() -> Option<u64> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::revision()
 }
@@ -124,6 +173,7 @@ pub fn revision() -> Option<u64> {
 /// handlers so the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_write_formats(offer)
 }
@@ -133,6 +183,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
 /// thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_available_formats() -> Vec<String> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_available_formats()
 }
@@ -142,6 +193,7 @@ pub fn clipboard_available_formats() -> Vec<String> {
 /// the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_format(mime)
 }
@@ -152,6 +204,7 @@ pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
 /// the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_primary() -> Option<String> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_primary()
 }
@@ -162,6 +215,7 @@ pub fn clipboard_read_primary() -> Option<String> {
 /// handlers so the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::clipboard_read_primary_format(mime)
 }
@@ -170,6 +224,7 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn set_keep_alive(keep_alive: Option<Duration>) {
+    register_clipboard();
     ensure_host_hooks();
     rune_transfer::clipboard::set_keep_alive(keep_alive);
 }
@@ -185,14 +240,17 @@ pub fn keep_alive() -> Option<Duration> {
 /// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
 #[cfg(target_os = "windows")]
 pub(crate) fn clear_secret_now() {
-    rune_transfer::clipboard::clear_secret_now();
+    if let Some(h) = CLIPBOARD_HOOK.get() {
+        (h.clear_secret_now)();
+    }
 }
 
 /// Called by the shared event-loop exit path, including overlay-only applications.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shutdown() {
-    ensure_host_hooks();
-    rune_transfer::clipboard::shutdown();
+    if let Some(h) = CLIPBOARD_HOOK.get() {
+        (h.shutdown)();
+    }
 }
 
 #[cfg(all(
@@ -261,6 +319,7 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn read_core(&self, rt: &crate::runtime::RuntimeCore) {
+        register_clipboard();
         let purpose = paste_purpose(rt, rt.paste_target());
         let mem = rt.memory_clipboard();
         #[cfg(test)]
@@ -295,6 +354,14 @@ impl Client {
         if let Some(m) = &self.memory {
             return flush_to_memory(rt, m);
         }
+        let Some(h) = CLIPBOARD_HOOK.get() else {
+            return;
+        };
+        (h.flush_native)(self, rt);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_native_impl(&self, rt: &mut crate::runtime::RuntimeCore) {
         ensure_host_hooks();
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);

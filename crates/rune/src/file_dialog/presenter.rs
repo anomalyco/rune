@@ -199,7 +199,62 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
+#[allow(clippy::type_complexity)]
+struct FileDialogHooks {
+    show_over: fn(
+        FileDialogKind,
+        bool,
+        FileDialogOptions,
+        &winit::window::Window,
+    ) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
+    show_standalone: fn(
+        FileDialogKind,
+        bool,
+        FileDialogOptions,
+    ) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
+}
+
+static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+/// Registers the native file dialog presentation hooks on first `FileDialogOptions`,
+/// `FileDialogs::native`, or `Tx` file-dialog request.
+#[inline]
+pub(crate) fn register_file_dialog() {
+    if FILE_DIALOG_HOOK.get().is_some() {
+        return;
+    }
+    register_file_dialog_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_file_dialog_cold() {
+    FILE_DIALOG_HOOK.register(FileDialogHooks {
+        show_over: show_over_impl,
+        show_standalone: show_standalone_impl,
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn file_dialog_hook_registered() -> bool {
+    FILE_DIALOG_HOOK.get().is_some()
+}
+
 fn show_over(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    window: &winit::window::Window,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    let Some(h) = FILE_DIALOG_HOOK.get() else {
+        debug_assert!(false, "file dialog opened without file dialog hook registered");
+        return Box::pin(std::future::ready(Ok(DialogAnswer::Unsupported)));
+    };
+    (h.show_over)(kind, multiple, options, window)
+}
+
+fn show_over_impl(
     kind: FileDialogKind,
     multiple: bool,
     options: FileDialogOptions,
@@ -246,6 +301,18 @@ fn show_over(
 }
 
 fn show_standalone(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
+    let Some(h) = FILE_DIALOG_HOOK.get() else {
+        debug_assert!(false, "standalone file dialog opened without file dialog hook registered");
+        return Box::pin(std::future::ready(Ok(DialogAnswer::Unsupported)));
+    };
+    (h.show_standalone)(kind, multiple, options)
+}
+
+fn show_standalone_impl(
     kind: FileDialogKind,
     multiple: bool,
     options: FileDialogOptions,

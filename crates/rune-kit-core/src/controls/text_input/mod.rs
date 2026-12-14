@@ -229,6 +229,9 @@ macro_rules! common_field_setters {
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);
             [edit_unit] animate_edit_layout => animate_edit_layout;
+            /// Virtual keyboard Enter/Return key action hint
+            /// ([`El::enter_key_hint`](rune::El::enter_key_hint), HTML `enterkeyhint`).
+            [vis] enter_key_hint(hint: rune::EnterKeyHint);
             [edit S] on_change(f: impl Fn(&mut S, &mut Tx) + 'static) => change;
             [edit S] on_key(f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) => key;
             [set] invalid(i: bool) => invalid;
