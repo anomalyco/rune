@@ -556,6 +556,11 @@ pub(super) fn plan(
         None => (k.prev_vp, k.vp),
     };
     let vp_edges = super::reclip::changed_edges(prev_vp, vp, prev_vp, vp);
+    // At non-pow2 scales (e.g. 1.8x), `grid(x + w, s) * s - grid(x, s) * s` can differ by 1 ULP
+    // after a translation, so fail closed on shifted copies when viewport edges change.
+    if vp_edges != 0 && (ddx != 0.0 || ddy != 0.0) && !is_pow2_scale(s) {
+        return None;
+    }
     let vis_clip = pinh_paint_clip;
     let (mode, edge_clipped) = if (sr.flags & ANY_SEEN) == 0 {
         if !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px) {
@@ -682,7 +687,7 @@ fn offscreen_still_hidden(
         return false;
     }
     if !(vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]) {
-        return true;
+        return vp_edges == 0;
     }
     let has_round = (sr.flags & INNER_ROUND) != 0;
     let v = if has_round {
@@ -697,7 +702,7 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && vp_edges != 0 && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.end[i] as usize]) {
+    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.end[i] as usize]) {
         return false;
     }
     true

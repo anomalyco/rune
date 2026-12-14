@@ -408,6 +408,15 @@ impl RuntimeCore {
             }
         };
         if r.capture_slot != 0 {
+            if self.paint.keep.vp_changed()
+                && !self.paint.keep.prev_dot_cycles.is_empty()
+                && self.paint.keep.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i))
+            {
+                if self.paint.keep.track_reasons {
+                    self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ClipChanged);
+                }
+                return None;
+            }
             let sr = self.paint.keep.prev_shift[o];
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
             if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
@@ -590,19 +599,10 @@ impl RuntimeCore {
     /// `ShiftRec` without running `build()`'s full per-node body.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn try_skip_offscreen_subtree(
-        &mut self,
-        i: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        pcold_buf: Option<&InhCold>,
-        parent_cold: u32,
-        parent_clip_id: u16,
-        vp: [f32; 4],
-        s: f32,
-        tree_order: bool,
+        &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>,
+        parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool,
     ) -> Option<usize> {
-        let k = &self.paint.keep;
-        let n_nodes = self.tree.nodes.len();
+        let (k, n_nodes) = (&self.paint.keep, self.tree.nodes.len());
         if tree_order || !k.recording || !k.on || k.in_lifted || !k.recs[i].keep
             || self.paint.is_snapshot() || self.paint.is_capturing_retained()
             || self.tree.has_sticky || self.tree.has_dissolve || self.tree.has_cache
@@ -613,11 +613,9 @@ impl RuntimeCore {
             || self.host.system_invert_colors || !self.paint.self_origin_delta.is_empty()
             || !self.paint.offset_snap_now.is_empty() || pcold_buf.is_some()
             || parent_clip_id == inh::CLIP_OVERFLOW
-        {
-            return None;
-        }
+        { return None; }
         #[cfg(debug_assertions)]
-        if k.verify.get(i).is_some_and(|&o| o != NONE) {
+        if k.verify.get(i).is_some_and(|&o| o != NONE) || (k.verify_span.0..k.verify_span.1).contains(&i) {
             return None;
         }
         if pinh.flags != 0 || pinh.turn != 0 || pinh.mark != 0
@@ -625,9 +623,7 @@ impl RuntimeCore {
             || pinh.opacity != 1.0 || pinh.paint_opacity != 1.0 || pinh.hit_opacity != 1.0
             || pinh.group != 0.0 || pinh.cold != parent_cold || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
-        {
-            return None;
-        }
+        { return None; }
         let pcold = self.paint.inh_cold_of(pinh);
         if pcold.first_fade != 1.0 || pcold.fade != [0.0; 4] || pcold.paint_fade != [0.0; 4]
             || pcold.rounded.is_some() || pcold.outer.is_some()
@@ -644,21 +640,11 @@ impl RuntimeCore {
             || pcold.snap_steady != [0.0; 2] || pcold.snap_contain != [0.0; 2]
             || pcold.clip_spill.is_some() || !pcold.scroll_dy_err.is_finite()
             || !pcold.scroll_rigid_err.is_finite() || !pcold.snap_phase_err.is_finite()
-        {
-            return None;
-        }
+        { return None; }
         let end = k.end.get(i).copied().unwrap_or(0) as usize;
-        if end <= i || end > n_nodes {
-            return None;
-        }
-        let in_scroll = pcold.in_scroll;
-        let vis_clip = pinh_clips.1;
-        let eff_clip = [
-            vis_clip[0].max(vp[0]),
-            vis_clip[1].max(vp[1]),
-            vis_clip[2].min(vp[2]),
-            vis_clip[3].min(vp[3]),
-        ];
+        if end <= i || end > n_nodes { return None; }
+        let (in_scroll, vis_clip) = (pcold.in_scroll, pinh_clips.1);
+        let eff_clip = [vis_clip[0].max(vp[0]), vis_clip[1].max(vp[1]), vis_clip[2].min(vp[2]), vis_clip[3].min(vp[3])];
         let store = self.scene.store();
         let has_active_tracks = store.active_len() > 0;
         let nodes = &self.tree.nodes;

@@ -884,3 +884,84 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
         assert_full_parity(&copy, &fresh, &format!("scale={scale} post-resize scroll"));
     }
 }
+#[test]
+fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let chip = el().key("chip").absolute(40.0, 12.0).size(26.0, 20.0).fill(Color { r: 0.25, g: 0.55, b: 0.95, a: 1.0 });
+        let strip = el().key("strip").size(400.0, 60.0).child(chip);
+        col().key("root").w_full().h_full().child(col().key("hscroll").w_full().h(60.0).scroll_x().child(strip))
+    }
+    let dt = 1.0 / 60.0;
+    let make = || { let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.8)); rt.set_wheel_glide(false); rt };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for rt in [&mut strict, &mut copy, &mut fresh] { rt.frame(0.0); }
+
+    // Scroll horizontally by -10 pt while widening viewport on the same frame at 1.8x:
+    // `(40, w=26) -> (30, w=26)` must fail closed to fresh paint so `drawn` width stays bit-exact.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.wheel_xy(100.0, 30.0, -10.0, 0.0);
+        rt.set_viewport((220.0, 120.0), 1.8);
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "1.8x resize shift check mismatch");
+        assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "1.8x resize shift verify mismatch");
+    }
+    assert_paint_matches(&copy, &fresh, "1.8x horizontal shift across viewport resize");
+}
+
+#[test]
+fn retained_dot_cycle_in_overscan_wakes_on_viewport_widen() {
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+    use crate::{Cycle, DotCycle, DotCycleDot, ScrollSpec};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
+    static DOTS: [DotCycleDot; 2] = [
+        DotCycleDot { x: 2.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }) },
+        DotCycleDot { x: 10.0, y: 2.0, size: 4.0, radius: 0.5, still: 0.5, cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.5, fps: 30.0 }) },
+    ];
+    const BG: Color = Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(72))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0));
+        let dot_row = row().key("dot-row").size(200.0, 28.0).fill(BG).child(
+            el().key("dot-spinner").size(16.0, 16.0).pixel_snap(false)
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: &DOTS, essential: true }),
+        );
+        let list = col().key("dot-list").w_full()
+            .child(el().key("top-spacer").size(200.0, 180.0).fill(BG))
+            .child(dot_row)
+            .child(el().key("bot-spacer").size(200.0, 220.0).fill(BG));
+        el().w_full().h_full().fill(BG).child(
+            col().key("dot-scroller").absolute(0.0, 0.0).size(240.0, 260.0).fill(BG)
+                .scroll(ScrollSpec { stick_bottom: false }).child(list).retained_layer(spec),
+        )
+    }
+
+    let make = || { let mut rt = Runtime::new((), view, (260.0, 140.0), Env::new(true, 1.0)); rt.set_system_reduced_motion(false); rt };
+    let (mut copy, mut fresh) = (make(), make());
+    copy.core_mut().paint.keep.force_copy = true;
+    copy.frame(0.0);
+    fresh.frame(0.0);
+    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, 0, "overscan dot-cycle below window vp starts asleep");
+
+    // Growing window height reveals `dot-row` (at y=180..208) inside the fixed 260 pt retained scrollport:
+    // retained copy must reject `dot-row` so it repaints fresh and arms its wake.
+    for rt in [&mut copy, &mut fresh] { rt.set_viewport((260.0, 300.0), 1.0); }
+    copy.frame(1.0 / 30.0);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(1.0 / 30.0);
+    assert!(copy.core().paint.keep.on);
+    assert_eq!(copy.core().paint.keep.cycles.dot_cycle_count, fresh.core().paint.keep.cycles.dot_cycle_count);
+    assert!(copy.core().paint.keep.cycles.dot_cycle_count > 0, "revealed retained dot-cycle must wake on viewport resize");
+    assert_paint_matches(&copy, &fresh, "retained dot-cycle wake on viewport resize");
+}
