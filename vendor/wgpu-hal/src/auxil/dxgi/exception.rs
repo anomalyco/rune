@@ -1,7 +1,38 @@
 use alloc::{borrow::Cow, string::String};
+use core::ffi::c_void;
 
 use parking_lot::Mutex;
-use windows::Win32::{Foundation, System::Diagnostics::Debug};
+use windows::Win32::Foundation;
+
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+#[repr(C)]
+#[allow(dead_code)]
+struct ExceptionRecord {
+    exception_code: Foundation::NTSTATUS,
+    exception_flags: u32,
+    exception_record: *mut ExceptionRecord,
+    exception_address: *mut c_void,
+    number_parameters: u32,
+    exception_information: [usize; 15],
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct ExceptionPointers {
+    exception_record: *mut ExceptionRecord,
+    context_record: *mut c_void,
+}
+
+type VectoredExceptionHandler =
+    Option<unsafe extern "system" fn(exception_info: *mut ExceptionPointers) -> i32>;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AddVectoredExceptionHandler(first: u32, handler: VectoredExceptionHandler) -> *mut c_void;
+    fn RemoveVectoredExceptionHandler(handle: *const c_void) -> u32;
+}
 
 // This is a mutex as opposed to an atomic as we need to completely
 // lock everyone out until we have registered or unregistered the
@@ -14,7 +45,7 @@ static EXCEPTION_HANDLER_COUNT: Mutex<usize> = Mutex::new(0);
 pub fn register_exception_handler() {
     let mut count_guard = EXCEPTION_HANDLER_COUNT.lock();
     if *count_guard == 0 {
-        unsafe { Debug::AddVectoredExceptionHandler(0, Some(output_debug_string_handler)) };
+        unsafe { AddVectoredExceptionHandler(0, Some(output_debug_string_handler)) };
     }
     *count_guard += 1;
 }
@@ -22,7 +53,7 @@ pub fn register_exception_handler() {
 pub fn unregister_exception_handler() {
     let mut count_guard = EXCEPTION_HANDLER_COUNT.lock();
     if *count_guard == 1 {
-        unsafe { Debug::RemoveVectoredExceptionHandler(output_debug_string_handler as *mut _) };
+        unsafe { RemoveVectoredExceptionHandler(output_debug_string_handler as *const c_void) };
     }
     *count_guard -= 1;
 }
@@ -38,28 +69,28 @@ const MESSAGE_PREFIXES: &[(&str, log::Level)] = &[
 ];
 
 unsafe extern "system" fn output_debug_string_handler(
-    exception_info: *mut Debug::EXCEPTION_POINTERS,
+    exception_info: *mut ExceptionPointers,
 ) -> i32 {
     // See https://stackoverflow.com/a/41480827
-    let record = unsafe { &*(*exception_info).ExceptionRecord };
-    if record.NumberParameters != 2 {
-        return Debug::EXCEPTION_CONTINUE_SEARCH;
+    let record = unsafe { &*(*exception_info).exception_record };
+    if record.number_parameters != 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
-    let message = match record.ExceptionCode {
+    let message = match record.exception_code {
         Foundation::DBG_PRINTEXCEPTION_C => {
-            String::from_utf8_lossy(bytemuck::cast_slice(&record.ExceptionInformation))
+            String::from_utf8_lossy(bytemuck::cast_slice(&record.exception_information))
         }
         Foundation::DBG_PRINTEXCEPTION_WIDE_C => Cow::Owned(String::from_utf16_lossy(
-            bytemuck::cast_slice(&record.ExceptionInformation),
+            bytemuck::cast_slice(&record.exception_information),
         )),
-        _ => return Debug::EXCEPTION_CONTINUE_SEARCH,
+        _ => return EXCEPTION_CONTINUE_SEARCH,
     };
 
     let message = match message.strip_prefix("D3D12 ") {
         Some(msg) => msg
             .trim_end_matches("\n\0")
             .trim_end_matches("[ STATE_CREATION WARNING #0: UNKNOWN]"),
-        None => return Debug::EXCEPTION_CONTINUE_SEARCH,
+        None => return EXCEPTION_CONTINUE_SEARCH,
     };
 
     let (message, level) = match MESSAGE_PREFIXES
@@ -73,12 +104,12 @@ unsafe extern "system" fn output_debug_string_handler(
     if level == log::Level::Warn && message.contains("#82") {
         // This is are useless spammy warnings (#820, #821):
         // "The application did not pass any clear value to resource creation"
-        return Debug::EXCEPTION_CONTINUE_SEARCH;
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     if level == log::Level::Warn && message.contains("DRAW_EMPTY_SCISSOR_RECTANGLE") {
         // This is normal, WebGPU allows passing empty scissor rectangles.
-        return Debug::EXCEPTION_CONTINUE_SEARCH;
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     let _ = std::panic::catch_unwind(|| {
@@ -93,5 +124,5 @@ unsafe extern "system" fn output_debug_string_handler(
         crate::VALIDATION_CANARY.add(message.to_string());
     }
 
-    Debug::EXCEPTION_CONTINUE_EXECUTION
+    EXCEPTION_CONTINUE_EXECUTION
 }
