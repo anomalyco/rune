@@ -2,9 +2,16 @@
 
 use super::*;
 
+/// Minimum paragraph-record count at which a settled (`!waiting()`) single-owner interactive edit
+/// evicts the prior `ParagraphLayout` from `self.paragraphs` to splice its `Vec<Paragraph>` in
+/// place. Smaller settled documents stay warm in `self.paragraphs` so Backspace / Undo / Redo
+/// return edits (`D0 -> D1 -> D0`) hit the cache with zero re-shapes while still sharing unchanged
+/// paragraphs via the pooled `Vec<Paragraph>` copy-on-write splice path.
+pub(super) const INPLACE_SPLICE_MIN_PARAS: usize = 256;
+
 pub(crate) fn clear_paragraph_scratch() {
     keying::clear_edit_hints();
-    splice::clear_dirty_found();
+    splice::clear_dirty_scratch();
 }
 
 enum PrevLayout<'a> {
@@ -166,9 +173,12 @@ impl TextSystem {
         let (prev, take_owned_key) = match prev {
             PrevLayout::Owned(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => (None, None),
             PrevLayout::Owned(TextLayout::Paragraphs(p)) if same_params(&p) => {
-                let prev_key = (input && p.whole != whole).then(|| {
-                    hash::mix_line_layouts(hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit
-                });
+                let prev_key = (input
+                    && p.whole != whole
+                    && (p.waiting() || p.paragraphs.len() >= INPLACE_SPLICE_MIN_PARAS))
+                    .then(|| {
+                        hash::mix_line_layouts(hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit
+                    });
                 (Some(p), prev_key)
             }
             PrevLayout::Owned(TextLayout::Paragraphs(p)) => {

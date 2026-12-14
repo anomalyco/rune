@@ -772,3 +772,114 @@ fn splice_top2_width_shrink_on_backspace_matches_cold_build() {
     assert_layouts_identical(&pl_tie1, &cold_tie1);
     assert_eq!(pl_tie1.keyed.as_ref().unwrap().width_top2, cold_tie1.keyed.as_ref().unwrap().width_top2);
 }
+
+fn layout_owned_para(
+    ts: &mut TextSystem,
+    doc: &str,
+    style: TextStyle,
+    scale: f32,
+    max_w: Option<f32>,
+    prev: Option<Rc<ParagraphLayout>>,
+) -> Rc<ParagraphLayout> {
+    let TextLayout::Paragraphs(pl) = ts.layout_text_owned(
+        &plain_para_input(doc, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        prev.map(TextLayout::Paragraphs),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    pl
+}
+
+#[test]
+fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_splice_in_place() {
+    let style = TextStyle::new(15.0, 400.0).lh(22.0);
+    let (scale, max_w, model) = (2.0, Some(764.0 * 2.0), 404u64);
+
+    // 1. Settled 48-paragraph document (95 records, `< INPLACE_SPLICE_MIN_PARAS`):
+    //    `insert("a")` followed by `Backspace` hits `self.paragraphs` on the return edit
+    //    (`D0 -> D1 -> D0`) with zero re-shapes and preserved `LayoutId`.
+    let mut doc0 = String::new();
+    let mut para_starts = Vec::with_capacity(48);
+    for p in 0..48 {
+        if p > 0 {
+            doc0.push_str("\n\n");
+        }
+        para_starts.push(doc0.len());
+        doc0.push_str(&format!(
+            "Paragraph {}: Amber lantern orchard quiet harbor, copper meadow signal drift.",
+            p + 1
+        ));
+    }
+    let mut ts = local_text_system();
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+    let pl0 = finish_fill(&mut ts, layout_owned_para(&mut ts, &doc0, style, scale, max_w, None));
+    assert!(!pl0.waiting(), "48-paragraph prose doc should be settled");
+    assert_eq!(pl0.paragraphs.len(), 95);
+    assert!(pl0.paragraphs.len() < layout::INPLACE_SPLICE_MIN_PARAS);
+
+    let (edited_rec, edit_at) = (24 * 2, para_starts[24] + 15);
+    let (pl0_rc_ptr, pl0_id) = (Rc::as_ptr(&pl0), pl0.id());
+    let pl0_edited_ptr = Rc::as_ptr(&pl0.paragraphs[edited_rec].layout);
+    let pl0_edited_lid = ts.layout_id(&pl0.paragraphs[edited_rec].layout).expect("initial LayoutId");
+    let pl0_first_ptr = Rc::as_ptr(&pl0.paragraphs[0].layout);
+
+    // Forward edit: insert("a") (`D0 -> D1`) with sole-owner `pl0`.
+    let mut doc1 = doc0.clone();
+    doc1.insert(edit_at, 'a');
+    let h1 = keying::fx_hash_bytes(doc1.as_bytes());
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 2, h1, Some((1, 2, h0, h1, edit_at as u32, 0, 1)));
+    let pl1 = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl0));
+    assert_ne!(pl1.id(), pl0_id);
+    assert_eq!(Rc::as_ptr(&pl1.paragraphs[0].layout), pl0_first_ptr, "unchanged paragraphs shared");
+    assert_ne!(Rc::as_ptr(&pl1.paragraphs[edited_rec].layout), pl0_edited_ptr);
+    let (pl1_rc_ptr, pl1_id) = (Rc::as_ptr(&pl1), pl1.id());
+
+    // Return edit: Backspace (`D1 -> D0`) hits `self.paragraphs` with zero re-shapes.
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 3, h0, Some((2, 3, h1, h0, edit_at as u32, 1, 0)));
+    let pl0_back = layout_owned_para(&mut ts, &doc0, style, scale, max_w, Some(pl1));
+    assert_eq!(Rc::as_ptr(&pl0_back), pl0_rc_ptr, "Backspace on settled <256-para doc must hit cache");
+    assert_eq!(pl0_back.id(), pl0_id);
+    assert_eq!(Rc::as_ptr(&pl0_back.paragraphs[edited_rec].layout), pl0_edited_ptr);
+    assert_eq!(ts.layout_id(&pl0_back.paragraphs[edited_rec].layout), Some(pl0_edited_lid));
+
+    // Repeating `insert("a")` (`D0 -> D1`) also hits the cached `D1` layout.
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 4, h1, Some((3, 4, h0, h1, edit_at as u32, 0, 1)));
+    let pl1_back = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl0_back));
+    assert_eq!((Rc::as_ptr(&pl1_back), pl1_back.id()), (pl1_rc_ptr, pl1_id));
+    drop(pl1_back);
+
+    // 2. Waiting (`lazy`) document below `INPLACE_SPLICE_MIN_PARAS` still splices in place.
+    let s14 = TextStyle::new(14.0, 400.0);
+    let (mut wait_doc, wait_ranges) = build_lines_doc(180, |i| format!("waiting line {i:03} ok"));
+    let hw0 = keying::fx_hash_bytes(wait_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(wait_doc.as_ptr().addr(), wait_doc.len(), model + 1, 1, hw0, None);
+    let pl_w0 = layout_owned_para(&mut ts, &wait_doc, s14, 1.0, Some(360.0), None);
+    assert!(pl_w0.waiting() && pl_w0.paragraphs.len() < layout::INPLACE_SPLICE_MIN_PARAS);
+    let (wait_vec_ptr, w_at) = (pl_w0.paragraphs.as_ptr(), wait_ranges[0].0 + 4);
+    wait_doc.replace_range(w_at..w_at + 1, "Z");
+    let hw1 = keying::fx_hash_bytes(wait_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(wait_doc.as_ptr().addr(), wait_doc.len(), model + 1, 2, hw1, Some((1, 2, hw0, hw1, w_at as u32, 1, 1)));
+    let pl_w1 = layout_owned_para(&mut ts, &wait_doc, s14, 1.0, Some(360.0), Some(pl_w0));
+    assert!(pl_w1.waiting());
+    assert_eq!(pl_w1.paragraphs.as_ptr(), wait_vec_ptr, "waiting doc must splice Vec<Paragraph> in place");
+    drop(pl_w1);
+
+    // 3. Settled document with `>= INPLACE_SPLICE_MIN_PARAS` records also splices in place.
+    let (mut big_doc, big_ranges) = build_lines_doc(260, |i| format!("settled line {i:03} ok"));
+    let hb0 = keying::fx_hash_bytes(big_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(big_doc.as_ptr().addr(), big_doc.len(), model + 2, 1, hb0, None);
+    let pl_b0 = finish_fill(&mut ts, layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), None));
+    assert!(!pl_b0.waiting() && pl_b0.paragraphs.len() >= layout::INPLACE_SPLICE_MIN_PARAS);
+    let (big_vec_ptr, b_at) = (pl_b0.paragraphs.as_ptr(), big_ranges[1].0 + 4);
+    big_doc.replace_range(b_at..b_at + 1, "Q");
+    let hb1 = keying::fx_hash_bytes(big_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(big_doc.as_ptr().addr(), big_doc.len(), model + 2, 2, hb1, Some((1, 2, hb0, hb1, b_at as u32, 1, 1)));
+    let pl_b1 = layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), Some(pl_b0));
+    assert!(!pl_b1.waiting());
+    assert_eq!(pl_b1.paragraphs.as_ptr(), big_vec_ptr, "settled >=256-para doc must splice in place");
+}
