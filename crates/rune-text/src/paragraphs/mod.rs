@@ -34,6 +34,8 @@ mod lazy_splice_tests;
 mod nowrap_tests;
 #[cfg(test)]
 mod piece_tests;
+#[cfg(test)]
+mod rebreak_waiting_tests;
 mod splice;
 #[cfg(test)]
 mod splice_tests;
