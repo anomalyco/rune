@@ -374,7 +374,7 @@ pub(in crate::runtime) fn at_in_tree(
     held: bool,
     mode: TreeGrowthMode<'_>,
 ) -> (f64, bool) {
-    if v.horizontal || nodes.get(list_idx).is_some_and(|n| n.growth.is_some()) {
+    if v.horizontal {
         return v.at(raw_scroll, held);
     }
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
@@ -402,7 +402,7 @@ pub(in crate::runtime) fn locate_in_tree(
     held: bool,
     mode: TreeGrowthMode<'_>,
 ) -> (f64, bool) {
-    if v.horizontal || nodes.get(list_idx).is_some_and(|n| n.growth.is_some()) {
+    if v.horizontal {
         return v.locate(raw_scroll, held);
     }
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
@@ -451,6 +451,7 @@ pub(in crate::runtime) fn has_unsettled_enclosing_growth_for_cert(
         }
         let node_c = &nodes[c];
         if node_c.growth.is_some()
+            && !node_c.instant_changes()
             && node_r.in_flow()
             && let Some(stack) = motion.stacks.get(&node_c.id)
         {
@@ -489,9 +490,6 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
         || input.reduced_motion
         || input.tx.commit.lands()
         || input.enclosing.is_empty()
-        || input
-            .list_committed
-            .is_some_and(|li| input.nodes.get(li).is_some_and(|n| n.growth.is_some()))
     {
         return None;
     }

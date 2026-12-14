@@ -399,6 +399,14 @@ impl RuntimeCore {
             && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
+        if self.tree.has_cache
+            && self.paint.node_caches.iter().any(|(id, c)| {
+                c.awaiting_elision
+                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
+            })
+        {
+            self.paint.fast.clear_idle_stamp();
+        }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean)
         {
@@ -590,13 +598,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
-        if !self.paint.node_caches.is_empty()
-            && self.paint.node_caches.values().any(|c| c.painted_unelided)
-        {
-            self.paint.fast.clear_idle_stamp();
-        } else {
-            self.record_idle_paint_stamp(other_anim, animating, build_anim);
-        }
+        self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating
     }
 

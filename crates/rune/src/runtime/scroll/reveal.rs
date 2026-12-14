@@ -242,7 +242,9 @@ impl RuntimeCore {
                 moved
             });
             if clamped && self.virtual_viewport_uncovered() {
-                self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+                let mut vtx = Tx { commit: if instant || !r.animated { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
+                if !r.animated { vtx.cold_mut().full_virtual_window = true; }
+                self.commit_virtual_scroll(app, &vtx);
                 if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
                     let max = self.scroll_overflow(i).max(0.0);
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -667,7 +669,9 @@ impl RuntimeCore {
         }
         let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
         if window {
-            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+            let mut vtx = Tx { commit: if instant || !r.animated { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
+            if !r.animated { vtx.cold_mut().full_virtual_window = true; }
+            self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
             if let Some(i) = self.tree.nodes.iter().position(|n| n.id == g.id) {

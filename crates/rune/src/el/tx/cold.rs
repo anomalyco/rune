@@ -221,6 +221,9 @@ tx_cold_fields! {
         or {
             /// `Tx::unclipped_flights`.
             unclipped_flights: bool,
+            /// Mount the full virtual overscan window in one commit without deferring offscreen
+            /// overscan (`OverscanFill::Deferred`), used by instant programmatic reveals.
+            full_virtual_window: bool,
             /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
             urgent_frame: bool,
             /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
