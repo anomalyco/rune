@@ -521,7 +521,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     );
     assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 39.0, "centered 40 px child in 101 px parent must snap to 39 px");
     for r in &mut oc_rts {
-        r.update(|s, _| s.shift_x = 40.5);
+        r.update(|s, tx| { tx.instant(); s.shift_x = 40.5; });
     }
     step_triple(&mut oc_rts, 1.0 / 60.0);
     assert_triple_parity(&oc_rts, "suite4-offcenter-snap-parent");
