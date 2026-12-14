@@ -320,7 +320,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         instant_entrances,
         option_as_alt,
         ime_purpose,
-        window_resize,
+        window_drag_cold,
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
@@ -400,7 +400,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
-        && a.window_resize == *window_resize
+        && a.window_drag_cold == *window_drag_cold
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant

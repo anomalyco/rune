@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, G
 use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SUBCLASSPROC, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::runtime::{DragHit, drag_hit_at};
+use crate::runtime::{DragHit, DragHitKind, drag_hit_at};
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
 
 mod menu;
@@ -237,6 +237,12 @@ unsafe extern "system" fn drag_subclass(hwnd: HWND, message: u32, wparam: WPARAM
     unsafe {
         match message {
             WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| drag_hit_code(GetDpiForWindow(hwnd), point, &hits.borrow())),
+            WM_NCLBUTTONDBLCLK
+                if wparam == HTCAPTION as WPARAM
+                    && suppress_caption_double_click(GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &hits.borrow()) =>
+            {
+                return 0;
+            }
             // Borderless windows do not open a blocking system menu from `DefWindowProc`.
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => return 0,
             _ => {}
@@ -374,12 +380,26 @@ fn client_hit(w: &HitWindow, drag_hits: &[DragHit]) -> u32 {
     }
 }
 
-/// `HTCAPTION` when client pixel `point` at `dpi` lands on a bare `.window_drag()` region in
-/// `drag_hits`, else `HTCLIENT`.
-fn drag_hit_code(dpi: u32, point: POINT, drag_hits: &[DragHit]) -> u32 {
-    if dpi == 0 || drag_hits.is_empty() { return HTCLIENT; }
+/// Classifies client pixel `point` at `dpi` against `drag_hits`.
+fn drag_hit_kind(dpi: u32, point: POINT, drag_hits: &[DragHit]) -> DragHitKind {
+    if dpi == 0 || drag_hits.is_empty() { return DragHitKind::Client; }
     let scale = dpi as f32 / 96.0;
-    if drag_hit_at(drag_hits, point.x as f32 / scale, point.y as f32 / scale) { HTCAPTION } else { HTCLIENT }
+    drag_hit_at(drag_hits, point.x as f32 / scale, point.y as f32 / scale)
+}
+
+/// `HTCAPTION` when client pixel `point` at `dpi` lands on a bare `.window_drag()` or
+/// `.window_drag_only()` region in `drag_hits`, else `HTCLIENT`.
+fn drag_hit_code(dpi: u32, point: POINT, drag_hits: &[DragHit]) -> u32 {
+    match drag_hit_kind(dpi, point, drag_hits) {
+        DragHitKind::Caption { .. } => HTCAPTION,
+        DragHitKind::Client => HTCLIENT,
+    }
+}
+
+/// Whether `WM_NCLBUTTONDBLCLK` on `HTCAPTION` at client pixel `point` must be suppressed
+/// because the point landed on an [`El::window_drag_only`](crate::El::window_drag_only) region.
+fn suppress_caption_double_click(dpi: u32, point: POINT, drag_hits: &[DragHit]) -> bool {
+    matches!(drag_hit_kind(dpi, point, drag_hits), DragHitKind::Caption { double_click: false })
 }
 
 /// The drawn button a non-client mouse message (`hit`, at `lparam`'s screen point) is for: only

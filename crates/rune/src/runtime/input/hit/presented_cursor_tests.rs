@@ -467,22 +467,29 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
         if s.zoom > 0.0 {
             cx.zoom(s.zoom);
         }
-        let mut root = el().key("root").w_full().h_full().fill(BG).child(
-            el().key("bar")
-                .absolute(0.0, 0.0)
-                .size(480.0, 40.0)
-                .window_drag()
-                .child(
-                    el().key("ret-btn")
-                        .absolute(10.0, 4.0)
-                        .size(70.0, 32.0)
-                        .on_press(|_: &mut DragState| {})
-                        .retained_layer(
-                            RetainedLayerSpec::new(RetainedLayerId(201))
-                                .with_translation(Vec2::new(100.0, 0.0)),
-                        ),
-                ),
-        );
+        let mut root = el().key("root").w_full().h_full().fill(BG)
+            .child(
+                el().key("bar")
+                    .absolute(0.0, 0.0)
+                    .size(340.0, 40.0)
+                    .window_drag()
+                    .child(
+                        el().key("ret-btn")
+                            .absolute(10.0, 4.0)
+                            .size(70.0, 32.0)
+                            .on_press(|_: &mut DragState| {})
+                            .retained_layer(
+                                RetainedLayerSpec::new(RetainedLayerId(201))
+                                    .with_translation(Vec2::new(100.0, 0.0)),
+                            ),
+                    ),
+            )
+            .child(
+                el().key("bar-only")
+                    .absolute(340.0, 0.0)
+                    .size(140.0, 40.0)
+                    .window_drag_only(),
+            );
         for i in 0..(GRID_THRESHOLD + 16) {
             let col = (i % 10) as f32;
             let row = (i / 10) as f32;
@@ -501,11 +508,13 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
     let core = rt.core();
     let drag_hits = core.window_drag_hits();
 
-    // Uncovered titlebar drags, translated retained button over titlebar stays HTCLIENT, body cells stay HTCLIENT.
-    assert!(core.window_drag_hit_at(30.0, 20.0));
-    assert!(!core.window_drag_hit_at(140.0, 20.0));
-    assert!(core.window_drag_hit_at(300.0, 20.0));
-    assert!(!core.window_drag_hit_at(100.0, 100.0));
+    // Uncovered titlebar drags, drag-only reports double_click=false, translated retained button and body stay Client.
+    use crate::runtime::DragHitKind;
+    assert_eq!(core.window_drag_hit_at(30.0, 20.0), DragHitKind::Caption { double_click: true });
+    assert_eq!(core.window_drag_hit_at(140.0, 20.0), DragHitKind::Client);
+    assert_eq!(core.window_drag_hit_at(300.0, 20.0), DragHitKind::Caption { double_click: true });
+    assert_eq!(core.window_drag_hit_at(400.0, 20.0), DragHitKind::Caption { double_click: false });
+    assert_eq!(core.window_drag_hit_at(100.0, 100.0), DragHitKind::Client);
 
     for ix in 0..24 {
         for iy in 0..8 {

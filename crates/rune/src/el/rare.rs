@@ -7,70 +7,7 @@ use std::rc::Rc;
 use rune_motion::{Anim, Spring, Transition};
 
 use crate::cold::{Cold, Empty};
-use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, InputSpec, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
-
-/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
-/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
-///
-/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
-/// macOS.
-///
-/// ```
-/// use rune::{OptionAsAlt, el};
-///
-/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
-/// # let _ = caret;
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OptionAsAlt {
-    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
-    /// the input method as usual (the default).
-    #[default]
-    None,
-    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
-    /// characters (such as `[` or `@` on a German keyboard).
-    Left,
-    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
-    /// characters.
-    Right,
-    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
-    Both,
-}
-
-impl From<bool> for OptionAsAlt {
-    #[inline]
-    fn from(on: bool) -> Self {
-        if on { Self::Both } else { Self::None }
-    }
-}
-
-/// Content purpose hint published to the platform input method while an
-/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
-/// ([`El::ime_purpose`](crate::El::ime_purpose)).
-///
-/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
-/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
-/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
-/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
-/// available). Ignored on platforms where winit does not expose IME purpose.
-///
-/// ```
-/// use rune::{ImePurpose, el};
-///
-/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
-/// # let _ = caret;
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ImePurpose {
-    /// Ordinary text input (the default).
-    #[default]
-    Normal,
-    /// Password or secret input.
-    Password,
-    /// Terminal input.
-    Terminal,
-}
+use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
 /// that only set `label`, `help`, `a11y`, `focus`, `input`, `transition`, `scroll`, `motion`, or
@@ -166,8 +103,8 @@ pub(crate) struct ElRare {
     pub(crate) option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
     pub(crate) ime_purpose: ImePurpose,
-    /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
-    pub(crate) window_resize: Option<crate::ResizeEdge>,
+    /// `El::window_drag_only` / `El::window_resize` mode, read when `ElFlags` holds the cold drag tag.
+    pub(crate) window_drag_cold: WindowDrag,
     pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
     pub(crate) transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
@@ -294,7 +231,7 @@ impl Empty for ElRare {
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
         animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,
-        ime_purpose: ImePurpose::Normal, window_resize: None, transition_motion: None,
+        ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
         on_path: None, sticky: None,
@@ -716,7 +653,7 @@ impl ElFlags {
             WindowDrag::None => 0,
             WindowDrag::Drag => 1,
             WindowDrag::NoDrag => 2,
-            WindowDrag::Resize(_) => 3,
+            WindowDrag::DragOnly | WindowDrag::Resize(_) => 3,
         };
         self.0 = (self.0 & !Self::DRAG_MASK) | (bits << Self::DRAG_SHIFT);
     }
@@ -778,14 +715,14 @@ impl crate::El {
         }
     }
 
-    /// What a press on this element does to its window (`window_drag`, `no_window_drag`,
-    /// `window_resize`), reading `cold` only when the resize tag is set.
+    /// What a press on this element does to its window (`window_drag`, `window_drag_only`,
+    /// `no_window_drag`, `window_resize`), reading `cold` only when the cold drag tag is set.
     #[inline(always)]
     pub(crate) fn window_drag_mode(&self) -> WindowDrag {
         match self.flags.window_drag_raw() {
             1 => WindowDrag::Drag,
             2 => WindowDrag::NoDrag,
-            3 => self.cold.window_resize.map_or(WindowDrag::None, WindowDrag::Resize),
+            3 => self.cold.window_drag_cold,
             _ => WindowDrag::None,
         }
     }

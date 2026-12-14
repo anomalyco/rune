@@ -12,7 +12,8 @@ use super::menu::{client_top_right, track_window_menu};
 use super::{
     FRAMED, SUBCLASS, State, SubclassRef, UnframedAction, adjust_track_height, borders, caption_hit,
     client_point, client_size, dpi_scaled_outer_size, fit_maximized, framed, hit_code, hit_test,
-    nccalcsize_restored, own_caption_button, unframed_action,
+    nccalcsize_restored, own_caption_button, screen_to_client, suppress_caption_double_click,
+    unframed_action,
 };
 use crate::platform::win32::{dpi_drag, minmaxinfo, nccalcsize, paint_wake};
 use crate::titlebar::{CaptionButton, CaptionState};
@@ -97,6 +98,14 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if let Some(button) = own_caption_button(state, hwnd, wparam, lparam) => {
                 state.set(hwnd, CaptionState::Pressed { button, over: true });
                 SetCapture(hwnd);
+                return 0;
+            }
+            // `.window_drag_only()` keeps `HTCAPTION` for native drag, Snap, and right-click
+            // window menu while suppressing Windows' caption double-click zoom/restore.
+            WM_NCLBUTTONDBLCLK
+                if wparam == HTCAPTION as WPARAM
+                    && suppress_caption_double_click(GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &state.drag_hits.borrow()) =>
+            {
                 return 0;
             }
             WM_LBUTTONUP if let CaptionState::Pressed { button, .. } = state.caption.get() => {
