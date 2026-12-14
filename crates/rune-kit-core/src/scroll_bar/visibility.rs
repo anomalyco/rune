@@ -14,6 +14,24 @@ use rune::machine::Effects;
 /// end) glide too rather than cutting it short.
 const GLIDE_SPAN: f64 = 0.5;
 
+thread_local! {
+    static GLIDE_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with length-glide suppression set to `suppress` (snapping thumb length immediately
+/// while an active scroll gesture or lazy `PoseOnly` arm request is in flight on the viewport).
+pub(super) fn with_glide_suppressed<R>(suppress: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GLIDE_SUPPRESSED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = GLIDE_SUPPRESSED.with(|c| c.replace(suppress));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// What a bar shows, and the timers that decide when it stops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BarState {
@@ -200,9 +218,23 @@ fn hold(state: &mut BarState) -> Effects<Effect> {
 fn follow(state: &mut BarState, f: Follow) -> Effects<Effect> {
     let prev = *state;
     let gliding = prev.gliding(f.now);
+    let gesture_active = f.scrolled
+        || GLIDE_SUPPRESSED.with(std::cell::Cell::get)
+        || matches!(
+            prev,
+            BarState::Overlay {
+                phase: Phase::Pulsing { hold_until, .. } | Phase::HeldScrolled { hold_until },
+                ..
+            } if f.now < hold_until
+        );
     // A shown bar glides when its content changes length; nothing glides where nobody can see
-    // it, and a hand scroll or an instant change lands it at once.
-    let glides = f.shows && !f.scrolled && !f.instant && !f.resized && (f.lengthened || gliding) && prev.seen(f.now);
+    // it, and an active scroll gesture or an instant change lands it at once.
+    let glides = f.shows
+        && !gesture_active
+        && !f.instant
+        && !f.resized
+        && (f.lengthened || gliding)
+        && prev.seen(f.now);
     let cut = gliding && !glides;
     let glide = if !glides {
         Glide::Idle

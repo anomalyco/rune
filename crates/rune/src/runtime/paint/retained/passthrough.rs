@@ -128,13 +128,15 @@ impl RuntimeCore {
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
     fn close_ineligible_memo(
-        &self,
+        &mut self,
         id: RetainedLayerId,
         baked_offset: Vec2,
+        node_index: usize,
     ) -> Option<(LayerTraits, FallbackReason)> {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
-        self.paint
+        let hit = self
+            .paint
             .keep
             .retained
             .close_ineligible
@@ -147,14 +149,26 @@ impl RuntimeCore {
                     && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
                     && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
             })
-            .map(|m| (m.traits, m.reason))
+            .map(|m| (m.traits, m.reason))?;
+        if let Some(saved_key) = self.chrome_memo_key_for(id)
+            && saved_key != self.scroll_chrome_memo_key(node_index)
+        {
+            for slot in &mut self.paint.keep.retained.close_ineligible {
+                if slot.is_some_and(|e| e.id == id) {
+                    *slot = None;
+                }
+            }
+            self.clear_chrome_memo_key(id);
+            return None;
+        }
+        Some(hit)
     }
 
     /// Memoizes a close-time structural/inner-layer fallback for `id` bounded to
     /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
     /// same viewport span route directly to open-time zero-overscan pass-through
     /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
-    fn record_close_ineligible_memo(
+    pub(super) fn record_close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         scroll_offset: [f32; 2],
@@ -239,7 +253,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
-        let close_memo = self.close_ineligible_memo(spec.id, baked_offset);
+        let close_memo = self.close_ineligible_memo(spec.id, baked_offset, node_index);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -677,4 +691,104 @@ impl RuntimeCore {
         }
         false
     }
+
+    #[inline]
+    fn retained_hints_slot(&self) -> std::rc::Rc<std::cell::RefCell<std::cell::Cell<RuntimeRetainedHints>>> {
+        let _scope = self.host.companion.scope(self.commit.commit_gen());
+        crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None)
+    }
+
+    #[inline]
+    pub(super) fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        h.lazy_arm_viewport = viewport;
+        slot.borrow().set(h);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
+        if self.paint.present.is_none() {
+            return None;
+        }
+        self.retained_hints_slot().borrow().get().lazy_arm_viewport
+    }
+
+    pub(super) fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_some_and(|(i, _)| i == id)) {
+            *s = Some((id, key));
+        } else if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_none()) {
+            *s = Some((id, key));
+        } else {
+            h.chrome_memo_keys.rotate_left(1);
+            h.chrome_memo_keys[3] = Some((id, key));
+        }
+        slot.borrow().set(h);
+    }
+
+    #[inline]
+    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
+        self.retained_hints_slot()
+            .borrow()
+            .get()
+            .chrome_memo_keys
+            .into_iter()
+            .flatten()
+            .find_map(|(i, k)| (i == id).then_some(k))
+    }
+
+    #[inline]
+    fn clear_chrome_memo_key(&self, id: RetainedLayerId) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        for s in &mut h.chrome_memo_keys {
+            if s.is_some_and(|(i, _)| i == id) {
+                *s = None;
+            }
+        }
+        slot.borrow().set(h);
+    }
+
+    /// Classifies why `viewport_id` currently has no armed GPU pose layer.
+    pub(super) fn classify_unarmed_pose_subreason(
+        &self,
+        viewport_id: rune_motion::NodeId,
+        can_lazy_arm: bool,
+    ) -> rune_present::PoseNoArmedReason {
+        use crate::present::{PoseFastPathState, PresentBridge};
+        use rune_present::PoseNoArmedReason;
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return PoseNoArmedReason::NotCaptured;
+        };
+        if matches!(bridge.pose_state(), PoseFastPathState::Reconcile { .. }) {
+            return PoseNoArmedReason::Reconciling;
+        }
+        if !bridge.has_active_layers() || bridge.contents.is_empty() {
+            return PoseNoArmedReason::NotCaptured;
+        }
+        if can_lazy_arm {
+            return PoseNoArmedReason::NotYetCommitted;
+        }
+        if bridge.consecutive_zero_pose_arms() >= PresentBridge::MAX_ZERO_YIELD_REARMS {
+            return PoseNoArmedReason::Invalidated;
+        }
+        if !bridge.has_base_stream() {
+            return PoseNoArmedReason::NoDirectSurface;
+        }
+        if self.has_continuous_pose_blocker_for(Some(viewport_id)) {
+            return PoseNoArmedReason::Disabled;
+        }
+        if !self.viewport_allows_pose_only_scroll(viewport_id) {
+            return PoseNoArmedReason::NotScrollable;
+        }
+        PoseNoArmedReason::Other
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RuntimeRetainedHints {
+    lazy_arm_viewport: Option<rune_motion::NodeId>,
+    chrome_memo_keys: [Option<(RetainedLayerId, u64)>; 4],
 }

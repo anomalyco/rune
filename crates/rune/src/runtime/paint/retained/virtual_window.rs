@@ -558,11 +558,12 @@ impl RuntimeCore {
         let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let subtree_digest = self.scrollport_subtree_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
             commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
+            nodes_gen: subtree_digest,
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
@@ -650,16 +651,33 @@ impl RuntimeCore {
             }
             return Ok(());
         };
-        if self.commit.commit_gen() != cert.commit_gen || self.tree.nodes_gen() != cert.nodes_gen {
-            return Err(PoseRejectReason::GenerationMismatch);
-        }
         let Some(&vi) = self.tree.node_index.get(&armed.root_node) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
-        let lp = self.tree.nodes[list_idx].path.as_str();
+        let vp_node = &self.tree.nodes[vi];
+        let list_node = &self.tree.nodes[list_idx];
+        let live_digest = self.scrollport_subtree_digest(vi, list_idx);
+        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
+        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
+            (d[0] - armed.base_bounds.x).abs() <= 0.5
+                && (d[1] - armed.base_bounds.y).abs() <= 0.5
+                && (d[2] - armed.base_bounds.w).abs() <= 0.5
+                && (d[3] - armed.base_bounds.h).abs() <= 0.5
+        });
+        if vp_node.id != cert.owner_node
+            || list_node.id != cert.list_node
+            || live_digest != cert.nodes_gen
+            || (target_w - armed.base_bounds.w).abs() > 0.5
+            || (target_h - armed.base_bounds.h).abs() > 0.5
+            || !drawn_ok
+        {
+            return Err(PoseRejectReason::GenerationMismatch);
+        }
+        let lp = list_node.path.as_str();
         let Some(v) = self.commit.virtuals.get(lp) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
@@ -668,8 +686,7 @@ impl RuntimeCore {
             .scrolls
             .get(&armed.root_node)
             .map(|st| st.max.to_bits());
-        if self.tree.nodes[list_idx].id != cert.list_node
-            || v.keys_gen() != cert.keys_gen
+        if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
@@ -725,4 +742,5 @@ impl RuntimeCore {
         }
         Ok(())
     }
+
 }
