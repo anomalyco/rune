@@ -269,3 +269,79 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
         rt.core().paint.row_h_at(outer_row_idx)
     );
 }
+
+#[test]
+fn removing_concurrently_growing_row_with_nested_deficit_freezes_at_presented_during_exit_hold() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+
+    struct State {
+        present: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut outer = col()
+            .key("outer-stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("lead").w_full().h(260.0).fill(Color::WHITE));
+        if s.present {
+            outer = outer.child(el().key("outer-row").w_full().h(180.0).fill(Color::WHITE));
+        }
+        col()
+            .key("vp")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(outer)
+    }
+
+    let mut rt = Runtime::new(State { present: true }, view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    // Seed concurrent own growth (h=160 -> target=180, v=50) plus delegated nested deficit=60
+    // so presented height is 160 - 60 = 100 pt right before removal.
+    let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
+    let outer_row_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-row")).unwrap().id;
+    {
+        let core = rt.core_mut();
+        let g = core.motion.grows.get_mut(&outer_row_id).unwrap();
+        g.set_exact_h(160.0);
+        g.target = 180.0;
+        g.v = 50.0;
+        core.motion.stacks.get_mut(&outer_stack_id).unwrap().nested_deficits.insert(outer_row_id, 60.0);
+    }
+
+    // Remove the row with an animated commit (triggers 150 ms exit hold before closing to 0).
+    rt.update(|s, tx| {
+        s.present = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    let g0 = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
+    assert!((g0.h - 100.0).abs() <= 1e-4, "must freeze h at presented 100.0, got {}", g0.h);
+    assert!((g0.target - 100.0).abs() <= 1e-4, "must freeze target at presented 100.0, got {}", g0.target);
+    assert_eq!(g0.v, 0.0, "must zero spring velocity during exit hold");
+    assert!(
+        !rt.core().motion.stacks.get(&outer_stack_id).unwrap().nested_deficits.contains_key(&outer_row_id),
+        "delegated deficit must be removed when entering exit hold"
+    );
+
+    // Step through the 150 ms exit hold (8 frames at 60 Hz = 133 ms < 150 ms): height must stay
+    // frozen at 100.0 instead of growing toward stale 120.0.
+    for f in 1..=8 {
+        rt.frame(1.0 / 60.0);
+        let g = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
+        assert!(
+            (g.h - 100.0).abs() <= 1e-3,
+            "hold frame {f}: exiting row drifted from frozen 100.0 to {}",
+            g.h
+        );
+    }
+
+    // Past the 150 ms hold, closing retargets to 0 and shrinks strictly below 100.0.
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let g_closing = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
+    assert!(g_closing.target == 0.0 && g_closing.h < 99.5, "expected closing after hold, got {g_closing:?}");
+}

@@ -231,8 +231,10 @@ impl RuntimeCore {
                         && d.abs() > 1e-6
                         && let Some(gm) = self.motion.grows.get_mut(&old)
                     {
-                        gm.set_exact_h((gm.exact_h() - d).max(0.0));
-                        gm.target = (f64::from(gm.target) - d).max(0.0) as f32;
+                        let presented = (gm.exact_h() - d).max(0.0);
+                        gm.set_exact_h(presented);
+                        gm.target = presented as f32;
+                        gm.v = 0.0;
                     }
                     if let Some(prev_slot) = stack.layout_slots.remove(&old) {
                         let gap_term = if live_slot_count > 1 { f64::from(prev_gap) } else { 0.0 };
