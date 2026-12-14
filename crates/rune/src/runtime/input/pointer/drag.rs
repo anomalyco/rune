@@ -21,6 +21,7 @@ impl RuntimeCore {
         self.cancel_drag();
         self.drop_drag_out_request();
         self.edit.clear_input_click();
+        self.edit.selectable.presses.clear();
         self.drop_press();
         self.pointer.clear_secondary();
         self.pointer.clear_tint();

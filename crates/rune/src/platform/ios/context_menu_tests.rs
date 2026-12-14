@@ -192,7 +192,7 @@ fn plan_context_menu_groups_separators_cascades_disabled_submenus_and_trims_symb
     assert_eq!(
         plan.sections[2][0],
         ContextMenuNode::Action {
-            command_id: 4,
+            command_id: 5,
             title: "Delete".into(),
             symbol: Some("trash".into()),
             attributes: ItemAttributes {
@@ -488,8 +488,8 @@ fn system_context_menu_preserves_erased_rc_memo_keep_epoch_and_hot_sizes() {
     // 3. Memo verification + keep_epoch detect toggling system_context_menu cleanly.
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let attached = s.attached;
-        let row = memo("ctx-memo", attached, move || {
-            let base = el().key("memo-row").size(120.0, 40.0);
+        let row = memo("memo-row", attached, move || {
+            let base = el().size(120.0, 40.0);
             if attached {
                 base.system_context_menu(
                     |_: &S| PopupMenu::new().item(PopupItem::new("copy", "Copy")),

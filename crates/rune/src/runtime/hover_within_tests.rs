@@ -402,6 +402,7 @@ fn hover_within_large_window_reuses_present_hits_cache_and_skips_unrelated_moves
     }
     assert_eq!(rt.core().present_hits_rebuilds(), 1, "present_hits built once and reused across moves");
 
+    let _ = step(&mut rt, &mut t);
     rt.pointer_leave();
     assert_eq!(step(&mut rt, &mut t), ["card_outer-", "card_mid-", "card_inner-"]);
     rt.rest();

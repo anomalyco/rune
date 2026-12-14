@@ -250,11 +250,12 @@ impl capture::PointerState {
         }
     }
 
-    /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
+    /// A tooltip waits for a frame at or after its delay to draw, fades in/out, or still needs its landing frame.
     #[inline]
     pub(super) fn tooltip_waiting(&self, clock: f64, fade: [f64; 2]) -> bool {
         matches!(self.help.state, Tip::Waiting { since, open, .. } if clock + 1e-6 < since + open)
             || self.tooltip_fading(clock, fade)
+            || self.help.fade_in_unsettled
     }
 
     /// Steps the tooltip's state. `help_wake_deadline` exposes `Tip::Waiting` directly to

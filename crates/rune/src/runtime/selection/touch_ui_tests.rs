@@ -495,7 +495,6 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
                 |_: &S, i| format!("vr{i}").into(),
                 |_: &S, i| {
                     let mut row_el = col()
-                        .key(format!("row-{i}"))
                         .w_full()
                         .h(32.0)
                         .hit()
@@ -541,9 +540,9 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
 
     // 1. When top_hit_id_at lands on the virtual_rows row wrapper (child selectable text beneath
     //    it in hits), secondary_target resolves the descendant selectable text and touch hold selects.
-    let row0_rect = rt.presented("row-0").unwrap().0;
+    let row0_rect = rt.presented("vr0").unwrap().0;
     let txt0_rect = rt.presented("txt-0").unwrap().0;
-    let row0_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-0")).unwrap().id;
+    let row0_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vr0")).unwrap().id;
     let (x0, y0) = (txt0_rect[0] + 10.0, txt0_rect[1] + txt0_rect[3] * 0.5);
     rt.core_mut().hit.push_hit(
         row0_id,

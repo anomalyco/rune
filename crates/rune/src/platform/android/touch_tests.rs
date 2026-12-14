@@ -388,6 +388,7 @@ fn android_wheel_scrolls_vertical_horizontal_custom_handler_wheel_line_and_ctrl_
     assert!((hx2 - 112.0).abs() < 1e-2, "expected hlist x ~ 112.0, got {hx2}");
 
     // 3. Explicit wheel_line override applies to on_wheel handlers; Ctrl+wheel triggers on_magnify.
+    rt.frame(0.3);
     rt.set_wheel_line(Some(50.0));
     send(&mut rt, 100.0, 400.0, 0.0, -1.0, 64.0, 64.0, 0);
     rt.frame(1.0 / 60.0);

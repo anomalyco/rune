@@ -813,12 +813,12 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     assert!(!host.armed_gpu);
 
-    // 1. TouchPhase::Started lands on a pressable row and must stay strictly Full.
+    // 1. TouchPhase::Started lands on a pressable row (delayed touch press -> no immediate visual delta) and stays Full.
     host.touch(1, crate::TouchPhase::Started, 100.0, 200.0, 0.00);
     assert_eq!(host.frame_touch, WebFrameTouch::Full);
     assert!(!host.rt.core().touch_pan_active_for(1));
-    assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert_eq!(host.pose_draws, 0);
+    assert_eq!(host_step::run(&mut host), Outcome::Unchanged);
+    assert_eq!((host.decision, host.pose_draws), (WebFrameDecision::Full, 0));
 
     // 2. First Moved crossing TOUCH_SLOP enters Mode::Pan, cancels the held row press, requests
     // lazy pose arming, and runs one Full frame to clear press highlight and arm GPU pose.
@@ -900,18 +900,19 @@ fn touch_scroll_pan_and_fling_hit_pose_only_while_non_pan_and_overscroll_fail_cl
 
     host.touch(2, crate::TouchPhase::Cancelled, 100.0, 120.0, 0.21);
     assert_eq!(host.frame_touch, WebFrameTouch::Full);
-    assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert_eq!(host.pose_draws, 9);
+    assert_eq!(host_step::run(&mut host), Outcome::Unchanged);
+    assert_eq!((host.decision, host.pose_draws), (WebFrameDecision::Full, 9));
 
     // 6. Rubber-band overscroll past y = 0.0 fails closed cleanly to Full.
     let mut over = MockWebPoseHost::new();
     assert_eq!(host_step::run(&mut over), Outcome::Presented);
+    over.rt.pointer_move(100.0, 100.0);
     over.wheel(-20.0);
     assert_eq!(host_step::run(&mut over), Outcome::Presented);
     assert!(over.armed_gpu);
 
     over.touch(3, crate::TouchPhase::Started, 100.0, 50.0, 0.00);
-    assert_eq!(host_step::run(&mut over), Outcome::Presented);
+    assert_eq!(host_step::run(&mut over), Outcome::Unchanged);
     over.touch(3, crate::TouchPhase::Moved, 100.0, 65.0, 0.01);
     assert_eq!(host_step::run(&mut over), Outcome::Presented);
     let pose_before_over = over.pose_draws;
@@ -935,7 +936,7 @@ fn touch_coast_with_ready_presenter_fails_closed_instead_of_freezing_fling() {
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
 
     host.touch(1, crate::TouchPhase::Started, 100.0, 200.0, 0.00);
-    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert_eq!(host_step::run(&mut host), Outcome::Unchanged);
     host.touch(1, crate::TouchPhase::Moved, 100.0, 180.0, 0.01);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     host.touch(1, crate::TouchPhase::Moved, 100.0, 140.0, 0.02);
@@ -982,15 +983,10 @@ fn retained_layer_containing_web_image_is_excluded_and_never_arms_pose_only() {
         ..RetainedMockState::default()
     });
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(
-        !host.rt.core().has_active_retained_layers(),
-        "retained layer containing El::web_image must fail closed as ExternalSurface"
-    );
+    assert!(!host.rt.core().has_active_retained_layers(), "El::web_image must fail closed");
+    host.rt.pointer_move(100.0, 100.0);
     host.wheel(-24.0);
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
-    assert!(
-        !host.armed_gpu,
-        "El::web_image scrollport must never arm GPU pose"
-    );
+    assert!(!host.armed_gpu, "El::web_image scrollport must never arm GPU pose");
     assert_eq!(host.pose_draws, 0);
 }

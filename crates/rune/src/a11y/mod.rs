@@ -470,8 +470,17 @@ impl AccessibilityLink {
         let view = rt.semantic_view();
         let mut streaming = live_visible && tree::streaming_active(view);
         let mut motion = live_visible && view.non_streaming_motion_active();
+        let pending_commit = tree::has_pending_commit(view);
+        if streaming
+            && pending_commit
+            && !dragging
+            && !rt.a11y_scroll_active()
+            && !rt.host.window_motion_moving()
+        {
+            motion = false;
+        }
         let commit_free_streaming = streaming
-            && !tree::has_pending_commit(view)
+            && !pending_commit
             && !matches!(*throttle, throttle::State::Holding { .. });
         let dirty = tree::dirty_state_for_turn(view, dragging);
         if commit_free_streaming {

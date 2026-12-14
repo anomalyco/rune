@@ -272,6 +272,7 @@ fn child_button_occlusion_focus_and_press_paint_isolation() {
                 el().key("popup")
                     .absolute(0.0, 30.0)
                     .size(240.0, 60.0)
+                    .transition(crate::Transition::none())
                     .hit(),
             );
         }

@@ -48,7 +48,7 @@ fn press_down_and_release_widens_switch_thumb_and_preserves_on_press_activation(
                     s.thumb_wide = pressing;
                     s.pressing_events.push(pressing);
                 })
-                .child(el().key("thumb").size(thumb_w, 24.0)),
+                .child(el().key("thumb").size(thumb_w, 24.0).instant_changes()),
         )
     }
 

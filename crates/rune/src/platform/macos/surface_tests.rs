@@ -427,6 +427,9 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
 
         draw_one(&mut rt, &mut renderer, &config, &surface);
         device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+        rt.text.rest();
+        rt.images.rest();
+        renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
         #[cfg(feature = "test-gpu-counters")]
         let base = {
             let c = device.get_internal_counters().hal;

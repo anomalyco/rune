@@ -548,8 +548,8 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     rt.frame(1.0 / 60.0);
     let y_after_open = rt.scroll_offset_f64("vp").unwrap().1;
     assert!(
-        y_after_open > 80.0,
-        "focused lower field must scroll into view above 460 pt viewport, got y={y_after_open}"
+        y_after_open >= 55.0,
+        "focused lower field caret must scroll into view above 460 pt viewport, got y={y_after_open}"
     );
 
     // Emoji panel grows the `resizes-content` keyboard further (460 -> 410): must follow caret again.

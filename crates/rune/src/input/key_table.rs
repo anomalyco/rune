@@ -157,11 +157,18 @@ pub(crate) const fn mods_from_keys(shift: bool, ctrl: bool, alt: bool, logo: boo
     Mods { shift, cmd, alt, ctrl, logo }
 }
 
-/// Builds `Mods` for browser DOM bridge events, where either Meta/Super or Ctrl is `cmd`
-/// regardless of the host target running tests.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+/// Builds `Mods` for browser DOM bridge events: either Meta/Super or Ctrl is `cmd` on the web,
+/// while native test hosts match `mods_from_keys` so `held` never aliases Ctrl onto Super on macOS.
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(dead_code))]
 pub(crate) const fn web_mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> Mods {
-    Mods { shift, cmd: logo || ctrl, alt, ctrl, logo }
+    let cmd = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        logo || ctrl
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        logo
+    } else {
+        ctrl
+    };
+    Mods { shift, cmd, alt, ctrl, logo }
 }
 
 /// Builds `Mods` for a headless script step (`"key"`, `"key-up"`, `"wheel"`).

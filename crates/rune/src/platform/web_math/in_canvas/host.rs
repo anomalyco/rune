@@ -377,6 +377,7 @@ impl InCanvasManager {
         if let Some(cur) = self.focused
             && self.host_focused
             && let Some(slot) = self.slots.get_mut(cur).and_then(Option::as_mut)
+            && slot.rt().is_some_and(|rt| rt.semantic_view().commits() > 0)
         {
             let _ = slot.set_window_focus(true);
         }
@@ -604,9 +605,15 @@ impl InCanvasManager {
             if !slot.visible() {
                 continue;
             }
+            let deliver_initial_focus = self.focused == Some(idx)
+                && self.host_focused
+                && slot.rt().is_some_and(|rt| rt.semantic_view().commits() == 0);
             let mut animating = false;
             slot.with_driver(&mut |rt, app| {
                 animating = rt.frame(app, dt);
+                if deliver_initial_focus {
+                    let _ = rt.window_focus(app, true);
+                }
             });
             if let Some(rt) = slot.rt() {
                 summary.animating |= animating;
