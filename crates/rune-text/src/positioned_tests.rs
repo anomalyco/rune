@@ -699,3 +699,49 @@ fn rtl_single_char_and_arabic_ligature_subdivide_right_to_left() {
     assert_eq!(lig_chunks[0].positions, vec![0.0, 8.0]);
     assert_eq!(lig_chunks[0].widths, vec![8.0, 8.0]);
 }
+
+#[test]
+fn mixed_bidi_positioned_text_splits_a11y_runs_and_preserves_ltr_digit_geometry() {
+    // Mixed RTL + LTR digits "אב12": Hebrew RTL at [30..40], [20..30]; digits LTR at [0..10], [10..20].
+    let pt = PositionedText::new(
+        "אב12",
+        vec![
+            [30.0, 20.0, 10.0, 14.0], // א (0..2)
+            [20.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [0.0, 20.0, 10.0, 14.0],  // 1 (4..5)
+            [10.0, 20.0, 10.0, 14.0], // 2 (5..6)
+        ],
+    );
+
+    // AccessKit chunks split into two monotonic directional runs on line 0.
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!((chunks[0].line_idx, chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0, 0..4, true, false));
+    assert_eq!(chunks[0].rect, [20.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[0].widths, vec![10.0, 10.0]);
+    assert_eq!((chunks[1].line_idx, chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (0, 4..6, false, true));
+    assert_eq!(chunks[1].rect, [0.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[1].widths, vec![10.0, 10.0]);
+
+    // Carets follow RTL across "אב" (40 -> 30) and LTR across "12" (0 -> 10 -> 20).
+    assert_eq!(pt.caret(0), Some([40.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(2), Some([30.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(4), Some([0.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(5), Some([10.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(6), Some([20.0, 20.0, 0.0, 14.0]));
+
+    // Hit-testing splits Hebrew right=leading/left=trailing and digits left=leading/right=trailing
+    // both on exact-char hits and vertical-fallback `hit_on_line` hits.
+    assert_eq!(pt.hit(38.0, 27.0), (0, Some(0)));
+    assert_eq!(pt.hit(32.0, 27.0), (2, Some(0)));
+    assert_eq!(pt.hit(28.0, 27.0), (2, Some(2)));
+    assert_eq!(pt.hit(22.0, 27.0), (4, Some(2)));
+    assert_eq!(pt.hit(2.0, 27.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 27.0), (5, Some(4)));
+    assert_eq!(pt.hit(12.0, 27.0), (5, Some(5)));
+    assert_eq!(pt.hit(18.0, 27.0), (6, Some(5)));
+    assert_eq!(pt.hit(2.0, 10.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 10.0), (5, Some(4)));
+}

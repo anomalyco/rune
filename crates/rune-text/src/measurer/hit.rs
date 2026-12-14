@@ -114,11 +114,16 @@ fn cluster_is_rtl(line: &MeasuredLine, cl: &VisualCluster) -> bool {
     }
 }
 
-/// Returns `(lo, hi, rtl, leading_x, trailing_x)` for `cl` on `line` in logical points.
-fn cluster_edges(line: &MeasuredLine, cl: &VisualCluster) -> (f32, f32, bool, f32, f32) {
+#[inline]
+fn cluster_x_bounds(cl: &VisualCluster) -> (f32, f32) {
     let s = finite_or_zero(cl.x.start);
     let e = finite_or_zero(cl.x.end);
-    let (lo, hi) = (s.min(e), s.max(e));
+    (s.min(e), s.max(e))
+}
+
+/// Returns `(lo, hi, rtl, leading_x, trailing_x)` for `cl` on `line` in logical points.
+fn cluster_edges(line: &MeasuredLine, cl: &VisualCluster) -> (f32, f32, bool, f32, f32) {
+    let (lo, hi) = cluster_x_bounds(cl);
     let rtl = cluster_is_rtl(line, cl);
     let (leading_x, trailing_x) = if rtl { (hi, lo) } else { (lo, hi) };
     (lo, hi, rtl, leading_x, trailing_x)
@@ -249,16 +254,23 @@ pub(super) fn caret_x_on_line(line: &MeasuredLine, at: usize, side: Affinity) ->
 fn hit_cluster_edge(
     line: &MeasuredLine,
     cl: &VisualCluster,
-    rtl: bool,
     left_edge: bool,
     cluster_at: Option<usize>,
     prefer_before: bool,
 ) -> Hit {
+    let (_, _, rtl, _, trailing_x) = cluster_edges(line, cl);
     let trailing = if left_edge { rtl } else { !rtl };
     if trailing {
         let is_soft_end = line.end == LineEnd::SoftWrap && cl.bytes.end == line.bytes.end;
-        let side = if is_soft_end { Affinity::Upstream } else { Affinity::Downstream };
-        let before = cluster_at.or_else(|| (prefer_before || is_soft_end).then_some(cl.bytes.start));
+        let split_bidi = !is_soft_end
+            && line
+                .clusters
+                .iter()
+                .find(|c| c.bytes.start == cl.bytes.end && c.bytes.end > c.bytes.start)
+                .is_some_and(|next| (cluster_edges(line, next).3 - trailing_x).abs() > 1e-3);
+        let upstream = is_soft_end || split_bidi;
+        let side = if upstream { Affinity::Upstream } else { Affinity::Downstream };
+        let before = cluster_at.or_else(|| (prefer_before || upstream).then_some(cl.bytes.start));
         Hit { index: cl.bytes.end, side, before }
     } else {
         Hit { index: cl.bytes.start, side: Affinity::Downstream, before: cluster_at }
@@ -271,8 +283,7 @@ pub(super) fn hit_line(line: &MeasuredLine, x_pt: f32) -> Hit {
         .clusters
         .iter()
         .find(|c| {
-            let lo = finite_or_zero(c.x.start).min(finite_or_zero(c.x.end));
-            let hi = finite_or_zero(c.x.start).max(finite_or_zero(c.x.end));
+            let (lo, hi) = cluster_x_bounds(c);
             x_pt >= lo && x_pt < hi
         })
         .map(|c| c.bytes.start);
@@ -308,9 +319,16 @@ pub(super) fn hit_line(line: &MeasuredLine, x_pt: f32) -> Hit {
     if !line.clusters.is_empty() {
         let mut min_cl = &line.clusters[0];
         let mut max_cl = &line.clusters[0];
-        let (mut min_lo, mut max_hi, _, _, _) = cluster_edges(line, min_cl);
+        let (mut min_lo, mut max_hi) = cluster_x_bounds(min_cl);
+        let mut containing = (x_pt >= min_lo && x_pt < max_hi).then_some((min_cl, min_lo, max_hi));
+        let mut nearest = (
+            min_cl,
+            (min_lo - x_pt).max(x_pt - max_hi).max(0.0),
+            min_lo,
+            max_hi,
+        );
         for cl in &line.clusters[1..] {
-            let (lo, hi, _, _, _) = cluster_edges(line, cl);
+            let (lo, hi) = cluster_x_bounds(cl);
             if lo < min_lo {
                 min_lo = lo;
                 min_cl = cl;
@@ -319,31 +337,22 @@ pub(super) fn hit_line(line: &MeasuredLine, x_pt: f32) -> Hit {
                 max_hi = hi;
                 max_cl = cl;
             }
-        }
-        if x_pt <= min_lo {
-            let (_, _, rtl, _, _) = cluster_edges(line, min_cl);
-            return hit_cluster_edge(line, min_cl, rtl, true, cluster_at, false);
-        }
-        if x_pt >= max_hi {
-            let (_, _, rtl, _, _) = cluster_edges(line, max_cl);
-            return hit_cluster_edge(line, max_cl, rtl, false, cluster_at, false);
-        }
-
-        let mut best: Option<(f32, &VisualCluster)> = None;
-        for cl in &line.clusters {
-            let (lo, hi, rtl, _, _) = cluster_edges(line, cl);
-            if x_pt >= lo && x_pt < hi {
-                return hit_cluster_edge(line, cl, rtl, x_pt < (lo + hi) * 0.5, cluster_at, true);
+            if containing.is_none() && x_pt >= lo && x_pt < hi {
+                containing = Some((cl, lo, hi));
             }
             let dist = (lo - x_pt).max(x_pt - hi).max(0.0);
-            if best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, cl));
+            if dist < nearest.1 {
+                nearest = (cl, dist, lo, hi);
             }
         }
-        if let Some((_, cl)) = best {
-            let (lo, hi, rtl, _, _) = cluster_edges(line, cl);
-            return hit_cluster_edge(line, cl, rtl, x_pt < (lo + hi) * 0.5, cluster_at, true);
+        if x_pt <= min_lo {
+            return hit_cluster_edge(line, min_cl, true, cluster_at, false);
         }
+        if x_pt >= max_hi {
+            return hit_cluster_edge(line, max_cl, false, cluster_at, false);
+        }
+        let (cl, lo, hi) = containing.unwrap_or((nearest.0, nearest.2, nearest.3));
+        return hit_cluster_edge(line, cl, x_pt < (lo + hi) * 0.5, cluster_at, true);
     }
 
     Hit { index: line.bytes.start, side: Affinity::Downstream, before: None }

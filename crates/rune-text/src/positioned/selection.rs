@@ -99,7 +99,7 @@ impl PositionedText {
         if let Some((_, _, li, ci)) = exact_char {
             let r = rects[ci];
             let (start, end) = (char_bytes[ci] as usize, char_bytes[ci + 1] as usize);
-            let leading = if lines[li].rtl { x >= r[0] + r[2] * 0.5 } else { x <= r[0] + r[2] * 0.5 };
+            let leading = if self.char_is_rtl(li, ci) { x >= r[0] + r[2] * 0.5 } else { x <= r[0] + r[2] * 0.5 };
             return (if leading { start } else { end }, Some(start));
         }
 
@@ -267,15 +267,21 @@ impl PositionedText {
         let line = &self.inner.lines[li];
         if line.visual_count == 0 { return self.blank_line_rect(li); }
         let (ci, first, last, rects) = (self.char_at_byte(byte), line.first_visual as usize, line.last_visual as usize, &self.inner.rects);
-        let lead = |r: [f32; 4]| [if line.rtl { r[0] + r[2] } else { r[0] }, r[1], 0.0, r[3]];
-        let trail = |r: [f32; 4]| [if line.rtl { r[0] } else { r[0] + r[2] }, r[1], 0.0, r[3]];
-        if ci <= first { return Some(lead(rects[first])); }
-        if ci > last { return Some(trail(rects[last])); }
-        if is_visual(rects[ci]) { return Some(lead(rects[ci])); }
+        let lead = |idx: usize| {
+            let r = rects[idx];
+            [if self.char_is_rtl(li, idx) { r[0] + r[2] } else { r[0] }, r[1], 0.0, r[3]]
+        };
+        let trail = |idx: usize| {
+            let r = rects[idx];
+            [if self.char_is_rtl(li, idx) { r[0] } else { r[0] + r[2] }, r[1], 0.0, r[3]]
+        };
+        if ci <= first { return Some(lead(first)); }
+        if ci > last { return Some(trail(last)); }
+        if is_visual(rects[ci]) { return Some(lead(ci)); }
         for k in (first..ci).rev() {
-            if is_visual(rects[k]) { return Some(trail(rects[k])); }
+            if is_visual(rects[k]) { return Some(trail(k)); }
         }
-        Some(lead(rects[first]))
+        Some(lead(first))
     }
 
     /// First (`!end`) or last visual (`end`) byte offset on the `'\n'`-delimited line holding `byte`.
@@ -356,7 +362,7 @@ impl PositionedText {
         let Some((_, _, _, ci)) = best else { return (l.byte_start as usize, None); };
         let r = rects[ci];
         let (start, end) = (char_bytes[ci] as usize, char_bytes[ci + 1] as usize);
-        let leading = if l.rtl { x >= r[0] + r[2] * 0.5 } else { x <= r[0] + r[2] * 0.5 };
+        let leading = if self.char_is_rtl(line_idx, ci) { x >= r[0] + r[2] * 0.5 } else { x <= r[0] + r[2] * 0.5 };
         (if leading { start } else { end }, Some(start))
     }
 }

@@ -176,4 +176,14 @@ fn custom_empty_carets_mixed_bidi_hi_shalom() {
     assert_eq!(layout.hit(38.0, 10.0).index, 9);
     assert_eq!(layout.hit(62.0, 10.0).index, 5);
     assert_eq!(layout.hit(68.0, 10.0).index, 3);
+
+    // Split BiDi boundary round-trip: trailing half of ' ' (x=28) hits byte 3 Upstream so the
+    // caret stays at x=30, while leading half of 'ש' (x=68) hits byte 3 Downstream at x=70.
+    let hit_space_trail = layout.hit(28.0, 10.0);
+    assert_eq!((hit_space_trail.index, hit_space_trail.side, hit_space_trail.before), (3, Affinity::Upstream, Some(2)));
+    assert_eq!(layout.caret(hit_space_trail.index, hit_space_trail.side, 1.0).x0, 30.0);
+
+    let hit_shin_lead = layout.hit(68.0, 10.0);
+    assert_eq!((hit_shin_lead.index, hit_shin_lead.side, hit_shin_lead.before), (3, Affinity::Downstream, Some(3)));
+    assert_eq!(layout.caret(hit_shin_lead.index, hit_shin_lead.side, 1.0).x0, 70.0);
 }
