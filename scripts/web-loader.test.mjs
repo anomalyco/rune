@@ -287,7 +287,7 @@ test('runegpufallback at init triggers a one-shot sessionStorage reload into Web
     assert.equal(storage.getItem(FALLBACK_STORAGE_KEY), null);
 });
 
-test('variantPaths formats baseUrl and cacheBust cleanly', () => {
+test('variantPaths formats baseUrl, cacheBust, and versions cleanly with cacheBust precedence', () => {
     assert.deepEqual(variantPaths('webgpu'), {
         variant: 'webgpu',
         js: './app.js',
@@ -298,6 +298,141 @@ test('variantPaths formats baseUrl and cacheBust cleanly', () => {
         js: '/static/app-webgl.js?v=42',
         wasm: '/static/app-webgl_bg.wasm?v=42',
     });
+
+    const versions = {
+        webgpu: { js: '0123456789abcdef', wasm: 'fedcba9876543210' },
+        webgl: { js: '1111222233334444', wasm: '5555666677778888' },
+    };
+    assert.deepEqual(variantPaths('webgpu', { versions }), {
+        variant: 'webgpu',
+        js: './app.js?v=0123456789abcdef',
+        wasm: './app_bg.wasm?v=fedcba9876543210',
+    });
+    assert.deepEqual(variantPaths('webgl', { baseUrl: '/assets/', versions }), {
+        variant: 'webgl',
+        js: '/assets/app-webgl.js?v=1111222233334444',
+        wasm: '/assets/app-webgl_bg.wasm?v=5555666677778888',
+    });
+
+    // Independent js / wasm entries apply only to the present artifact.
+    assert.deepEqual(variantPaths('webgpu', { versions: { webgpu: { js: 'onlyjs' } } }), {
+        variant: 'webgpu',
+        js: './app.js?v=onlyjs',
+        wasm: './app_bg.wasm',
+    });
+    assert.deepEqual(variantPaths('webgpu', { versions: { webgpu: { wasm: 'onlywasm' } } }), {
+        variant: 'webgpu',
+        js: './app.js',
+        wasm: './app_bg.wasm?v=onlywasm',
+    });
+
+    // Explicit non-empty cacheBust overrides versions; empty cacheBust falls back to versions.
+    assert.deepEqual(variantPaths('webgpu', { cacheBust: '999', versions }), {
+        variant: 'webgpu',
+        js: './app.js?v=999',
+        wasm: './app_bg.wasm?v=999',
+    });
+    assert.deepEqual(variantPaths('webgpu', { cacheBust: '', versions }), {
+        variant: 'webgpu',
+        js: './app.js?v=0123456789abcdef',
+        wasm: './app_bg.wasm?v=fedcba9876543210',
+    });
+
+    // Explicit versions: null disables versioning cleanly.
+    assert.deepEqual(variantPaths('webgpu', { versions: null }), {
+        variant: 'webgpu',
+        js: './app.js',
+        wasm: './app_bg.wasm',
+    });
+});
+
+test('bootRune applies per-artifact versions, honors cacheBust precedence, and supports versions: null', async () => {
+    const versions = {
+        webgpu: { js: 'aaaa1111bbbb2222', wasm: 'cccc3333dddd4444' },
+        webgl: { js: 'eeee5555ffff6666', wasm: '7777888899990000' },
+    };
+    const imported = [];
+    const initArgs = [];
+    const mockImport = async (specifier) => {
+        imported.push(specifier);
+        return { default: async (arg) => { initArgs.push(arg); } };
+    };
+
+    // 1. WebGPU boot uses webgpu versions and passes module_or_path to init().
+    await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions,
+        importModule: mockImport,
+    });
+    assert.deepEqual(imported, ['./app.js?v=aaaa1111bbbb2222']);
+    assert.deepEqual(initArgs, [{ module_or_path: './app_bg.wasm?v=cccc3333dddd4444' }]);
+
+    // 2. Failover from WebGPU to WebGL2 uses webgl's independent versions.
+    imported.length = 0;
+    initArgs.length = 0;
+    const failover = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions,
+        importModule: async (specifier) => {
+            imported.push(specifier);
+            if (specifier.startsWith('./app.js')) {
+                return { default: async () => { throw new Error('webgpu init failed'); } };
+            }
+            return { default: async (arg) => { initArgs.push(arg); } };
+        },
+    });
+    assert.equal(failover.variant, 'webgl');
+    assert.deepEqual(imported, ['./app.js?v=aaaa1111bbbb2222', './app-webgl.js?v=eeee5555ffff6666']);
+    assert.deepEqual(initArgs, [{ module_or_path: './app-webgl_bg.wasm?v=7777888899990000' }]);
+
+    // 3. Explicit cacheBust overrides versions.
+    imported.length = 0;
+    initArgs.length = 0;
+    await bootRune({
+        navigator: {},
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        cacheBust: 'dev-123',
+        versions,
+        importModule: mockImport,
+    });
+    assert.deepEqual(imported, ['./app-webgl.js?v=dev-123']);
+    assert.deepEqual(initArgs, [{ module_or_path: './app-webgl_bg.wasm?v=dev-123' }]);
+
+    // 4. versions: null calls init() with no arguments.
+    imported.length = 0;
+    initArgs.length = 0;
+    await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions: null,
+        importModule: mockImport,
+    });
+    assert.deepEqual(imported, ['./app.js']);
+    assert.deepEqual(initArgs, [undefined]);
+
+    // 5. Only js versioned (no wasm ?v=): calls init() with no arguments.
+    imported.length = 0;
+    initArgs.length = 0;
+    await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions: { webgpu: { js: 'onlyjs1234567890' } },
+        importModule: mockImport,
+    });
+    assert.deepEqual(imported, ['./app.js?v=onlyjs1234567890']);
+    assert.deepEqual(initArgs, [undefined]);
 });
 
 test('bootRune sets __runeForceWebGL before loading WebGL2 and clears it before loading WebGPU', async () => {

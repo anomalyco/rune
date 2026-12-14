@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT = resolve(fileURLToPath(new URL('./web-build.sh', import.meta.url)));
+const toPosix = (p) => p.replace(/\\/g, '/');
+const sha256_16 = (filePath) => createHash('sha256').update(readFileSync(filePath)).digest('hex').slice(0, 16);
 
 function makeStubWorkspace({ packageFeatures } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'rune-web-build-test-'));
@@ -57,8 +60,8 @@ JSON
     exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
-    printf '%s\\n' "$@" >> "${join(dir, 'cargo-args')}"
-    printf -- '---\\n' >> "${join(dir, 'cargo-args')}"
+    printf '%s\\n' "$@" >> "${toPosix(join(dir, 'cargo-args'))}"
+    printf -- '---\\n' >> "${toPosix(join(dir, 'cargo-args'))}"
     profile=release
     for ((i = 1; i <= $#; i++)); do
         if [[ "\${!i}" == "--profile" ]]; then
@@ -66,7 +69,7 @@ if [[ "\${1:-}" == "build" ]]; then
             profile="\${!next}"
         fi
     done
-    artifact_dir="${target}/wasm32-unknown-unknown/\${profile}"
+    artifact_dir="${toPosix(target)}/wasm32-unknown-unknown/\${profile}"
     mkdir -p "$artifact_dir"
     printf '\\0asm\\1\\0\\0\\0' > "$artifact_dir/demo.wasm"
     : > "$artifact_dir/demo.d"
@@ -113,7 +116,7 @@ fi
         env: {
             ...process.env,
             CARGO: cargoPath,
-            PATH: `${bin}:${process.env.PATH ?? ''}`,
+            PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
         },
     };
 }
@@ -127,7 +130,7 @@ function extractModuleScript(html) {
 async function runGeneratedScript(html, { navigator, init, dynamicImport }) {
     const raw = extractModuleScript(html);
     const body = raw
-        .replace(/^\s*import\s+init\s+from\s+['"]\.\/app\.js['"];\s*/m, '')
+        .replace(/^\s*import\s+init\s+from\s+['"]\.\/app\.js(?:\?v=[0-9a-f]{16})?['"];\s*/m, '')
         .replace(/\bimport\(/g, '__dynamicImport(');
 
     let removed = false;
@@ -173,14 +176,21 @@ test('generated index.html starts wasm without navigator.gpu so WebGL2 and CPU-f
         assert.ok(html.includes('<main id="status" aria-live="polite">'), 'loading status must sit in a polite <main> landmark');
         assert.ok(html.includes('<meta name="color-scheme" content="light dark">'));
 
+        const appJsHash = sha256_16(join(ws.out, 'app.js'));
+        const appWasmHash = sha256_16(join(ws.out, 'app_bg.wasm'));
+        assert.ok(html.includes(`import init from './app.js?v=${appJsHash}';`), html);
+        assert.ok(html.includes(`await init({ module_or_path: './app_bg.wasm?v=${appWasmHash}' });`), html);
+
         // Missing navigator.gpu (Firefox without WebGPU, Chrome on blocklisted GPU, insecure origin):
         // must still call init() instead of throwing before wasm starts.
         let calls = 0;
+        const initArgs = [];
         const noGpu = await runGeneratedScript(html, {
             navigator: {},
-            init: async () => { calls += 1; },
+            init: async (arg) => { calls += 1; initArgs.push(arg); },
         });
         assert.equal(calls, 1, 'init() must run when navigator.gpu is absent');
+        assert.deepEqual(initArgs, [{ module_or_path: `./app_bg.wasm?v=${appWasmHash}` }]);
         assert.equal(noGpu.removed, true, '#status must be removed after init() resolves');
         assert.deepEqual(noGpu.errors, []);
 
@@ -245,8 +255,26 @@ test('--dual-gpu builds slim WebGPU and WebGL2 fallback variants with loader.js 
         assert.match(stdout, /webgpu\s+.*app_bg\.wasm:.*bytes raw,.*bytes gzip/);
         assert.match(stdout, /webgl\s+.*app-webgl_bg\.wasm:.*bytes raw,.*bytes gzip \(\+/);
 
+        const expectedVersions = {
+            webgpu: {
+                js: sha256_16(join(ws.out, 'app.js')),
+                wasm: sha256_16(join(ws.out, 'app_bg.wasm')),
+            },
+            webgl: {
+                js: sha256_16(join(ws.out, 'app-webgl.js')),
+                wasm: sha256_16(join(ws.out, 'app-webgl_bg.wasm')),
+            },
+        };
+        const loaderJs = readFileSync(join(ws.out, 'loader.js'), 'utf8');
+        assert.ok(!loaderJs.includes('const BUILD_VERSIONS = null;'), 'loader.js must stamp BUILD_VERSIONS');
+        assert.ok(
+            loaderJs.includes(`const BUILD_VERSIONS = ${JSON.stringify(expectedVersions)};`),
+            'loader.js must embed exact 16-hex SHA-256 hashes for both variants',
+        );
+
+        const loaderHash = sha256_16(join(ws.out, 'loader.js'));
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
-        assert.ok(html.includes("import { bootRune } from './loader.js';"));
+        assert.ok(html.includes(`import { bootRune } from './loader.js?v=${loaderHash}';`), html);
         assert.ok(html.includes('await bootRune();'));
         assert.ok(html.includes('touch-action:pinch-zoom'));
         assert.ok(html.includes(':focus-visible'));
@@ -423,7 +451,11 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         assert.deepEqual(result.errors, []);
     } finally {
         if (child && child.pid) {
-            try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+            if (process.platform === 'win32') {
+                try { execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' }); } catch {}
+            } else {
+                try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+            }
             await new Promise((r) => {
                 if (child.exitCode !== null) return r();
                 const timer = setTimeout(r, 1000);
@@ -434,7 +466,7 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
                 });
             });
         }
-        rmSync(ws.dir, { recursive: true, force: true });
+        rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
 });
 
@@ -456,7 +488,7 @@ test('--size sets release size env vars and runs wasm-opt -Oz when available wit
             cargoPath,
             origCargo.replace(
                 'printf \'%s\\n\' "$@" >>',
-                `env | grep '^CARGO_PROFILE_RELEASE_' | sort > "${cargoEnvLog}" || true\n    printf '%s\\n' "$@" >>`,
+                `env | grep '^CARGO_PROFILE_RELEASE_' | sort > "${toPosix(cargoEnvLog)}" || true\n    printf '%s\\n' "$@" >>`,
             ),
         );
         chmodSync(cargoPath, 0o755);
@@ -478,7 +510,7 @@ test('--size sets release size env vars and runs wasm-opt -Oz when available wit
         const noOptDir = join(ws.dir, 'no-opt-out');
         const noOptEnv = {
             ...cleanEnv,
-            PATH: `${join(ws.dir, 'bin')}:/usr/bin:/bin:${process.env.PATH ?? ''}`,
+            PATH: [join(ws.dir, 'bin'), '/usr/bin', '/bin', process.env.PATH ?? ''].filter(Boolean).join(delimiter),
         };
         execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', noOptDir], { cwd: ws.dir, env: noOptEnv });
         const sizeEnv = readFileSync(cargoEnvLog, 'utf8');
@@ -494,7 +526,7 @@ test('--size sets release size env vars and runs wasm-opt -Oz when available wit
             wasmOptPath,
             `#!/usr/bin/env bash
 set -euo pipefail
-printf '%s\\n' "$@" > "${optLog}"
+printf '%s\\n' "$@" > "${toPosix(optLog)}"
 out_file=
 in_file=
 while (($#)); do
@@ -577,7 +609,7 @@ while (($#)); do
 done
 mkdir -p "$out_dir"
 printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
-cp "${fixturePath}" "$out_dir/\${out_name}_bg.wasm"
+cp "${toPosix(fixturePath)}" "$out_dir/\${out_name}_bg.wasm"
 `,
         );
         chmodSync(bindgenPath, 0o755);
@@ -710,7 +742,7 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
                 unregister() {}
             };
             try {
-                const mod = await import(`file://${join(ws.out, 'app.js')}?t=${Date.now()}-${Math.random()}`);
+                const mod = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=${Date.now()}-${Math.random()}`);
                 await mod.default();
                 mod.__triggerFinalizersForTest();
                 assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 }, scenario.label);
@@ -737,7 +769,6 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
 
 test('copy_inter_faces locates full web Inter faces from rune-text dep-info and non-path cargo metadata', () => {
     const faces = ['Inter-Regular.ttf', 'Inter-Medium.ttf', 'Inter-SemiBold.ttf'];
-    const toPosix = (p) => p.replace(/\\/g, '/');
 
     // 1. Path dependency: .d dep-info references .../crates/rune-text/assets/web/first/Inter-Regular.ttf.
     {
@@ -960,5 +991,275 @@ test('copy_inter_faces locates full web Inter faces from rune-text dep-info and 
         } finally {
             rmSync(ws.dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('content-addresses snippets across V1->V2 edits with the same crate disambiguator and stays deterministic (#7185)', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const snippetBodyPath = join(ws.dir, 'snippet-body.js');
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir/snippets/rune-0123456789abcdef"
+cp "${toPosix(snippetBodyPath)}" "$out_dir/snippets/rune-0123456789abcdef/inline0.js"
+cat <<'JS' > "$out_dir/\${out_name}.js"
+import { version } from './snippets/rune-0123456789abcdef/inline0.js';
+export function snippetVersion() { return version; }
+export function defaultWasmUrl() { return new URL('app_bg.wasm', import.meta.url).href; }
+export default async function init() {}
+JS
+printf "import './snippets/rune-0123456789abcdef/inline0.js';\\nexport default function init(): Promise<unknown>;\\n" > "$out_dir/\${out_name}.d.ts"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        // V1 build
+        writeFileSync(snippetBodyPath, "export const version = 'v1';\n");
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const dirsV1 = readdirSync(join(ws.out, 'snippets')).sort();
+        assert.equal(dirsV1.length, 1);
+        assert.match(dirsV1[0], /^rune-[0-9a-f]{16}$/);
+        assert.notEqual(dirsV1[0], 'rune-0123456789abcdef');
+
+        const jsV1 = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        const dtsV1 = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+        assert.ok(jsV1.includes(`'./snippets/${dirsV1[0]}/inline0.js'`), jsV1);
+        assert.ok(!jsV1.includes('rune-0123456789abcdef'), jsV1);
+        assert.ok(!jsV1.includes('?v='), 'app.js must keep Vite-clean paths free of ?v=');
+        assert.ok(jsV1.includes("new URL('app_bg.wasm', import.meta.url)"), jsV1);
+        assert.ok(dtsV1.includes(`'./snippets/${dirsV1[0]}/inline0.js'`), dtsV1);
+
+        const modV1 = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=v1-${Date.now()}`);
+        assert.equal(modV1.snippetVersion(), 'v1');
+
+        const jsHashV1 = sha256_16(join(ws.out, 'app.js'));
+        const wasmHashV1 = sha256_16(join(ws.out, 'app_bg.wasm'));
+        const htmlV1 = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(htmlV1.includes(`import init from './app.js?v=${jsHashV1}';`), htmlV1);
+        assert.ok(htmlV1.includes(`await init({ module_or_path: './app_bg.wasm?v=${wasmHashV1}' });`), htmlV1);
+
+        // Identical rebuild must produce byte-identical folder name, app.js hash, and index.html.
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.deepEqual(readdirSync(join(ws.out, 'snippets')).sort(), dirsV1);
+        assert.equal(sha256_16(join(ws.out, 'app.js')), jsHashV1);
+        assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), htmlV1);
+
+        // V2 build: same crate disambiguator, changed snippet content.
+        writeFileSync(snippetBodyPath, "export const version = 'v2';\n");
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const dirsV2 = readdirSync(join(ws.out, 'snippets')).sort();
+        assert.equal(dirsV2.length, 1, 'old V1 snippet folder must be purged on rebuild');
+        assert.match(dirsV2[0], /^rune-[0-9a-f]{16}$/);
+        assert.notEqual(dirsV2[0], dirsV1[0]);
+        assert.equal(existsSync(join(ws.out, 'snippets', dirsV1[0])), false);
+
+        const jsV2 = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        assert.ok(jsV2.includes(`'./snippets/${dirsV2[0]}/inline0.js'`), jsV2);
+        assert.ok(!jsV2.includes(dirsV1[0]), jsV2);
+
+        const jsHashV2 = sha256_16(join(ws.out, 'app.js'));
+        assert.notEqual(jsHashV2, jsHashV1);
+        const htmlV2 = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(htmlV2.includes(`import init from './app.js?v=${jsHashV2}';`), htmlV2);
+
+        const modV2 = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=v2-${Date.now()}`);
+        assert.equal(modV2.snippetVersion(), 'v2');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--dual-gpu deduplicates identical snippets across variant crate disambiguators and stamps loader.js', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [[ "$out_name" == "app-webgl" ]]; then
+    mkdir -p "$out_dir/snippets/rune-2222222222222222" "$out_dir/snippets/webgl-only-bbbb111122223333"
+    printf "export const shared = 'same-snippet';\\n" > "$out_dir/snippets/rune-2222222222222222/inline0.js"
+    printf "export const variant = 'webgl';\\n" > "$out_dir/snippets/webgl-only-bbbb111122223333/gl.js"
+    cat <<'JS' > "$out_dir/\${out_name}.js"
+import { shared } from './snippets/rune-2222222222222222/inline0.js';
+import { variant } from "./snippets/webgl-only-bbbb111122223333/gl.js";
+export function info() { return { shared, variant }; }
+export default async function init() {}
+JS
+    printf '\\0asm\\1\\0\\0\\0webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
+else
+    mkdir -p "$out_dir/snippets/rune-1111111111111111" "$out_dir/snippets/webgpu-only-aaaa111122223333"
+    printf "export const shared = 'same-snippet';\\n" > "$out_dir/snippets/rune-1111111111111111/inline0.js"
+    printf "export const variant = 'webgpu';\\n" > "$out_dir/snippets/webgpu-only-aaaa111122223333/gpu.js"
+    cat <<'JS' > "$out_dir/\${out_name}.js"
+import { shared } from './snippets/rune-1111111111111111/inline0.js';
+import { variant } from "./snippets/webgpu-only-aaaa111122223333/gpu.js";
+export function info() { return { shared, variant }; }
+export default async function init() {}
+JS
+    printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+fi
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const dirs = readdirSync(join(ws.out, 'snippets')).sort();
+        const runeDirs = dirs.filter((d) => d.startsWith('rune-'));
+        assert.equal(runeDirs.length, 1, `identical rune snippets must deduplicate into one folder: ${dirs.join(', ')}`);
+        assert.match(runeDirs[0], /^rune-[0-9a-f]{16}$/);
+        assert.notEqual(runeDirs[0], 'rune-1111111111111111');
+        assert.notEqual(runeDirs[0], 'rune-2222222222222222');
+        assert.equal(dirs.length, 3, `expected shared rune + webgpu-only + webgl-only: ${dirs.join(', ')}`);
+
+        const webgpuJs = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        const webglJs = readFileSync(join(ws.out, 'app-webgl.js'), 'utf8');
+        assert.ok(webgpuJs.includes(`'./snippets/${runeDirs[0]}/inline0.js'`), webgpuJs);
+        assert.ok(webglJs.includes(`'./snippets/${runeDirs[0]}/inline0.js'`), webglJs);
+
+        const gpuMod = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=gpu-${Date.now()}`);
+        const glMod = await import(`${pathToFileURL(join(ws.out, 'app-webgl.js')).href}?t=gl-${Date.now()}`);
+        assert.deepEqual(gpuMod.info(), { shared: 'same-snippet', variant: 'webgpu' });
+        assert.deepEqual(glMod.info(), { shared: 'same-snippet', variant: 'webgl' });
+
+        // Built loader.js uses its stamped BUILD_VERSIONS automatically.
+        const builtLoader = await import(`${pathToFileURL(join(ws.out, 'loader.js')).href}?t=loader-${Date.now()}`);
+        assert.deepEqual(builtLoader.variantPaths('webgpu'), {
+            variant: 'webgpu',
+            js: `./app.js?v=${sha256_16(join(ws.out, 'app.js'))}`,
+            wasm: `./app_bg.wasm?v=${sha256_16(join(ws.out, 'app_bg.wasm'))}`,
+        });
+        assert.deepEqual(builtLoader.variantPaths('webgl'), {
+            variant: 'webgl',
+            js: `./app-webgl.js?v=${sha256_16(join(ws.out, 'app-webgl.js'))}`,
+            wasm: `./app-webgl_bg.wasm?v=${sha256_16(join(ws.out, 'app-webgl_bg.wasm'))}`,
+        });
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('prunes stale build-managed artifacts across flag transitions while preserving custom index.html and user files', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const emitExtraFlag = join(ws.dir, 'emit-extra');
+        writeFileSync(emitExtraFlag, '1');
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+if [[ -f "${toPosix(emitExtraFlag)}" ]]; then
+    mkdir -p "$out_dir/snippets/rune-0123456789abcdef"
+    printf 'export const x = 1;\\n' > "$out_dir/snippets/rune-0123456789abcdef/inline0.js"
+    printf 'export default function init(): Promise<unknown>;\\n' > "$out_dir/\${out_name}.d.ts"
+    printf 'export const memory: WebAssembly.Memory;\\n' > "$out_dir/\${out_name}_bg.wasm.d.ts"
+fi
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        // Build 1: --dual-gpu with snippets and .d.ts files.
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.ok(existsSync(join(ws.out, 'app-webgl.js')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl.d.ts')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm.d.ts')));
+        assert.ok(existsSync(join(ws.out, 'loader.js')));
+        assert.ok(existsSync(join(ws.out, 'snippets')));
+        assert.ok(existsSync(join(ws.out, 'app.d.ts')));
+        assert.ok(existsSync(join(ws.out, 'app_bg.wasm.d.ts')));
+
+        // Seed additional previously-managed optional artifacts plus custom user static files.
+        mkdirSync(join(ws.out, 'math'), { recursive: true });
+        writeFileSync(join(ws.out, 'math', 'ratex-math.wasm.deflate'), 'stale-math');
+        for (const stale of [
+            'Inter-Regular.ttf',
+            'Inter-Medium.ttf',
+            'Inter-SemiBold.ttf',
+            'highlights.wasm',
+            'mermaid.wasm',
+            'spell.wasm',
+        ]) {
+            writeFileSync(join(ws.out, stale), 'stale');
+        }
+        const customHtml = '<!doctype html><title>Custom Unmarked</title>';
+        writeFileSync(join(ws.out, 'index.html'), customHtml);
+        writeFileSync(join(ws.out, 'favicon.ico'), 'ico-bytes');
+        writeFileSync(join(ws.out, '_headers'), '/*\n  Cache-Control: public\n');
+
+        // Build 2: single-GPU without snippets, .d.ts, or optional artifacts.
+        rmSync(emitExtraFlag);
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        for (const pruned of [
+            'app.d.ts',
+            'app_bg.wasm.d.ts',
+            'app-webgl.js',
+            'app-webgl.d.ts',
+            'app-webgl_bg.wasm',
+            'app-webgl_bg.wasm.d.ts',
+            'loader.js',
+            'snippets',
+            'math',
+            'Inter-Regular.ttf',
+            'Inter-Medium.ttf',
+            'Inter-SemiBold.ttf',
+            'highlights.wasm',
+            'mermaid.wasm',
+            'spell.wasm',
+        ]) {
+            assert.equal(existsSync(join(ws.out, pruned)), false, `expected stale managed artifact ${pruned} to be pruned`);
+        }
+
+        // Current build outputs and custom user files remain untouched.
+        assert.ok(existsSync(join(ws.out, 'app.js')));
+        assert.ok(existsSync(join(ws.out, 'app_bg.wasm')));
+        assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
+        assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
+        assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
     }
 });
