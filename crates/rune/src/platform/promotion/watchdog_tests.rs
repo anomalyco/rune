@@ -404,19 +404,23 @@ fn ca_120hz_late_phase_and_lagged_scroll_admits_100pct_vs_legacy_collapse() {
     let multi_lead = multi.target.unwrap().saturating_duration_since(t0);
     assert!(multi_lead > Duration::from_millis(6) && multi_lead < Duration::from_millis(7));
 
-    let clamped = resolve_ca_tick(
+    // Ancient timestamp (> 16 periods behind, non-multiple of hw) preserves VSync phase alignment.
+    let ancient = resolve_ca_tick(
         t0,
         media0,
-        (media0 - 0.500).to_bits(), // > 16 * hw_period behind -> clamps to media_now + hw
+        (media0 - 0.503).to_bits(), // 61 * 8.333333 ms - 503 ms = +5.333 ms lead
         (media0 - age_secs).to_bits(),
         hw,
         false,
         false,
         &mut phase_shift,
     );
-    assert!(clamped.phase_shifted && !clamped.stale);
-    let clamp_lead = clamped.target.unwrap().saturating_duration_since(t0);
-    assert!(clamp_lead.abs_diff(hw) <= Duration::from_micros(2));
+    assert!(ancient.phase_shifted && !ancient.stale);
+    let ancient_lead = ancient.target.unwrap().saturating_duration_since(t0);
+    assert!(
+        ancient_lead.abs_diff(Duration::from_micros(5_333)) <= Duration::from_micros(2),
+        "ancient target must preserve VSync phase (+5.333 ms), got {ancient_lead:?}"
+    );
 }
 
 #[test]

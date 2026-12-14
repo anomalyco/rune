@@ -329,10 +329,20 @@ pub(crate) fn resolve_ca_tick(
     let projected_secs = if deficit < 0.0 {
         raw_target_secs + hw_secs
     } else if deficit <= hw_secs * 16.0 {
-        let steps = (deficit / hw_secs).floor() + 1.0;
+        let steps = (deficit / hw_secs).ceil().max(1.0);
         raw_target_secs + steps * hw_secs
     } else {
-        media_now + hw_secs
+        let rem = deficit.rem_euclid(hw_secs);
+        let aligned = if rem.is_finite() {
+            media_now + min_lead_secs + if rem == 0.0 { 0.0 } else { hw_secs - rem }
+        } else {
+            f64::NAN
+        };
+        if aligned.is_finite() && aligned > media_now {
+            aligned
+        } else {
+            media_now + hw_secs
+        }
     };
     CaTickResolution {
         target: Some(media_target_time(now, media_now, projected_secs)),
@@ -739,15 +749,26 @@ impl ProMotionWatchdog {
         if self.slow_streak < WATCHDOG_WEDGED_TICKS {
             return false;
         }
-        if self.cooldown_until.is_some_and(|until| now < until) {
+        if self.in_cooldown(now) {
             return false;
         }
+        self.note_rebuild(now);
+        true
+    }
+
+    /// Whether this watchdog is currently inside its exponential rebuild backoff cooldown.
+    pub(crate) fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    /// Advances the shared exponential rebuild backoff clock after a rebuild so neither
+    /// `ProMotionWatchdog` nor the legacy inter-callback watchdog can bypass cooldown.
+    pub(crate) fn note_rebuild(&mut self, now: Instant) {
         self.slow_streak = 0;
         let idx = self.backoff_step.min(WATCHDOG_COOLDOWNS.len() - 1);
         let cooldown = WATCHDOG_COOLDOWNS[idx];
         self.backoff_step = (self.backoff_step + 1).min(WATCHDOG_COOLDOWNS.len() - 1);
         self.cooldown_until = Some(now.checked_add(cooldown).unwrap_or(now));
-        true
     }
 
     #[cfg(test)]

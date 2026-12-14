@@ -13,7 +13,7 @@ use crate::platform::display_link_machine::{
     PromotionWatchdog, PromotionWatchdogEffect, PromotionWatchdogEvent, power_poll_due,
     step_promotion_watchdog,
 };
-use crate::platform::promotion::ca_actual_period_ns;
+use crate::platform::promotion::{ProMotionWatchdog, ca_actual_period_ns};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -389,9 +389,9 @@ impl DisplayLink {
             crate::frame::live_log::pacing_skip(reason);
         }
         let desired = self.sync_promotion(now);
-        let mut rebuild_link =
+        let legacy_rebuild =
             self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
-        if consumed.is_some()
+        let cadence_rebuild = consumed.is_some()
             && self.cadence_watchdog.observe(
                 now,
                 self.backend.as_ref().is_some_and(NativeBackend::is_ca) && self.core.paced(),
@@ -400,10 +400,15 @@ impl DisplayLink {
                 actual_period_ns.map(Duration::from_nanos),
                 watchdog_cpu_work,
                 target_lagged,
-            )
-        {
-            rebuild_link = true;
-        }
+            );
+        let rebuild_link = cadence_rebuild
+            || admit_legacy_watchdog_rebuild(
+                &mut self.cadence_watchdog,
+                now,
+                hw_period,
+                watchdog_cpu_work,
+                legacy_rebuild,
+            );
         (opportunity, rebuild_link)
     }
 
@@ -531,6 +536,26 @@ pub(super) fn restore_unclaimed_pacing_state(
     if last_cpu_work.is_none() {
         *last_cpu_work = consumed_cpu_work;
     }
+}
+
+/// Gates a legacy 12-tick `PromotionWatchdog` rebuild against CPU overrun and the shared
+/// `ProMotionWatchdog` exponential cooldown, feeding any admitted rebuild back into the shared
+/// backoff clock so neither watchdog can bypass cooldown.
+pub(super) fn admit_legacy_watchdog_rebuild(
+    cadence_watchdog: &mut ProMotionWatchdog,
+    now: Instant,
+    hw_period: Duration,
+    cpu_work: Option<Duration>,
+    legacy_requested: bool,
+) -> bool {
+    if !legacy_requested {
+        return false;
+    }
+    if !cpu_work.is_none_or(|work| work < hw_period) || cadence_watchdog.in_cooldown(now) {
+        return false;
+    }
+    cadence_watchdog.note_rebuild(now);
+    true
 }
 
 /// Resolves the admitted frame opportunity after a watchdog-triggered `DisplayLink::rebuild`.
