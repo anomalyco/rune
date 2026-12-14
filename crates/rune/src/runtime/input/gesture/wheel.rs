@@ -205,7 +205,7 @@ impl RuntimeCore {
         }
         let would_notch = self.scroll.wheel_would_be_notched(now, ev.notch);
         let check_ev = if ev.notch && !would_notch {
-            WheelEvent { notch: false, precise: true, ticks: None, ..ev }
+            WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
         } else {
             WheelEvent { notch: would_notch, ..ev }
         };
@@ -255,7 +255,7 @@ impl RuntimeCore {
         self.dismiss_help_on_scroll();
         let notched = self.scroll.wheel_notched(now, ev.notch);
         let ev = if ev.notch && !notched {
-            WheelEvent { notch: false, precise: true, ticks: None, ..ev }
+            WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
         } else {
             WheelEvent { notch: notched, ..ev }
         };

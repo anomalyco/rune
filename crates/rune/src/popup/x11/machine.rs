@@ -355,6 +355,7 @@ pub(crate) fn decode_x11_button(detail: u8, mods: Mods) -> Option<X11ButtonActio
                 dx: clean_zero(dx),
                 dy: clean_zero(dy),
                 ticks: Some(clean_zero(raw_y)),
+                ticks_x: Some(clean_zero(raw_x)),
                 unrouted_dy,
                 page: false,
                 mods,

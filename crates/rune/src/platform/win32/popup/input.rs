@@ -425,6 +425,7 @@ fn win32_wheel_input(wparam: WPARAM, horizontal: bool) -> WheelInput {
         dx: if dx == 0.0 { 0.0 } else { dx },
         dy: if dy == 0.0 { 0.0 } else { dy },
         ticks: Some(if lines_y == 0.0 { 0.0 } else { lines_y }),
+        ticks_x: Some(if lines_x == 0.0 { 0.0 } else { lines_x }),
         unrouted_dy,
         page,
         mods,

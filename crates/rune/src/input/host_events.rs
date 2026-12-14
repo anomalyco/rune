@@ -43,6 +43,9 @@ pub(crate) struct WheelInput {
     /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
     /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
     pub ticks: Option<f32>,
+    /// Raw horizontal wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-chars scaling; `None` for pixel-precise deltas.
+    pub ticks_x: Option<f32>,
     /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
     /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
     pub unrouted_dy: Option<f32>,

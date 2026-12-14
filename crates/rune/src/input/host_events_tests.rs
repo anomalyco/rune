@@ -112,7 +112,7 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, ["mid", "top"]);
 
-    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
+    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, ticks_x: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
     assert!(redraw && used == Some(true));
     rt.frame(0.0);
@@ -163,7 +163,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), 0.0, -1.0, false);
     assert!((dx - 0.0).abs() < 1e-4 && (dy - (-175.0)).abs() < 1e-4);
     let page_in = |dx, dy, mods| WheelInput {
-        dx, dy, ticks: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
+        dx, dy, ticks: None, ticks_x: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
     };
     let (redraw, _) = web_wheel(rt.core_mut(), page_in(dx, dy, crate::Mods::default()), false, false);
     assert!(redraw);

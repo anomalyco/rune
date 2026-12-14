@@ -42,6 +42,7 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
                     .precise(input.precise)
                     .notch(input.notch)
                     .ticks(input.ticks)
+                    .ticks_x(input.ticks_x)
                     .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
                     .page(input.page),
             );
@@ -85,15 +86,16 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         };
         (v != 0.0).then_some(v)
     });
-    let ticks = match delta {
-        MouseScrollDelta::LineDelta(_, y) => Some(clean_zero(y)),
-        MouseScrollDelta::PixelDelta(_) => None,
+    let (ticks_x, ticks) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (Some(clean_zero(x)), Some(clean_zero(y))),
+        MouseScrollDelta::PixelDelta(_) => (None, None),
     };
     let notch = line_delta_is_notch(delta, cfg.is_macos, cfg.is_win_or_linux);
     WheelInput {
         dx: clean_zero(dx),
         dy: clean_zero(dy),
         ticks,
+        ticks_x,
         unrouted_dy,
         page: cfg.page,
         mods: cfg.mods,
@@ -119,7 +121,7 @@ pub(crate) fn wheel_page_delta(rt: &RuntimeCore, dx_pages: f32, dy_pages: f32, s
 }
 
 /// Builds a page-granularity [`WheelInput`] from browser `WheelEvent.DOM_DELTA_PAGE` counts,
-/// keeping raw vertical page counts in `ticks`, marking `page = true`, and recording the
+/// keeping raw vertical/horizontal page counts in `ticks`/`ticks_x`, marking `page = true`, and recording the
 /// pre-shift vertical page delta (computed from viewport height) in `unrouted_dy` when Shift
 /// turns the scroll horizontal.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -142,6 +144,7 @@ pub(crate) fn wheel_page_input(
         dx: clean_zero(dx),
         dy: clean_zero(dy),
         ticks: Some(clean_zero(dy_pages)),
+        ticks_x: Some(clean_zero(dx_pages)),
         unrouted_dy,
         page: true,
         mods,
@@ -215,6 +218,7 @@ pub(crate) fn web_mouse_wheel_input_with_meta(
         input.precise = false;
         input.notch = true;
         input.ticks = notch.ticks;
+        input.ticks_x = notch.ticks_x;
     }
     input
 }
@@ -293,6 +297,7 @@ pub(crate) fn web_wheel(
             .precise(input.precise)
             .notch(input.notch)
             .ticks(input.ticks)
+            .ticks_x(input.ticks_x)
             .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
             .page(input.page),
     );

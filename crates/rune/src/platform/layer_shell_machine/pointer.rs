@@ -170,10 +170,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 
     // Negate Wayland signs: positive Wayland axis moves the viewport down/right, while Rune
     // (matching winit) uses positive deltas to move content down/right.
-    let (raw_dx, raw_dy, raw_ticks, precise, notch) = if has_value120 {
+    let (raw_dx, raw_dy, raw_ticks_x, raw_ticks, precise, notch) = if has_value120 {
         (
             -(h.value120 as f32) * (WHEEL_LINE_POINTS / 120.0),
             -(v.value120 as f32) * (WHEEL_LINE_POINTS / 120.0),
+            Some(-(h.value120 as f32) / 120.0),
             Some(-(v.value120 as f32) / 120.0),
             false,
             h.value120 % 120 == 0 && v.value120 % 120 == 0,
@@ -182,6 +183,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (
             -(h.discrete as f32) * WHEEL_LINE_POINTS,
             -(v.discrete as f32) * WHEEL_LINE_POINTS,
+            Some(-(h.discrete as f32)),
             Some(-(v.discrete as f32)),
             false,
             true,
@@ -191,7 +193,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
             _ => 1.0,
         };
-        ((-h.absolute * gain) as f32, (-v.absolute * gain) as f32, None, true, false)
+        ((-h.absolute * gain) as f32, (-v.absolute * gain) as f32, None, None, true, false)
     };
 
     let moved = raw_dx != 0.0 || raw_dy != 0.0;
@@ -231,11 +233,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (clean(raw_dx), clean(raw_dy), None)
     };
     let ticks = raw_ticks.map(clean);
+    let ticks_x = raw_ticks_x.map(clean);
 
     Effects::one(Effect::Wheel(WheelInput {
         dx,
         dy,
         ticks,
+        ticks_x,
         unrouted_dy,
         page: false,
         mods,

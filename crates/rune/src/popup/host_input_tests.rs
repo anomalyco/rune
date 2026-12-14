@@ -324,7 +324,7 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
     let continuous = WheelInput {
         dx: 0.0,
         dy: -36.0,
-        ticks: None,
+        ticks: None, ticks_x: None,
         unrouted_dy: None,
         page: false,
         mods: Mods::default(),
