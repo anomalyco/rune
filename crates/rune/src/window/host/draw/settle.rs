@@ -444,7 +444,9 @@ impl WindowFrame<'_> {
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
         #[cfg(target_os = "macos")]
-        self.settle_drawable_count(!self.host.idle || trace_frames, gesture_active);
+        let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
+        #[cfg(target_os = "macos")]
+        self.settle_drawable_count(!self.host.idle || trace_frames, scroll_active);
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -477,19 +479,20 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn settle_drawable_count(&mut self, active: bool, gesture_active: bool) {
+    pub(super) fn settle_drawable_count(&mut self, active: bool, scroll_active: bool) {
         if self.state.hidden { return; }
         if self.host.frame_latency.is_some_and(|n| n <= 1) {
-            if let Some(l) = self.host.win.as_mut() {
-                drop(l.native.launch_drawables.sync_target(1, l.config.desired_maximum_frame_latency));
-            }
+            let next = self.host.win.as_mut().and_then(|l| {
+                l.native.launch_drawables.sync_target(1, l.config.desired_maximum_frame_latency)
+            });
+            if let Some(latency) = next { self.host.apply_frame_latency(latency); }
             return;
         }
         let next = self
             .host
             .win
             .as_mut()
-            .and_then(|l| l.native.launch_drawables.settle_frame(active, gesture_active));
+            .and_then(|l| l.native.launch_drawables.settle_frame(active, scroll_active));
         if let Some(latency) = next { self.host.apply_frame_latency(latency); }
     }
 
@@ -499,6 +502,51 @@ impl WindowFrame<'_> {
             drop(l.native.launch_drawables.step(
                 crate::window::surface::launch_drawables::DrawableCountEvent::SettledIdle,
             ));
+        }
+    }
+}
+
+/// True when phased trackpad gestures, smooth mouse-wheel/momentum coasting, or direct unphased
+/// mouse-wheel scrolling is active so `DrawableCountPolicy` promotes immediately to 3 drawables.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) fn scroll_promotes_drawables(rt: &RuntimeCore, gesture_active: bool) -> bool {
+    gesture_active || rt.has_active_scroll_coast() || rt.scrolling()
+}
+
+/// Demote only on actual idle/unseen rest (`GiveBackUnused`/`GiveBackAll`), never on active memory warnings.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) const fn can_demote_on_rest(rest: crate::window::Rest, memory_warning: bool) -> bool {
+    !memory_warning && matches!(rest, crate::window::Rest::Idle | crate::window::Rest::Rested)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DemoteOp { ApplyLatency(u32), RetireNowIsIdle }
+
+/// Resolves deferred `Demoting -> Two` after `Retire::retire_now`, immediately stepping
+/// `GpuDrained` if `retire_now` drained synchronously so `Demoting` never stalls.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(super) fn finish_demote_step(
+    policy: &mut crate::window::surface::launch_drawables::DrawableCountPolicy,
+    demote_to: Option<u32>,
+    mut needs_retire: bool,
+    can_demote: bool,
+    mut run: impl FnMut(DemoteOp) -> bool,
+) {
+    use crate::window::surface::launch_drawables::{
+        DrawableCountEffect, DrawableCountEvent, DrawableCountPolicy,
+    };
+    if let Some(latency) = demote_to && !run(DemoteOp::ApplyLatency(latency)) {
+        drop(policy.step(DrawableCountEvent::DemoteDeferred));
+        needs_retire = true;
+    }
+    if needs_retire && run(DemoteOp::RetireNowIsIdle) && *policy == DrawableCountPolicy::Demoting {
+        let retry = policy.step(DrawableCountEvent::GpuDrained { can_demote })
+            .into_iter().next().map(|DrawableCountEffect::SetLatency(n)| n);
+        if let Some(latency) = retry && !run(DemoteOp::ApplyLatency(latency)) {
+            drop(policy.step(DrawableCountEvent::DemoteDeferred));
         }
     }
 }
@@ -581,52 +629,55 @@ impl Host {
         if let Some(next) = self.stage_display_frame_latency() { self.apply_frame_latency(next); }
     }
 
-    fn finish_macos_demote(&mut self, demote_to: Option<u32>, mut needs_retire: bool) {
-        if let Some(latency) = demote_to && !self.try_apply_frame_latency(latency) {
-            if let Some(l) = self.win.as_mut() {
-                drop(l.native.launch_drawables.step(
-                    crate::window::surface::launch_drawables::DrawableCountEvent::DemoteDeferred,
-                ));
+    fn finish_macos_demote(&mut self, demote_to: Option<u32>, needs_retire: bool, can_demote: bool) {
+        let Some(mut policy) = self.win.as_ref().map(|l| l.native.launch_drawables) else { return };
+        finish_demote_step(&mut policy, demote_to, needs_retire, can_demote, |op| match op {
+            DemoteOp::ApplyLatency(latency) => self.try_apply_frame_latency(latency),
+            DemoteOp::RetireNowIsIdle => {
+                if let Some((gpu, _)) = self.gpu.as_ref() {
+                    self.retire.retire_now(gpu, crate::time::now());
+                }
+                self.retire.deadline().is_none()
             }
-            needs_retire = true;
-        }
-        if needs_retire && let Some((gpu, _)) = self.gpu.as_ref() {
-            self.retire.retire_now(gpu, crate::time::now());
-        }
+        });
+        if let Some(l) = self.win.as_mut() { l.native.launch_drawables = policy; }
     }
 
-    /// Demotes `Three -> Two` on `GiveBackUnused`/`GiveBackAll` once GPU completion drains, and
-    /// shrinks `CAMetalLayer.drawableSize` to `1×1` on `GiveBackAll` when minimized or occluded.
+    /// Demotes `Three -> Two` on actual `GiveBackUnused`/`GiveBackAll` rest once GPU completion
+    /// drains, and shrinks `CAMetalLayer.drawableSize` to `1×1` on `GiveBackAll` when minimized or
+    /// occluded. Never demotes during active drawing on OS memory-pressure warnings.
     pub(in crate::window) fn on_macos_drawable_rest(&mut self, all: bool) {
         use crate::window::surface::launch_drawables::DrawableCountPolicy;
-        let wants_demote = self.win.as_ref().is_some_and(|l| l.native.launch_drawables.wants_idle_demote());
-        let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
-        let gpu_drained = wants_demote && can_demote && self.retire.deadline().is_none()
-            && self.gpu.as_ref().is_some_and(|(gpu, _)| {
-                matches!(
-                    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
-                    Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
-                )
-            });
-        let (demote_to, pending) = {
-            let Some(l) = self.win.as_mut() else { return };
-            let next = l.native.launch_drawables.idle_rest(gpu_drained, can_demote);
-            (next, l.native.launch_drawables == DrawableCountPolicy::Demoting)
-        };
-        self.finish_macos_demote(demote_to, pending);
+        if can_demote_on_rest(self.rest, false) {
+            let wants_demote = self.win.as_ref().is_some_and(|l| l.native.launch_drawables.wants_idle_demote());
+            let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
+            let gpu_drained = wants_demote && can_demote && self.retire.deadline().is_none()
+                && self.gpu.as_ref().is_some_and(|(gpu, _)| {
+                    matches!(
+                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
+                        Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                    )
+                });
+            let (demote_to, pending) = {
+                let Some(l) = self.win.as_mut() else { return };
+                let next = l.native.launch_drawables.idle_rest(gpu_drained, can_demote);
+                (next, l.native.launch_drawables == DrawableCountPolicy::Demoting)
+            };
+            self.finish_macos_demote(demote_to, pending, can_demote);
+        }
         if all { self.shrink_macos_unseen_drawable(); }
     }
 
     /// Completes a deferred `Three -> Two` demotion once `Retire::poll_due` finishes at rest.
     pub(in crate::window) fn on_macos_drawable_retire_due(&mut self) {
         use crate::window::surface::launch_drawables::{DrawableCountEffect, DrawableCountEvent};
-        if !matches!(self.rest, crate::window::Rest::Idle | crate::window::Rest::Rested) { return; }
+        if !can_demote_on_rest(self.rest, false) { return; }
         let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
         let demote_to = self.win.as_mut().and_then(|l| {
             l.native.launch_drawables.step(DrawableCountEvent::GpuDrained { can_demote })
                 .into_iter().next().map(|DrawableCountEffect::SetLatency(n)| n)
         });
-        self.finish_macos_demote(demote_to, false);
+        self.finish_macos_demote(demote_to, false, can_demote);
     }
 
     /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
@@ -736,3 +787,7 @@ pub(in crate::window::host) fn finalize_present_retries(
     }
     !lost
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "settle_drawable_tests.rs"]
+mod settle_drawable_tests;
