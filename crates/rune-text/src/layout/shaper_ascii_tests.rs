@@ -445,3 +445,241 @@ fn ascii_font_hint_skips_per_grapheme_select_font_and_respects_coverage_and_styl
     );
     assert!(!ts_warm.has_unresolved_fallback);
 }
+
+const CLEAN_SEGMENT_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \
+    under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
+
+fn segmented_paragraph(spans: usize, gap: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(spans * (9 + gap.len()));
+    for i in 0..spans {
+        let _ = write!(&mut out, "[{i:06}] {gap}");
+    }
+    out
+}
+
+#[test]
+fn segmented_ascii_scales_past_eight_dirty_spans_with_zero_ulp_parity() {
+    let inter = inter_font();
+    let mut warm = warm_inter_shaper(&inter);
+    let mut reference = Shaper::default();
+    reference.set_ascii_fast_path_enabled(false);
+
+    for spans in [9_usize, 32, 128, 420] {
+        let sample = segmented_paragraph(spans, CLEAN_SEGMENT_GAP);
+        assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &sample, true);
+    }
+
+    // Multi-span paragraph with embedded LF/CRLF newlines inside clean intervals must preserve
+    // exact `grapheme_start` and newline `glyph_offset` parity across interior seams.
+    let newline_gap = "Amber lantern orchard quiet harbor\nPebble willow ember tide\r\n\
+        copper meadow signal drift under a steady coastal breeze along the breakwater ";
+    let multiline = segmented_paragraph(12, newline_gap);
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &multiline, true);
+
+    // Confirm overflow dirty span #9 (0-based index 8) retains Inter's `calt` bracket shift.
+    let nine = segmented_paragraph(9, CLEAN_SEGMENT_GAP);
+    let unshifted = shape_with_options(&mut reference, "[a]", &inter, 14.0, &[]);
+    let shaped_nine = shape_with_options(&mut warm, &nine, &inter, 14.0, &[]);
+    let ninth_bracket = nine.rfind('[').expect("9th bracket span present");
+    assert_ne!(
+        (
+            shaped_nine.shaped_clusters()[ninth_bracket].has_inline_glyph(),
+            shaped_nine.shaped_clusters()[ninth_bracket].glyph_offset,
+        ),
+        (
+            unshifted.shaped_clusters()[0].has_inline_glyph(),
+            unshifted.shaped_clusters()[0].glyph_offset,
+        ),
+        "9th contextual span must keep Inter calt bracket shift in overflow plan"
+    );
+}
+
+#[test]
+fn segmented_ascii_bails_out_above_span_cap_or_dense_dirty_budget() {
+    let inter = inter_font();
+    let mut warm = warm_inter_shaper(&inter);
+    let mut reference = Shaper::default();
+    reference.set_ascii_fast_path_enabled(false);
+
+    // More than 512 disjoint contextual spans bails out cleanly to full-run HarfRust (0-ULP).
+    let over_cap = segmented_paragraph(520, CLEAN_SEGMENT_GAP);
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &over_cap, false);
+
+    // Above 8 spans, >50% dirty bytes (12 disjoint 60-byte trigger blocks separated by 53-byte
+    // clean gaps > 2 * MAX_SEGMENT_PAD) bails out cleanly even though len <= max_spans.
+    let dense_block = "[0]".repeat(20);
+    let dense_gap = " amber lantern orchard quiet harbor copper meadow ok ";
+    let mut dense = String::with_capacity(12 * (dense_block.len() + dense_gap.len()));
+    for _ in 0..12 {
+        dense.push_str(&dense_block);
+        dense.push_str(dense_gap);
+    }
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &dense, false);
+}
+
+#[test]
+fn segmented_ascii_late_guard_failure_rolls_back_cleanly_without_partial_state() {
+    let inter = inter_font();
+    let mut warm = warm_inter_shaper(&inter);
+    let mut reference = Shaper::default();
+    reference.set_ascii_fast_path_enabled(false);
+
+    // First 10 spans pass boundary guards and populate dirty scratch; span #11 is preceded by
+    // 24 newlines so its left guard deterministically hits `b < 0x20` regardless of `segment_pad`.
+    let mut late_fail = segmented_paragraph(10, CLEAN_SEGMENT_GAP);
+    late_fail.push_str(&"\n".repeat(24));
+    late_fail.push_str("[999999] ");
+    late_fail.push_str(CLEAN_SEGMENT_GAP);
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &late_fail, false);
+
+    // Subsequent segmented run on the same shaper must clear stale scratch and hit cleanly.
+    let recovery = segmented_paragraph(10, CLEAN_SEGMENT_GAP);
+    assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &recovery, true);
+}
+
+#[test]
+fn segmented_ascii_hundred_kib_run_keeps_scratch_under_64kib_and_updates_shaper_gauge() {
+    let inter = inter_font();
+    let mut warm = warm_inter_shaper(&inter);
+    let mut reference = Shaper::default();
+    reference.set_ascii_fast_path_enabled(false);
+
+    // 12 disjoint contextual spans across >100 KiB of plain ASCII prose.
+    let huge_gap = CLEAN_SEGMENT_GAP.repeat(61);
+    let hundred_kib = segmented_paragraph(12, &huge_gap);
+    assert!(
+        hundred_kib.len() >= 100 * 1024,
+        "test paragraph must be at least 100 KiB"
+    );
+
+    let retained_before = warm.retained_bytes();
+    let hits_pre = warm.ascii_table_hits();
+    let expected = shape_with_options(&mut reference, &hundred_kib, &inter, 14.0, &[]);
+    let actual = shape_with_options(&mut warm, &hundred_kib, &inter, 14.0, &[]);
+    assert_shaped_bit_identical(&expected, &actual, "100 KiB segmented paragraph");
+    assert_eq!(
+        warm.ascii_table_hits(),
+        hits_pre + 1,
+        "100 KiB 12-span paragraph must use segmented AsciiShapeTable"
+    );
+
+    let retained_after = warm.retained_bytes();
+    let scratch_delta = retained_after.saturating_sub(retained_before);
+    assert!(
+        scratch_delta > 0,
+        "dirty scratch allocations including seg_span_glyphs must be reflected in retained_bytes"
+    );
+    assert!(
+        scratch_delta < 64 * 1024,
+        "100 KiB segmented shaping scratch delta ({scratch_delta} B) must stay under 64 KiB"
+    );
+    assert!(
+        Shaper::total_retained_bytes() >= retained_after,
+        "global shaper total must include updated retained_bytes"
+    );
+
+    // Verify TextSystem updates SHAPER_GAUGE cleanly across shaping and rest().
+    let mut ts = TextSystem::default();
+    let _ = ts.layout_rich(&hundred_kib, &[], TextStyle::new(14.0, 400.0), 1.0, Some(640.0));
+    crate::layout::shaper_gauge::sync_shaper_gauge();
+    if procwatch::gauges_enabled() {
+        assert!(
+            crate::layout::shaper_gauge::SHAPER_GAUGE.get() > 0,
+            "rune.text.shaper gauge must reflect live shaper memory"
+        );
+    }
+    ts.rest();
+    drop(ts);
+    crate::layout::shaper_gauge::sync_shaper_gauge();
+    assert!(
+        crate::layout::shaper_gauge::SHAPER_GAUGE.get() >= 0,
+        "rune.text.shaper gauge must never underflow"
+    );
+}
+
+#[test]
+fn large_ascii_run_warms_immediately_on_first_edit_and_survives_layout_cx_reset() {
+    let inter = inter_font();
+    let mut reference = Shaper::default();
+    reference.set_ascii_fast_path_enabled(false);
+
+    // 1. Short (< 2 KiB) UI labels keep 8-run warmup without building AsciiShapeTable early.
+    let mut short_shaper = Shaper::default();
+    for _ in 0..7 {
+        let _ = shape_with_options(&mut short_shaper, "Short UI label", &inter, 14.0, &[]);
+    }
+    assert_eq!(
+        short_shaper.ascii_table_hits(),
+        0,
+        "short runs under 2 KiB must remain Cold before the 8th run"
+    );
+
+    // 2. First >= 2 KiB segmented paragraph warms immediately and hits on run #1 (0-ULP).
+    let two_kib_segmented = segmented_paragraph(16, CLEAN_SEGMENT_GAP);
+    assert!(two_kib_segmented.len() >= 2_048);
+    let mut first_edit = Shaper::default();
+    assert_inter_ascii_parity(
+        &mut reference,
+        &mut first_edit,
+        &inter,
+        &two_kib_segmented,
+        true,
+    );
+    assert_eq!(
+        first_edit.ascii_table_hits(),
+        1,
+        "first >= 2 KiB run must warm and hit AsciiShapeTable immediately"
+    );
+
+    // 3. A Cold(2) plan also warms immediately once a >= 2 KiB plain-ASCII run arrives.
+    let two_kib_clean = CLEAN_SEGMENT_GAP.repeat(16);
+    assert!(two_kib_clean.len() >= 2_048);
+    let mut cold_then_large = Shaper::default();
+    for _ in 0..2 {
+        let _ = shape_with_options(&mut cold_then_large, "cold label", &inter, 14.0, &[]);
+    }
+    assert_eq!(cold_then_large.ascii_table_hits(), 0);
+    assert_inter_ascii_parity(
+        &mut reference,
+        &mut cold_then_large,
+        &inter,
+        &two_kib_clean,
+        true,
+    );
+
+    // 4. Post-ResetLayoutCx resilience: after >16 KiB oversized reset, the very next edit
+    // re-warms immediately on the fresh LayoutContext with bit-identical layout metrics.
+    let style = TextStyle::new(14.0, 400.0);
+    let oversized = segmented_paragraph(120, CLEAN_SEGMENT_GAP);
+    assert!(oversized.len() > crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES);
+
+    let _ = crate::layout::cache::take_layout_cx_resets();
+    let mut ts = TextSystem::default();
+    let _ = ts.layout_rich(&oversized, &[], style, 1.0, Some(600.0));
+    ts.end_commit();
+    for _ in 0..4 {
+        let _ = ts.layout_rich("quiet frame", &[], style, 1.0, Some(400.0));
+        ts.end_commit();
+    }
+    assert_eq!(
+        crate::layout::cache::take_layout_cx_resets(),
+        1,
+        "4 quiet commits after >16 KiB shape must trigger ResetLayoutCx"
+    );
+
+    let edited = format!("{oversized}!");
+    let post_reset = ts.layout_rich(&edited, &[], style, 1.0, Some(600.0));
+    let mut fresh_ref = TextSystem::default();
+    let expected_layout = fresh_ref.layout_rich(&edited, &[], style, 1.0, Some(600.0));
+    assert_eq!(post_reset.lines().count(), expected_layout.lines().count());
+    assert_eq!(
+        post_reset.width().to_bits(),
+        expected_layout.width().to_bits()
+    );
+    assert_eq!(
+        post_reset.height().to_bits(),
+        expected_layout.height().to_bits()
+    );
+    assert!(!ts.has_unresolved_fallback);
+}
