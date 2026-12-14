@@ -440,3 +440,81 @@ fn transactional_steady_state_pipelines_frame_two_without_waiting_on_frame_one()
         .expect("poll to idle");
     drop(surface);
 }
+
+#[test]
+fn transactional_acquire_timeout_reports_slot_busy_arms_wake_and_recovers() {
+    let (_instance, layer, surface, device, queue) = configured_surface_at_latency_two();
+    let metal = surface
+        .as_custom::<MetalSurface>()
+        .expect("native MetalSurface");
+    let shared = metal
+        .configured
+        .lock()
+        .as_ref()
+        .expect("configured")
+        .shared
+        .clone();
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    assert!(crate::metal::set_frame_slot_wake(
+        &surface,
+        Some(Arc::new(move || {
+            if wake_tx.send(()).is_err() {}
+        })),
+    ));
+
+    let gate = SignalOnDrop(
+        crate::metal::raw_device(&device)
+            .expect("Metal device")
+            .newSharedEvent()
+            .expect("MTLSharedEvent"),
+    );
+    let async_frame = acquire_ok(&surface);
+    submit_and_present_frame(async_frame, &device, &queue, Some(&gate), false);
+    assert!(shared.oldest_in_flight_surface(metal.id).is_some());
+
+    // Switch to transactional while the async frame stays parked past the 1,000 ms drain budget.
+    layer.setPresentsWithTransaction(true);
+    let timed_out = surface.get_current_texture();
+    assert!(
+        matches!(timed_out, wgpu::CurrentSurfaceTexture::Timeout),
+        "transactional acquire must return Timeout when an async frame misses the drain deadline",
+    );
+    drop(timed_out);
+    assert_eq!(
+        crate::metal::take_frame_timeout_reason(&surface),
+        Some(crate::MetalTimeoutReason::SlotBusy),
+        "transactional drain timeout must attribute Timeout to SlotBusy",
+    );
+    assert_eq!(
+        crate::metal::take_frame_timeout_reason(&surface),
+        None,
+        "timeout reason clears on read",
+    );
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "pace wake must not fire while the async frame is still parked on the GPU",
+    );
+
+    // Releasing the parked async frame retires it off-thread and fires the armed pace wake.
+    gate.0.setSignaledValue(1);
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("armed pace wake must fire once the stalled async frame retires");
+
+    // Subsequent transactional acquire succeeds cleanly with zero stale async frames remaining.
+    let tx_frame = acquire_ok(&surface);
+    assert_eq!(crate::metal::take_frame_timeout_reason(&surface), None);
+    assert!(
+        shared.oldest_in_flight_surface(metal.id).is_none(),
+        "stalled async frame must be retired before transactional reacquire succeeds",
+    );
+    submit_and_present_frame(tx_frame, &device, &queue, None, false);
+
+    assert!(crate::metal::set_frame_slot_wake(&surface, None));
+    layer.setPresentsWithTransaction(false);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll to idle");
+    drop(surface);
+}

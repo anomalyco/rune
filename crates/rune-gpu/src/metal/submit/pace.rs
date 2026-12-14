@@ -394,19 +394,22 @@ impl Shared {
     /// Drains every unretired non-transactional frame on `surface_id` (so an older async present
     /// cannot overtake the Core Animation transaction) while preserving steady-state transactional
     /// pipelining up to `max_in_flight`. Uses a bounded `MTLSharedEvent` wait so off-thread
-    /// event-gated async frames drain cleanly without deadlocking, and returns `false` if waiting
-    /// times out with a non-transactional frame still unretired on `surface_id`.
+    /// event-gated async frames drain cleanly without deadlocking.
+    ///
+    /// Returns `None` once no unretired non-transactional frame remains on `surface_id`, or
+    /// `Some(target)` with the newest unretired non-transactional submission value if waiting
+    /// timed out or another non-transactional frame arrived concurrently during the wait.
     pub(in super::super) fn pace_transactional_surface(
         &self,
         surface_id: u64,
         max_in_flight: usize,
-    ) -> bool {
+    ) -> Option<u64> {
         let wait_target = {
             let signaled = self.event.signaledValue();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
-                return true;
+                return None;
             }
             st.prune_retired_frames(signaled);
             let (wait_target, _) =
@@ -416,26 +419,27 @@ impl Shared {
         if let Some(at) = wait_target {
             let signaled = self.event.signaledValue() >= at
                 || self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
-            if !signaled {
+            if signaled {
+                self.wait_cbs_through(at);
+                self.retire_inner(true, false);
+            } else {
                 self.reap_if_any_completed_through(at);
-                let now_signaled = self.event.signaledValue();
-                let mut st = self.lock();
-                if self.lost.lock().message.is_some() {
-                    st.frames.clear();
-                    return true;
-                }
-                st.prune_retired_frames(now_signaled);
-                return !st
-                    .frames
-                    .iter()
-                    .any(|f| f.surface_id == surface_id && !f.transaction);
             }
-            self.wait_cbs_through(at);
-            self.retire_inner(true, false);
             let now_signaled = self.event.signaledValue();
-            self.lock().prune_retired_frames(now_signaled);
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return None;
+            }
+            st.prune_retired_frames(now_signaled);
+            return st
+                .frames
+                .iter()
+                .filter(|f| f.surface_id == surface_id && !f.transaction)
+                .map(|f| f.value)
+                .max();
         }
-        true
+        None
     }
 
     /// Whether this device has already been marked lost or destroyed.

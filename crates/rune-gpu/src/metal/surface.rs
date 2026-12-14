@@ -523,9 +523,10 @@ impl SurfaceInterface for MetalSurface {
                 // resize, native materials, first frame, DotCycle handoff): drain any unretired
                 // non-transactional frames so an older async present cannot overtake this
                 // transaction, and pace in-flight transactional frames in order.
-                if !shared.pace_transactional_surface(surface_id, max_in_flight) {
+                if let Some(target) = shared.pace_transactional_surface(surface_id, max_in_flight) {
                     drop(layer_guard);
                     self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
+                    self.arm_pace_wake(shared, target);
                     return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
                 }
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
