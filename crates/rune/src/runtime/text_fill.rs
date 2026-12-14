@@ -283,22 +283,24 @@ impl RuntimeCore {
             return;
         }
         let unwrapped = !spec.wrap;
-        let p = p.clone();
+        let old_full_width = TextFlow::Paragraphs(p).full_width();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) =
+            self.tree.nodes[i].take_text_layout()
+        else {
+            return;
+        };
         // Enter `FrameStage::Text` directly instead of `frame::profile::Scope(Phase::Text)` so
         // nested `rune-text` shaping scopes unwind cleanly in `AttemptReducer` without
         // double-accumulating `Phase::Text` wall time in `frame/profile.rs`.
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
-        if let Some((built, moved)) =
+        let filled =
             self.text
-                .fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0)
-        {
-            let width_moved = unwrapped
-                && (TextFlow::Paragraphs(&built).full_width()
-                    - TextFlow::Paragraphs(&p).full_width())
-                .abs()
-                    > 0.5;
-            self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+                .fill_paragraphs_in_place(&mut p, std::time::Duration::MAX, rows, 0.0);
+        let width_moved = unwrapped
+            && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
+        self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        if let Some(moved) = filled {
             self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             if moved || width_moved {
@@ -425,28 +427,31 @@ impl RuntimeCore {
             } else {
                 budget
             };
-            let Some(crate::text::TextLayout::Paragraphs(p)) = self.tree.nodes[i].text_layout()
+            let old_full_width = match self.tree.nodes[i].text_layout() {
+                Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting() => {
+                    TextFlow::Paragraphs(p).full_width()
+                }
+                _ => continue,
+            };
+            let Some(crate::text::TextLayout::Paragraphs(mut p)) =
+                self.tree.nodes[i].take_text_layout()
             else {
                 continue;
             };
-            if !p.waiting() {
-                continue;
-            }
             let eff_reach = effective_reach(is_input, rows, reach);
-            let p = p.clone();
-            let Some((built, moved)) = self.text.fill_paragraphs(&p, rem_budget, rows, eff_reach)
+            let Some(moved) = self
+                .text
+                .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)
             else {
+                self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 continue;
             };
             shaped_any = true;
             let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
-                && (TextFlow::Paragraphs(&built).full_width()
-                    - TextFlow::Paragraphs(&p).full_width())
-                .abs()
-                    > 0.5;
-            more |= has_waiting_in_reach(&built, rows, eff_reach);
+                && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
+            more |= has_waiting_in_reach(&p, rows, eff_reach);
             let n = &mut self.tree.nodes[i];
-            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
             n.set_text_epoch(self.text.text_epoch());
             n.epoch = paint_keep::next_epoch();
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);

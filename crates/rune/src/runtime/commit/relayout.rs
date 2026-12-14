@@ -757,6 +757,8 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         return finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
     }
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
+    let prev_layout = (!live).then(|| n.take_text_layout()).flatten();
+    let Some(spec) = n.text() else { n.set_text_layout(prev_layout); return; };
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
@@ -765,7 +767,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             input.redacted = true;
             input.by_paragraph = false;
         }
-        match text.layout_text(&input, is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
+        match text.layout_text_owned(&input, is_input, scale, wrap, line_alignment(spec), prev_layout) {
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());

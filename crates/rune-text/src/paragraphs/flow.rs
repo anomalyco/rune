@@ -495,7 +495,9 @@ fn para_local_line(
         let Some(lazy) = pl.lazy.as_deref() else { return 0 };
         let end = at.clamp(q.start_byte(), q.end_byte()).min(lazy.content.len());
         let start = q.start_byte().min(end);
-        return count_newlines(&lazy.content.as_bytes()[start..end])
+        return lazy
+            .content
+            .count_newlines_in(start..end)
             .min((q.lines as usize).saturating_sub(1));
     }
     if p.layout.is_empty() {

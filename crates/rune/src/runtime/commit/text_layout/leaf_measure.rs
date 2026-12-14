@@ -121,6 +121,27 @@ impl NodesRef<'_> {
     }
 
     #[inline]
+    fn take_matching_input_paragraphs(&mut self, i: usize, avail_w: AvailableSpace, scale: f32) -> Option<TextLayout> {
+        let Self::Mut(nodes, _, _) = self else { return None };
+        if nodes[i].input.is_none() || types::TreeState::node_is_secure_in(nodes, i) { return None; }
+        let spec = nodes[i].text()?;
+        if spec.positioned().is_some() || spec.text_path().is_some() || spec.cold.advance_in.is_some() || spec.cold.live.is_some() || spec.redacted { return None; }
+        let wrap_px = match (spec.wrap, avail_w) {
+            (true, AvailableSpace::Definite(w)) => Some(w.max(0.0) * scale + FIT_SLACK),
+            (true, AvailableSpace::MinContent) => return None,
+            _ => None,
+        };
+        matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if p.max_width() == wrap_px)
+            .then(|| nodes[i].take_text_layout())
+            .flatten()
+    }
+
+    #[inline]
+    fn restore_input_layout(&mut self, i: usize, layout: TextLayout) {
+        if let Self::Mut(nodes, _, _) = self { nodes[i].set_text_layout(Some(layout)); }
+    }
+
+    #[inline]
     fn drop_kept_for_measure(
         &mut self,
         i: usize,
@@ -203,7 +224,9 @@ fn compute_layout_inner(
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
-            let (out_size, store_laid) = {
+            let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_input_paragraphs(i, avail.width, scale)).flatten();
+            let took_input_prev = taken_input_prev.is_some();
+            let (out_size, store_laid, restore_input_laid) = {
             let nodes = nodes.as_slice();
             let Some(spec) = nodes[i].text() else {
                 return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
@@ -423,7 +446,10 @@ fn compute_layout_inner(
                             input.by_paragraph = false;
                         }
                         text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
-                            .unwrap_or_else(|| text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()))
+                            .unwrap_or_else(|| match taken_input_prev.take() {
+                                Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, parley::Alignment::Start, Some(prev)),
+                                None => text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()),
+                            })
                     }
                 } else if clamped_wrap {
                     TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false))
@@ -433,7 +459,10 @@ fn compute_layout_inner(
                         input.redacted = true;
                         input.by_paragraph = false;
                     }
-                    text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout())
+                    match taken_input_prev.take() {
+                        Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, parley::Alignment::Start, Some(prev)),
+                        None => text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()),
+                    }
                 })
             };
             let l = match (existing_layout, fresh_laid.as_ref()) {
@@ -500,6 +529,7 @@ fn compute_layout_inner(
             if cache_min_content {
                 min_content_cache.insert(min_key, (text.text_epoch(), lw, lh, measured_baseline));
             }
+            let restore_input = took_input_prev.then(|| taken_input_prev.or_else(|| fresh_laid.clone())).flatten();
             let store_laid = if can_store_fresh
                 && text.text_epoch() == epoch_before
                 && let Some(laid) = fresh_laid
@@ -515,9 +545,12 @@ fn compute_layout_inner(
                     height: known.height.unwrap_or(lh),
                 },
                 store_laid,
+                restore_input,
             )
             };
-            if let Some((laid, ep)) = store_laid {
+            if let Some(laid) = restore_input_laid {
+                nodes.restore_input_layout(i, laid);
+            } else if let Some((laid, ep)) = store_laid {
                 nodes.store_single_line_layout(i, laid, ep);
             }
             out_size
