@@ -83,8 +83,16 @@ impl RuntimeCore {
                 out.push((i, m.range.start, m.range.end));
             }
         }
-        if out.len() > 1 {
-            out.sort_by_key(|&(i, _, _)| i);
+        // Zero-allocation stable in-place insertion sort by node index (O(M) when already in
+        // node order, preserving declaration order for multiple marks on the same node).
+        for idx in 1..out.len() {
+            let item = out[idx];
+            let mut pos = idx;
+            while pos > 0 && out[pos - 1].0 > item.0 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = item;
         }
     }
 }

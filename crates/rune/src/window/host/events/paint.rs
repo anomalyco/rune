@@ -31,9 +31,26 @@ impl Host {
 
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
+    /// Returns `true` while `Host::paint` is servicing an unsolicited OS/Wayland redraw
+    /// (`Redraw::Idle` on paint entry, such as a Wayland configure commit or OS expose).
+    #[inline]
+    pub(in crate::window::host) fn in_unsolicited_os_paint(&self) -> bool {
+        PAINT_PROVENANCE.get() == PaintProvenance::UnsolicitedOs
+    }
+
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
-        // An unrequested platform/OS expose arrives while `redraw` is `Idle`: clear any latched
-        // quiet flag so OS expose always draws and presents.
+        // An unrequested platform/OS expose or Wayland configure arrives while `redraw` is `Idle`:
+        // record unsolicited OS provenance for the duration of this paint and clear any latched
+        // quiet flag so OS expose and Wayland configure commits always draw and present.
+        let unsolicited_os = self
+            .win
+            .as_ref()
+            .is_some_and(|l| l.redraw.get() == crate::window::surface::Redraw::Idle);
+        let _paint_provenance = PaintProvenanceGuard::enter(if unsolicited_os {
+            PaintProvenance::UnsolicitedOs
+        } else {
+            PaintProvenance::Requested
+        });
         if let Some(l) = &mut self.win {
             clear_quiet_on_expose(l.redraw.get(), &mut l.timer_frame);
             l.timer_frame.drawn();
@@ -168,6 +185,34 @@ impl Host {
         // What asked for a frame while it painted waits for the turn's end.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PaintProvenance {
+    #[default]
+    Requested,
+    UnsolicitedOs,
+}
+
+thread_local! {
+    static PAINT_PROVENANCE: std::cell::Cell<PaintProvenance> =
+        const { std::cell::Cell::new(PaintProvenance::Requested) };
+}
+
+struct PaintProvenanceGuard(PaintProvenance);
+
+impl PaintProvenanceGuard {
+    #[inline]
+    fn enter(provenance: PaintProvenance) -> Self {
+        Self(PAINT_PROVENANCE.replace(provenance))
+    }
+}
+
+impl Drop for PaintProvenanceGuard {
+    #[inline]
+    fn drop(&mut self) {
+        PAINT_PROVENANCE.set(self.0);
     }
 }
 
@@ -307,6 +352,7 @@ struct WaylandChromeKey {
     own_frame: bool,
     titlebar_set: crate::titlebar::TitlebarSet,
     resize_edges: (crate::ResizeEdges, bool),
+    rtl: bool,
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -333,6 +379,7 @@ fn sync_wayland_chrome_if_changed(
         own_frame: l.native.own_frame,
         titlebar_set: rt.titlebar_set(),
         resize_edges: rt.resize_edges_config(),
+        rtl: crate::labels::rtl(),
     };
     if WAYLAND_CHROME_STAMPS.with(|c| c.borrow().matches(window_id, key)) {
         return;
@@ -343,7 +390,22 @@ fn sync_wayland_chrome_if_changed(
 
 #[cfg(test)]
 mod tests {
-    use super::PaintStampCache;
+    use super::{PAINT_PROVENANCE, PaintProvenance, PaintProvenanceGuard, PaintStampCache};
+
+    #[test]
+    fn paint_provenance_guard_tracks_unsolicited_os_and_restores_on_drop() {
+        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Requested);
+        {
+            let _outer = PaintProvenanceGuard::enter(PaintProvenance::UnsolicitedOs);
+            assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::UnsolicitedOs);
+            {
+                let _inner = PaintProvenanceGuard::enter(PaintProvenance::Requested);
+                assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Requested);
+            }
+            assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::UnsolicitedOs);
+        }
+        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Requested);
+    }
 
     #[test]
     fn paint_stamp_cache_skips_matching_generation_and_resyncs_on_bump() {

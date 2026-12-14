@@ -204,3 +204,44 @@ fn tracked_descriptor_registry_parks_common_guards_inline_and_recycles_overflow_
     g3.complete_all();
     assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
 }
+
+#[test]
+fn tracked_descriptor_registry_compacts_inline_holes_preserving_insertion_order() {
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let mut commit = DescriptorCommit::default();
+    let mut reg = TrackedDescriptorRegistry::<u64>::default();
+    let mut slot_a = DescriptorSlot::<QUAD_BYTES>::new();
+    let mut slot_b = DescriptorSlot::<QUAD_BYTES>::new();
+    let mut slot_c = DescriptorSlot::<QUAD_BYTES>::new();
+
+    // Park 3 raw guards: A (inline[0]), B (inline[1]), C (overflow[0]).
+    assert!(slot_a.needs_upload(&[1u8; QUAD_BYTES], ctx0, &mut commit));
+    let arc_a = reg.park_raw(7, commit.take_pending().expect("a"));
+    assert!(slot_b.needs_upload(&[2u8; QUAD_BYTES], ctx0, &mut commit));
+    let arc_b = reg.park_raw(7, commit.take_pending().expect("b"));
+    assert!(slot_c.needs_upload(&[3u8; QUAD_BYTES], ctx0, &mut commit));
+    let arc_c = reg.park_raw(7, commit.take_pending().expect("c"));
+
+    // Drop A so retain prunes inline[0]; subsequent park of D must compact [B, C] and append D last.
+    drop(arc_a);
+    assert!(slot_a.needs_upload(&[4u8; QUAD_BYTES], ctx0, &mut commit));
+    let _arc_d = reg.park_raw(7, commit.take_pending().expect("d"));
+
+    let mut guards = reg.take(&7).into_iter();
+    let mut first = guards.next().expect("first surviving guard must be B");
+    first.complete();
+    assert!(slot_b.is_confirmed_for(ctx0), "B must remain first after pruning A");
+    assert!(!slot_c.is_confirmed_for(ctx0), "C must come after B");
+    assert!(!slot_a.is_confirmed_for(ctx0), "D must come last after compaction");
+
+    let mut second = guards.next().expect("second surviving guard must be C");
+    second.complete();
+    assert!(slot_c.is_confirmed_for(ctx0), "C must stay second after compaction");
+    assert!(!slot_a.is_confirmed_for(ctx0), "D must stay strictly after C");
+
+    let mut third = guards.next().expect("third guard must be D");
+    third.complete();
+    assert!(slot_a.is_confirmed_for(ctx0), "D must complete last");
+    assert!(guards.next().is_none());
+    drop((arc_b, arc_c));
+}

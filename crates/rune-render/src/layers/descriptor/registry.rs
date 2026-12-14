@@ -120,6 +120,18 @@ impl ParkedGuards {
         self.inline.iter().flatten().any(&mut pred) || self.overflow.iter().any(pred)
     }
 
+    fn compact(&mut self) {
+        if self.inline[0].is_none() {
+            self.inline[0] = self.inline[1].take();
+        }
+        if self.inline[0].is_none() && !self.overflow.is_empty() {
+            self.inline[0] = Some(self.overflow.remove(0));
+        }
+        if self.inline[1].is_none() && !self.overflow.is_empty() {
+            self.inline[1] = Some(self.overflow.remove(0));
+        }
+    }
+
     fn retain(&mut self, mut pred: impl FnMut(&ParkedGuard) -> bool) {
         for slot in &mut self.inline {
             if slot.as_ref().is_some_and(|g| !pred(g)) {
@@ -127,6 +139,7 @@ impl ParkedGuards {
             }
         }
         self.overflow.retain(pred);
+        self.compact();
     }
 
     #[inline]

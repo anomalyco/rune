@@ -384,6 +384,7 @@ pub(crate) const INTEL_DX12_POLL_INTERVAL: u32 = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EncoderPoll {
     Skip,
+    BeforeCreate,
     AfterCreate,
     /// Polls once before encoder creation every `N`th submitted frame (`N >= 1`).
     Periodic(u32),
@@ -391,13 +392,14 @@ pub(crate) enum EncoderPoll {
 
 /// Selects the per-frame `Device::poll(Poll)` order for `(backend, vendor)`.
 ///
-/// wgpu 30's `Queue::submit` already runs `Device::maintain(Poll)`, so live non-Intel D3D12
-/// skips redundant per-frame pre-create polling (pending readbacks and staging maps continue to
-/// poll explicitly through their own paths). Live Vulkan polls *after* `create_command_encoder`
-/// (bounds Mesa ANV's binding-table pool without NVIDIA Vulkan churn). Live Intel D3D12
-/// (`0x8086`) polls once every [`INTEL_DX12_POLL_INTERVAL`] frames before creation, paying zero
-/// overhead on 59/60 frames while preventing unbounded deferred destruction buildup. Metal, GL,
-/// WebGPU, Noop, and lost devices skip polling.
+/// wgpu 30 retires completed encoders only in `Device::maintain` (otherwise called at the end of
+/// `Queue::submit`). Live Vulkan polls *after* `create_command_encoder` (bounds Mesa ANV's
+/// binding-table pool without NVIDIA Vulkan churn). Live non-Intel D3D12 polls *before*
+/// `create_command_encoder` so frame `N - 1`'s allocator returns to `free_encoders` before frame
+/// `N` pops, keeping NVIDIA's monotonic `WC32` pool bounded and separate from `PendingWrites`.
+/// Live Intel D3D12 (`0x8086`) polls once every [`INTEL_DX12_POLL_INTERVAL`] frames before
+/// creation, paying zero overhead on 59/60 frames while preventing unbounded deferred destruction
+/// buildup. Metal, GL, WebGPU, Noop, and lost devices skip polling.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost: bool) -> EncoderPoll {
@@ -407,6 +409,7 @@ pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost
         wgpu::Backend::Dx12 if vendor == INTEL_VENDOR_ID => {
             EncoderPoll::Periodic(INTEL_DX12_POLL_INTERVAL)
         }
+        wgpu::Backend::Dx12 => EncoderPoll::BeforeCreate,
         _ => EncoderPoll::Skip,
     }
 }
@@ -424,6 +427,10 @@ fn create_frame_encoder_with<E>(
 ) -> E {
     match encoder_poll_order(backend, vendor, lost) {
         EncoderPoll::Skip => create(),
+        EncoderPoll::BeforeCreate => {
+            if matches!(poll(), Err(rune_gpu::health::PollFailed::Lost)) { mark_lost(); }
+            create()
+        }
         EncoderPoll::AfterCreate => {
             let encoder = create();
             if matches!(poll(), Err(rune_gpu::health::PollFailed::Lost)) { mark_lost(); }
@@ -445,8 +452,9 @@ fn create_frame_encoder_with<E>(
 }
 
 /// Creates a frame command encoder and runs a non-blocking `Device::poll(Poll)` on live Vulkan
-/// (after creation) and Intel D3D12 (every [`INTEL_DX12_POLL_INTERVAL`] frames before creation)
-/// to recycle completed allocators and bound deferred destruction retirement.
+/// (after creation), non-Intel D3D12 (before creation), and Intel D3D12 (every
+/// [`INTEL_DX12_POLL_INTERVAL`] frames before creation) to recycle completed allocators and
+/// bound deferred destruction retirement.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {

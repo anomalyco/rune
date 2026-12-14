@@ -422,6 +422,7 @@ impl WindowFrame<'_> {
             self.host.life.uncovered(),
             Presented::has_shown(&win.presented),
             self.may_skip_native_present(win),
+            self.host.in_unsolicited_os_paint(),
         )
     }
 
@@ -742,17 +743,20 @@ pub(in crate::window::host) fn quiet_adjusted_timing(
 /// Whether a non-display-tick desktop redraw (Windows or Wayland) may enter `Gate::QuietTimer`
 /// (`quiet_tick`) before acquiring a swapchain drawable.
 ///
-/// Admits both active and resting (`self.host.idle == true`) non-expose redraws once a frame has
-/// already been shown (`has_shown`), while failing closed on real OS expose, Win32
-/// `repaint_owed`, probing/cloaked slots, covered windows, and X11 (`may_skip_present`).
+/// Admits requested active and resting (`self.host.idle == true`) non-expose redraws once a
+/// frame has already been shown (`has_shown`), while failing closed on unsolicited OS/Wayland
+/// redraws (`unsolicited_os_redraw`, such as Wayland configure commits or OS exposes arriving
+/// while `Redraw::Idle`), Win32 `repaint_owed`, probing/cloaked slots, covered windows, and X11
+/// (`may_skip_present`).
 #[inline]
 pub(super) const fn desktop_quiet_redraw_eligible(
     desktop_non_macos: bool,
     uncovered: bool,
     has_shown: bool,
     may_skip_present: bool,
+    unsolicited_os_redraw: bool,
 ) -> bool {
-    desktop_non_macos && uncovered && has_shown && may_skip_present
+    desktop_non_macos && uncovered && has_shown && may_skip_present && !unsolicited_os_redraw
 }
 
 /// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
@@ -790,23 +794,27 @@ mod tests {
     #[test]
     fn desktop_quiet_redraw_admits_resting_non_expose_and_rejects_expose_or_unshown() {
         assert!(
-            desktop_quiet_redraw_eligible(true, true, true, true),
-            "resting non-expose Windows/Wayland redraw with shown frame must admit Gate::QuietTimer"
+            desktop_quiet_redraw_eligible(true, true, true, true, false),
+            "requested resting Windows/Wayland redraw with shown frame must admit Gate::QuietTimer"
         );
         assert!(
-            !desktop_quiet_redraw_eligible(true, true, false, true),
+            !desktop_quiet_redraw_eligible(true, true, true, true, true),
+            "unsolicited OS/Wayland configure redraw (Redraw::Idle) must always draw and commit"
+        );
+        assert!(
+            !desktop_quiet_redraw_eligible(true, true, false, true, false),
             "unshown / invalidated surface must draw and present"
         );
         assert!(
-            !desktop_quiet_redraw_eligible(true, true, true, false),
+            !desktop_quiet_redraw_eligible(true, true, true, false, false),
             "OS expose, Win32 repaint_owed, or X11 must never skip native present"
         );
         assert!(
-            !desktop_quiet_redraw_eligible(true, false, true, true),
+            !desktop_quiet_redraw_eligible(true, false, true, true, false),
             "covered window must not enter desktop quiet redraw"
         );
         assert!(
-            !desktop_quiet_redraw_eligible(false, true, true, true),
+            !desktop_quiet_redraw_eligible(false, true, true, true, false),
             "macOS/mobile display-link path is handled separately"
         );
     }
