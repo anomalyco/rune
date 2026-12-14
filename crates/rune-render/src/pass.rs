@@ -579,7 +579,7 @@ impl Renderer {
             if let Some(blur) = &mut self.backdrop_blur
                 && !blur.first.iter().any(|(f, _)| *f == format)
             {
-                blur.bind_backdrop(device, format, &b.view);
+                super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &b.view);
             }
             return;
         }
@@ -607,7 +607,9 @@ impl Renderer {
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
-        if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
+        if let Some(blur) = &mut self.backdrop_blur {
+            super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &view);
+        }
         let entry = Backdrop {
             format,
             texture,
@@ -657,7 +659,19 @@ pub fn apply_subrect_viewport(
 
 impl Renderer {
     /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
-    pub(crate) fn has_active_backdrop_blur(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+    #[inline]
+    pub(crate) fn has_active_backdrop_blur(&self, viewport: (u32, u32), cull_root_blurs: bool) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if backdrop_blur::hooks::get().is_none()
+            && self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur))
+        {
+            backdrop_blur::hooks::register_backdrop_blur();
+        }
+        backdrop_blur::hooks::get()
+            .is_some_and(|h| (h.has_active_backdrop_blur)(self, viewport, cull_root_blurs))
+    }
+
+    pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
         vw > 0
             && vh > 0
             && self.effects.iter().any(|(at, i)| {

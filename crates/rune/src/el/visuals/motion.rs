@@ -16,7 +16,7 @@ impl El {
     /// lands at once. Multiplies with transitions, `live_scale`, `hover_scale`, `group_scale` and `press_scale`. Anything not
     /// finite or below zero is `1.0`.
     pub fn scale(mut self, k: f32) -> Self {
-        self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 };
+        self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 }; if self.scale != 1.0 { rune_render::layers::register_layer_effects(); }
         self
     }
 
@@ -47,7 +47,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
-        tr.scale_xy = next;
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.scale_xy = next;
         if tr.is_identity() {
             cold.affine = None;
         }
@@ -81,7 +81,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
-        tr.skew_xy = next;
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.skew_xy = next;
         if tr.is_identity() {
             cold.affine = None;
         }
@@ -112,7 +112,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
-        tr.matrix = next;
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.matrix = next;
         if tr.is_identity() {
             cold.affine = None;
         }
@@ -135,7 +135,7 @@ impl El {
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
-        if r != 0.0 || self.vis.cold.rotate != 0.0 {
+        if r != 0.0 { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); } if r != 0.0 || self.vis.cold.rotate != 0.0 {
             self.vis.cold_mut().rotate = r;
         }
         self
@@ -166,7 +166,7 @@ impl El {
     /// values and `-0.0` normalize to `0.0`.
     pub fn rotate_y(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
-        if r != 0.0 || self.vis.cold.rotate_y != 0.0 {
+        if r != 0.0 { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); } if r != 0.0 || self.vis.cold.rotate_y != 0.0 {
             self.vis.cold_mut().rotate_y = r;
         }
         self
@@ -195,7 +195,7 @@ impl El {
     /// values and `-0.0` normalize to `0.0`.
     pub fn rotate_x(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
-        if r != 0.0 || self.vis.cold.rotate_x != 0.0 {
+        if r != 0.0 { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); } if r != 0.0 || self.vis.cold.rotate_x != 0.0 {
             self.vis.cold_mut().rotate_x = r;
         }
         self
@@ -239,7 +239,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
-        tr.rotate_3d = next;
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.rotate_3d = next;
         if tr.is_identity() {
             cold.transform_3d = None;
         }
@@ -279,7 +279,7 @@ impl El {
         }
         let cold = self.vis.cold_mut();
         let tr = cold.transform_3d.get_or_insert_with(|| Box::new(crate::el::Transform3d::IDENTITY));
-        tr.matrix_4x4 = next;
+        rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); tr.matrix_4x4 = next;
         if tr.is_identity() {
             cold.transform_3d = None;
         }
@@ -300,7 +300,7 @@ impl El {
         } else {
             0.0
         };
-        if d != 0.0 || self.vis.cold.perspective != 0.0 {
+        if d != 0.0 { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); } if d != 0.0 || self.vis.cold.perspective != 0.0 {
             self.vis.cold_mut().perspective = d;
         }
         self

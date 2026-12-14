@@ -59,6 +59,43 @@ impl Renderer {
         });
     }
 
+    /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
+    /// enabled), stopping at any effect/backdrop-blur slot in `range`.
+    pub(crate) fn draw_plain(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        include_end: bool,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        #[cfg(feature = "media")]
+        {
+            let mut cursor = range.start;
+            if let Some(s) = &self.surfaces {
+                for index in 0..s.len() {
+                    let before = s.before_instance(index);
+                    if before < range.start || before > range.end || (before == range.end && !include_end) {
+                        continue;
+                    }
+                    self.draw_with_effects(pass, format, cursor..before, target, hook);
+                    match target {
+                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    }
+                    cursor = before;
+                }
+            }
+            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = include_end;
+            self.draw_with_effects(pass, format, range, target, hook);
+        }
+    }
+
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
     pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);

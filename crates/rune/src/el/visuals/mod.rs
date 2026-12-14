@@ -6,6 +6,8 @@ use super::*;
 mod blend_mode;
 mod color_filter;
 pub(crate) mod dot_cycle;
+#[cfg(test)]
+mod hooks_tests;
 mod image;
 mod interaction;
 mod lottie;

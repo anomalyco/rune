@@ -2,7 +2,12 @@
 //! per-element custom WGSL fragment shaders (`El::shader`).
 
 pub mod abi;
+pub mod hooks;
 pub mod worker;
+
+pub use hooks::register_element_shader_render;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::element_shader_render_registered;
 
 pub use abi::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
@@ -105,6 +110,7 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        hooks::register_element_shader_render();
         let device_cache = super::pipelines::cache::for_device(device);
         let base = device_cache
             .as_ref()
@@ -613,6 +619,7 @@ impl super::Renderer {
     /// (waking `uber_check_wake` on settlement) or compiles synchronously on WebGL2. No-op when
     /// already cached, broken, in-flight, or lost.
     pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
+        hooks::register_element_shader_render();
         rune_gpu::register_metal_wgsl_compiler();
         if self.is_element_shader_host_lost() {
             return;
@@ -646,7 +653,14 @@ impl super::Renderer {
 
     /// Post-first-frame hook called by `warm_effects` (and overlay / web startup prewarming):
     /// dispatches registered custom `ShaderSpec`s once per active `layer_format()`.
+    #[inline]
     pub fn warm_element_shaders(&mut self, device: &wgpu::Device) {
+        if let Some(h) = hooks::get() {
+            (h.warm_element_shaders)(self, device);
+        }
+    }
+
+    pub(crate) fn warm_element_shaders_impl(&mut self, device: &wgpu::Device) {
         if self.is_element_shader_host_lost() {
             return;
         }
@@ -682,6 +696,9 @@ impl super::Renderer {
     /// upcoming frame (used when a live window has pending `tx.capture_frame` screenshots).
     #[inline]
     pub fn set_sync_element_shaders(&mut self, sync: bool) {
+        if sync {
+            hooks::register_element_shader_render();
+        }
         self.layers.sync_element_shaders = sync;
     }
 

@@ -389,7 +389,7 @@ impl El {
         /// instant/settle transactions still land immediately. A new element's entrance runs on
         /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
         /// [`enter_delay`](Self::enter_delay).
-        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => Some(Box::new(anim.into()));
+        [cold(opacity_motion)] opacity_motion(anim: impl Into<Anim>) => { rune_render::layers::register_layer_effects(); Some(Box::new(anim.into())) };
         /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
@@ -440,7 +440,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [cold(transition)] transition(t: Transition) => Some(Box::new(t));
+        [cold(transition)] transition(t: Transition) => { rune_render::layers::register_layer_effects(); Some(Box::new(t)) };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.
@@ -529,7 +529,7 @@ impl El {
         /// [`motion`](Self::motion) sets one. Under Reduce Motion nothing is matched: the old one
         /// exits and the new one enters by their own transitions, in place.
         /// When two elements share an id in one tree, the last one in tree order is matched.
-        [cold(matched)] matched(id: impl Into<String>) => Some(Rc::from(id.into()));
+        [cold(matched)] matched(id: impl Into<String>) => { rune_render::layers::register_layer_effects(); Some(Rc::from(id.into())) };
         /// Override the curve this [`matched`](Self::matched) element flies on, accepting any
         /// [`Anim`] (a spring, a timed [`Curve::tween`](crate::Curve::tween), or [`Anim::INSTANT`]).
         ///
@@ -638,7 +638,7 @@ impl El {
         /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
         /// `max_radius`, and `smooth_shutter` scale and clamp the live vector. At `[0.0, 0.0]` or
         /// under Reduce Motion, skips offscreen isolation with zero GPU overhead.
-        [live(MotionBlur)] live_motion_blur(value: impl Into<crate::live::Binding<[f32; 2]>>);
+        [el(e)] live_motion_blur(value: impl Into<crate::live::Binding<[f32; 2]>>) => { rune_render::layers::register_layer_effects(); e.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlur)); };
         /// Bind affine shutter motion blur (`[dx, dy, d_angle, d_scale]`: translation in logical
         /// points, clockwise rotation in radians, and fractional scale change `Δs / s` about
         /// [`Self::origin`]) to a latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween)
@@ -647,7 +647,7 @@ impl El {
         /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
         /// `max_radius`, and `smooth_shutter` scale and clamp the live field. At rest or under
         /// Reduce Motion, skips offscreen isolation with zero GPU overhead.
-        [live(MotionBlurAffine)] live_motion_blur_affine(value: impl Into<crate::live::Binding<[f32; 4]>>);
+        [el(e)] live_motion_blur_affine(value: impl Into<crate::live::Binding<[f32; 4]>>) => { rune_render::layers::register_layer_effects(); e.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlurAffine)); };
     }
 
     /// An opacity, scale, translate and rotate keyframe sequence ([`Beat`](rune_motion::Beat))
@@ -658,7 +658,7 @@ impl El {
     /// or looping continuously with [`Sequence::repeating`](rune_motion::Sequence::repeating)
     /// (holding its calm first pose under Reduce Motion and cooling smoothly on removal).
     pub fn sequence(self, frames: rune_motion::Sequence) -> Self {
-        self.looping(rune_motion::LoopSpec::sequence(frames))
+        rune_render::layers::register_layer_effects(); self.looping(rune_motion::LoopSpec::sequence(frames))
     }
 
     /// A box-shadow keyframe sequence ([`ShadowBeat`](rune_motion::ShadowBeat)) on the shared
@@ -686,7 +686,7 @@ impl El {
             }
             return self;
         }
-        self.vis.cold_mut().motion_blur = Some(Box::new(blur));
+        rune_render::layers::register_layer_effects(); self.vis.cold_mut().motion_blur = Some(Box::new(blur));
         self
     }
 }

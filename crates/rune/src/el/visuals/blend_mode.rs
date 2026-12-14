@@ -34,7 +34,7 @@ impl El {
             }
             return self;
         }
-        self.vis.cold_mut().blend_mode = mode;
+        rune_render::layers::register_layer_effects(); self.vis.cold_mut().blend_mode = mode;
         self
     }
 }

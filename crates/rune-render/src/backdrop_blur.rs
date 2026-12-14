@@ -11,9 +11,14 @@ use super::*;
 
 mod draw;
 pub mod filter;
+pub mod hooks;
 pub mod pipelines;
 pub mod plan;
 mod prefix;
+
+pub use hooks::register_backdrop_blur;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::backdrop_blur_registered;
 
 pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
 pub use pipelines::WarmedBackdropBlur;
@@ -243,6 +248,7 @@ pub struct BackdropBlur {
 
 impl BackdropBlur {
     pub fn from_warmed(device: &wgpu::Device, warmed: WarmedBackdropBlur) -> Self {
+        hooks::register_backdrop_blur();
         let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur stand-in"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },

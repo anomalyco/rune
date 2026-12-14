@@ -220,6 +220,12 @@ impl Layers {
     /// Syncs this renderer's per-owner `rune.render.layers_cpu` lease.
     #[inline]
     pub fn sync_cpu_gauge(&mut self) {
+        if let Some(h) = super::super::hooks::get() {
+            (h.sync_layers_cpu_gauge)(self);
+        }
+    }
+
+    pub(crate) fn sync_cpu_gauge_impl(&mut self) {
         if procwatch::gauges_enabled() {
             let bytes = self.cpu_heap_bytes();
             self.layers_cpu_gauge.set(bytes);
@@ -273,7 +279,14 @@ impl Renderer {
     /// targets down to the warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets on discrete
     /// GPUs or `<= 2` targets on integrated GPUs) without waiting for `SPARE_TRIM_GRACE_FRAMES` or
     /// `REST_AFTER`, compacts surviving slab slots, and updates layer/staging CPU gauges.
+    #[inline]
     pub fn trim_spare_to_warm(&mut self) {
+        if let Some(h) = super::super::hooks::get() {
+            (h.trim_spare_to_warm)(self);
+        }
+    }
+
+    pub(crate) fn trim_spare_to_warm_impl(&mut self) {
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         let max_targets = if self.layers.spare_policy == SparePolicy::INTEGRATED_GPU {
             IGPU_WARM_SPARE_TARGETS
@@ -320,6 +333,147 @@ impl Renderer {
         }
         self.layers.sync_cpu_gauge();
         self.sync_staging_cpu_gauge();
+    }
+}
+
+impl Renderer {
+    pub(crate) fn invalidate_layer_format_layers_impl(&mut self) {
+        self.layers.plan.clear();
+        self.layers.inline_cutouts.clear();
+        self.layers.planner.dispositions.clear();
+        self.layers.targets.clear();
+        self.layers.retained.clear();
+        self.layers.tiled.clear();
+        self.layers.scroll_fade_blur.clear_all();
+        self.layers.drop_shadow.clear_all();
+        self.layers.blur_atlas.clear_all();
+        self.layers.spare.clear();
+        self.layers.slabs.clear();
+        self.layers.hazards.clear();
+        self.layers.top_scopes = Vec::new();
+        self.layers.plan_guard = None;
+        self.layers.pipelines.clear();
+        self.layers.blend_pipelines.clear();
+        self.layers.additive = None;
+        self.layers.blur = None;
+        self.layers.release_blur_pool();
+        self.layers.mask = None;
+        self.layers.cutout = None;
+        self.layers.motion_blur = None;
+        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn give_back_layers_pre_impl(
+        &mut self,
+        all: bool,
+        evict_active_caches: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) {
+        for t in self.layers.retained.drain(..) {
+            if let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
+        }
+        for rt in self.layers.tiled.retained.drain(..) {
+            resident.remove(&rt.key.node);
+        }
+        self.layers.trim_spare_impl(0);
+        if all {
+            if evict_active_caches {
+                for slot in self.layers.targets.drain(..) {
+                    if let Some((node, _)) = slot.and_then(|t| t.cache) {
+                        resident.remove(&node);
+                    }
+                }
+                for al in self.layers.tiled.active.drain(..) {
+                    resident.remove(&al.node);
+                }
+                self.layers.tiled.by_layer.clear();
+                self.layers.plan.clear();
+                self.layers.inline_cutouts.clear();
+                self.layers.planner.dispositions.clear();
+                self.layers.hazards.clear();
+                self.layers.top_scopes = Vec::new();
+                self.layers.plan_guard = None;
+                self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                for slot in &mut self.layers.targets {
+                    if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                        *slot = None;
+                    } else if let Some(t) = slot.as_mut() {
+                        if !t.cached_images.is_empty() {
+                            if let Some((node, _)) = t.cache.take() {
+                                resident.remove(&node);
+                            }
+                            *slot = None;
+                        } else {
+                            t.blur = None;
+                        }
+                    }
+                }
+                let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
+            }
+            self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
+            self.layers.blur_atlas.release_targets();
+            self.layers.release_blur_pool();
+        }
+    }
+
+    pub(crate) fn give_back_layers_post_impl(&mut self, all: bool) {
+        if !all {
+            self.layers.blur_atlas.scratch.clear_and_shrink();
+        }
+        self.trim_layer_slabs_impl();
+        self.drop_cached_hit_scratches();
+        if !self.layers.has_active_render_blur() {
+            self.layers.release_blur_pool();
+        }
+    }
+
+    pub(crate) fn trim_unused_layers_pre_impl(
+        &mut self,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) {
+        let stamp = self.layers.frame_stamp;
+        self.layers.retained.retain(|t| {
+            let keep = stamp.saturating_sub(t.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
+            if !keep && let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
+            keep
+        });
+        self.layers.tiled.retained.retain(|rt| {
+            let keep = stamp.saturating_sub(rt.target.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
+            if !keep {
+                resident.remove(&rt.key.node);
+            }
+            keep
+        });
+        for t in self.layers.retained.iter_mut().chain(&mut self.layers.spare) {
+            t.blur = None;
+            t.shader = None;
+        }
+        self.drop_cached_hit_scratches();
+        if !self.layers.blur_atlas.has_active() {
+            self.layers.blur_atlas.release_targets();
+        }
+        if !self.layers.has_active_render_blur() {
+            self.layers.release_blur_pool();
+        }
+    }
+
+    pub(crate) fn trim_unused_layers_post_impl(&mut self, bpp: u64, trimmed_unfocused: bool) {
+        if !trimmed_unfocused {
+            let stamp = self.layers.frame_stamp;
+            self.layers.trim_spare_aged(
+                stamp,
+                self.layers.spare_policy.trim_grace_frames,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
+        }
+        self.trim_layer_slabs_impl();
     }
 }
 

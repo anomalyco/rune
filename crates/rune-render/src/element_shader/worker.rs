@@ -56,7 +56,9 @@ pub type CompileStartHook = Arc<dyn Fn(ElementShaderPipelineKey, &AtomicBool) + 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct CompileWorker {
-    pub core: WorkerCore<CompileJob, wgpu::RenderPipeline>,
+    core: Option<Box<WorkerCore<CompileJob, wgpu::RenderPipeline>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pending_idle_timeout: Option<std::time::Duration>,
     pub prewarm_specs: Vec<ShaderSpec>,
     pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
     pub watched_hashes: Vec<u64>,
@@ -80,7 +82,11 @@ pub struct CompileWorker {
 
 impl Drop for CompileWorker {
     fn drop(&mut self) {
-        self.detach_shared_watchers();
+        if self.watched_device_cache.is_some() || self.watched_wake.is_some() {
+            if let Some(h) = super::hooks::get() {
+                (h.detach_shared_watchers)(self);
+            }
+        }
     }
 }
 
@@ -134,7 +140,20 @@ impl CompileWorker {
     }
 
     /// Detaches any watcher registration held by this worker on its shared per-device cache.
+    #[inline]
     pub fn detach_shared_watchers(&mut self) {
+        if self.watched_device_cache.is_none() && self.watched_wake.is_none() {
+            return;
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.detach_shared_watchers)(self);
+        } else {
+            self.watched_device_cache = None;
+            self.watched_wake = None;
+        }
+    }
+
+    pub(crate) fn detach_shared_watchers_impl(&mut self) {
         let cache = self.watched_device_cache.take().and_then(|w| w.upgrade());
         let wake = self.watched_wake.take().and_then(|w| w.upgrade());
         if let (Some(cache), Some(wake)) = (cache, wake) {
@@ -157,6 +176,16 @@ impl CompileWorker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl CompileWorker {
+    #[inline]
+    fn core_mut(&mut self) -> &mut WorkerCore<CompileJob, wgpu::RenderPipeline> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let timeout = self.pending_idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let timeout = DEFAULT_IDLE_TIMEOUT;
+        self.core
+            .get_or_insert_with(|| Box::new(WorkerCore::with_idle_timeout(timeout)))
+    }
+
     pub fn enqueue_demand(
         &mut self,
         key: ElementShaderPipelineKey,
@@ -196,7 +225,9 @@ impl CompileWorker {
         }
         self.watched_hashes.clear();
         self.watched_hashes.extend_from_slice(hashes);
-        self.core.detach_unwatched_prewarm_wakes(hashes);
+        if let Some(core) = &mut self.core {
+            core.detach_unwatched_prewarm_wakes(hashes);
+        }
     }
 
     #[inline]
@@ -209,7 +240,7 @@ impl CompileWorker {
         key: ElementShaderPipelineKey,
         wake: &Arc<rune_core::live::Wake>,
     ) -> bool {
-        self.core.attach_wake(key, wake)
+        self.core.as_ref().is_some_and(|core| core.attach_wake(key, wake))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -229,9 +260,10 @@ impl CompileWorker {
             spec: spec.clone(),
             device_cache,
         };
+        super::hooks::register_element_shader_render();
         #[cfg(any(test, feature = "test-hooks"))]
         let on_start = Arc::clone(&self.on_compile_start);
-        self.core.enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
+        self.core_mut().enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
             #[cfg(any(test, feature = "test-hooks"))]
             let hook = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
             #[cfg(any(test, feature = "test-hooks"))]
@@ -268,30 +300,48 @@ impl CompileWorker {
     }
 
     pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
-        self.core.wait_for(key)
+        self.core
+            .as_mut()
+            .map_or(WaitOutcome::NotTracked, |core| core.wait_for(key))
     }
 
     pub fn drain_completed(&mut self) -> Vec<CompletedJob<wgpu::RenderPipeline>> {
-        self.core.drain_completed()
+        self.core
+            .as_mut()
+            .map_or_else(Vec::new, |core| core.drain_completed())
     }
 
     /// Drops queued jobs and stale completed entries without blocking the UI thread (for example
     /// after `invalidate_layer_format` switches `layer_format()`), detaches shared watchers for
     /// the old format, and allows registered prewarm shaders to re-warm for the new format.
+    #[inline]
     pub fn cancel_pending(&mut self) {
-        self.detach_shared_watchers();
-        self.core.cancel_pending();
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
+        }
+    }
+
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
+        if let Some(core) = &mut self.core {
+            core.cancel_pending();
+        }
         self.prewarm_dispatched_format = None;
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
         let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
+        }
         if self.prewarm_specs == deduped {
             return;
         }
         self.prewarm_specs = deduped;
         self.prewarm_dispatched_format = None;
-        self.core.cancel_prewarm_only();
+        if let Some(core) = &mut self.core {
+            core.cancel_prewarm_only();
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -301,29 +351,44 @@ impl CompileWorker {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn wait_all(&mut self) {
-        self.core.wait_all();
+        if let Some(core) = &mut self.core {
+            core.wait_all();
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_live_thread(&self) -> bool {
-        self.core.has_live_thread()
+        self.core.as_ref().is_some_and(|core| core.has_live_thread())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_idle_timeout(&mut self, idle_timeout: std::time::Duration) {
-        self.core.idle_timeout = idle_timeout;
+        self.pending_idle_timeout = Some(idle_timeout);
+        if let Some(core) = &mut self.core {
+            core.idle_timeout = idle_timeout;
+        }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl CompileWorker {
+    #[inline]
     pub fn cancel_pending(&mut self) {
-        self.detach_shared_watchers();
+        if let Some(h) = super::hooks::get() {
+            (h.cancel_worker_pending)(self);
+        }
+    }
+
+    pub(crate) fn cancel_pending_impl(&mut self) {
+        self.detach_shared_watchers_impl();
         self.prewarm_dispatched_format = None;
     }
 
     pub fn set_prewarm_specs(&mut self, specs: impl IntoIterator<Item = ShaderSpec>) {
         let deduped = super::dedup_prewarm_specs(specs);
+        if !deduped.is_empty() {
+            super::hooks::register_element_shader_render();
+        }
         if self.prewarm_specs == deduped {
             return;
         }

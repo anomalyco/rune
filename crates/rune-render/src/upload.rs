@@ -728,44 +728,19 @@ impl Renderer {
         }
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
-            let has_layers = self.uploads.has_layers;
-            // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
-            // scope untouched under matching renderer state, keeps the last frame's layer plan.
-            let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
-                || (has_layers
-                    && if !write_out.layers_touched {
-                        self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
-                    } else {
-                        write_out.same_layer_structure
-                            && self.try_keep_inline_only_layers(
-                                instances,
-                                viewport,
-                                &staging,
-                                write_out.first_changed.unwrap_or(0),
-                            )
-                    });
-            if !layers_kept {
-                let scoped = has_layers && write_out.same_layer_structure;
-                self.prepare_layers_inner(
-                    device,
-                    queue,
-                    if has_layers { instances } else { &[] },
-                    viewport,
-                    scoped,
-                );
-            } else {
-                self.tick_retained_age_and_expire_spares(device);
-                if atlas_changed || self.layers.binding_generation() != bindings_before {
-                    self.refresh_layer_bindings(device);
-                }
-                #[cfg(feature = "media")]
-                if self.surfaces.is_some() {
-                    self.position_layer_surfaces(queue);
-                }
-                self.sync_kept_layer_reuse(&staging);
-            }
-            self.sync_resident_caches(&mut atlas.resident_caches);
-            self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+            self.prepare_frame_layers(
+                device,
+                queue,
+                instances,
+                viewport,
+                &staging,
+                atlas,
+                write_out.layers_touched,
+                write_out.same_layer_structure,
+                write_out.first_changed,
+                atlas_changed,
+                bindings_before,
+            );
             let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
             // Harvest any in-flight `BACKDROP_BLUR` worker (including its `BackdropBlit` publish)
             // before `prepare_backdrops` constructs `BackdropBlit` synchronously.
@@ -774,7 +749,7 @@ impl Renderer {
                 if let Some(warmed) = self.harvest_warmed_backdrop_blur()
                     && warmed.format == layer_fmt
                 {
-                    self.backdrop_blur = Some(backdrop_blur::BackdropBlur::from_warmed(device, warmed));
+                    self.backdrop_blur = backdrop_blur::hooks::from_warmed(device, warmed);
                 }
             }
             self.prepare_backdrops(device, viewport, cull_root_blurs);
