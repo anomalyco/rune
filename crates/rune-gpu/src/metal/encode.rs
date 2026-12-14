@@ -330,7 +330,7 @@ impl MetalEncoder {
     }
 
     #[inline]
-    fn rec(&self) -> &Arc<Mutex<Rec>> {
+    pub(super) fn rec(&self) -> &Arc<Mutex<Rec>> {
         self.rec.as_ref().expect("MetalEncoder not dropped")
     }
 
