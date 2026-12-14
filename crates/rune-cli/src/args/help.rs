@@ -46,6 +46,10 @@ const BUILTIN_SUMMARIES: &[(&str, &str)] = &[
         "android",
         "Build, sign, install, and launch Android APKs (Windows, macOS, Linux)",
     ),
+    (
+        "bundle",
+        "Build signed, installable desktop app packages (macOS, Windows, Linux)",
+    ),
     ("help", "Show help for a command"),
     ("version", "Show version and pinned Rune revision"),
 ];
@@ -64,6 +68,7 @@ pub fn is_builtin_topic(topic: &str) -> bool {
             | "replay"
             | "inspect"
             | "android"
+            | "bundle"
             | "help"
             | "version"
     )
@@ -226,6 +231,7 @@ Notes:
 ",
         Some("inspect") => crate::inspect::INSPECT_HELP,
         Some("android") => crate::android::ANDROID_HELP,
+        Some("bundle") => crate::bundle::BUNDLE_HELP,
         Some("pins") => "Keep a downstream app's Rune pin, [patch.crates-io] entries, and Cargo.lock in step.
 
 Usage:
@@ -288,6 +294,7 @@ Commands:
   replay       Validate a declared fixture replay plan and pinpoint semantic divergence
   inspect      Query, control, capture, or bridge MCP over a live --inspect-socket
   android      Build, sign, install, and launch Android APKs (Windows, macOS, Linux)
+  bundle       Build signed, installable desktop app packages (macOS, Windows, Linux)
   help [cmd]   Show help for a command
 
 Flags:

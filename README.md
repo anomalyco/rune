@@ -94,16 +94,17 @@ commit.
 
 ### CLI (`rune`)
 
-Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, and run the guarded hot-reload / watch-and-restart dev loop without Bash or Python:
+Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, run the guarded hot-reload / watch-and-restart dev loop, and build signed desktop packages without Bash or Python:
 
 ```sh
 cargo install --git https://github.com/anomalyco/rune --rev <dev rev> rune-cli
 rune new my-app
 cd my-app
 rune dev
+rune bundle
 ```
 
-See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.dev]` options.
+See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
 [Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
 

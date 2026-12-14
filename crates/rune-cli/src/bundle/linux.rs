@@ -1,0 +1,332 @@
+//! Linux FHS directory, `.tar.gz`, pure-Rust `.deb`, and AppImage packaging with injection-safe
+//! FreeDesktop `.desktop` generation and Debian policy version conversion.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::CliError;
+use crate::args::{error_fmt, usage_fmt};
+use crate::bundle::archive::{
+    ArchiveEntry, collect_dir_entries, copy_path_recursive, set_executable_permissions,
+    write_deb_archive, write_tar_gz,
+};
+use crate::bundle::config::{ResolvedBundleConfig, validate_single_line_text};
+use crate::bundle::pipeline::run_command_spec;
+use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
+
+const DEB_DESKTOP_HOOK: &str = "#!/bin/sh\nset -e\nif command -v update-desktop-database >/dev/null 2>&1; then\n  update-desktop-database -q /usr/share/applications || true\nfi\n";
+
+/// Output produced by [`package_linux`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxOutcome {
+    pub artifacts: Vec<(BundleFormat, PathBuf)>,
+}
+
+/// Converts SemVer `X.Y.Z-pre` into Debian policy version `X.Y.Z~pre` so prereleases sort before release.
+pub fn semver_to_debian_version(version: &str) -> Result<String, CliError> {
+    validate_single_line_text("version", version)?;
+    let no_build = version.split('+').next().unwrap_or(version).trim();
+    let converted = match no_build.split_once('-') {
+        Some((core, pre)) => format!("{core}~{}", pre.replace('-', ".")),
+        None => no_build.to_string(),
+    };
+    let bytes = converted.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_digit()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'+' | b'~' | b':' | b'-'))
+    {
+        return Err(usage_fmt(format_args!(
+            "invalid Debian version '{converted}' derived from '{version}'"
+        )));
+    }
+    Ok(converted)
+}
+
+/// Converts a crate/package name into a valid Debian policy package name (`[a-z0-9][a-z0-9+.-]+`).
+pub fn debian_package_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if trimmed.len() >= 2 {
+        trimmed.to_string()
+    } else if trimmed.is_empty() {
+        "rune-app".to_string()
+    } else {
+        format!("rune-{trimmed}")
+    }
+}
+
+fn validate_desktop_value(field: &str, value: &str) -> Result<(), CliError> {
+    validate_single_line_text(field, value)?;
+    if value.contains('\t') {
+        return Err(usage_fmt(format_args!(
+            "invalid desktop entry `{field}`: must not contain tabs"
+        )));
+    }
+    Ok(())
+}
+
+/// Renders an injection-safe FreeDesktop `<app_id>.desktop` file.
+pub fn render_desktop_entry(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
+    validate_desktop_value("Name", &cfg.name)?;
+    validate_desktop_value("Exec", &cfg.bin)?;
+    validate_desktop_value("StartupWMClass", &cfg.app_id)?;
+
+    let has_open_targets = !cfg.schemes.is_empty() || !cfg.file_types.is_empty();
+    let exec_line = if has_open_targets {
+        format!("{} %U", cfg.bin)
+    } else {
+        cfg.bin.clone()
+    };
+
+    let categories = match &cfg.category {
+        Some(cat) => {
+            validate_desktop_value("Categories", cat)?;
+            if cat.ends_with(';') {
+                cat.clone()
+            } else {
+                format!("{cat};")
+            }
+        }
+        None => "Utility;".to_string(),
+    };
+
+    let mut mimes = BTreeSet::new();
+    for ft in &cfg.file_types {
+        mimes.insert(ft.mime.clone());
+    }
+    for scheme in &cfg.schemes {
+        mimes.insert(format!("x-scheme-handler/{scheme}"));
+    }
+
+    let mut out = String::new();
+    out.push_str("[Desktop Entry]\n");
+    out.push_str("Type=Application\n");
+    writeln!(out, "Name={}", cfg.name).ok();
+    writeln!(out, "Exec={exec_line}").ok();
+    writeln!(out, "Icon={}", cfg.app_id).ok();
+    out.push_str("Terminal=false\n");
+    writeln!(out, "StartupWMClass={}", cfg.app_id).ok();
+    writeln!(out, "Categories={categories}").ok();
+    if !mimes.is_empty() {
+        out.push_str("MimeType=");
+        for mime in mimes {
+            validate_desktop_value("MimeType", &mime)?;
+            out.push_str(&mime);
+            out.push(';');
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Renders the Debian binary package `control` file.
+pub fn render_deb_control(
+    cfg: &ResolvedBundleConfig,
+    installed_size_kib: u64,
+) -> Result<String, CliError> {
+    let pkg = debian_package_name(&cfg.package);
+    let deb_ver = semver_to_debian_version(&cfg.version)?;
+    let maintainer = cfg
+        .copyright
+        .as_deref()
+        .unwrap_or("Rune Packager <packages@rune.invalid>");
+    validate_single_line_text("maintainer", maintainer)?;
+    validate_single_line_text("name", &cfg.name)?;
+
+    let mut out = String::new();
+    writeln!(out, "Package: {pkg}").ok();
+    writeln!(out, "Version: {deb_ver}").ok();
+    writeln!(out, "Section: utils").ok();
+    writeln!(out, "Priority: optional").ok();
+    writeln!(out, "Architecture: {}", cfg.arch.deb_arch()).ok();
+    writeln!(out, "Installed-Size: {}", installed_size_kib.max(1)).ok();
+    writeln!(out, "Maintainer: {maintainer}").ok();
+    writeln!(out, "Description: {}", cfg.name).ok();
+    Ok(out)
+}
+
+/// Returns the `postinst` / `postrm` shell script that refreshes desktop MIME/scheme caches.
+pub const fn render_deb_desktop_hook() -> &'static str {
+    DEB_DESKTOP_HOOK
+}
+
+/// Builds the `appimagetool` command spec for turning an AppDir into an `.AppImage`.
+pub fn build_appimagetool_command(appdir: &Path, output_appimage: &Path) -> CommandSpec {
+    CommandSpec::new(
+        "appimagetool",
+        vec![
+            appdir.to_string_lossy().into_owned(),
+            output_appimage.to_string_lossy().into_owned(),
+        ],
+    )
+}
+
+/// Returns the planned output path for a Linux bundle format.
+pub fn planned_output_path(cfg: &ResolvedBundleConfig, fmt: BundleFormat) -> PathBuf {
+    let stem = cfg.artifact_stem();
+    match fmt {
+        BundleFormat::LinuxDir => cfg.out_dir.join(format!("{stem}-linux-{}", cfg.arch)),
+        BundleFormat::TarGz => cfg.out_dir.join(format!("{stem}-linux-{}.tar.gz", cfg.arch)),
+        BundleFormat::Deb => {
+            let pkg = debian_package_name(&cfg.package);
+            let ver = semver_to_debian_version(&cfg.version).unwrap_or_else(|_| cfg.version.clone());
+            cfg.out_dir
+                .join(format!("{pkg}_{ver}_{}.deb", cfg.arch.deb_arch()))
+        }
+        BundleFormat::AppImage => cfg.out_dir.join(format!("{stem}-linux-{}.AppImage", cfg.arch)),
+        _ => cfg.out_dir.join(stem),
+    }
+}
+
+fn icon_fhs_rel_path(cfg: &ResolvedBundleConfig) -> Option<String> {
+    let ext = cfg
+        .icon
+        .as_deref()?
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".to_string());
+    if ext == "svg" {
+        Some(format!("usr/share/icons/hicolor/scalable/apps/{}.svg", cfg.app_id))
+    } else {
+        Some(format!("usr/share/icons/hicolor/256x256/apps/{}.{ext}", cfg.app_id))
+    }
+}
+
+/// Assembles `<out_dir>/<stem>-linux-<arch>/` with FHS layout (`usr/bin`, `.desktop`, icons, resources).
+pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<PathBuf, CliError> {
+    let dir = planned_output_path(cfg, BundleFormat::LinuxDir);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|err| error_fmt(format_args!("failed to clean {}: {err}", dir.display())))?;
+    }
+    let bin_dir = dir.join("usr").join("bin");
+    let apps_dir = dir.join("usr").join("share").join("applications");
+    fs::create_dir_all(&bin_dir)
+        .and_then(|_| fs::create_dir_all(&apps_dir))
+        .map_err(|err| error_fmt(format_args!("failed to create Linux FHS layout: {err}")))?;
+
+    let exe_dst = bin_dir.join(&cfg.bin);
+    fs::copy(binary, &exe_dst).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to copy binary {} -> {}: {err}",
+            binary.display(),
+            exe_dst.display()
+        ))
+    })?;
+    set_executable_permissions(&exe_dst)?;
+
+    let desktop = render_desktop_entry(cfg)?;
+    fs::write(apps_dir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
+        .map_err(|err| error_fmt(format_args!("failed to write .desktop file: {err}")))?;
+
+    if let (Some(icon), Some(rel)) = (&cfg.icon, icon_fhs_rel_path(cfg)) {
+        copy_path_recursive(icon, &dir.join(rel))?;
+    }
+    let res_root = dir.join("usr").join("share").join(debian_package_name(&cfg.package));
+    for res in &cfg.resources {
+        copy_path_recursive(&res.src, &res_root.join(&res.dst))?;
+    }
+    Ok(dir)
+}
+
+/// Packs an assembled Linux FHS directory into a deterministic `.tar.gz`.
+pub fn build_linux_tar_gz(cfg: &ResolvedBundleConfig, linux_dir: &Path) -> Result<PathBuf, CliError> {
+    let out_path = planned_output_path(cfg, BundleFormat::TarGz);
+    let prefix = format!("{}-linux-{}", cfg.artifact_stem(), cfg.arch);
+    let mut exec_paths = BTreeSet::new();
+    exec_paths.insert(format!("usr/bin/{}", cfg.bin));
+    let entries = collect_dir_entries(linux_dir, &prefix, &exec_paths)?;
+    let bytes = write_tar_gz(&entries)?;
+    fs::write(&out_path, bytes)
+        .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", out_path.display())))?;
+    Ok(out_path)
+}
+
+/// Packs an assembled Linux FHS directory into a deterministic pure-Rust `.deb`.
+pub fn build_linux_deb(cfg: &ResolvedBundleConfig, linux_dir: &Path) -> Result<PathBuf, CliError> {
+    let out_path = planned_output_path(cfg, BundleFormat::Deb);
+    let mut exec_paths = BTreeSet::new();
+    exec_paths.insert(format!("usr/bin/{}", cfg.bin));
+    let data_entries = collect_dir_entries(linux_dir, "", &exec_paths)?;
+    let total_bytes: u64 = data_entries.iter().map(|e| e.data.len() as u64).sum();
+    let installed_kib = total_bytes.div_ceil(1024).max(1);
+
+    let control = render_deb_control(cfg, installed_kib)?;
+    let mut control_entries = vec![ArchiveEntry::file("control", control.into_bytes())];
+    if !cfg.schemes.is_empty() || !cfg.file_types.is_empty() {
+        let hook = render_deb_desktop_hook().as_bytes().to_vec();
+        control_entries.push(ArchiveEntry::executable("postinst", hook.clone()));
+        control_entries.push(ArchiveEntry::executable("postrm", hook));
+    }
+
+    let deb_bytes = write_deb_archive(&control_entries, &data_entries)?;
+    fs::write(&out_path, deb_bytes)
+        .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", out_path.display())))?;
+    Ok(out_path)
+}
+
+/// Executes Linux packaging (`linux-dir`, `tar-gz`, pure-Rust `deb`, optional `appimage`).
+pub fn package_linux(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    host_os: BundleTargetOs,
+) -> Result<LinuxOutcome, CliError> {
+    let linux_dir = assemble_linux_dir(cfg, binary)?;
+    let mut artifacts = Vec::new();
+
+    if cfg.formats.contains(&BundleFormat::LinuxDir) {
+        artifacts.push((BundleFormat::LinuxDir, linux_dir.clone()));
+    }
+    if cfg.formats.contains(&BundleFormat::TarGz) {
+        artifacts.push((BundleFormat::TarGz, build_linux_tar_gz(cfg, &linux_dir)?));
+    }
+    if cfg.formats.contains(&BundleFormat::Deb) {
+        artifacts.push((BundleFormat::Deb, build_linux_deb(cfg, &linux_dir)?));
+    }
+    if cfg.formats.contains(&BundleFormat::AppImage) {
+        if host_os != BundleTargetOs::Linux {
+            return Err(CliError::new(
+                "building `.AppImage` packages requires a Linux host with `appimagetool`",
+            ));
+        }
+        let appdir = cfg.out_dir.join(format!("{}-linux-{}.AppDir", cfg.artifact_stem(), cfg.arch));
+        if appdir.exists() {
+            fs::remove_dir_all(&appdir).ok();
+        }
+        copy_path_recursive(&linux_dir, &appdir)?;
+        let desktop = render_desktop_entry(cfg)?;
+        fs::write(appdir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
+            .map_err(|err| error_fmt(format_args!("failed to write AppDir .desktop: {err}")))?;
+        let apprun = format!("#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/{}\" \"$@\"\n", cfg.bin);
+        let apprun_path = appdir.join("AppRun");
+        fs::write(&apprun_path, apprun.as_bytes())
+            .map_err(|err| error_fmt(format_args!("failed to write AppRun: {err}")))?;
+        set_executable_permissions(&apprun_path)?;
+        if let Some(icon) = &cfg.icon
+            && let Some(ext) = icon.extension().and_then(|s| s.to_str())
+        {
+            copy_path_recursive(icon, &appdir.join(format!("{}.{ext}", cfg.app_id)))?;
+        }
+        let appimage_path = planned_output_path(cfg, BundleFormat::AppImage);
+        run_command_spec(&build_appimagetool_command(&appdir, &appimage_path), "appimagetool")?;
+        fs::remove_dir_all(&appdir).ok();
+        artifacts.push((BundleFormat::AppImage, appimage_path));
+    }
+    if !cfg.formats.contains(&BundleFormat::LinuxDir) {
+        fs::remove_dir_all(&linux_dir).ok();
+    }
+
+    Ok(LinuxOutcome { artifacts })
+}
