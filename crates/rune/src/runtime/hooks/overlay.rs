@@ -147,10 +147,18 @@ pub(crate) fn overlay_registered() -> bool {
 #[inline]
 pub(crate) fn has_pending_overlays(shared: &SharedCore) -> bool {
     let Some(h) = OVERLAY_HOOK.get() else {
-        debug_assert!(
-            !shared.has_overlays(),
-            "pending overlays queued without OVERLAY_HOOK registered"
-        );
+        #[cfg(debug_assertions)]
+        if shared.has_overlays() {
+            // A background `AppHandle::overlay` may have registered the hook and pushed a builder
+            // concurrently after our first `get()` read; re-check before asserting.
+            if let Some(h) = OVERLAY_HOOK.get() {
+                return (h.has_pending_overlays)(shared);
+            }
+            debug_assert!(
+                false,
+                "pending overlays queued without OVERLAY_HOOK registered"
+            );
+        }
         return false;
     };
     (h.has_pending_overlays)(shared)
@@ -163,10 +171,16 @@ pub(crate) fn take_pending_overlays(
     defaults: &OverlayDefaults,
 ) -> Vec<Box<dyn PendingOverlay>> {
     let Some(h) = OVERLAY_HOOK.get() else {
-        debug_assert!(
-            !shared.has_overlays(),
-            "take_pending_overlays dispatched without OVERLAY_HOOK registered"
-        );
+        #[cfg(debug_assertions)]
+        if shared.has_overlays() {
+            if let Some(h) = OVERLAY_HOOK.get() {
+                return (h.take_pending_overlays)(shared, defaults);
+            }
+            debug_assert!(
+                false,
+                "take_pending_overlays dispatched without OVERLAY_HOOK registered"
+            );
+        }
         return Vec::new();
     };
     (h.take_pending_overlays)(shared, defaults)
@@ -186,10 +200,26 @@ pub(crate) fn connect_overlay_batch(
     event_loop: &ActiveEventLoop,
 ) {
     let Some(h) = OVERLAY_HOOK.get() else {
-        debug_assert!(
-            overlays.is_empty(),
-            "connect_overlay_batch dispatched with overlays without OVERLAY_HOOK registered"
-        );
+        #[cfg(debug_assertions)]
+        if !overlays.is_empty() {
+            if let Some(h) = OVERLAY_HOOK.get() {
+                (h.connect_overlay_batch)(
+                    overlays,
+                    hosts,
+                    free_overlay_slots,
+                    proxy,
+                    gpu,
+                    poll_session_lock,
+                    inspect_active,
+                    event_loop,
+                );
+                return;
+            }
+            debug_assert!(
+                false,
+                "connect_overlay_batch dispatched with overlays without OVERLAY_HOOK registered"
+            );
+        }
         return;
     };
     (h.connect_overlay_batch)(

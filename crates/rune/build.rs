@@ -1,5 +1,4 @@
-//! Emits build-time target cfgs (`desktop_embed`, `x11` / `wayland_only`), `RUNE_BUILD_REV`,
-//! and macOS release binary `__LINKEDIT` strip flags.
+//! Emits build-time target cfgs (`desktop_embed`, `x11` / `wayland_only`) and `RUNE_BUILD_REV`.
 //!
 //! Built-in WGSL shader minification, assembly, and DXBC/metallib hash verification live in
 //! `crates/rune-render/build.rs`; WGSL ABI constants live in `crates/rune-paint/build.rs`.
@@ -13,7 +12,6 @@ fn main() {
     rune_dylib_abi_fingerprint();
     x11_cfg();
     desktop_embed_cfg();
-    apple_linkedit_strip();
 }
 
 fn env(key: &str) -> OsString {
@@ -148,18 +146,5 @@ fn x11_cfg() {
         let x11 = std::env::var_os("CARGO_FEATURE_X11").is_some();
         let cfg = if x11 { "x11" } else { "wayland_only" };
         println!("cargo::rustc-cfg={cfg}");
-    }
-}
-
-/// Strips unused exported symbol tables and local symbols from macOS release binaries when
-/// `hot` is disabled, reclaiming Mach-O `__LINKEDIT` size while leaving debug, test, iOS,
-/// `cdylib`, and hot-reload builds untouched.
-fn apple_linkedit_strip() {
-    if env("CARGO_CFG_TARGET_OS") == "macos"
-        && env("PROFILE") == "release"
-        && std::env::var_os("CARGO_FEATURE_HOT").is_none()
-    {
-        println!("cargo::rustc-link-arg-bins=-Wl,-no_exported_symbols");
-        println!("cargo::rustc-link-arg-bins=-Wl,-x");
     }
 }

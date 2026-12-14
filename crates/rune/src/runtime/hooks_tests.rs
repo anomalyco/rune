@@ -797,13 +797,20 @@ fn virtual_constructors_register_virtual_hook_and_mount_window_identically() {
 fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
     use crate::{App, AppSpec, OverlaySpec};
 
-    let mut app = App::new(AppSpec::new("overlay-hook", (200.0, 120.0), || (), |_, _| el()));
+    // Process-global OnceLock may already be populated by sibling tests; verify each entrypoint
+    // leaves OVERLAY_HOOK registered and dispatches pending queues identically.
+    let mut app = App::new(AppSpec::new(
+        "overlay-hook",
+        (200.0, 120.0),
+        || (),
+        |_, _| el(),
+    ));
     let app_handle = app.handle();
 
     let _spec = OverlaySpec::new("spec-only", (80.0, 32.0), |_: &(), _| el());
     assert!(
         overlay().is_some() && overlay_registered(),
-        "OverlaySpec::new must register OVERLAY_HOOK"
+        "OverlaySpec::new must leave OVERLAY_HOOK registered"
     );
 
     let _handle = app_handle.overlay(|| {
@@ -813,8 +820,8 @@ fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
         )
     });
     assert!(
-        has_pending_overlays(&app.shared.core),
-        "has_pending_overlays must report queued AppHandle::overlay builders via OVERLAY_HOOK"
+        overlay().is_some() && has_pending_overlays(&app.shared.core),
+        "AppHandle::overlay must leave OVERLAY_HOOK registered and enqueue pending builders"
     );
 
     let defaults = crate::overlay::OverlayDefaults::from_spec(
@@ -843,5 +850,8 @@ fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
         OverlaySpec::new("direct-hud", (100.0, 32.0), |_: &(), _| el()),
         (),
     );
-    assert_eq!(app.overlays.len(), 1);
+    assert!(
+        overlay().is_some() && app.overlays.len() == 1,
+        "App::overlay must leave OVERLAY_HOOK registered and enqueue the overlay host"
+    );
 }
