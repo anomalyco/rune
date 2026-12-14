@@ -1,4 +1,4 @@
-use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
 use windows_sys::Win32::System::DataExchange::{
     GetClipboardOwner, GetClipboardSequenceNumber, GetOpenClipboardWindow,
@@ -11,29 +11,107 @@ use super::*;
 
 static WIN32_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
+fn is_restorable_hglobal_format(fmt: u32, has_unicode_text: bool, has_dibv5: bool) -> bool {
+    match fmt {
+        // Skip synthesized companion formats when the richer canonical format is also captured.
+        1 | 7 | 16 if has_unicode_text => false,
+        CF_DIB if has_dibv5 => false,
+        // Safe HGLOBAL-backed predefined Win32 formats (CF_TEXT, CF_SYLK..=CF_DIB,
+        // CF_PENDATA..=CF_UNICODETEXT, CF_HDROP, CF_LOCALE, CF_DIBV5).
+        1 | 4..=8 | 10..=13 | 15..=17 => true,
+        // Registered clipboard formats (CF_HTML, PNG, RTF, UniformResourceLocator*,
+        // ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory,
+        // custom MIME types).
+        0xC000..=0xFFFF => true,
+        // Skip non-HGLOBAL / GDI / owner-display / private handles (CF_BITMAP, CF_METAFILEPICT,
+        // CF_PALETTE, CF_ENHMETAFILE, CF_OWNERDISPLAY, CF_DSP*, CF_PRIVATE*, CF_GDIOBJ*).
+        _ => false,
+    }
+}
+
+fn snapshot_clipboard() -> Vec<(u32, Zeroizing<Vec<u8>>)> {
+    let Some(_guard) = OpenClipboard::acquire() else {
+        return Vec::new();
+    };
+    let mut formats = Vec::new();
+    let mut fmt = 0u32;
+    // SAFETY: `_guard` holds the clipboard open on this thread for enumeration.
+    unsafe {
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            formats.push(fmt);
+        }
+    }
+    let has_unicode_text = formats.contains(&CF_UNICODETEXT);
+    let has_dibv5 = formats.contains(&CF_DIBV5);
+    let mut saved = Vec::new();
+    for fmt in formats {
+        if !is_restorable_hglobal_format(fmt, has_unicode_text, has_dibv5) {
+            continue;
+        }
+        let max_bytes = if matches!(fmt, CF_DIB | CF_DIBV5) {
+            MAX_DIB_BYTES
+        } else {
+            MAX_FORMAT_BYTES
+        };
+        if let Some(bytes) = read_format_bytes(fmt, max_bytes) {
+            saved.push((fmt, Zeroizing::new(bytes)));
+        }
+    }
+    saved
+}
+
 struct ClipboardRestore {
     _lock: MutexGuard<'static, ()>,
-    previous_text: Option<Zeroizing<String>>,
+    previous_formats: Vec<(u32, Zeroizing<Vec<u8>>)>,
 }
 
 impl ClipboardRestore {
     fn lock() -> Self {
         let lock = rune_core::sync::lock_unpoisoned(&WIN32_CLIPBOARD_LOCK);
-        let previous_text = read_text();
+        let previous_formats = snapshot_clipboard();
         Self {
             _lock: lock,
-            previous_text,
+            previous_formats,
         }
     }
 }
 
 impl Drop for ClipboardRestore {
     fn drop(&mut self) {
-        if let Some(prev) = &self.previous_text {
-            write_text(prev.as_str(), false).ok();
-        } else {
+        if self.previous_formats.is_empty() {
             clear().ok();
+            return;
         }
+        let mut handles = Handles::new();
+        for (fmt, bytes) in &self.previous_formats {
+            if handles.push(*fmt, bytes.as_slice()).is_err() {
+                clear().ok();
+                return;
+            }
+        }
+        commit_handles(handles, false, "restore clipboard failed").ok();
+    }
+}
+
+#[derive(Default)]
+struct ParkedWorkerState {
+    written: bool,
+    exited: bool,
+    release: bool,
+}
+
+struct NotifyOnDrop(Arc<(Mutex<ParkedWorkerState>, Condvar)>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut st = rune_core::sync::lock_unpoisoned(lock);
+        st.exited = true;
+        cv.notify_all();
     }
 }
 
@@ -167,29 +245,75 @@ fn contended_acquire_destroys_temp_hwnd_and_parked_writer_never_deadlocks_overwr
         assert_eq!(IsWindow(holder_hwnd), 0);
     }
 
-    let written = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let written_worker = Arc::clone(&written);
-    let release_worker = Arc::clone(&release);
+    const BOUND: Duration = Duration::from_secs(2);
+    let sync = Arc::new((Mutex::new(ParkedWorkerState::default()), Condvar::new()));
+    let worker_sync = Arc::clone(&sync);
 
     let parked_worker = std::thread::spawn(move || {
-        write_text("from-parked-worker", false)
-            .expect("write_text on non-pumping worker thread should succeed");
-        written_worker.wait();
+        let _notify = NotifyOnDrop(Arc::clone(&worker_sync));
+        let write_res = write_text("from-parked-worker", false);
+        let (lock, cv) = &*worker_sync;
+        let mut st = rune_core::sync::lock_unpoisoned(lock);
+        st.written = true;
+        cv.notify_all();
         // Stay parked without a Win32 message loop while another thread overwrites and clears.
-        release_worker.wait();
+        let (st, _) = cv
+            .wait_timeout_while(st, BOUND, |s| !s.release)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(st);
+        write_res
     });
 
-    written.wait();
-    let seen_worker = read_text();
-    let overwrite_res = write_text("overwritten-without-deadlock", false);
-    let seen_overwritten = read_text();
-    let clear_res = clear();
-    let seen_after_clear = read_text();
+    let written = {
+        let (lock, cv) = &*sync;
+        let st = rune_core::sync::lock_unpoisoned(lock);
+        let (st, _) = cv
+            .wait_timeout_while(st, BOUND, |s| !s.written && !s.exited)
+            .unwrap_or_else(|e| e.into_inner());
+        st.written
+    };
+    if !written {
+        let (lock, cv) = &*sync;
+        rune_core::sync::lock_unpoisoned(lock).release = true;
+        cv.notify_all();
+        panic!("parked worker thread failed or timed out before writing clipboard");
+    }
 
-    release.wait();
-    parked_worker.join().expect("parked worker thread should exit cleanly");
+    let (tx, rx) = mpsc::channel();
+    let overwriter = std::thread::spawn(move || {
+        let seen_worker = read_text();
+        let overwrite_res = write_text("overwritten-without-deadlock", false);
+        let seen_overwritten = read_text();
+        let clear_res = clear();
+        let seen_after_clear = read_text();
+        tx.send((
+            seen_worker,
+            overwrite_res,
+            seen_overwritten,
+            clear_res,
+            seen_after_clear,
+        ))
+        .ok();
+    });
 
+    let outcome = rx.recv_timeout(BOUND);
+    {
+        let (lock, cv) = &*sync;
+        rune_core::sync::lock_unpoisoned(lock).release = true;
+        cv.notify_all();
+    }
+
+    let (seen_worker, overwrite_res, seen_overwritten, clear_res, seen_after_clear) = outcome
+        .expect(
+            "overwriting/clearing clipboard while previous writer is parked timed out \
+             (possible WM_DESTROYCLIPBOARD deadlock)",
+        );
+    overwriter.join().expect("overwriter thread should exit cleanly");
+    let worker_write_res = parked_worker
+        .join()
+        .expect("parked worker thread should exit cleanly");
+
+    assert_eq!(worker_write_res, Ok(()));
     assert_eq!(seen_worker.as_deref().map(String::as_str), Some("from-parked-worker"));
     assert_eq!(overwrite_res, Ok(()));
     assert_eq!(
@@ -265,10 +389,20 @@ fn win32_round_trips_text_secret_html_image_files_offer_and_clear() {
             }
             ImageRead::None => panic!("read_image must read back written PNG/DIBV5 image"),
         }
-        let dib = {
-            let _guard = OpenClipboard::acquire().expect("acquire for CF_DIBV5 check");
-            read_format_bytes(CF_DIBV5, MAX_DIB_BYTES).expect("CF_DIBV5 must be present")
+        let png_fmt = register_format(WIN_FORMAT_PNG);
+        assert_ne!(png_fmt, 0, "RegisterClipboardFormatW(PNG) must succeed");
+        let (png_raw, dib) = {
+            let _guard = OpenClipboard::acquire().expect("acquire for PNG/CF_DIBV5 check");
+            let png_raw = read_format_bytes(png_fmt, MAX_IMAGE_BYTES)
+                .expect("registered PNG format must be present on clipboard");
+            let dib = read_format_bytes(CF_DIBV5, MAX_DIB_BYTES)
+                .expect("CF_DIBV5 must be present on clipboard");
+            (png_raw, dib)
         };
+        assert!(
+            png_raw.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "registered PNG clipboard payload must start with PNG magic signature"
+        );
         let (w, h, dib_rgba) = unpack_dib(&dib).expect("CF_DIBV5 must unpack cleanly");
         assert_eq!((w, h), (2, 2));
         assert_eq!(dib_rgba.as_slice(), rgba.as_slice());
