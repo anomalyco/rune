@@ -1,0 +1,1 @@
+- iOS accessibility: mapped text-input roles to `IosTraits::TEXT_ENTRY` / `SECURE_TEXT_FIELD` and exposed `RuneTextAccessibilityElement` (`UIKeyInput` / `UITextInputTraits` + live responder forwarding) so VoiceOver announces text fields, secure text fields, and editing state (#7125).
