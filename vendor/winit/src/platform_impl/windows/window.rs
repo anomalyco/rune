@@ -24,14 +24,15 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Ole::{OleInitialize, RegisterDragDrop};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, MapVirtualKeyW, ReleaseCapture, SendInput, ToUnicode, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
-    VIRTUAL_KEY, VK_LMENU, VK_MENU, VK_SPACE,
+    EnableWindow, GetActiveWindow, MapVirtualKeyW, ReleaseCapture, ToUnicode, MAPVK_VK_TO_VSC,
+    VIRTUAL_KEY, VK_SPACE,
 };
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect, GetCursorPos,
+    AllowSetForegroundWindow, CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect,
+    GetCursorPos,
     GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW,
     RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
@@ -1574,43 +1575,9 @@ pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
 }
 
 unsafe fn force_window_active(handle: HWND) {
-    // In some situation, calling SetForegroundWindow could not bring up the window,
-    // This is a little hack which can "steal" the foreground window permission
-    // We only call this function in the window creation, so it should be fine.
-    // See : https://stackoverflow.com/questions/10740346/setforegroundwindow-only-working-while-visual-studio-is-open
-    let alt_sc = unsafe { MapVirtualKeyW(VK_MENU as u32, MAPVK_VK_TO_VSC) };
-
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LMENU,
-                    wScan: alt_sc as u16,
-                    dwFlags: KEYEVENTF_EXTENDEDKEY,
-                    dwExtraInfo: 0,
-                    time: 0,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_LMENU,
-                    wScan: alt_sc as u16,
-                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                    dwExtraInfo: 0,
-                    time: 0,
-                },
-            },
-        },
-    ];
-
-    // Simulate a key press and release
-    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), mem::size_of::<INPUT>() as i32) };
-
-    unsafe { SetForegroundWindow(handle) };
+    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 {
+        unsafe { SetForegroundWindow(handle) };
+    }
 }
 
 fn pack_points(points: POINTS) -> LPARAM {
@@ -1637,5 +1604,12 @@ mod drag_lparam_tests {
             assert_eq!(lparam as i16, x, "low 16 bits must encode signed x for ({x}, {y})");
             assert_eq!((lparam >> 16) as i16, y, "high 16 bits must encode signed y for ({x}, {y})");
         }
+    }
+
+    #[test]
+    fn force_window_active_handles_null_hwnd_without_synthetic_input() {
+        // Verifies the AllowSetForegroundWindow + SetForegroundWindow path links and executes
+        // cleanly without injecting synthetic Alt key events via SendInput.
+        unsafe { force_window_active(ptr::null_mut()) };
     }
 }

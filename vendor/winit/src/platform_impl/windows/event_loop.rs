@@ -23,7 +23,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
+    SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -47,12 +48,13 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    GetMenu, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
     PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
+    SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
@@ -2303,7 +2305,8 @@ unsafe fn public_window_callback_inner(
                 }
 
                 let allow_resize = window_state.fullscreen.is_none()
-                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED);
+                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED)
+                    && unsafe { IsZoomed(window) } == 0;
 
                 (allow_resize, window_state.window_flags)
             };
@@ -2360,21 +2363,46 @@ unsafe fn public_window_callback_inner(
             drop(new_inner_size);
 
             let dragging_window: bool;
+            let still_maximized: bool;
 
             {
                 let window_state = userdata.window_state_lock();
                 dragging_window =
                     window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
+                let is_maximized = window_state.window_flags().contains(WindowFlags::MAXIMIZED)
+                    || unsafe { IsZoomed(window) } != 0;
                 // Unset maximized if we're changing the window's size.
                 if new_physical_inner_size != old_physical_inner_size {
                     WindowState::set_window_flags(window_state, window, |f| {
                         f.set(WindowFlags::MAXIMIZED, false)
                     });
+                    still_maximized = false;
+                } else {
+                    still_maximized = is_maximized;
                 }
             }
 
-            let new_outer_rect: RECT;
-            {
+            let (new_outer_rect, swp_flags) = if still_maximized {
+                let mut target_monitor =
+                    unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST) };
+                if target_monitor.is_null() {
+                    target_monitor =
+                        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+                }
+                let mut monitor_info = MONITORINFO {
+                    cbSize: mem::size_of::<MONITORINFO>() as _,
+                    ..unsafe { mem::zeroed() }
+                };
+                let rect = if !target_monitor.is_null()
+                    && unsafe { GetMonitorInfoW(target_monitor, &mut monitor_info) } != 0
+                {
+                    let (fx, fy) = util::maximized_frame_overhang(new_dpi_x);
+                    util::maximized_outer_rect(monitor_info.rcWork, fx, fy)
+                } else {
+                    suggested_rect
+                };
+                (rect, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            } else {
                 let suggested_ul =
                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
 
@@ -2417,7 +2445,7 @@ unsafe fn public_window_callback_inner(
                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                let rect = if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2471,7 +2499,8 @@ unsafe fn public_window_callback_inner(
 
                     conservative_rect
                 };
-            }
+                (rect, SWP_NOZORDER | SWP_NOACTIVATE)
+            };
 
             unsafe {
                 SetWindowPos(
@@ -2481,7 +2510,7 @@ unsafe fn public_window_callback_inner(
                     new_outer_rect.top,
                     new_outer_rect.right - new_outer_rect.left,
                     new_outer_rect.bottom - new_outer_rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    swp_flags,
                 )
             };
 

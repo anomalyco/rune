@@ -120,6 +120,9 @@ pub(crate) struct State {
     /// This field tracks the current fullscreen state of the window
     /// (as seen by `WindowDelegate`).
     fullscreen: RefCell<Option<Fullscreen>>,
+    /// Fullscreen request deferred while the window is hidden (`!isVisible()`),
+    /// flushed right before the window is ordered front.
+    pending_fullscreen: RefCell<Option<Fullscreen>>,
     // If it is attempted to toggle fullscreen when in_fullscreen_transition is true,
     // Set target_fullscreen and do after fullscreen transition is end.
     target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
@@ -159,6 +162,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillClose:");
+            self.ivars().pending_fullscreen.replace(None);
             self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
@@ -779,6 +783,7 @@ impl WindowDelegate {
             save_presentation_opts: Cell::new(None),
             initial_fullscreen: Cell::new(attrs.fullscreen.is_some()),
             fullscreen: RefCell::new(None),
+            pending_fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
             fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
@@ -840,7 +845,7 @@ impl WindowDelegate {
         }
 
         // Set fullscreen mode after we setup everything
-        delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
+        delegate.set_fullscreen_inner(attrs.fullscreen.map(Into::into), attrs.visible);
 
         // Setting the window as key has to happen *after* we set the fullscreen
         // state, since otherwise we'll briefly see the window at normal size
@@ -994,6 +999,9 @@ impl WindowDelegate {
     pub fn cancel_pending_hide(&self) {
         let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
         self.apply_fullscreen_hide_action(action);
+        if let Some(fullscreen) = self.ivars().pending_fullscreen.take() {
+            self.set_fullscreen_inner(Some(fullscreen), true);
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -1072,6 +1080,37 @@ impl WindowDelegate {
         None
     }
 
+    fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize) {
+        let window = self.window();
+        if window.isMiniaturized()
+            || window.isZoomed()
+            || self.ivars().maximized.get()
+            || window.styleMask().contains(NSWindowStyleMask::FullScreen)
+            || self.ivars().fullscreen.borrow().is_some()
+            || self.ivars().pending_fullscreen.borrow().is_some()
+            || self.ivars().initial_fullscreen.get()
+            || self.ivars().in_fullscreen_transition.get()
+            || self.ivars().is_simple_fullscreen.get()
+        {
+            return;
+        }
+
+        let frame = window.frame();
+        let content_size = window.contentRectForFrameRect(frame).size;
+        let clamped_content = clamp(content_size);
+        if clamped_content == content_size {
+            return;
+        }
+        let clamped_outer = window
+            .frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), clamped_content))
+            .size;
+        if let Some(new_frame) =
+            clamped_frame_preserving_top_left(frame, content_size, clamped_content, clamped_outer)
+        {
+            window.setFrame_display(new_frame, window.isVisible());
+        }
+    }
+
     pub fn set_min_inner_size(&self, dimensions: Option<Size>) {
         let dimensions =
             dimensions.unwrap_or(Size::Logical(LogicalSize { width: 0.0, height: 0.0 }));
@@ -1081,14 +1120,15 @@ impl WindowDelegate {
         self.window().setContentMinSize(min_size);
 
         // If necessary, resize the window to match constraint
-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-        if current_size.width < min_size.width {
-            current_size.width = min_size.width;
-        }
-        if current_size.height < min_size.height {
-            current_size.height = min_size.height;
-        }
-        self.window().setContentSize(current_size);
+        self.clamp_inner_size_if_restored(|mut current_size| {
+            if current_size.width < min_size.width {
+                current_size.width = min_size.width;
+            }
+            if current_size.height < min_size.height {
+                current_size.height = min_size.height;
+            }
+            current_size
+        });
     }
 
     pub fn set_max_inner_size(&self, dimensions: Option<Size>) {
@@ -1103,14 +1143,15 @@ impl WindowDelegate {
         self.window().setContentMaxSize(max_size);
 
         // If necessary, resize the window to match constraint
-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-        if max_size.width < current_size.width {
-            current_size.width = max_size.width;
-        }
-        if max_size.height < current_size.height {
-            current_size.height = max_size.height;
-        }
-        self.window().setContentSize(current_size);
+        self.clamp_inner_size_if_restored(|mut current_size| {
+            if max_size.width < current_size.width {
+                current_size.width = max_size.width;
+            }
+            if max_size.height < current_size.height {
+                current_size.height = max_size.height;
+            }
+            current_size
+        });
     }
 
     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
@@ -1378,6 +1419,23 @@ impl WindowDelegate {
             return;
         };
 
+        let deferred = self.ivars().fullscreen.borrow().is_some()
+            || self.ivars().pending_fullscreen.borrow().is_some();
+        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
+        let non_resizable_target = if !deferred && !resizable {
+            if maximized {
+                let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm))
+                else {
+                    return;
+                };
+                Some(screen.visibleFrame())
+            } else {
+                Some(self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME))
+            }
+        } else {
+            None
+        };
+
         // Save the standard frame sized if it is not zoomed
         if !is_zoomed {
             self.ivars().standard_frame.set(Some(self.window().frame()));
@@ -1385,29 +1443,27 @@ impl WindowDelegate {
 
         self.ivars().maximized.set(maximized);
 
-        if self.ivars().fullscreen.borrow().is_some() {
+        if deferred {
             // Handle it in window_did_exit_fullscreen
             return;
         }
 
-        if self.window().styleMask().contains(NSWindowStyleMask::Resizable) {
+        if resizable {
             // Just use the native zoom if resizable
             self.window().zoom(None);
-        } else {
+        } else if let Some(new_rect) = non_resizable_target {
             // if it's not resizable, we set the frame directly
-            let new_rect = if maximized {
-                let screen = NSScreen::mainScreen(mtm).expect("no screen found");
-                screen.visibleFrame()
-            } else {
-                self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
-            };
             self.window().setFrame_display(new_rect, false);
         }
     }
 
     #[inline]
     pub(crate) fn fullscreen(&self) -> Option<Fullscreen> {
-        self.ivars().fullscreen.borrow().clone()
+        self.ivars()
+            .fullscreen
+            .borrow()
+            .clone()
+            .or_else(|| self.ivars().pending_fullscreen.borrow().clone())
     }
 
     #[inline]
@@ -1417,6 +1473,10 @@ impl WindowDelegate {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+        self.set_fullscreen_inner(fullscreen, false);
+    }
+
+    fn set_fullscreen_inner(&self, fullscreen: Option<Fullscreen>, allow_while_hidden: bool) {
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
 
@@ -1429,6 +1489,17 @@ impl WindowDelegate {
             self.ivars().target_fullscreen.replace(Some(fullscreen));
             return;
         }
+        if !allow_while_hidden
+            && !self.window().isVisible()
+            && self.ivars().fullscreen.borrow().is_none()
+        {
+            if fullscreen.is_none() {
+                self.ivars().initial_fullscreen.set(false);
+            }
+            self.ivars().pending_fullscreen.replace(fullscreen);
+            return;
+        }
+        self.ivars().pending_fullscreen.replace(None);
         let old_fullscreen = self.ivars().fullscreen.borrow().clone();
         if fullscreen == old_fullscreen {
             return;
@@ -1438,7 +1509,7 @@ impl WindowDelegate {
         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
         // does not take a screen parameter, but uses the current screen)
         if let Some(ref fullscreen) = fullscreen {
-            let new_screen = match fullscreen {
+            let monitor = match fullscreen {
                 Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
                 Fullscreen::Borderless(None) => {
                     if let Some(monitor) = self.current_monitor_inner() {
@@ -1448,12 +1519,12 @@ impl WindowDelegate {
                     }
                 },
                 Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
-            }
-            .ns_screen(mtm)
-            .unwrap();
+            };
+            let Some(new_screen) = monitor.ns_screen(mtm) else {
+                return;
+            };
 
-            let old_screen = self.window().screen().unwrap();
-            if old_screen != new_screen {
+            if self.window().screen().as_deref() != Some(&*new_screen) {
                 self.window().setFrameOrigin(new_screen.frame().origin);
             }
         }
@@ -1739,8 +1810,7 @@ impl WindowDelegate {
 
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let monitor = monitor::primary_monitor();
-        Some(monitor)
+        monitor::primary_monitor()
     }
 
     #[cfg(feature = "rwh_04")]
@@ -1864,6 +1934,10 @@ impl WindowExtMacOS for WindowDelegate {
         }
 
         if fullscreen {
+            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+                return false;
+            };
+
             // Remember the original window's settings
             // Exclude title bar
             self.ivars()
@@ -1889,7 +1963,6 @@ impl WindowExtMacOS for WindowDelegate {
             self.toggle_style_mask(NSWindowStyleMask::Titled, false);
 
             // Set the window frame to the screen frame size
-            let screen = self.window().screen().expect("expected screen to be available");
             self.window().setFrame_display(screen.frame(), true);
 
             // Fullscreen windows can't be resized, minimized, or moved
@@ -1994,6 +2067,22 @@ impl WindowExtMacOS for WindowDelegate {
 const DEFAULT_STANDARD_FRAME: NSRect =
     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
 
+fn clamped_frame_preserving_top_left(
+    frame: NSRect,
+    content_size: NSSize,
+    clamped_content: NSSize,
+    clamped_outer_size: NSSize,
+) -> Option<NSRect> {
+    if clamped_content == content_size {
+        return None;
+    }
+    let top = frame.origin.y + frame.size.height;
+    Some(NSRect::new(
+        NSPoint::new(frame.origin.x, top - clamped_outer_size.height),
+        clamped_outer_size,
+    ))
+}
+
 fn dark_appearance_name() -> &'static NSString {
     // Don't use the static `NSAppearanceNameDarkAqua` to allow linking on macOS < 10.14
     ns_string!("NSAppearanceNameDarkAqua")
@@ -2028,5 +2117,51 @@ fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
         warn!(?theme, "could not find appearance for theme");
         // Assume system appearance in this case
         None
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn clamped_frame_returns_none_when_content_already_within_constraints() {
+        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
+        let content = NSSize::new(800.0, 600.0);
+        assert_eq!(
+            clamped_frame_preserving_top_left(frame, content, content, frame.size),
+            None
+        );
+    }
+
+    #[test]
+    fn clamped_frame_preserves_top_left_when_growing_or_shrinking_height() {
+        // Titlebar height = 28 pt, top edge = 200 + 628 = 828 pt.
+        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
+        let content = NSSize::new(800.0, 600.0);
+
+        let grown = clamped_frame_preserving_top_left(
+            frame,
+            content,
+            NSSize::new(900.0, 700.0),
+            NSSize::new(900.0, 728.0),
+        )
+        .expect("growth must return updated frame");
+        assert_eq!(grown.origin.x, 120.0);
+        assert_eq!(grown.origin.y + grown.size.height, 828.0);
+        assert_eq!(grown.origin.y, 100.0);
+        assert_eq!(grown.size, NSSize::new(900.0, 728.0));
+
+        let shrunk = clamped_frame_preserving_top_left(
+            frame,
+            content,
+            NSSize::new(640.0, 480.0),
+            NSSize::new(640.0, 508.0),
+        )
+        .expect("shrink must return updated frame");
+        assert_eq!(shrunk.origin.x, 120.0);
+        assert_eq!(shrunk.origin.y + shrunk.size.height, 828.0);
+        assert_eq!(shrunk.origin.y, 320.0);
+        assert_eq!(shrunk.size, NSSize::new(640.0, 508.0));
     }
 }
