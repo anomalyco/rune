@@ -592,6 +592,7 @@ fn recover_wake_shared_gpu_with_sibling_terminal_latch_and_independent_unregiste
     assert_eq!(gpu.recover_wake_count(), 3);
 
     // An uncaptured validation error trips only the Terminal latch; Recover windows stay asleep.
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _err = trigger_validation_error(&gpu.device);
     let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
     assert!(latch.is_failed());
@@ -637,6 +638,7 @@ fn recover_wake_fires_once_across_mark_lost_notify_removed_and_destroy() {
 
 #[test]
 fn print_once_emits_uncaptured_error_diagnostics_mutes_at_cap_and_catches_hook_panic() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let panic_tap = crate::tap_diagnostics(move |_| {
         if std::thread::current().id() == tid {
@@ -682,6 +684,7 @@ fn print_once_emits_uncaptured_error_diagnostics_mutes_at_cap_and_catches_hook_p
 
 #[test]
 fn report_device_lost_skips_intentional_clean_drop_and_emits_unintentional_loss() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
@@ -708,6 +711,7 @@ fn report_device_lost_skips_intentional_clean_drop_and_emits_unintentional_loss(
 
 #[test]
 fn device_destroy_callback_emits_diagnostic_and_survives_panicking_hook() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Gpu::test_adapter_available() {
         return;
     }

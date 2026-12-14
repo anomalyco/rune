@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 #[test]
 fn print_once_delivers_to_taps_installed_after_prior_errors_and_stderr_mute() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let printed = std::sync::Mutex::new(super::Printed::default());
 
@@ -49,6 +50,7 @@ fn print_once_delivers_to_taps_installed_after_prior_errors_and_stderr_mute() {
 
 #[test]
 fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tid = std::thread::current().id();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);

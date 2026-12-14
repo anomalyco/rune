@@ -191,6 +191,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
     };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
 
     // 1. Fresh renderer baseline: glyph atlas page 0, 1x1 image stand-in, instance + uniform buffers.
     let initial = renderer.gpu_resource_usage_for(11);
@@ -226,7 +227,8 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
             .child(text("GPU resource kind breakdown 0123456789"));
         if s.show_cached {
             root = root.child(
-                el().size(120.0, 80.0)
+                el().absolute(0.0, 24.0)
+                    .size(120.0, 80.0)
                     .fill(Color { r: 0.8, g: 0.2, b: 0.2, a: 1.0 })
                     .opacity(0.95)
                     .key("cached-box")
@@ -236,7 +238,8 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         }
         if s.show_transient {
             root = root.child(
-                el().size(80.0, 80.0)
+                el().absolute(0.0, 108.0)
+                    .size(80.0, 80.0)
                     .fill(Color { r: 0.2, g: 0.8, b: 0.3, a: 1.0 })
                     .opacity(0.5)
                     .blur(4.0)
@@ -245,7 +248,8 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         }
         if s.show_blur {
             root = root.child(
-                el().size(100.0, 60.0)
+                el().absolute(90.0, 108.0)
+                    .size(100.0, 60.0)
                     .fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.2 })
                     .backdrop_blur(12.0),
             );

@@ -126,7 +126,11 @@ impl SurfaceImporter {
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         #[allow(irrefutable_let_patterns)]
         let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            if byte_rings.contains(key) {
+                byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                staging_lost == 0
+            }
         } else {
             true
         };
@@ -272,7 +276,11 @@ impl SurfaceImporter {
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         #[allow(irrefutable_let_patterns)]
         let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            if byte_rings.contains(key) {
+                byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                staging_lost == 0
+            }
         } else {
             true
         };
