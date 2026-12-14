@@ -1,0 +1,1 @@
+- Seed `Lazy::cost_stats` after initial layout, blank-touching splices, and unseeded fills while preserving `Keyed` top-two width tracking so background paragraph fills stay O(1) in documents with blank separators or trailing newlines.
