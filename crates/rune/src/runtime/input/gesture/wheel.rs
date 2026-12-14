@@ -125,7 +125,9 @@ impl RuntimeCore {
         let now = self.now_clock();
         let pending = self.wheel_pending();
         let (dx, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
-        if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) {
+        // Continuous trackpad wobble (`!ev.notch`) on the perpendicular axis must not reset
+        // `WheelLock` mid-gesture; only a discrete perpendicular notch (`ev.notch`) flips axes.
+        if self.scroll.web_wheel_delta(now, dx, dy, ev.mods, pending, ev.notch) {
             self.trackpad_lost();
         }
         let mut gesture = self.scroll.wheel_gesture();
@@ -133,6 +135,18 @@ impl RuntimeCore {
 
         match self.scroll.web_wheel_claim_of(gesture) {
             Some(WebWheelClaim::Claimed) => {
+                let locked_axis_wobble = !phased
+                    && !ev.notch
+                    && self
+                        .scroll
+                        .wheel_owner()
+                        .horizontal()
+                        .is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
+                if locked_axis_wobble {
+                    let _ = self.scroll.wheel_notched(now, false);
+                    self.finish_web_wheel_phase(ev, true);
+                    return (false, true);
+                }
                 self.dispatch_claimed_web_wheel(gesture, ev, now, phased);
                 return (true, true);
             }

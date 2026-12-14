@@ -178,9 +178,9 @@ function browserShortcut(event, inField = false) {
     // synchronous `copy` event for read-only `El::selectable` selections. Inside a focused text
     // field, plain Cmd/Ctrl+C is a text-editing command handled by Rune.
     if (k === 'c') return !inField;
-    if (['r', 'l', 'f', 'g', '=', '+', '-', '0', 'p', 's', 'd', 'o', 'j'].includes(k)) return true;
+    if (['r', 'l', 'f', 'g', '=', '+', '-', '0', 'p', 's', 'd', 'o', 'j', 'h'].includes(k)) return true;
     if (mac) {
-        if (['[', ']', 'y', 'h', ',', 'm', 'q'].includes(k)) return true;
+        if (['[', ']', 'y', ',', 'm', 'q'].includes(k)) return true;
         if (!inField && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return true;
         return false;
     }
@@ -2007,6 +2007,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // deltas to Rune before checking wheelUsed / preventDefault.
     const forwardPageWheel = event => {
         if (event.deltaMode !== 2) return;
+        h.wheelUsed = null;
         send({
             kind: 'wheel_page',
             dx: -event.deltaX,
@@ -2024,6 +2025,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // `stopImmediatePropagation()` before winit saw the event).
     listen(canvas, 'wheel', event => {
         if (h.syntheticGestureWheel) return;
+        h.wheelUsed = null;
         const source = h.forwardedWheelSource;
         h.forwardedWheelSource = null;
         // Suppress Safari's concurrent Ctrl+wheel directly at DOM capture while trackpad

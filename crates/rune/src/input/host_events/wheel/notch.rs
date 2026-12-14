@@ -71,7 +71,7 @@ impl UniqueK {
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-const BROWSER_ZOOMS: [f64; 26] = [
+pub(super) const BROWSER_ZOOMS: [f64; 26] = [
     0.25,
     0.30,
     0.33,

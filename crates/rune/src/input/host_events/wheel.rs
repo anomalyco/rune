@@ -1,6 +1,8 @@
 use super::*;
 
 mod notch;
+#[cfg(test)]
+use notch::BROWSER_ZOOMS;
 #[allow(unused_imports)]
 pub(crate) use notch::{WebNotch, WebWheelMeta, decode_web_wheel_meta, web_pixel_delta_notch};
 

@@ -189,7 +189,7 @@ impl Default for WheelOwner {
 
 impl WheelOwner {
     /// Horizontal (`true`) or vertical, once a delta picked an axis.
-    fn horizontal(&self) -> Option<bool> {
+    pub(in crate::runtime) fn horizontal(&self) -> Option<bool> {
         match self {
             WheelOwner::Vertical => Some(false),
             WheelOwner::Horizontal(_) => Some(true),
@@ -480,9 +480,24 @@ impl WheelLock {
         mods: crate::Mods,
         pending: Option<Attempt>,
     ) -> bool {
+        self.delta_with_flip(now, dx, dy, mods, pending, true)
+    }
+
+    /// Variant of [`Self::delta`] that suppresses unphased perpendicular-axis resets when
+    /// `allow_flip` is false (continuous web trackpad wobble during a claimed swipe).
+    pub(super) fn delta_with_flip(
+        &mut self,
+        now: f64,
+        dx: f32,
+        dy: f32,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+        allow_flip: bool,
+    ) -> bool {
         let phased = self.phase.phased();
         let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
-        let flipped = !phased
+        let flipped = allow_flip
+            && !phased
             && self
                 .run
                 .arriving()

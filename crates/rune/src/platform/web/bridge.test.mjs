@@ -2828,9 +2828,13 @@ test('focusA11y mirrors read-only caret-browsing selection onto proxy attributes
 test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas and disarms when scrolled away', () => {
     const { win, canvas, events, h } = setup();
     const wheels = [];
+    let winitWheelUsed = null;
     // Simulate winit's wheel listener registered before bridge.mount by putting it at the front.
     const canvasWheels = canvas.listeners.get('wheel') ?? [];
-    canvasWheels.unshift(ev => wheels.push({ dx: ev.deltaX, dy: ev.deltaY, mode: ev.deltaMode, ctrl: ev.ctrlKey }));
+    canvasWheels.unshift(ev => {
+        wheels.push({ dx: ev.deltaX, dy: ev.deltaY, mode: ev.deltaMode, ctrl: ev.ctrlKey });
+        if (winitWheelUsed !== null) bridge.syncWheel(h, winitWheelUsed);
+    });
     canvas.listeners.set('wheel', canvasWheels);
     try {
         bridge.syncA11y(h, JSON.stringify([
@@ -2869,7 +2873,7 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
         // and prevents default when Rune sets syncWheel(h, true).
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, false);
+        winitWheelUsed = false;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true,
@@ -2880,7 +2884,7 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
 
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, true);
+        winitWheelUsed = true;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true,
@@ -2890,6 +2894,7 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
 
         wheels.length = 0;
         prevented = false;
+        winitWheelUsed = null;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32, ctrlKey: true, altKey: true,
@@ -2900,13 +2905,14 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
         // Unclaimed sideways swipe over the armed link (syncWheel(h, false)) stays un-prevented.
         wheels.length = 0;
         prevented = false;
-        bridge.syncWheel(h, false);
+        winitWheelUsed = false;
         h.a11y.dispatchEvent({
             type: 'wheel', target: a, deltaX: -24, deltaY: 0, deltaZ: 0, deltaMode: 0,
             clientX: 80, clientY: 32,
             preventDefault() { prevented = true; },
         });
         assert.equal(prevented, false, 'unclaimed sideways wheel over armed link passes through to browser');
+        winitWheelUsed = null;
 
         // DOM_DELTA_PAGE (deltaMode === 2) also forwards wheel_page through canvas.
         events.length = 0;
@@ -11967,8 +11973,13 @@ test('canvas wheel uses three-state wheelUsed so unclaimed swipes and page wheel
     const { doc, body } = installDom({ platform: 'MacIntel' });
     const canvas = doc.createElement('canvas');
     body.append(canvas);
+    let winitClaim = null;
     let pageClaim = null;
     let h;
+    // Register simulated winit bubble listener before bridge.mount (matches real browser order).
+    canvas.addEventListener('wheel', ev => {
+        if (ev.deltaMode !== 2 && winitClaim !== null) bridge.syncWheel(h, winitClaim);
+    });
     h = bridge.mount(canvas, msg => {
         const ev = JSON.parse(msg);
         if (ev.kind === 'wheel_page' && pageClaim !== null) bridge.syncWheel(h, pageClaim);
@@ -11992,22 +12003,29 @@ test('canvas wheel uses three-state wheelUsed so unclaimed swipes and page wheel
         assert.equal(dispatchWheel({ deltaY: -12, ctrlKey: true }), false);
         assert.equal(h.wheelUsed, null);
 
-        // syncWheel(h, false) leaves an unclaimed sideways swipe un-prevented and resets to null.
-        bridge.syncWheel(h, false);
+        // Synchronous winit syncWheel(h, false) leaves an unclaimed sideways swipe un-prevented and resets to null.
+        winitClaim = false;
         assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), false);
         assert.equal(h.wheelUsed, null);
-        // Next event with no syncWheel call reverts to null default (prevented).
-        assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), true);
 
-        // syncWheel(h, true) prevents both normal scroll/swipe and Ctrl+wheel pinch.
-        bridge.syncWheel(h, true);
+        // Stale syncWheel(h, false) arriving before a fresh wheel event is cleared at capture and never leaks.
+        winitClaim = null;
+        bridge.syncWheel(h, false);
         assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), true);
-        bridge.syncWheel(h, true);
+        assert.equal(h.wheelUsed, null);
+
+        // Synchronous winit syncWheel(h, true) prevents both normal scroll/swipe and Ctrl+wheel pinch.
+        winitClaim = true;
+        assert.equal(dispatchWheel({ deltaX: -24, deltaY: 0 }), true);
         assert.equal(dispatchWheel({ deltaY: -12, ctrlKey: true }), true);
+        winitClaim = null;
 
-        // DOM_DELTA_PAGE (deltaMode === 2) respects synchronous syncWheel from wheel_page callback.
+        // DOM_DELTA_PAGE (deltaMode === 2) respects synchronous syncWheel from wheel_page callback
+        // and ignores any stale pre-event verdict.
+        bridge.syncWheel(h, true);
         pageClaim = false;
         assert.equal(dispatchWheel({ deltaX: -1, deltaY: 0, deltaMode: 2 }), false);
+        bridge.syncWheel(h, false);
         pageClaim = true;
         assert.equal(dispatchWheel({ deltaX: 0, deltaY: 1, deltaMode: 2 }), true);
     } finally {
@@ -12040,6 +12058,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             { key: 'd', code: 'KeyD', ctrlKey: true },
             { key: 'o', code: 'KeyO', ctrlKey: true },
             { key: 'j', code: 'KeyJ', ctrlKey: true },
+            { key: 'h', code: 'KeyH', ctrlKey: true },
             { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true },
             { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true },
             { key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true },
@@ -12066,6 +12085,8 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
         assert.equal(dispatchKeydown(lin.canvas, { key: 'F11', code: 'F11' }), true);
         bridge.syncKey(lin.h, true);
         assert.equal(dispatchKeydown(lin.canvas, { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }), true);
+        bridge.syncKey(lin.h, true);
+        assert.equal(dispatchKeydown(lin.canvas, { key: 'h', code: 'KeyH', ctrlKey: true }), true);
 
         // Stray proxy (!inField): forwards non-F5/F12 function keys & nav keys un-prevented while skipping F5/F12.
         bridge.sync(lin.h, '', '', 0, 0, 0, false);
@@ -12128,6 +12149,7 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
             { key: 'p', code: 'KeyP', ctrlKey: true },
             { key: 'n', code: 'KeyN', ctrlKey: true },
             { key: 'd', code: 'KeyD', ctrlKey: true },
+            { key: 'h', code: 'KeyH', ctrlKey: true },
             { key: 'r', code: 'KeyR', ctrlKey: true },
             { key: 'l', code: 'KeyL', ctrlKey: true },
             { key: 'ArrowLeft', code: 'ArrowLeft', altKey: true },

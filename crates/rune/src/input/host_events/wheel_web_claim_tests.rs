@@ -126,6 +126,13 @@ fn web_horizontal_scroller_holds_claim_across_mid_swipe_edge_hit_and_respects_ov
     assert_eq!(web_wheel(auto_rt.core_mut(), swipe_to_edge, false, false), (true, Some(true)));
     assert_eq!(scroll_offset(&auto_rt, "strip").1, 0.0);
 
+    // Pure vertical trackpad wobble mid-swipe must not reset WheelLock or break the Claimed
+    // horizontal gesture, so subsequent outward horizontal deltas at 0.0 stay claimed (Some(true)).
+    auto_rt.frame(DT);
+    let vert_wobble = web_px(0.0, 2.0, Some(0.0), Some(-6.0));
+    assert_eq!(web_wheel(auto_rt.core_mut(), vert_wobble, false, false), (false, Some(true)));
+    assert_eq!(scroll_offset(&auto_rt, "strip"), (0.0, 0.0));
+
     auto_rt.frame(DT);
     let continue_past_edge = web_px(-20.0, 0.0, Some(60.0), Some(0.0));
     assert_eq!(web_wheel(auto_rt.core_mut(), continue_past_edge, false, false), (true, Some(true)));
