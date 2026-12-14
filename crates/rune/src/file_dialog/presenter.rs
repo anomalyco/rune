@@ -30,7 +30,8 @@ pub(crate) struct Presenter {
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
     sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
-    wake: std::task::Waker,
+    wake: Option<Waker>,
+    task_wake: Option<std::task::Waker>,
     /// When `true` (active `--inspect-socket` on a real window), native OS file dialogs are
     /// suppressed so requests stay pending in `RuntimeCore` for `tree` (`fileDialog`) and
     /// synthetic `file-dialog` / `file-dialog-cancel` input events, matching headless runs.
@@ -45,7 +46,14 @@ impl std::task::Wake for Wake {
 
 impl Default for Presenter {
     fn default() -> Self {
-        Self::new(Arc::new(|| {}))
+        Self {
+            showing: None,
+            #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+            sheet_parent: None,
+            wake: None,
+            task_wake: None,
+            virtual_dialogs: false,
+        }
     }
 }
 
@@ -55,13 +63,23 @@ impl Presenter {
             showing: None,
             #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
             sheet_parent: None,
-            wake: Arc::new(Wake(wake)).into(),
+            wake: Some(wake),
+            task_wake: None,
             virtual_dialogs: false,
         }
     }
 
     pub(crate) fn connect(&mut self, wake: Waker) {
-        self.wake = Arc::new(Wake(wake)).into();
+        self.wake = Some(wake);
+        self.task_wake = None;
+    }
+
+    fn task_waker(&mut self) -> &std::task::Waker {
+        let wake = &self.wake;
+        self.task_wake.get_or_insert_with(|| {
+            let w = wake.clone().unwrap_or_else(|| Arc::new(|| {}));
+            Arc::new(Wake(w)).into()
+        })
     }
 
     /// Whether real-window native file dialogs should stay virtual so requests remain pending in
@@ -93,9 +111,21 @@ impl Presenter {
     }
 
     /// Queues the answer of a dialog that closed. True when one did.
+    #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        let Some(h) = FILE_DIALOG_HOOK.get() else {
+            return false;
+        };
+        (h.answer)(self, rt)
+    }
+
+    fn answer_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if self.showing.is_none() {
+            return false;
+        }
+        let waker = self.task_waker().clone();
         let Some((id, future)) = &mut self.showing else { return false };
-        let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&self.wake)) else {
+        let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             return false;
         };
         let id = *id;
@@ -111,7 +141,19 @@ impl Presenter {
     /// Shows the runtime's dialog over `window`, starting it before this returns, so nothing
     /// blocks the event loop. A dialog asked for while the window is hidden waits for it to
     /// show. True when an answer was queued.
+    #[inline]
     pub(crate) fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        window: Option<&winit::window::Window>,
+    ) -> bool {
+        let Some(h) = FILE_DIALOG_HOOK.get() else {
+            return false;
+        };
+        (h.open)(self, rt, window)
+    }
+
+    fn open_core_impl(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         window: Option<&winit::window::Window>,
@@ -127,7 +169,7 @@ impl Presenter {
             {
                 sheet_parent = crate::platform::macos::ns_window(window);
             }
-            show_over(kind, multiple, options, window)
+            show_over_impl(kind, multiple, options, window)
         });
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
         if self.showing.is_some() {
@@ -139,11 +181,22 @@ impl Presenter {
     /// Shows the runtime's dialog standalone (unparented) so floating desktop overlays can
     /// present native file pickers without attaching to or revealing the app's main window.
     /// True when an answer was queued immediately.
+    #[inline]
     pub(crate) fn open_standalone_core(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
     ) -> bool {
-        self.open_core_with(rt, show_standalone)
+        let Some(h) = FILE_DIALOG_HOOK.get() else {
+            return false;
+        };
+        (h.open_standalone)(self, rt)
+    }
+
+    fn open_standalone_core_impl(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+    ) -> bool {
+        self.open_core_with(rt, show_standalone_impl)
     }
 
     pub(crate) fn open_core_with<F>(
@@ -154,6 +207,7 @@ impl Presenter {
     where
         F: FnOnce(FileDialogKind, bool, FileDialogOptions) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
     {
+        register_file_dialog();
         if self.virtual_dialogs || self.showing.is_some() {
             return false;
         }
@@ -163,17 +217,29 @@ impl Presenter {
         }
         let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return false };
         self.showing = Some((id, show(kind, multiple, options)));
-        self.answer_core(rt)
+        self.answer_core_impl(rt)
     }
 
     /// The window is going away (hidden, closed or quitting): any attached sheet is ended and
     /// the open or waiting dialog is answered `Ok(None)` while its state is alive.
+    #[inline]
     pub(crate) fn cancel_core(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         app: &mut dyn crate::runtime::AppDriver,
     ) {
-        self.stop();
+        let Some(h) = FILE_DIALOG_HOOK.get() else {
+            return;
+        };
+        (h.cancel)(self, rt, app);
+    }
+
+    fn cancel_core_impl(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        self.stop_impl();
         rt.cancel_file_dialogs(app);
     }
 
@@ -185,6 +251,19 @@ impl Presenter {
     }
 
     fn stop(&mut self) {
+        #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+        let has_active = self.showing.is_some() || self.sheet_parent.is_some();
+        #[cfg(not(all(feature = "native-file-dialog", target_os = "macos")))]
+        let has_active = self.showing.is_some();
+        if !has_active {
+            return;
+        }
+        if let Some(h) = FILE_DIALOG_HOOK.get() {
+            (h.stop)(self);
+        }
+    }
+
+    fn stop_impl(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
         if let Some(window) = self.sheet_parent.take()
@@ -201,24 +280,22 @@ impl Drop for Presenter {
 
 #[allow(clippy::type_complexity)]
 struct FileDialogHooks {
-    show_over: fn(
-        FileDialogKind,
-        bool,
-        FileDialogOptions,
-        &winit::window::Window,
-    ) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
-    show_standalone: fn(
-        FileDialogKind,
-        bool,
-        FileDialogOptions,
-    ) -> Pin<Box<dyn Future<Output = DialogOutcome>>>,
+    answer: fn(&mut Presenter, &mut crate::runtime::RuntimeCore) -> bool,
+    open: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, Option<&winit::window::Window>) -> bool,
+    open_standalone: fn(&mut Presenter, &mut crate::runtime::RuntimeCore) -> bool,
+    cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
+    stop: fn(&mut Presenter),
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    window_focus: fn(&winit::window::Window, bool),
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    window_hidden: fn(&winit::window::Window),
 }
 
 static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
     crate::runtime::hooks::HookSlot::new();
 
 /// Registers the native file dialog presentation hooks on first `FileDialogOptions`,
-/// `FileDialogs::native`, or `Tx` file-dialog request.
+/// `FileDialogs`, `PhotoPickerOptions`, or `Tx` file-dialog request.
 #[inline]
 pub(crate) fn register_file_dialog() {
     if FILE_DIALOG_HOOK.get().is_some() {
@@ -231,8 +308,15 @@ pub(crate) fn register_file_dialog() {
 #[inline(never)]
 fn register_file_dialog_cold() {
     FILE_DIALOG_HOOK.register(FileDialogHooks {
-        show_over: show_over_impl,
-        show_standalone: show_standalone_impl,
+        answer: Presenter::answer_core_impl,
+        open: Presenter::open_core_impl,
+        open_standalone: Presenter::open_standalone_core_impl,
+        cancel: Presenter::cancel_core_impl,
+        stop: Presenter::stop_impl,
+        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+        window_focus: super::portal::window_focus,
+        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+        window_hidden: super::portal::window_hidden,
     });
 }
 
@@ -241,17 +325,20 @@ pub(crate) fn file_dialog_hook_registered() -> bool {
     FILE_DIALOG_HOOK.get().is_some()
 }
 
-fn show_over(
-    kind: FileDialogKind,
-    multiple: bool,
-    options: FileDialogOptions,
-    window: &winit::window::Window,
-) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
-    let Some(h) = FILE_DIALOG_HOOK.get() else {
-        debug_assert!(false, "file dialog opened without file dialog hook registered");
-        return Box::pin(std::future::ready(Ok(DialogAnswer::Unsupported)));
-    };
-    (h.show_over)(kind, multiple, options, window)
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+#[inline]
+pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
+    if let Some(h) = FILE_DIALOG_HOOK.get() {
+        (h.window_focus)(window, focused);
+    }
+}
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+#[inline]
+pub(crate) fn window_hidden(window: &winit::window::Window) {
+    if let Some(h) = FILE_DIALOG_HOOK.get() {
+        (h.window_hidden)(window);
+    }
 }
 
 fn show_over_impl(
@@ -269,10 +356,10 @@ fn show_over_impl(
         options,
         crate::platform::win32::hwnd(window),
     ));
-    // The portal's parent is the focused window (`window_focus`).
+    // Ensure the portal parent tracks `window` even if `FILE_DIALOG_HOOK` registered after focus.
     #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
     return {
-        let _ = window;
+        super::portal::window_focus(window, true);
         Box::pin(portal_show_outcome(kind, multiple, options))
     };
     #[cfg(all(
@@ -298,18 +385,6 @@ fn show_over_impl(
             "file dialogs need Rune's native-file-dialog feature".into(),
         ))))
     }
-}
-
-fn show_standalone(
-    kind: FileDialogKind,
-    multiple: bool,
-    options: FileDialogOptions,
-) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
-    let Some(h) = FILE_DIALOG_HOOK.get() else {
-        debug_assert!(false, "standalone file dialog opened without file dialog hook registered");
-        return Box::pin(std::future::ready(Ok(DialogAnswer::Unsupported)));
-    };
-    (h.show_standalone)(kind, multiple, options)
 }
 
 fn show_standalone_impl(

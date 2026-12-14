@@ -18,11 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::mpsc;
-#[cfg(any(test, not(target_arch = "wasm32")))]
-use std::sync::OnceLock;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
@@ -116,6 +114,37 @@ pub use process::shutdown;
 pub use process::native_worker_started;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
+
+/// Extractor returning `(byte_range, pill_id)` pairs parsed from clipboard HTML.
+pub type HtmlPillExtractor = fn(&str) -> Vec<(std::ops::Range<usize>, String)>;
+
+static HTML_PILL_EXTRACTOR: OnceLock<HtmlPillExtractor> = OnceLock::new();
+
+/// Registers the HTML pill extractor used to recognize Rune's own copied pills on round-trip
+/// paste. Called lazily by `rune` when text editing is first used so apps without editable fields
+/// never root `rune_edit::TextEdit::from_html` through `rune-transfer`.
+#[inline]
+pub fn register_html_pill_extractor(extractor: HtmlPillExtractor) {
+    HTML_PILL_EXTRACTOR.set(extractor).ok();
+}
+
+#[inline]
+fn extract_html_pills(html: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+        return extract(html);
+    }
+    #[cfg(test)]
+    {
+        rune_edit::TextEdit::from_html(html)
+            .pills()
+            .map(|(r, id)| (r, id.to_owned()))
+            .collect()
+    }
+    #[cfg(not(test))]
+    {
+        Vec::new()
+    }
+}
 
 
 
@@ -251,9 +280,9 @@ impl Core {
                 _ => false,
             };
             let html_ok = content.html().is_some_and(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                frag.pills().count() == own.pills.len()
-                    && frag.pills().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == *r2 && id1 == id2)
+                let pills = extract_html_pills(h);
+                pills.len() == own.pills.len()
+                    && pills.iter().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == r2 && id1 == id2)
             });
             if rev_ok && self.keys.hash_one(content.text()) == own.text_print && html_ok {
                 content.mark_own_pills();
@@ -315,13 +344,10 @@ impl Core {
             .then(|| copy.content.html())
             .flatten()
             .filter(|h| h.contains("<span data-pill="))
-            .map(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                OwnPills {
-                    revision: rev,
-                    text_print: self.keys.hash_one(copy.content.text()),
-                    pills: frag.pills().map(|(r, id)| (r, id.to_owned())).collect(),
-                }
+            .map(|h| OwnPills {
+                revision: rev,
+                text_print: self.keys.hash_one(copy.content.text()),
+                pills: extract_html_pills(h),
             })
             .filter(|o| !o.pills.is_empty());
         if let (Some(delay), Some(slot)) = (copy.clear_after, slot) {

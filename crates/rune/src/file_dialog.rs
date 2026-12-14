@@ -37,7 +37,7 @@ mod portal;
 #[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), test)))]
 mod portal_format;
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-pub(crate) use portal::{window_focus, window_hidden};
+pub(crate) use presenter::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{
     show as native, show_files as native_files, show_folders as native_folders,
@@ -264,6 +264,7 @@ impl FileDialogs {
         Self(Backend::Native)
     }
     pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
+        register_file_dialog();
         let entries = responses.into_iter().map(|r| ScriptedEntry {
             kind: r.kind,
             multiple: false,
@@ -278,6 +279,7 @@ impl FileDialogs {
     /// expected dialog kind, whether it expects multi-select, and the handles to return (or
     /// `None` for cancellation).
     pub fn scripted_handles(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<Vec<FileHandle>>)>) -> Self {
+        register_file_dialog();
         let entries = responses.into_iter().map(|(kind, multiple, handles)| ScriptedEntry {
             kind,
             multiple,

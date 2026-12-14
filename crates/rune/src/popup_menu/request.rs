@@ -209,6 +209,7 @@ impl Tx {
     /// });
     /// ```
     pub fn resolve_popup_menu(&mut self, id: Option<&str>) {
+        super::register_popup_menu();
         self.cold_mut().popup_menu_resolution = Some(id.map(str::to_owned));
     }
 }

@@ -5,15 +5,15 @@
 //! without double-cloning every `A11yItem` or rebuilding both `HashMap`s on every flush.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 use std::borrow::Cow;
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
-use super::{A11yItem, round1};
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use super::A11yItem;
+#[cfg(any(target_arch = "wasm32", test))]
+use super::round1;
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::runtime::HashMap;
 
 #[inline]
@@ -22,7 +22,7 @@ pub(super) fn clean_zero(v: f32) -> f32 {
 }
 
 /// HTML tag `bridge.js` creates for `item`.
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
     match item.kind {
         "group" | "textbox" => Cow::Borrowed(item.tag.unwrap_or("div")),
@@ -44,7 +44,7 @@ pub(crate) fn item_tag(item: &A11yItem) -> Cow<'static, str> {
 
 /// Appends the stable DOM-node map key matching `bridge.js` (`"${tag}:${item.p}"`, suffixed with
 /// `\x1f${item.ca}` for custom accessibility action buttons) into `out` and returns its byte span.
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 fn push_item_key(out: &mut String, item: &A11yItem) -> (usize, usize) {
     let start = out.len();
     let tag = item_tag(item);
@@ -70,11 +70,11 @@ pub(crate) fn item_key(item: &A11yItem) -> String {
 /// An [`A11yItem`] as it was last sent, in the coordinates a patch carries: `rect` and `scroll`
 /// are parent-relative (and rounded to 0.1 px), and `parent` is cleared because a patch upserts
 /// into a parent's child order instead of restating it.
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SentItem(A11yItem);
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 impl SentItem {
     #[inline]
     pub(crate) fn from_owned(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
@@ -96,7 +96,6 @@ impl SentItem {
 
 /// The JSON fields `bridge.js` reads for one item; `parent` overrides the item's own `parent` for
 /// the full-tree dump (a patch upsert clears it, since it stands in its parent's child order).
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     let aria = &it.aria;
@@ -189,14 +188,14 @@ pub(super) fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> serde_js
     obj
 }
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 struct SentEntry {
     item: SentItem,
     seen_epoch: u64,
     dirty_epoch: u64,
 }
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 struct OrderEntry {
     children: Vec<String>,
     seen_epoch: u64,
@@ -204,7 +203,7 @@ struct OrderEntry {
 
 /// Reusable scratch buffers kept across flushes so steady diffs avoid per-item `String` and
 /// per-flush `HashMap` allocations.
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct DiffScratch {
     key_arena: String,
@@ -222,7 +221,7 @@ struct DiffScratch {
 }
 
 /// Previously sent web accessibility mirror state, used to emit compact incremental patches.
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 pub(crate) struct PatchState {
     epoch: u64,
@@ -234,7 +233,7 @@ pub(crate) struct PatchState {
     scratch: DiffScratch,
 }
 
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test))]
 impl PatchState {
     /// Diffs `items` against the previously sent state through the exact production `diff_owned`
     /// path and updates the cache. Returns `None` when nothing changed.
