@@ -67,6 +67,16 @@ pub const SCROLL_FADE_BLUR_PASS1: [&[u8]; 2] =
 /// `ScrollFade::blur` Pass 2 cross-axis Gaussian + fade composite (`layers::scroll_fade_blur`): `[vs, fs]`.
 pub const SCROLL_FADE_BLUR_COMPOSITE: [&[u8]; 2] =
     crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES;
+/// Alpha-cast drop-shadow `R8Unorm` separable Gaussian pass (`layers::drop_shadow`): `[vs, fs]`.
+pub const DROP_SHADOW_ALPHA_BLUR: [&[u8]; 2] =
+    crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES;
+/// Alpha-cast drop-shadow composite pass (`layers::drop_shadow`): `[vs, fs]`.
+pub const DROP_SHADOW_COMPOSITE: [&[u8]; 2] =
+    crate::uber_wgsl::DROP_SHADOW_COMPOSITE_DXBC_BYTES;
+/// Inline leaf circular cutout pass (`layers::cutout`): `[vs, fs]`.
+pub const CUTOUT: [&[u8]; 2] = crate::uber_wgsl::CUTOUT_DXBC_BYTES;
+/// Shutter motion-blur layer composite pass (`layers::motion_blur`): `[vs, fs]`.
+pub const MOTION_BLUR: [&[u8]; 2] = crate::uber_wgsl::MOTION_BLUR_DXBC_BYTES;
 
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
@@ -644,3 +654,71 @@ paired_inline_dxbc_pass!(
     rec_fs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3,
     rec_abi = SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64,
 );
+
+paired_inline_dxbc_pass!(
+    /// Alpha-cast drop-shadow `R8Unorm` separable Gaussian pass (`layers::drop_shadow`).
+    drop_shadow_alpha_blur,
+    blobs = DROP_SHADOW_ALPHA_BLUR,
+    abi_const = DROP_SHADOW_ALPHA_BLUR_ABI_MATCHES,
+    fresh_const = DROP_SHADOW_ALPHA_BLUR_FRESH,
+    abi_fn = crate::layers::drop_shadow::drop_shadow_alpha_blur_abi_hash(),
+    what = "drop shadow alpha blur",
+    build_vs = crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3,
+    rec_wgsl = DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3,
+    rec_vs = DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3,
+    rec_fs = DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3,
+    rec_abi = DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Alpha-cast drop-shadow composite pass (`layers::drop_shadow`).
+    drop_shadow_composite,
+    blobs = DROP_SHADOW_COMPOSITE,
+    abi_const = DROP_SHADOW_COMPOSITE_ABI_MATCHES,
+    fresh_const = DROP_SHADOW_COMPOSITE_FRESH,
+    abi_fn = crate::layers::drop_shadow::drop_shadow_composite_abi_hash(),
+    what = "drop shadow composite",
+    build_vs = crate::uber_wgsl::DROP_SHADOW_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::DROP_SHADOW_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Inline leaf circular cutout pass (`layers::cutout`).
+    cutout,
+    blobs = CUTOUT,
+    abi_const = CUTOUT_ABI_MATCHES,
+    fresh_const = CUTOUT_FRESH,
+    abi_fn = crate::layers::cutout::cutout_abi_hash(),
+    what = "inline cutout leaf",
+    build_vs = crate::uber_wgsl::CUTOUT_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::CUTOUT_FS_BLAKE3,
+    rec_wgsl = CUTOUT_DXBC_WGSL_BLAKE3,
+    rec_vs = CUTOUT_DXBC_VS_BLAKE3,
+    rec_fs = CUTOUT_DXBC_FS_BLAKE3,
+    rec_abi = CUTOUT_DXBC_ABI_FNV64,
+);
+
+paired_inline_dxbc_pass!(
+    /// Shutter motion-blur layer composite pass (`layers::motion_blur`).
+    motion_blur,
+    blobs = MOTION_BLUR,
+    abi_const = MOTION_BLUR_ABI_MATCHES,
+    fresh_const = MOTION_BLUR_FRESH,
+    abi_fn = crate::layers::motion_blur::motion_blur_abi_hash(),
+    what = "motion blur layer composite",
+    build_vs = crate::uber_wgsl::MOTION_BLUR_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::MOTION_BLUR_FS_BLAKE3,
+    rec_wgsl = MOTION_BLUR_DXBC_WGSL_BLAKE3,
+    rec_vs = MOTION_BLUR_DXBC_VS_BLAKE3,
+    rec_fs = MOTION_BLUR_DXBC_FS_BLAKE3,
+    rec_abi = MOTION_BLUR_DXBC_ABI_FNV64,
+);
+
+#[cfg(test)]
+#[path = "passes_tests.rs"]
+mod passes_tests;

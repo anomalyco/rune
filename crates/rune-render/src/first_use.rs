@@ -14,186 +14,15 @@ use super::{
         affine::AffinePipelines,
         blur_atlas::BlurAtlasPipelines,
         cutout::InlineCutoutPipelines,
-        drop_shadow::{ALPHA_BLUR_WGSL, composite_source as drop_shadow_composite_source},
+        drop_shadow::DropShadowPipelines,
         mask::MaskPipelines,
-        motion_blur::source as motion_blur_source,
+        motion_blur::MotionBlurPipelines,
         scroll_fade_blur::ScrollFadeBlurPipelines,
     },
-    metallib,
     pass::blit::BackdropBlit,
     surface_alpha::AlphaSurface,
     variant,
 };
-
-fn build_drop_shadow_blur(device: &wgpu::Device) {
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("drop shadow blur bind layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("drop shadow blur"),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let shader = super::dxbc::TrackedShader::from_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL);
-    drop(shader.create_render_pipeline(
-        device,
-        &super::dxbc::RenderPipelineSpec {
-            label: Some("drop shadow alpha blur"),
-            layout: Some(&layout),
-            vertex_entry: Some("vs"),
-            vertex_buffers: &[],
-            primitive: wgpu::PrimitiveState::default(),
-            fragment_entry: Some("fs"),
-            fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::R8Unorm,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            cache: None,
-        },
-    ));
-}
-
-fn build_drop_shadow_composite(
-    device: &wgpu::Device,
-    base_bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) {
-    let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("drop shadow composite bind layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            tex_entry(2),
-            tex_entry(3),
-            tex_entry(4),
-            tex_entry(5),
-        ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("drop shadow composite"),
-        bind_group_layouts: &[Some(base_bind_layout), Some(&bgl)],
-        immediate_size: 0,
-    });
-    let wgsl = drop_shadow_composite_source();
-    let shader = super::dxbc::TrackedShader::from_wgsl(device, Some("drop shadow composite"), &wgsl);
-    drop(shader.create_render_pipeline(
-        device,
-        &super::dxbc::RenderPipelineSpec {
-            label: Some("drop shadow composite"),
-            layout: Some(&layout),
-            vertex_entry: Some("vs"),
-            vertex_buffers: &[Some(metallib::uber_vertex_layout())],
-            primitive: metallib::uber_primitive(),
-            fragment_entry: Some("fs"),
-            fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(super::blend_state(super::Blend::SourceOver)),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            cache: None,
-        },
-    ));
-}
-
-fn build_motion_blur(
-    device: &wgpu::Device,
-    base_bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
-) {
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("motion blur bind layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("motion blur layer composite"),
-        bind_group_layouts: &[Some(base_bind_layout), Some(&bgl)],
-        immediate_size: 0,
-    });
-    let wgsl = motion_blur_source();
-    let shader = super::dxbc::TrackedShader::from_wgsl(device, Some("motion blur layer composite"), &wgsl);
-    drop(shader.create_render_pipeline(
-        device,
-        &super::dxbc::RenderPipelineSpec {
-            label: Some("motion blur layer composite"),
-            layout: Some(&layout),
-            vertex_entry: Some("vs"),
-            vertex_buffers: &[Some(metallib::uber_vertex_layout())],
-            primitive: metallib::uber_primitive(),
-            fragment_entry: Some("fs"),
-            fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(super::blend_state(super::Blend::SourceOver)),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            cache: None,
-        },
-    ));
-}
 
 fn build_mipmap_downsample(device: &wgpu::Device) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -294,7 +123,8 @@ impl Renderer {
             drop(compact_glyph::compile_lcd_unfaded_wgsl_now(device, &self.bind_layout, self.format));
             self.make_glyph_lcd_atlas(device);
         }
-        build_drop_shadow_composite(device, &self.bind_layout, self.format);
+        let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+        ds.ensure_for_format(device, self.format);
         let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
         sfb.ensure_pass1(device, self.layer_format());
         sfb.ensure_for_format(device, self.format);
@@ -302,9 +132,10 @@ impl Renderer {
         mask.ensure_for_format(device, self.format);
         let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
         affine.ensure_for_format(device, self.format);
-        let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout);
+        let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
         cutout.ensure_for_format(device, self.format);
-        build_motion_blur(device, &self.bind_layout, self.format);
+        let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+        mb.ensure_for_format(device, self.format);
     }
 
     /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.
@@ -342,8 +173,9 @@ impl Renderer {
                 drop(CsdCorners::new(device, self.format));
             })),
             ("layer_effects", ms(|| {
-                build_drop_shadow_blur(device);
-                build_drop_shadow_composite(device, &self.bind_layout, self.format);
+                let mut ds = DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+                ds.ensure_blur_pipeline(device);
+                ds.ensure_for_format(device, self.format);
                 let mut sfb = ScrollFadeBlurPipelines::new(device, &self.bind_layout, self.uber_key);
                 sfb.ensure_pass1(device, self.layer_format());
                 sfb.ensure_for_format(device, self.format);
@@ -351,9 +183,10 @@ impl Renderer {
                 mask.ensure_for_format(device, self.format);
                 let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
                 affine.ensure_for_format(device, self.format);
-                let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout);
+                let mut cutout = InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
                 cutout.ensure_for_format(device, self.format);
-                build_motion_blur(device, &self.bind_layout, self.format);
+                let mut mb = MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key));
+                mb.ensure_for_format(device, self.format);
             })),
             ("mipmap", ms(|| build_mipmap_downsample(device))),
         ];

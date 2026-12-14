@@ -22,7 +22,7 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
-fn capture() {
+pub(super) fn capture() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         log::set_logger(&Capture).expect("no other test installs a logger");
@@ -359,21 +359,21 @@ fn pass_dxbc_is_fresh() {
     }
 }
 
-struct PairedDxbcExpect<'a> {
-    name: &'a str,
-    vs_entry: &'a str,
-    fs_entry: &'a str,
-    wgsl: &'a str,
-    abi_now: u64,
-    blobs: [&'a [u8]; 2],
-    fresh: bool,
-    rec_wgsl: &'a str,
-    rec_vs: &'a str,
-    rec_fs: &'a str,
-    rec_abi: u64,
+pub(super) struct PairedDxbcExpect<'a> {
+    pub(super) name: &'a str,
+    pub(super) vs_entry: &'a str,
+    pub(super) fs_entry: &'a str,
+    pub(super) wgsl: &'a str,
+    pub(super) abi_now: u64,
+    pub(super) blobs: [&'a [u8]; 2],
+    pub(super) fresh: bool,
+    pub(super) rec_wgsl: &'a str,
+    pub(super) rec_vs: &'a str,
+    pub(super) rec_fs: &'a str,
+    pub(super) rec_abi: u64,
 }
 
-fn verify_paired_dxbc(spec: PairedDxbcExpect<'_>, make: impl FnOnce()) {
+pub(super) fn verify_paired_dxbc(spec: PairedDxbcExpect<'_>, make: impl FnOnce()) {
     let start = logged_here().len();
     super::with_dxbc_enabled(false, make);
     let logged = logged_here();

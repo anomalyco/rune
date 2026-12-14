@@ -659,6 +659,30 @@ impl Renderer {
     pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
         layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
+
+    /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+        layers::drop_shadow::compile_blur_wgsl_now(device);
+    }
+
+    /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+        layers::drop_shadow::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_cutout(&self, device: &wgpu::Device) {
+        layers::cutout::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+        layers::motion_blur::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
 }
 
 /// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).

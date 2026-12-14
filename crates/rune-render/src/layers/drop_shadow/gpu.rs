@@ -436,7 +436,7 @@ impl Renderer {
             .layers
             .drop_shadow
             .pipelines
-            .get_or_insert_with(|| DropShadowPipelines::new(device, &self.bind_layout));
+            .get_or_insert_with(|| DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key)));
         pipes.ensure_blur_pipeline(device);
         for &mode in &modes[..len] {
             pipes.ensure_composite(device, main_fmt, mode);

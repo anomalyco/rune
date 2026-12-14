@@ -226,6 +226,20 @@ pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
 pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
+pub use rune_render::layers::cutout::{cutout_abi_hash, source as cutout_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::drop_shadow::{
+    ALPHA_BLUR_WGSL as drop_shadow_alpha_blur_wgsl,
+    composite_source as drop_shadow_composite_wgsl,
+    drop_shadow_alpha_blur_abi_hash,
+    drop_shadow_composite_abi_hash,
+};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::motion_blur::{motion_blur_abi_hash, source as motion_blur_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
 pub use rune_render::layers::scroll_fade_blur::{
     composite_source as scroll_fade_blur_composite_wgsl,
     pass1_source as scroll_fade_blur_pass1_wgsl,
@@ -380,6 +394,26 @@ impl Renderer {
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
         self.core.make_scroll_fade_blur_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_drop_shadow_alpha_blur(&self, device: &wgpu::Device) {
+        self.core.make_drop_shadow_alpha_blur(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_drop_shadow_composite(&self, device: &wgpu::Device) {
+        self.core.make_drop_shadow_composite(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_cutout(&self, device: &wgpu::Device) {
+        self.core.make_cutout(device);
+    }
+
+    #[doc(hidden)]
+    pub fn make_motion_blur(&self, device: &wgpu::Device) {
+        self.core.make_motion_blur(device);
     }
 }
 

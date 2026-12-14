@@ -17,6 +17,10 @@ use std::mem::{offset_of, size_of};
 use bytemuck::{Pod, Zeroable};
 
 pub use gpu::DropShadowState;
+pub use pipelines::{DropShadowPipelines, blur_bind_entries, composite_bind_entries};
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub use pipelines::{drop_shadow_alpha_blur_abi_hash, drop_shadow_composite_abi_hash};
+pub(crate) use pipelines::{compile_blur_wgsl_now, compile_composite_wgsl_now};
 pub use wgsl::{ALPHA_BLUR_WGSL, COMPOSITE_WGSL, composite_source};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying alpha-cast drop

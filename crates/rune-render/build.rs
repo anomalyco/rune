@@ -218,22 +218,62 @@ fn main() {
         opt_dxbc("shaders/dxbc/blur_atlas_composite.fs.dxbc");
     let blur_atlas_comp_full = format!("{clip_wgsl}\n{blur_atlas_composite_wgsl}");
     let blur_atlas_comp_wgsl_hash = blake3_hex(blur_atlas_comp_full.as_bytes());
-    let (backdrop_filter_vs_hash, backdrop_filter_vs_bytes) =
-        opt_dxbc("shaders/dxbc/backdrop_filter_composite.vs.dxbc");
-    let (backdrop_filter_fs_hash, backdrop_filter_fs_bytes) =
-        opt_dxbc("shaders/dxbc/backdrop_filter_composite.fs.dxbc");
-    let (affine_vs_hash, affine_vs_bytes) = opt_dxbc("shaders/dxbc/affine.vs.dxbc");
-    let (affine_fs_hash, affine_fs_bytes) = opt_dxbc("shaders/dxbc/affine.fs.dxbc");
-    let (layer_mask_vs_hash, layer_mask_vs_bytes) = opt_dxbc("shaders/dxbc/layer_mask.vs.dxbc");
-    let (layer_mask_fs_hash, layer_mask_fs_bytes) = opt_dxbc("shaders/dxbc/layer_mask.fs.dxbc");
-    let (sfb_pass1_vs_hash, sfb_pass1_vs_bytes) =
-        opt_dxbc("shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc");
-    let (sfb_pass1_fs_hash, sfb_pass1_fs_bytes) =
-        opt_dxbc("shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc");
-    let (sfb_comp_vs_hash, sfb_comp_vs_bytes) =
-        opt_dxbc("shaders/dxbc/scroll_fade_blur_composite.vs.dxbc");
-    let (sfb_comp_fs_hash, sfb_comp_fs_bytes) =
-        opt_dxbc("shaders/dxbc/scroll_fade_blur_composite.fs.dxbc");
+    let pass_hashes = read("src/uber/pass_dxbc_hash.rs");
+    let ds_wgsl_rs = read("src/layers/drop_shadow/wgsl.rs");
+    let cutout_wgsl_rs = read("src/layers/cutout/wgsl.rs");
+    let mb_wgsl_rs = read("src/layers/motion_blur/wgsl.rs");
+    let ds_blur_wgsl_hash = blake3_hex(extract_raw_const(&ds_wgsl_rs, "ALPHA_BLUR_WGSL").as_bytes());
+    let ds_comp_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&ds_wgsl_rs, "COMPOSITE_WGSL")).as_bytes(),
+    );
+    let cutout_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&cutout_wgsl_rs, "WGSL")).as_bytes(),
+    );
+    let mb_wgsl_hash = blake3_hex(
+        format!("{clip_wgsl}\n{}", extract_raw_const(&mb_wgsl_rs, "WGSL")).as_bytes(),
+    );
+    let mut inline_dxbc_decls = String::new();
+    let mut stale_inline_passes = Vec::new();
+    for (stem, ident, wgsl_hash) in [
+        ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", None),
+        ("affine", "AFFINE", None),
+        ("layer_mask", "LAYER_MASK", None),
+        ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", None),
+        ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", None),
+        ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", Some(ds_blur_wgsl_hash.as_str())),
+        ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", Some(ds_comp_wgsl_hash.as_str())),
+        ("cutout", "CUTOUT", Some(cutout_wgsl_hash.as_str())),
+        ("motion_blur", "MOTION_BLUR", Some(mb_wgsl_hash.as_str())),
+    ] {
+        let (vs_hash, vs_bytes) = opt_dxbc(&format!("shaders/dxbc/{stem}.vs.dxbc"));
+        let (fs_hash, fs_bytes) = opt_dxbc(&format!("shaders/dxbc/{stem}.fs.dxbc"));
+        let rec_vs = recorded_in(&pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3"));
+        let rec_fs = recorded_in(&pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3"));
+        let wgsl_stale = wgsl_hash.is_some_and(|now| {
+            recorded_in(&pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != now
+        });
+        if vs_hash.is_empty()
+            || fs_hash.is_empty()
+            || rec_vs != vs_hash
+            || rec_fs != fs_hash
+            || wgsl_stale
+        {
+            stale_inline_passes.push(stem);
+        }
+        inline_dxbc_decls.push_str(&format!(
+            "#[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
+             #[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
+             #[cfg(target_os = \"windows\")]\n\
+             pub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
+        ));
+    }
+    if !stale_inline_passes.is_empty() {
+        println!(
+            "cargo::warning=The precompiled DX12 layer passes {stale_inline_passes:?} ({{stem}}.{{vs,fs}}.dxbc) are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+        );
+    }
 
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
@@ -514,41 +554,7 @@ fn main() {
          pub(crate) const IMAGE_FAST_VS_BLAKE3: &str = \"{image_fast_vs_hash}\";\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const IMAGE_FAST_FS_BLAKE3: &str = \"{image_fast_fs_hash}\";\n\
-         /// Embedded DXBC bytes for filtered backdrop composite (`backdrop_filter_composite.{{vs,fs}}.dxbc`).\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const BACKDROP_FILTER_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{backdrop_filter_vs_bytes}, {backdrop_filter_fs_bytes}];\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const BACKDROP_FILTER_COMPOSITE_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const BACKDROP_FILTER_COMPOSITE_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\
-         /// Embedded DXBC bytes for affine/perspective layer composite (`affine.{{vs,fs}}.dxbc`).\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const AFFINE_DXBC_BYTES: [&[u8]; 2] = [{affine_vs_bytes}, {affine_fs_bytes}];\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const AFFINE_VS_BLAKE3: &str = \"{affine_vs_hash}\";\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const AFFINE_FS_BLAKE3: &str = \"{affine_fs_hash}\";\n\
-         /// Embedded DXBC bytes for linear-mask layer composite (`layer_mask.{{vs,fs}}.dxbc`).\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const LAYER_MASK_DXBC_BYTES: [&[u8]; 2] = [{layer_mask_vs_bytes}, {layer_mask_fs_bytes}];\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const LAYER_MASK_VS_BLAKE3: &str = \"{layer_mask_vs_hash}\";\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const LAYER_MASK_FS_BLAKE3: &str = \"{layer_mask_fs_hash}\";\n\
-         /// Embedded DXBC bytes for `ScrollFade::blur` Pass 1 (`scroll_fade_blur_pass1.{{vs,fs}}.dxbc`).\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_PASS1_DXBC_BYTES: [&[u8]; 2] = [{sfb_pass1_vs_bytes}, {sfb_pass1_fs_bytes}];\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_PASS1_VS_BLAKE3: &str = \"{sfb_pass1_vs_hash}\";\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_PASS1_FS_BLAKE3: &str = \"{sfb_pass1_fs_hash}\";\n\
-         /// Embedded DXBC bytes for `ScrollFade::blur` Pass 2 composite (`scroll_fade_blur_composite.{{vs,fs}}.dxbc`).\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [{sfb_comp_vs_bytes}, {sfb_comp_fs_bytes}];\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3: &str = \"{sfb_comp_vs_hash}\";\n\
-         #[cfg(target_os = \"windows\")]\n\
-         pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3: &str = \"{sfb_comp_fs_hash}\";\n\
+         {inline_dxbc_decls}\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
@@ -566,6 +572,32 @@ fn main() {
             pinned_bytes_lit = pinned_bytes.join(", ")
         ),
     );
+}
+
+/// Extracts the quoted value of `<name>: &str = "..."` from a generated hash file.
+fn recorded_in<'a>(file: &'a str, name: &str) -> &'a str {
+    let at = file
+        .find(&format!("{name}: &str = \""))
+        .unwrap_or_else(|| panic!("pass_dxbc_hash.rs records no {name}"));
+    file[at..].split('"').nth(1).unwrap_or_default()
+}
+
+/// Extracts the body of `pub const <name>: &str = r#*"..."#*;` from an inline WGSL Rust module.
+fn extract_raw_const<'a>(src: &'a str, name: &str) -> &'a str {
+    let needle = format!("pub const {name}: &str = r");
+    let at = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("inline WGSL source missing `{needle}`"));
+    let rest = &src[at + needle.len()..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let body = rest[hashes..]
+        .strip_prefix('"')
+        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing opening quote"));
+    let end = format!("\"{};", "#".repeat(hashes));
+    let len = body
+        .find(&end)
+        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing closing `{end}`"));
+    &body[..len]
 }
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.
