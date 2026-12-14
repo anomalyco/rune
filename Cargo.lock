@@ -4984,6 +4984,7 @@ dependencies = [
  "icu_segmenter",
  "js-sys",
  "libc",
+ "miniz_oxide 0.9.1",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",

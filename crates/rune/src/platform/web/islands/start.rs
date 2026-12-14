@@ -114,9 +114,14 @@ impl IslandManager {
             }
             let adopted_gpu = pending.gpu.is_some();
             let asked = super::super::cpu_first_asked();
+            let (island_cpu_first, island_asked) = if cfg!(feature = "cpu-boot") {
+                (pending.cpu_first, asked.as_deref())
+            } else {
+                (crate::CpuFirst::Off, None)
+            };
             let start = web_math::cpu_canvas::resolve_web_start(
-                pending.cpu_first,
-                asked.as_deref(),
+                island_cpu_first,
+                island_asked,
                 false,
                 true,
                 pending.gpu_loss_policy,

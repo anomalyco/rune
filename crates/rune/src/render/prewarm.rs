@@ -47,12 +47,14 @@ impl Slot {
             return;
         }
         let is_global = std::ptr::eq(self, &GLOBAL);
-        if super::device::should_skip_macos_prewarm(
-            mode,
-            crate::env::var("RUNE_CPU_FIRST").as_deref(),
-            crate::gpu::pick::env_policy(),
-            crate::platform::macos::has_metal_device,
-        ) {
+        if cfg!(feature = "cpu-boot")
+            && super::device::should_skip_macos_prewarm(
+                mode,
+                crate::env::var("RUNE_CPU_FIRST").as_deref(),
+                crate::gpu::pick::env_policy(),
+                crate::platform::macos::has_metal_device,
+            )
+        {
             if is_global {
                 let generation = PREPARED.begin();
                 PREPARED.failed(generation);

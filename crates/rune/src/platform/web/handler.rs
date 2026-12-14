@@ -198,9 +198,14 @@ impl ApplicationHandler<Wake> for Browser {
         // `CpuFirst::Only` by painting directly onto their own 2D canvas without an underlay or
         // opacity hand-off; document pages and inline canvases under Auto/Gpu/Off start on the GPU.
         let asked = cpu_first_asked();
+        let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
+            (app.cpu_first, asked.as_deref())
+        } else {
+            (crate::CpuFirst::Off, None)
+        };
         self.start = web_math::cpu_canvas::resolve_web_start(
-            app.cpu_first,
-            asked.as_deref(),
+            web_cpu_first,
+            web_asked,
             self.document,
             self.embedded,
             self.gpu_loss_policy,

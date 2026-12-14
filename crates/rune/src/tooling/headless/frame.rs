@@ -414,13 +414,14 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
-        let cpu_eligible = headless_cpu_eligible(
-            self.has_comp,
-            false,
-            false,
-            self.args.cpu_boot.is_some(),
-            false,
-        );
+        let cpu_eligible = cfg!(feature = "cpu-boot")
+            && headless_cpu_eligible(
+                self.has_comp,
+                false,
+                false,
+                self.args.cpu_boot.is_some(),
+                false,
+            );
         if cpu_eligible && self.cpu_first == crate::CpuFirst::Only {
             let t0 = crate::time::now();
             let (cpu, (wp, hp)) = HeadlessCpu::try_new(self.size, self.scale, self.args)?;

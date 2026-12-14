@@ -8,7 +8,7 @@ use std::sync::Arc;
 use parley::fontique::{Blob, Collection, CollectionOptions, Language, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
-use crate::fonts::default_fonts::DEFAULT_FONTS;
+use crate::fonts::default_fonts;
 use crate::fonts::face_weights;
 use crate::fonts::families::normalize_emoji_family;
 use crate::fonts::family_features::{FamilyFeatureMap, normalize_family_feature_key, normalize_feature_list};
@@ -264,11 +264,10 @@ impl TextSystem {
         }
 
         if include_bundled {
-            for data in DEFAULT_FONTS {
-                let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
-                added.sort_unstable();
-                registered.extend(added);
-            }
+            registered.extend(default_fonts::register_bundled_fonts(
+                &mut collection,
+                &mut family_aliases,
+            ));
         }
 
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

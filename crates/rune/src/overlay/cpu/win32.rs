@@ -32,9 +32,14 @@ pub(in crate::overlay) struct CpuOverlay {
 impl OverlayCore {
     /// Whether this overlay should run on the Windows CPU layered path right now.
     pub(in crate::overlay) fn uses_cpu_layered(&mut self, app: &dyn OverlayApp) -> bool {
+        let requested = if cfg!(feature = "cpu-boot") {
+            self.requested_renderer
+        } else {
+            crate::RendererKind::Gpu
+        };
         let choice = select_overlay_backend(
             OverlayTarget::current(),
-            self.requested_renderer,
+            requested,
             app.has_compositor(),
             self.cpu_layered_failed,
         );
