@@ -88,7 +88,7 @@ impl RuntimeCore {
     /// change: the pointer may hold, and layout carries an element whose `hovered`,
     /// `hover_within` or hover track would change. `flips` are the track changes when known.
     pub(super) fn decide_hold(&mut self, hovered: Option<usize>, within: Option<&Within>, flips: Option<&[Flip]>, top: Option<usize>) -> bool {
-        if self.pointer.is_touch_input() || !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
+        if !self.pointer.hovers() || !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
         let carried = |this: &Self, i: usize| this.layout_carries(i);
         let was = |this: &Self, p: &str| this.hover_live(p).is_some_and(|i| carried(this, i));
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) != self.pointer.hovered.as_deref()
@@ -122,7 +122,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn pointer_hovers(&self, i: usize, top: Option<usize>) -> bool {
-        if self.pointer.left() { return false; }
+        if !self.pointer.hovers() { return false; }
         let Some((x, y)) = self.pointer.pos else { return false };
         match top {
             Some(t) if self.node_holds(i, t) => true,
@@ -133,7 +133,7 @@ impl RuntimeCore {
 
     #[cfg(test)]
     pub(super) fn hovered_alone(&self) -> Option<usize> {
-        let top = self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y));
+        let top = self.pos_top();
         let mut candidates = Vec::new();
         self.fill_candidates(top, None, &mut candidates);
         self.hovered_alone_in(top, &candidates)
@@ -145,7 +145,7 @@ impl RuntimeCore {
 
     #[cfg(test)]
     pub(super) fn shared_hovered(&self) -> Vec<Rc<str>> {
-        let top = self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y));
+        let top = self.pos_top();
         let (mut candidates, mut shared) = (Vec::new(), Vec::new());
         self.fill_candidates(top, None, &mut candidates);
         self.fill_shared_hovered(top, &candidates, &mut shared);
@@ -160,7 +160,7 @@ impl RuntimeCore {
         let inside = pointer_inside
             || shared_on
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
-        let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
+        let held = self.pointer.hovers() && captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let allowed = self.allowed(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0);

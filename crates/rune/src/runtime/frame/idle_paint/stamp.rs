@@ -166,6 +166,7 @@ impl RuntimeCore {
         }
         self.commit.defaults.marks.hash(&mut h);
         self.pointer.left().hash(&mut h);
+        self.pointer.hovers().hash(&mut h);
         self.pointer.hover_held().hash(&mut h);
         self.pointer.hover_hold_released().hash(&mut h);
         if let Some((id, link)) = self.hovered_link() {
