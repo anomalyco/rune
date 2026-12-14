@@ -262,14 +262,15 @@ impl TextSystem {
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
         let other = self.last_paragraphs.clone().filter(|o| o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
-        let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, prev_poisoned, other.as_deref()));
+        let mut raw_built = self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, prev_poisoned, other.as_deref());
+        let cost = raw_built.resolve_and_seed_cache_cost();
+        let built = Rc::new(raw_built);
         if let Some(old_last) = self.last_paragraphs.replace(built.clone())
             && let Ok(old_pl) = Rc::try_unwrap(old_last)
             && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
         {
             types::recycle_paragraph_vec(v);
         }
-        let cost = built.cache_cost_fast();
         if let Some(k) = built.keyed.as_ref() {
             k.cost_units.set(cost.min(u32::MAX as usize) as u32);
         }

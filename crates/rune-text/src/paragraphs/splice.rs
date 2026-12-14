@@ -532,7 +532,7 @@ impl TextSystem {
         };
         #[cfg(debug_assertions)]
         if paragraphs.len() <= 1024 {
-            debug_assert_eq!((width_top2, full_width_top2), types::Top2Width::scan_paragraphs(&paragraphs));
+            debug_assert_eq!((width_top2, full_width_top2), types::Top2Width::scan_paragraphs_uncounted(&paragraphs));
         }
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= total_height < 16_777_216.0;
