@@ -771,15 +771,15 @@ impl state::PaintState {
         }
     }
 
-    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` when equal to `InhCold::DEFAULT`
-    /// and reusing `parent_cold` when unchanged from the parent.
+    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` for `DEFAULT` and reusing
+    /// `parent_cold` or a recent matching tail entry.
     #[inline]
     pub(in crate::runtime) fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
-        if cold == InhCold::DEFAULT {
-            return 0;
-        }
-        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) {
-            return parent_cold;
+        if cold == InhCold::DEFAULT { return 0; }
+        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) { return parent_cold; }
+        let start = self.inh_cold.len().saturating_sub(8);
+        if let Some(off) = self.inh_cold[start..].iter().rposition(|c| *c == cold) {
+            return (start + off) as u32 + 1;
         }
         let idx = self.inh_cold.len() as u32 + 1;
         self.inh_cold.push(cold);

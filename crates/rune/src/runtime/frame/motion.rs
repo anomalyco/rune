@@ -149,7 +149,6 @@ impl RuntimeCore {
             self.motion.set_scroll_hold_wake(None);
             return;
         };
-        self.paint.note_cycle_other_deadline();
         if !self.frame.live.visible() || self.time_scale <= 0.0 {
             self.motion.set_scroll_hold_wake(None);
             return;

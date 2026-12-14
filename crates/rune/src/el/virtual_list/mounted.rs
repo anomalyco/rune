@@ -217,7 +217,8 @@ impl VirtualList {
                 } else {
                     scroll_fill = burst;
                     let budget_px = vp * f64::from(cap);
-                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+                    let picked = self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px);
+                    self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
                 }
             }
             SelectBudget::PinnedFirst(shown) if pinned => {

@@ -112,6 +112,11 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn scroll_hold_wake(&self) -> Option<(f64, f64)> {
+        self.scroll_hold_wake
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set_scroll_hold_wake(&mut self, wake: Option<(f64, f64)>) {
         self.scroll_hold_wake = wake;
     }

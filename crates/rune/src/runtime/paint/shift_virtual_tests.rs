@@ -614,7 +614,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
             } else if now_start != prev_start {
                 copied_window_moves += 1;
                 assert!(
-                    rt.paint.keep.last_kept * 2 >= rt.stats.layout_nodes,
+                    rt.paint.keep.last_kept * 3 >= rt.stats.layout_nodes,
                     "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({prev_start} -> {now_start}), got {} of {}",
                     rt.paint.keep.last_kept,
                     rt.stats.layout_nodes

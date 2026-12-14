@@ -93,14 +93,8 @@ impl CachedQuads<'_> {
     #[inline]
     fn to_inst(&self, q: GlyphQuad, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
         let mut rect = q.rect;
-        if dx != 0.0 {
-            rect[0] += dx;
-        }
-        if dy != 0.0 {
-            rect[1] += dy;
-        } else {
-            rect[1] += 0.0;
-        }
+        rect[0] = (rect[0] + dx) + 0.0;
+        rect[1] = (rect[1] + dy) + 0.0;
         let sidx = (q.meta & STYLE_IDX_MASK) as usize;
         let style = if sidx == 0 {
             self.base_style
@@ -704,21 +698,6 @@ pub(super) fn translation_delta(
         }
     };
     let dy = if same_y {
-        if dc[1] != 0.0 {
-            let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-            let safe_fast = lead
-                || (meta.bounds[1] > m && meta.bounds[1] + dc[1] > m)
-                || (meta.bounds[3] < -m && meta.bounds[3] + dc[1] < -m);
-            if !safe_fast
-                && instances.iter().any(|q| {
-                    let y0 = q.rect[1] + dc[1];
-                    let y1 = y0 + q.rect[3];
-                    y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
-                })
-            {
-                return None;
-            }
-        }
         dc[1]
     } else {
         match valid_axis_delta(
@@ -727,25 +706,7 @@ pub(super) fn translation_delta(
             meta.min_half_dist[1],
             meta.dyadic_pens[1],
         )? {
-            AxisDelta::Proven(d) => {
-                let dy = d + dc[1];
-                let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-                let safe_fast = lead
-                    || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
-                    || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m);
-                // Proven clearance guarantees no `.5` tie flips sign across `Y = 0`; only a
-                // visible glyph with `a.top == 0` landing on exact `y0 == ±0.0` could flip sign.
-                if !safe_fast
-                    && instances.iter().any(|q| {
-                        let y0 = q.rect[1] + dy;
-                        let y1 = y0 + q.rect[3];
-                        y0 == 0.0 && y1 + 1.0 >= clip[1] && y0 - 1.0 <= clip[3]
-                    })
-                {
-                    return None;
-                }
-                dy
-            }
+            AxisDelta::Proven(d) => d + dc[1],
             AxisDelta::Dyadic(d) => {
                 let dy = d + dc[1];
                 let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];

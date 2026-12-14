@@ -35,6 +35,30 @@ macro_rules! dispatch_exec {
 mod feedback;
 mod teardown;
 
+#[inline]
+fn replace_u32_and_eq(dst: &mut Vec<u32>, src: impl Iterator<Item = u32>) -> bool {
+    let prev_len = dst.len();
+    let mut idx = 0usize;
+    let mut same = true;
+    for v in src {
+        if idx < prev_len {
+            if dst[idx] != v {
+                dst[idx] = v;
+                same = false;
+            }
+        } else {
+            dst.push(v);
+            same = false;
+        }
+        idx += 1;
+    }
+    if idx < prev_len {
+        dst.truncate(idx);
+        same = false;
+    }
+    same
+}
+
 impl PresentBridge {
     /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
     pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
@@ -87,6 +111,25 @@ impl PresentBridge {
         shader_offsets: impl Iterator<Item = u32>,
         mask_offsets: impl Iterator<Item = u32>,
     ) {
+        let mut base_unchanged = self.has_base_stream
+            && !self.last_commit_had_ops
+            && crate::content::instances_bytes_eq(&self.base_instances, instances)
+            && self.base_overlay_hits.len() == overlay_hits.len()
+            && self
+                .base_overlay_hits
+                .iter()
+                .zip(overlay_hits.iter())
+                .all(|(a, b)| {
+                    a[0].to_bits() == b[0].to_bits()
+                        && a[1].to_bits() == b[1].to_bits()
+                        && a[2].to_bits() == b[2].to_bits()
+                        && a[3].to_bits() == b[3].to_bits()
+                })
+            && if track_marks {
+                self.base_marks.as_deref() == Some(marks.as_slice())
+            } else {
+                self.base_marks.is_none()
+            };
         core::mem::swap(&mut self.base_instances, instances);
         core::mem::swap(&mut self.base_overlay_hits, overlay_hits);
         self.has_base_stream = true;
@@ -96,16 +139,15 @@ impl PresentBridge {
         } else {
             self.base_marks = None;
         }
-        self.base_surface_offsets.clear();
-        self.base_surface_offsets.extend(surface_offsets);
-        self.base_shader_offsets.clear();
-        self.base_shader_offsets.extend(shader_offsets);
-        self.base_mask_offsets.clear();
-        self.base_mask_offsets.extend(mask_offsets);
+        base_unchanged &= replace_u32_and_eq(&mut self.base_surface_offsets, surface_offsets);
+        base_unchanged &= replace_u32_and_eq(&mut self.base_shader_offsets, shader_offsets);
+        base_unchanged &= replace_u32_and_eq(&mut self.base_mask_offsets, mask_offsets);
 
         self.composite_and_splice(frame, instances, marks, overlay_hits, track_marks);
-        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
-        self.note_rearm_commit_advanced();
+        if !base_unchanged {
+            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+            self.note_rearm_commit_advanced();
+        }
         self.update_gauge();
     }
 

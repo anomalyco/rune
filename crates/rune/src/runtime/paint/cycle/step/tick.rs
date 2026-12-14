@@ -53,6 +53,7 @@ impl RuntimeCore {
             || !self.motion.rewind_can_record_unchanged(self.viewport)
             || self.motion.rewind().is_some_and(|r| !r.is_paused() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
+            || self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || self.loop_wake_due(d, wall))
             || self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall))
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }

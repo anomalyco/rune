@@ -467,18 +467,11 @@ impl RuntimeCore {
                     && base.2 >= MIN_UPLOAD_PREFIX_INSTANCES
                     && self.cert_frame_preconditions()
                 {
-                    let shared_cap = cur_len.min(base.2).min(cur_len.saturating_sub(suffix_len));
-                    for &sp in hold.clean_spans() {
-                        let (s, e) = (sp.start as usize, sp.end as usize);
-                        let disjoint = e <= dirty_min || (!any_delta && s >= dirty_max_end);
-                        if s >= prefix_len && e <= shared_cap && s < e && disjoint {
-                            clean_spans[span_count as usize] = sp;
-                            span_count += 1;
-                        }
-                    }
-                    if span_count > 0 {
-                        prefix_has_layers |= hold.prefix_has_layers;
-                    }
+                    spans::salvage_hold_interior_spans(
+                        hold, &self.instances, cur_len, prefix_len, suffix_len,
+                        (dirty_min, dirty_max_end), any_delta,
+                        &mut clean_spans, &mut span_count, &mut prefix_has_layers,
+                    );
                     if hold.suffix_len > suffix_len {
                         spans::salvage_hold_suffix_spans(
                             hold, pre_len, cur_len, prefix_len, suffix_len,

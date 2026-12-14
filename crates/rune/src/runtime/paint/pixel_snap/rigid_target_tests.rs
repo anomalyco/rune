@@ -498,6 +498,8 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
             Env::new(true, scale),
         );
         rt.set_system_reduced_motion(false);
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
         rt.frame(0.0);
         // 160 pt into the fold (integer px at every scale) so `hide_above` cuts 160 pt and
         // `scroll_by_cut` lands on 500.0 with zero phase residual; `after = 800` keeps `give = None`.
@@ -644,6 +646,8 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 Env::new(true, scale),
             );
             rt.set_system_reduced_motion(false);
+            rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+            rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
             rt.frame(0.0);
             rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 660.0));
             for _ in 0..6 {

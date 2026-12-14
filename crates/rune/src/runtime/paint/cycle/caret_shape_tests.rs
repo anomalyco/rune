@@ -521,6 +521,13 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     }
 
     let size = (128u32, 64u32);
+    // Warm GPU pipelines before starting `wall_start` so shader compilation cannot trip `MAX_GAP`.
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut fresh_renderers = [
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+        Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+    ]
+    .into_iter();
     let rev = Rc::new(Cell::new(0u64));
     let mut rt = Runtime::new(
         ArmShapeState {
@@ -534,7 +541,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
 
-    let render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {
+    let mut render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {
         let mut ref_rt = Runtime::new(
             ArmShapeState {
                 rev: Rc::new(Cell::new(rev_val)),
@@ -555,7 +562,9 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
             bytemuck::cast_slice::<Instance, u8>(&ref_rt.core().instances),
             "loop_step instances must match independent reference runtime bit-for-bit"
         );
-        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut fresh = fresh_renderers
+            .next()
+            .unwrap_or_else(|| Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST;
@@ -591,8 +600,6 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         fresh.submit(&gpu.queue, enc);
         rb.read(&gpu.device)
     };
-
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let draw = |renderer: &mut Renderer,
                 rt: &mut Runtime<ArmShapeState>,
                 looped: Option<&Vec<u32>>|

@@ -266,12 +266,26 @@ impl RuntimeCore {
                             && self.live_index(&h.path).is_some_and(|hi| {
                                 keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
                             }))
-                } else {
-                    delta < 0.0
-                        && self.fold_header_shut(&h.path)
+                } else if delta < 0.0 {
+                    (self.fold_header_shut(&h.path)
                         && self.live_index(&h.path).is_some_and(|hi| {
                             keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
-                        })
+                        }))
+                        || (delta.abs() <= 1.0 / 32.0
+                            && self.motion.fold_headers.iter().any(|(id, path)| {
+                                *path == h.path
+                                    && self.motion.grows.get(id).is_some_and(|g| g.shut() && !g.moving())
+                            })
+                            && self.scroll.scrolls.get(&self.tree.nodes[s].id).is_some_and(|st| {
+                                self.live_index(&h.path).is_some_and(|hi| {
+                                    let hdr_doc_y = f64::from(
+                                        self.tree.nodes[hi].target[1] - self.tree.nodes[s].target[1],
+                                    ) + self.virtual_layout_origin_between(hi, s);
+                                    hdr_doc_y - st.offset <= f64::from(h.inset) - 1.0 / 64.0
+                                })
+                            }))
+                } else {
+                    false
                 }
             });
             if delta.abs() < 1.0 / 64.0 {
@@ -409,11 +423,36 @@ impl RuntimeCore {
     /// compensation loop finishes.
     #[inline]
     pub(in crate::runtime) fn clear_finished_shut_holds(&mut self) {
-        for k in self.scroll.requests.keeps_mut() {
-            if let Some(h) = &mut k.hold {
+        if !self.scroll.requests.has_keeps() {
+            return;
+        }
+        let mut requests = std::mem::take(&mut self.scroll.requests);
+        for k in requests.keeps_mut() {
+            let Some(h) = &mut k.hold else { continue };
+            if !h.just_finished_shut {
+                continue;
+            }
+            let keep_shut = self.live_index(&k.path).is_some_and(|i| {
+                self.viewport_of(i)
+                    .filter(|&s| self.tree.nodes[s].path == k.viewport)
+                    .is_some_and(|s| {
+                        self.scroll.scrolls.get(&self.tree.nodes[s].id).is_some_and(|st| {
+                            self.live_index(&h.path).is_some_and(|hi| {
+                                let hdr_doc_y = f64::from(
+                                    self.tree.nodes[hi].target[1] - self.tree.nodes[s].target[1],
+                                ) + self.virtual_layout_origin_between(hi, s);
+                                let target = (hdr_doc_y - f64::from(h.inset)).clamp(0.0, st.max);
+                                hdr_doc_y - st.offset <= f64::from(h.inset) - 1.0 / 64.0
+                                    && st.offset > target + 1e-5
+                            })
+                        })
+                    })
+            });
+            if !keep_shut {
                 h.just_finished_shut = false;
             }
         }
+        self.scroll.requests = requests;
     }
 
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.

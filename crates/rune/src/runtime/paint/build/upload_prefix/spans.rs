@@ -182,6 +182,69 @@ pub(super) fn merge_clean_span(
     }
 }
 
+/// Salvages clean interior sub-spans from a promoted `Hold` proof's certified `clean_spans`
+/// around a follow-up splice's `[dirty_min..dirty_max_end)` window, clipping straddling spans
+/// into surviving pre-dirty (and, when `!any_delta`, post-dirty) slices `>= 32` instances.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn salvage_hold_interior_spans(
+    hold: crate::render::upload::prefix::UploadPrefixProof,
+    instances: &[Instance],
+    cur_len: usize,
+    prefix_len: usize,
+    suffix_len: usize,
+    dirty: (usize, usize),
+    any_delta: bool,
+    clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS],
+    span_count: &mut u8,
+    prefix_has_layers: &mut bool,
+) {
+    let (dirty_min, dirty_max_end) = dirty;
+    let shared_cap = cur_len
+        .min(hold.base_len)
+        .min(cur_len.saturating_sub(suffix_len));
+    let mut try_push = |start: usize, end: usize, trimmed: bool| {
+        if end.saturating_sub(start) < MIN_CLEAN_SPAN_INSTANCES
+            || end > instances.len()
+            || end > u32::MAX as usize
+        {
+            return;
+        }
+        let has_layers = if trimmed {
+            let (hl, _, balanced) = classify_layer_and_effect(&instances[start..end]);
+            if !balanced {
+                return;
+            }
+            hl
+        } else {
+            hold.prefix_has_layers
+        };
+        let cand = UploadCleanSpan::new(start as u32, end as u32);
+        let count = (*span_count as usize).min(MAX_INTERIOR_CLEAN_SPANS);
+        if clean_spans[..count]
+            .iter()
+            .any(|sp| cand.start < sp.end && sp.start < cand.end)
+        {
+            return;
+        }
+        merge_clean_span(clean_spans, span_count, cand, has_layers, prefix_has_layers);
+    };
+    for &sp in hold.clean_spans() {
+        let (s, e) = (sp.start as usize, sp.end as usize);
+        if s >= e {
+            continue;
+        }
+        let disjoint = e <= dirty_min || (!any_delta && s >= dirty_max_end);
+        if s >= prefix_len && e <= shared_cap && disjoint {
+            try_push(s, e, false);
+            continue;
+        }
+        try_push(s.max(prefix_len), e.min(dirty_min).min(shared_cap), true);
+        if !any_delta {
+            try_push(s.max(dirty_max_end).max(prefix_len), e.min(shared_cap), true);
+        }
+    }
+}
+
 /// Salvages clean interior spans from a promoted `Hold` proof's certified trailing suffix when the
 /// follow-up splice shrinks or invalidates `suffix_len` (e.g. a variable-arity trailing shape
 /// splice where `[hold_suffix_start..dirty_min)` remains untouched at identical offsets).

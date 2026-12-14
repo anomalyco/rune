@@ -281,6 +281,8 @@ pub struct PresentBridge {
     pose_arm_yield: pose::PoseArmYield,
     /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
     base_stream_rev: u64,
+    /// Whether the most recent `commit_captures` emitted a snapshot or non-empty patch.
+    last_commit_had_ops: bool,
     /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
     /// repeated non-pose frames that did not rebuild the retained scene).
     last_arm_attempted_rev: u64,
@@ -394,6 +396,7 @@ impl PresentBridge {
             lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
             pose_arm_yield: pose::PoseArmYield::Healthy,
             base_stream_rev: 0,
+            last_commit_had_ops: true,
             last_arm_attempted_rev: 0,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,

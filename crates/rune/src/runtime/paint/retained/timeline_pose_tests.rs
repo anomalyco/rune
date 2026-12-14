@@ -203,7 +203,7 @@ fn on_near_top_if_and_far_from_bottom_if_bound_certificate_and_fire_once_on_cros
             .key("vlist")
             .w_full()
             .growth(GrowthSpec::default())
-            .virtual_overscan(2.0, 1.2)
+            .virtual_overscan(2.0, 0.5)
             .virtual_rows(
                 20,
                 30.0,
