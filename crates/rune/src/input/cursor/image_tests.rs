@@ -247,6 +247,7 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pure_rust_cursor_nearest_preserves_crisp_pixels_across_scales() {
     // 2x2 pixel-art checkerboard doubled to 4x4: downscaling to 2x2 must recover exact 1-bit edges.
@@ -271,16 +272,20 @@ fn pure_rust_cursor_nearest_preserves_crisp_pixels_across_scales() {
     assert_eq!(resize_nearest(&down, 2, 2, 2, 2), down);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed() {
-    // Solid colors (opaque and translucent) stay exact on downscale, upscale, and odd sizes.
-    for color in [[40u8, 120, 220, 255], [200, 80, 30, 128], [0, 0, 0, 0]] {
+    // Solid opaque and transparent colors stay exact; translucent colors stay within 1 LSB of u8 premul round-trip.
+    for (color, tol) in [([40u8, 120, 220, 255], 0u8), ([200, 80, 30, 128], 1), ([0, 0, 0, 0], 0)] {
         for ((sw, sh), (dw, dh)) in [((32, 20), (16, 10)), ((16, 10), (48, 30)), ((33, 17), (24, 13)), ((1, 1), (4, 4))] {
             let src = color.repeat((sw * sh) as usize);
             let got = resample_triangle_premul(&src, sw, sh, dw, dh);
             let want = if color[3] == 0 { [0, 0, 0, 0] } else { color };
             assert!(
-                got.as_chunks::<4>().0.iter().all(|&p| p == want),
+                got.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&p| p[3] == want[3] && (0..3).all(|c| p[c].abs_diff(want[c]) <= tol)),
                 "solid {color:?} {sw}x{sh}->{dw}x{dh} drifted",
             );
         }

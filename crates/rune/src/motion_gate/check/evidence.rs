@@ -225,6 +225,7 @@ impl SheetImage {
         enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let mut writer = enc.write_header().map_err(std::io::Error::other)?;
         writer.write_image_data(&self.data).map_err(std::io::Error::other)?;
+        writer.finish().map_err(std::io::Error::other)?;
         Ok(())
     }
 }
