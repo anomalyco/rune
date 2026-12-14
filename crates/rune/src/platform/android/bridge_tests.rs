@@ -402,9 +402,8 @@ mod jni_attach_tests {
                 assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 0);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
                 // SAFETY: `MOCK_VM` lives for the entire process.
-                assert!(
-                    unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) }.is_some()
-                );
+                let attached = unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) };
+                assert!(attached.is_some());
                 assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
                 assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 0);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
@@ -456,9 +455,8 @@ mod jni_attach_tests {
                 let vm = MOCK_VM.0.get().cast::<c_void>();
                 set_tls_state_for_test(STATE_TLS_TEARING_DOWN);
                 // SAFETY: `MOCK_VM` lives for the entire process.
-                assert!(
-                    unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) }.is_some()
-                );
+                let attached = unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) };
+                assert!(attached.is_some());
                 assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 1);
             })
