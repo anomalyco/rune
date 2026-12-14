@@ -252,9 +252,11 @@ fn try_reuse_live_core(
     Some(Arc::clone(core))
 }
 
-fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
+/// Estimates backing bytes of `nodes`, deduplicating `Rc`s already owned by `memo_owned` so cold
+/// `MemoCache` entries are not double-counted while unmemoized / `ParkedKey::List` closures are.
+fn estimate_nodes_backing_bytes(nodes: &[Node], memo_owned: &HashSet<usize>) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
-    let mut seen: HashSet<usize> = HashSet::default();
+    let mut seen: HashSet<usize> = memo_owned.clone();
     let mut bytes = 0usize;
     for n in nodes {
         if let Some(p) = n.path.as_rc()
@@ -270,11 +272,13 @@ fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
         if let Some(h) = n.handlers.get()
             && seen.insert(std::ptr::from_ref(h).addr())
         {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(h));
+            bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(h))
+                .saturating_add(h.inline_closure_heap_bytes_dedup(&mut seen));
             if let Some(r) = h.rare.get()
                 && seen.insert(std::ptr::from_ref(r).addr())
             {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(r));
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(r))
+                    .saturating_add(r.closure_heap_bytes_dedup(&mut seen));
             }
         }
         if let Some(ex) = n.vis.cold.extra_get()
@@ -436,6 +440,7 @@ fn build_parked_subtree(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     outgoing_epoch: u64,
     nested_flats: Box<[NestedFlat]>,
+    memo_owned: &HashSet<usize>,
     max_bytes: usize,
 ) -> Option<ParkedFlatSubtree> {
     let slice = &old_nodes[flat.start..flat.start + flat.len];
@@ -583,7 +588,7 @@ fn build_parked_subtree(
     let virtuals_bytes: usize = parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
     let snap_bytes = layout_snap.as_ref().map_or(0, ParkedLayoutSnap::estimated_bytes);
     let estimated_bytes = size_of::<ParkedFlatCore>()
-        .saturating_add(estimate_nodes_backing_bytes(&nodes))
+        .saturating_add(estimate_nodes_backing_bytes(&nodes, memo_owned))
         .saturating_add(nodes.len().saturating_mul(size_of::<Node>() + size_of::<CompactStyle>() + size_of::<u32>()))
         .saturating_add(snap_bytes)
         .saturating_add(measures.len().saturating_mul(size_of::<(u32, u64)>()))
@@ -728,6 +733,10 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     // containment check against all previously parked spans without an O(M^2) vector scan.
     let mut max_covered_end = 0usize;
     let old_live = &old_nodes[..old_present_len];
+    let mut memo_owned: HashSet<usize> = HashSet::default();
+    if !memo.is_empty() {
+        memo.seed_owned_rc_addrs(&mut memo_owned);
+    }
 
     for (key, start, len) in candidates {
         if memo.park_staging.len() >= MAX_PARKED_SUBTREES
@@ -778,6 +787,7 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             virtuals,
             outgoing_epoch,
             nested,
+            &memo_owned,
             max_bytes.saturating_sub(staged_bytes),
         ) {
             staged_nodes += parked.core.nodes.len();

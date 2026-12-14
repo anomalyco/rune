@@ -191,6 +191,10 @@ impl FixedSizeHeap {
     fn is_full(&self) -> bool {
         self.availability == 0
     }
+
+    fn is_empty(&self) -> bool {
+        self.availability == !0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -253,15 +257,97 @@ impl CpuPool {
         Ok(handle)
     }
 
-    pub(super) fn free_handle(&mut self, handle: Handle) {
+    /// Rune: frees `handle` and returns any popped surplus trailing empty heaps (keeping a 1-heap
+    /// warm floor) so callers drop COM `ID3D12DescriptorHeap` handles strictly after releasing the
+    /// `CpuPool` mutex.
+    #[must_use = "drop retired heaps after releasing the CpuPool mutex"]
+    pub(super) fn free_handle(&mut self, handle: Handle) -> RetiredHeaps {
+        let mut retired = RetiredHeaps::default();
+        self.free_handle_into(handle, &mut retired);
+        retired
+    }
+
+    pub(super) fn free_handle_into(&mut self, handle: Handle, retired: &mut RetiredHeaps) {
         self.heaps[handle.heap_index].free_handle(handle.raw);
         self.available_heap_indices.insert(handle.heap_index);
+        // Rune: pop surplus trailing empty heaps (keeping a 1-heap warm floor) so peak
+        // descriptor bursts do not hold COM ID3D12DescriptorHeaps and Vec capacity permanently.
+        let mut popped = false;
+        while self.heaps.len() > 1 && self.heaps.last().is_some_and(FixedSizeHeap::is_empty) {
+            let last = self.heaps.len() - 1;
+            if let Some(heap) = self.heaps.pop() {
+                retired.push(heap);
+            }
+            self.available_heap_indices.remove(last);
+            popped = true;
+        }
+        if popped {
+            let len = self.heaps.len();
+            let cap = self.heaps.capacity();
+            if cap >= 8 && len.saturating_mul(4) <= cap {
+                self.heaps.shrink_to(len.saturating_mul(2).max(4));
+            }
+        }
+    }
+}
+
+/// Rune: trailing empty descriptor heaps popped under `CpuPool`'s mutex so callers drop the
+/// underlying COM `ID3D12DescriptorHeap` handles outside the lock (zero heap allocation for 0 or 1
+/// retired heap).
+#[derive(Default)]
+pub(super) struct RetiredHeaps {
+    first: Option<FixedSizeHeap>,
+    rest: Vec<FixedSizeHeap>,
+}
+
+impl RetiredHeaps {
+    fn push(&mut self, heap: FixedSizeHeap) {
+        if self.first.is_none() {
+            self.first = Some(heap);
+        } else {
+            self.rest.push(heap);
+        }
+    }
+}
+
+/// Rune: retained `CpuHeapInner::stage` capacity floor after clearing a bind-group upload batch.
+const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
+
+/// Rune: thin `Vec` wrapper for `CpuHeapInner::stage` that applies 4x/2x hysteresis `shrink_to`
+/// on `clear()` so peak descriptor bursts do not retain oversized staging buffers permanently.
+pub(super) struct StageVec(Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>);
+
+impl StageVec {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn clear(&mut self) {
+        let used = self.0.len();
+        self.0.clear();
+        let shrink_trigger = used.saturating_mul(4).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
+        if self.0.capacity() > shrink_trigger {
+            self.0
+                .shrink_to(used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY));
+        }
+    }
+
+    pub(super) fn push(&mut self, handle: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.0.push(handle);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn as_ptr(&self) -> *const Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.0.as_ptr()
     }
 }
 
 pub(super) struct CpuHeapInner {
     pub _raw: Direct3D12::ID3D12DescriptorHeap,
-    pub stage: Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub stage: StageVec,
 }
 
 pub(super) struct CpuHeap {
@@ -295,7 +381,7 @@ impl CpuHeap {
         Ok(Self {
             inner: Mutex::new(CpuHeapInner {
                 _raw: raw,
-                stage: Vec::new(),
+                stage: StageVec::new(),
             }),
             start,
             handle_size,

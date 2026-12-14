@@ -4831,6 +4831,7 @@ name = "rune-highlights"
 version = "0.0.1"
 dependencies = [
  "js-sys",
+ "procwatch",
  "rustc-hash 2.1.3",
  "unicode-ident",
  "wasm-bindgen",
