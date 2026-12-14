@@ -102,6 +102,8 @@ fn tooltip_icons(snap: &FrameSnapshot) -> Vec<([f32; 4], &str, Option<Color>)> {
 
 #[test]
 fn plain_and_multi_row_keycap_tooltips_emit_runs_and_keycaps_without_diagnostics_or_atlas_uploads() {
+    let _ltr = RtlGuard::set(false);
+
     fn view(_: &(), _: &mut Cx<()>) -> El {
         el().w_full()
             .h_full()
@@ -175,12 +177,20 @@ fn plain_and_multi_row_keycap_tooltips_emit_runs_and_keycaps_without_diagnostics
     assert_eq!(icons.len(), 1, "expected 1 command icon keycap: {icons:?}");
     let (icon_rect, _, tint) = icons[0];
     assert!(icon_rect[2] > 0.0 && icon_rect[3] > 0.0);
-    assert!(tint.is_some(), "monochrome modifier icon must be tinted");
+    let icon_tint = tint.expect("monochrome modifier icon must be tinted");
+    assert!(
+        (icon_tint.a - HelpLook::system(true).key.ink.a).abs() < 1e-3,
+        "monochrome keycap icon alpha {} must match key.ink.a {}",
+        icon_tint.a,
+        HelpLook::system(true).key.ink.a
+    );
     assert!(icon_rect[0] >= caps[1].0.rect[0] && icon_rect[0] + icon_rect[2] <= caps[1].0.rect[0] + caps[1].0.rect[2] + 0.5);
 }
 
 #[test]
 fn arrow_and_shadow_keep_diagnostics_while_emitting_tooltip_text_and_keycaps() {
+    let _ltr = RtlGuard::set(false);
+
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         cx.help_look(HelpLook::system(true).arrow(5.0).shadows([Shadow {
             x: 0.0,
@@ -276,13 +286,57 @@ fn rtl_layout_and_mid_fade_scale_emit_balanced_scaled_commands() {
     assert!(mid_caps[0].0.rect[2] < settled_caps[0].0.rect[2]);
     assert!(mid_caps[0].1.a > 0.0 && mid_caps[0].1.a < settled_caps[0].1.a);
 
+    let scale_ratio = mid_card.0.rect[2] / settled_card.0.rect[2];
+    let alpha_ratio = mid_card.1.a / settled_card.1.a;
     let mid_search = tooltip_runs(&mid)
         .into_iter()
         .find(|r| &r.display[r.bytes.clone()] == "Search")
         .expect("mid Search run");
     assert!(mid_search.color.a > 0.0 && mid_search.color.a < settled_search.color.a);
     assert_ne!(mid_search.baseline_origin, settled_search.baseline_origin);
-    assert!(mid.commands.iter().any(|c| matches!(c, PaintCommand::PushOpacityGroup(a) if *a > 0.0 && *a < 1.0)));
+    assert!(mid_search.style.size < settled_search.style.size);
+    assert!(
+        ((mid_search.style.size / settled_search.style.size) - scale_ratio).abs() < 0.02,
+        "mid-fade row font size {} vs settled {} must track scale ratio {scale_ratio}",
+        mid_search.style.size,
+        settled_search.style.size
+    );
+    let settled_key = tooltip_runs(&settled)
+        .into_iter()
+        .find(|r| &r.display[r.bytes.clone()] == "K")
+        .expect("settled K run");
+    let mid_key = tooltip_runs(&mid)
+        .into_iter()
+        .find(|r| &r.display[r.bytes.clone()] == "K")
+        .expect("mid K run");
+    assert!(mid_key.style.size < settled_key.style.size);
+    assert!(
+        ((mid_key.style.size / settled_key.style.size) - scale_ratio).abs() < 0.02,
+        "mid-fade keycap font size {} vs settled {} must track scale ratio {scale_ratio}",
+        mid_key.style.size,
+        settled_key.style.size
+    );
+    let settled_icon_op = settled
+        .commands
+        .iter()
+        .find_map(|c| match c { PaintCommand::PushOpacityGroup(a) => Some(*a), _ => None })
+        .expect("settled color keycap icon must carry key.ink.a opacity group");
+    let expected_ink_a = HelpLook::system(true).key.ink.a;
+    assert!(
+        (settled_icon_op - expected_ink_a).abs() < 1e-3,
+        "settled color keycap icon opacity {settled_icon_op} must match key.ink.a {expected_ink_a}"
+    );
+    let mid_icon_op = mid
+        .commands
+        .iter()
+        .find_map(|c| match c { PaintCommand::PushOpacityGroup(a) => Some(*a), _ => None })
+        .expect("mid-fade color keycap icon must carry key.ink.a * alpha opacity group");
+    assert!(mid_icon_op > 0.0 && mid_icon_op < settled_icon_op);
+    assert!(
+        (mid_icon_op - expected_ink_a * alpha_ratio).abs() < 1e-2,
+        "mid-fade color keycap icon opacity {mid_icon_op} must match key.ink.a * alpha ({})",
+        expected_ink_a * alpha_ratio
+    );
 }
 
 #[test]
