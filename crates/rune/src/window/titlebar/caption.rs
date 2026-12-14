@@ -158,22 +158,25 @@ fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h
         CaptionButton::Close => (CLOSE_RED, CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA)),
         _ => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol.alpha(symbol.a * PRESSED_ALPHA)),
     };
-    let hover_motion = if hovered_only || pressing {
-        crate::Anim::INSTANT
-    } else {
-        crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
-    };
-    let hover_wash = el()
-        .key("hover-wash")
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .fill(hover_fill)
-        .opacity(if hovered_only { 1.0 } else { 0.0 })
-        .opacity_motion(hover_motion)
-        .a11y_hidden();
-    // Pressing while hover-wash is mid-fade keeps the same 0.0 opacity target, so mark it
-    // instant_changes() to cancel the running fade on frame 0 instead of stacking behind press-wash.
-    let hover_wash = if pressing { hover_wash.instant_changes() } else { hover_wash };
+    // Omit hover-wash while pressing (with Transition::none()) so pressing cancels any in-flight
+    // hover-leave fade on frame 0 — even alongside a simultaneous Tx::instant() commit — and never
+    // stacks behind press-wash.
+    let hover_wash = (!pressing).then(|| {
+        let hover_motion = if hovered_only {
+            crate::Anim::INSTANT
+        } else {
+            crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
+        };
+        el()
+            .key("hover-wash")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .fill(hover_fill)
+            .opacity(if hovered_only { 1.0 } else { 0.0 })
+            .opacity_motion(hover_motion)
+            .transition(crate::Transition::none())
+            .a11y_hidden()
+    });
     let press_wash = el()
         .key("press-wash")
         .absolute(0.0, 0.0)
@@ -213,7 +216,7 @@ fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h
     let e = button_el(caption, button)
         .size(w, h)
         .motion_intent(crate::MotionIntent::CUT | crate::MotionIntent::COMPOSITE)
-        .child(hover_wash)
+        .children(hover_wash)
         .child(press_wash)
         .child(symbol_node);
     // The mouse presses them through the window procedure; assistive technology invokes these.

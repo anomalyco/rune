@@ -43,7 +43,7 @@ fn is_descendant(rt: &Runtime<()>, mut idx: usize, ancestor: usize) -> bool {
     false
 }
 
-fn descendant_idx(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> usize {
+fn try_descendant_idx(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> Option<usize> {
     let ancestor = node_idx(rt, ancestor_key);
     rt.tree
         .nodes
@@ -51,11 +51,21 @@ fn descendant_idx(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> usize {
         .enumerate()
         .find(|&(i, n)| is_descendant(rt, i, ancestor) && n.key.as_deref() == Some(key))
         .map(|(i, _)| i)
+}
+
+fn descendant_idx(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> usize {
+    try_descendant_idx(rt, ancestor_key, key)
         .unwrap_or_else(|| panic!("missing descendant {key} under {ancestor_key}"))
 }
 
 fn descendant_opacity(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> f32 {
-    let node = &rt.tree.nodes[descendant_idx(rt, ancestor_key, key)];
+    let Some(idx) = try_descendant_idx(rt, ancestor_key, key) else {
+        return 0.0;
+    };
+    let node = &rt.tree.nodes[idx];
+    if !rt.scene.contains(node.id) {
+        return 0.0;
+    }
     rt.scene.get(node.id, prop::OPACITY).unwrap_or(node.vis.opacity)
 }
 
@@ -168,41 +178,60 @@ fn windows_caption_hover_snaps_in_fades_out_150ms_and_drops_instantly_on_press()
     assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
     assert!(descendant_opacity(&rt, "rune-caption-minimize", "press-wash").abs() < 1e-4);
 
-    // Mid-fade press (Hovered -> Idle -> Pressed while hover-wash is still fading toward 0.0)
-    // must cancel the running hover-leave fade immediately so hover-wash never stacks under press-wash.
-    rt.set_caption(Some(Caption {
-        state: CaptionState::Hovered(CaptionButton::Minimize),
-        ..win_caption
-    }));
-    rt.frame(0.0);
-    assert!((descendant_opacity(&rt, "rune-caption-minimize", "hover-wash") - 1.0).abs() < 1e-4);
-    rt.set_caption(Some(win_caption));
-    rt.frame(0.0);
-    rt.frame(0.075);
-    let hover_wash_id = rt.tree.nodes[descendant_idx(&rt, "rune-caption-minimize", "hover-wash")].id;
-    let mid_before_press = descendant_opacity(&rt, "rune-caption-minimize", "hover-wash");
-    assert!((mid_before_press - 0.5).abs() < 0.02, "expected ~0.5 mid-fade before press, got {mid_before_press}");
-    assert!(rt.scene.store().is_animating(hover_wash_id, prop::OPACITY));
+    // Mid-fade press (Hovered -> Idle -> Pressed while hover-wash is still fading toward 0.0),
+    // both on a normal animated commit and combined with a simultaneous Tx::instant() commit,
+    // must unmount hover-wash on frame 0 so it never stacks under press-wash.
+    for with_tx_instant in [false, true] {
+        rt.set_caption(Some(Caption {
+            state: CaptionState::Hovered(CaptionButton::Minimize),
+            ..win_caption
+        }));
+        rt.frame(0.0);
+        assert!(
+            (descendant_opacity(&rt, "rune-caption-minimize", "hover-wash") - 1.0).abs() < 1e-4,
+            "with_tx_instant={with_tx_instant}: hover-wash must snap to 1.0 before leave",
+        );
 
-    rt.set_caption(Some(Caption {
-        state: CaptionState::Pressed { button: CaptionButton::Minimize, over: true },
-        ..win_caption
-    }));
-    rt.frame(0.0);
-    assert!(
-        descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4,
-        "mid-fade press must cancel hover-wash to 0.0 on frame 0",
-    );
-    assert!(
-        !rt.scene.store().is_animating(hover_wash_id, prop::OPACITY),
-        "mid-fade press must stop the running hover-wash opacity track",
-    );
-    assert!(
-        (descendant_opacity(&rt, "rune-caption-minimize", "press-wash") - 1.0).abs() < 1e-4,
-        "mid-fade press must raise press-wash immediately",
-    );
-    rt.frame(0.05);
-    assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
+        rt.set_caption(Some(win_caption));
+        rt.frame(0.0);
+        rt.frame(0.075);
+        let hover_wash_id = rt.tree.nodes[descendant_idx(&rt, "rune-caption-minimize", "hover-wash")].id;
+        let mid_before_press = descendant_opacity(&rt, "rune-caption-minimize", "hover-wash");
+        assert!(
+            (mid_before_press - 0.5).abs() < 0.02,
+            "with_tx_instant={with_tx_instant}: expected ~0.5 mid-fade before press, got {mid_before_press}",
+        );
+        assert!(rt.scene.store().is_animating(hover_wash_id, prop::OPACITY));
+
+        if with_tx_instant {
+            rt.update(|_, tx| tx.instant());
+        }
+        rt.set_caption(Some(Caption {
+            state: CaptionState::Pressed { button: CaptionButton::Minimize, over: true },
+            ..win_caption
+        }));
+        rt.frame(0.0);
+        assert!(
+            !rt.scene.contains(hover_wash_id),
+            "with_tx_instant={with_tx_instant}: mid-fade press must unmount hover-wash on frame 0",
+        );
+        assert!(
+            descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4,
+            "with_tx_instant={with_tx_instant}: hover-wash opacity must be 0.0 on frame 0",
+        );
+        assert!(
+            (descendant_opacity(&rt, "rune-caption-minimize", "press-wash") - 1.0).abs() < 1e-4,
+            "with_tx_instant={with_tx_instant}: press-wash must raise immediately",
+        );
+        rt.frame(0.05);
+        assert!(!rt.scene.contains(hover_wash_id));
+        assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
+
+        // Returning to Idle after press remounts hover-wash cleanly at 0.0.
+        rt.set_caption(Some(win_caption));
+        rt.frame(0.0);
+        assert!(descendant_opacity(&rt, "rune-caption-minimize", "hover-wash").abs() < 1e-4);
+    }
 }
 
 #[test]
