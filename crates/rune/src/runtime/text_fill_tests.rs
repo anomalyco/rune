@@ -911,3 +911,46 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
     );
     let _ = rt.core_mut().text.clear_family_features("Inter");
 }
+
+#[test]
+fn focused_multiline_input_defers_fill_until_after_frame_zero_paint() {
+    struct InputState {
+        edit: crate::TextEdit,
+    }
+    let body = (0..320)
+        .map(|i| format!("line {i:03} ok"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut edit = crate::TextEdit::new(body);
+    edit.focused = true;
+    fn view(s: &InputState, _: &mut Cx<InputState>) -> El {
+        col()
+            .size(280.0, 100.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                crate::text_input(&s.edit, TextStyle::new(12.0, 400.0).mono())
+                    .key("editor")
+                    .w(260.0)
+                    .wrap()
+                    .by_line()
+                    .on_edit(|s: &mut InputState| &mut s.edit),
+            )
+    }
+    let mut rt = Runtime::new(InputState { edit }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        doc_layout(&rt, "editor").waiting(),
+        "focused multi-line text_input must keep waiting() true after frame 0 paint",
+    );
+    let mut filled = false;
+    for _ in 0..1_000 {
+        rt.frame(1.0 / 60.0);
+        if !doc_layout(&rt, "editor").waiting() {
+            filled = true;
+            break;
+        }
+    }
+    assert!(filled, "background fill must finish shaping focused text_input on frame 1+");
+}

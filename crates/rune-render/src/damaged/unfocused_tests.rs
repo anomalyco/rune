@@ -235,3 +235,64 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
     renderer.set_window_focused_at(true, t0 + Duration::from_secs(3));
     assert!(!renderer.is_damage_suppressed_unfocused());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some(device) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default()))
+            .ok()
+            .map(|(d, _)| d)
+    }) else {
+        return;
+    };
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("current finish_draw retained"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let policy = RetainedDamagePolicy::Standard;
+    let start = rune_core::time::now();
+    let at = |ms| start + Duration::from_millis(ms);
+
+    let mut st = RetainedState::Current {
+        last_partial_at: at(100),
+        unfocused_since: None,
+        retained: Retained {
+            texture: texture.into(),
+            view,
+            view_format: wgpu::TextureFormat::Rgba8Unorm,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+            scroll_back: None,
+        },
+        frames_since_partial: 3,
+    };
+
+    st.step_with_clock(RetainedEvent::FinishDraw { partial: false }, policy, || at(250));
+    assert!(matches!(
+        st,
+        RetainedState::Current { frames_since_partial: 4, last_partial_at, .. } if last_partial_at == at(100)
+    ));
+
+    st.step_with_clock(RetainedEvent::FinishDraw { partial: true }, policy, || at(400));
+    assert!(matches!(
+        st,
+        RetainedState::Current { frames_since_partial: 0, last_partial_at, .. } if last_partial_at == at(400)
+    ));
+
+    st.step_with_clock(RetainedEvent::FinishDraw { partial: false }, policy, || at(550));
+    assert!(matches!(
+        st,
+        RetainedState::Current { frames_since_partial: 1, last_partial_at, .. } if last_partial_at == at(400)
+    ));
+}

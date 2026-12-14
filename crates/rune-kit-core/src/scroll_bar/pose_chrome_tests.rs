@@ -260,10 +260,12 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
     );
 
     let _ = rt_to.present_arm_pose_headless(target_px).unwrap();
-    rt_to.wheel_event(
-        WheelEvent::new(0.0, -320.0).at(120.0, 100.0).phase(GesturePhase::Began).precise(true).notch(false),
-    );
-    let _ = rt_to.present_step_pose_headless(target_px).unwrap();
+    for phase in [GesturePhase::Began, GesturePhase::Moved] {
+        rt_to.wheel_event(
+            WheelEvent::new(0.0, -420.0).at(120.0, 100.0).phase(phase).precise(true).notch(false),
+        );
+        let _ = rt_to.present_step_pose_headless(target_px).unwrap();
+    }
 
     let thumb1 = find_rect(&rt_to, "thumb");
     assert!(thumb1[1] > thumb0[1] + thumb0[3] + 8.0);
@@ -644,10 +646,12 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
     bar.inside.set(false);
     assert!(!bar.revealed(), "bar is now unrevealed while still in Phase::HeldScrolled");
 
-    // Advance past remaining WheelEase + the 100 ms `HAND_HOLD` deadline (`0.14 s`), plus an extra
-    // idle `0.05 s` frame hitting `try_skip_idle_build(true)`.
+    // Advance past remaining WheelEase (`0.14 s`, arming `HAND_HOLD`), fire the 100 ms `HAND_HOLD`
+    // Full frame (`0.11 s`), then step an idle `0.05 s` frame hitting `try_skip_idle_build(true)`.
     let _ = rt.frame(0.14);
     clock_s += 0.14;
+    let _ = rt.frame(0.11);
+    clock_s += 0.11;
     let _ = rt.frame(0.05);
     clock_s += 0.05;
     assert!(
@@ -662,9 +666,9 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
         "wake_deadline {wake} must target ~800 ms hold_until (now={clock_s})"
     );
 
-    // Advance past `hold_until` (`+0.70 s`): `poll_expired_pose_hold` transitions straight to
+    // Advance past `hold_until` (`+0.55 s`): `poll_expired_pose_hold` transitions straight to
     // `Phase::Hidden` + `Opacity::Set(0.0)` (`200 ms` `CSS_FADE`), NOT a second 800 ms hold!
-    let _ = rt.frame(0.70);
+    let _ = rt.frame(0.55);
     let _ = rt.frame(0.08);
     let mid_opacity = bar_opacity(&rt);
     assert!(

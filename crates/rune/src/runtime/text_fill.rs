@@ -315,6 +315,12 @@ impl RuntimeCore {
         reach: Option<f32>,
         scope: TextFillScope,
     ) -> bool {
+        // Before the first paint, `paint.text_rows` is empty; let frame 0 paint with its
+        // viewport-deferred `ParagraphLayout` intact and record true visible rows before
+        // background fill runs on frame 1+.
+        if budget != std::time::Duration::MAX && self.paint.drawn.is_empty() {
+            return false;
+        }
         // Candidate entry: `(node_idx, is_input, rows, priority_tier)`.
         // Tier 0: visible painted nodes (`paint.text_rows`) and the focused node.
         // Tier 1: unpainted off-screen waiting `input` nodes.
