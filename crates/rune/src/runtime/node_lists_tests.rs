@@ -59,6 +59,7 @@ fn in_step(rt: &mut Runtime<S>, card: bool) -> Rc<NodeLists> {
 fn the_lists_follow_the_nodes_through_commits_memo_reuse_remounts_and_exits() {
     let mut rt = Runtime::new(S { show: true, rows: 100, extra: 0 }, view, (300.0, 400.0), Env::default());
     frames(&mut rt, 4, 1.0 / 60.0);
+    while rt.frame(1.0 / 60.0) {}
     let first = in_step(&mut rt, true);
     rt.frame(1.0 / 60.0);
     assert!(Rc::ptr_eq(&first, &rt.core_mut().node_lists()), "a frame without a commit keeps the lists");

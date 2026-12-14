@@ -67,6 +67,7 @@ impl RuntimeCore {
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut bits = 0u32;
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
@@ -86,11 +87,13 @@ impl RuntimeCore {
                 &mut versioned_shape_nodes,
                 |_| {},
                 |packed| {
-                    debug_assert!(
-                        fade_stops.is_none_or(|prev| prev == packed),
-                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                    );
-                    fade_stops = Some(packed);
+                    if node_idx < present_len {
+                        debug_assert!(
+                            fade_stops.is_none_or(|prev| prev == packed),
+                            "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
+                        );
+                        fade_stops = Some(packed);
+                    }
                 },
             );
         }
@@ -121,7 +124,7 @@ impl RuntimeCore {
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
-        let (mut bits, mut fade_stops) = {
+        let (mut bits, fade_stops) = {
             let summary = &self.commit.apply_scratch.prev_summary;
             let f = &summary.flags;
             versioned_shape_nodes.clear();
@@ -179,19 +182,13 @@ impl RuntimeCore {
                 &mut input_indices.portal_roots,
                 &mut versioned_shape_nodes,
                 |_| {},
-                |packed| {
-                    debug_assert!(
-                        fade_stops.is_none_or(|prev| prev == packed),
-                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                    );
-                    fade_stops = Some(packed);
-                },
+                |_| {},
             );
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
         #[cfg(test)]
-        self.assert_incremental_flags_parity(bits, fade_stops);
+        self.assert_incremental_flags_parity(bits, fade_stops, present_len);
         self.apply_node_flags(bits, fade_stops)
     }
 
@@ -439,7 +436,7 @@ impl RuntimeCore {
 
 #[cfg(test)]
 impl RuntimeCore {
-    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>) {
+    fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>, present_len: usize) {
         let (mut key_layers, mut above_overlays, mut span_y_nodes, mut inputs, mut default_buttons) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (
@@ -476,7 +473,9 @@ impl RuntimeCore {
                 &mut shapes,
                 |_| {},
                 |packed| {
-                    fresh_stops = Some(packed);
+                    if idx < present_len {
+                        fresh_stops = Some(packed);
+                    }
                 },
             );
         }

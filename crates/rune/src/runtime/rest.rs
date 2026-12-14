@@ -184,6 +184,8 @@ impl RuntimeCore {
                     input.clear_pixel_closures();
                 }
             }
+            self.tree.nodes_changed();
+            self.tree.lists.forget();
             dropped = true;
         }
         if has_virtual_pixels {
@@ -363,7 +365,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
         self.prune_path_ids();
-        self.tree.rest(false, !self.commit.memo.is_empty());
+        self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.trim_after_view_close();
         self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {

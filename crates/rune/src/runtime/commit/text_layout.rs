@@ -20,7 +20,7 @@ use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_live,
     compute_layout_with_trailing_masked, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot,
+    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[cfg(test)]
 use leaf_measure::placeholder_height;

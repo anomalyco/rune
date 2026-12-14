@@ -126,6 +126,7 @@ fn compute_layout_inner(
     mask_unmasked_secure: bool,
 ) {
     text.forget_diff();
+    let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
     let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
@@ -165,9 +166,30 @@ fn compute_layout_inner(
             } else {
                 (None, false)
             };
+            let cache_min_content = min_content
+                && !(nodes[i].input.is_none()
+                    && spec.wrap
+                    && !spec.truncate
+                    && !spec.truncate_fade
+                    && spec.cold.text_columns.is_active()
+                    && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential);
+            let min_key = (i, known.height.is_none());
+            if cache_min_content
+                && let Some(&(ep, cw, ch, cbase)) = min_content_cache.get(&min_key)
+                && ep == text.text_epoch()
+            {
+                if want_baseline {
+                    leaf_baseline = cbase;
+                }
+                return Size {
+                    width: known.width.unwrap_or(cw),
+                    height: known.height.unwrap_or(ch),
+                };
+            }
             let wrap_px = w.map(|w| if min_content { 0.0 } else { w * scale + FIT_SLACK });
+            let node_secure = types::TreeState::node_is_secure_in(nodes, i);
             let is_masked_secure = mask_unmasked_secure
-                && types::TreeState::node_is_secure_in(nodes, i)
+                && node_secure
                 && nodes[i].has_unmasked_text_if_secure()
                 && !spec.display_str(nodes[i].input.as_deref()).is_empty();
             if !is_masked_secure && let Some((run, at)) = &spec.cold.advance_in {
@@ -220,6 +242,7 @@ fn compute_layout_inner(
                 input.shape_key = ph.shape.filter(|s| s.0 == scale.to_bits()).map(|s| s.1);
                 TextLayout::Single(text.layout_live_spec(&input, scale, wrap_px, parley::Alignment::Start))
             } else if spec.cold.live.is_some()
+                && !spec.cold.live_reflow
                 && !spec.wrap
                 && nodes[i].elided.is_none()
                 && nodes[i].text_epoch() == text.text_epoch()
@@ -279,21 +302,33 @@ fn compute_layout_inner(
                         .map(|(c, _)| TextLayout::Custom(c))
                         .unwrap_or_else(|| TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false)))
                 } else {
-                    let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                    let mut input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                    if node_secure {
+                        input.redacted = true;
+                        input.by_paragraph = false;
+                    }
                     text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
                         .unwrap_or_else(|| text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()))
                 }
             } else if clamped_wrap {
                 TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false))
             } else {
-                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout())
+                let mut input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                if node_secure {
+                    input.redacted = true;
+                    input.by_paragraph = false;
+                }
+                text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout())
             };
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
             let mut lw = text_width(if w.is_some() { l.width() } else { l.full_width() }) / scale;
             let text_h = text_height(spec, l, scale) / scale;
-            if want_baseline && let Some(base_px) = l.first_baseline() {
-                leaf_baseline = Some((base_px / scale, text_h));
+            let measured_baseline = (want_baseline || cache_min_content)
+                .then(|| l.first_baseline().map(|base_px| (base_px / scale, text_h)))
+                .flatten();
+            if want_baseline {
+                leaf_baseline = measured_baseline;
             }
             let mut lh = text_h;
             if let Some(trailing) = spec.cold.trailing_last_line
@@ -328,8 +363,7 @@ fn compute_layout_inner(
                 && !is_masked_secure
                 && let Some(inp) = nodes[i].input.as_deref()
             {
-                let is_secure = types::TreeState::node_is_secure_in(nodes, i);
-                let is_custom = matches!(l, TextFlow::Custom(_)) && !is_secure;
+                let is_custom = matches!(l, TextFlow::Custom(_)) && !node_secure;
                 lh = lh.max(
                     placeholder_height(
                         text,
@@ -339,9 +373,12 @@ fn compute_layout_inner(
                         w,
                         min_content,
                         is_custom,
-                        is_secure,
+                        node_secure,
                     ) / scale,
                 );
+            }
+            if cache_min_content {
+                min_content_cache.insert(min_key, (text.text_epoch(), lw, lh, measured_baseline));
             }
             Size {
                 width: known.width.unwrap_or(lw),
@@ -394,8 +431,8 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
 }
 
 /// Shapes an uncached (`Keep::Secret`) Parley layout for a secure field's placeholder so
-/// intrinsic sizing matches `placeholder_options` without populating the shared layout cache.
-fn layout_secure_placeholder(
+/// intrinsic sizing and paint match `placeholder_options` without populating the shared layout cache.
+pub(in crate::runtime) fn layout_secure_placeholder(
     text: &mut TextSystem,
     inp: &crate::el::InputSpec,
     spec: &TextSpec,

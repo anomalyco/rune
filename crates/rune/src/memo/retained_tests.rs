@@ -814,7 +814,7 @@ fn identical_focus_exit_and_rewind_frames_vs_full_rebuild() {
 
     // Focusing a node INSIDE the dirty region automatically falls back to full rebuild, matching control.
     let (mut rt_in_iso, views_in_iso) = make();
-    let (mut rt_in_full, _) = make();
+    let (mut rt_in_full, views_in_full) = make();
     rt_in_iso.update(|_, tx| tx.focus("badge-a", true));
     rt_in_full.update(|_, tx| tx.focus("badge-a", true));
     rt_in_iso.frame(1.0 / 60.0);
@@ -832,7 +832,10 @@ fn identical_focus_exit_and_rewind_frames_vs_full_rebuild() {
     });
     rt_in_iso.frame(1.0 / 60.0);
     rt_in_full.frame(1.0 / 60.0);
-    assert_eq!(views_in_iso.load(Ordering::Relaxed), before + 1);
+    // Full fallback rebuild + `settle_reads_and_focus` re-measure after focus rescue activates
+    // `composer`'s `.on_edit` (`edit.focused = true`), matching control `rt_in_full`.
+    assert_eq!(views_in_iso.load(Ordering::Relaxed), before + 2);
+    assert_eq!(views_in_iso.load(Ordering::Relaxed), views_in_full.load(Ordering::Relaxed));
     assert_eq!(
         rt_in_iso.retained_stats().last_fallback,
         Some(RetainedFallbackReason::FocusOrIme)

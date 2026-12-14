@@ -188,8 +188,13 @@ impl RuntimeCore {
                 None => build(),
             }
         }
+        let mut pinned = false;
         if let Some(v) = self.commit.virtuals.get_mut(list_path) {
             v.selection.pins.sync(PinsEvent::Pin { key: row_key, texts, providers });
+            pinned = true;
+        }
+        if pinned {
+            self.commit.sync_virtuals_gauge();
         }
     }
 
