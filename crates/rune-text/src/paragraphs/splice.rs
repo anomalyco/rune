@@ -72,6 +72,49 @@ pub(super) fn clear_dirty_scratch() {
         .ok();
 }
 
+const OUTSIDE_NEAR_PROBE: usize = 64;
+const OUTSIDE_EXACT_SCAN_MAX: usize = 512;
+
+/// Bounded O(1) check for whether any waiting (`!is_shaped()`) paragraph remains outside
+/// `head_len..tail_start`. Returns `Some(true)` immediately when a near or dyadic probe hits a
+/// waiting record, `Some(false)` when the outside slice fits within `OUTSIDE_EXACT_SCAN_MAX`
+/// with none waiting, or `None` when proving all-shaped would require a linear scan.
+fn has_waiting_outside(ps: &[Paragraph], head_len: usize, tail_start: usize) -> Option<bool> {
+    let head_lo = head_len.saturating_sub(OUTSIDE_NEAR_PROBE);
+    if ps[head_lo..head_len].iter().rev().any(|p| !p.is_shaped()) {
+        return Some(true);
+    }
+    let tail_hi = (tail_start + OUTSIDE_NEAR_PROBE).min(ps.len());
+    if ps[tail_start..tail_hi].iter().any(|p| !p.is_shaped()) {
+        return Some(true);
+    }
+    let tail_len = ps.len().saturating_sub(tail_start);
+    if head_len + tail_len <= OUTSIDE_EXACT_SCAN_MAX {
+        return Some(
+            ps[..head_lo].iter().any(|p| !p.is_shaped())
+                || ps[tail_hi..].iter().any(|p| !p.is_shaped()),
+        );
+    }
+    if head_lo > 0 {
+        let hi = head_lo - 1;
+        for idx in [0, hi / 4, hi / 2, hi - hi / 4] {
+            if !ps[idx].is_shaped() {
+                return Some(true);
+            }
+        }
+    }
+    let rem_tail = ps.len().saturating_sub(tail_hi);
+    if rem_tail > 0 {
+        let span = rem_tail - 1;
+        for idx in [tail_hi + span / 4, tail_hi + span / 2, tail_hi + span - span / 4, ps.len() - 1] {
+            if !ps[idx].is_shaped() {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
 /// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
 /// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
 /// `LazyContent::splice_checked` detected mismatched retained bytes (`RejectBounds`, requiring
@@ -121,12 +164,18 @@ impl TextSystem {
         let (bytes, ps) = (content.as_bytes(), &prev_ref.paragraphs);
         let (head_len, mut tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
         let mut entering = bounds.entering;
-        if let Some(pl) = prev_ref.lazy.as_deref()
-            && (!can_defer
-                || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
-                || !ps[head_len..tail_start].iter().all(Paragraph::is_shaped))
-        {
-            return SpliceOutcome::Fallback;
+        let old_mid_all_shaped = ps[head_len..tail_start].iter().all(Paragraph::is_shaped);
+        if let Some(pl) = prev_ref.lazy.as_deref() {
+            if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow) {
+                return SpliceOutcome::Fallback;
+            }
+            if !old_mid_all_shaped
+                && (!input
+                    || !max_width.is_none_or(|w| w > 0.0)
+                    || !ps[head_len..tail_start].iter().all(|p| p.is_shaped() || p.lines == 1))
+            {
+                return SpliceOutcome::Fallback;
+            }
         }
         let at = if head_len == 0 { 0 } else { next_line_start(bytes, ps[head_len - 1].end_byte()) };
         let head_flow = if head_len == 0 { start_flow } else { ps[head_len - 1].flow() };
@@ -222,18 +271,32 @@ impl TextSystem {
                 }
             }
         }
+        let still_waiting = if prev_ref.lazy.is_none() {
+            false
+        } else if old_mid_all_shaped {
+            true
+        } else if let Some(rem) = has_waiting_outside(ps, head_len, tail_start) {
+            rem
+        } else {
+            return_dirty_found(dirty_found);
+            return SpliceOutcome::Fallback;
+        };
         let old_mid = &ps[head_len..tail_start];
 
         // All preconditions verified: this splice is committed to succeed. Capture read-only state
         // from `prev_ref` before optionally unwrapping it for in-place `Vec<Paragraph>` reuse.
         let dirty_len = dirty_found.len();
         let old_mid_len = old_mid.len();
-        let before_mid = dirty_found.iter().zip(old_mid).take_while(|(f, o)| f.3 == o.key).count();
+        let before_mid = dirty_found
+            .iter()
+            .zip(old_mid)
+            .take_while(|(f, o)| o.is_shaped() && f.3 == o.key)
+            .count();
         let after_mid = dirty_found[before_mid..]
             .iter()
             .rev()
             .zip(old_mid[before_mid..].iter().rev())
-            .take_while(|(f, o)| f.3 == o.key)
+            .take_while(|(f, o)| o.is_shaped() && f.3 == o.key)
             .count();
 
         let epoch_start = self.shaped_epoch;
@@ -294,14 +357,20 @@ impl TextSystem {
         let (mut old_mid_shaped_bytes, mut old_mid_shaped_count, mut mid_has_blank) = (0usize, 0usize, false);
         let mut old_mid_unclean = 0u32;
         for old_p in old_mid {
-            prev_tail_y += f64::from(old_p.height);
-            prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
-            old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
-            old_mid_shaped_count += 1;
-            mid_has_blank |= old_p.start == old_p.end;
-            if old_p.is_shaped() && !old_p.is_base_clean() {
-                old_mid_unclean = old_mid_unclean.saturating_add(1);
+            if old_p.is_shaped() {
+                prev_tail_y += f64::from(old_p.height);
+                old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
+                old_mid_shaped_count += 1;
+                mid_has_blank |= old_p.start == old_p.end;
+                if !old_p.is_base_clean() {
+                    old_mid_unclean = old_mid_unclean.saturating_add(1);
+                }
+            } else {
+                prev_tail_y = waiting_line_h.map_or(prev_tail_y + f64::from(old_p.height), |lh| {
+                    lazy::advance_waiting_y(prev_tail_y, old_p.lines, lh)
+                });
             }
+            prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
             if old_p.widths[0] == prev_w_top2.max {
                 old_max_hits_w = old_max_hits_w.saturating_add(1);
             } else if prev_w_top2.second > 0.0 && old_p.widths[0] == prev_w_top2.second {
@@ -448,7 +517,7 @@ impl TextSystem {
             if dirty_len == old_mid_len {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
-                    if idx >= before_mid && idx < sup_end {
+                    if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
                         }
@@ -457,7 +526,7 @@ impl TextSystem {
                 }
             } else {
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
-                    if idx >= before_mid && idx < sup_end {
+                    if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
                         }
@@ -471,7 +540,7 @@ impl TextSystem {
             let ps = &prev_ref.paragraphs;
             let old_mid = &ps[head_len..tail_start];
             for superseded in &old_mid[before_mid..old_mid_len.saturating_sub(after_mid)] {
-                if superseded.start < superseded.end {
+                if superseded.is_shaped() && superseded.start < superseded.end {
                     self.glyph_cache.retire_superseded(&superseded.layout);
                 }
             }
@@ -555,7 +624,7 @@ impl TextSystem {
         let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
         keyed.set_fallback_summary(final_primary, unclean_shaped);
         let new_id = types::ParagraphLayoutId::next();
-        let next_lazy = prev_lazy_rc.take().map(|mut lz| {
+        let next_lazy = prev_lazy_rc.take().filter(|_| still_waiting).map(|mut lz| {
             let next_content = verified_lazy_content
                 .take()
                 .unwrap_or_else(|| lazy::LazyContent::whole(keyed.content.clone().unwrap_or_else(|| Rc::from(content))));
