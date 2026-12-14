@@ -65,7 +65,6 @@ pub(super) struct BlasState {
     pub(super) compact: CompactState,
 }
 
-#[derive(Debug)]
 pub(super) struct BlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
@@ -88,7 +87,6 @@ impl BlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalBlas {
     pub(super) raw: Arc<BlasRaw>,
 }
@@ -100,7 +98,6 @@ pub(super) struct TlasState {
     pub(super) dependencies: Vec<Arc<BlasRaw>>,
 }
 
-#[derive(Debug)]
 pub(super) struct TlasRaw {
     pub(super) raw: Option<Obj<dyn MTLAccelerationStructure>>,
     pub(super) device_id: usize,
@@ -122,7 +119,6 @@ impl TlasRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalTlas {
     pub(super) raw: Arc<TlasRaw>,
 }
@@ -135,6 +131,7 @@ struct KeptResidencySet(
 );
 
 send_sync!(BlasRaw, TlasRaw, KeptResidencySet);
+super::shader::debug_stub!(BlasRaw, MetalBlas, TlasRaw, MetalTlas);
 
 impl BlasInterface for MetalBlas {
     fn prepare_compact_async(&self, callback: BlasCompactCallback) {

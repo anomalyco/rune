@@ -303,7 +303,7 @@ pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
 /// O(1) driver-reported total bytes currently allocated by the Apple Metal device backing
 /// `device` (`-[MTLDevice currentAllocatedSize]`), or `None` on non-Metal backends or OS
 /// versions without the selector.
-#[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn metal_current_allocated_size(device: &wgpu::Device) -> Option<u64> {
     #[cfg(target_vendor = "apple")]
@@ -312,6 +312,7 @@ pub fn metal_current_allocated_size(device: &wgpu::Device) -> Option<u64> {
         if let Some(dev) = device.as_custom::<metal::MetalDevice>() {
             return dev.current_allocated_size();
         }
+        #[cfg(feature = "wgpu-metal-fallback")]
         // SAFETY: read-only access to the live `wgpu-hal` Metal device wrapper without mutating
         // `wgpu` ownership invariants.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
@@ -380,8 +381,10 @@ use objc2::runtime::AnyObject;
 /// Runs `f` on the CAMetalLayer `surface` presents into, under wgpu-hal's lock on wgpu's Metal
 /// backend. `None` when the surface is on neither backend.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(any(feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    #[cfg(feature = "wgpu-metal-fallback")]
     // SAFETY: the layer is only borrowed, under wgpu's lock.
     if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
         let layer = hal.render_layer().lock();

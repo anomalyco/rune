@@ -17,8 +17,8 @@ use super::surface::MetalOutput;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::Shared;
 
-#[derive(Debug)]
 pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
+super::shader::debug_stub!(MetalQueue);
 
 impl QueueInterface for MetalQueue {
     #[allow(unsafe_code)]

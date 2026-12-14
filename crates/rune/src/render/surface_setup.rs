@@ -137,18 +137,23 @@ impl Gpu {
         kind: crate::gpu::fallback::Failure,
         reason: &str,
     ) -> Option<InstanceFallback> {
-        use crate::gpu::fallback::Failure;
-        if can_switch_backend
-            && matches!(
-                kind,
-                Failure::DeviceCreate
-                    | Failure::SurfaceUnsupported
-                    | Failure::SurfaceRefused
-                    | Failure::ShaderRejected
-            )
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback"))))]
         {
-            return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
+            use crate::gpu::fallback::Failure;
+            if can_switch_backend
+                && matches!(
+                    kind,
+                    Failure::DeviceCreate
+                        | Failure::SurfaceUnsupported
+                        | Failure::SurfaceRefused
+                        | Failure::ShaderRejected
+                )
+            {
+                return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
+            }
         }
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        let _ = (can_switch_backend, kind);
         if can_widen {
             return Some(InstanceFallback::Widen(Self::widen_to_unlimited_instance(reason)));
         }
@@ -167,6 +172,9 @@ impl Gpu {
         instance: &wgpu::Instance,
         allow_software_gl: bool,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        let can_switch = false;
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback"))))]
         let can_switch = crate::gpu::backend::native_instance(instance);
         let can_widen = Self::is_direct_driver_instance(instance);
         #[cfg(target_os = "linux")]
@@ -225,6 +233,13 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        if !crate::gpu::metal::enabled() {
+            return Err(SurfaceSetupError {
+                kind: rune_gpu::fallback::Failure::DeviceCreate,
+                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+            });
+        }
         if let Some(latch) = latch && latch.is_failed() {
             return Err(SurfaceSetupError::device_lost(
                 latch.reason().unwrap_or_else(|| "the GPU device was lost".into()),
@@ -289,6 +304,13 @@ impl Gpu {
         allow_software_gl: bool,
         mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, T), SurfaceSetupError> {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        if !crate::gpu::metal::enabled() {
+            return Err(SurfaceSetupError {
+                kind: rune_gpu::fallback::Failure::DeviceCreate,
+                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+            });
+        }
         let instance = Self::instance_for(wanted);
         let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
         let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
@@ -316,6 +338,13 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+        if !crate::gpu::metal::enabled() {
+            return Err(SurfaceSetupError {
+                kind: rune_gpu::fallback::Failure::DeviceCreate,
+                message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+            });
+        }
         let instance = Self::instance_for(wanted);
         #[cfg(target_os = "linux")]
         {

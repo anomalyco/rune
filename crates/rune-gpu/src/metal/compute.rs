@@ -27,13 +27,11 @@ use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
 
-#[derive(Debug)]
 pub(crate) struct ComputePipeline {
     shared: Arc<Shared>,
     pub(super) raw: Arc<ComputeRaw>,
 }
 
-#[derive(Debug)]
 pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     state: Option<Obj<dyn MTLComputePipelineState>>,
@@ -211,7 +209,6 @@ impl PassBindings {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalComputePass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when timestamp query set was invalid or Metal returned `nil` for the encoder.
@@ -222,6 +219,7 @@ pub(crate) struct MetalComputePass {
     slots: StageSlots,
 }
 send_sync!(MetalComputePass);
+super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
     fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<dyn MTLComputeCommandEncoder>>, keep: Keep) -> Self {
