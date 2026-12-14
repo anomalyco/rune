@@ -6,8 +6,8 @@ use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
 
 use super::{
-    Area, RECTS, add, area_u64, bounds, bounds_from_quad, clip_bounds, cluster_many,
-    exceeds_most_pct, intersect_rect, join,
+    Area, RECTS, add, area_u64, bounds_from_quad, clip_bounds, cluster_many, exceeds_most_pct,
+    intersect_rect, join,
 };
 
 /// Result of mapping pending [`DirtyAtlasRect`] writes against the current frame's instances.
@@ -85,7 +85,14 @@ fn map_dirty_to_screen(
     let wrapped = inst.params[3] >= 1.5;
     let full_slot = dirty.rect == dirty.slot;
     if wrapped || full_slot {
-        return bounds(inst, size);
+        return bounds_from_quad(
+            inst.rect[0],
+            inst.rect[1],
+            inst.rect[0] + inst.rect[2],
+            inst.rect[1] + inst.rect[3],
+            inst.clip,
+            size,
+        );
     }
     let [u0, v0, uw, vh] = inst.uv;
     let [ix0, iy0, ix1, iy1] = overlap;

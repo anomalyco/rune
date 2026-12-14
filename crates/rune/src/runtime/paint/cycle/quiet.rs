@@ -27,6 +27,19 @@ impl RuntimeCore {
             && self.paint.keep.moved.iter().copied().all(only_slides)
     }
 
+    /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
+    /// `CyclePaint::slides` subtrees (always true when empty).
+    #[inline]
+    pub(in crate::runtime) fn quiet_moved_clean(&self) -> bool {
+        let slides = &self.paint.keep.cycles.slides;
+        if slides.is_empty() {
+            return self.paint.keep.moved.is_empty();
+        }
+        let nodes = &self.tree.nodes;
+        let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
+        self.paint.keep.moved.iter().copied().all(only_slides)
+    }
+
     /// Whether the last completed paint pass recorded only `loop_step`-patchable loops, animated
     /// SVG icons, and/or a pulsing caret slot, with zero mixed deadlines, zero retained-layer
     /// conflicts, no hard-blink caret toggle due at `self.clock`, and every active slot intact and

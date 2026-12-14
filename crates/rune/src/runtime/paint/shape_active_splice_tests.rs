@@ -383,6 +383,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
             .key("root")
             .size(220.0, 180.0)
             .fill(BG)
+            .hover(BAR_B)
             .child(canvas_live(&st.ls).key("ls").size(160.0, 24.0))
             .child(el().key("px").size(16.0, 16.0).pixels(&st.px))
             .child(el().key("op").size(24.0, 16.0).fill(BAR_B).live_opacity(&st.op))

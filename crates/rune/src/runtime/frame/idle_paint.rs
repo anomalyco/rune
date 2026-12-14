@@ -104,28 +104,28 @@ impl RuntimeCore {
     }
 
     /// Whether any mounted element shader binds a `Live` uniform or auxiliary `Pixels` texture
-    /// (`s.has_live() || s.has_textures()`), matching `cache_layer.rs` so live-uniform and
-    /// texture-backed shaders fail closed on idle-build skipping while static non-clock shaders
+    /// (`s.has_live() || s.has_textures()`), or any painted `ElementShaderDraw` is unaccounted for
+    /// by a mounted non-hidden static shader node, matching `cache_layer.rs` so dynamic or
+    /// synthetic shaders fail closed on idle-build skipping while mounted static non-clock shaders
     /// remain eligible.
     fn has_dynamic_element_shader(&self) -> bool {
-        if self.paint.element_shaders().is_empty() {
+        let drawn = self.paint.element_shaders().len();
+        if drawn == 0 {
             return false;
         }
-        let is_dynamic = |n: &crate::runtime::Node| {
-            n.vis
-                .cold
-                .get()
-                .and_then(|vc| vc.shader.as_ref())
-                .is_some_and(|s| s.has_live() || s.has_textures())
-        };
-        if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
-            lists
-                .live_sources
-                .iter()
-                .any(|&i| self.tree.nodes.get(i).is_some_and(is_dynamic))
-        } else {
-            self.tree.nodes.iter().any(is_dynamic)
+        let mut mounted_static = 0usize;
+        for n in &self.tree.nodes {
+            let Some(shader) = n.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else {
+                continue;
+            };
+            if shader.has_live() || shader.has_textures() {
+                return true;
+            }
+            if !n.hidden() {
+                mounted_static += 1;
+            }
         }
+        mounted_static != drawn
     }
 
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
@@ -529,7 +529,7 @@ impl RuntimeCore {
             && ((!animating && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible()))
                 || (only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false)
-                    && self.quiet_scene_and_moved_clean()
+                    && self.quiet_moved_clean()
                     && self.quiet_loop_slots_eligible()));
         self.paint.fast.idle_stamp = eligible.then(|| self.compute_idle_paint_stamp());
     }
