@@ -21,9 +21,11 @@ use crate::time::Instant;
 
 /// A drawable's sequence number and when it reached the screen, or `None` when the system
 /// skipped it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) type Presented = (u64, Option<Instant>);
 
 /// Where present times come from. Implementations are filled from another thread.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) trait Source: Send + Sync {
     fn take(&self, out: &mut Vec<Presented>);
 }
@@ -386,6 +388,7 @@ pub(crate) mod metal {
     #[cfg(test)]
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     use super::{Presented, Source};
     use objc2_metal::MTLDrawable;
     use objc2::rc::Retained;
@@ -434,6 +437,7 @@ pub(crate) mod metal {
         }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     impl Source for Log {
         fn take(&self, out: &mut Vec<Presented>) {
             self.take_with(out, media_clock);
