@@ -77,7 +77,10 @@ impl RuntimeCore {
             // `.scroll_x().scroll_edge_fade(...)` Markdown code blocks and tables inside a vertical
             // retained layer): their horizontal fade edges translate cleanly with vertical `PoseOnly`.
             let blocking_scroll_fade = node.scroll_edges.fade != 0.0
-                && (j == root_idx || node.scroll.is_none() || same_scroll_axis);
+                && (j == root_idx
+                    || node.scroll.is_none()
+                    || same_scroll_axis
+                    || node.scroll_edges.fade_style.has_blur());
             if root_non_rect_clip || !node.vis.cutouts.is_empty() || blocking_scroll_fade {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
@@ -235,11 +238,19 @@ impl RuntimeCore {
                 if vc.affine.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
                 }
-                if vc.mask.is_some() || vc.shader.is_some() {
+                if vc.mask.is_some() || vc.shader.is_some() || vc.motion_blur.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
                 }
             }
             if let Some(c) = node.cold.get() {
+                if c.live.iter().any(|b| {
+                    matches!(
+                        b.property,
+                        crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine
+                    )
+                }) {
+                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
+                }
                 if c.native_view.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
                 }
