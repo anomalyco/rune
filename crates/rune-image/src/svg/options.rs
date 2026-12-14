@@ -18,6 +18,11 @@ pub(super) const MAX_SVG_FONT_BLOBS: usize = 64;
 #[cfg(feature = "svg-text")]
 pub(super) const MAX_SVG_FONT_BYTES: usize = 64 << 20;
 
+/// Maximum number of faces accepted inside a single TrueType/OpenType Collection (`.ttc`/`.otc`)
+/// header before handing the blob to `fontdb`.
+#[cfg(feature = "svg-text")]
+const MAX_SVG_TTC_FACES: u32 = 64;
+
 /// Options for rasterizing an SVG or SVGZ document with [`crate::svg_rgba_with_options`].
 ///
 /// Always stays isolated from host system fonts: no system font directories or fontconfig files
@@ -158,6 +163,11 @@ impl PreparedSvgFonts {
         let mut first_family: Option<Box<str>> = None;
 
         for blob in &options.fonts {
+            if !validate_font_blob(blob) {
+                return Err(ImageError(
+                    "SVG font data contains incomplete or malformed font tables".into(),
+                ));
+            }
             let shared: Arc<dyn AsRef<[u8]> + Sync + Send> =
                 Arc::new(SharedFontBytes(Arc::clone(blob)));
             let ids = db.load_font_source(fontdb::Source::Binary(shared));
@@ -165,14 +175,6 @@ impl PreparedSvgFonts {
                 return Err(ImageError(
                     "SVG font data contains no valid font faces".into(),
                 ));
-            }
-            for &id in &ids {
-                let valid = db.with_face_data(id, validate_sfnt_face).unwrap_or(false);
-                if !valid {
-                    return Err(ImageError(
-                        "SVG font data contains incomplete or malformed font tables".into(),
-                    ));
-                }
             }
             if first_family.is_none() {
                 first_family = ids.iter().find_map(|&id| {
@@ -223,15 +225,18 @@ fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes))
 }
 
-/// Validates that a loaded `fontdb` face has an in-bounds SFNT/TTC table directory plus valid
-/// `head`, `maxp` (`numGlyphs > 0`), `hhea`, `hmtx`, `cmap`, and glyph outline or bitmap/SVG
-/// tables (`glyf`+`loca`, `CFF `, `CFF2`, `SVG `, `CBDT`, `sbix`, `EBDT`).
+/// Validates a raw SFNT or TTC font blob BEFORE handing it to `fontdb::Database::load_font_source`.
 ///
-/// `fontdb` itself only parses `name`, `OS/2`, and `post`, so header-only or truncated blobs
-/// with a `name` table would otherwise pass `load_font_source` and silently drop glyphs later.
+/// Bounding TTC `numFonts` upfront prevents forged `u32::MAX` collection headers from triggering
+/// huge allocations inside `fontdb`, and verifying every face's SFNT table directory and required
+/// internal table sizes (`head`, `maxp`, `hhea`, `hmtx`, `cmap`, plus `glyf`+`loca` or
+/// `CFF `/`CFF2`) rejects header-only and truncated blobs early.
 #[cfg(feature = "svg-text")]
-fn validate_sfnt_face(data: &[u8], face_index: u32) -> bool {
-    let sfnt_offset = if data.get(0..4) == Some(b"ttcf") {
+fn validate_font_blob(data: &[u8]) -> bool {
+    if data.get(0..4) == Some(b"ttcf") {
+        if data.len() < 12 {
+            return false;
+        }
         let Some(version) = read_be_u32(data, 4) else {
             return false;
         };
@@ -241,33 +246,41 @@ fn validate_sfnt_face(data: &[u8], face_index: u32) -> bool {
         let Some(num_fonts) = read_be_u32(data, 8) else {
             return false;
         };
-        if face_index >= num_fonts {
+        if num_fonts == 0 || num_fonts > MAX_SVG_TTC_FACES {
             return false;
         }
-        let Some(entry_off) = (face_index as usize)
+        let Some(table_end) = (num_fonts as usize)
             .checked_mul(4)
             .and_then(|n| 12usize.checked_add(n))
         else {
             return false;
         };
-        let Some(off) = read_be_u32(data, entry_off) else {
-            return false;
-        };
-        off as usize
-    } else {
-        if face_index != 0 {
+        if table_end > data.len() {
             return false;
         }
-        0usize
-    };
+        for i in 0..num_fonts as usize {
+            let Some(face_offset) = read_be_u32(data, 12 + i * 4) else {
+                return false;
+            };
+            if !validate_sfnt_face_at(data, face_offset as usize) {
+                return false;
+            }
+        }
+        return true;
+    }
 
+    validate_sfnt_face_at(data, 0)
+}
+
+#[cfg(feature = "svg-text")]
+fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
     let Some(sfnt_ver) = sfnt_offset
         .checked_add(4)
         .and_then(|end| data.get(sfnt_offset..end))
     else {
         return false;
     };
-    if !matches!(sfnt_ver, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+    if !matches!(sfnt_ver, b"\x00\x01\x00\x00" | b"OTTO" | b"true") {
         return false;
     }
 
@@ -280,21 +293,24 @@ fn validate_sfnt_face(data: &[u8], face_index: u32) -> bool {
     let Some(dir_start) = sfnt_offset.checked_add(12) else {
         return false;
     };
-    let Some(dir_end) = dir_start.checked_add(usize::from(num_tables) * 16) else {
+    let Some(dir_bytes) = usize::from(num_tables).checked_mul(16) else {
+        return false;
+    };
+    let Some(dir_end) = dir_start.checked_add(dir_bytes) else {
         return false;
     };
     if dir_end > data.len() {
         return false;
     }
 
-    let mut has_head = false;
-    let mut has_maxp = false;
-    let mut has_hhea = false;
-    let mut has_hmtx = false;
-    let mut has_cmap = false;
-    let mut has_glyf = false;
-    let mut has_loca = false;
-    let mut has_other_glyphs = false;
+    let mut head: Option<&[u8]> = None;
+    let mut maxp: Option<&[u8]> = None;
+    let mut hhea: Option<&[u8]> = None;
+    let mut hmtx: Option<&[u8]> = None;
+    let mut cmap: Option<&[u8]> = None;
+    let mut glyf: Option<&[u8]> = None;
+    let mut loca: Option<&[u8]> = None;
+    let mut has_cff = false;
 
     for i in 0..usize::from(num_tables) {
         let rec = dir_start + i * 16;
@@ -313,56 +329,119 @@ fn validate_sfnt_face(data: &[u8], face_index: u32) -> bool {
         }
         let table = &data[offset as usize..end];
         match tag {
-            b"head" => {
-                if table.len() < 54 {
-                    return false;
-                }
-                let magic = read_be_u32(table, 12);
-                let upem = read_be_u16(table, 18);
-                if magic != Some(0x5F0F_3CF5) || !upem.is_some_and(|u| (16..=16384).contains(&u)) {
-                    return false;
-                }
-                has_head = true;
-            }
-            b"maxp" => {
-                if table.len() < 6 || read_be_u16(table, 4).unwrap_or(0) == 0 {
-                    return false;
-                }
-                has_maxp = true;
-            }
-            b"hhea" => {
-                if table.len() < 36 {
-                    return false;
-                }
-                has_hhea = true;
-            }
-            b"hmtx" => {
-                if table.len() < 4 {
-                    return false;
-                }
-                has_hmtx = true;
-            }
-            b"cmap" => {
-                if table.len() < 4 {
-                    return false;
-                }
-                has_cmap = true;
-            }
-            b"glyf" => has_glyf = !table.is_empty(),
-            b"loca" => has_loca = !table.is_empty(),
-            b"CFF " | b"CFF2" | b"SVG " | b"CBDT" | b"sbix" | b"EBDT" => {
-                if !table.is_empty() {
-                    has_other_glyphs = true;
-                }
-            }
+            b"head" => head = Some(table),
+            b"maxp" => maxp = Some(table),
+            b"hhea" => hhea = Some(table),
+            b"hmtx" => hmtx = Some(table),
+            b"cmap" => cmap = Some(table),
+            b"glyf" => glyf = Some(table),
+            b"loca" => loca = Some(table),
+            b"CFF " | b"CFF2" if !table.is_empty() => has_cff = true,
             _ => {}
         }
     }
 
-    has_head
-        && has_maxp
-        && has_hhea
-        && has_hmtx
-        && has_cmap
-        && ((has_glyf && has_loca) || has_other_glyphs)
+    let Some(head) = head else { return false };
+    if head.len() < 54 {
+        return false;
+    }
+    if read_be_u32(head, 12) != Some(0x5F0F_3CF5) {
+        return false;
+    }
+    if !read_be_u16(head, 18).is_some_and(|u| (16..=16384).contains(&u)) {
+        return false;
+    }
+    let Some(index_to_loc_format) = read_be_u16(head, 50) else {
+        return false;
+    };
+    if index_to_loc_format != 0 && index_to_loc_format != 1 {
+        return false;
+    }
+
+    let Some(maxp) = maxp else { return false };
+    if maxp.len() < 6 {
+        return false;
+    }
+    let Some(num_glyphs) = read_be_u16(maxp, 4) else {
+        return false;
+    };
+    if num_glyphs == 0 {
+        return false;
+    }
+
+    let Some(hhea) = hhea else { return false };
+    if hhea.len() < 36 {
+        return false;
+    }
+    let Some(num_h_metrics) = read_be_u16(hhea, 34) else {
+        return false;
+    };
+    if num_h_metrics == 0 || num_h_metrics > num_glyphs {
+        return false;
+    }
+
+    let Some(hmtx) = hmtx else { return false };
+    let Some(min_hmtx) = usize::from(num_h_metrics)
+        .checked_mul(4)
+        .and_then(|full| {
+            usize::from(num_glyphs - num_h_metrics)
+                .checked_mul(2)
+                .and_then(|lsbs| full.checked_add(lsbs))
+        })
+    else {
+        return false;
+    };
+    if hmtx.len() < min_hmtx {
+        return false;
+    }
+
+    let Some(cmap) = cmap else { return false };
+    if cmap.len() < 4 {
+        return false;
+    }
+    let Some(cmap_tables) = read_be_u16(cmap, 2) else {
+        return false;
+    };
+    if cmap_tables == 0 {
+        return false;
+    }
+    let Some(cmap_dir_end) = usize::from(cmap_tables)
+        .checked_mul(8)
+        .and_then(|n| 4usize.checked_add(n))
+    else {
+        return false;
+    };
+    if cmap_dir_end > cmap.len() {
+        return false;
+    }
+    let mut has_valid_cmap_subtable = false;
+    for j in 0..usize::from(cmap_tables) {
+        let Some(sub_off) = read_be_u32(cmap, 8 + j * 8) else {
+            return false;
+        };
+        let sub_off = sub_off as usize;
+        if sub_off >= cmap_dir_end
+            && sub_off
+                .checked_add(2)
+                .is_some_and(|end| end <= cmap.len())
+        {
+            has_valid_cmap_subtable = true;
+            break;
+        }
+    }
+    if !has_valid_cmap_subtable {
+        return false;
+    }
+
+    let has_valid_truetype = match (glyf, loca) {
+        (Some(g), Some(l)) if !g.is_empty() => {
+            let entry_bytes: usize = if index_to_loc_format == 0 { 2 } else { 4 };
+            (usize::from(num_glyphs) + 1)
+                .checked_mul(entry_bytes)
+                .is_some_and(|min_loca| l.len() >= min_loca)
+        }
+        _ => false,
+    };
+
+    has_valid_truetype || has_cff
 }

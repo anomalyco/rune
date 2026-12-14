@@ -346,6 +346,23 @@ fn make_name_only_sfnt(family: &str) -> Vec<u8> {
     out
 }
 
+/// Patches the `length` field of a named table record in a single-face SFNT binary.
+fn patch_sfnt_table_length(font: &[u8], target_tag: &[u8; 4], new_length: u32) -> Vec<u8> {
+    let mut out = font.to_vec();
+    let num_tables = u16::from_be_bytes([out[4], out[5]]) as usize;
+    let mut patched = false;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if &out[rec..rec + 4] == target_tag {
+            out[rec + 12..rec + 16].copy_from_slice(&new_length.to_be_bytes());
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "table {:?} not found in synthetic SFNT", target_tag);
+    out
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -524,15 +541,28 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
         "expected empty-font error, got: {empty_err}"
     );
 
-    // Invalid font bytes (0 valid faces loaded) are rejected.
+    // Invalid font bytes are rejected before `fontdb` loads them.
     let invalid_err = svg_rgba_with_options(
         svg,
         &SvgRasterOptions::new(64).font_bytes(&b"not a valid sfnt font"[..]),
     )
     .expect_err("invalid font bytes must be rejected");
     assert!(
-        invalid_err.0.contains("no valid font faces"),
+        invalid_err.0.contains("incomplete or malformed"),
         "expected invalid-font error, got: {invalid_err}"
+    );
+
+    // Forged TTC header with huge `numFonts` (`u32::MAX`) is rejected before `fontdb` allocates.
+    let mut forged_ttc = Vec::with_capacity(16);
+    forged_ttc.extend_from_slice(b"ttcf");
+    be32(&mut forged_ttc, 0x0001_0000);
+    be32(&mut forged_ttc, u32::MAX);
+    be32(&mut forged_ttc, 16);
+    let ttc_err = svg_rgba_with_options(svg, &SvgRasterOptions::new(64).font_bytes(forged_ttc))
+        .expect_err("forged huge-numFonts TTC header must be rejected before fontdb");
+    assert!(
+        ttc_err.0.contains("incomplete or malformed"),
+        "expected malformed TTC error, got: {ttc_err}"
     );
 
     // Header + `name`-only SFNT blob (parsable by `fontdb` metadata alone, but missing glyph
@@ -547,6 +577,19 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
         incomplete_err.0.contains("incomplete or malformed"),
         "expected incomplete-tables error, got: {incomplete_err}"
     );
+
+    // Truncated internal tables (`hmtx`, `loca`, `cmap` directory & subtable) inside an otherwise
+    // valid SFNT are rejected.
+    for (tag, bad_len) in [(b"hmtx", 4u32), (b"loca", 8u32), (b"cmap", 8u32), (b"cmap", 20u32)] {
+        let truncated = patch_sfnt_table_length(&regular, tag, bad_len);
+        let trunc_err = svg_rgba_with_options(svg, &SvgRasterOptions::new(64).font_bytes(truncated))
+            .expect_err("truncated SFNT table must be rejected before fontdb");
+        assert!(
+            trunc_err.0.contains("incomplete or malformed"),
+            "expected truncated {:?} error, got: {trunc_err}",
+            std::str::from_utf8(tag)
+        );
+    }
 
     // Exceeding MAX_SVG_FONT_BLOBS is rejected.
     let mut too_many = SvgRasterOptions::new(64);
