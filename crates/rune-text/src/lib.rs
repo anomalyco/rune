@@ -491,6 +491,9 @@ pub struct TextSystem {
     layout_cx: layout::shaper_gauge::TrackedLayoutCx,
     layout_cx_scratch: layout::cache::LayoutCxScratch,
     layouts: Cache<Rc<Layout<Ink>>>,
+    /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
+    /// `layouts`, `shapes`, and `layout_ids`.
+    grid_layouts: layout::cache::GridLayoutCache,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again. Backed by `CACHES_GAUGE`.
     shapes: layout::cache::ShapeIndex,

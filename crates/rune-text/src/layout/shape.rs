@@ -425,6 +425,79 @@ impl TextSystem {
         self.layout_input_mode(spec, scale, max_width, align, keep, false, true, true)
     }
 
+    /// Computes `(has_indented_blocks, fit, pretty)` flags shared across `layouts` and
+    /// `grid_layouts` key construction.
+    #[inline]
+    pub(super) fn layout_mode_flags(
+        spec: &TextInput<'_>,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> (bool, bool, bool) {
+        let has_indented_blocks = spec.blocks.iter().any(|&b| b != crate::Block::Paragraph);
+        // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
+        let fit = spec.total_fit
+            && align == Alignment::Justify
+            && justify::eligible(spec.content, spec.blocks, spec.style, spec.base());
+        // Pretty wrapping breaks only wrapped proportional text again.
+        let pretty = spec.pretty
+            && max_width.is_some()
+            && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
+        (has_indented_blocks, fit, pretty)
+    }
+
+    /// Computes the canonical `(shape_key, layout_key)` pair shared by `layout_input_mode`
+    /// (`layouts`) and `layout_grid_spec` (`grid_layouts`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_layout_keys(
+        &self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        has_indented_blocks: bool,
+        fit: bool,
+        pretty: bool,
+    ) -> (u64, u64) {
+        let base = spec.base();
+        let byte_order = spec.is_byte_order();
+        let sk = spec.shape_key.unwrap_or_else(|| {
+            let k = shape_key(
+                spec.content,
+                spec.spans,
+                spec.style,
+                scale,
+                spec.wrap_anywhere,
+                spec.pills,
+            );
+            let k = hash::mix_span_boxes(k, spec.span_boxes);
+            let k = hash::mix_inline_boxes(k, spec.inline_boxes);
+            let k = hash::mix_no_wrap_ranges(k, spec.no_wrap_ranges);
+            let k = hash::mix_span_styles(k, spec.span_styles);
+            let k = hash::mix_element_features(k, spec.element_features);
+            let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
+            let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            hash::byte_ordered(hash::directed(k, base), byte_order)
+        });
+        let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
+        let sk = if fit { sk ^ justify::KEY } else { sk };
+        let k = hash::mix_line_layouts(
+            hash::mix_code_block(
+                hash::break_key(
+                    sk,
+                    max_width,
+                    align,
+                    has_indented_blocks.then_some(spec.blocks),
+                    spec.text_indent,
+                    spec.hanging_indent,
+                ),
+                spec.code_block,
+                has_indented_blocks.then_some(spec.blocks),
+            ),
+            spec.line_layouts,
+        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
+        (sk, k)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout_input_mode(
         &mut self,
@@ -439,83 +512,37 @@ impl TextSystem {
     ) -> Rc<Layout<Ink>> {
         let byte_order = spec.is_byte_order();
         let (
-            shape,
-            text,
-            spans,
-            blocks,
             text_indent,
             hanging_indent,
             pills,
             span_boxes,
             inline_boxes,
             no_wrap_ranges,
-            span_styles,
-            element_features,
-            style,
-            wrap_anywhere,
-            pretty,
             base,
         ) = (
-            spec.shape_key,
-            spec.content,
-            spec.spans,
-            spec.blocks,
             spec.text_indent,
             spec.hanging_indent,
             spec.pills,
             spec.span_boxes,
             spec.inline_boxes,
             spec.no_wrap_ranges,
-            spec.span_styles,
-            spec.element_features,
-            spec.style,
-            spec.wrap_anywhere,
-            spec.pretty,
             spec.base(),
         );
         self.follow_global_epochs();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret)
             .then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
-        let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
-        // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
-        let fit = spec.total_fit
-            && align == Alignment::Justify
-            && justify::eligible(text, blocks, style, base);
-        // Pretty wrapping breaks only wrapped proportional text again.
-        let pretty = pretty
-            && max_width.is_some()
-            && !matches!(style.family, Family::Mono | Family::SystemMono);
+        let (has_indented_blocks, fit, pretty) = Self::layout_mode_flags(spec, max_width, align);
         let (shape_key, key) = if cache {
-            let sk = shape.unwrap_or_else(|| {
-                let k = shape_key(text, spans, style, scale, wrap_anywhere, pills);
-                let k = hash::mix_span_boxes(k, span_boxes);
-                let k = hash::mix_inline_boxes(k, inline_boxes);
-                let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
-                let k = hash::mix_span_styles(k, span_styles);
-                let k = hash::mix_element_features(k, element_features);
-                let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
-                let k = hash::mix_line_height_mode(k, spec.line_height_mode);
-                hash::byte_ordered(hash::directed(k, base), byte_order)
-            });
-            let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
-            let sk = if fit { sk ^ justify::KEY } else { sk };
-            let k = hash::mix_line_layouts(
-                hash::mix_code_block(
-                    hash::break_key(
-                        sk,
-                        max_width,
-                        align,
-                        has_indented_blocks.then_some(blocks),
-                        text_indent,
-                        hanging_indent,
-                    ),
-                    spec.code_block,
-                    has_indented_blocks.then_some(blocks),
-                ),
-                spec.line_layouts,
-            ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
-            (sk, k)
+            self.compute_layout_keys(
+                spec,
+                scale,
+                max_width,
+                align,
+                has_indented_blocks,
+                fit,
+                pretty,
+            )
         } else {
             (0, 0)
         };

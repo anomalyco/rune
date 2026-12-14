@@ -11,7 +11,13 @@ pub(crate) fn names_system_mono(list: &str) -> bool {
 
 /// Whether a `Family::Named` CSS list (containing a comma) names unquoted `ui-monospace`.
 pub(crate) fn named_list_uses_system_mono(list: &str) -> bool {
-    list.contains(',') && names_system_mono(list)
+    const NEEDLE: &[u8] = b"ui-monospace";
+    list.contains(',')
+        && list
+            .as_bytes()
+            .windows(NEEDLE.len())
+            .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+        && names_system_mono(list)
 }
 
 /// Parses `list`, replacing unquoted `ui-monospace` with `system_mono`, returning `(out, saw)`.

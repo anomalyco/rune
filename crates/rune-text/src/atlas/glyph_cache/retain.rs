@@ -2,7 +2,7 @@
 //! visible layouts' entries used so a trim keeps them.
 use super::{
     ACTIVE_SOFT_BYTES, Entry, GlyphCache, IDLE_BYTES, IDLE_ENTRIES, Key, MAX_BYTES, MAX_ENTRIES,
-    MOUNTED_COLD_FRAMES, SOFT_TRIM_STALE_FRAMES, retire,
+    MOUNTED_COLD_FRAMES, SOFT_TRIM_STALE_FRAMES, retire, retire_with_ring,
 };
 use crate::*;
 
@@ -126,6 +126,7 @@ impl GlyphCache {
                 }
                 if let Some(e) = self.entries.remove(&key) {
                     self.bytes -= e.size();
+                    retire_with_ring(&mut self.spare, &mut self.spare_ring, &mut self.spare_ring_head, e);
                 }
             }
         }

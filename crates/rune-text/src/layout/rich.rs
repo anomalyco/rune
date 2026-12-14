@@ -660,26 +660,51 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        let keep = if spec.redacted {
-            Keep::Secret
-        } else {
-            Keep::Owned
-        };
         let no_wrap =
             max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
-        self.layout_input_mode(
-            &TextInput {
-                shape_key: None,
-                ..*spec
-            },
+        let unkeyed = TextInput {
+            shape_key: None,
+            ..*spec
+        };
+        if spec.redacted {
+            return self.layout_input_mode(
+                &unkeyed,
+                scale,
+                max_width,
+                align,
+                Keep::Secret,
+                no_wrap,
+                false,
+                false,
+            );
+        }
+        self.follow_global_epochs();
+        let (has_indented_blocks, fit, pretty) = Self::layout_mode_flags(&unkeyed, max_width, align);
+        let (_, key) = self.compute_layout_keys(
+            &unkeyed,
             scale,
             max_width,
             align,
-            keep,
+            has_indented_blocks,
+            fit,
+            pretty,
+        );
+        if let Some(l) = self.grid_layouts.get(key) {
+            return l;
+        }
+        let l = self.layout_input_mode(
+            &unkeyed,
+            scale,
+            max_width,
+            align,
+            Keep::Owned,
             no_wrap,
             false,
             false,
-        )
+        );
+        let min_cost = self.layouts.take_owned_cap(&l);
+        self.grid_layouts.insert(key, spec.content.len(), min_cost, l.clone());
+        l
     }
 }
 

@@ -258,6 +258,8 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 static HAS_FAMILIES: AtomicBool = AtomicBool::new(false);
 /// Monotonic counter incremented whenever [`register_lazy_pua_fonts`] adds at least one new slice.
 static REG_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter incremented whenever [`materialize_global`] registers new lazy PUA families.
+static MATERIALIZED_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn apply_global_mirrors(pending: bool, has_families: bool, bump_reg_epoch: bool) {
     // Publish `HAS_FAMILIES` BEFORE clearing `PENDING`, and publish `PENDING` BEFORE advancing
@@ -308,6 +310,11 @@ pub(crate) fn reg_epoch() -> u64 {
     REG_EPOCH.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn materialized_epoch() -> u64 {
+    MATERIALIZED_EPOCH.load(Ordering::Acquire)
+}
+
 /// Materializes all pending global lazy PUA font slices additively via zero-copy
 /// `add_static_font_additive_checked`. Holds `GLOBAL` across registration (strict lock order
 /// `GLOBAL -> ARRIVED`) so concurrent callers wait until every face is registered before shaping.
@@ -328,9 +335,13 @@ pub(crate) fn materialize_global() {
             }
         }
     }
+    let added_any = !collected.is_empty();
     if let LazyPuaEffect::UpdateMirrors { pending, has_families, bump_reg_epoch } =
         step(&mut state, LazyPuaEvent::Materialized(collected))
     {
+        if added_any {
+            MATERIALIZED_EPOCH.fetch_add(1, Ordering::Release);
+        }
         apply_global_mirrors(pending, has_families, bump_reg_epoch);
     }
 }
