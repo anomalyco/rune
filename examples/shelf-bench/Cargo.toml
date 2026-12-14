@@ -1,0 +1,12 @@
+[package]
+name = "shelf-bench"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+procwatch = { workspace = true }
+rune = { workspace = true, default-features = true }
+
+[lints]
+workspace = true
