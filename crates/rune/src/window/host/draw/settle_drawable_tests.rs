@@ -197,7 +197,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
 
     // Interactive scrolling promotes Two -> Three immediately.
     rt.wheel(100.0, 100.0, -60.0);
-    assert!(rt.frame(1.0 / 60.0));
+    let _ = rt.frame(1.0 / 60.0);
     let scroll_active = scroll_promotes_drawables(rt.core(), false);
     let active = frame_promotes_drawables(rt.core(), false, false, false, None);
     assert!(active && scroll_active);

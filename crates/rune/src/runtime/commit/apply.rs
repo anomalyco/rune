@@ -7,7 +7,8 @@ mod exits;
 mod finalize;
 mod growth;
 pub(in crate::runtime) use growth::nested::{
-    compute_nested_growth_deficit, node_stacks_forward_vertically, node_stacks_vertically,
+    compute_nested_growth_deficit, mark_growth_shifted_siblings, node_stacks_forward_vertically,
+    node_stacks_vertically,
 };
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
@@ -234,6 +235,9 @@ impl RuntimeCore {
         if first && !tracing && nodes.len() >= 64 {
             self.scene.reserve_resting(nodes.len());
         }
+        let growth_shifted = mark_growth_shifted_siblings(
+            &next_summary.growth, &nodes, &taffy, &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid),
+        );
         let mut live_row = None;
         let mut i = 0usize;
         while i < nodes.len() {
@@ -463,6 +467,8 @@ impl RuntimeCore {
                     }
                 } else if layout_instant || follows_window {
                     LayoutAnim::INSTANT
+                } else if growth_shifted.get(i).copied().unwrap_or(false) {
+                    LayoutAnim::axes(frame_motion.unwrap_or(anim_l), Anim::INSTANT)
                 } else if let Some(anim) = frame_motion {
                     LayoutAnim::new(anim)
                 } else {
