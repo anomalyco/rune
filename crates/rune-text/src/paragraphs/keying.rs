@@ -618,13 +618,17 @@ pub(super) fn reuse_bounds(
     if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) {
         return None;
     }
-    if !certified
-        && let Some(lazy_old) = lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content))
-        && (lazy_old.len() != old_len
-            || !lazy_old.bytes_eq(0..prefix, &new_bytes[..prefix])
-            || !lazy_old.bytes_eq(old_len - suffix..old_len, &new_bytes[new_len - suffix..new_len]))
-    {
-        return None;
+    if let Some(lazy_old) = lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content)) {
+        let ok = if certified {
+            lazy_old.boundary_windows_match(old_len, prefix, old_len - suffix, new_bytes)
+        } else {
+            lazy_old.len() == old_len
+                && lazy_old.bytes_eq(0..prefix, &new_bytes[..prefix])
+                && lazy_old.bytes_eq(old_len - suffix..old_len, &new_bytes[new_len - suffix..new_len])
+        };
+        if !ok {
+            return None;
+        }
     }
     Some(ReuseBounds {
         head_len: h,

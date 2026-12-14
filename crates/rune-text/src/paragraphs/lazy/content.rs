@@ -213,6 +213,36 @@ impl LazyContent {
         off == expected.len()
     }
 
+    /// O(1) verification of the four 64-byte prefix/suffix boundary windows (`0..`, `..prefix`,
+    /// `suf_start..`, and `..old_len`) against `new_bytes`.
+    pub(in crate::paragraphs) fn boundary_windows_match(
+        &self,
+        old_len: usize,
+        prefix: usize,
+        suf_start: usize,
+        new_bytes: &[u8],
+    ) -> bool {
+        let new_len = new_bytes.len();
+        if self.len != old_len || prefix > suf_start || suf_start > old_len {
+            return false;
+        }
+        let suf_len = old_len - suf_start;
+        let Some(new_suf_start) = new_len.checked_sub(suf_len) else {
+            return false;
+        };
+        if prefix > new_suf_start {
+            return false;
+        }
+        let pre_head = prefix.min(BOUNDARY_CHECK_BYTES);
+        let pre_tail_start = prefix.saturating_sub(BOUNDARY_CHECK_BYTES);
+        let suf_head = suf_len.min(BOUNDARY_CHECK_BYTES);
+        let suf_tail = suf_len.min(BOUNDARY_CHECK_BYTES);
+        self.bytes_eq(0..pre_head, &new_bytes[..pre_head])
+            && self.bytes_eq(pre_tail_start..prefix, &new_bytes[pre_tail_start..prefix])
+            && self.bytes_eq(suf_start..suf_start + suf_head, &new_bytes[new_suf_start..new_suf_start + suf_head])
+            && self.bytes_eq(old_len - suf_tail..old_len, &new_bytes[new_len - suf_tail..new_len])
+    }
+
     /// Produces the updated [`LazyContent`] after replacing `at..t_old` with `mid` inside
     /// `full_new`, returning `None` on ANY structural, boundary, or retained-region mismatch.
     /// When `certified` is `true` (same-commit `certified_shape_key` match), verifies the four
@@ -246,16 +276,7 @@ impl LazyContent {
         {
             return None;
         }
-        let pre_head = at.min(BOUNDARY_CHECK_BYTES);
-        let pre_tail_start = at.saturating_sub(BOUNDARY_CHECK_BYTES);
-        let suf_len = old_len - t_old;
-        let suf_head = suf_len.min(BOUNDARY_CHECK_BYTES);
-        let suf_tail = suf_len.min(BOUNDARY_CHECK_BYTES);
-        if !self.bytes_eq(0..pre_head, &new_bytes[..pre_head])
-            || !self.bytes_eq(pre_tail_start..at, &new_bytes[pre_tail_start..at])
-            || !self.bytes_eq(t_old..t_old + suf_head, &new_bytes[t_new..t_new + suf_head])
-            || !self.bytes_eq(old_len - suf_tail..old_len, &new_bytes[new_len - suf_tail..new_len])
-        {
+        if !self.boundary_windows_match(old_len, at, t_old, new_bytes) {
             return None;
         }
         if !certified

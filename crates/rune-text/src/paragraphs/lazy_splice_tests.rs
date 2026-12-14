@@ -563,7 +563,7 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
         scale,
         max_w,
         Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_base)),
+        Some(TextLayout::Paragraphs(pl_base.clone())),
     ) else {
         panic!("expected ParagraphLayout");
     };
@@ -585,6 +585,42 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     assert_ne!(
         filled_cert_inc.paragraphs[0].key, old_line0_key,
         "RejectBounds must invalidate ReuseBounds so line 0 is rebuilt fresh"
+    );
+
+    // 4. Changed-width (`rebreak == true`) certified stale-hint mismatch bypasses `try_splice_paragraphs`;
+    //    `reuse_bounds` itself must reject via O(1) `boundary_windows_match` so line 0 rebuilds fresh.
+    let rebreak_w = Some(300.0);
+    let TextLayout::Paragraphs(pl_cert_rebreak) = ts2.layout_text_owned(
+        &cert_input,
+        true,
+        scale,
+        rebreak_w,
+        Alignment::Start,
+        Some(TextLayout::Paragraphs(pl_base)),
+    ) else {
+        panic!("expected rebroken ParagraphLayout");
+    };
+    if let Some(lz) = pl_cert_rebreak.lazy.as_deref() {
+        assert!(lz.content.eq_str(&doc_cert_tamper), "rebreak LazyContent must match doc_cert_tamper");
+    }
+    let mut v_reb_inc = local_text_system();
+    let filled_reb_inc = finish_fill(&mut v_reb_inc, pl_cert_rebreak);
+    let mut v_reb_cold = local_text_system();
+    let TextLayout::Paragraphs(cold_reb_raw) = v_reb_cold.layout_text(
+        &editor_input(&doc_cert_tamper, &[], style),
+        true,
+        scale,
+        rebreak_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected cold rebroken ParagraphLayout");
+    };
+    let filled_reb_cold = finish_fill(&mut v_reb_cold, cold_reb_raw);
+    assert_layouts_bit_exact(&filled_reb_inc, &filled_reb_cold, "certified-rebreak-boundary-rejection");
+    assert_ne!(
+        filled_reb_inc.paragraphs[0].key, old_line0_key,
+        "changed-width certified boundary mismatch must invalidate reuse_bounds and rebuild line 0"
     );
 }
 
