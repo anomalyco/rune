@@ -40,9 +40,19 @@ pub(in crate::window) enum RedrawEvent {
     /// Something asks for a frame: an input, a wake, a timer, the frame that just drew.
     Ask(Instant),
     /// A frame drew outside `RedrawRequested` (macOS/Win11 `DisplayTick` or synchronous resize): an
-    /// already-queued `RedrawRequested` is stale unless something asks again.
+    /// already-queued `RedrawRequested` (`Asked`) is stale unless something asks again.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
     DrewOutsidePaint,
+    /// The macOS launch frame drew synchronously outside `RedrawRequested` while `Idle`, ahead of
+    /// AppKit's initial `WinitView::drawRect:` (`RedrawRequested`): satisfies that impending
+    /// initial paint without affecting post-launch unsolicited OS exposes.
+    #[cfg(any(test, target_os = "macos"))]
+    DrewLaunchOutsidePaint,
+    /// A frame finished drawing inside `RedrawRequested` (`Host::paint`) on macOS: leaves `Idle`
+    /// as `Idle` so subsequent unsolicited OS exposes always draw and preserves any `Asked`
+    /// requested during the paint.
+    #[cfg(any(test, target_os = "macos"))]
+    DrewInPaint,
     /// A paint starts.
     #[cfg(not(target_os = "macos"))]
     Paint,
@@ -77,6 +87,12 @@ impl Redraw {
             (Wants, Ask(now)) => (Asked { at: now }, E::Request),
             (Asked { .. }, DrewOutsidePaint) => (Satisfied, E::None),
             (state, DrewOutsidePaint) => (state, E::None),
+            #[cfg(any(test, target_os = "macos"))]
+            (Idle | Asked { .. }, DrewLaunchOutsidePaint) => (Satisfied, E::None),
+            #[cfg(any(test, target_os = "macos"))]
+            (state, DrewLaunchOutsidePaint) => (state, E::None),
+            #[cfg(any(test, target_os = "macos"))]
+            (state, DrewInPaint) => (state, E::None),
             #[cfg(not(target_os = "macos"))]
             (_, Paint) => (Painting, E::None),
             #[cfg(not(target_os = "macos"))]
@@ -103,3 +119,33 @@ impl Redraw {
         }
     }
 }
+
+/// Chooses the macOS [`RedrawEvent`] after a frame finishes presenting.
+///
+/// - Inside `RedrawRequested` (`in_paint == true`): [`RedrawEvent::DrewInPaint`], leaving `Idle`
+///   as `Idle` so subsequent unsolicited OS exposes always draw and preserving any `Asked` queued
+///   during the paint.
+/// - Launch frame drawn synchronously outside `RedrawRequested` (`!in_paint && launch_frame`):
+///   [`RedrawEvent::DrewLaunchOutsidePaint`], satisfying AppKit's impending initial
+///   `WinitView::drawRect:` (`RedrawRequested`) without re-encoding a redundant Frame 2.
+/// - Post-launch out-of-paint draws (`DisplayTick`, synchronous resize):
+///   [`RedrawEvent::DrewOutsidePaint`], satisfying an already-queued `Asked` without turning
+///   `Idle` into a dangling `Satisfied`.
+#[cfg(any(test, target_os = "macos"))]
+#[inline]
+pub(in crate::window) const fn macos_draw_redraw_event(
+    in_paint: bool,
+    launch_frame: bool,
+) -> RedrawEvent {
+    if in_paint {
+        RedrawEvent::DrewInPaint
+    } else if launch_frame {
+        RedrawEvent::DrewLaunchOutsidePaint
+    } else {
+        RedrawEvent::DrewOutsidePaint
+    }
+}
+
+#[cfg(test)]
+#[path = "redraw_tests.rs"]
+mod tests;
