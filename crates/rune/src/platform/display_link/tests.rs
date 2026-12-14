@@ -495,6 +495,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
             hw,
             Some(actual),
             Some(cpu_fast),
+            false,
         );
         assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
     }
@@ -515,6 +516,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
         hw,
         Some(actual),
         Some(cpu_fast),
+        false,
     ));
     assert_eq!(wd.backoff_step(), 0);
     assert_eq!(wd.cooldown_until(), None);
@@ -529,11 +531,20 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
         hw,
         Some(actual),
         Some(cpu_fast),
+        false,
     ));
     assert_eq!(wd.slow_streak(), 1);
     on_ca_tick(&cb, 203.0, 203.0, p120);
     assert_eq!(cb.take_actual_period_ns(), None);
-    assert!(!wd.observe(t0 + Duration::from_millis(156), true, Some(r120), hw, None, Some(cpu_fast)));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(156),
+        true,
+        Some(r120),
+        hw,
+        None,
+        Some(cpu_fast),
+        false,
+    ));
     assert_eq!(wd.slow_streak(), 0);
 }
 
@@ -551,4 +562,106 @@ fn failed_watchdog_rebuild_promotes_wait_to_now_fallback() {
         resolve_watchdog_rebuild_opportunity(Opportunity::UrgentNow, false),
         Opportunity::UrgentNow,
     );
+}
+
+#[test]
+fn on_ca_tick_sets_and_drains_target_lagged_and_clears_on_reset() {
+    use crate::platform::promotion::current_media_time;
+
+    let cb = Callback::new(Arc::new(|| {}), host_clock_frequency());
+    let p120 = 1.0 / 120.0;
+    cb.arm_active();
+
+    let now = current_media_time();
+    // Lagged `targetTimestamp <= media_now` arms `target_lagged` once and drains cleanly.
+    on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
+    assert!(cb.take_target_lagged());
+    assert!(!cb.take_target_lagged(), "second drain must not double-count tick");
+
+    // Future `targetTimestamp > media_now` clears `target_lagged`.
+    on_ca_tick(&cb, now - 0.001, now + 0.050, p120);
+    assert!(!cb.take_target_lagged());
+
+    // Hard reset clears any pending `target_lagged` flag.
+    on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
+    cb.reset();
+    assert!(!cb.take_target_lagged());
+}
+
+#[test]
+fn watchdog_cpu_work_preserved_across_wait_and_restored_with_phase_shift_on_unclaim() {
+    use super::Opportunity;
+    use super::slots::{restore_unclaimed_pacing_state, take_watchdog_cpu_work};
+    use crate::platform::promotion::{FrameRateRange, ProMotionWatchdog, WATCHDOG_WEDGED_TICKS};
+
+    let t0 = crate::time::now();
+    let hw = Duration::from_nanos(1_000_000_000 / 120);
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
+    let mut wd = ProMotionWatchdog::new();
+
+    // Seed CPU work (as `Win::note_frame_submitted` does even after `Opportunity::Now`).
+    let mut last_cpu_work = Some(Duration::from_millis(2));
+
+    // Repeated `Opportunity::Wait` skipped ticks pass CPU work by copy without wiping it,
+    // allowing the watchdog to accumulate all 6 consecutive wedged ticks and fire.
+    for i in 0..u32::from(WATCHDOG_WEDGED_TICKS) {
+        let (observed, taken) = take_watchdog_cpu_work(&mut last_cpu_work, Opportunity::Wait);
+        assert_eq!(observed, Some(Duration::from_millis(2)));
+        assert_eq!(taken, None);
+        assert_eq!(last_cpu_work, Some(Duration::from_millis(2)));
+        let should_rebuild = wd.observe(
+            t0 + p60 * i,
+            true,
+            Some(r120),
+            hw,
+            Some(p60),
+            observed,
+            false,
+        );
+        assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
+    }
+
+    // Admitted opportunities (`Tick`, `Now`, `UrgentNow`) consume `last_cpu_work` and capture
+    // `taken` for `unclaim()` restoration alongside `ca_phase_shift`.
+    let mut ca_phase_shift = false;
+    let prev_phase_shift = ca_phase_shift;
+    ca_phase_shift = true;
+    let (observed, taken) = take_watchdog_cpu_work(&mut last_cpu_work, Opportunity::Tick(t0));
+    assert_eq!(observed, Some(Duration::from_millis(2)));
+    assert_eq!(taken, Some(Duration::from_millis(2)));
+    assert_eq!(last_cpu_work, None);
+
+    restore_unclaimed_pacing_state(&mut ca_phase_shift, &mut last_cpu_work, prev_phase_shift, taken);
+    assert!(!ca_phase_shift, "unclaim must restore pre-claim ca_phase_shift");
+    assert_eq!(last_cpu_work, Some(Duration::from_millis(2)), "unclaim must restore last_cpu_work");
+
+    // If a newer frame already recorded `last_cpu_work`, `unclaim()` does not overwrite it.
+    let mut newer_cpu = Some(Duration::from_millis(4));
+    restore_unclaimed_pacing_state(&mut ca_phase_shift, &mut newer_cpu, true, taken);
+    assert!(ca_phase_shift);
+    assert_eq!(newer_cpu, Some(Duration::from_millis(4)));
+}
+
+#[test]
+fn display_link_stats_records_watchdog_rebuilds_phase_shifts_and_signed_lead_gauges() {
+    use super::DisplayLinkStats;
+
+    let mut base = DisplayLinkStats::default();
+    base.record_watchdog_rebuild();
+    base.record_tick_sample(true, 350, 1_500, Some(8_333));
+
+    let mut latest = DisplayLinkStats::default();
+    latest.record_watchdog_rebuild();
+    latest.record_watchdog_rebuild();
+    latest.record_tick_sample(true, 220, -700, Some(8_334));
+    latest.record_tick_sample(false, 180, 7_800, None);
+
+    let combined = base.saturating_add(latest);
+    let snap = combined.to_snapshot(9, Duration::from_micros(8_333), Duration::from_micros(8_333));
+    assert_eq!(snap.watchdog_rebuilds, 3);
+    assert_eq!(snap.ca_target_phase_shifts, 2);
+    assert_eq!(snap.last_tick_age_us, 180);
+    assert_eq!(snap.last_raw_lead_us, 7_800);
+    assert_eq!(snap.last_tick_interval_us, 8_334);
 }

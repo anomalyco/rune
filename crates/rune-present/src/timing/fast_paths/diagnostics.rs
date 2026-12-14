@@ -244,6 +244,11 @@ pub struct PacingFastPathSnapshot {
     pub timer_oversleeps_minor: u64,
     pub timer_oversleeps_major: u64,
     pub transactional_presents: u64,
+    pub watchdog_rebuilds: u64,
+    pub ca_target_phase_shifts: u64,
+    pub last_tick_age_us: u32,
+    pub last_raw_lead_us: i32,
+    pub last_tick_interval_us: u32,
     pub drain_floor_us: u32,
     pub drain_plateau_us: u32,
     pub drain_last_pre_skip_lag_us: u32,
@@ -280,6 +285,11 @@ impl PacingFastPathSnapshot {
             timer_oversleeps_minor: 0,
             timer_oversleeps_major: 0,
             transactional_presents: 0,
+            watchdog_rebuilds: 0,
+            ca_target_phase_shifts: 0,
+            last_tick_age_us: 0,
+            last_raw_lead_us: 0,
+            last_tick_interval_us: 0,
             drain_floor_us: 0,
             drain_plateau_us: 0,
             drain_last_pre_skip_lag_us: 0,
@@ -324,6 +334,8 @@ impl PacingFastPathSnapshot {
             && self.timer_oversleeps_minor >= prev.timer_oversleeps_minor
             && self.timer_oversleeps_major >= prev.timer_oversleeps_major
             && self.transactional_presents >= prev.transactional_presents
+            && self.watchdog_rebuilds >= prev.watchdog_rebuilds
+            && self.ca_target_phase_shifts >= prev.ca_target_phase_shifts
             && self.drain_probes_improved >= prev.drain_probes_improved
             && self.drain_probes_unchanged >= prev.drain_probes_unchanged
             && self.drain_probes_inconclusive >= prev.drain_probes_inconclusive
@@ -364,6 +376,11 @@ impl PacingFastPathSnapshot {
             timer_oversleeps_minor: self.timer_oversleeps_minor - baseline.timer_oversleeps_minor,
             timer_oversleeps_major: self.timer_oversleeps_major - baseline.timer_oversleeps_major,
             transactional_presents: self.transactional_presents - baseline.transactional_presents,
+            watchdog_rebuilds: self.watchdog_rebuilds - baseline.watchdog_rebuilds,
+            ca_target_phase_shifts: self.ca_target_phase_shifts - baseline.ca_target_phase_shifts,
+            last_tick_age_us: self.last_tick_age_us,
+            last_raw_lead_us: self.last_raw_lead_us,
+            last_tick_interval_us: self.last_tick_interval_us,
             drain_floor_us: self.drain_floor_us,
             drain_plateau_us: self.drain_plateau_us,
             drain_last_pre_skip_lag_us: self.drain_last_pre_skip_lag_us,
