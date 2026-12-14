@@ -1,0 +1,1 @@
+- Added opt-in `svg-text` feature, `SvgRasterOptions`, and `svg_rgba_with_options` so SVG `<text>` rasterization can load app-supplied font bytes and fallback families in an isolated font database without scanning host OS fonts (#6924).
