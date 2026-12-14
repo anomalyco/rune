@@ -726,14 +726,45 @@ mod tests {
         atlas.end_frame();
 
         let keep = atlas.active_gpu_slot_ptrs();
-        assert!(crate::upload::worker::evict_unshown_for_device(dev_key, &keep));
+        let now = rune_core::time::now();
+        // Recently uploaded/touched texture in another window (< REST_EVICT_STALE_AGE) is preserved.
+        assert!(!crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            now,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
+        assert!(offscreen.is_resident_on(dev_key), "fresh sibling-window texture must stay warm");
+
+        // Once strictly stale (>= REST_EVICT_STALE_AGE), unshown texture evicts while shown stays.
+        let later = now + crate::upload::worker::REST_EVICT_STALE_AGE + std::time::Duration::from_secs(1);
+        assert!(crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            later,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
         assert!(
             shown.is_resident_on(dev_key),
             "shown standalone texture must stay resident across rest"
         );
         assert!(
             !offscreen.is_resident_on(dev_key),
-            "unshown standalone texture must evict on rest"
+            "stale unshown standalone texture must evict on rest"
         );
+
+        // A single oversized texture exceeding max_bytes must never self-evict on publish.
+        crate::upload::worker::set_resident_budget_for_test(dev_key, 8, 1);
+        let huge = cache.rgba(w, 64, vec![99u8; w as usize * 64 * 4]);
+        assert_eq!(huge.wait(), Ok([w, 64]));
+        huge.warm();
+        let huge_deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !huge.is_resident_on(dev_key) {
+            assert!(
+                rune_core::time::now() < huge_deadline,
+                "single oversized texture must stay resident and never self-evict"
+            );
+            std::thread::yield_now();
+        }
     }
 }

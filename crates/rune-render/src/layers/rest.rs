@@ -502,10 +502,10 @@ impl Renderer {
             } else {
                 self.clear_images();
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = crate::upload::worker::evict_unshown_for_device(
-                    self.device_key.as_u64(),
-                    &std::collections::HashSet::new(),
-                );
+                {
+                    let empty = std::collections::HashSet::new();
+                    let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &empty, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -516,7 +516,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             if !images.is_gpu_budget_active() {
                 let keep = images.active_gpu_slot_ptrs();
-                let _ = crate::upload::worker::evict_unshown_for_device(self.device_key.as_u64(), &keep);
+                let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &keep, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
             }
             self.uploads.shrink_idle();
             self.layers.blur_atlas.scratch.clear_and_shrink();
@@ -669,6 +669,10 @@ impl Renderer {
             );
         }
         self.prune_images(images);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !images.is_gpu_budget_active() && !self.uploads.block_images.standalone_textures.is_empty() {
+            crate::upload::worker::touch_active_for_device(self.device_key.as_u64(), &images.active_gpu_slot_ptrs(), now);
+        }
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
         if !self.backdrop_used {

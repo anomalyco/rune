@@ -604,8 +604,9 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
     settle_initial(&mut rt_2d);
     assert_blocks_arm(&rt_2d, RetainedLayerId(12), "2D scroll_xy viewport");
 
-    // 3b. Settled vertical `virtual_grid` and non-`growth` `virtual_rows` now certify
-    //     `VirtualWindowCertificate` and admit `PoseOnly` scrolling.
+    // 3b. Settled vertical `virtual_grid` (which does not use `.growth(...)`) certifies
+    //     `VirtualWindowCertificate` and admits `PoseOnly` scrolling, while a `virtual_grid`
+    //     with `on_visible_rows` fails closed cleanly.
     let mut rt_grid = Runtime::new(
         (),
         |_: &(), _: &mut Cx<()>| {
@@ -645,43 +646,38 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         "virtual_grid wheel inside VirtualWindowCertificate must admit PoseOnly"
     );
 
-    let mut rt_plain = Runtime::new(
+    let mut rt_grid_obs = Runtime::new(
         (),
         |_: &(), _: &mut Cx<()>| {
-            let list = col().key("plain-vrows").w_full().virtual_rows(
-                80,
-                32.0,
-                |_: &(), i| format!("p{i}").into(),
-                |_: &(), i| el().size(180.0, 32.0).fill(BAND_A).child(text(format!("{i}"))),
-            );
+            let grid = el()
+                .key("g-obs")
+                .w_full()
+                .on_visible_rows(|_: &mut (), _| {})
+                .virtual_grid(
+                    80,
+                    (80.0, 40.0),
+                    |_: &(), i| format!("go{i}").into(),
+                    |_: &(), i| el().size(80.0, 40.0).child(text(format!("{i}"))),
+                );
             let spec = RetainedLayerSpec::new(RetainedLayerId(19))
                 .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
             el().w_full().h_full().fill(WIN_BG).child(
                 col()
-                    .key("sc-plain")
+                    .key("sc-grid-obs")
                     .size(200.0, 150.0)
                     .scroll(ScrollSpec::default())
-                    .child(list)
+                    .child(grid)
                     .retained_layer(spec),
             )
         },
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
-    settle_initial(&mut rt_plain);
-    let plain_content = rt_plain
-        .present_layer_content(RetainedLayerId(19))
-        .expect("non-growth virtual_rows must capture as eligible retained layer");
-    assert!(
-        plain_content.virtual_window.is_some(),
-        "non-growth virtual_rows must certify VirtualWindowCertificate"
-    );
-    arm_bridge_direct(&mut rt_plain, [260, 200]);
-    rt_plain.wheel_event(WheelEvent::new(0.0, -12.0).at(100.0, 80.0).precise(true));
-    assert_eq!(
-        rt_plain.core().can_pose_only_frame(),
-        Ok(()),
-        "non-growth virtual_rows wheel inside VirtualWindowCertificate must admit PoseOnly"
+    settle_initial(&mut rt_grid_obs);
+    assert_blocks_arm(
+        &rt_grid_obs,
+        RetainedLayerId(19),
+        "virtual_grid with on_visible_rows",
     );
 
     let mut rt_horiz = Runtime::new(

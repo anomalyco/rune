@@ -303,7 +303,7 @@ fn rest_hook_ran_matches_every_rest_state_machine_transition() {
     // Sustained active drawing emits TrimUnused at SUSTAINED_TRIM_AFTER (advances soft_due).
     let t2 = t1 + Duration::from_secs(10);
     check(&mut state, RestEvent::Drew { now: t2, low: false }, None, "start sustained draw");
-    for sec in [5, 10, 15, 20, 25] {
+    for sec in 1..30 {
         check(&mut state, RestEvent::Drew { now: t2 + Duration::from_secs(sec), low: false }, None, "keep drawing");
     }
     check(&mut state, RestEvent::Woke { now: t2 + SUSTAINED_TRIM_AFTER }, Some(RestEffect::TrimUnused), "sustained trim");

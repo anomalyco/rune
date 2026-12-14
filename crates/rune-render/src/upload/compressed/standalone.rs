@@ -35,6 +35,10 @@ impl Renderer {
         {
             let view_mip = meta.mip_level - uploaded.base_mip;
             images.mark_standalone_page_uploaded(index);
+            if !images.is_gpu_budget_active() {
+                let active = images.active_gpu_slot_ptrs();
+                crate::upload::worker::touch_active_for_device(dev_key, &active, rune_core::time::now());
+            }
             self.ensure_shared_standalone_entry(
                 meta.source_id,
                 uploaded.texture.clone(),

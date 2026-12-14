@@ -99,12 +99,10 @@ fn file_with_limits_shares_default_key_and_isolates_custom_limits() {
 
     let no_mips = cache.file_with_limits(&path, 32.0, 1.0, ImageLimits::new().with_mips(false));
     let gpu_only = cache.file_with_limits(&path, 32.0, 1.0, ImageLimits::new().with_gpu_only(true));
-    let retain_cpu = cache.file_with_limits(&path, 32.0, 1.0, ImageLimits::new().with_gpu_only(false));
     let rejected = cache.file_with_limits(&path, 32.0, 1.0, ImageLimits::new().with_max_side(16));
     assert_ne!(plain.id(), no_mips.id());
-    assert_eq!(plain.id(), gpu_only.id(), "default file() uses gpu_only(true)");
-    assert_ne!(plain.id(), retain_cpu.id());
-    assert_ne!(no_mips.id(), retain_cpu.id());
+    assert_ne!(plain.id(), gpu_only.id());
+    assert_ne!(no_mips.id(), gpu_only.id());
 
     assert_eq!(plain.wait(), Ok([32, 16]));
     assert_eq!(no_mips.wait(), Ok([32, 16]));
@@ -355,20 +353,8 @@ fn gpu_only_ignores_animations_honors_first_frame_only_and_keeps_default_readbac
     assert_eq!(still_gif.decoded_bytes(), 0);
     assert_eq!(still_gif.to_rgba(), None);
 
-    // Default still image releases CPU decoded pixels automatically after GPU upload.
-    let default_still = cache.load(encode_solid_png(16, 16, [250, 100, 50, 255]));
-    assert_eq!(default_still.wait(), Ok([16, 16]));
-    assert_eq!(default_still.decoded_bytes(), 16 * 16 * 4);
-    let p_def = atlas.place(default_still.pixels(), [16.0, 16.0]).unwrap();
-    atlas.drain_page_uploads(p_def.page, false, |_, _, _, _, _| {});
-    atlas.release_cpu_pages();
-    assert_eq!(default_still.decoded_bytes(), 0, "default load() releases CPU pixels after GPU upload");
-
-    // Explicit `with_gpu_only(false)` still image keeps CPU pixels and all readbacks intact after GPU upload.
-    let regular = cache.load_with_limits(
-        encode_solid_png(16, 16, [240, 90, 40, 255]),
-        ImageLimits::new().with_gpu_only(false),
-    );
+    // Default (non-gpu_only) still image keeps CPU pixels and all readbacks intact after GPU upload.
+    let regular = cache.load(encode_solid_png(16, 16, [250, 100, 50, 255]));
     assert_eq!(regular.wait(), Ok([16, 16]));
     let p_reg = atlas.place(regular.pixels(), [16.0, 16.0]).unwrap();
     atlas.drain_page_uploads(p_reg.page, false, |_, _, _, _, _| {});

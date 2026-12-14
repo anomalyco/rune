@@ -18,10 +18,6 @@ use crate::time::Instant;
 pub(crate) enum LaunchDrawables {
     Capped { steady: u32, since: Option<Instant> },
     Steady,
-    /// True idle rest on macOS: temporarily trims `CAMetalLayer.maximumDrawableCount` from 3
-    /// back to 2 (`desired_maximum_frame_latency = 1`) to release the spare ~12 MB drawable
-    /// while idle, restoring `steady` (3 drawables) immediately on motion or non-idle frames.
-    IdleRest { steady: u32 },
 }
 
 /// Pure transition inputs for [`LaunchDrawables`].
@@ -32,11 +28,6 @@ pub(crate) enum LaunchDrawablesEvent {
     /// The surface's steady target latency is `target` (`1..=2`), while the surface
     /// configuration currently holds `current`.
     DisplayTarget { target: u32, current: u32 },
-    /// Window entered true idle rest (`Rest::Idle`); drop back to 2 drawables (`latency = 1`)
-    /// when `current > 1` and remember `current` to restore immediately on motion.
-    RestIdle { current: u32 },
-    /// Active motion or interaction resumed: restore 3 drawables immediately when trimmed at rest.
-    WakeMotion,
 }
 
 /// Pure transition output for [`LaunchDrawables::step`].
@@ -61,13 +52,7 @@ impl LaunchDrawables {
         matches!(self, Self::Capped { .. })
     }
 
-    /// Whether the surface is currently trimmed to 2 drawables at true idle rest.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) const fn is_idle_trimmed(self) -> bool {
-        matches!(self, Self::IdleRest { .. })
-    }
-
-    /// Pure state transition for launch capping, idle drawable trim, and target latency sync.
+    /// Pure state transition for launch capping and target latency reconciliation.
     pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
         match (*self, event) {
             (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {
@@ -79,24 +64,7 @@ impl LaunchDrawables {
                 *self = Self::Steady;
                 Some(LaunchDrawablesEffect::Configure(steady))
             }
-            (Self::IdleRest { steady }, LaunchDrawablesEvent::Settle { idle: false, .. })
-            | (Self::IdleRest { steady }, LaunchDrawablesEvent::WakeMotion) => {
-                *self = Self::Steady;
-                Some(LaunchDrawablesEffect::Configure(steady))
-            }
-            (Self::Steady | Self::IdleRest { .. }, LaunchDrawablesEvent::Settle { .. })
-            | (Self::Capped { .. } | Self::Steady, LaunchDrawablesEvent::WakeMotion) => None,
-            (Self::Steady, LaunchDrawablesEvent::RestIdle { current }) => {
-                let steady = current.clamp(1, 2);
-                if steady <= 1 {
-                    return None;
-                }
-                *self = Self::IdleRest { steady };
-                Some(LaunchDrawablesEffect::Configure(1))
-            }
-            (Self::Capped { .. } | Self::IdleRest { .. }, LaunchDrawablesEvent::RestIdle { .. }) => {
-                None
-            }
+            (Self::Steady, LaunchDrawablesEvent::Settle { .. }) => None,
             (Self::Capped { since, .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
                 let target = target.clamp(1, 2);
                 if target <= 1 {
@@ -107,16 +75,6 @@ impl LaunchDrawables {
                     None
                 }
             }
-            (Self::IdleRest { .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
-                let target = target.clamp(1, 2);
-                if target <= 1 {
-                    *self = Self::Steady;
-                    (current != target).then_some(LaunchDrawablesEffect::Configure(target))
-                } else {
-                    *self = Self::IdleRest { steady: target };
-                    (current != 1).then_some(LaunchDrawablesEffect::Configure(1))
-                }
-            }
             (Self::Steady, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
                 let target = target.clamp(1, 2);
                 (target != current).then_some(LaunchDrawablesEffect::Configure(target))
@@ -124,23 +82,9 @@ impl LaunchDrawables {
         }
     }
 
-    /// After a frame on screen: the frame latency to configure, once, when launch ends or motion resumes.
+    /// After a frame on screen: the frame latency to configure, once, when launch ends.
     pub(crate) fn settle(&mut self, idle: bool, now: Instant) -> Option<u32> {
         self.step(LaunchDrawablesEvent::Settle { idle, now })
-            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
-    }
-
-    /// Trims macOS drawables from 3 back to 2 (`desired_maximum_frame_latency = 1`) at true idle rest.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn enter_idle_rest(&mut self, current: u32) -> Option<u32> {
-        self.step(LaunchDrawablesEvent::RestIdle { current })
-            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
-    }
-
-    /// Restores 3 drawables immediately when motion or active scrolling resumes from idle rest.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn wake_motion(&mut self) -> Option<u32> {
-        self.step(LaunchDrawablesEvent::WakeMotion)
             .map(|LaunchDrawablesEffect::Configure(latency)| latency)
     }
 
@@ -148,36 +92,5 @@ impl LaunchDrawables {
     pub(crate) fn sync_target(&mut self, target: u32, current: u32) -> Option<u32> {
         self.step(LaunchDrawablesEvent::DisplayTarget { target, current })
             .map(|LaunchDrawablesEffect::Configure(latency)| latency)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn idle_rest_trims_to_two_drawables_and_wake_motion_restores_three_immediately() {
-        let mut ld = LaunchDrawables::Steady;
-        assert!(!ld.is_idle_trimmed());
-        // Explicit double-buffered windows (`current = 1`) stay untouched at rest.
-        assert_eq!(ld.enter_idle_rest(1), None);
-        assert_eq!(ld, LaunchDrawables::Steady);
-
-        // Main macOS window (`current = 2`, 3 drawables) drops to 2 drawables at true idle rest.
-        assert_eq!(ld.enter_idle_rest(2), Some(1));
-        assert!(ld.is_idle_trimmed());
-        assert_eq!(ld.enter_idle_rest(1), None, "idempotent while already trimmed");
-
-        // Motion restores 3 drawables immediately so 60 Hz nextDrawable() never stalls to 30 Hz.
-        assert_eq!(ld.wake_motion(), Some(2));
-        assert!(!ld.is_idle_trimmed());
-        assert_eq!(ld.wake_motion(), None, "idempotent once steady");
-
-        // Non-idle settle also restores 3 drawables; display target changes respect idle trim.
-        assert_eq!(ld.enter_idle_rest(2), Some(1));
-        assert_eq!(ld.sync_target(2, 1), None, "stays trimmed while idle");
-        assert_eq!(ld.settle(true, crate::time::now()), None, "idle frame stays trimmed");
-        assert_eq!(ld.settle(false, crate::time::now()), Some(2), "active frame restores 3 drawables");
-        assert_eq!(ld, LaunchDrawables::Steady);
     }
 }

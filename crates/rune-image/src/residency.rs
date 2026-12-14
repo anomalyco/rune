@@ -41,22 +41,6 @@ pub(crate) use types::{ResidencyEvent, next_atlas_id, next_gpu_alloc_id};
 /// single resync pass.
 const MAX_RESIDENCY_EVENTS: usize = 16_384;
 
-/// Recommended default GPU image residency budget (`64 MiB` resident / `64 MiB` volatile on
-/// desktop, `32 MiB` / `32 MiB` on mobile & `wasm32`).
-#[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
-pub const DEFAULT_GPU_BUDGET: GpuBudget = GpuBudget {
-    resident: 32 * 1024 * 1024,
-    volatile: 32 * 1024 * 1024,
-};
-
-/// Recommended default GPU image residency budget (`64 MiB` resident / `64 MiB` volatile on
-/// desktop, `32 MiB` / `32 MiB` on mobile & `wasm32`).
-#[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
-pub const DEFAULT_GPU_BUDGET: GpuBudget = GpuBudget {
-    resident: 64 * 1024 * 1024,
-    volatile: 64 * 1024 * 1024,
-};
-
 static BUDGET_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Fast lock-free check for whether a process-wide GPU residency budget is currently active.

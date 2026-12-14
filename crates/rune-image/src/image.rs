@@ -268,9 +268,9 @@ impl Image {
     pub(crate) fn decoded(&self) -> Option<Result<&Decoded, &ImageError>> {
         self.0.decoded.get().map(|r| match r {
             Ok(DecodedSlot::Retained(d)) => Ok(d.as_ref()),
-            Ok(DecodedSlot::GpuOnly(h)) => Ok(h
-                .decoded_for_test()
-                .expect("GpuOnlyImage test_initial populated on creation")),
+            Ok(DecodedSlot::GpuOnly(_)) => {
+                panic!("Image::decoded() called on gpu_only image; use public readbacks instead")
+            }
             Err(f) => Err(&f.error),
         })
     }

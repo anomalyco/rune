@@ -15,16 +15,16 @@ use fill::{Fill, FillEffect, FillEvent};
 
 /// Cheaply cloneable shared item key backed by `Arc<str>` with `.as_str()` compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::runtime) struct ItemKey(Arc<str>);
+pub(crate) struct ItemKey(Arc<str>);
 
 impl ItemKey {
     #[inline]
-    pub(in crate::runtime) fn new(s: &str) -> Self {
+    pub(crate) fn new(s: &str) -> Self {
         Self(Arc::from(s))
     }
 
     #[inline]
-    pub(in crate::runtime) fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }

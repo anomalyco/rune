@@ -545,19 +545,16 @@ pub(super) fn validate_boundary_style_and_spine(
     Ok(())
 }
 
-/// Returns `true` when a node carrying `pixel_aspect` actually depends on intrinsic image
-/// aspect ratio for layout sizing. Definite-sized boxes (both width and height explicitly
-/// constrained) and `pixels_fit` boxes keep their layout geometry invariant of decoded image
-/// aspect ratio and therefore do not block `LayoutBoundary`.
+/// Returns `true` when a node carrying `pixel_aspect` depends on intrinsic image aspect ratio
+/// for layout sizing. Only boxes where BOTH `width` and `height` are explicitly definite
+/// (`Length` or `Percent`) keep layout geometry invariant of decoded image aspect ratio and do
+/// not block `LayoutBoundary`.
 #[inline]
 pub(in crate::runtime::commit::remount) fn node_has_blocking_pixel_aspect(
     n: &Node,
     st: Option<&CompactStyle>,
 ) -> bool {
     if !n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
-        return false;
-    }
-    if n.vis.cold.get().is_some_and(|vc| vc.pixels_fit.is_some()) {
         return false;
     }
     if let Some(st) = st {

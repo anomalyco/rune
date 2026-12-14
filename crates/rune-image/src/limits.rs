@@ -60,7 +60,7 @@ impl ImageLimits {
             stream_animations_over: None,
             first_frame_only: false,
             mips: true,
-            gpu_only: true,
+            gpu_only: false,
         }
     }
 
@@ -207,22 +207,20 @@ impl ImageLimits {
     /// metadata (`Image::size`, `Image::intrinsic_size`, `Image::gamut`) and the re-decode source
     /// (file path for file loads, encoded `Arc<[u8]>` for byte loads).
     ///
-    /// Defaults to `true`. Applies to reloadable still images (file and `Arc<[u8]>` loads; ignored
-    /// on multi-frame animations — combine with
-    /// [`Self::with_first_frame_only(true)`](Self::with_first_frame_only) to force frame 0).
-    /// Pass `.with_gpu_only(false)` when callers need CPU readbacks after GPU upload. When a GPU
-    /// texture must be recreated (device loss, hide/wake, shelf resize, or a second window), the
-    /// image re-decodes asynchronously from its retained source. While CPU pixels are released,
-    /// every CPU readback (`Image::with_mip`, `Image::mip_to_rgba`, `Image::to_rgba`,
-    /// `Image::frame_rgba`, `Pixels::to_rgba`) returns `None`.
+    /// Defaults to `false`. Applies to still images only (ignored on multi-frame animations;
+    /// combine with [`Self::with_first_frame_only(true)`](Self::with_first_frame_only) to force
+    /// frame 0). When a GPU texture must be recreated (device loss, hide/wake, shelf resize, or a
+    /// second window), the image re-decodes asynchronously from its retained source. While
+    /// CPU pixels are released, every CPU readback (`Image::with_mip`, `Image::mip_to_rgba`,
+    /// `Image::to_rgba`, `Image::frame_rgba`, `Pixels::to_rgba`) returns `None`.
     ///
     /// # Example
     /// ```
     /// use rune_image::ImageLimits;
     ///
-    /// let limits = ImageLimits::new().with_gpu_only(false);
-    /// assert!(!limits.gpu_only());
-    /// assert_eq!(limits.with_gpu_only(true), ImageLimits::new());
+    /// let limits = ImageLimits::new().with_gpu_only(true);
+    /// assert!(limits.gpu_only());
+    /// assert_eq!(limits.with_gpu_only(false), ImageLimits::new());
     /// ```
     pub const fn with_gpu_only(mut self, gpu_only: bool) -> Self {
         self.gpu_only = gpu_only;
@@ -275,8 +273,8 @@ impl ImageLimits {
     /// Whether linear-light sub-mip levels below level 0 are generated (`true` by default).
     pub const fn mips(self) -> bool { self.mips }
 
-    /// Whether reloadable still images release their decoded CPU pixel buffers after GPU upload
-    /// (`true` by default).
+    /// Whether still images release their decoded CPU pixel buffers after GPU upload (`false` by
+    /// default).
     pub const fn gpu_only(self) -> bool { self.gpu_only }
 
     /// Whether this matches Rune's global default limits.
@@ -290,7 +288,7 @@ impl ImageLimits {
             && self.stream_animations_over.is_none()
             && !self.first_frame_only
             && self.mips
-            && self.gpu_only
+            && !self.gpu_only
     }
 
     /// Tightest total pixel budget implied by `max_side`, `max_pixels`, and `max_alloc / 4`.
