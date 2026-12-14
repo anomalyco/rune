@@ -269,21 +269,6 @@ fn unsupported_backend_handles_seek_fast_and_step_without_panicking() {
     assert_eq!(v.presented_time(), None);
 }
 
-#[cfg(all(target_os = "windows", not(feature = "windows-media")))]
-#[test]
-fn windows_without_windows_media_thumbnails_settle_unsupported() {
-    let strip = Thumbnails::request("clip.mp4").times([0.0, 1.0]).start();
-    strip.wait();
-    assert!(strip.is_done());
-    assert_eq!(strip.completed(), 2);
-    for f in strip.frames() {
-        assert!(!f.is_ready());
-        assert_eq!(f.error(), Some("video thumbnails aren't supported on this platform yet"));
-        assert_eq!(f.size(), None);
-        assert_eq!(f.pixels().size(), (0, 0));
-    }
-}
-
 #[test]
 fn frame_duration_and_presented_time_handle_unopened_unknown_audio_and_failure() {
     let v = Video::file("missing.mp4");

@@ -697,7 +697,7 @@ fn nv12_applies_all_eight_orient_transforms() {
     }
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
 #[test]
 fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     let wakes = Arc::new(AtomicUsize::new(0));

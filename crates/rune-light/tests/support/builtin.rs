@@ -13,11 +13,6 @@ pub fn build_every_pipeline(gpu: &rune::render::Gpu) -> Vec<(&'static str, f64)>
     let (renderer, t) = ms(|| rune::render::Renderer::new(&gpu.device, format));
     out.push(("renderer", t));
     out.extend(renderer.first_use_ms(&gpu.device));
-    // Standalone compact-glyph WGSL shaders in `crates/rune-render/src/shaders/` that do not
-    // require `DUAL_SOURCE_BLENDING` (which Rune's native Metal backend does not advertise).
-    out.push(("compact_glyph", ms(|| renderer.make_compact_glyph(&gpu.device)).1));
-    out.push(("compact_glyph_unfaded", ms(|| renderer.make_compact_glyph_unfaded(&gpu.device)).1));
-    out.push(("compact_glyph_lcd_gray", ms(|| renderer.make_compact_glyph_lcd_gray(&gpu.device)).1));
     let (mut fx, t) = ms(|| rune_fx::FxRenderer::new(&gpu.device, format, Default::default()));
     out.push(("fx", t));
     out.push(("fx_layer_format", ms(|| fx.add_format(&gpu.device, wgpu::TextureFormat::Rgba16Float)).1));

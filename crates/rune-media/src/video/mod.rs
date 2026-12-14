@@ -140,31 +140,6 @@ mod windows {
     }
 
     pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
-
-    pub(super) mod still {
-        use super::super::MediaSource;
-        use super::super::thumbnails::{DecodedFrame, ThumbnailPrecision};
-
-        pub(in crate::video) enum ThumbnailDecoder {}
-
-        impl ThumbnailDecoder {
-            pub(in crate::video) fn decode(
-                &mut self,
-                _: f64,
-                _: u32,
-                _: ThumbnailPrecision,
-            ) -> Result<DecodedFrame, String> {
-                match *self {}
-            }
-        }
-
-        pub(in crate::video) fn open_thumbnails(
-            _: &MediaSource,
-            _: &[(String, String)],
-        ) -> Result<ThumbnailDecoder, String> {
-            Err("video thumbnails aren't supported on this platform yet".into())
-        }
-    }
 }
 
 pub(crate) use control::Control;

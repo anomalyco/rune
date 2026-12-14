@@ -94,7 +94,11 @@ fn probe_media_accepts_all_media_source_conversions() {
     assert_eq!(probe_media(MediaSource::File(PathBuf::from(missing))), via_method);
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "android"
+)))]
 #[test]
 fn unsupported_platform_returns_clean_error() {
     let err = MediaInfo::probe("clip.mp4").unwrap_err();
