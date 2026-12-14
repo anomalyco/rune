@@ -8,6 +8,7 @@ mod clean_spans;
 mod parked;
 mod same;
 mod siblings;
+mod spans;
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
 pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
@@ -16,6 +17,8 @@ pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
 pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
 pub(in crate::runtime) use siblings::{SiblingReuse, attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
+pub(crate) use spans::A11yReusedSpan;
+pub(in crate::runtime) use spans::A11yReusedTracker;
 
 /// Expected root style fields produced by `apply_scroll_x_child` (or untouched authored style when
 /// `parent_sx.is_none()`), checked on live memo reuse and parked splices so direct children of

@@ -37,6 +37,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn drawn_gen(self) -> u64 {
+        self.core.paint.drawn_gen()
+    }
+
+    #[inline(always)]
     pub(crate) fn scrolls(self) -> &'a HashMap<NodeId, ScrollState> {
         &self.core.scroll.scrolls
     }
@@ -112,6 +117,32 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn text_fill_gen(self) -> u64 {
+        self.core.tree.text_fill_gen
+    }
+
+    #[inline(always)]
+    pub(crate) fn present_len(self) -> usize {
+        self.core.commit.memo.present_len.min(self.core.tree.nodes.len())
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_preorder(self) -> bool {
+        self.core.commit.memo.present_len == self.core.tree.nodes.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn a11y_reused_spans(
+        self,
+        prev_nodes_gen: u64,
+    ) -> &'a [crate::runtime::memo_reuse::A11yReusedSpan] {
+        self.core
+            .commit
+            .a11y_reused
+            .spans_for(prev_nodes_gen, self.core.tree.nodes_gen())
+    }
+
+    #[inline(always)]
     pub(crate) fn has_sticky(self) -> bool {
         self.core.tree.has_sticky()
     }
@@ -154,6 +185,16 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     pub(crate) fn has_exiting(self) -> bool {
         !self.core.scene.exiting().is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn exiting_len(self) -> usize {
+        self.core.scene.exiting().len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn exiting_ids(self) -> &'a [NodeId] {
+        self.core.scene.exiting()
     }
 
     #[inline(always)]
@@ -250,6 +291,11 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     pub(crate) fn takes_focus(self, n: &Node) -> bool {
         self.core.takes_focus(n)
+    }
+
+    #[inline(always)]
+    pub(crate) fn locally_focusable(self, n: &Node) -> bool {
+        self.core.locally_focusable(n)
     }
 
     #[inline(always)]

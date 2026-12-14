@@ -347,7 +347,7 @@ impl RuntimeCore {
 
     /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
     /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
-    pub(super) fn locally_focusable(&self, n: &Node) -> bool {
+    pub(in crate::runtime) fn locally_focusable(&self, n: &Node) -> bool {
         !n.focus.disabled
             && !n.focus.opt_out
             && (self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some()))

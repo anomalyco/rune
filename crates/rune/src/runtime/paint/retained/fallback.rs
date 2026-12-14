@@ -501,6 +501,7 @@ impl RuntimeCore {
                     } else {
                         cap.node_index
                     };
+                let mut drawn_changed = false;
                 for j in start_j..n_nodes {
                     if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                         break;
@@ -508,7 +509,11 @@ impl RuntimeCore {
                     if let Some(d) = self.paint.drawn.get_mut(j) {
                         d[0] += dx_pt_snapped;
                         d[1] += dy_pt_snapped;
+                        drawn_changed = true;
                     }
+                }
+                if drawn_changed {
+                    self.paint.bump_drawn_gen();
                 }
             }
             self.hit.invalidate_grids();

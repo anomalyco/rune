@@ -331,6 +331,7 @@ impl PaintState {
         self.inh_clips = Vec::new();
         self.inh_cold = Vec::new();
         self.drawn = Vec::new();
+        self.bump_drawn_gen();
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();

@@ -169,6 +169,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -224,6 +225,7 @@ impl CommitState {
             layout: LayoutEngine::new(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
@@ -361,6 +363,7 @@ impl CommitState {
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();

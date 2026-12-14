@@ -84,6 +84,7 @@ impl RuntimeCore {
         // Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
         let present_len = nodes.len();
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
+        let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
         exits::carry_live_bindings(
             &self.tree.node_index,
@@ -110,6 +111,24 @@ impl RuntimeCore {
                 &self.text,
             );
         }
+        if self.a11y_active() {
+            self.commit.a11y_reused.record_commit(
+                prev_nodes_gen,
+                self.tree.nodes_gen(),
+                &old_nodes,
+                old_present_len,
+                &nodes,
+                present_len,
+                &memo_reused,
+                &taffy,
+                self.commit.text_epoch == self.text.text_epoch(),
+                self.motion.reflow_widths.is_empty(),
+            );
+        } else {
+            self.commit.a11y_reused.clear();
+        }
+        #[cfg(not(feature = "baseline-taffy"))]
+        taffy.clear_box_written();
         scan::carry_versioned_shapes(
             &self.tree.versioned_shape_nodes,
             &old_nodes,

@@ -128,17 +128,34 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     let n = &view.nodes()[i];
     let text_spec = n.text_spec().filter(|_| n.input.is_none());
     let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
-    role_with_text(view, i, has_text)
+    role_with_text(view, i, has_text, None)
 }
 
 /// `O(1)` role resolution without reading text content: agrees identically with [`role`] for
 /// every non-text container and for every `roles::leaf_control` check.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(super) fn role_without_text(view: SemanticView<'_>, i: usize) -> Option<Role> {
-    role_with_text(view, i, false)
+    role_with_text(view, i, false, None)
 }
 
-fn role_with_text(view: SemanticView<'_>, i: usize, has_text: bool) -> Option<Role> {
+/// Like [`role_without_text`], using a caller-supplied `can_focus_here` precomputed top-down
+/// during Step 1 to avoid walking ancestors via `view.can_focus(i)`.
+#[inline]
+pub(super) fn role_without_text_s1(
+    view: SemanticView<'_>,
+    i: usize,
+    can_focus_here: bool,
+) -> Option<Role> {
+    role_with_text(view, i, false, Some(can_focus_here))
+}
+
+fn role_with_text(
+    view: SemanticView<'_>,
+    i: usize,
+    has_text: bool,
+    can_focus_override: Option<bool>,
+) -> Option<Role> {
     let n = &view.nodes()[i];
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
@@ -170,7 +187,8 @@ fn role_with_text(view: SemanticView<'_>, i: usize, has_text: bool) -> Option<Ro
             && n.a11y.explicit_group
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
         let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
-        (input.is_some() || view.can_focus(i) || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
+        let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
+        (input.is_some() || can_focus || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
     })
 }
 

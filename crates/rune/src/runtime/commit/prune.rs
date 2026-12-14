@@ -542,6 +542,7 @@ impl RuntimeCore {
         );
         // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
         // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
+        let prev_nodes_gen = self.tree.nodes_gen();
         self.nodes_replaced();
         let mut old = std::mem::replace(
             &mut self.tree.nodes,
@@ -584,6 +585,7 @@ impl RuntimeCore {
         });
         self.tree.spare_nodes = old;
         self.commit.memo.on_prune(&remap);
+        self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;
         self.tree.prune_exit_slots();

@@ -566,21 +566,37 @@ impl RuntimeCore {
         self.paint
             .record_moved([chrome.slot_node, chrome.thumb_node, chrome.press_node]);
 
+        let mut drawn_changed = false;
         if let Some(&si) = self.tree.node_index.get(&chrome.slot_node)
             && let Some(d) = self.paint.drawn.get_mut(si)
         {
-            *d = eval.slot_drawn_xywh_pt;
+            if d.map(f32::to_bits) != eval.slot_drawn_xywh_pt.map(f32::to_bits) {
+                *d = eval.slot_drawn_xywh_pt;
+                drawn_changed = true;
+            }
         }
         if let Some(&ti) = self.tree.node_index.get(&chrome.thumb_node)
             && let Some(d) = self.paint.drawn.get_mut(ti)
         {
-            *d = eval.thumb_drawn_xywh_pt;
+            if d.map(f32::to_bits) != eval.thumb_drawn_xywh_pt.map(f32::to_bits) {
+                *d = eval.thumb_drawn_xywh_pt;
+                drawn_changed = true;
+            }
+        }
+        if !chrome.spec.thumb_only && drawn_changed {
+            self.paint.bump_drawn_gen();
         }
         if chrome.spec.thumb_only {
             if let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
                 && let Some(d) = self.paint.drawn.get_mut(pi)
             {
-                *d = eval.press_drawn_xywh_pt;
+                if d.map(f32::to_bits) != eval.press_drawn_xywh_pt.map(f32::to_bits) {
+                    *d = eval.press_drawn_xywh_pt;
+                    drawn_changed = true;
+                }
+            }
+            if drawn_changed {
+                self.paint.bump_drawn_gen();
             }
             let press_id = chrome.press_node;
             let hit_rect = eval.press_hit_rect_pt;
