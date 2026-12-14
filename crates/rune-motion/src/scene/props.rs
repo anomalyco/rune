@@ -73,6 +73,7 @@ impl Scene {
                         self.resting.queue_pending_frame(r, frame);
                     } else {
                         self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
                     return;
                 }
@@ -96,7 +97,10 @@ impl Scene {
         }
         self.nodes[i].frame = frame;
         if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+            self.nodes[i].set_edge_frame(false);
             self.track_set(i, prop::FRAME, frame);
+        } else {
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
         }
         self.mark_dirty(i);
     }
@@ -158,11 +162,20 @@ impl Scene {
                 let n = &self.nodes[i];
                 self.presence_resting(i)
                     && !n.has_path()
-                    && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
+                    && self
+                        .values(i, prop::FRAME.id)
+                        .map_or_else(|| n.display_frame(), Rect::read_lanes)
+                        == frame
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             Some(SlotRef::Resting(r)) => {
-                self.resting.target_frame(r) == frame
+                let rn = &self.resting.nodes[r];
+                let cur = if rn.has_pending_frame() {
+                    Rect::read_lanes(&self.resting.target_frame(r).edges())
+                } else {
+                    rn.display_frame()
+                };
+                cur == frame
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             None => false,

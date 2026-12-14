@@ -26,6 +26,7 @@ const REST_LANDED_IDENTITY: u16 = 1 << 1;
 const REST_ANCESTOR_PRESENTED: u16 = 1 << 2;
 const REST_PENDING_FRAME: u16 = 1 << 3;
 const REST_SUBTREE_PENDING: u16 = 1 << 4;
+const REST_EDGE_FRAME: u16 = 1 << 5;
 
 /// Decoded handle stored in [`Scene::index`] or [`RestingNode::parent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +129,29 @@ impl RestingNode {
             self.flags &= !REST_SUBTREE_PENDING;
         }
     }
+
+    #[inline]
+    pub(super) const fn has_edge_frame(&self) -> bool {
+        (self.flags & REST_EDGE_FRAME) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_edge_frame(&mut self, on: bool) {
+        if on {
+            self.flags |= REST_EDGE_FRAME;
+        } else {
+            self.flags &= !REST_EDGE_FRAME;
+        }
+    }
+
+    #[inline]
+    pub(super) fn display_frame(&self) -> Rect {
+        if self.has_edge_frame() {
+            Rect::read_lanes(&self.frame.edges())
+        } else {
+            self.frame
+        }
+    }
 }
 
 /// Side store owned by [`Scene`] holding all lazy resting nodes and their parent links.
@@ -143,6 +167,9 @@ pub(super) struct RestingStore {
     /// nodes, kept separate from `RestingNode::frame` until `frame()` / `present()` so pre-present
     /// pose queries and same-commit promotions still observe the last presented pose.
     pub(super) pending_frames: FxMap<u32, Rect>,
+    /// O(1) generation-stamped active-slot marks for cascading active parents during mixed BFS.
+    pub(super) cascaded_active_marks: Vec<u32>,
+    pub(super) cascaded_active_gen: u32,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -159,6 +186,8 @@ impl RestingStore {
             root_tail: NONE,
             active_children: FxMap::default(),
             pending_frames: FxMap::default(),
+            cascaded_active_marks: Vec::new(),
+            cascaded_active_gen: 0,
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -200,6 +229,29 @@ impl RestingStore {
         self.pending_frames.insert(r as u32, frame);
     }
 
+    #[inline]
+    pub(super) fn begin_cascaded_active_pass(&mut self) {
+        if self.cascaded_active_gen == u32::MAX {
+            self.cascaded_active_marks.fill(0);
+            self.cascaded_active_gen = 1;
+        } else {
+            self.cascaded_active_gen += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_active_cascaded(&mut self, slot: usize) {
+        if slot >= self.cascaded_active_marks.len() {
+            self.cascaded_active_marks.resize(slot + 1, 0);
+        }
+        self.cascaded_active_marks[slot] = self.cascaded_active_gen;
+    }
+
+    #[inline]
+    pub(super) fn is_active_cascaded(&self, slot: usize) -> bool {
+        self.cascaded_active_marks.get(slot).copied() == Some(self.cascaded_active_gen)
+    }
+
     /// Marks every unpresented resting node as presented in O(1) (with a rare `u16::MAX` wrap sweep).
     #[inline]
     pub(super) fn mark_all_presented(&mut self) {
@@ -231,6 +283,11 @@ impl RestingStore {
                 self.pending_frames
                     .capacity()
                     .saturating_mul(size_of::<(u32, Rect)>() + 1),
+            )
+            .saturating_add(
+                self.cascaded_active_marks
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
             )
     }
 }

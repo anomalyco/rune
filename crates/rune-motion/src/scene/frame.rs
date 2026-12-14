@@ -271,7 +271,9 @@ impl Scene {
             self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
             self.dirty_slots.dedup();
             self.out.reserve(self.dirty_slots.len());
-            if !scale_changed && self.resting.has_pending_frames() {
+            if !scale_changed
+                && (self.resting.has_pending_frames() || !self.resting.active_children.is_empty())
+            {
                 self.present_mixed_sparse(scale, reduced);
             } else {
                 for k in 0..self.dirty_slots.len() {
@@ -301,7 +303,9 @@ impl Scene {
             }
         }
         self.dirty_slots.clear();
-        if !scale_changed && self.resting.has_pending_frames() {
+        if !scale_changed
+            && (self.resting.has_pending_frames() || !self.resting.active_children.is_empty())
+        {
             self.present_mixed_all(scale, reduced);
         } else {
             for k in 0..self.order.len() {
@@ -336,7 +340,7 @@ impl Scene {
     }
 
     #[inline]
-    pub(super) fn present_node_inner(
+    pub(super) fn present_node_capture_resting(
         &mut self,
         i: usize,
         scale: f32,
@@ -344,7 +348,7 @@ impl Scene {
         own: bool,
         parent_dirty: bool,
         check_resting: bool,
-    ) {
+    ) -> Option<(PrevActivePose, bool)> {
         let prev_active = if check_resting && self.nodes[i].has_resting_children() {
             let n = &self.nodes[i];
             let r = &self.rests[i];
@@ -374,7 +378,7 @@ impl Scene {
         if !unchanged {
             self.paint_changed.push(p.node);
         }
-        if let Some(prev_pose) = prev_active {
+        prev_active.map(|prev_pose| {
             let r = &self.rests[i];
             let cur_intent = self.nodes[i].last.parent_intent_bits();
             let needs_promote = (prev_pose.presented
@@ -387,9 +391,24 @@ impl Scene {
                 || r.moving
                 || cur_intent != prev_pose.parent_intent
                 || !self.presence_resting(i);
-            if needs_promote {
-                self.promote_and_present_resting_subtree(i, prev_pose, scale, reduced);
-            }
+            (prev_pose, needs_promote)
+        })
+    }
+
+    #[inline]
+    pub(super) fn present_node_inner(
+        &mut self,
+        i: usize,
+        scale: f32,
+        reduced: bool,
+        own: bool,
+        parent_dirty: bool,
+        check_resting: bool,
+    ) {
+        if let Some((prev_pose, true)) =
+            self.present_node_capture_resting(i, scale, reduced, own, parent_dirty, check_resting)
+        {
+            self.promote_and_present_resting_subtree(i, prev_pose, scale, reduced);
         }
     }
 
@@ -455,7 +474,7 @@ impl Scene {
                     let pr = &self.rests[parent as usize];
                     (pr.rest_x, pr.rest_y)
                 };
-                let local = self.targets::<4>(i, prop::FRAME.id).map_or(n.frame, |v| Rect::read_lanes(&v));
+                let local = self.targets::<4>(i, prop::FRAME.id).map_or_else(|| n.display_frame(), |v| Rect::read_lanes(&v));
                 let wx64 = origin_x64 + f64::from(local.x);
                 let wy64 = origin_y64 + f64::from(local.y);
                 (Rect::new(wx64 as f32, wy64 as f32, local.w, local.h), wx64, wy64)
@@ -490,7 +509,7 @@ impl Scene {
                 (r, f64::from(r.x), f64::from(r.y))
             }
             None => {
-                let local = self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes);
+                let local = self.values(i, prop::FRAME.id).map_or_else(|| n.display_frame(), Rect::read_lanes);
                 let mut wx64 = parent_origin_x64 + f64::from(local.x);
                 let mut wy64 = parent_origin_y64 + f64::from(local.y);
                 if n.ride_trailing() && parent != NONE {

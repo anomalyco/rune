@@ -46,6 +46,7 @@ impl Scene {
                         self.resting.queue_pending_frame(r, frame);
                     } else {
                         self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
                     return;
                 }
@@ -57,7 +58,7 @@ impl Scene {
         let pending_store_diff =
             has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
         if old == frame
-            && !pending_store_diff
+            && !has_store_frame
             && !self.nodes[i].has_path()
             && self.node_track(i, prop::FRAME.id).is_none()
         {
@@ -83,7 +84,10 @@ impl Scene {
             }
             self.nodes[i].frame = frame;
             if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+                self.nodes[i].set_edge_frame(false);
                 self.track_set(i, prop::FRAME, frame);
+            } else {
+                self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
             }
             self.mark_dirty(i);
             return;
@@ -97,6 +101,7 @@ impl Scene {
         {
             self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
             self.nodes[i].frame = frame;
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
             self.mark_dirty(i);
             return;
         }
@@ -162,6 +167,7 @@ impl Scene {
             }
         }
         self.nodes[i].frame = frame;
+        self.nodes[i].set_edge_frame(false);
         let t = self.node_track(i, prop::FRAME.id).unwrap().index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();

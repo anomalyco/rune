@@ -384,3 +384,286 @@ fn scattered_resting_updates_and_scale_change_match_eager_bfs_order() {
     assert_eq!(lazy.changed(), eager.changed(), "scale + pending resting frame parity");
     assert_eq!(lazy.paint_changed(), eager.paint_changed());
 }
+#[test]
+fn bfs_order_interleaves_cascaded_left_child_before_pending_right_cousin() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (root, left, right, left_leaf, right_leaf) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+    let root_r = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let left_r = Rect::new(0.0, 0.0, 180.0, 200.0);
+    let right_r = Rect::new(200.0, 0.0, 180.0, 200.0);
+    let leaf_r = Rect::new(10.0, 10.0, 60.0, 24.0);
+
+    let rs = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    let ls = lazy.insert_lazy_resting(
+        left, Some(root), Some(rs), left_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    let rrs = lazy.insert_lazy_resting(
+        right, Some(root), Some(rs), right_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        left_leaf, Some(left), Some(ls), leaf_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        right_leaf, Some(right), Some(rrs), leaf_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    eager.insert(left, NodeSpec::new(left_r).parent(root), Mount::Initial);
+    eager.insert(right, NodeSpec::new(right_r).parent(root), Mount::Initial);
+    eager.insert(left_leaf, NodeSpec::new(leaf_r).parent(left), Mount::Initial);
+    eager.insert(right_leaf, NodeSpec::new(leaf_r).parent(right), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    // Move `left` (depth 1, cascades to `left_leaf` at depth 2) and `right_leaf` (depth 2).
+    // Strict BFS must emit `[left, left_leaf, right_leaf]`, never `[left, right_leaf, left_leaf]`.
+    let left_1 = Rect::new(12.0, 4.0, 180.0, 200.0);
+    let right_leaf_1 = Rect::new(24.0, 18.0, 64.0, 24.0);
+    lazy.set_frame(left, left_1, LayoutAnim::INSTANT);
+    eager.set_frame(left, left_1, LayoutAnim::INSTANT);
+    lazy.set_frame(right_leaf, right_leaf_1, LayoutAnim::INSTANT);
+    eager.set_frame(right_leaf, right_leaf_1, LayoutAnim::INSTANT);
+
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+
+    assert_eq!(lazy.materialized_len(), 0);
+    assert_eq!(lazy.store().track_len(), 0);
+    let order: Vec<NodeId> = lazy.changed().iter().map(|p| p.node).collect();
+    assert_eq!(order, vec![left, left_leaf, right_leaf]);
+    assert_eq!(lazy.changed(), eager.changed());
+    assert_eq!(lazy.paint_changed(), eager.paint_changed());
+}
+
+#[test]
+fn mixed_active_sibling_emits_before_resting_grandchildren_and_size_only_cascade_matches_eager() {
+    // 1. Active sibling `b` at depth 1 must emit BEFORE `a`'s promoted resting descendants at
+    //    depths 2 and 3.
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (root, a, b, a_child, a_grand) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+    let root_r = Rect::new(0.0, 0.0, 500.0, 300.0);
+    let a0 = Rect::new(10.0, 10.0, 180.0, 100.0);
+    let b0 = Rect::new(220.0, 10.0, 180.0, 100.0);
+    let ac0 = Rect::new(8.0, 8.0, 100.0, 40.0);
+    let ag0 = Rect::new(4.0, 4.0, 40.0, 16.0);
+
+    lazy.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    lazy.insert(a, NodeSpec::new(a0).parent(root), Mount::Initial);
+    lazy.insert(b, NodeSpec::new(b0).parent(root), Mount::Initial);
+    let ac_slot = lazy.insert_lazy_resting(
+        a_child, Some(a), None, ac0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        a_grand, Some(a_child), Some(ac_slot), ag0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    eager.insert(a, NodeSpec::new(a0).parent(root), Mount::Initial);
+    eager.insert(b, NodeSpec::new(b0).parent(root), Mount::Initial);
+    eager.insert(a_child, NodeSpec::new(ac0).parent(a), Mount::Initial);
+    eager.insert(a_grand, NodeSpec::new(ag0).parent(a_child), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.resting_len(), 2);
+
+    let a1 = Rect::new(30.0, 10.0, 180.0, 100.0);
+    let b1 = Rect::new(240.0, 10.0, 180.0, 100.0);
+    lazy.set_frame(a, a1, LayoutAnim::INSTANT);
+    eager.set_frame(a, a1, LayoutAnim::INSTANT);
+    lazy.set_frame(b, b1, LayoutAnim::INSTANT);
+    eager.set_frame(b, b1, LayoutAnim::INSTANT);
+
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+
+    let order: Vec<NodeId> = lazy.changed().iter().map(|p| p.node).collect();
+    assert_eq!(order, vec![a, b, a_child, a_grand]);
+    assert_eq!(lazy.changed(), eager.changed());
+    assert_eq!(lazy.paint_changed(), eager.paint_changed());
+
+    // 2. Size-only resize on an active parent cascades `changed()` to unqueued resting descendants
+    //    without promoting them, while omitting unmoved descendants from `paint_changed()`.
+    let mut lazy2 = Scene::new();
+    let mut eager2 = Scene::new();
+    let (r2, c2, d2, c2_leaf) = (NodeId(10), NodeId(11), NodeId(12), NodeId(13));
+    lazy2.insert(r2, NodeSpec::new(root_r), Mount::Initial);
+    let c2_slot = lazy2.insert_lazy_resting(
+        c2, Some(r2), None, a0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy2.insert_lazy_resting(
+        d2, Some(r2), None, b0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy2.insert_lazy_resting(
+        c2_leaf, Some(c2), Some(c2_slot), ac0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager2.insert(r2, NodeSpec::new(root_r), Mount::Initial);
+    eager2.insert(c2, NodeSpec::new(a0).parent(r2), Mount::Initial);
+    eager2.insert(d2, NodeSpec::new(b0).parent(r2), Mount::Initial);
+    eager2.insert(c2_leaf, NodeSpec::new(ac0).parent(c2), Mount::Initial);
+
+    lazy2.frame_at(0.0);
+    eager2.frame_at(0.0);
+
+    let root_resized = Rect::new(0.0, 0.0, 640.0, 360.0);
+    let leaf_moved = Rect::new(20.0, 12.0, 110.0, 40.0);
+    lazy2.set_frame(r2, root_resized, LayoutAnim::INSTANT);
+    eager2.set_frame(r2, root_resized, LayoutAnim::INSTANT);
+    lazy2.set_frame(c2_leaf, leaf_moved, LayoutAnim::INSTANT);
+    eager2.set_frame(c2_leaf, leaf_moved, LayoutAnim::INSTANT);
+
+    lazy2.frame_at(1.0 / 60.0);
+    eager2.frame_at(1.0 / 60.0);
+
+    assert_eq!(lazy2.materialized_len(), 1, "resting descendants must stay unpromoted");
+    assert_eq!(lazy2.resting_len(), 3);
+    assert_eq!(lazy2.store().track_len(), 0);
+    assert_eq!(lazy2.changed(), eager2.changed(), "size-only active cascade changed() parity");
+    assert_eq!(lazy2.paint_changed(), eager2.paint_changed(), "size-only paint_changed() parity");
+    assert_eq!(lazy2.paint_changed(), &[r2, c2_leaf]);
+}
+
+#[test]
+fn store_mut_live_spring_cancelled_by_instant_set_frame_to_current_frame() {
+    let r_a = Rect::new(0.0, 0.0, 80.0, 30.0);
+    let r_b = Rect::new(20.0, 30.0, 100.0, 40.0);
+    let r_c = Rect::new(220.0, 90.0, 160.0, 60.0);
+
+    // Test both active (`NodeId(1)`) and resting (`NodeId(2)`) nodes initially at `r_b`:
+    // `store_mut().set(FRAME, r_b)` -> `store_mut().animate(FRAME, r_c, Spring)` ->
+    // `set_frame(r_b, LayoutAnim::INSTANT)` must cancel the spring cleanly instead of returning early.
+    let mut scene = Scene::new();
+    let active_id = NodeId(1);
+    let resting_id = NodeId(2);
+    scene.insert(active_id, NodeSpec::new(r_b), Mount::Initial);
+    scene.insert_lazy_resting(
+        resting_id, None, None, r_b, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    scene.frame_at(0.0);
+
+    for id in [active_id, resting_id] {
+        scene.store_mut().set(id, prop::FRAME, r_b);
+        scene.store_mut().animate(id, prop::FRAME, r_c, Spring::SMOOTH);
+        scene.set_frame(id, r_b, LayoutAnim::INSTANT);
+    }
+
+    let out = scene.frame_at(0.05);
+    assert!(!out.animating, "instant set_frame to B must cancel live store_mut spring toward C");
+    for id in [active_id, resting_id] {
+        assert_eq!(scene.presented(id).unwrap().rect, r_b);
+    }
+
+    // With `keep_flights(true)`, landing on the in-flight target `r_b` preserves the running spring.
+    let mut keep_scene = Scene::new();
+    let keep_id = NodeId(3);
+    keep_scene.insert(keep_id, NodeSpec::new(r_b), Mount::Initial);
+    keep_scene.frame_at(0.0);
+    keep_scene.keep_flights(true);
+    keep_scene.store_mut().set(keep_id, prop::FRAME, r_a);
+    keep_scene.store_mut().animate(keep_id, prop::FRAME, r_b, Spring::new(0.4, 0.0));
+    keep_scene.set_frame(keep_id, r_b, LayoutAnim::INSTANT);
+    assert!(
+        keep_scene.frame_at(0.05).animating,
+        "keep_flights must keep store_mut spring toward B alive when landing on B",
+    );
+}
+
+#[test]
+fn edge_lane_roundtrip_ulp_parity_at_large_origin_and_fractional_size() {
+    let r0 = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let r_ulp = Rect::new(1024.0, 1024.0, 20.1, 20.1);
+    let expected_edge = Rect::read_lanes(&r_ulp.edges());
+    assert_ne!(
+        expected_edge.w.to_bits(),
+        r_ulp.w.to_bits(),
+        "test fixture must exercise non-roundtripping f32 edge reconstruction",
+    );
+
+    let child_r = Rect::new(10.0, 10.0, 8.0, 8.0);
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.5);
+
+    let resting_set = NodeId(1);
+    let resting_land = NodeId(2);
+    let active_instant = NodeId(3);
+    let active_child = NodeId(4);
+    let store_ref = NodeId(5);
+    let store_child = NodeId(6);
+
+    scene.insert_lazy_resting(
+        resting_set, None, None, r0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    scene.insert_lazy_resting(
+        resting_land, None, None, r0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    scene.insert(active_instant, NodeSpec::new(r0), Mount::Initial);
+    scene.insert(active_child, NodeSpec::new(child_r).parent(active_instant), Mount::Initial);
+    scene.set_ride_trailing(active_child, true);
+    scene.set_ride_vertical(active_child, 1.0);
+
+    scene.insert(store_ref, NodeSpec::new(r0), Mount::Initial);
+    scene.insert(store_child, NodeSpec::new(child_r).parent(store_ref), Mount::Initial);
+    scene.set_ride_trailing(store_child, true);
+    scene.set_ride_vertical(store_child, 1.0);
+
+    scene.frame_at(0.0);
+
+    scene.set_frame(resting_set, r_ulp, LayoutAnim::INSTANT);
+    scene.land_frame(resting_land, r_ulp);
+    scene.set_frame(active_instant, r_ulp, LayoutAnim::INSTANT);
+    // Force the reference node through `AnimationStore` for a true store-track oracle.
+    scene.store_mut().set(store_ref, prop::FRAME, r0);
+    scene.set_frame(store_ref, r_ulp, LayoutAnim::INSTANT);
+
+    scene.frame_at(1.0 / 60.0);
+
+    assert_eq!(scene.resting_len(), 2, "resting ULP nodes stay resting without track allocation");
+    assert_eq!(scene.store().track_len(), 1, "only the store_ref oracle holds a prop::FRAME track");
+
+    let ref_exact = scene.exact_rect(store_ref).unwrap();
+    let ref_pres = scene.presented(store_ref).unwrap();
+    let ref_world = scene.world(store_ref).unwrap();
+    assert_eq!(ref_exact.w.to_bits(), expected_edge.w.to_bits());
+    assert_eq!(ref_exact.h.to_bits(), expected_edge.h.to_bits());
+
+    for id in [resting_set, resting_land, active_instant] {
+        let ex = scene.exact_rect(id).unwrap();
+        let pr = scene.presented(id).unwrap();
+        let wd = scene.world(id).unwrap();
+        assert_eq!(ex.x.to_bits(), ref_exact.x.to_bits(), "{id:?} exact_rect.x");
+        assert_eq!(ex.y.to_bits(), ref_exact.y.to_bits(), "{id:?} exact_rect.y");
+        assert_eq!(ex.w.to_bits(), ref_exact.w.to_bits(), "{id:?} exact_rect.w");
+        assert_eq!(ex.h.to_bits(), ref_exact.h.to_bits(), "{id:?} exact_rect.h");
+        assert_eq!(pr.rect.x.to_bits(), ref_pres.rect.x.to_bits(), "{id:?} presented.rect.x");
+        assert_eq!(pr.rect.y.to_bits(), ref_pres.rect.y.to_bits(), "{id:?} presented.rect.y");
+        assert_eq!(pr.rect.w.to_bits(), ref_pres.rect.w.to_bits(), "{id:?} presented.rect.w");
+        assert_eq!(pr.rect.h.to_bits(), ref_pres.rect.h.to_bits(), "{id:?} presented.rect.h");
+        assert_eq!(wd.w.to_bits(), ref_world.w.to_bits(), "{id:?} world.w");
+        assert_eq!(wd.h.to_bits(), ref_world.h.to_bits(), "{id:?} world.h");
+        assert_eq!(scene.get(id, prop::FRAME), Some(expected_edge));
+    }
+
+    // Trailing and vertical edge-riding child compensation matches the store oracle bit-for-bit.
+    let ac_ex = scene.exact_rect(active_child).unwrap();
+    let sc_ex = scene.exact_rect(store_child).unwrap();
+    assert_eq!(ac_ex.x.to_bits(), sc_ex.x.to_bits(), "ride_trailing child exact_rect.x");
+    assert_eq!(ac_ex.y.to_bits(), sc_ex.y.to_bits(), "ride_vertical child exact_rect.y");
+    assert_eq!(
+        scene.exact_x_f64(active_child).map(f64::to_bits),
+        scene.exact_x_f64(store_child).map(f64::to_bits),
+        "ride_trailing child exact_x_f64",
+    );
+    assert_eq!(
+        scene.exact_y_f64(active_child).map(f64::to_bits),
+        scene.exact_y_f64(store_child).map(f64::to_bits),
+        "ride_vertical child exact_y_f64",
+    );
+}
