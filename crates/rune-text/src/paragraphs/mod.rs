@@ -36,6 +36,10 @@ mod nowrap_tests;
 mod piece_tests;
 #[cfg(test)]
 mod rebreak_waiting_tests;
+#[cfg(test)]
+mod reflow_keys_tests;
+#[cfg(test)]
+mod settled_ime_tests;
 mod splice;
 #[cfg(test)]
 mod splice_tests;
@@ -43,7 +47,9 @@ mod splice_tests;
 mod tests;
 mod types;
 
-use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, reuse_bounds, with_isolates};
+use keying::{EditHint, Found, Keyed, ReuseBounds, Runs, count_newlines, flow_of, key_paragraphs, lookup_edit_hint, next_line_start, with_isolates};
+#[cfg(test)]
+use keying::reuse_bounds;
 pub(crate) use keying::LineScan;
 pub(crate) use layout::clear_paragraph_scratch;
 pub(crate) use types::clear_paragraph_vec_pool;

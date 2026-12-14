@@ -109,9 +109,9 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
     };
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
@@ -288,7 +288,7 @@ fn pack_render_pass_offset_packs_signed_src_minus_dst_and_rejects_overflow() {
 fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_false() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
     else {
         return;
     };
@@ -297,7 +297,7 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
         .flags
         .contains(wgpu::DownlevelFlags::BASE_VERTEX);
     let Ok((device, queue)) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
     };
@@ -449,7 +449,7 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
 fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
     else {
         return;
     };
@@ -458,7 +458,7 @@ fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path(
         .flags
         .contains(wgpu::DownlevelFlags::BASE_VERTEX);
     let Ok((device, queue)) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
     };

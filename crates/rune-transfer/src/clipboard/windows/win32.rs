@@ -6,16 +6,18 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard as Win32OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use zeroize::Zeroizing;
 
 use super::{
@@ -38,33 +40,104 @@ fn register_format(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
 }
 
-fn open_clipboard_retry() -> bool {
-    for _ in 0..5 {
-        // SAFETY: null HWND opens the clipboard for the current task.
-        if unsafe { Win32OpenClipboard(core::ptr::null_mut()) } != 0 {
+/// Built-in NUL-terminated UTF-16 `"STATIC"` class name for short-lived message-only clipboard
+/// owner windows.
+static OWNER_CLASS: [u16; 7] = [
+    b'S' as u16,
+    b'T' as u16,
+    b'A' as u16,
+    b'T' as u16,
+    b'I' as u16,
+    b'C' as u16,
+    0,
+];
+
+const OPEN_RETRIES: usize = 5;
+
+fn create_owner_window() -> Option<HWND> {
+    // SAFETY: `OWNER_CLASS` is a NUL-terminated UTF-16 built-in Win32 class name (`"STATIC"`),
+    // `GetModuleHandleW(null)` returns the current process's `HMODULE`, and `HWND_MESSAGE`
+    // creates a hidden message-only window owned by the calling thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            OWNER_CLASS.as_ptr(),
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            core::ptr::null_mut(),
+            GetModuleHandleW(core::ptr::null()),
+            core::ptr::null(),
+        )
+    };
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
+fn open_clipboard_retry(hwnd: HWND, attempts: usize) -> bool {
+    for attempt in 0..attempts {
+        // SAFETY: `hwnd` is a live message-only window created on this thread for this clipboard
+        // transaction so `EmptyClipboard` assigns it as the clipboard owner.
+        if unsafe { Win32OpenClipboard(hwnd) } != 0 {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if attempt + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     false
 }
 
-/// The clipboard, opened for this task and closed when dropped, so every early return below
-/// releases it instead of repeating `CloseClipboard`.
-struct OpenClipboard;
+/// The clipboard, opened on a short-lived message-only owner window for this thread and closed
+/// when dropped, so every early return releases the clipboard and destroys the window cleanly.
+///
+/// Holding a raw `HWND` keeps this guard `!Send` and `!Sync`, matching Win32 thread affinity.
+struct OpenClipboard {
+    hwnd: HWND,
+}
 
 impl OpenClipboard {
     /// Opens the clipboard, retrying while another process holds it.
     fn acquire() -> Option<Self> {
-        open_clipboard_retry().then(|| Self)
+        Self::acquire_with_retries(OPEN_RETRIES)
+    }
+
+    fn acquire_with_retries(attempts: usize) -> Option<Self> {
+        let hwnd = create_owner_window()?;
+        if open_clipboard_retry(hwnd, attempts) {
+            Some(Self { hwnd })
+        } else {
+            // SAFETY: `hwnd` was created on this thread by `create_owner_window` and
+            // `OpenClipboard` failed, so we destroy it immediately without calling
+            // `CloseClipboard`.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 }
 
 impl Drop for OpenClipboard {
     fn drop(&mut self) {
-        // SAFETY: this guard only exists when its own `acquire` opened the clipboard on this
-        // thread, and it closes it exactly once.
-        unsafe { let _ = CloseClipboard(); }
+        // SAFETY: this guard only exists when its own `acquire_with_retries` created `self.hwnd`
+        // and opened the clipboard on this thread. `CloseClipboard` runs first to commit eager
+        // `HGLOBAL` handles, synthesize companion formats, and advance the sequence number;
+        // `DestroyWindow` runs second so the temporary owner disowns the clipboard cleanly and
+        // parked `"rune-clipboard"` worker threads never deadlock future `EmptyClipboard()`
+        // `WM_DESTROYCLIPBOARD` sends.
+        unsafe {
+            let _ = CloseClipboard();
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 }
 
@@ -204,10 +277,11 @@ fn commit_handles(handles: Handles, require_all: bool, empty_err: &str) -> Resul
     let Some(_clipboard) = OpenClipboard::acquire() else {
         return Err("OpenClipboard failed".into());
     };
-    // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
-    // to `SetClipboardData`, which owns the ones it accepts. When `require_all` is set (secret
-    // writes), any partial failure empties the clipboard before returning so an unprotected
-    // secret or marker-only clipboard is never left behind.
+    // SAFETY: `_clipboard` holds the clipboard open on a live thread-owned `HWND_MESSAGE` window;
+    // `EmptyClipboard` clears it and assigns that window as owner before `hand_over` gives each
+    // eager `HGLOBAL` to `SetClipboardData`, which owns the ones it accepts. When `require_all` is
+    // set (secret writes), any partial failure empties the clipboard before returning so an
+    // unprotected secret or marker-only clipboard is never left behind.
     let written = unsafe {
         if EmptyClipboard() == 0 {
             return Err("EmptyClipboard failed".into());
@@ -661,3 +735,7 @@ pub(in crate::clipboard) fn read_url() -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "win32_tests.rs"]
+mod tests;

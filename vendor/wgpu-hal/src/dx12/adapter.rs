@@ -445,7 +445,14 @@ impl super::Adapter {
             heap_create_not_zeroed,
             casting_fully_typed_format_supported,
             // See https://github.com/gfx-rs/wgpu/issues/3552
-            suballocation_supported: !info.name.contains("Iris(R) Xe"),
+            suballocation_supported: supports_d3d12_placed_suballocation(
+                desc.VendorId,
+                desc.DeviceId,
+                features_architecture.UMA.as_bool(),
+                options.ResourceHeapTier,
+                driver_version.ok(),
+                &info.name,
+            ),
             shader_model,
             max_sampler_descriptor_heap_size,
             unrestricted_buffer_texture_copy_pitch_supported,
@@ -1444,6 +1451,158 @@ unsafe extern "system" {
         property_buffer_size: u32,
         required_size: *mut u32,
     ) -> i32;
+}
+
+/// Whether D3D12 placed-resource suballocation (`gpu-allocator`) is safe on this adapter.
+///
+/// Intel Gen7–Gen12 integrated GPUs, Resource Heap Tier 1 UMA adapters, and pre-31.0 Intel
+/// UMA drivers have known driver bugs where placed suballocations can lose writes or alias
+/// across page residency transitions (see https://github.com/gfx-rs/wgpu/issues/3552).
+/// Non-Intel adapters, discrete Intel Arc GPUs, and modern Xe2/Xe3 Tier-2 UMA adapters on
+/// 31.x+ drivers remain eligible for placed suballocation.
+fn supports_d3d12_placed_suballocation(
+    vendor_id: u32,
+    device_id: u32,
+    is_uma: bool,
+    heap_tier: Direct3D12::D3D12_RESOURCE_HEAP_TIER,
+    driver_version: Option<[u16; 4]>,
+    name: &str,
+) -> bool {
+    if vendor_id != 0x8086 || !is_uma {
+        return true;
+    }
+    if heap_tier == Direct3D12::D3D12_RESOURCE_HEAP_TIER_1 {
+        return false;
+    }
+    if matches!(driver_version, Some([major, ..]) if major < 31) {
+        return false;
+    }
+    let legacy_intel_igpu = matches!(
+        device_id,
+        0x0150..=0x016F
+            | 0x0400..=0x043F
+            | 0x0A00..=0x0A3F
+            | 0x0C00..=0x0C3F
+            | 0x0D00..=0x0D3F
+            | 0x1600..=0x16FF
+            | 0x22B0..=0x22B3
+            | 0x1900..=0x19FF
+            | 0x5A84..=0x5A85
+            | 0x5900..=0x59FF
+            | 0x3E90..=0x3EFF
+            | 0x9B00..=0x9BFF
+            | 0x3184..=0x3185
+            | 0x87C0
+            | 0x87CA
+            | 0x8A50..=0x8A7F
+            | 0x4540..=0x457F
+            | 0x4600..=0x46FF
+            | 0x4C80..=0x4C9A
+            | 0x4E50..=0x4E7F
+            | 0x9A00..=0x9AFF
+            | 0xA700..=0xA7FF
+    ) || name.contains("Iris(R) Xe")
+        || name.contains("HD Graphics")
+        || name.contains("UHD Graphics")
+        || name.contains("Iris(R) Plus")
+        || name.contains("Iris(R) Pro");
+    !legacy_intel_igpu
+}
+
+#[cfg(test)]
+mod suballocation_policy_tests {
+    use super::*;
+
+    const TIER1: Direct3D12::D3D12_RESOURCE_HEAP_TIER = Direct3D12::D3D12_RESOURCE_HEAP_TIER_1;
+    const TIER2: Direct3D12::D3D12_RESOURCE_HEAP_TIER = Direct3D12::D3D12_RESOURCE_HEAP_TIER_2;
+
+    #[test]
+    fn disables_placed_suballocation_on_intel_gen7_to_gen12_tier1_and_pre31_uma() {
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x1916,
+            true,
+            TIER2,
+            Some([31, 0, 101, 2125]),
+            "Intel(R) HD Graphics 520",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x5917,
+            true,
+            TIER2,
+            Some([31, 0, 101, 2125]),
+            "Intel(R) UHD Graphics 620",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x9A49,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Iris(R) Xe Graphics",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x4C8A,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Rocket Lake GPU",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER1,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER2,
+            Some([30, 0, 101, 1340]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+    }
+
+    #[test]
+    fn keeps_placed_suballocation_on_non_intel_discrete_arc_and_modern_xe2_uma() {
+        assert!(supports_d3d12_placed_suballocation(
+            0x1002,
+            0x15BF,
+            true,
+            TIER2,
+            Some([31, 0, 24027, 1012]),
+            "AMD Radeon 780M Graphics",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x10DE,
+            0x2684,
+            false,
+            TIER2,
+            Some([32, 0, 15, 6094]),
+            "NVIDIA GeForce RTX 4090",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x8086,
+            0x56A0,
+            false,
+            TIER2,
+            Some([30, 0, 101, 3490]),
+            "Intel(R) Arc(TM) A770 Graphics",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+    }
 }
 
 fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {

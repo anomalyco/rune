@@ -467,7 +467,7 @@ fn load_keyed_is_domain_separated_from_load_and_distinct_keys() {
     let unkeyed = cache.load(png.clone());
     // Even passing load()'s own derived ImageId or raw BLAKE3(bytes) as the caller key must not collide.
     let keyed_same_id = cache.load_keyed(unkeyed.id(), png.clone());
-    let keyed_raw_hash = cache.load_keyed(*blake3::hash(&png).as_bytes(), png.clone());
+    let keyed_raw_hash = cache.load_keyed(*rune_core::blake3::hash(&png).as_bytes(), png.clone());
     let keyed_other = cache.load_keyed([0x99; 32], png);
 
     assert_eq!(unkeyed.wait(), Ok([12, 10]));

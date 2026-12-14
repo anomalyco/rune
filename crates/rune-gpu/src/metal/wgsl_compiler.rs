@@ -152,7 +152,7 @@ fn compile_stage(
             shared.device_features,
         )
         .map_err(CompileError::validation)?;
-        super::ray_query::validate_stage_ray_query(
+        validate_stage_ray_query(
             &module,
             &info,
             ir.source(),
@@ -318,4 +318,58 @@ fn write_msl(
         Vec::new()
     };
     Ok(Msl { source, function, sized, workgroup, workgroup_memory })
+}
+
+/// Validates ray-query Naga capabilities and `acceleration_structure` layout parity for `ep_index`.
+fn validate_stage_ray_query(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    source: &str,
+    ep_name: &str,
+    ep_index: usize,
+    layout: &LayoutRaw,
+    device_features: wgpu::Features,
+) -> Result<(), String> {
+    let ep_info = info.get_entry_point(ep_index);
+    let mut uses_ray_query = module.types.iter().any(|(_, ty)| {
+        matches!(ty.inner, naga::TypeInner::RayQuery { .. } | naga::TypeInner::AccelerationStructure { .. })
+    });
+    for (handle, var) in module.global_variables.iter() {
+        if ep_info[handle].is_empty() {
+            continue;
+        }
+        let Some(br) = var.binding else { continue };
+        let shader_as = match module.types[var.ty].inner {
+            naga::TypeInner::AccelerationStructure { vertex_return } => Some(vertex_return),
+            _ => None,
+        };
+        if let Some(vertex_return) = shader_as {
+            uses_ray_query = true;
+            crate::ray_query::require_binding_features(device_features, vertex_return, ep_name)?;
+        }
+        if let Some(entry) = layout.entry(br.group, br.binding) {
+            let layout_as = match entry.ty {
+                wgpu::BindingType::AccelerationStructure { vertex_return } => Some(vertex_return),
+                _ => None,
+            };
+            if shader_as != layout_as {
+                return Err(format!(
+                    "{ep_name}: @group({}) @binding({}) acceleration_structure ({shader_as:?}) does not match pipeline layout ({layout_as:?})",
+                    br.group, br.binding,
+                ));
+            }
+        }
+    }
+    if uses_ray_query {
+        let mut caps = Capabilities::all();
+        caps.set(Capabilities::RAY_QUERY, device_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
+        caps.set(
+            Capabilities::RAY_HIT_VERTEX_POSITION,
+            device_features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN),
+        );
+        Validator::new(ValidationFlags::all(), caps)
+            .validate(module)
+            .map_err(|e| format!("{ep_name}: {}", e.emit_to_string(source)))?;
+    }
+    Ok(())
 }

@@ -53,6 +53,11 @@ impl RuntimeCore {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
         let dirty_before = self.commit.dirty;
+        let live_only = std::mem::take(&mut one.live_only);
+        let local_only = live_only || one.local_only;
+        if live_only {
+            one.strip_live_only_motion();
+        }
         let had_cold = one.cold.is_some();
         let pending_picks_before = if had_cold {
             self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len())
@@ -112,8 +117,6 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
-        let live_only = one.live_only;
-        let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         let dirty_changed = changed && !live_only;

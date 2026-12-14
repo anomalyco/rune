@@ -1,7 +1,7 @@
 use windows_sys::Win32::Foundation::{LPARAM, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WINDOWPOS};
 
-use super::{NcCalcSize, valid_rects};
+use super::{NcCalcRect, NcCalcSize, valid_rects};
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT {
@@ -142,4 +142,55 @@ fn valid_rects_without_overlap_copy_nothing() {
         "an empty new client copies nothing"
     );
     assert_eq!(key(src), [10, 10, 10, 10]);
+}
+
+/// What `DefSubclassProc` does to the `WM_NCCALCSIZE` (`wParam == 0`) buffer: the next procedure
+/// derives its own pointer from `lParam` and writes the client rect while the handler's handle
+/// stays alive.
+fn forward_rect(lparam: LPARAM, client: RECT) {
+    let theirs = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
+    // SAFETY: `lparam` addresses the test's live stack `RECT`; the handler holds no reference to
+    // it, only a raw handle, so this write does not invalidate any borrow.
+    unsafe { theirs.write(client) }
+}
+
+#[test]
+fn nc_calc_rect_restored_flow_re_reads_forwarded_rect_and_restores_top() {
+    let mut r = rect(100, 50, 900, 650);
+    let lparam = (&raw mut r).expose_provenance() as LPARAM;
+    // SAFETY: `lparam` addresses `r`, live and aligned for the whole test, as an OS message would.
+    let handle = unsafe { NcCalcRect::from_lparam(lparam) };
+    let pre_outer = handle.get();
+    assert_eq!(key(pre_outer), [100, 50, 900, 650]);
+    forward_rect(lparam, rect(108, 81, 892, 642));
+    let def_client = handle.get();
+    assert_eq!(
+        key(def_client),
+        [108, 81, 892, 642],
+        "re-reads what the next procedure wrote"
+    );
+    let client = RECT {
+        top: pre_outer.top,
+        ..def_client
+    };
+    handle.set(client);
+    assert_eq!(key(r), [108, 50, 892, 642]);
+}
+
+#[test]
+fn nc_calc_rect_maximized_flow_fits_local_rect_around_forward() {
+    let mut r = rect(-8, -8, 1928, 1048);
+    let lparam = (&raw mut r).expose_provenance() as LPARAM;
+    // SAFETY: `lparam` addresses `r`, live and aligned for the whole test, as an OS message would.
+    let handle = unsafe { NcCalcRect::from_lparam(lparam) };
+    let pre_outer = handle.get();
+    forward_rect(lparam, rect(0, 23, 1920, 1040));
+    let mut client = RECT {
+        top: pre_outer.top,
+        ..handle.get()
+    };
+    client.top += 8;
+    client.bottom -= 1;
+    handle.set(client);
+    assert_eq!(key(r), [0, 0, 1920, 1039]);
 }

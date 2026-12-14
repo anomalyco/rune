@@ -378,9 +378,9 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
 fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_idle_device() {
     use rune_gpu::PurgeableState;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
@@ -410,4 +410,104 @@ fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_id
     // fails closed (`false`) rather than risking mid-flight Metal purgeability mutation.
     assert!(!renderer.mark_damage_retained_volatile());
     assert!(!renderer.promote_damage_retained_with(|_| Some(PurgeableState::Empty)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_trim_unused() {
+    use std::sync::atomic::Ordering;
+    use rune_gpu::PurgeableState;
+    use crate::damaged::retained::{PromoteResult, Retained, purge};
+
+    struct IdleDeviceHooks(wgpu::Device);
+    impl crate::HostDeviceHooks for IdleDeviceHooks {
+        fn is_lost(&self) -> bool { false }
+        fn error_gen(&self) -> u64 { 0 }
+        fn is_lost_or_terminal_failed(&self) -> bool { false }
+        fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&wgpu::Device)) { f(&self.0); }
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, _queue)) = adapter.and_then(|a| {
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = crate::Renderer::new(&device, format);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("volatile-test-retained"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    renderer.damage.get_mut().unwrap().retained.install(Retained {
+        texture: tex.into(),
+        view,
+        view_format: format,
+        blit_bind: None,
+        hazards: RetainedHazards::default(),
+        scroll_back: None,
+    });
+
+    let is_volatile = |r: &crate::Renderer| {
+        r.damage.lock().unwrap().retained.as_allocated().expect("allocated").hazards.volatile.load(Ordering::Relaxed)
+    };
+
+    // 1. Freshly allocated retained texture is non-volatile: promote fast-returns with zero FFI.
+    assert!(!is_volatile(&renderer));
+    let mut calls = 0usize;
+    {
+        let (r, _) = renderer.damage.get_mut().unwrap().retained.as_allocated_mut().unwrap();
+        assert_eq!(
+            purge::promote_non_volatile_with(r, |_| { calls += 1; Some(PurgeableState::Volatile) }),
+            PromoteResult::Resident
+        );
+    }
+    assert_eq!(calls, 0, "already non-volatile retained texture must skip Metal FFI promote");
+
+    // 2. Detached renderer (no host hooks) fails closed on mark_damage_retained_volatile and focus loss.
+    let t0 = rune_core::time::now();
+    assert!(!renderer.mark_damage_retained_volatile());
+    assert!(!is_volatile(&renderer));
+    assert!(!renderer.set_window_focused_at(false, t0));
+    assert!(!is_volatile(&renderer));
+    assert!(!renderer.set_window_focused_at(true, t0));
+
+    // 3. Attached idle device: focus-loss marks volatile == true, promote runs once, focus-gain clears volatile.
+    renderer.set_host_hooks(Some(Arc::new(IdleDeviceHooks(device.clone()))));
+    assert!(!renderer.set_window_focused_at(false, t0));
+    assert!(is_volatile(&renderer), "focus loss on confirmed-idle device must mark retained volatile");
+
+    {
+        let (r, _) = renderer.damage.get_mut().unwrap().retained.as_allocated_mut().unwrap();
+        assert_eq!(
+            purge::promote_non_volatile_with(r, |_| { calls += 1; Some(PurgeableState::Volatile) }),
+            PromoteResult::Resident
+        );
+        assert_eq!(
+            purge::promote_non_volatile_with(r, |_| { calls += 1; Some(PurgeableState::Volatile) }),
+            PromoteResult::Resident
+        );
+    }
+    assert_eq!(calls, 1, "promote_non_volatile_with must invoke FFI once when volatile, then 0 times");
+    assert!(!is_volatile(&renderer));
+
+    assert!(!renderer.set_window_focused_at(false, t0));
+    assert!(is_volatile(&renderer));
+    assert!(!renderer.set_window_focused_at(true, t0));
+    assert!(!is_volatile(&renderer), "focus gain must promote retained texture back to non-volatile");
+
+    // 4. `trim_unused` at rest marks surviving allocated retained damage volatile.
+    let mut resident = std::collections::HashMap::new();
+    let images = rune_image::pixels::ImageAtlas::default();
+    renderer.trim_unused(&mut resident, &images);
+    assert!(is_volatile(&renderer), "trim_unused must mark surviving retained damage volatile");
 }

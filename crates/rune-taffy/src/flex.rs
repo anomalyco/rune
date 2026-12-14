@@ -7,6 +7,11 @@
 
 mod align;
 pub(crate) mod cull;
+mod fast_line;
+#[cfg(test)]
+mod fast_line_edge_tests;
+#[cfg(test)]
+mod fast_line_tests;
 mod sizing;
 
 use align::{
@@ -169,6 +174,7 @@ where
         .known_dimensions_are_definite
         .zip_map(known_dimensions, |is_def, known| is_def || known.is_none());
 
+    let mut is_scroll_cull_target = false;
     if !view.store.scroll_cull_targets.is_empty() {
         if run_mode == RunMode::PerformLayout
             && let Some(vp_h) = styled_based_known_dimensions.height
@@ -186,7 +192,9 @@ where
             .scroll_cull_targets
             .iter()
             .position(|t| t.list_slot == node_slot)
-            && let Some(mut output) = cull::try_compute_culled_column_layout(
+        {
+            is_scroll_cull_target = true;
+            if let Some(mut output) = cull::try_compute_culled_column_layout(
                 view,
                 node,
                 LayoutInput {
@@ -195,13 +203,30 @@ where
                     ..inputs
                 },
                 target_idx,
-            )
-        {
-            if contain.suppresses_baseline() {
-                output.baselines = Baselines::NONE;
+            ) {
+                if contain.suppresses_baseline() {
+                    output.baselines = Baselines::NONE;
+                }
+                return output;
             }
-            return output;
         }
+    }
+
+    if !is_scroll_cull_target
+        && let Some(mut output) = fast_line::try_compute_fast_single_line_layout(
+            view,
+            node,
+            LayoutInput {
+                known_dimensions: styled_based_known_dimensions,
+                known_dimensions_are_definite,
+                ..inputs
+            },
+        )
+    {
+        if contain.suppresses_baseline() {
+            output.baselines = Baselines::NONE;
+        }
+        return output;
     }
 
     let item_base = view.store.scratch.flex_items.len();
@@ -280,17 +305,12 @@ where
         }
     }
 
-    {
-        let scratch = &mut view.store.scratch;
-        for line in &scratch.flex_lines[line_base..line_end] {
-            let (s, e) = (line.start as usize, line.end as usize);
-            resolve_flexible_lengths(
-                &mut scratch.flex_items[s..e],
-                &mut scratch.flex_unfrozen,
-                &mut scratch.peak_flex_unfrozen,
-                &constants,
-            );
-        }
+    for li in line_base..line_end {
+        let (s, e) = {
+            let line = view.store.scratch.flex_lines[li];
+            (line.start as usize, line.end as usize)
+        };
+        resolve_flexible_lengths(view, s, e, &constants, available_space);
     }
 
     determine_hypothetical_cross_size(view, line_base, line_end, &constants, available_space);

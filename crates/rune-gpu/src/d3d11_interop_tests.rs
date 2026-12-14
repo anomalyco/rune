@@ -181,7 +181,7 @@ mod win32 {
             }
         };
         let (device, _queue) =
-            pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("d3d12 device");
         let (d3d12, luid) = d3d12_device_luid(&device).expect("d3d12 device and luid");
         let d3d11 = create_d3d11_device_for_luid(luid, false, false).expect("d3d11 device");

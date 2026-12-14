@@ -709,6 +709,11 @@ impl KeyboardState {
     }
 
     #[inline]
+    pub(super) fn focus_returned(&self) -> bool {
+        self.focus_returned
+    }
+
+    #[inline]
     pub(super) fn set_focus_returned(&mut self, returned: bool) {
         self.focus_returned = returned;
     }

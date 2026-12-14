@@ -122,6 +122,43 @@ impl Renderer {
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
+            // Allocate/update per-layer `Globals` buffers for `ScrollFade::stops` overrides
+            // before `prepare_scroll_fade_blurs` so strip child composites bind them on Frame 0.
+            let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
+            #[cfg(any(test, feature = "test-hooks"))]
+            let plain_enabled = !self.uploads.disable_plain_image_view
+                && crate::pipelines::descriptors::supports_plain_image_view(device);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            for index in 0..self.layers.plan.len() {
+                let Some(stops) = self.layers.plan[index].fade_stops else { continue };
+                let Some(t) = self.layers.targets[index].as_mut() else { continue };
+                let globals = Globals {
+                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                    pad: [plain_enabled as u8 as f32, 0.0],
+                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
+                };
+                let words: [u32; 8] = bytemuck::cast(globals);
+                match &mut t.composite_globals {
+                    Some((buf, cached)) => {
+                        if *cached != words {
+                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
+                            *cached = words;
+                        }
+                    }
+                    None => {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("layer fade globals"),
+                            size: std::mem::size_of::<Globals>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
+                        t.composite_globals = Some((buf, words));
+                        t.composite_globals_state = CompositeGlobalsState::Stale;
+                    }
+                }
+            }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
@@ -153,46 +190,12 @@ impl Renderer {
             if layers.top_scopes.capacity() > keep * 4 { layers.top_scopes.shrink_to(keep); }
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten),
-        // and attach per-layer `Globals` buffers for layers overriding `ScrollFade::stops`.
+        // and switch between frame-wide and per-layer `Globals` buffers for `ScrollFade::stops`.
         let slab_gen = self.layers.slabs.generation();
-        let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
-        #[cfg(any(test, feature = "test-hooks"))]
-        let plain_enabled = !self.uploads.disable_plain_image_view
-            && crate::pipelines::descriptors::supports_plain_image_view(device);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
             let l_stops = self.layers.plan[index].fade_stops;
             let parent_key = self.layer_parent_key(self.layers.plan[index].parent);
-            if let Some(stops) = l_stops {
-                let globals = Globals {
-                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                    pad: [plain_enabled as u8 as f32, 0.0],
-                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
-                };
-                let words: [u32; 8] = bytemuck::cast(globals);
-                let t = self.layers.targets[index].as_mut().unwrap();
-                match &mut t.composite_globals {
-                    Some((buf, cached)) => {
-                        if *cached != words {
-                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
-                            *cached = words;
-                        }
-                    }
-                    None => {
-                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("layer fade globals"),
-                            size: std::mem::size_of::<Globals>() as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }));
-                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
-                        t.composite_globals = Some((buf, words));
-                        t.composite_globals_state = CompositeGlobalsState::Stale;
-                    }
-                }
-            }
             let want_state = if l_stops.is_some() {
                 CompositeGlobalsState::Custom
             } else {

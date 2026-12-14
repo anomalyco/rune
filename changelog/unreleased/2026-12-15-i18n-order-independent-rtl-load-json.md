@@ -1,0 +1,1 @@
+- **Order-independent RTL `Catalog::load_json` fallbacks (`rune-i18n`).** `Catalog::load_json` now stores only each locale's own keys and applies LRI/PDI isolation lazily on RTL-to-LTR lookup via `Messages::get_isolated`, so loading an RTL child locale (such as `ar-EG` or `pa-Arab-PK`) before its BCP 47 parent no longer permanently shadows parent translations or plural forms.

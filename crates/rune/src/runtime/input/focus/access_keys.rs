@@ -414,6 +414,7 @@ impl RuntimeCore {
                             let took = self.dispatch_menu_bar_key(app, &ev, &mut one);
                             fold_live(live, took, &one);
                             fold_local(local, took, &one);
+                            if took && one.live_only { one.strip_live_only_motion(); }
                             ran = took;
                             merge(tx, one);
                         }

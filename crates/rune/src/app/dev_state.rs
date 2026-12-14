@@ -196,7 +196,7 @@ pub(crate) fn encode_desktop_bundle(entries: &[(&str, &[u8])]) -> Option<Vec<u8>
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
     }
-    let digest = blake3::hash(&out[body_start..]);
+    let digest = rune_core::blake3::hash(&out[body_start..]);
     out[12..44].copy_from_slice(digest.as_bytes());
     Some(out)
 }
@@ -218,7 +218,7 @@ pub(crate) fn decode_desktop_bundle(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>
     if declared_body_len != body.len() || declared_body_len > DESKTOP_MAX_BODY_BYTES {
         return None;
     }
-    let expected_hash = blake3::hash(body);
+    let expected_hash = rune_core::blake3::hash(body);
     if expected_hash.as_bytes() != &bytes[12..44] {
         return None;
     }
@@ -274,7 +274,7 @@ fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [
 #[cfg(any(debug_assertions, test))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn storage_key(title: &str, canvas_id: Option<&str>, pathname: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(b"rune.dev_state.v1\0");
     update_len_prefixed(&mut hasher, pathname.as_bytes());
     update_len_prefixed(&mut hasher, title.as_bytes());
@@ -294,7 +294,7 @@ pub(crate) fn storage_key(title: &str, canvas_id: Option<&str>, pathname: &str) 
 
 #[cfg(any(debug_assertions, test))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+fn update_len_prefixed(hasher: &mut rune_core::blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }

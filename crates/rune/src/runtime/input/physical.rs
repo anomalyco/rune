@@ -286,6 +286,9 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        if consumed && live_only {
+            tx.strip_live_only_motion();
+        }
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
         if consumed && live_only {
@@ -370,6 +373,7 @@ impl RuntimeCore {
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
                     fold_local(&mut local, ran, &one);
+                    if ran && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (ran, ran)
                 }
@@ -394,6 +398,7 @@ impl RuntimeCore {
                     let commits = outcome.commits() || fell;
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (took || fell, commits)
                 }
@@ -410,6 +415,7 @@ impl RuntimeCore {
                     let commits = outcome.commits();
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (outcome.consumed(), commits)
                 }
@@ -434,6 +440,7 @@ impl RuntimeCore {
         if !app.on_mods(mods, &mut one) { return false; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -451,6 +458,7 @@ impl RuntimeCore {
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
+        if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         consumed
     }
@@ -464,6 +472,7 @@ impl RuntimeCore {
         if node_local { one.local_only = true; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }

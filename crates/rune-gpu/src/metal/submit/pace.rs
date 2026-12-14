@@ -1,11 +1,12 @@
 //! Per-surface and queue-wide in-flight frame pacing and the off-thread completion waiter.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use objc2_metal::MTLSharedEvent;
-use parking_lot::{Condvar, Mutex};
+use rune_core::sync::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
 
@@ -39,6 +40,45 @@ pub(in super::super) enum DrainOutcome {
 pub(in super::super) struct FrameEntry {
     pub(in super::super) surface_id: u64,
     pub(in super::super) value: u64,
+    pub(in super::super) transaction: bool,
+}
+
+/// Computes `(wait_target, newest_async)` for a synchronous `presentsWithTransaction = YES`
+/// acquisition on `surface_id`:
+/// - `newest_async`: newest unretired non-transactional frame value on `surface_id`, which must
+///   drain before acquiring a transactional drawable so an older async present cannot overtake
+///   the Core Animation transaction.
+/// - `pace_target`: when `count >= limit` (`limit = max_in_flight.max(1)`), the
+///   `(count - limit)`-th matching frame value so fewer than `limit` frames remain in flight.
+/// - `wait_target`: maximum of `newest_async` and `pace_target`, if either is present.
+pub(super) fn transactional_pace_target(
+    frames: &VecDeque<FrameEntry>,
+    surface_id: u64,
+    max_in_flight: usize,
+) -> (Option<u64>, Option<u64>) {
+    let limit = max_in_flight.max(1);
+    let mut count = 0usize;
+    let mut newest_async: Option<u64> = None;
+    for f in frames.iter().filter(|f| f.surface_id == surface_id) {
+        count += 1;
+        if !f.transaction {
+            newest_async = Some(newest_async.map_or(f.value, |cur| cur.max(f.value)));
+        }
+    }
+    let pace_target = if count >= limit {
+        frames
+            .iter()
+            .filter(|f| f.surface_id == surface_id)
+            .nth(count - limit)
+            .map(|f| f.value)
+    } else {
+        None
+    };
+    let wait_target = match (newest_async, pace_target) {
+        (Some(a), Some(p)) => Some(a.max(p)),
+        (a, p) => a.or(p),
+    };
+    (wait_target, newest_async)
 }
 
 /// Optional wake callback registered on a `MetalSurface` and snapshotted at arm time into an
@@ -230,14 +270,15 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
     loop {
         let target = loop {
             let timed_out = {
-                let mut inner = waiter.inner.lock();
+                let inner = waiter.inner.lock();
                 if inner.closed {
                     return;
                 }
                 if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
                     break min_val;
                 }
-                waiter.ready.wait_for(&mut inner, PACE_IDLE_EXIT).timed_out()
+                let (_inner, result) = waiter.ready.wait_timeout(inner, PACE_IDLE_EXIT);
+                result.timed_out()
             };
             if !timed_out {
                 continue;
@@ -320,9 +361,8 @@ impl Shared {
         Some(st.in_flight_frames(surface_id))
     }
 
-    /// Blocking in-flight pacing for synchronous `presentsWithTransaction = YES` frames and
-    /// offscreen benchmarks: waits until fewer than `max_in_flight` frames remain unretired, then
-    /// retires completed command buffers so their `CAMetalDrawable`s return before `nextDrawable`.
+    /// Blocking in-flight pacing for offscreen benchmarks: waits until fewer than `max_in_flight`
+    /// frames remain unretired, then retires completed command buffers.
     fn pace_wait_surface(&self, surface_id: Option<u64>, max_in_flight: usize) {
         let limit = max_in_flight.max(1);
         let Some((count, Some(at))) = self.active_in_flight(surface_id) else {
@@ -351,8 +391,56 @@ impl Shared {
     }
 
     /// Blocking per-surface pacing for synchronous `presentsWithTransaction = YES` frames.
-    pub(in super::super) fn pace_surface(&self, surface_id: u64, max_in_flight: usize) {
-        self.pace_wait_surface(Some(surface_id), max_in_flight);
+    ///
+    /// Drains every unretired non-transactional frame on `surface_id` (so an older async present
+    /// cannot overtake the Core Animation transaction) while preserving steady-state transactional
+    /// pipelining up to `max_in_flight`. Uses a bounded `MTLSharedEvent` wait so off-thread
+    /// event-gated async frames drain cleanly without deadlocking.
+    ///
+    /// Returns `None` once no unretired non-transactional frame remains on `surface_id`, or
+    /// `Some(target)` with the newest unretired non-transactional submission value if waiting
+    /// timed out or another non-transactional frame arrived concurrently during the wait.
+    pub(in super::super) fn pace_transactional_surface(
+        &self,
+        surface_id: u64,
+        max_in_flight: usize,
+    ) -> Option<u64> {
+        let wait_target = {
+            let signaled = self.event.signaledValue();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return None;
+            }
+            st.prune_retired_frames(signaled);
+            let (wait_target, _) =
+                transactional_pace_target(&st.frames, surface_id, max_in_flight);
+            wait_target
+        };
+        if let Some(at) = wait_target {
+            let signaled = self.event.signaledValue() >= at
+                || self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
+            if signaled {
+                self.wait_cbs_through(at);
+                self.retire_inner(true, false);
+            } else {
+                self.reap_if_any_completed_through(at);
+            }
+            let now_signaled = self.event.signaledValue();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return None;
+            }
+            st.prune_retired_frames(now_signaled);
+            return st
+                .frames
+                .iter()
+                .filter(|f| f.surface_id == surface_id && !f.transaction)
+                .map(|f| f.value)
+                .max();
+        }
+        None
     }
 
     /// Whether this device has already been marked lost or destroyed.

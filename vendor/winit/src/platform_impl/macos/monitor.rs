@@ -179,15 +179,21 @@ pub fn available_monitors() -> VecDeque<MonitorHandle> {
     displays.truncate(count as usize);
     let mut monitors = VecDeque::with_capacity(displays.len());
     for display in displays {
-        // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
-        monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
+        if let Some(monitor) = MonitorHandle::new(display) {
+            monitors.push_back(monitor);
+        } else {
+            warn!(display_id = display, "skipping active display with invalid display ID");
+        }
     }
     monitors
 }
 
-pub fn primary_monitor() -> MonitorHandle {
-    // Display ID just fetched from `CGMainDisplayID`, should be fine to unwrap.
-    MonitorHandle::new(CGMainDisplayID()).expect("invalid display ID")
+pub fn primary_monitor() -> Option<MonitorHandle> {
+    let display_id = CGMainDisplayID();
+    if display_id == 0 {
+        return None;
+    }
+    MonitorHandle::new(display_id)
 }
 
 impl fmt::Debug for MonitorHandle {
