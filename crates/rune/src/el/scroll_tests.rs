@@ -126,7 +126,7 @@ fn overscroll_behavior_builders_and_invariants() {
 
     assert_eq!(std::mem::size_of::<crate::El>(), 160);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
 
@@ -149,6 +149,6 @@ fn keyboard_dismiss_mode_defaults_to_none_and_updates_in_cold_storage() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<crate::El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     }
 }

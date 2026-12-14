@@ -859,3 +859,56 @@ fn resting_mixed_sparse_scratch_and_detached_roots_match_eager_and_trim_cleanly(
     assert_eq!(lazy.resting.promoted_active.capacity(), 0);
     assert_eq!(lazy.resting.pending_roots.capacity(), 0);
 }
+
+#[test]
+fn quarter_octave_resting_and_index_growth_caps_at_163840_for_150k_nodes() {
+    use super::arena::reserve_quarter_octave;
+
+    let mut v: Vec<u32> = Vec::new();
+    let mut prev_cap = 0usize;
+    let mut total_copied = 0usize;
+    let mut cap_at_150k = 0usize;
+    for i in 0..200_000usize {
+        reserve_quarter_octave(&mut v, 1);
+        let cap = v.capacity();
+        assert!(cap >= prev_cap);
+        if cap > prev_cap {
+            total_copied += i;
+            prev_cap = cap;
+        }
+        v.push(i as u32);
+        if v.len() == 150_003 {
+            cap_at_150k = v.capacity();
+        }
+    }
+    assert!(cap_at_150k >= 150_003 && cap_at_150k <= 163_840, "cap_at_150k = {cap_at_150k}");
+    assert!(total_copied <= 200_000 * 8, "amortized copies = {total_copied}");
+
+    let mut scene = Scene::new();
+    let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+    for id in 0..150_003u64 {
+        scene.insert_lazy_resting(
+            NodeId(id),
+            None,
+            None,
+            rect,
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+    }
+    assert_eq!(scene.resting_len(), 150_003);
+    assert!(
+        scene.resting.nodes.capacity() <= 163_840,
+        "resting.nodes cap = {}",
+        scene.resting.nodes.capacity()
+    );
+    assert!(
+        scene.index.dense.capacity() <= 163_840,
+        "index.dense cap = {}",
+        scene.index.dense.capacity()
+    );
+}

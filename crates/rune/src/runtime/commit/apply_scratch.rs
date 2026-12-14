@@ -426,11 +426,11 @@ impl RuntimeCore {
                         saw_resolved_ancestor = true;
                         match owners.entry(sid) {
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                let rc = ln
-                                    .path
-                                    .as_rc()
-                                    .cloned()
-                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                let rc = if !ln.path.is_empty() {
+                                    ln.path.to_rc()
+                                } else {
+                                    Rc::from(list_path.as_str())
+                                };
                                 e.insert(VirtualScrollOwner::Single {
                                     list_id,
                                     list_path: rc,
@@ -521,7 +521,7 @@ pub(in crate::runtime) fn clear_old_nodes(
                 debug_assert!(
                     stub.is_moved_stub()
                         && stub.path.is_empty()
-                        && stub.path.as_rc().is_none()
+                        && stub.path.ptr_addr().is_none()
                         && stub.key.is_none()
                         && stub.text().is_none()
                         && stub.text_layout().is_none()

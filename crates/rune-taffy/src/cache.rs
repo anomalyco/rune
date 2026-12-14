@@ -1,10 +1,10 @@
-//! Compact layout cache (64 bytes inline vs 408 bytes in `taffy::Cache`) with the exact 9-slot
+//! Compact layout cache (56 bytes inline vs 408 bytes in `taffy::Cache`) with the exact 9-slot
 //! second-chance clock semantics of `taffy::Cache`.
 //!
 //! Stores the final-layout entry and the first `ComputeSize` entry inline, and lazily allocates
 //! overflow slots `1..9` or cold final-layout fields (`oof_candidates`, non-zero top/left
-//! overflow, `baselines.last`, collapsible margins) in a shared [`CacheOverflowPool`] slab
-//! indexed by a `u32` handle (`NO_OVERFLOW` when absent).
+//! overflow, `overflow_br != size`, `baselines.last`, collapsible margins) in a shared
+//! [`CacheOverflowPool`] slab indexed by a `u32` handle (`NO_OVERFLOW` when absent).
 
 #![forbid(unsafe_code)]
 
@@ -36,7 +36,8 @@ const RECENT_SHIFT: u32 = 10; // bits 10..19
 const NEXT_SHIFT: u32 = 19; // bits 19..23 (0..9)
 const MODE_SHIFT: u32 = 23; // bits 23..26 (0..8)
 const M0_DEF_SHIFT: u32 = 26; // bits 26..28
-// bits 28..30 spare
+const FINAL_OVERFLOW_BR_EQ_SIZE_BIT: u32 = 1 << 28; // bit 28
+// bit 29 spare
 const FINAL_DEF_SHIFT: u32 = 30; // bits 30..32
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,7 +45,6 @@ struct CompactFinalEntry {
     kd_available_space: u64,
     parent_size: u64,
     size: Size<f32>,
-    overflow_br: Size<f32>,
     baseline_first: f32,
     meta: u32,
 }
@@ -54,22 +54,21 @@ impl CompactFinalEntry {
         kd_available_space: 0,
         parent_size: 0,
         size: Size::ZERO,
-        overflow_br: Size::ZERO,
         baseline_first: f32::NAN,
         meta: 0,
     };
 }
 
-/// Compact per-node layout cache (64 bytes inline: `final_entry` + `m0`).
+/// Compact per-node layout cache (56 bytes inline: `final_entry` + `m0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactCache {
     final_entry: CompactFinalEntry,
     m0: CompactMeasureEntry,
 }
 
-const _: () = assert!(core::mem::size_of::<CompactCache>() <= 64);
+const _: () = assert!(core::mem::size_of::<CompactCache>() <= 56);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<CompactCache>() == 64);
+const _: () = assert!(core::mem::size_of::<CompactCache>() == 56);
 
 impl Default for CompactCache {
     fn default() -> Self {
@@ -163,9 +162,17 @@ impl CompactCache {
                 let cold = (overflow != NO_OVERFLOW)
                     .then(|| pool.entries[overflow as usize].cold_final.as_ref())
                     .flatten();
-                let (lt, baseline_last) = match cold {
-                    Some(c) => (c.overflow_lt, c.baseline_last),
-                    None => (Point::ZERO, None),
+                let (lt, br, baseline_last) = match cold {
+                    Some(c) => (c.overflow_lt, c.overflow_br, c.baseline_last),
+                    None => (
+                        Point::ZERO,
+                        if (meta & FINAL_OVERFLOW_BR_EQ_SIZE_BIT) != 0 {
+                            self.final_entry.size
+                        } else {
+                            Size::ZERO
+                        },
+                        None,
+                    ),
                 };
                 let baselines = Baselines {
                     first: (!by0.is_nan()).then_some(by0),
@@ -174,8 +181,8 @@ impl CompactCache {
                 let rect = Rect {
                     left: lt.x,
                     top: lt.y,
-                    right: self.final_entry.overflow_br.width,
-                    bottom: self.final_entry.overflow_br.height,
+                    right: br.width,
+                    bottom: br.height,
                 };
                 let mut out = LayoutOutput::from_sizes_and_baselines(self.final_entry.size, rect, baselines);
                 if let Some(c) = cold {
@@ -264,21 +271,25 @@ impl CompactCache {
             RunMode::PerformLayout => {
                 self.final_entry.meta |= FINAL_VALID_BIT;
                 self.set_final_kd_def(key.kd_def);
-                let meta = self.final_entry.meta;
                 let r = layout_output.scrollable_overflow_rect;
+                let br_is_zero = r.right.to_bits() == 0 && r.bottom.to_bits() == 0;
+                let br_eq_size = r.right.to_bits() == layout_output.size.width.to_bits()
+                    && r.bottom.to_bits() == layout_output.size.height.to_bits();
+                let meta = if br_eq_size {
+                    self.final_entry.meta | FINAL_OVERFLOW_BR_EQ_SIZE_BIT
+                } else {
+                    self.final_entry.meta & !FINAL_OVERFLOW_BR_EQ_SIZE_BIT
+                };
                 self.final_entry = CompactFinalEntry {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
-                    overflow_br: Size {
-                        width: r.right,
-                        height: r.bottom,
-                    },
                     baseline_first: layout_output.baselines.first.unwrap_or(f32::NAN),
                     meta,
                 };
-                let needs_cold = r.left != 0.0
-                    || r.top != 0.0
+                let needs_cold = r.left.to_bits() != 0
+                    || r.top.to_bits() != 0
+                    || (!br_is_zero && !br_eq_size)
                     || layout_output.baselines.last.is_some()
                     || layout_output.margins_can_collapse_through
                     || layout_output.top_margin != CollapsibleMarginSet::ZERO
@@ -290,6 +301,10 @@ impl CompactCache {
                     }
                     pool.entries[*overflow as usize].cold_final = Some(ColdFinalOutput {
                         overflow_lt: Point { x: r.left, y: r.top },
+                        overflow_br: Size {
+                            width: r.right,
+                            height: r.bottom,
+                        },
                         baseline_last: layout_output.baselines.last,
                         top_margin: layout_output.top_margin,
                         bottom_margin: layout_output.bottom_margin,

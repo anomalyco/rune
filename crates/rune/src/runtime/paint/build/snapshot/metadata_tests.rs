@@ -46,8 +46,8 @@ fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::types::Node>(),
-        144,
-        "Node must remain 144 bytes"
+        136,
+        "Node must remain 136 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,

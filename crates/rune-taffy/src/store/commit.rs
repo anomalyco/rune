@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::slot::{CHILD_LEN_MASK, HAS_CTX_BIT, INSET_MODE_MASK};
+use super::slot::{CHILD_LEN_MASK, HAS_CTX_BIT, INSET_MODE_MASK, reserve_quarter_octave};
 use super::tables::{apply_parked_inset, clear_slot_resources};
 use super::*;
 use crate::cache::CompactCache;
@@ -71,6 +71,7 @@ impl LayoutStore {
         debug_assert!(idx < self.slots.len());
         if self.node_idx[idx] == UNMOUNTED {
             self.visited_existing += 1;
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
             self.curr_live_slots.push(slot.0);
         }
         self.node_idx[idx] = node_idx;
@@ -78,6 +79,7 @@ impl LayoutStore {
         let len = self.slots[idx].child_len() as usize;
         let new_start = self.curr_children.len() as u32;
         if len > 0 {
+            reserve_quarter_octave(&mut self.curr_children, len);
             self.curr_children
                 .extend_from_slice(&self.prev_children[old_start..old_start + len]);
         }
@@ -176,6 +178,7 @@ impl LayoutStore {
         let child_start = self.curr_children.len() as u32;
         let child_len = new_kids.len() as u32;
         debug_assert!(child_len <= CHILD_LEN_MASK);
+        reserve_quarter_octave(&mut self.curr_children, new_kids.len());
         self.curr_children.extend_from_slice(new_kids);
 
         let existing = match hint {
@@ -192,6 +195,7 @@ impl LayoutStore {
             let first_visit = *prev_idx == UNMOUNTED;
             if first_visit {
                 self.visited_existing += 1;
+                reserve_quarter_octave(&mut self.curr_live_slots, 1);
                 self.curr_live_slots.push(s);
             }
             *prev_idx = node_idx;
@@ -276,11 +280,15 @@ impl LayoutStore {
                 free_s
             } else {
                 let s = self.slots.len() as u32;
+                reserve_quarter_octave(&mut self.slots, 1);
+                reserve_quarter_octave(&mut self.node_idx, 1);
+                reserve_quarter_octave(&mut self.slot_keys, 1);
                 self.slots.push(new_slot);
                 self.node_idx.push(node_idx);
                 self.slot_keys.push(key);
                 s
             };
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
             self.curr_live_slots.push(s);
             self.mutated_slots.push(s);
             self.key_insert(key, s);
@@ -310,6 +318,7 @@ impl LayoutStore {
         let child_start = self.curr_children.len() as u32;
         let child_len = new_kids.len() as u32;
         debug_assert!(child_len <= CHILD_LEN_MASK);
+        reserve_quarter_octave(&mut self.curr_children, new_kids.len());
         self.curr_children.extend_from_slice(new_kids);
 
         if let Some(s) = self.key_get(key) {
@@ -319,6 +328,7 @@ impl LayoutStore {
             let first_visit = *prev_idx == UNMOUNTED;
             if first_visit {
                 self.visited_existing += 1;
+                reserve_quarter_octave(&mut self.curr_live_slots, 1);
                 self.curr_live_slots.push(s);
             }
             *prev_idx = node_idx;
@@ -414,6 +424,9 @@ impl LayoutStore {
                 free_s
             } else {
                 let s = self.slots.len() as u32;
+                reserve_quarter_octave(&mut self.slots, 1);
+                reserve_quarter_octave(&mut self.node_idx, 1);
+                reserve_quarter_octave(&mut self.slot_keys, 1);
                 self.slots.push(RetainedSlot::empty());
                 self.node_idx.push(UNMOUNTED);
                 self.slot_keys.push(0);
@@ -441,6 +454,7 @@ impl LayoutStore {
             };
             self.node_idx[idx] = node_idx;
             self.slot_keys[idx] = key;
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
             self.curr_live_slots.push(s);
             self.mutated_slots.push(s);
             self.key_insert(key, s);

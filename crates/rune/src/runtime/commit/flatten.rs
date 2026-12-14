@@ -593,6 +593,7 @@ fn flatten_node<E: FlattenEl>(
         freeze_while_selected,
     );
     node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
+    types::reserve_quarter_octave(t.nodes, 1);
     t.nodes.push(Node {
         id,
         path,

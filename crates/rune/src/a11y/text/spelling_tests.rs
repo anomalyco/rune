@@ -775,6 +775,6 @@ fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
     }
 
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx must remain <= 400 bytes");
 }

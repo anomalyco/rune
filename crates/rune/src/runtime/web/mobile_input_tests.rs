@@ -34,8 +34,8 @@ fn enter_key_hint_variants_html_tokens_and_size_locks() {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
         assert_eq!(
             std::mem::size_of::<Node>(),
-            144,
-            "Node must remain 144 bytes"
+            136,
+            "Node must remain 136 bytes"
         );
     }
 }

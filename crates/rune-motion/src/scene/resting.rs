@@ -10,6 +10,7 @@
 //! trace lazily promotes the affected node (and its ancestor chain, maintaining the closed active
 //! prefix invariant) into `Scene::nodes` from its exact resting pose.
 
+pub(super) mod arena;
 mod present;
 mod promote;
 mod query;
@@ -581,6 +582,7 @@ impl Scene {
                     }
                     None => {
                         let slot = self.resting.nodes.len() as u32;
+                        arena::reserve_quarter_octave(&mut self.resting.nodes, 1);
                         self.resting.nodes.push(rn);
                         slot
                     }

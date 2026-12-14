@@ -226,6 +226,6 @@ fn single_line_input_enables_flex_shrink_and_zero_min_width_without_clobbering_o
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay packed at 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
     }
 }

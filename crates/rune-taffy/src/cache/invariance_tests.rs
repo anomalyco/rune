@@ -165,7 +165,11 @@ fn parent_width_resize_hits_compact_cache_for_fixed_leaves_and_recomputes_percen
     let (mut row_root, _) = row_leaf_store.sync_node(1, 0, row_root_st, None, false, rrm, true);
     row_leaf_store.end_commit(&mut row_root, |_, _| {});
     row_leaf_store.compute_layout_with_parent_independent_measure(row_root, room0, measure_fixed);
-    assert_eq!(row_leaf_store.storage_stats().cold_cache_bytes, 0);
+    let row_overflow_after_first = row_leaf_store.storage_stats().cold_cache_bytes;
+    assert!(
+        row_leaf_store.cache_overflows.live_count() <= 1,
+        "only the overflowing row root (16 * 64 > 800) may spill overflow_br to ColdFinalOutput"
+    );
     for w in [820.0, 860.0, 900.0, 940.0] {
         let mut calls = 0usize;
         row_leaf_store.compute_layout_with_parent_independent_measure(
@@ -182,8 +186,8 @@ fn parent_width_resize_hits_compact_cache_for_fixed_leaves_and_recomputes_percen
         assert_eq!(calls, 0, "direct fixed leaves in resizing flex row must hit cache at width={w}");
         assert_eq!(
             row_leaf_store.storage_stats().cold_cache_bytes,
-            0,
-            "direct fixed leaves must allocate 0 overflow entries at width={w}"
+            row_overflow_after_first,
+            "direct fixed leaves must allocate 0 new overflow entries at width={w}"
         );
     }
 
@@ -524,4 +528,94 @@ fn compute_size_lookup_compares_both_canonicalized_parent_axes() {
     let mut cache3 = CompactCache::new();
     cache3.store_masked(&mut ov3, &mut pool, &in_m0, out_m0.clone(), true, true);
     assert_eq!(cache3.get_masked(ov3, &pool, &q_w960_h500, true, true), Some(out_m0));
+}
+
+#[test]
+fn compact_cache_overflow_br_elides_cold_when_equal_and_preserves_signed_zero_bits() {
+    let final_in = LayoutInput {
+        run_mode: RunMode::PerformLayout,
+        sizing_mode: SizingMode::ContentSize,
+        axis: RequestedAxis::Both,
+        known_dimensions: Size { width: Some(120.0), height: None },
+        known_dimensions_are_definite: Size { width: true, height: true },
+        parent_size: Size { width: Some(300.0), height: Some(200.0) },
+        available_space: Size {
+            width: AvailableSpace::Definite(300.0),
+            height: AvailableSpace::Definite(200.0),
+        },
+        vertical_margins_are_collapsible: Line::FALSE,
+    };
+
+    let mut pool = CacheOverflowPool::new();
+    let mut ov = NO_OVERFLOW;
+    let mut cache = CompactCache::new();
+
+    // 1. overflow_br == size (bit-exact): stays inline with zero cold_final allocation.
+    let eq_out = LayoutOutput::from_sizes_and_baselines(
+        Size { width: 120.0, height: 48.0 },
+        Rect { left: 0.0, top: 0.0, right: 120.0, bottom: 48.0 },
+        Baselines::from_first(Some(12.0)),
+    );
+    cache.store(&mut ov, &mut pool, &final_in, eq_out.clone());
+    assert_eq!(ov, NO_OVERFLOW, "overflow_br == size must not allocate cold_final");
+    assert_eq!(pool.live_count(), 0);
+    let got_eq = cache.get(ov, &pool, &final_in).expect("hit");
+    assert_eq!(got_eq, eq_out);
+    assert_eq!(got_eq.scrollable_overflow_rect.right.to_bits(), 120.0_f32.to_bits());
+    assert_eq!(got_eq.scrollable_overflow_rect.bottom.to_bits(), 48.0_f32.to_bits());
+
+    // 2. overflow_br != size: spills exact overflow_br into cold_final.
+    let diff_out = LayoutOutput::from_sizes_and_baselines(
+        Size { width: 120.0, height: 48.0 },
+        Rect { left: 0.0, top: 0.0, right: 185.5, bottom: 92.25 },
+        Baselines::from_first(Some(12.0)),
+    );
+    cache.store(&mut ov, &mut pool, &final_in, diff_out.clone());
+    assert_ne!(ov, NO_OVERFLOW, "overflow_br != size must allocate cold_final");
+    assert_eq!(pool.live_count(), 1);
+    let got_diff = cache.get(ov, &pool, &final_in).expect("hit");
+    assert_eq!(got_diff, diff_out);
+    assert_eq!(got_diff.scrollable_overflow_rect.right.to_bits(), 185.5_f32.to_bits());
+    assert_eq!(got_diff.scrollable_overflow_rect.bottom.to_bits(), 92.25_f32.to_bits());
+
+    // 3. Signed-zero mismatch (-0.0 vs +0.0) in overflow_br MUST spill and preserve exact bit pattern.
+    let neg_zero_out = LayoutOutput::from_sizes_and_baselines(
+        Size { width: 0.0, height: 0.0 },
+        Rect { left: 0.0, top: 0.0, right: -0.0, bottom: 0.0 },
+        Baselines::NONE,
+    );
+    cache.store(&mut ov, &mut pool, &final_in, neg_zero_out);
+    assert_ne!(ov, NO_OVERFLOW, "-0.0 overflow_br vs +0.0 size must preserve bits in cold_final");
+    assert_eq!(pool.live_count(), 1);
+    let got_nz = cache.get(ov, &pool, &final_in).expect("hit");
+    assert_eq!(got_nz.size.width.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(got_nz.scrollable_overflow_rect.right.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(got_nz.scrollable_overflow_rect.bottom.to_bits(), 0.0_f32.to_bits());
+
+    // 4. Signed-zero mismatch in overflow_lt (-0.0 vs +0.0) also preserves exact bits.
+    let neg_lt_out = LayoutOutput::from_sizes_and_baselines(
+        Size { width: 10.0, height: 20.0 },
+        Rect { left: -0.0, top: 0.0, right: 10.0, bottom: 20.0 },
+        Baselines::NONE,
+    );
+    cache.store(&mut ov, &mut pool, &final_in, neg_lt_out);
+    assert_ne!(ov, NO_OVERFLOW);
+    let got_nlt = cache.get(ov, &pool, &final_in).expect("hit");
+    assert_eq!(got_nlt.scrollable_overflow_rect.left.to_bits(), (-0.0_f32).to_bits());
+
+    // 5. Leaf-style LayoutOutput::from_outer_size (overflow_br == ZERO with non-zero size)
+    //    also stays inline with zero cold_final allocation and exact Rect::ZERO round-trip.
+    let leaf_out = LayoutOutput::from_outer_size(Size { width: 120.0, height: 48.0 });
+    cache.store(&mut ov, &mut pool, &final_in, leaf_out.clone());
+    assert_eq!(ov, NO_OVERFLOW, "from_outer_size leaf must not allocate cold_final");
+    assert_eq!(pool.live_count(), 0);
+    let got_leaf = cache.get(ov, &pool, &final_in).expect("hit");
+    assert_eq!(got_leaf, leaf_out);
+    assert_eq!(got_leaf.scrollable_overflow_rect, Rect::ZERO);
+
+    // 6. Overwriting back to overflow_br == size releases/avoids cold_final cleanly.
+    cache.store(&mut ov, &mut pool, &final_in, eq_out.clone());
+    assert_eq!(ov, NO_OVERFLOW);
+    assert_eq!(pool.live_count(), 0);
+    assert_eq!(cache.get(ov, &pool, &final_in), Some(eq_out));
 }

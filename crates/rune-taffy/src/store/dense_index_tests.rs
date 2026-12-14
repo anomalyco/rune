@@ -243,7 +243,8 @@ fn set_box_layout_skips_mark_box_written_when_rect_and_inset_bits_are_unchanged(
 }
 #[test]
 fn trim_in_place_demotes_surviving_high_dense_key_to_sparse_and_shrinks_dense_vec() {
-    let mut store = LayoutStore::with_capacity(512);
+    assert_eq!(LayoutStore::with_capacity(512).dense_key_cap(), 1024);
+    let mut store = LayoutStore::with_capacity(1024);
     assert_eq!(store.dense_key_cap(), 2048);
 
     // Commit 1: mount key 1500 at SlotId(0) plus 200 trailing dense keys so key 1500 lives in
@@ -358,4 +359,44 @@ fn sync_node_hinted_handles_valid_stale_reused_oob_zero_and_sparse_hints_identic
         assert_eq!(hinted.mounted_node_index(k), plain.mounted_node_index(k));
         assert_eq!(hinted.measure_hash(k), plain.measure_hash(k));
     }
+}
+
+#[test]
+fn quarter_octave_store_growth_stays_monotonic_amortized_and_capped_at_163840() {
+    use super::slot::reserve_quarter_octave;
+
+    let mut v: Vec<RetainedSlot> = Vec::new();
+    let mut prev_cap = 0usize;
+    let mut total_copied = 0usize;
+    let mut cap_at_150k = 0usize;
+    for i in 0..200_000usize {
+        reserve_quarter_octave(&mut v, 1);
+        let cap = v.capacity();
+        assert!(cap >= prev_cap);
+        if cap > prev_cap {
+            total_copied += i;
+            prev_cap = cap;
+        }
+        v.push(RetainedSlot::empty());
+        if v.len() == 150_003 {
+            cap_at_150k = v.capacity();
+        }
+    }
+    assert!(cap_at_150k >= 150_003 && cap_at_150k <= 163_840, "cap_at_150k = {cap_at_150k}");
+    assert!(total_copied <= 200_000 * 8, "amortized copies = {total_copied}");
+
+    let mut store = LayoutStore::new();
+    store.begin_commit();
+    let style = CompactStyle::default();
+    for k in 0..150_003u64 {
+        let m = store.begin_children();
+        let _ = store.sync_node(k, k as u32, style.clone(), None, false, m, false);
+    }
+    store.finish_flatten();
+    assert!(store.slots.capacity() <= 163_840, "slots cap = {}", store.slots.capacity());
+    assert!(store.node_idx.capacity() <= 163_840, "node_idx cap = {}", store.node_idx.capacity());
+    assert!(store.slot_keys.capacity() <= 163_840, "slot_keys cap = {}", store.slot_keys.capacity());
+    assert!(store.curr_live_slots.capacity() <= 163_840, "live cap = {}", store.curr_live_slots.capacity());
+    assert!(store.dense_by_key.capacity() <= 163_840, "dense cap = {}", store.dense_by_key.capacity());
+    assert_eq!(store.dense_key_cap(), store.slots.capacity().saturating_mul(2).max(256));
 }

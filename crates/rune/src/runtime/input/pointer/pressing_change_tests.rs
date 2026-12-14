@@ -19,7 +19,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 #[test]
 fn pressing_change_keeps_el_node_and_tx_sizes_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    assert_eq!(std::mem::size_of::<Node>(), 136);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

@@ -11,8 +11,8 @@ fn el_and_node_64bit_sizes_remain_untouched() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El 64-bit size must remain 160 B");
     assert_eq!(
         std::mem::size_of::<crate::runtime::Node>(),
-        144,
-        "Node 64-bit size must remain 144 B",
+        136,
+        "Node 64-bit size must remain 136 B",
     );
 }
 

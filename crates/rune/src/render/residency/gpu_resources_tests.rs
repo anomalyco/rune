@@ -12,8 +12,8 @@ fn gpu_resource_kind_table_and_size_invariants_hold() {
     assert_eq!(std::mem::size_of::<crate::El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::Node>(),
-        144,
-        "Node must remain 144 bytes"
+        136,
+        "Node must remain 136 bytes"
     );
     assert!(
         std::mem::size_of::<crate::Tx>() <= 400,

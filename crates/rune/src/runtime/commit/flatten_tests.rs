@@ -531,7 +531,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
 #[test]
 fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
 
     types::NodeColdSlot::clear_extra_pool();
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {

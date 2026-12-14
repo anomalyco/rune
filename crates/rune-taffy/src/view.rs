@@ -569,7 +569,23 @@ where
     }
 
     #[inline(always)]
-    fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, layout_output: LayoutOutput) {
+    fn cache_store(&mut self, node_id: NodeId, input: &LayoutInput, mut layout_output: LayoutOutput) {
+        // Non-overflowing bounds (`0 <= left, top` and `right, bottom <= size`) produce
+        // identical `compute_scrollable_overflow_contribution` results (`0.0.min(lt)` / `size.max(br)`)
+        // to `Rect::ZERO`, and `LayoutStore` does not store `Layout::content_size`.
+        if input.run_mode == taffy::tree::RunMode::PerformLayout {
+            let r = layout_output.scrollable_overflow_rect;
+            let s = layout_output.size;
+            if s.width >= 0.0
+                && s.height >= 0.0
+                && r.left >= 0.0
+                && r.top >= 0.0
+                && r.right <= s.width
+                && r.bottom <= s.height
+            {
+                layout_output.scrollable_overflow_rect = taffy::geometry::Rect::ZERO;
+            }
+        }
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];

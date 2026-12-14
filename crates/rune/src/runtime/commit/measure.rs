@@ -657,7 +657,7 @@ impl Measurement<'_> {
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();
-            nodes.reserve(self.nodes.len().max(32));
+            types::reserve_quarter_octave(&mut nodes, self.nodes.len().max(32));
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             let root_authored_height = Some(root.style.size().height);
