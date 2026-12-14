@@ -122,6 +122,7 @@ pub(crate) struct VirtualListDelta {
     reveal_selected: Option<String>,
     scroll_path: String,
     viewport: f32,
+    viewport_end_inset: f32,
     top: f64,
     nested: bool,
     tail: f64,
@@ -198,6 +199,7 @@ impl VirtualListDelta {
             reveal_selected: v.reveal_selected.clone(),
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
+            viewport_end_inset: v.viewport_end_inset,
             top: v.top,
             nested: v.nested,
             tail: v.tail,
@@ -342,6 +344,7 @@ impl VirtualListDelta {
         v.reveal_selected = self.reveal_selected;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
+        v.viewport_end_inset = self.viewport_end_inset;
         v.top = self.top;
         v.nested = self.nested;
         v.tail = self.tail;

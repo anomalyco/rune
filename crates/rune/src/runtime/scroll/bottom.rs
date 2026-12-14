@@ -440,7 +440,7 @@ impl RuntimeCore {
                     + self.virtual_omitted_under(k, vp_path)
             })
             .reduce(f64::max)?;
-        let short = f64::from(n.target[3]) - content_bottom;
+        let short = f64::from(n.target[3] - self.scroll_end_inset_y(i)) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
         let stack_growing = st.laid().is_some() && self.viewport_growing(i);
         let end = st
@@ -647,12 +647,13 @@ impl RuntimeCore {
         let grown = std::mem::take(&mut stack.grown);
         let growing = stack.growing;
         let pad = (stack.pad_bottom - self.tree.tables.node_inset(&self.tree.nodes[c])[3]).max(0.0);
-        let short = self.tree.nodes[i].target[3] - (self.tree.nodes[c].target[3] - pad);
+        let vp_pad = self.scroll_end_inset_y(i);
+        let short = self.tree.nodes[i].target[3] - vp_pad - (self.tree.nodes[c].target[3] - pad);
         let top_c = self
             .scene
             .presented(self.tree.nodes[c].id)
             .map_or(view[1], |p| p.rect.edges()[1]);
-        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad);
+        let limit = top_c + (self.tree.nodes[c].target[3] - self.tree.nodes[c].target[1] - pad) + vp_pad;
         let now = self.t;
         let target = self.tree.nodes[i].target;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {

@@ -100,7 +100,7 @@ impl VirtualList {
             OverscanFill::Deferred { .. } => true,
             OverscanFill::Verifying { offset_bits, pinned } => {
                 let offset = if pinned {
-                    self.max_offset()
+                    self.camera_max_offset()
                 } else {
                     f64::from_bits(offset_bits)
                 };
@@ -599,7 +599,7 @@ impl VirtualList {
         }
         if let OverscanFill::Verifying { offset_bits, pinned } = self.overscan_fill {
             let check_offset = if pinned {
-                self.max_offset()
+                self.camera_max_offset()
             } else {
                 f64::from_bits(offset_bits)
             };
@@ -645,6 +645,7 @@ impl VirtualList {
             self.last_measured_viewport = self.viewport;
         }
         self.viewport = 0.0;
+        self.viewport_end_inset = 0.0;
         self.top = 0.0;
         self.tail = 0.0;
         self.passed = false;

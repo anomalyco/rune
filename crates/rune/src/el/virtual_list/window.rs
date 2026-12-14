@@ -45,14 +45,15 @@ impl VirtualList {
         // Preserve negative top rubber-band overscroll offsets so `[vis_start, vis_end]` tracks
         // the true visible content window instead of over-reporting clipped trailing rows.
         let scroll = if scroll_offset.is_finite() { scroll_offset } else { 0.0 };
+        let end_inset = f64::from(self.viewport_end_inset.max(0.0));
         let raw_list_start = if self.nested || (!self.sole_scroll_child && self.tail > 0.0) {
             if pinned {
-                self.extent() + self.tail - vp
+                self.extent() + self.tail + end_inset - vp
             } else {
                 scroll - top
             }
         } else if pinned {
-            scroll.max((top + self.extent() - vp).max(0.0)) - top
+            scroll.max((top + self.extent() + end_inset - vp).max(0.0)) - top
         } else {
             scroll - top
         };

@@ -189,11 +189,18 @@ impl RuntimeCore {
         Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
+    /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
+    #[inline]
+    pub(in crate::runtime) fn scroll_end_inset_y(&self, i: usize) -> f32 {
+        self.tree.tables.node_inset(&self.tree.nodes[i])[3].max(0.0)
+    }
+
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
     /// `GrowTrack` heights (negative while content fits).
     pub(in crate::runtime) fn scroll_layout_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let vp_path = &self.tree.nodes[i].path;
+        let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
@@ -204,7 +211,7 @@ impl RuntimeCore {
                 } else {
                     0.0
                 };
-                f64::from(n.target[3] - view[1]) + extra
+                f64::from(n.target[3] - view[1]) + extra + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -215,6 +222,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let vp_path = &self.tree.nodes[i].path;
+        let end_pad = f64::from(self.scroll_end_inset_y(i));
         let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self
             .scroll_children(i)
@@ -247,7 +255,7 @@ impl RuntimeCore {
                     };
                     (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
                 });
-                f64::from(n.target[1] - view[1]) + ext
+                f64::from(n.target[1] - view[1]) + ext + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);

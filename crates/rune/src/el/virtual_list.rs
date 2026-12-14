@@ -179,6 +179,10 @@ pub(crate) struct VirtualList {
     /// How far the viewport's content runs on under a nested list, as last laid out: where its
     /// window stands while the viewport is pinned to its end.
     pub tail: f64,
+    /// End-edge padding + laid-out border inset of this list's scroll viewport along its axis
+    /// (points, clamped at 0): physical bottom vertically, physical right in LTR / physical left
+    /// in RTL horizontally.
+    pub(crate) viewport_end_inset: f32,
     /// A nested list wholly above the viewport's top holds no reader, so it anchors nothing:
     /// its rows changing height move the rows under it, which the list around it anchors.
     passed: bool,
@@ -468,7 +472,8 @@ impl VirtualList {
     #[inline]
     pub(crate) fn camera_max_offset(&self) -> f64 {
         let tail = if self.nested || !self.sole_scroll_child { self.tail } else { 0.0 };
-        (self.extent() + tail - f64::from(self.viewport)).max(0.0)
+        let end_inset = f64::from(self.viewport_end_inset.max(0.0));
+        (self.extent() + tail + end_inset - f64::from(self.viewport)).max(0.0)
     }
 
     /// The item index whose row span contains `pos_in_list` (points from the list's start,
