@@ -263,6 +263,7 @@ pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;
 pub use image::probe_raster_with_format;
+pub use image::raster_rgba_contain;
 pub use image::raster_rgba_cover;
 pub use image::sanitize_svg;
 pub use image::svg_rgba_with_options;

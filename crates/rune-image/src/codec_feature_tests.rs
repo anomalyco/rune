@@ -155,6 +155,9 @@ fn disabled_png_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&png, 16, crate::ImageLimits::new())
         .expect_err("cover PNG should fail without `png`");
     assert!(cover_err.0.contains("`png`"), "expected `png` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&png, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain PNG should fail without `png`");
+    assert!(contain_err.0.contains("`png`"), "expected `png` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "jpeg")))]
@@ -166,6 +169,9 @@ fn disabled_jpeg_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&jpeg, 16, crate::ImageLimits::new())
         .expect_err("cover JPEG should fail without `jpeg`");
     assert!(cover_err.0.contains("`jpeg`"), "expected `jpeg` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&jpeg, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain JPEG should fail without `jpeg`");
+    assert!(contain_err.0.contains("`jpeg`"), "expected `jpeg` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "gif")))]
@@ -177,6 +183,9 @@ fn disabled_gif_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(gif, 16, crate::ImageLimits::new())
         .expect_err("cover GIF should fail without `gif`");
     assert!(cover_err.0.contains("`gif`"), "expected `gif` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(gif, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain GIF should fail without `gif`");
+    assert!(contain_err.0.contains("`gif`"), "expected `gif` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "webp")))]
@@ -188,6 +197,9 @@ fn disabled_webp_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(webp, 16, crate::ImageLimits::new())
         .expect_err("cover WebP should fail without `webp`");
     assert!(cover_err.0.contains("`webp`"), "expected `webp` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(webp, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain WebP should fail without `webp`");
+    assert!(contain_err.0.contains("`webp`"), "expected `webp` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "bmp")))]
@@ -199,6 +211,9 @@ fn disabled_bmp_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(bmp, 16, crate::ImageLimits::new())
         .expect_err("cover BMP should fail without `bmp`");
     assert!(cover_err.0.contains("`bmp`"), "expected `bmp` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(bmp, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain BMP should fail without `bmp`");
+    assert!(contain_err.0.contains("`bmp`"), "expected `bmp` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "ico")))]
@@ -210,6 +225,9 @@ fn disabled_ico_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&ico, 16, crate::ImageLimits::new())
         .expect_err("cover ICO should fail without `ico`");
     assert!(cover_err.0.contains("`ico`"), "expected `ico` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&ico, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain ICO should fail without `ico`");
+    assert!(contain_err.0.contains("`ico`"), "expected `ico` in contain error: {contain_err}");
 }
 
 #[test]
