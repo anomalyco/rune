@@ -557,7 +557,7 @@ impl<S> HotViewSlot<S> {
         // `HotAbiDescriptor::export`).
         let descriptor_fn: extern "C" fn() -> HotAbiDescriptor =
             unsafe { pinned.symbol(descriptor_symbol)? };
-        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(descriptor_fn)) else {
+        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(|| descriptor_fn())) else {
             return Ok(ReloadOutcome::Panicked { generation });
         };
         if descriptor.is_panicked_sentinel() {
