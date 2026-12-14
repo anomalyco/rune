@@ -856,11 +856,7 @@ impl crate::DynAccelerationStructure for AccelerationStructure {}
 #[derive(Debug)]
 pub enum TextureMemory {
     // shared memory in GPU allocator (owned by wgpu-hal)
-    Allocation {
-        allocation: gpu_allocator::vulkan::Allocation,
-        /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
-        dedicated_slot: bool,
-    },
+    Allocation(gpu_allocator::vulkan::Allocation),
 
     // dedicated memory (owned by wgpu-hal)
     Dedicated(vk::DeviceMemory),
@@ -873,6 +869,8 @@ pub enum TextureMemory {
 pub struct Texture {
     raw: vk::Image,
     memory: TextureMemory,
+    /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
+    pub(crate) dedicated_slot: bool,
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,

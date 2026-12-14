@@ -8184,7 +8184,7 @@ index 3ea853e..c962022 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a..473df26 100644
+index 948f77a..2f4d945 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
 @@ -1,5 +1,14 @@
@@ -8299,7 +8299,11 @@ index 948f77a..473df26 100644
      ) -> super::Texture {
          let identity = self.shared.texture_identity_factory.next();
          let drop_guard = crate::DropGuard::from_option(drop_callback);
-@@ -314,6 +405,7 @@ impl super::Device {
+@@ -311,9 +402,11 @@ impl super::Device {
+             raw: vk_image,
+             drop_guard,
+             memory,
++            dedicated_slot: false,
              format: desc.format,
              copy_size: desc.copy_extent(),
              identity,
@@ -8307,7 +8311,7 @@ index 948f77a..473df26 100644
          }
      }
 
-@@ -709,79 +801,88 @@ impl super::Device {
+@@ -709,79 +802,88 @@ impl super::Device {
                  ref naga_shader,
                  runtime_checks,
              } => {
@@ -8465,7 +8469,7 @@ index 948f77a..473df26 100644
                  self.create_shader_module_impl(&spv, &None)?
              }
          };
-@@ -831,6 +932,29 @@ impl super::Device {
+@@ -831,6 +933,29 @@ impl super::Device {
          self.shared.physical_device
      }
 
@@ -8495,7 +8499,7 @@ index 948f77a..473df26 100644
      pub fn raw_queue(&self) -> vk::Queue {
          self.shared.raw_queue
      }
-@@ -1029,32 +1153,85 @@ impl crate::Device for super::Device {
+@@ -1029,32 +1154,85 @@ impl crate::Device for super::Device {
                  .max(self.shared.private_caps.scratch_buffer_alignment as u64);
          }
 
@@ -8601,7 +8605,7 @@ index 948f77a..473df26 100644
 
          if let Some(label) = desc.label {
              unsafe { self.shared.set_object_name(raw, label) };
-@@ -1066,7 +1243,10 @@ impl crate::Device for super::Device {
+@@ -1066,7 +1244,10 @@ impl crate::Device for super::Device {
          Ok(super::Buffer {
              raw,
              ownership: super::BufferOwnership::Managed(Mutex::new(
@@ -8613,7 +8617,7 @@ index 948f77a..473df26 100644
              )),
          })
      }
-@@ -1077,11 +1257,17 @@ impl crate::Device for super::Device {
+@@ -1077,11 +1258,17 @@ impl crate::Device for super::Device {
                  let allocation = allocation.into_inner();
                  self.counters.buffer_memory.sub(allocation.size() as isize);
                  match allocation {
@@ -8632,7 +8636,7 @@ index 948f77a..473df26 100644
                      }
                      super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
                          self.shared.raw.free_memory(memory, None);
-@@ -1113,7 +1299,10 @@ impl crate::Device for super::Device {
+@@ -1113,7 +1300,10 @@ impl crate::Device for super::Device {
              crate::hal_usage_error("tried to map external buffer")
          };
          let mut allocation = allocation.lock();
@@ -8644,7 +8648,7 @@ index 948f77a..473df26 100644
              crate::hal_usage_error("tried to map externally created buffer")
          };
          let is_coherent = allocation
-@@ -1189,42 +1378,96 @@ impl crate::Device for super::Device {
+@@ -1189,44 +1379,97 @@ impl crate::Device for super::Device {
 
          let name = desc.label.unwrap_or("Unlabeled texture");
 
@@ -8749,43 +8753,35 @@ index 948f77a..473df26 100644
 +            }
 +            return Err(super::map_host_device_oom_err(err));
 +        }
-+
-+        self.counters.texture_memory.add(allocation.size() as isize);
 
-         Ok(unsafe {
+-        Ok(unsafe {
++        self.counters.texture_memory.add(allocation.size() as isize);
++
++        let mut texture = unsafe {
              self.texture_from_raw(
                  image.raw,
                  desc,
                  None,
--                super::TextureMemory::Allocation(allocation),
-+                super::TextureMemory::Allocation {
-+                    allocation,
-+                    dedicated_slot: reserved_dedicated_slot,
-+                },
+                 super::TextureMemory::Allocation(allocation),
              )
-         })
+-        })
++        };
++        texture.dedicated_slot = reserved_dedicated_slot;
++        Ok(texture)
      }
-@@ -1235,12 +1478,18 @@ impl crate::Device for super::Device {
-         }
 
-         match texture.memory {
--            super::TextureMemory::Allocation(allocation) => {
-+            super::TextureMemory::Allocation {
-+                allocation,
-+                dedicated_slot,
-+            } => {
-                 self.counters.texture_memory.sub(allocation.size() as isize);
-                 let result = self.mem_allocator.lock().free(allocation);
-                 if let Err(err) = result {
-                     log::warn!("Failed to free texture allocation: {err}");
-                 }
-+                if dedicated_slot {
-+                    release_dedicated_slot(&self.shared.dedicated_device_images);
-+                }
-             }
-             super::TextureMemory::Dedicated(memory) => unsafe {
-                 self.shared.raw.free_memory(memory, None);
-@@ -1267,6 +1516,7 @@ impl crate::Device for super::Device {
+     unsafe fn destroy_texture(&self, texture: super::Texture) {
+@@ -1247,6 +1490,9 @@ impl crate::Device for super::Device {
+             },
+             super::TextureMemory::External => {}
+         }
++        if texture.dedicated_slot {
++            release_dedicated_slot(&self.shared.dedicated_device_images);
++        }
+
+         self.counters.textures.sub(1);
+     }
+@@ -1267,6 +1513,7 @@ impl crate::Device for super::Device {
              .image(texture.raw)
              .view_type(conv::map_view_dimension(desc.dimension))
              .format(raw_format)
@@ -8793,7 +8789,7 @@ index 948f77a..473df26 100644
              .subresource_range(subresource_range);
          let layers =
              NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
-@@ -1394,6 +1644,8 @@ impl crate::Device for super::Device {
+@@ -1394,6 +1641,8 @@ impl crate::Device for super::Device {
              temp: super::Temp::default(),
              free: Vec::new(),
              discarded: Vec::new(),
@@ -8802,7 +8798,7 @@ index 948f77a..473df26 100644
              rpass_debug_marker_active: false,
              end_of_pass_timer_query: None,
              framebuffers: Default::default(),
-@@ -1865,6 +2117,8 @@ impl crate::Device for super::Device {
+@@ -1865,6 +2114,8 @@ impl crate::Device for super::Device {
                      .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
                      || !naga_shader.module.overrides.is_empty() =>
              {
@@ -8811,7 +8807,7 @@ index 948f77a..473df26 100644
                  super::ShaderModule::Intermediate {
                      naga_shader,
                      runtime_checks: desc.runtime_checks,
-@@ -3110,7 +3364,419 @@ impl super::DeviceShared {
+@@ -3110,7 +3361,419 @@ impl super::DeviceShared {
      }
  }
 
@@ -9595,7 +9591,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..e4ea848 100644
+index 51e7414..11b193f 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -9724,20 +9720,12 @@ index 51e7414..e4ea848 100644
              Self::VulkanMemory { size, .. } => *size,
          }
      }
-@@ -804,7 +856,11 @@ impl crate::DynAccelerationStructure for AccelerationStructure {}
- #[derive(Debug)]
- pub enum TextureMemory {
-     // shared memory in GPU allocator (owned by wgpu-hal)
--    Allocation(gpu_allocator::vulkan::Allocation),
-+    Allocation {
-+        allocation: gpu_allocator::vulkan::Allocation,
-+        /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
-+        dedicated_slot: bool,
-+    },
-
-     // dedicated memory (owned by wgpu-hal)
-     Dedicated(vk::DeviceMemory),
-@@ -820,6 +876,9 @@ pub struct Texture {
+@@ -817,9 +869,14 @@ pub enum TextureMemory {
+ pub struct Texture {
+     raw: vk::Image,
+     memory: TextureMemory,
++    /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
++    pub(crate) dedicated_slot: bool,
      format: wgt::TextureFormat,
      copy_size: crate::CopyExtent,
      identity: ResourceIdentity<vk::Image>,
@@ -9747,7 +9735,7 @@ index 51e7414..e4ea848 100644
 
      // The `drop_guard` field must be the last field of this struct so it is dropped last.
      // Do not add new fields after it.
-@@ -1072,6 +1131,13 @@ pub struct CommandEncoder {
+@@ -1072,6 +1129,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
 
@@ -9761,7 +9749,7 @@ index 51e7414..e4ea848 100644
      /// If this is true, the active renderpass enabled a debug span,
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
-@@ -1147,7 +1213,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
+@@ -1147,7 +1211,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
  pub enum ShaderModule {
      Raw(vk::ShaderModule),
      Intermediate {
@@ -9771,7 +9759,7 @@ index 51e7414..e4ea848 100644
      },
  }
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef..8e5d4b5 100644
+index 218b9ef..4b29a6f 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {
@@ -9857,7 +9845,15 @@ index 218b9ef..8e5d4b5 100644
          let mut timeout_ns = match timeout {
              Some(duration) => duration.as_nanos() as u64,
              None => u64::MAX,
-@@ -540,6 +548,7 @@ impl Swapchain for NativeSwapchain {
+@@ -533,6 +541,7 @@ impl Swapchain for NativeSwapchain {
+                 raw: self.images[index as usize],
+                 drop_guard: None,
+                 memory: crate::vulkan::TextureMemory::External,
++                dedicated_slot: false,
+                 format: self.config.format,
+                 copy_size: crate::CopyExtent {
+                     width: self.config.extent.width,
+@@ -540,6 +549,7 @@ impl Swapchain for NativeSwapchain {
                      depth: 1,
                  },
                  identity,
@@ -9865,7 +9861,7 @@ index 218b9ef..8e5d4b5 100644
              },
              metadata: Box::new(NativeSurfaceTextureMetadata {
                  acquire_semaphores: acquire_semaphore_arc,
-@@ -556,7 +565,7 @@ impl Swapchain for NativeSwapchain {
+@@ -556,7 +566,7 @@ impl Swapchain for NativeSwapchain {
          &mut self,
          _texture: crate::vulkan::SurfaceTexture,
      ) -> Result<(), crate::SurfaceError> {
@@ -9874,7 +9870,7 @@ index 218b9ef..8e5d4b5 100644
          Ok(())
      }
 
-@@ -588,14 +597,14 @@ impl Swapchain for NativeSwapchain {
+@@ -588,14 +598,14 @@ impl Swapchain for NativeSwapchain {
 
          let swapchains = [self.raw];
          let image_indices = [texture.index];
@@ -9891,7 +9887,7 @@ index 218b9ef..8e5d4b5 100644
              debug_assert!(
                  self.device
                      .features
-@@ -605,23 +614,33 @@ impl Swapchain for NativeSwapchain {
+@@ -605,23 +615,33 @@ impl Swapchain for NativeSwapchain {
              present_times = [present_time];
              display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
              // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
@@ -9939,7 +9935,7 @@ index 218b9ef..8e5d4b5 100644
          if suboptimal {
              // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
              // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-@@ -647,6 +666,14 @@ impl NativeSwapchain {
+@@ -647,6 +667,14 @@ impl NativeSwapchain {
          self.raw
      }
 
@@ -9954,7 +9950,7 @@ index 218b9ef..8e5d4b5 100644
      pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
          let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
          if self.device.features.contains(features) {
-@@ -681,8 +708,8 @@ impl NativeSwapchain {
+@@ -681,8 +709,8 @@ impl NativeSwapchain {
  }
 
  /// Semaphore used to acquire a swapchain image.
@@ -9964,7 +9960,7 @@ index 218b9ef..8e5d4b5 100644
      /// A semaphore that is signaled when this image is safe for us to modify.
      ///
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
-@@ -730,8 +757,9 @@ struct SwapchainAcquireSemaphore {
+@@ -730,8 +758,9 @@ struct SwapchainAcquireSemaphore {
  }
 
  impl SwapchainAcquireSemaphore {
@@ -9975,7 +9971,7 @@ index 218b9ef..8e5d4b5 100644
              acquire: device
                  .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
              should_wait_for_acquire: true,
-@@ -766,15 +794,28 @@ impl SwapchainAcquireSemaphore {
+@@ -766,15 +795,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
 
@@ -10007,7 +10003,7 @@ index 218b9ef..8e5d4b5 100644
      /// A pool of semaphores for ordering presentation after drawing.
      ///
      /// The first [`present_index`] semaphores in this vector are:
-@@ -821,8 +862,9 @@ struct SwapchainPresentSemaphores {
+@@ -821,8 +863,9 @@ struct SwapchainPresentSemaphores {
  }
 
  impl SwapchainPresentSemaphores {
@@ -10018,7 +10014,7 @@ index 218b9ef..8e5d4b5 100644
              present: Vec::new(),
              present_index: 0,
              frame_index,
-@@ -876,10 +918,23 @@ impl SwapchainPresentSemaphores {
+@@ -876,10 +919,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
 
@@ -10044,7 +10040,7 @@ index 218b9ef..8e5d4b5 100644
              }
          }
      }
-@@ -935,3 +990,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
+@@ -935,3 +991,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
              .map(SemaphoreType::Binary)
      }
  }

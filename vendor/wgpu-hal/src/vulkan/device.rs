@@ -402,6 +402,7 @@ impl super::Device {
             raw: vk_image,
             drop_guard,
             memory,
+            dedicated_slot: false,
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
@@ -1459,17 +1460,16 @@ impl crate::Device for super::Device {
 
         self.counters.texture_memory.add(allocation.size() as isize);
 
-        Ok(unsafe {
+        let mut texture = unsafe {
             self.texture_from_raw(
                 image.raw,
                 desc,
                 None,
-                super::TextureMemory::Allocation {
-                    allocation,
-                    dedicated_slot: reserved_dedicated_slot,
-                },
+                super::TextureMemory::Allocation(allocation),
             )
-        })
+        };
+        texture.dedicated_slot = reserved_dedicated_slot;
+        Ok(texture)
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
@@ -1478,23 +1478,20 @@ impl crate::Device for super::Device {
         }
 
         match texture.memory {
-            super::TextureMemory::Allocation {
-                allocation,
-                dedicated_slot,
-            } => {
+            super::TextureMemory::Allocation(allocation) => {
                 self.counters.texture_memory.sub(allocation.size() as isize);
                 let result = self.mem_allocator.lock().free(allocation);
                 if let Err(err) = result {
                     log::warn!("Failed to free texture allocation: {err}");
-                }
-                if dedicated_slot {
-                    release_dedicated_slot(&self.shared.dedicated_device_images);
                 }
             }
             super::TextureMemory::Dedicated(memory) => unsafe {
                 self.shared.raw.free_memory(memory, None);
             },
             super::TextureMemory::External => {}
+        }
+        if texture.dedicated_slot {
+            release_dedicated_slot(&self.shared.dedicated_device_images);
         }
 
         self.counters.textures.sub(1);
