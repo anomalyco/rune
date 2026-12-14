@@ -4,9 +4,9 @@
 
 use rune::{El, Tx};
 use rune_headless::node_graph::{
-    ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, HeadlessNodeGraph,
-    NodeGraphChange, NodeGraphLook, NodeGraphState, NodeRenderCtx, PortRenderCtx, PortShape,
-    PortSpec, PortStyle,
+    ArrowKeys, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GridStyle,
+    HeadlessNodeGraph, NodeGraphChange, NodeGraphLook, NodeGraphState, NodeRenderCtx,
+    PortRenderCtx, PortShape, PortSpec, PortStyle,
 };
 
 use super::cards::{
@@ -237,9 +237,42 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Controls whether keyboard focus moving onto an off-screen node pans the camera by the
+    /// minimum delta needed to reveal it without changing zoom (default `true`).
+    pub fn follow_focus(mut self, follow: bool) -> Self {
+        self.inner = self.inner.follow_focus(follow);
+        self
+    }
+
+    /// Configures whether plain arrow keys nudge selected nodes ([`ArrowKeys::Nudge`], default)
+    /// or move keyboard focus spatially to the nearest node in that direction
+    /// ([`ArrowKeys::Focus`], with `Alt`/`Option` + arrow keys nudging).
+    pub fn arrow_keys(mut self, policy: ArrowKeys) -> Self {
+        self.inner = self.inner.arrow_keys(policy);
+        self
+    }
+
+    /// Opts selectable edges into keyboard focus stops (`role("button")`) at their midpoints so
+    /// connections can be reached, selected (`Enter`/`Space`), and deleted (`Delete`/`Backspace`)
+    /// without a pointer (default `false`).
+    pub fn focusable_edges(mut self, focusable: bool) -> Self {
+        self.inner = self.inner.focusable_edges(focusable);
+        self
+    }
+
+    /// Registers an activation callback fired when pressing `Enter` on a focused node or
+    /// double-clicking a node body (without dragging, and never on ports or edge labels).
+    pub fn on_node_activate(
+        mut self,
+        f: impl Fn(&mut S, GraphNodeId, &mut Tx) + 'static,
+    ) -> Self {
+        self.inner = self.inner.on_node_activate(f);
+        self
+    }
+
     /// Registers a press handler on midpoint edge label pills, making each label pill a focusable
     /// `role("button")` control activatable by click or `Enter`/`Space`. When unset, edge labels
-    /// remain display-only and `a11y_hidden`.
+    /// remain display-only and `a11y_hidden` unless [`Self::focusable_edges`] is enabled.
     pub fn on_edge_label_press(
         mut self,
         f: impl Fn(&mut S, GraphEdgeId, &mut Tx) + 'static,
