@@ -432,23 +432,42 @@ fn vendored_winit_macos_constraints_hidden_fullscreen_and_headless_guards_match_
         );
     }
 
-    // #7284: hidden set_fullscreen defers into pending_fullscreen and flushes in cancel_pending_hide.
+    // #7284: hidden set_fullscreen defers into pending_fullscreen, clears on set_visible(false)
+    // so a subsequent reveal does not enter fullscreen, flushes on reveal in cancel_pending_hide,
+    // and preserves deferred set_maximized(true) across windowWillEnterFullScreen:.
     for needle in [
         "pending_fullscreen: RefCell<Option<Fullscreen>>,",
+        "deferred_maximized: Cell<Option<bool>>,",
         "self.ivars().pending_fullscreen.replace(None);",
         "delegate.set_fullscreen_inner(attrs.fullscreen.map(Into::into), attrs.visible);",
         "if let Some(fullscreen) = self.ivars().pending_fullscreen.take() {",
         "self.set_fullscreen_inner(Some(fullscreen), true);",
         ".or_else(|| self.ivars().pending_fullscreen.borrow().clone())",
         "fn set_fullscreen_inner(&self, fullscreen: Option<Fullscreen>, allow_while_hidden: bool)",
+        "fn fullscreen_entry_maximized(",
+        "fn fullscreen_entry_maximized_preserves_deferred_request_over_native_zoom()",
     ] {
         assert!(
             delegate.contains(needle),
             "macOS window_delegate.rs must contain `{needle}` for #7284",
         );
     }
+    // Hidden set_fullscreen(Some) -> set_visible(false) -> reveal must clear pending_fullscreen.
+    let set_visible_false_block = delegate
+        .split("pub fn set_visible(&self, visible: bool)")
+        .nth(1)
+        .and_then(|s| s.split("false => {").nth(1))
+        .and_then(|s| s.split("pub fn is_visible").next())
+        .expect("locate set_visible(false) arm in window_delegate.rs");
+    assert!(
+        set_visible_false_block.contains("self.ivars().initial_fullscreen.set(false);")
+            && set_visible_false_block.contains("self.ivars().pending_fullscreen.replace(None);")
+            && set_visible_false_block.contains("self.ivars().deferred_maximized.set(None);"),
+        "set_visible(false) must clear initial_fullscreen, pending_fullscreen, and deferred_maximized so a later reveal does not enter fullscreen",
+    );
 
-    // #7280: headless / disconnected screen guards without panicking.
+    // #7280: headless / disconnected screen guards without panicking, resolving screen before
+    // self.is_zoomed() mutates borderless style masks in set_maximized.
     for needle in [
         "let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm))",
         "let Some(new_screen) = monitor.ns_screen(mtm) else {",
@@ -459,6 +478,21 @@ fn vendored_winit_macos_constraints_hidden_fullscreen_and_headless_guards_match_
             "macOS window_delegate.rs must contain `{needle}` for #7280",
         );
     }
+    let set_maximized_body = delegate
+        .split("pub fn set_maximized(&self, maximized: bool)")
+        .nth(1)
+        .and_then(|s| s.split("pub(crate) fn fullscreen(&self)").next())
+        .expect("locate set_maximized body in window_delegate.rs");
+    let screen_lookup_pos = set_maximized_body
+        .find("self.window().screen().or_else(|| NSScreen::mainScreen(mtm))")
+        .expect("set_maximized must resolve screen");
+    let is_zoomed_pos = set_maximized_body
+        .find("let is_zoomed = self.is_zoomed();")
+        .expect("set_maximized must call self.is_zoomed()");
+    assert!(
+        screen_lookup_pos < is_zoomed_pos,
+        "set_maximized must resolve non-resizable screen before calling self.is_zoomed()",
+    );
     assert!(
         !delegate.contains(".expect(\"no screen found\")")
             && !delegate.contains(".expect(\"expected screen to be available\")"),
@@ -551,6 +585,9 @@ fn vendored_winit_x11_dpi_hints_and_windows_focus_maximize_dpi_match_patch() {
     }
     for needle in [
         "let still_maximized: bool;",
+        "should_refit_maximized_on_dpi_change(",
+        "WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN",
+        "fn maximized_dpi_refit_excludes_fullscreen_windows()",
         "MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST)",
         "util::maximized_frame_overhang(new_dpi_x)",
         "util::maximized_outer_rect(monitor_info.rcWork, fx, fy)",

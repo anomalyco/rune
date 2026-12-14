@@ -107,6 +107,9 @@ pub(crate) struct State {
     decorations: Cell<bool>,
     resizable: Cell<bool>,
     maximized: Cell<bool>,
+    /// Explicit `set_maximized` request deferred while fullscreen is active or pending,
+    /// preserved across `windowWillEnterFullScreen:` so exiting fullscreen restores it.
+    deferred_maximized: Cell<Option<bool>>,
 
     /// Presentation options saved before entering `set_simple_fullscreen`, and
     /// restored upon exiting it. Also used when transitioning from Borderless to
@@ -163,6 +166,7 @@ define_class!(
         fn window_will_close(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillClose:");
             self.ivars().pending_fullscreen.replace(None);
+            self.ivars().deferred_maximized.set(None);
             self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
@@ -245,7 +249,11 @@ define_class!(
         fn window_will_enter_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillEnterFullScreen:");
 
-            self.ivars().maximized.set(self.is_zoomed());
+            let maximized = fullscreen_entry_maximized(
+                self.ivars().deferred_maximized.take(),
+                || self.is_zoomed(),
+            );
+            self.ivars().maximized.set(maximized);
             let mut fullscreen = self.ivars().fullscreen.borrow_mut();
             match &*fullscreen {
                 // Exclusive mode sets the state in `set_fullscreen` as the user
@@ -780,6 +788,7 @@ impl WindowDelegate {
             decorations: Cell::new(attrs.decorations),
             resizable: Cell::new(attrs.resizable),
             maximized: Cell::new(attrs.maximized),
+            deferred_maximized: Cell::new(None),
             save_presentation_opts: Cell::new(None),
             initial_fullscreen: Cell::new(attrs.fullscreen.is_some()),
             fullscreen: RefCell::new(None),
@@ -1013,6 +1022,8 @@ impl WindowDelegate {
             },
             false => {
                 self.ivars().initial_fullscreen.set(false);
+                self.ivars().pending_fullscreen.replace(None);
+                self.ivars().deferred_maximized.set(None);
                 self.ivars().target_fullscreen.replace(None);
                 let style_mask_fullscreen =
                     self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
@@ -1384,6 +1395,7 @@ impl WindowDelegate {
     /// `toggleFullScreen:`
     pub(crate) fn restore_state_from_fullscreen(&self) {
         self.ivars().fullscreen.replace(None);
+        self.ivars().deferred_maximized.set(None);
 
         let maximized = self.ivars().maximized.get();
         let mask = self.saved_style();
@@ -1414,26 +1426,35 @@ impl WindowDelegate {
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
         let mtm = MainThreadMarker::from(self);
-        let is_zoomed = self.is_zoomed();
-        if is_zoomed == maximized {
-            return;
-        };
-
         let deferred = self.ivars().fullscreen.borrow().is_some()
             || self.ivars().pending_fullscreen.borrow().is_some();
-        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
-        let non_resizable_target = if !deferred && !resizable {
-            if maximized {
-                let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm))
-                else {
-                    return;
-                };
-                Some(screen.visibleFrame())
-            } else {
-                Some(self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME))
+        if deferred {
+            if maximized
+                && self.ivars().fullscreen.borrow().is_none()
+                && !self.window().isZoomed()
+            {
+                self.ivars().standard_frame.set(Some(self.window().frame()));
             }
+            self.ivars().maximized.set(maximized);
+            self.ivars().deferred_maximized.set(Some(maximized));
+            // Handle it in window_did_exit_fullscreen
+            return;
+        }
+
+        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
+        let non_resizable_maximize_rect = if !resizable && maximized {
+            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+                return;
+            };
+            Some(screen.visibleFrame())
         } else {
             None
+        };
+
+        let is_zoomed = self.is_zoomed();
+        if is_zoomed == maximized {
+            self.ivars().deferred_maximized.set(None);
+            return;
         };
 
         // Save the standard frame sized if it is not zoomed
@@ -1442,17 +1463,16 @@ impl WindowDelegate {
         }
 
         self.ivars().maximized.set(maximized);
-
-        if deferred {
-            // Handle it in window_did_exit_fullscreen
-            return;
-        }
+        self.ivars().deferred_maximized.set(None);
 
         if resizable {
             // Just use the native zoom if resizable
             self.window().zoom(None);
-        } else if let Some(new_rect) = non_resizable_target {
+        } else {
             // if it's not resizable, we set the frame directly
+            let new_rect = non_resizable_maximize_rect.unwrap_or_else(|| {
+                self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
+            });
             self.window().setFrame_display(new_rect, false);
         }
     }
@@ -2067,6 +2087,13 @@ impl WindowExtMacOS for WindowDelegate {
 const DEFAULT_STANDARD_FRAME: NSRect =
     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
 
+fn fullscreen_entry_maximized(
+    deferred_maximized: Option<bool>,
+    is_zoomed: impl FnOnce() -> bool,
+) -> bool {
+    deferred_maximized.unwrap_or_else(is_zoomed)
+}
+
 fn clamped_frame_preserving_top_left(
     frame: NSRect,
     content_size: NSSize,
@@ -2163,5 +2190,17 @@ mod geometry_tests {
         assert_eq!(shrunk.origin.y + shrunk.size.height, 828.0);
         assert_eq!(shrunk.origin.y, 320.0);
         assert_eq!(shrunk.size, NSSize::new(640.0, 508.0));
+    }
+
+    #[test]
+    fn fullscreen_entry_maximized_preserves_deferred_request_over_native_zoom() {
+        assert!(fullscreen_entry_maximized(Some(true), || {
+            panic!("deferred maximize must not query native is_zoomed")
+        }));
+        assert!(!fullscreen_entry_maximized(Some(false), || {
+            panic!("deferred unmaximize must not query native is_zoomed")
+        }));
+        assert!(fullscreen_entry_maximized(None, || true));
+        assert!(!fullscreen_entry_maximized(None, || false));
     }
 }

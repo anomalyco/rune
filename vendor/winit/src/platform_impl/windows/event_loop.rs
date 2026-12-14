@@ -2367,10 +2367,9 @@ unsafe fn public_window_callback_inner(
 
             {
                 let window_state = userdata.window_state_lock();
-                dragging_window =
-                    window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
-                let is_maximized = window_state.window_flags().contains(WindowFlags::MAXIMIZED)
-                    || unsafe { IsZoomed(window) } != 0;
+                let flags = window_state.window_flags();
+                dragging_window = flags.contains(WindowFlags::MARKER_IN_SIZE_MOVE);
+                let in_fullscreen = window_state.fullscreen.is_some();
                 // Unset maximized if we're changing the window's size.
                 if new_physical_inner_size != old_physical_inner_size {
                     WindowState::set_window_flags(window_state, window, |f| {
@@ -2378,7 +2377,12 @@ unsafe fn public_window_callback_inner(
                     });
                     still_maximized = false;
                 } else {
-                    still_maximized = is_maximized;
+                    still_maximized = should_refit_maximized_on_dpi_change(
+                        flags,
+                        in_fullscreen,
+                        unsafe { IsZoomed(window) } != 0,
+                        false,
+                    );
                 }
             }
 
@@ -2969,4 +2973,46 @@ mod mouse_dblclk_tests {
             ]
         );
     }
+
+    #[test]
+    fn maximized_dpi_refit_excludes_fullscreen_windows() {
+        let maximized = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
+        assert!(should_refit_maximized_on_dpi_change(maximized, false, true, false));
+        assert!(should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, true, false));
+        assert!(!should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, false, false));
+        assert!(!should_refit_maximized_on_dpi_change(maximized, false, true, true));
+
+        // A maximized window in borderless or exclusive fullscreen retains MAXIMIZED and must not
+        // be resized to rcWork on WM_DPICHANGED.
+        assert!(!should_refit_maximized_on_dpi_change(
+            maximized | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_refit_maximized_on_dpi_change(
+            maximized | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_refit_maximized_on_dpi_change(maximized, true, true, false));
+    }
+}
+
+fn should_refit_maximized_on_dpi_change(
+    window_flags: WindowFlags,
+    in_fullscreen: bool,
+    is_zoomed: bool,
+    size_changed: bool,
+) -> bool {
+    if size_changed || in_fullscreen {
+        return false;
+    }
+    if window_flags.intersects(
+        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+    ) {
+        return false;
+    }
+    window_flags.contains(WindowFlags::MAXIMIZED) || is_zoomed
 }
