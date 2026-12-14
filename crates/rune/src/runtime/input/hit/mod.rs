@@ -87,13 +87,17 @@ impl HitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn clear_frame_hits(&mut self) {
+    pub(in crate::runtime) fn clear_frame_hits(&mut self, retry: bool) {
         let prev_seq = self.grid_seq;
-        self.prev_hits_seq = prev_seq;
+        if !retry {
+            self.prev_hits_seq = prev_seq;
+        }
         self.hits.clear();
         self.wheel_hits.clear();
         self.invalidate_grids();
-        self.packed_hits.get_mut().begin_frame(prev_seq, self.grid_seq);
+        self.packed_hits
+            .get_mut()
+            .begin_frame(prev_seq, self.grid_seq, retry);
     }
 
     /// Appends baked `24 B` [`packed::HitEntry`] records for `hits[hits_before..hits_after]`
@@ -195,12 +199,31 @@ impl HitState {
         }
     }
 
-    /// Cancels live `packed_hits` recording when a non-base slice appends to `hits` directly.
+    /// Cancels live `packed_hits` recording when a non-base slice appends to `hits` directly
+    /// or mutates hit geometry out of band.
     #[inline]
     pub(in crate::runtime) fn abort_packed_recording(&mut self) {
         let packed = self.packed_hits.get_mut();
         packed.recording = false;
         packed.recording_pending = false;
+    }
+
+    /// Mirrors recomputed `hits[start..]` rects into live-recorded `packed_hits.entries[start..]`
+    /// after fractional-scroll `recompute_shifted_hit_y` so packed and base rects never diverge.
+    #[inline]
+    pub(in crate::runtime) fn sync_recorded_packed_hit_rects_from(&mut self, start: usize) {
+        let packed = self.packed_hits.get_mut();
+        if !packed.recording {
+            return;
+        }
+        if packed.entries.len() != self.hits.len() || start > packed.entries.len() {
+            packed.recording = false;
+            packed.recording_pending = false;
+            return;
+        }
+        for (entry, &(_, rect)) in packed.entries[start..].iter_mut().zip(&self.hits[start..]) {
+            entry.rect = rect;
+        }
     }
 
     /// True when the cached [`packed::PickGrid`] already proved no node in `nodes_gen` carries
@@ -354,6 +377,47 @@ impl HitState {
     pub(in crate::runtime) fn clear_drop_hits(&mut self) {
         self.drop_hits.clear();
         self.invalidate_grids();
+    }
+
+    /// Synchronizes `packed_hits.recorded_seq` with `self.grid_seq` after clearing sibling hit
+    /// tables (`help_hits`, `drop_hits`) at frame start, strictly while live recording is pending
+    /// on an empty `hits` list.
+    #[inline]
+    pub(in crate::runtime) fn sync_pending_packed_seq(&mut self) {
+        let packed = self.packed_hits.get_mut();
+        if packed.recording_pending && self.hits.is_empty() {
+            packed.recorded_seq = self.grid_seq;
+        }
+    }
+
+    /// Finalizes live-recorded `packed_hits` at the end of a paint frame, validating that
+    /// `recorded_seq` still matches `self.grid_seq` (no out-of-band hit mutation occurred) and
+    /// that `entries.len() == hits.len()`.
+    #[inline]
+    pub(in crate::runtime) fn finish_frame_packed_hits(&mut self, nodes_gen: u64, commit_gen: u64) {
+        let packed = self.packed_hits.get_mut();
+        if packed.recording
+            && packed.recorded_seq == self.grid_seq
+            && packed.recorded_nodes_gen == nodes_gen
+            && packed.recorded_commit_gen == commit_gen
+            && packed.entries.len() == self.hits.len()
+        {
+            // Live recording completed in lockstep with `self.hits`; leave `recording = true` so
+            // `rebuild_packed_hits` promotes it in O(1) on first query and `begin_frame` can
+            // snapshot it into `prev_entries` even if the frame received no pointer queries.
+        } else if packed.recording_pending
+            && packed.recorded_seq == self.grid_seq
+            && self.hits.is_empty()
+        {
+            packed.entries.clear();
+            packed.recording = true;
+            packed.recording_pending = false;
+            packed.recorded_nodes_gen = nodes_gen;
+            packed.recorded_commit_gen = commit_gen;
+        } else {
+            packed.recording = false;
+            packed.recording_pending = false;
+        }
     }
 
     #[inline]

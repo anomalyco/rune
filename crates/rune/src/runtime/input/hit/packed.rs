@@ -70,26 +70,32 @@ pub(super) struct PackedHits {
 
 impl PackedHits {
     #[inline]
-    pub(super) fn begin_frame(&mut self, prev_seq: u64, cur_seq: u64) {
-        // Snapshot the previous frame's complete packed entries into `prev_entries` so `PaintKeep`
-        // copies (including scroll shifts) can splice/translate `HitEntry` slices in place without
-        // falling back to a full `NodeIndex` rebuild. When `self.recording` finished a frame with
-        // no point queries, promote its recorded entries; when `self.stamp` matched `prev_seq`,
-        // swap those entries into `prev_entries` (while still allowing `carry_unchanged` below to
-        // restore them in O(1) on unchanged frames).
-        if self.recording && self.recorded_seq == prev_seq {
-            let meta = (self.recorded_nodes_gen, self.recorded_commit_gen, 0usize, self.entries.len());
-            std::mem::swap(&mut self.entries, &mut self.prev_entries);
-            self.prev_meta = Some(meta);
-        } else if let Some(s) = self.stamp
-            && s.seq == prev_seq
-            && self.entries.len() == s.len
-        {
-            let meta = (s.nodes_gen, s.commit_gen, s.turn_len, s.len);
-            std::mem::swap(&mut self.entries, &mut self.prev_entries);
-            self.prev_meta = Some(meta);
-        } else {
-            self.prev_meta = None;
+    pub(super) fn begin_frame(&mut self, prev_seq: u64, cur_seq: u64, retry: bool) {
+        // On a normal (non-retry) paint frame, snapshot the previous frame's complete packed
+        // entries into `prev_entries` so `PaintKeep` copies (including scroll shifts) can
+        // splice/translate `HitEntry` slices in place without falling back to a full `NodeIndex`
+        // rebuild. On a same-frame retry pass (`retry == true`), `keep_swap()` did not run so
+        // `PaintKeep::hits` still holds the prior frame's hits; preserve `prev_entries`/`prev_meta`.
+        if !retry {
+            if self.recording && self.recorded_seq == prev_seq {
+                let meta = (
+                    self.recorded_nodes_gen,
+                    self.recorded_commit_gen,
+                    0usize,
+                    self.entries.len(),
+                );
+                std::mem::swap(&mut self.entries, &mut self.prev_entries);
+                self.prev_meta = Some(meta);
+            } else if let Some(s) = self.stamp
+                && s.seq == prev_seq
+                && self.entries.len() == s.len
+            {
+                let meta = (s.nodes_gen, s.commit_gen, s.turn_len, s.len);
+                std::mem::swap(&mut self.entries, &mut self.prev_entries);
+                self.prev_meta = Some(meta);
+            } else {
+                self.prev_meta = None;
+            }
         }
         self.recording = false;
         self.recording_pending = true;
@@ -503,11 +509,6 @@ impl RuntimeCore {
                 }
             }
         }
-        let seen = self.paint.seen();
-        let can_skip_unseen = seen.len() == n
-            && !stamp.has_hover_scale
-            && !stamp.has_group_scale
-            && stamp.turn_len == 0;
         pg.entries.clear();
         pg.entries.reserve(count.min(256));
         for k in 0..count {
@@ -515,14 +516,6 @@ impl RuntimeCore {
             let Some(h) = self.paint.inh_scratch.get(i) else {
                 continue;
             };
-            // Skip offscreen / clipped-out nodes whose drawn box was culled during paint:
-            // `paint.seen()[i]` already incorporates `expand_text_line_layout_x` and a >= 2 px margin
-            // against both the ancestor clip and the viewport, so when no live hover/group scale
-            // or turned layer is active, any non-anchor-hidden unseen node cannot overlap
-            // `(0..vw, 0..vh)`.
-            if can_skip_unseen && !seen[i] && !h.in_cache() && !h.anchor_hidden() {
-                continue;
-            }
             let Some((rect, exact)) = self.node_conservative_screen_rect(i) else {
                 continue;
             };

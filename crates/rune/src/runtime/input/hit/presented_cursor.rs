@@ -120,10 +120,13 @@ impl LayerTargetGrid {
     }
 
     #[inline]
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(self.grid.retained_bytes())
+    fn heap_bytes(&self) -> usize {
+        self.grid.retained_bytes()
     }
 }
+
+/// Soft cap before sweeping retired [`LayerContentKey`] grid entries out of `layer_grids`.
+const LAYER_GRID_SWEEP_CAP: usize = 32;
 
 /// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
 /// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes,
@@ -136,6 +139,7 @@ pub(super) struct PresentedRunCache {
     pub(super) total_targets: usize,
     index_map: FxHashMap<RetainedLayerId, usize>,
     layer_grids: FxHashMap<LayerContentKey, Option<LayerTargetGrid>>,
+    layer_grids_gen: u64,
     #[cfg(test)]
     pub(super) rebuilds: usize,
     #[cfg(test)]
@@ -145,10 +149,12 @@ pub(super) struct PresentedRunCache {
 impl PresentedRunCache {
     #[inline]
     pub(super) fn retained_bytes(&self) -> usize {
-        let layer_grid_bytes: usize = self
+        // Only count heap buffers owned by each `LayerTargetGrid` (`SpatialGrid` Vecs); inline
+        // `LayerTargetGrid` storage is already accounted for in `self.layer_grids.capacity()`.
+        let layer_grid_heap: usize = self
             .layer_grids
             .values()
-            .filter_map(|g| g.as_ref().map(LayerTargetGrid::retained_bytes))
+            .filter_map(|g| g.as_ref().map(LayerTargetGrid::heap_bytes))
             .sum();
         self.runs.capacity().saturating_mul(size_of::<HitRun>())
             .saturating_add(self.prefix_targets.capacity().saturating_mul(size_of::<usize>()))
@@ -158,19 +164,16 @@ impl PresentedRunCache {
                     .capacity()
                     .saturating_mul(size_of::<(LayerContentKey, Option<LayerTargetGrid>)>() + 1),
             )
-            .saturating_add(layer_grid_bytes)
+            .saturating_add(layer_grid_heap)
     }
 
     fn ensure_layer_grids(&mut self, bridge: &PresentBridge) {
-        // Evict stale entries whose LayerContentKey is no longer in `bridge.contents`.
-        if !self.layer_grids.is_empty() {
-            self.layer_grids
-                .retain(|&key, _| bridge.contents.iter().any(|c| c.key == key));
-        }
+        let mut live_eligible = 0usize;
         for content in &bridge.contents {
             if content.targets.len() < GRID_THRESHOLD {
                 continue;
             }
+            live_eligible += 1;
             let fresh = self
                 .layer_grids
                 .get(&content.key)
@@ -182,6 +185,25 @@ impl PresentedRunCache {
                     self.layer_grid_rebuilds += 1;
                 }
                 self.layer_grids.insert(content.key, built);
+            }
+        }
+        // Evict retired `LayerContentKey` entries in O(L) only when stale keys exist and either
+        // `layer_grids` grew past `LAYER_GRID_SWEEP_CAP` or `bridge.scene_gen()` advanced.
+        let scene_gen = bridge.scene_gen().0;
+        let scene_advanced = self.layer_grids_gen != scene_gen;
+        self.layer_grids_gen = scene_gen;
+        if self.layer_grids.len() > live_eligible
+            && (self.layer_grids.len() > LAYER_GRID_SWEEP_CAP || scene_advanced)
+        {
+            if live_eligible == 0 {
+                self.layer_grids.clear();
+            } else if bridge.contents.len() <= 16 {
+                self.layer_grids
+                    .retain(|&key, _| bridge.contents.iter().any(|c| c.key == key));
+            } else {
+                let live_keys: rustc_hash::FxHashSet<LayerContentKey> =
+                    bridge.contents.iter().map(|c| c.key).collect();
+                self.layer_grids.retain(|key, _| live_keys.contains(key));
             }
         }
     }
