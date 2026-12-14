@@ -31,6 +31,7 @@ pub(crate) enum DocKind {
 pub(crate) struct TextDoc {
     kind: DocKind,
     single_line: bool,
+    return_inserts_newline: bool,
     /// Visible shadow text (always empty for `SecureField`; holds only active marked text for
     /// `AppEditor`).
     text: String,
@@ -62,6 +63,7 @@ impl TextDoc {
     pub(crate) fn new(
         kind: DocKind,
         single_line: bool,
+        return_inserts_newline: bool,
         ime_text: Option<&ImeText>,
         preedit: Option<(&str, Option<(usize, usize)>)>,
         secure_nonempty: bool,
@@ -69,13 +71,20 @@ impl TextDoc {
         let mut doc = Self {
             kind,
             single_line,
+            return_inserts_newline,
             text: String::new(),
             base_start: 0,
             selection: 0..0,
             marked: None,
             secure_nonempty: false,
         };
-        let _ = doc.reconcile(single_line, ime_text, preedit, secure_nonempty);
+        let _ = doc.reconcile(
+            single_line,
+            return_inserts_newline,
+            ime_text,
+            preedit,
+            secure_nonempty,
+        );
         doc
     }
 
@@ -239,13 +248,10 @@ impl TextDoc {
 
         if self.kind == DocKind::SecureField {
             if text == "\n" || text == "\r" {
-                if self.single_line {
-                    return vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))];
+                if !self.single_line {
+                    self.secure_nonempty = true;
                 }
-                self.secure_nonempty = true;
-                return vec![KeyboardEdit::Key(KeyEvent::from(Key::Text(
-                    "\n".to_owned(),
-                )))];
+                return vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))];
             }
             self.secure_nonempty = true;
             return vec![KeyboardEdit::Key(KeyEvent::from(Key::Text(
@@ -270,15 +276,13 @@ impl TextDoc {
         }
 
         if text == "\n" || text == "\r" {
-            if self.single_line || self.kind == DocKind::AppEditor {
-                return vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))];
+            if self.kind == DocKind::PlainField && !self.single_line && self.return_inserts_newline
+            {
+                let a = self.selection.start;
+                self.text.replace_range(self.selection.clone(), "\n");
+                self.selection = (a + 1)..(a + 1);
             }
-            let a = self.selection.start;
-            self.text.replace_range(self.selection.clone(), "\n");
-            self.selection = (a + 1)..(a + 1);
-            return vec![KeyboardEdit::Key(KeyEvent::from(Key::Text(
-                "\n".to_owned(),
-            )))];
+            return vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))];
         }
 
         if text == "\t" {
@@ -614,11 +618,13 @@ impl TextDoc {
     pub(crate) fn reconcile(
         &mut self,
         single_line: bool,
+        return_inserts_newline: bool,
         ime_text: Option<&ImeText>,
         preedit: Option<(&str, Option<(usize, usize)>)>,
         secure_nonempty: bool,
     ) -> bool {
         self.single_line = single_line;
+        self.return_inserts_newline = return_inserts_newline;
         match self.kind {
             DocKind::SecureField => {
                 self.text.clear();

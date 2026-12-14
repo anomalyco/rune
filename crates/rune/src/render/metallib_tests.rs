@@ -21,7 +21,7 @@ fn dump_uber_msl() {
     println!("---BEGIN_OPTIONS_FNV64---\n{options_hash:016x}\n---END_OPTIONS_FNV64---");
     println!("---BEGIN_VS_MSL---\n{vs_msl}---END_VS_MSL---");
     println!("---BEGIN_FS_MSL---\n{fs_msl}---END_FS_MSL---");
-    #[cfg(feature = "metal-backend")]
+    #[cfg(all(feature = "metal-backend", feature = "metal-wgsl-compiler"))]
     {
         let native = native_uber_msl(&wgsl);
         println!("---BEGIN_NATIVE_MSL_BLAKE3---\n{}\n---END_NATIVE_MSL_BLAKE3---", native_uber_msl_hash(&native).to_hex());
@@ -37,7 +37,7 @@ fn dump_uber_msl() {
     println!("---BEGIN_WINDFOIL_ABI_FNV64---\n{:016x}\n---END_WINDFOIL_ABI_FNV64---", super::super::variant::windfoil_abi_hash());
     println!("---BEGIN_WINDFOIL_VS_MSL---\n{vs_msl}---END_WINDFOIL_VS_MSL---");
     println!("---BEGIN_WINDFOIL_FS_MSL---\n{fs_msl}---END_WINDFOIL_FS_MSL---");
-    #[cfg(feature = "metal-backend")]
+    #[cfg(all(feature = "metal-backend", feature = "metal-wgsl-compiler"))]
     {
         let native = crate::gpu::metal::render_msl(&windfoil, &entries, NATIVE_MSL_VERSION);
         println!("---BEGIN_WINDFOIL_NATIVE_VS_MSL---\n{}---END_WINDFOIL_NATIVE_VS_MSL---", native[0]);
@@ -100,6 +100,7 @@ pub const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
             "crates/rune-render/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
+        #[cfg(feature = "metal-wgsl-compiler")]
         assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
     }

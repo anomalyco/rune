@@ -1,0 +1,1 @@
+- Added rigid horizontal layout-translation `PaintKeep` reuse (`RUNE-2`) so sliding panels and fixed-width content subtrees reuse cached paint output across horizontal layout springs and discrete splitter drags with bit-exact parity.

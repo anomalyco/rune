@@ -549,8 +549,7 @@ pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate
         push_checked(end);
         return out;
     }
-    use unicode_segmentation::UnicodeSegmentation;
-    let iter = slice.grapheme_indices(true).map(|(i, _)| start + i).chain([end]);
+    let iter = rune_text::segmenter::grapheme_indices(slice).map(|(i, _)| start + i).chain([end]);
     let mut out = Vec::with_capacity(slice.len() / 2 + 1);
     if pills.is_empty() {
         out.extend(iter);

@@ -6,9 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let prev = s[..i].grapheme_indices(true).next_back();
-    prev.map_or(0, |(j, _)| j)
+    rune_text::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -29,8 +27,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    s[i..].graphemes(true).next().map_or(i, |g| i + g.len())
+    rune_text::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every

@@ -10,7 +10,6 @@ parley = { workspace = true, features = ["std"] }
 rune-core = { workspace = true }
 rune-text = { workspace = true }
 serde_json = { workspace = true }
-unicode-segmentation = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

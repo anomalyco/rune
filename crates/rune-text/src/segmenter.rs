@@ -3,6 +3,7 @@
 //! Linux (unless `segmenter-dictionaries` is enabled), `Intl.Segmenter` on web, and ICU4X's
 //! compiled dictionaries on Android and other native targets.
 
+mod grapheme;
 #[cfg(all(target_vendor = "apple", not(feature = "segmenter-dictionaries")))]
 mod macos;
 #[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
@@ -11,6 +12,13 @@ mod unix;
 mod web;
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
 mod win32;
+
+#[doc(hidden)]
+pub use grapheme::{
+    GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary, floor_grapheme_boundary,
+    grapheme_indices, graphemes, next_grapheme_boundary, prev_grapheme_boundary,
+    split_word_bound_indices,
+};
 
 /// Installs the platform dictionary word segmenter into Parley.
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
@@ -743,6 +751,8 @@ pub(crate) mod win32_state {
     }
 }
 
+#[cfg(test)]
+mod grapheme_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

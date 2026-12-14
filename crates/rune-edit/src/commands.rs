@@ -301,9 +301,8 @@ impl TextEdit {
         {
             return pill.start..pill.end;
         }
-        use unicode_segmentation::UnicodeSegmentation;
         let mut prev: Option<Range<usize>> = None;
-        for (i, w) in self.text.split_word_bound_indices() {
+        for (i, w) in rune_text::segmenter::split_word_bound_indices(&self.text) {
             let r = i..i + w.len();
             if r.start <= at && at < r.end {
                 if w.trim().is_empty()

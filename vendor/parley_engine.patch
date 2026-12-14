@@ -11,10 +11,32 @@ index 68a28c1..c09da2b 100644
  libm = [
      "fontique/libm",
 diff --git a/src/analysis.rs b/src/analysis.rs
-index 7d871af..c9ea01a 100644
+index 7d871af..0b4ce5f 100644
 --- a/src/analysis.rs
 +++ b/src/analysis.rs
-@@ -150,13 +150,43 @@ impl AnalysisDataSources {
+@@ -15,9 +15,7 @@ use icu_normalizer::properties::{
+     CanonicalDecompositionBorrowed,
+ };
+ use icu_properties::props::{BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak, Script};
+-use icu_properties::{
+-    CodePointMapData, CodePointMapDataBorrowed, PropertyNamesShort, PropertyNamesShortBorrowed,
+-};
++use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
+ use icu_segmenter::options::{
+     LineBreakOptions, LineBreakStrictness, LineBreakWordOption, WordBreakInvariantOptions,
+ };
+@@ -139,24 +137,49 @@ impl AnalysisDataSources {
+         const { CanonicalDecomposition::new() }
+     }
+ 
+-    #[inline(always)]
+-    pub fn script_short_name(&self) -> PropertyNamesShortBorrowed<'static, Script> {
+-        PropertyNamesShort::new()
+-    }
+-
+     #[inline(always)]
+     fn brackets(&self) -> CodePointMapDataBorrowed<'_, BidiMirroringGlyph> {
+         const { CodePointMapData::new() }
      }
  }
  
@@ -60,7 +82,7 @@ index 7d871af..c9ea01a 100644
  #[inline(always)]
  fn line_segmenter_impl(opt: LineBreakOptions<'_>) -> LineSegmenterBorrowed<'static> {
      LineSegmenter::new_for_non_complex_scripts(opt)
-@@ -247,7 +277,7 @@ impl CharInfo {
+@@ -247,7 +270,7 @@ impl CharInfo {
      const EMOJI_MODIFIER_MASK: u16 = 1 << Self::EMOJI_MODIFIER_SHIFT;
      const EMOJI_MODIFIER_BASE_MASK: u16 = 1 << Self::EMOJI_MODIFIER_BASE_SHIFT;
  
@@ -69,7 +91,7 @@ index 7d871af..c9ea01a 100644
          script: Script,
          is_variation_selector: bool,
          is_region_indicator: bool,
-@@ -391,15 +421,45 @@ pub(crate) fn analyze_text(
+@@ -391,15 +414,45 @@ pub(crate) fn analyze_text(
      options: &AnalysisOptions<'_>,
      analysis: &mut Analysis,
  ) {
@@ -121,7 +143,7 @@ index 7d871af..c9ea01a 100644
          cursor: usize,
          text_len: usize,
      }
-@@ -422,8 +482,6 @@ pub(crate) fn analyze_text(
+@@ -422,8 +475,6 @@ pub(crate) fn analyze_text(
              if self.cursor >= self.text_len {
                  return None;
              }
@@ -130,7 +152,7 @@ index 7d871af..c9ea01a 100644
              while self
                  .line_break
                  .get(self.next)
-@@ -431,21 +489,17 @@ pub(crate) fn analyze_text(
+@@ -431,21 +482,17 @@ pub(crate) fn analyze_text(
              {
                  self.next += 1;
              }
@@ -152,7 +174,7 @@ index 7d871af..c9ea01a 100644
                  None => {
                      let segment = self.cursor..self.text_len;
                      self.cursor = self.text_len;
-@@ -495,52 +549,32 @@ pub(crate) fn analyze_text(
+@@ -495,52 +542,32 @@ pub(crate) fn analyze_text(
              if self.done {
                  return None;
              }
@@ -205,7 +227,7 @@ index 7d871af..c9ea01a 100644
      // Line boundaries (word break naming refers to the line boundary determination config).
      //
      // This breaks text into sequences with similar line boundary config (part of style
-@@ -551,15 +585,17 @@ pub(crate) fn analyze_text(
+@@ -551,15 +578,17 @@ pub(crate) fn analyze_text(
      let contiguous_substrings = LineBreakSegmentIter::new(text, segments, first_segment);
  
      let mut global_offset = 0;
@@ -226,7 +248,7 @@ index 7d871af..c9ea01a 100644
                  .segment_str(substring);
  
              let _first = lb_iter.next();
-@@ -580,8 +616,9 @@ pub(crate) fn analyze_text(
+@@ -580,8 +609,9 @@ pub(crate) fn analyze_text(
              break;
          }
  
@@ -238,7 +260,7 @@ index 7d871af..c9ea01a 100644
              .segment_str(substring);
  
          let mut substring_chars = substring.chars();
-@@ -613,8 +650,18 @@ pub(crate) fn analyze_text(
+@@ -613,8 +643,18 @@ pub(crate) fn analyze_text(
          }
      }
  
@@ -258,7 +280,7 @@ index 7d871af..c9ea01a 100644
      let mut gb_iter = data_sources
          .grapheme_segmenter()
          .segment_str(text)
-@@ -679,8 +726,11 @@ pub(crate) fn analyze_text(
+@@ -679,8 +719,11 @@ pub(crate) fn analyze_text(
          let properties = data_sources.properties(ch);
  
          // For characters requiring a dictionary for deciding word boundaries, apply
@@ -272,7 +294,7 @@ index 7d871af..c9ea01a 100644
              && is_grapheme_start
              && properties.needs_dictionary_word_break()
              && !has_word_dictionary(properties.script())
-@@ -767,48 +817,293 @@ pub(crate) fn analyze_text(
+@@ -767,48 +810,293 @@ pub(crate) fn analyze_text(
  
      analysis.info.reserve(text.len());
      for (is_soft_wrap_opportunity, is_word, is_grapheme_start, ch, properties) in boundary_iter {
@@ -565,7 +587,8 @@ index 7d871af..c9ea01a 100644
 +            matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
 +        }
 +    };
-+
+ 
+-    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
 +    out.push(CharInfo::new(
 +        script,
 +        is_variation_selector,
@@ -585,8 +608,7 @@ index 7d871af..c9ea01a 100644
 +
 +    bidi::needs_bidi_resolution(bidi_class)
 +}
- 
--    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
++
 +#[inline]
 +fn resolve_bidi_if_needed(
 +    analyzer: &mut Analyzer,
@@ -602,7 +624,7 @@ index 7d871af..c9ea01a 100644
          analyzer.bidi.resolve(
              text.chars().map(|ch| {
                  let bidi_class = data_sources.properties(ch).bidi_class();
-@@ -823,6 +1118,51 @@ pub(crate) fn analyze_text(
+@@ -823,6 +1111,51 @@ pub(crate) fn analyze_text(
      }
  }
  
@@ -654,7 +676,7 @@ index 7d871af..c9ea01a 100644
  /// All characters contribute to shaping except:
  /// - Control characters
  /// - Format characters, unless they use the "Inherited" script
-@@ -886,4 +1226,125 @@ mod test {
+@@ -886,4 +1219,125 @@ mod test {
          let breaks: Vec<_> = segmenter.segment_str("中文文本测试").collect();
          assert_eq!(breaks, &[0, 18]);
      }
@@ -818,7 +840,7 @@ index 25aa622..fd44780 100644
              } else {
                  break;
              }
-diff --git a/mod/src/dictionary.rs b/src/dictionary.rs
+diff --git a/src/dictionary.rs b/src/dictionary.rs
 new file mode 100644
 index 0000000..5032d35
 --- /dev/null
@@ -959,7 +981,7 @@ index 0000000..5032d35
 +    }
 +}
 diff --git a/src/itemize.rs b/src/itemize.rs
-index 1c51d6a..e67c94e 100644
+index 1c51d6a..4ea2e46 100644
 --- a/src/itemize.rs
 +++ b/src/itemize.rs
 @@ -3,13 +3,16 @@
@@ -1150,7 +1172,7 @@ index 1c51d6a..e67c94e 100644
                  char_range: start_char_offset..self.current_char_offset,
              },
              script: icu_script_to_parlance_script(self.current_script),
-@@ -232,6 +298,13 @@ impl Itemizer<'_> {
+@@ -232,20 +298,238 @@ impl Itemizer<'_> {
      }
  }
  
@@ -1163,6 +1185,273 @@ index 1c51d6a..e67c94e 100644
 +
  fn real_script(script: IcuScript) -> bool {
      script != IcuScript::Common && script != IcuScript::Unknown && script != IcuScript::Inherited
+ }
+ 
+-/// Convert an ICU script into a [`Script`].
++/// Convert an ICU script into a [`Script`] via a compact O(1) const ISO 15924 table without
++/// linking `icu_properties::PropertyNamesShort::<Script>`'s compiled data provider.
+ #[inline]
+-fn icu_script_to_parlance_script(script: IcuScript) -> Script {
+-    static SHORT_NAMES: icu_properties::PropertyNamesShortBorrowed<'static, IcuScript> =
+-        icu_properties::PropertyNamesShort::new();
+-
+-    SHORT_NAMES
+-        .get(script)
+-        .and_then(|name| Script::parse(name).ok())
+-        .unwrap_or(Script::UNKNOWN)
++const fn icu_script_to_parlance_script(script: IcuScript) -> Script {
++    let tag = match script {
++        IcuScript::Common => *b"Zyyy",
++        IcuScript::Inherited => *b"Zinh",
++        IcuScript::Arabic => *b"Arab",
++        IcuScript::Armenian => *b"Armn",
++        IcuScript::Bengali => *b"Beng",
++        IcuScript::Bopomofo => *b"Bopo",
++        IcuScript::Cherokee => *b"Cher",
++        IcuScript::Coptic => *b"Copt",
++        IcuScript::Cyrillic => *b"Cyrl",
++        IcuScript::Deseret => *b"Dsrt",
++        IcuScript::Devanagari => *b"Deva",
++        IcuScript::Ethiopic => *b"Ethi",
++        IcuScript::Georgian => *b"Geor",
++        IcuScript::Gothic => *b"Goth",
++        IcuScript::Greek => *b"Grek",
++        IcuScript::Gujarati => *b"Gujr",
++        IcuScript::Gurmukhi => *b"Guru",
++        IcuScript::Han => *b"Hani",
++        IcuScript::Hangul => *b"Hang",
++        IcuScript::Hebrew => *b"Hebr",
++        IcuScript::Hiragana => *b"Hira",
++        IcuScript::Kannada => *b"Knda",
++        IcuScript::Katakana => *b"Kana",
++        IcuScript::Khmer => *b"Khmr",
++        IcuScript::Lao => *b"Laoo",
++        IcuScript::Latin => *b"Latn",
++        IcuScript::Malayalam => *b"Mlym",
++        IcuScript::Mongolian => *b"Mong",
++        IcuScript::Myanmar => *b"Mymr",
++        IcuScript::Ogham => *b"Ogam",
++        IcuScript::OldItalic => *b"Ital",
++        IcuScript::Oriya => *b"Orya",
++        IcuScript::Runic => *b"Runr",
++        IcuScript::Sinhala => *b"Sinh",
++        IcuScript::Syriac => *b"Syrc",
++        IcuScript::Tamil => *b"Taml",
++        IcuScript::Telugu => *b"Telu",
++        IcuScript::Thaana => *b"Thaa",
++        IcuScript::Thai => *b"Thai",
++        IcuScript::Tibetan => *b"Tibt",
++        IcuScript::CanadianAboriginal => *b"Cans",
++        IcuScript::Yi => *b"Yiii",
++        IcuScript::Tagalog => *b"Tglg",
++        IcuScript::Hanunoo => *b"Hano",
++        IcuScript::Buhid => *b"Buhd",
++        IcuScript::Tagbanwa => *b"Tagb",
++        IcuScript::Braille => *b"Brai",
++        IcuScript::Cypriot => *b"Cprt",
++        IcuScript::Limbu => *b"Limb",
++        IcuScript::LinearB => *b"Linb",
++        IcuScript::Osmanya => *b"Osma",
++        IcuScript::Shavian => *b"Shaw",
++        IcuScript::TaiLe => *b"Tale",
++        IcuScript::Ugaritic => *b"Ugar",
++        IcuScript::KatakanaOrHiragana => *b"Hrkt",
++        IcuScript::Buginese => *b"Bugi",
++        IcuScript::Glagolitic => *b"Glag",
++        IcuScript::Kharoshthi => *b"Khar",
++        IcuScript::SylotiNagri => *b"Sylo",
++        IcuScript::NewTaiLue => *b"Talu",
++        IcuScript::Tifinagh => *b"Tfng",
++        IcuScript::OldPersian => *b"Xpeo",
++        IcuScript::Balinese => *b"Bali",
++        IcuScript::Batak => *b"Batk",
++        IcuScript::Blis => *b"Blis",
++        IcuScript::Brahmi => *b"Brah",
++        IcuScript::Cham => *b"Cham",
++        IcuScript::Cirth => *b"Cirt",
++        IcuScript::OldChurchSlavonicCyrillic => *b"Cyrs",
++        IcuScript::DemoticEgyptian => *b"Egyd",
++        IcuScript::HieraticEgyptian => *b"Egyh",
++        IcuScript::EgyptianHieroglyphs => *b"Egyp",
++        IcuScript::Khutsuri => *b"Geok",
++        IcuScript::SimplifiedHan => *b"Hans",
++        IcuScript::TraditionalHan => *b"Hant",
++        IcuScript::PahawhHmong => *b"Hmng",
++        IcuScript::OldHungarian => *b"Hung",
++        IcuScript::HarappanIndus => *b"Inds",
++        IcuScript::Javanese => *b"Java",
++        IcuScript::KayahLi => *b"Kali",
++        IcuScript::LatinFraktur => *b"Latf",
++        IcuScript::LatinGaelic => *b"Latg",
++        IcuScript::Lepcha => *b"Lepc",
++        IcuScript::LinearA => *b"Lina",
++        IcuScript::Mandaic => *b"Mand",
++        IcuScript::MayanHieroglyphs => *b"Maya",
++        IcuScript::MeroiticHieroglyphs => *b"Mero",
++        IcuScript::Nko => *b"Nkoo",
++        IcuScript::OldTurkic => *b"Orkh",
++        IcuScript::OldPermic => *b"Perm",
++        IcuScript::PhagsPa => *b"Phag",
++        IcuScript::Phoenician => *b"Phnx",
++        IcuScript::Miao => *b"Plrd",
++        IcuScript::Rongorongo => *b"Roro",
++        IcuScript::Sarati => *b"Sara",
++        IcuScript::EstrangeloSyriac => *b"Syre",
++        IcuScript::WesternSyriac => *b"Syrj",
++        IcuScript::EasternSyriac => *b"Syrn",
++        IcuScript::Tengwar => *b"Teng",
++        IcuScript::Vai => *b"Vaii",
++        IcuScript::VisibleSpeech => *b"Visp",
++        IcuScript::Cuneiform => *b"Xsux",
++        IcuScript::UnwrittenLanguages => *b"Zxxx",
++        IcuScript::Unknown => *b"Zzzz",
++        IcuScript::Carian => *b"Cari",
++        IcuScript::Japanese => *b"Jpan",
++        IcuScript::TaiTham => *b"Lana",
++        IcuScript::Lycian => *b"Lyci",
++        IcuScript::Lydian => *b"Lydi",
++        IcuScript::OlChiki => *b"Olck",
++        IcuScript::Rejang => *b"Rjng",
++        IcuScript::Saurashtra => *b"Saur",
++        IcuScript::SignWriting => *b"Sgnw",
++        IcuScript::Sundanese => *b"Sund",
++        IcuScript::Moon => *b"Moon",
++        IcuScript::MeeteiMayek => *b"Mtei",
++        IcuScript::ImperialAramaic => *b"Armi",
++        IcuScript::Avestan => *b"Avst",
++        IcuScript::Chakma => *b"Cakm",
++        IcuScript::Korean => *b"Kore",
++        IcuScript::Kaithi => *b"Kthi",
++        IcuScript::Manichaean => *b"Mani",
++        IcuScript::InscriptionalPahlavi => *b"Phli",
++        IcuScript::PsalterPahlavi => *b"Phlp",
++        IcuScript::BookPahlavi => *b"Phlv",
++        IcuScript::InscriptionalParthian => *b"Prti",
++        IcuScript::Samaritan => *b"Samr",
++        IcuScript::TaiViet => *b"Tavt",
++        IcuScript::MathematicalNotation => *b"Zmth",
++        IcuScript::Symbols => *b"Zsym",
++        IcuScript::Bamum => *b"Bamu",
++        IcuScript::Lisu => *b"Lisu",
++        IcuScript::NakhiGeba => *b"Nkgb",
++        IcuScript::OldSouthArabian => *b"Sarb",
++        IcuScript::BassaVah => *b"Bass",
++        IcuScript::Duployan => *b"Dupl",
++        IcuScript::Elbasan => *b"Elba",
++        IcuScript::Grantha => *b"Gran",
++        IcuScript::Kpelle => *b"Kpel",
++        IcuScript::Loma => *b"Loma",
++        IcuScript::MendeKikakui => *b"Mend",
++        IcuScript::MeroiticCursive => *b"Merc",
++        IcuScript::OldNorthArabian => *b"Narb",
++        IcuScript::Nabataean => *b"Nbat",
++        IcuScript::Palmyrene => *b"Palm",
++        IcuScript::Khudawadi => *b"Sind",
++        IcuScript::WarangCiti => *b"Wara",
++        IcuScript::Afaka => *b"Afak",
++        IcuScript::Jurchen => *b"Jurc",
++        IcuScript::Mro => *b"Mroo",
++        IcuScript::Nushu => *b"Nshu",
++        IcuScript::Sharada => *b"Shrd",
++        IcuScript::SoraSompeng => *b"Sora",
++        IcuScript::Takri => *b"Takr",
++        IcuScript::Tangut => *b"Tang",
++        IcuScript::Woleai => *b"Wole",
++        IcuScript::AnatolianHieroglyphs => *b"Hluw",
++        IcuScript::Khojki => *b"Khoj",
++        IcuScript::Tirhuta => *b"Tirh",
++        IcuScript::CaucasianAlbanian => *b"Aghb",
++        IcuScript::Mahajani => *b"Mahj",
++        IcuScript::Ahom => *b"Ahom",
++        IcuScript::Hatran => *b"Hatr",
++        IcuScript::Modi => *b"Modi",
++        IcuScript::Multani => *b"Mult",
++        IcuScript::PauCinHau => *b"Pauc",
++        IcuScript::Siddham => *b"Sidd",
++        IcuScript::Adlam => *b"Adlm",
++        IcuScript::Bhaiksuki => *b"Bhks",
++        IcuScript::Marchen => *b"Marc",
++        IcuScript::Newa => *b"Newa",
++        IcuScript::Osage => *b"Osge",
++        IcuScript::HanWithBopomofo => *b"Hanb",
++        IcuScript::Jamo => *b"Jamo",
++        IcuScript::SymbolsEmoji => *b"Zsye",
++        IcuScript::MasaramGondi => *b"Gonm",
++        IcuScript::Soyombo => *b"Soyo",
++        IcuScript::ZanabazarSquare => *b"Zanb",
++        IcuScript::Dogra => *b"Dogr",
++        IcuScript::GunjalaGondi => *b"Gong",
++        IcuScript::Makasar => *b"Maka",
++        IcuScript::Medefaidrin => *b"Medf",
++        IcuScript::HanifiRohingya => *b"Rohg",
++        IcuScript::Sogdian => *b"Sogd",
++        IcuScript::OldSogdian => *b"Sogo",
++        IcuScript::Elymaic => *b"Elym",
++        IcuScript::NyiakengPuachueHmong => *b"Hmnp",
++        IcuScript::Nandinagari => *b"Nand",
++        IcuScript::Wancho => *b"Wcho",
++        IcuScript::Chorasmian => *b"Chrs",
++        IcuScript::DivesAkuru => *b"Diak",
++        IcuScript::KhitanSmallScript => *b"Kits",
++        IcuScript::Yezidi => *b"Yezi",
++        IcuScript::CyproMinoan => *b"Cpmn",
++        IcuScript::OldUyghur => *b"Ougr",
++        IcuScript::Tangsa => *b"Tnsa",
++        IcuScript::Toto => *b"Toto",
++        IcuScript::Vithkuqi => *b"Vith",
++        IcuScript::Kawi => *b"Kawi",
++        IcuScript::NagMundari => *b"Nagm",
++        IcuScript::ArabicNastaliq => *b"Aran",
++        IcuScript::Garay => *b"Gara",
++        IcuScript::GurungKhema => *b"Gukh",
++        IcuScript::KiratRai => *b"Krai",
++        IcuScript::OlOnal => *b"Onao",
++        IcuScript::Sunuwar => *b"Sunu",
++        IcuScript::Todhri => *b"Todr",
++        IcuScript::TuluTigalari => *b"Tutg",
++        IcuScript::BeriaErfe => *b"Berf",
++        IcuScript::Sidetic => *b"Sidt",
++        IcuScript::TaiYo => *b"Tayo",
++        IcuScript::TolongSiki => *b"Tols",
++        IcuScript::TraditionalHanWithLatin => *b"Hntl",
++        _ => return Script::UNKNOWN,
++    };
++    Script::from_bytes(tag)
+ }
+ 
+ #[cfg(test)]
+@@ -328,4 +612,32 @@ mod tests {
+         assert_eq!(&text[items[1].range.byte_range.clone()], "αβγ");
+         assert_eq!(items[1].script, GREK);
+     }
++
++    #[test]
++    fn icu_script_table_maps_major_and_recent_scripts() {
++        use super::icu_script_to_parlance_script;
++        use icu_properties::props::Script as IcuScript;
++
++        let cases = [
++            (IcuScript::Latin, LATN),
++            (IcuScript::Greek, GREK),
++            (IcuScript::Arabic, ARAB),
++            (IcuScript::Common, Script::COMMON),
++            (IcuScript::Inherited, Script::INHERITED),
++            (IcuScript::Unknown, Script::UNKNOWN),
++            (IcuScript::Blis, Script::from_bytes(*b"Blis")),
++            (IcuScript::SymbolsEmoji, Script::from_bytes(*b"Zsye")),
++            (
++                IcuScript::TraditionalHanWithLatin,
++                Script::from_bytes(*b"Hntl"),
++            ),
++        ];
++        for (icu, expected) in cases {
++            assert_eq!(
++                icu_script_to_parlance_script(icu),
++                expected,
++                "ISO 15924 script tag mismatch for {icu:?}"
++            );
++        }
++    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
 index 647f360..c70c02a 100644
@@ -1297,7 +1586,7 @@ index 592576b..58d484e 100644
      /// Returns a reference to the entry with the given ID. If the entry is not
      /// found, it is created and returned using `make_data`.
      ///
-diff --git a/mod/src/platform.rs b/src/platform.rs
+diff --git a/src/platform.rs b/src/platform.rs
 new file mode 100644
 index 0000000..041b9b9
 --- /dev/null
@@ -1373,7 +1662,7 @@ index 0000000..041b9b9
 +        None
 +    }
 +}
-diff --git a/mod/src/shape/ascii_table.rs b/src/shape/ascii_table.rs
+diff --git a/src/shape/ascii_table.rs b/src/shape/ascii_table.rs
 new file mode 100644
 index 0000000..d6f87a8
 --- /dev/null

@@ -79,7 +79,7 @@ mod core_formats_tests;
 mod derive;
 #[cfg(test)]
 mod depth_msaa_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod derive_tests;
 mod device;
 mod encode;
@@ -110,7 +110,7 @@ mod ray_query;
 mod ray_query_tests;
 mod resource;
 mod shader;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod shader_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod shared_compressed_tests;
@@ -129,6 +129,10 @@ mod surface_tests;
 mod tests;
 #[cfg(test)]
 mod texture_tests;
+#[cfg(feature = "metal-wgsl-compiler")]
+mod wgsl_compiler;
+#[cfg(test)]
+mod wgsl_hook_tests;
 mod write_check;
 #[cfg(test)]
 mod write_check_tests;
@@ -232,14 +236,25 @@ pub fn module_ready(module: &wgpu::ShaderModule) -> bool {
     module.as_custom::<shader::ShaderModule>().is_some_and(shader::ShaderModule::ready)
 }
 
+/// Registers the runtime WGSL->MSL compiler hook (`naga`) for custom shaders (no-op when `metal-wgsl-compiler` is off).
+#[inline]
+pub fn register_wgsl_compiler() { #[cfg(feature = "metal-wgsl-compiler")] wgsl_compiler::register(); }
+
+/// Whether the runtime WGSL->MSL compiler hook has been registered in this process.
+#[doc(hidden)]
+#[inline]
+pub fn wgsl_compiler_registered() -> bool { shader::wgsl_compiler_hooks().is_some() }
+
 /// The MSL this backend compiles `wgsl`'s `vs` and `fs` to, in MSL `lang`, for a render
 /// pipeline whose one bind group has `entries`.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[doc(hidden)]
 pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8, u8)) -> [String; 2] {
+    register_wgsl_compiler();
     let ir = shader::Ir::parse("render_msl", wgsl, wgpu::ShaderRuntimeChecks::checked());
     let group = layout::BindGroupLayout::from_entries_unchecked(entries);
     let layout = layout::PipelineLayout::try_from_groups(&[Some(&group)], 0).unwrap_or_else(|e| panic!("{e}"));
-    [(wgpu::naga::ShaderStage::Vertex, "vs", 0), (wgpu::naga::ShaderStage::Fragment, "fs", 1)].map(|(kind, entry, s)| {
+    [(shader::ShaderStage::Vertex, "vs", 0), (shader::ShaderStage::Fragment, "fs", 1)].map(|(kind, entry, s)| {
         let point = shader::Point { kind, entry: Some(entry), constants: &[] };
         shader::translate_with_lengths(&ir, &point, &layout.raw.stages[s], &layout.raw.binding_array_lengths, false, lang).unwrap_or_else(|e| panic!("{e}")).source
     })
@@ -479,6 +494,8 @@ pub fn write_shared_texture_disjoint(
 }
 
 pub fn instance() -> wgpu::Instance {
+    #[cfg(all(feature = "metal-wgsl-compiler", any(debug_assertions, test, feature = "wgpu-metal-fallback")))]
+    register_wgsl_compiler();
     rune_staging::set_direct(write_in_place);
     rune_staging::set_direct_texture_rect(write_texture_rect_in_place);
     rune_staging::set_direct_copy_texture_rows(copy_texture_rows_in_place);

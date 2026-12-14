@@ -2,7 +2,7 @@ use super::memory::{self, MAX_BYTES, MAX_LABELS, Opts, diff, pair_runs, stored};
 use super::tokens::{Kind, split};
 use super::wheel::{self, Cascade, collapse, entry_ranks, roll_target};
 use super::*;
-use unicode_segmentation::UnicodeSegmentation;
+use rune::text::segmenter::graphemes;
 
 const OPTS: Opts = Opts { duration: 0.5, stagger: None, cascade: Cascade::Outward, trailing: false, flip: false, reduced: false };
 const FONT: TextStyle = TextStyle::new(13.0, 400.0);
@@ -206,7 +206,7 @@ fn long_labels_are_bounded_by_bytes() {
 }
 
 fn kept(old: &str, new: &str) -> String {
-    let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+    let (o, n): (Vec<&str>, Vec<&str>) = (graphemes(old).collect(), graphemes(new).collect());
     diff(&o, &n, false).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
 }
 
@@ -219,7 +219,7 @@ fn prose_keeps_its_prefixes_suffixes_and_runs() {
 }
 
 fn kept_in(old: &str, new: &str, trailing: bool) -> String {
-    let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+    let (o, n): (Vec<&str>, Vec<&str>) = (graphemes(old).collect(), graphemes(new).collect());
     diff(&o, &n, trailing).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
 }
 

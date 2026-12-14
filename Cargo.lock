@@ -4534,7 +4534,6 @@ dependencies = [
  "rune-core",
  "rune-text",
  "serde_json",
- "unicode-segmentation",
  "zeroize",
 ]
 
@@ -4698,7 +4697,6 @@ dependencies = [
  "serde_json",
  "skrifa 0.44.0",
  "tiny-skia",
- "unicode-segmentation",
  "wasm-bindgen",
  "wasmi",
  "web-sys",

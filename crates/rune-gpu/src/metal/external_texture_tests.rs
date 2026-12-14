@@ -320,6 +320,7 @@ fn metal_adapter_advertises_external_texture_and_stays_native() {
     assert!(wgpu_ad.features().contains(wgpu::Features::EXTERNAL_TEXTURE));
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn render_msl_lowers_texture_external_to_three_planes_and_params() {
     let wgsl = r#"

@@ -8,7 +8,7 @@
 //! crossfades instead of rolling. Prose graphemes get their keys from [`super::memory`], which
 //! matches them to the previous label.
 
-use unicode_segmentation::UnicodeSegmentation;
+use rune::text::segmenter::grapheme_indices;
 
 /// What a token is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub(crate) fn split(text: &str) -> Split {
     let g: Vec<(usize, &str)> = if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
         (0..text.len()).map(|i| (i, &text[i..i + 1])).collect()
     } else {
-        text.grapheme_indices(true).collect()
+        grapheme_indices(text).collect()
     };
     let digit_at = |k: usize| g.get(k).is_some_and(|(_, s)| is_digit(s));
     let word_at = |k: usize| {

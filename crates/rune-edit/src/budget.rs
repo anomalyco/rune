@@ -1,7 +1,7 @@
 //! Configurable text-length budgets ([`InputBudget`], [`LengthUnit`], [`BudgetScope`]) for
 //! single- and multi-caret edits on [`TextEdit`].
 
-use unicode_segmentation::UnicodeSegmentation;
+use rune_text::segmenter::grapheme_indices;
 
 use super::TextEdit;
 
@@ -162,8 +162,7 @@ pub(crate) fn fit_prefix(s: &str, room: usize, unit: LengthUnit) -> &str {
         return s;
     }
     let mut used = 0usize;
-    let end = s
-        .grapheme_indices(true)
+    let end = grapheme_indices(s)
         .take_while(|(_, g)| {
             used = used.saturating_add(unit.measure(g));
             used <= room
