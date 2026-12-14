@@ -32,8 +32,13 @@ use geom::{
     stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
 use occlude::{collect_stationary_occluders, subtract_later_occluders};
-pub(super) use hint::{detect_fast_scroll_delta, should_fast_accept_scroll};
-use hint::collect_hinted_vote_rect;
+#[cfg(test)]
+pub(super) use hint::detect_fast_scroll_delta;
+pub(super) use hint::{
+    FastDeltaProbe, HintedScrollOutcome, ScrollPlanContext, prefer_scroll_over_area,
+    probe_fast_scroll_delta, should_fast_accept_scroll, worth_trying_scroll,
+};
+use hint::{HintedVoteRect, collect_hinted_vote_rect};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -54,49 +59,6 @@ const MAX_DIRTY_PCT_DEN: u64 = 100;
 /// Minimum shifted blit share (`>= 1 / 6` of viewport area).
 const MIN_BLIT_PCT_NUM: u64 = 1;
 const MIN_BLIT_PCT_DEN: u64 = 6;
-
-/// Whether `now` covers enough of `size` (`InlineArea::All | Many`, or `InlineArea::Rects`
-/// totaling at least `MIN_BLIT_PCT_NUM / MIN_BLIT_PCT_DEN` of the viewport) to warrant trying
-/// [`plan_scroll`]. Skips tiny hover/caret partial updates (`< 16.7%`) in `O(1)`.
-#[inline]
-pub(super) fn worth_trying_scroll(now: &InlineArea, size: (u32, u32)) -> bool {
-    match now {
-        InlineArea::All | InlineArea::Many => true,
-        InlineArea::Rects(r) => {
-            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
-            let rect_area: u64 = r.iter().map(|&x| area_u64(x)).sum();
-            viewport_area > 0
-                && rect_area.saturating_mul(MIN_BLIT_PCT_DEN)
-                    >= viewport_area.saturating_mul(MIN_BLIT_PCT_NUM)
-        }
-    }
-}
-
-/// Whether a validated [`ScrollPlan`] beats `now`: always true when normal diffing fell back to a
-/// whole frame (`All | Many`), and for `InlineArea::Rects` whenever the scroll blit's dirty strip
-/// area is less than half of the non-scroll dirty area OR the non-scroll dirty area exceeds the
-/// `20%` `MobileTbdr` retained-damage threshold.
-#[inline]
-pub(super) fn prefer_scroll_over_area(
-    now: &InlineArea,
-    sp: &ScrollPlan,
-    size: (u32, u32),
-) -> bool {
-    match now {
-        InlineArea::All | InlineArea::Many => true,
-        InlineArea::Rects(existing) => {
-            let existing_rect_area: u64 = existing.iter().map(|&x| area_u64(x)).sum();
-            let sp_dirty_area: u64 = sp
-                .draw
-                .iter()
-                .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
-                .sum();
-            let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
-            sp_dirty_area.saturating_mul(2) < existing_rect_area
-                || existing_rect_area.saturating_mul(5) > viewport_area
-        }
-    }
-}
 
 /// Planned GPU scroll blit returned to [`super::Damage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +118,10 @@ pub(super) struct ScrollScratch {
     idle_frames: u8,
     #[cfg(test)]
     force_sorted_match: bool,
+    #[cfg(test)]
+    pub(super) vote_axis_calls: usize,
+    #[cfg(test)]
+    pub(super) delta_plan_calls: usize,
 }
 
 impl ScrollScratch {
@@ -189,6 +155,8 @@ fn vote_axis(
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
+    #[cfg(test)]
+    { s.vote_axis_calls += 1; }
     s.by_key.clear();
     s.by_key.extend(
         old.iter()
@@ -271,76 +239,81 @@ fn vote_axis(
     (count >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some((dx, dy, rect))
 }
 
-/// Plans a GPU [`ScrollBlit`] using a precomputed `(prefix, suffix)` and hinted integer delta
-/// `(dx, dy)` without running `vote_axis`. Returns `None` if the hinted shift fails any exactness
-/// or profitability gate.
+/// Plans a GPU [`ScrollBlit`] using precomputed `(prefix, suffix)` and hinted `(dx, dy)` without
+/// `vote_axis`, surfacing early bimodal rejection when competing moving panes exceed `45%`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_scroll_hinted(
-    old: &[Instance],
-    new: &[Instance],
-    prefix: usize,
-    suffix: usize,
-    dx: i32,
-    dy: i32,
-    size: (u32, u32),
-    extra_dirty: &[[u32; 4]],
-    s: &mut ScrollScratch,
-) -> Option<ScrollPlan> {
+    old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, dx: i32, dy: i32,
+    size: (u32, u32), extra_dirty: &[[u32; 4]], s: &mut ScrollScratch,
+) -> HintedScrollOutcome {
     s.idle_frames = 0;
-    if size.0 < 64
-        || size.1 < 64
-        || old.len() < MIN_SCROLL_VOTES as usize
-        || new.len() < MIN_SCROLL_VOTES as usize
-        || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
+        || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
-        return None;
+        return HintedScrollOutcome::Rejected;
     }
-    let vote_rect = collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size)?;
-    let (old_has_layers, old_has_hazards) = validate_stream(old, size)?;
-    let (new_has_layers, new_has_hazards) = validate_stream(new, size)?;
-    let (has_layers, has_hazards) = (old_has_layers || new_has_layers, old_has_hazards || new_has_hazards);
-    if has_layers {
-        map_all_layer_ends(old, new, s);
+    let vote_rect = match collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size) {
+        HintedVoteRect::Matched(r) => r,
+        HintedVoteRect::BimodalRejected => return HintedScrollOutcome::BimodalRejected,
+        HintedVoteRect::None => return HintedScrollOutcome::Rejected,
+    };
+    let (Some((ol, oh)), Some((nl, nh))) = (validate_stream(old, size), validate_stream(new, size)) else {
+        return HintedScrollOutcome::Rejected;
+    };
+    let (has_layers, has_hazards) = (ol || nl, oh || nh);
+    if has_layers { map_all_layer_ends(old, new, s); }
+    match plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
+        Some(plan) => HintedScrollOutcome::Planned(plan),
+        None => HintedScrollOutcome::Rejected,
     }
-    plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s)
 }
 
-/// Attempts to plan a GPU [`ScrollBlit`] explaining the transition `old -> new` on a `size`
-/// viewport, skipping a certified `[0..skip_prefix)` prefix and optionally trying a seeded
-/// `hint` delta before falling back to full `vote_axis`.
+/// Attempts to plan a GPU [`ScrollBlit`] explaining `old -> new` on `size`, skipping
+/// `[0..skip_prefix)` and optionally seeding `hint` before falling back to `vote_axis`.
+#[cfg(test)]
 pub(super) fn plan_scroll(
-    old: &[Instance],
-    new: &[Instance],
-    size: (u32, u32),
-    extra_dirty: &[[u32; 4]],
-    skip_prefix: usize,
-    hint: Option<(i32, i32)>,
-    s: &mut ScrollScratch,
+    old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
+    skip_prefix: usize, hint: Option<(i32, i32)>, s: &mut ScrollScratch,
+) -> Option<ScrollPlan> {
+    plan_scroll_with_context(old, new, size, extra_dirty, skip_prefix, hint, ScrollPlanContext::default(), s)
+}
+
+/// Like [`plan_scroll`], reusing pre-diff probe context (`ctx`) to bail before `vote_axis` on
+/// bimodal slides, skip `Axis::Vertical` when sampled `dy == 0`, and never re-run
+/// `plan_scroll_for_delta` on an already-rejected `(dx, dy)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_scroll_with_context(
+    old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
+    skip_prefix: usize, hint: Option<(i32, i32)>, ctx: ScrollPlanContext, s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
     s.idle_frames = 0;
-    if size.0 < 64
-        || size.1 < 64
-        || old.len() < MIN_SCROLL_VOTES as usize
-        || new.len() < MIN_SCROLL_VOTES as usize
-        || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    if ctx.bimodal_rejected || size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
+        || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
         return None;
     }
-    let (old_has_layers, old_has_hazards) = validate_stream(old, size)?;
-    let (new_has_layers, new_has_hazards) = validate_stream(new, size)?;
-    let (has_layers, has_hazards) = (old_has_layers || new_has_layers, old_has_hazards || new_has_hazards);
+    let (ol, oh) = validate_stream(old, size)?;
+    let (nl, nh) = validate_stream(new, size)?;
+    let (has_layers, has_hazards) = (ol || nl, oh || nh);
     let (prefix, suffix) = trim_common_edges(old, new, skip_prefix);
-    if has_layers {
-        map_all_layer_ends(old, new, s);
+    if has_layers { map_all_layer_ends(old, new, s); }
+    let mut rejected = ctx.tested_delta;
+    if let Some((hdx, hdy)) = hint && rejected != Some((hdx, hdy)) {
+        match collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size) {
+            HintedVoteRect::BimodalRejected => return None,
+            HintedVoteRect::Matched(vote_rect) => {
+                if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
+                    return Some(plan);
+                }
+                rejected = Some((hdx, hdy));
+            }
+            HintedVoteRect::None => {}
+        }
     }
-    if let Some((hdx, hdy)) = hint
-        && let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size)
-        && let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s)
-    {
-        return Some(plan);
-    }
-    for axis in [Axis::Vertical, Axis::Horizontal] {
+    let axes: &[Axis] = if ctx.skip_vertical { &[Axis::Horizontal] } else { &[Axis::Vertical, Axis::Horizontal] };
+    for &axis in axes {
         let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else { continue };
+        if rejected == Some((dx, dy)) { continue; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }
@@ -350,19 +323,12 @@ pub(super) fn plan_scroll(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_scroll_for_delta(
-    old: &[Instance],
-    new: &[Instance],
-    prefix: usize,
-    suffix: usize,
-    dx: i32,
-    dy: i32,
-    vote_rect: [u32; 4],
-    size: (u32, u32),
-    extra_dirty: &[[u32; 4]],
-    has_layers: bool,
-    has_hazards: bool,
-    s: &mut ScrollScratch,
+    old: &[Instance], new: &[Instance], prefix: usize, suffix: usize, dx: i32, dy: i32,
+    vote_rect: [u32; 4], size: (u32, u32), extra_dirty: &[[u32; 4]],
+    has_layers: bool, has_hazards: bool, s: &mut ScrollScratch,
 ) -> Option<ScrollPlan> {
+    #[cfg(test)]
+    { s.delta_plan_calls += 1; }
     if (dx == 0) == (dy == 0) {
         return None;
     }
