@@ -295,6 +295,12 @@ impl Layers {
         if let Some(slot) = self.page_bindings.image_content_versions.get_mut(page) { *slot = v; }
         self.page_bindings.bump_image_mutation();
         self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
+        if let Some(h) = super::hooks::get() {
+            (h.bump_image_page_content_targets)(self, page);
+        }
+    }
+
+    pub(crate) fn bump_image_page_content_targets_impl(&mut self, page: usize) {
         let bit = 1u64 << page.min(63);
         for t in self.targets.iter_mut().flatten() {
             if (t.rendered_image_mask & bit) != 0 { t.invalidate_render_reuse(); }
@@ -327,7 +333,14 @@ impl Layers {
 
     /// Invalidates every cached `El::cache` target (monolithic or tiled) whose raster baked
     /// texels from image atlas `page`, so an in-place upload never leaves a cached layer stale.
+    #[inline]
     pub fn invalidate_caches_for_image_page(&mut self, page: usize) {
+        if let Some(h) = super::hooks::get() {
+            (h.invalidate_caches_for_image_page)(self, page);
+        }
+    }
+
+    pub(crate) fn invalidate_caches_for_image_page_impl(&mut self, page: usize) {
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
             if t.cache.is_some() && t.cached_images.contains(&page) {
                 t.cache = None;
@@ -339,7 +352,14 @@ impl Layers {
 
     /// Releases stale image bind groups across live, retained, and spare targets without touching
     /// still-valid pages, so dropped or recreated GPU image textures are freed promptly.
+    #[inline]
     pub fn prune_stale_image_bindings(&mut self) {
+        if let Some(h) = super::hooks::get() {
+            (h.prune_stale_image_bindings)(self);
+        }
+    }
+
+    pub(crate) fn prune_stale_image_bindings_impl(&mut self) {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, None, &mut pb.image_bits);
@@ -357,7 +377,14 @@ impl Layers {
 
     /// Releases stale secondary glyph bind groups across live, retained, and spare targets without
     /// touching still-valid pages, so truncated or grown glyph atlas textures are freed promptly.
+    #[inline]
     pub fn prune_stale_glyph_bindings(&mut self) {
+        if let Some(h) = super::hooks::get() {
+            (h.prune_stale_glyph_bindings)(self);
+        }
+    }
+
+    pub(crate) fn prune_stale_glyph_bindings_impl(&mut self) {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.glyphs, &mut t.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
@@ -372,6 +399,12 @@ impl Layers {
         self.page_bindings.image_content_versions.clear();
         self.page_bindings.uploaded_image_slots.clear();
         self.page_bindings.bump_image_mutation();
+        if let Some(h) = super::hooks::get() {
+            (h.clear_images_targets)(self);
+        }
+    }
+
+    pub(crate) fn clear_images_targets_impl(&mut self) {
         let _ = self.tiled.evict_image_backed_active(None);
         self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
