@@ -282,7 +282,7 @@ impl RuntimeCore {
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
                         .filter(|&(wa, wb)| {
-                            point_in_range(&e, wa, wb)
+                            (!select_word || point_in_range(&e, wa, wb))
                                 && !self
                                     .tree
                                     .nodes
