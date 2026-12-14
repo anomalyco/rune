@@ -286,6 +286,9 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        if consumed && live_only {
+            tx.strip_live_only_motion();
+        }
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
         if consumed && live_only {
