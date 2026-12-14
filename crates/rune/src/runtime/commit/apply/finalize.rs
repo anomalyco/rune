@@ -400,6 +400,26 @@ impl RuntimeCore {
     }
 }
 
+fn wipe_unmasked_secure_old(old: &mut Node, had_text: bool) {
+    drop(
+        old.cold
+            .get_mut_if_some()
+            .and_then(|c| c.rare.get_mut_if_some())
+            .and_then(|r| r.input.take()),
+    );
+    if let Some(tn) = old.cold.text_mut() {
+        let spec = &mut tn.spec;
+        spec.redacted = true;
+        spec.set_input_plain_content(false);
+        spec.conceal();
+        if had_text && spec.content.is_empty() {
+            spec.content = crate::el::TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK);
+        }
+        tn.layout = None;
+    }
+    old.set_elided(None);
+}
+
 /// Recycles retired non-secure `Box<InputSpec>` allocations (carrying pre-allocated `String`
 /// capacity) for text fields that stay mounted as plain non-secure inputs, while guaranteeing that
 /// secure, inherited-secure, transitioning-to-secure, exiting, and unmounted fields drop normally
@@ -429,8 +449,17 @@ fn recycle_replaced_inputs(
         };
         let model_id = old_inp.edit.model_id();
         let had_text = !old_inp.edit.text.is_empty();
-        if old.is_secure() || old.in_secure() || old_inp.edit.is_secure() {
+        let edit_secure = old_inp.edit.is_secure();
+        let node_secure = old.is_secure() || old.in_secure();
+        if edit_secure || node_secure {
             crate::el::InputSpec::evict_model_from_pool(model_id);
+            // `exits/retire.rs` calls `TextEdit::conceal()`, which is a no-op when
+            // `!edit.is_secure()`. Wipe inherited/view-only secure inputs immediately so
+            // exiting nodes never retain plaintext, while preserving `edit.is_secure()`
+            // snapshots for `retire_removed_nodes` to conceal with their exact mask.
+            if !edit_secure {
+                wipe_unmasked_secure_old(old, had_text);
+            }
             return;
         }
         let mut found_live = false;
@@ -459,24 +488,7 @@ fn recycle_replaced_inputs(
         if !found_live || any_live_secure {
             crate::el::InputSpec::evict_model_from_pool(model_id);
             if any_live_secure {
-                drop(
-                    old.cold
-                        .get_mut_if_some()
-                        .and_then(|c| c.rare.get_mut_if_some())
-                        .and_then(|r| r.input.take()),
-                );
-                if let Some(tn) = old.cold.text_mut() {
-                    let spec = &mut tn.spec;
-                    spec.redacted = true;
-                    spec.set_input_plain_content(false);
-                    spec.conceal();
-                    if had_text && spec.content.is_empty() {
-                        spec.content =
-                            crate::el::TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK);
-                    }
-                    tn.layout = None;
-                }
-                old.set_elided(None);
+                wipe_unmasked_secure_old(old, had_text);
             }
             return;
         }
