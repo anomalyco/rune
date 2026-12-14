@@ -125,7 +125,7 @@ impl RuntimeCore {
                 };
                 let [w, h] = b.raw_size;
                 let dw = (n.local.w - w) * s;
-                dx = -dw * anchor;
+                dx = self.motion.wrap_glides.get(&node_id).and_then(|g| g.line_shift()).unwrap_or(-dw * anchor);
                 if dw != 0.0 && tk == 1.0 && scale_motion == ScaleMotion::Still {
                     // Follow the same exact sample as the width. The snapped box
                     // eases between two rounding corrections during reflow.

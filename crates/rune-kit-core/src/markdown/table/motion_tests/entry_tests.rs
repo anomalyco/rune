@@ -395,3 +395,30 @@ fn streamed_value_appended_during_a_wrap_keeps_the_prefix_on_its_arc() {
     assert_eq!(visible, 14);
     assert!(!rt.animating);
 }
+
+#[test]
+fn appending_digits_keeps_the_old_ink_while_the_column_opens() {
+    for align in ["---", ":---:", "---:"] {
+        for space in ["", " "] {
+            let mut rt = open_value(align, "1", false);
+            let old = value_ink(&rt, 0);
+            assert_eq!(old.len(), 1);
+            let mut x = old[0][0];
+            let mut count = 1;
+            push_chunk(&mut rt, &format!("{space}55555555 |\n"));
+            for tick in 0..75 {
+                rt.frame(1.0 / 120.0);
+                let ink = value_ink(&rt, tick);
+                assert!(ink.len() >= count && matches!(ink.len(), 1 | 9),
+                    "prefix absent or partial suffix at {tick} {align} {space:?}: {ink:?}");
+                assert_eq!(ink[0][3], old[0][3], "prefix faded at {tick} {align}");
+                assert!((ink[0][0] - x).abs() <= if tick == 0 { 0.5 } else { 2.0 },
+                    "prefix jumped at {tick} {align}: {x} -> {}", ink[0][0]);
+                count = ink.len();
+                x = ink[0][0];
+            }
+            assert_eq!(count, 9);
+            assert!(!rt.animating);
+        }
+    }
+}

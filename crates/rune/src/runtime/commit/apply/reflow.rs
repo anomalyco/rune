@@ -135,7 +135,7 @@ impl RuntimeCore {
         } else if !joined {
             self.motion.reflow_widths.insert(n.id, state);
         }
-        if n.vis.glide_wrap {
+        if n.vis.glide_wrap || incoming {
             self.motion.track_wrap(n, old, frame, self.env.scale, incoming);
             if joined && !incoming && self.motion.wrap_glides.contains_key(&n.id) {
                 self.motion.reflow_widths.insert(n.id, state);

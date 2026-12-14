@@ -425,7 +425,8 @@ impl RuntimeCore {
                             // word cannot hide an already visible prefix.
                             let a = piece.content(prev.min(g.byte) as usize);
                             let b = piece.content(prev.max(g.byte) as usize);
-                            if text_str.get(a..b).is_some_and(|s| s.contains(opening::breakable_space)) { break; }
+                            if wrap.is_some_and(|w| w.separates(prev, g.byte))
+                                || text_str.get(a..b).is_some_and(|s| s.contains(opening::breakable_space)) { break; }
                             prev = g.byte;
                             left = left.min(g.rect[0]);
                             right = right.max(g.rect[0] + g.rect[2]);
