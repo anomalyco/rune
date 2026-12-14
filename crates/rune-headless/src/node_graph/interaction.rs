@@ -1,24 +1,18 @@
-//! Selection, hit testing, change replay, interaction stepping, and live vector sync on
-//! [`NodeGraphState`].
+//! Selection, hit testing, change replay, and interaction stepping on [`NodeGraphState`].
 
-use rune::{Live, LiveShape, Tx};
+use rune::Tx;
 
 use super::geometry::{
-    distance_to_edge, distance_to_path, has_ancestor_in, lookup_endpoint, normalize_rect,
-    opposite_side, port_local_anchor_for_size, rects_intersect, snap_point_xy,
+    distance_to_edge, distance_to_path, has_ancestor_in, port_local_anchor_for_size,
+    rects_intersect, snap_point_xy,
 };
 use super::groups::{apply_reparent_in_place, refit_groups_in_place, should_reparent_on_drop};
-use super::layers::{
-    NodeGraphTheme, OverlayPreview, ResolvedEdge, build_edges_shape, build_grid_shape,
-    build_overlay_shape,
-};
 use super::machine::{NodeGraphEffect, NodeGraphEvent, NodeGraphPhase, step_phase};
 use super::state::NodeGraphState;
 use super::types::{
-    ChangePhase, ConnectionRequest, GraphEdgeId, GraphNodeId, GridStyle, NodeGraphChange,
-    NodeMove, PortEndpoint, sanitize_point,
+    ChangePhase, ConnectionRequest, GraphEdgeId, GraphNodeId, NodeGraphChange, NodeMove,
+    PortEndpoint, sanitize_point,
 };
-use crate::Kit;
 
 impl NodeGraphState {
     /// Selects `id`. Replaces selection when `additive` is `false`, or toggles when `true`.
@@ -371,8 +365,11 @@ impl NodeGraphState {
                         node.position = m.to;
                     }
                 }
-                let reparented =
-                    apply_reparent_in_place(&mut self.nodes, accepted_reparent, target_parent.clone());
+                let reparented = apply_reparent_in_place(
+                    &mut self.nodes,
+                    accepted_reparent,
+                    target_parent.clone(),
+                );
                 refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.drag_live_offset.set([0.0, 0.0]);
                 self.sync_live_shapes();
@@ -545,150 +542,6 @@ impl NodeGraphState {
             }
         }
         changes
-    }
-
-    pub(crate) fn drag_live_offset(&self) -> &Live<[f32; 2]> {
-        &self.drag_live_offset
-    }
-
-    pub(crate) fn grid_shape(&self) -> &LiveShape {
-        &self.grid_shape
-    }
-
-    pub(crate) fn edges_shape(&self) -> &LiveShape {
-        &self.edges_shape
-    }
-
-    pub(crate) fn overlay_shape(&self) -> &LiveShape {
-        &self.overlay_shape
-    }
-
-    pub(crate) fn prepare_build(&self, kit: &Kit, grid: GridStyle, overscan: f32) {
-        self.cached_theme.set(NodeGraphTheme::from_kit(kit));
-        self.cached_grid.set(grid);
-        self.cached_overscan.set(overscan.max(0.0));
-        self.sync_live_shapes();
-    }
-
-    /// Rebuilds the cached live vector layers (`grid`, `edges`, `overlay`) from the current state.
-    pub fn sync_live_shapes(&self) {
-        self.sync_grid_shape();
-        self.sync_edges_shape();
-        self.sync_overlay_shape();
-    }
-
-    pub(super) fn sync_grid_shape(&self) {
-        let geom = self.camera.geom();
-        let (scale, pan) = self.camera.resolved();
-        let origin_s = geom.world_to_screen(scale, pan, [0.0, 0.0]);
-        let grid = self.cached_grid.get();
-        let color = self.cached_theme.get().grid;
-        self.grid_shape.update(|buf| {
-            build_grid_shape(buf, grid, geom.viewport, scale, origin_s, color)
-        });
-    }
-
-    pub(super) fn sync_edges_shape(&self) {
-        let geom = self.camera.geom();
-        let (scale, pan) = self.camera.resolved();
-        let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
-        let theme = self.cached_theme.get();
-        let rects = self.compute_effective_rects();
-        let index = self.node_index_map();
-        let resolved: Vec<ResolvedEdge<'_>> = self
-            .edges
-            .iter()
-            .filter_map(|edge| {
-                let (from_world, from_side) =
-                    self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
-                let (to_world, to_side) =
-                    self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
-                let custom_path =
-                    self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
-                Some(ResolvedEdge {
-                    edge,
-                    from_world,
-                    from_side,
-                    to_world,
-                    to_side,
-                    custom_path,
-                    selected: self.selected_edges.contains(&edge.id),
-                    hovered: self.hovered_edge.as_ref() == Some(&edge.id),
-                })
-            })
-            .collect();
-        self.edges_shape.update(|buf| {
-            build_edges_shape(
-                buf,
-                &resolved,
-                vis,
-                scale,
-                |p| geom.world_to_screen(scale, pan, p),
-                theme,
-            )
-        });
-    }
-
-    pub(super) fn sync_overlay_shape(&self) {
-        let geom = self.camera.geom();
-        let (scale, pan) = self.camera.resolved();
-        let theme = self.cached_theme.get();
-        let preview = match &self.phase {
-            NodeGraphPhase::Connecting { from, cursor_world, target, valid } => {
-                if let (Some(from_world), Some((_, fp))) =
-                    (self.port_world_position(from), lookup_endpoint(&self.nodes, from))
-                {
-                    if let Some(target_ep) = target
-                        && let (Some(to_world), Some((_, tp))) = (
-                            self.port_world_position(target_ep),
-                            lookup_endpoint(&self.nodes, target_ep),
-                        )
-                    {
-                        OverlayPreview::DraftWire {
-                            from_world,
-                            from_side: fp.side,
-                            to_world,
-                            to_side: tp.side,
-                            valid: *valid,
-                            snapped: true,
-                        }
-                    } else {
-                        OverlayPreview::DraftWire {
-                            from_world,
-                            from_side: fp.side,
-                            to_world: *cursor_world,
-                            to_side: opposite_side(fp.side),
-                            valid: false,
-                            snapped: false,
-                        }
-                    }
-                } else {
-                    OverlayPreview::None
-                }
-            }
-            NodeGraphPhase::Marquee { start_world, current_world, .. } => {
-                OverlayPreview::Marquee {
-                    world_rect: normalize_rect(*start_world, *current_world),
-                }
-            }
-            NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. } => {
-                if let Some(world_rect) = self.effective_node_rect(gid) {
-                    OverlayPreview::DropTarget { world_rect }
-                } else {
-                    OverlayPreview::None
-                }
-            }
-            _ => OverlayPreview::None,
-        };
-        self.overlay_shape.update(|buf| {
-            build_overlay_shape(
-                buf,
-                preview,
-                scale,
-                |p| geom.world_to_screen(scale, pan, p),
-                theme,
-            )
-        });
     }
 
     pub(crate) fn adjacent_node_id(

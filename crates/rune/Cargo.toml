@@ -140,9 +140,14 @@ pdf-preview = ["rune-image/pdf-preview"]
 svg = ["rune-image/svg", "rune-text/svg"]
 # Include embedded bitmap images when rasterizing SVGs. Plain `svg` stays vector-only.
 svg-raster = ["svg", "rune-image/svg-raster"]
+# Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,
+# `svg_rgba_with_options`) via `rune-image/svg-text`, isolated from host system fonts. Off by
+# default so vector-only builds avoid linking the SVG text shaping stack.
+svg-text = ["svg", "rune-image/svg-text"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a pure-Rust port of
 # dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
-# No effect on web, where the browser decodes AVIF.
+# On 32-bit `arm` targets (such as `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes
+# resolve gracefully to `Image::error`. No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
 # JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
 # Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled

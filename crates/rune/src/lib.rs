@@ -242,6 +242,7 @@ pub use image::SurfacePlace;
 pub use image::SvgDiagnostic;
 pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
+pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
 pub use image::encode_webp_lossless;
 pub use image::heif_available;
@@ -250,6 +251,7 @@ pub use image::probe_raster;
 pub use image::probe_raster_with_format;
 pub use image::raster_rgba_cover;
 pub use image::sanitize_svg;
+pub use image::svg_rgba_with_options;
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
 };

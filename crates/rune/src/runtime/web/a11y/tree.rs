@@ -402,7 +402,7 @@ impl RuntimeCore {
             let button_like = raw_href.is_none()
                 && n.handlers.on_a11y_action.is_none()
                 && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
-                && !matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
+                && !n.window_drag().is_drag() && !matches!(n.window_drag(), crate::el::WindowDrag::Resize(_));
             // Only collapse a pressable container into one button when it doesn't wrap an entire
             // multi-block section with independent buttons inside, unless it has an explicit
             // control role (such as a closable tab or treeitem with row actions, whose child

@@ -253,6 +253,27 @@ fn scripted_files_preserve_order_unicode_paths_and_cancellation() {
     assert!(pollster::block_on(single.open_files(options)).is_err(), "single fixture rejects open_files");
 }
 
+#[test]
+fn scripted_folders_preserve_order_unicode_paths_and_cancellation() {
+    let first = vec![PathBuf::from("/fixture/项目"), PathBuf::from("/fixture/two")];
+    let dialogs = FileDialogs::scripted_folders([Some(first.clone()), None, Some(vec![])]);
+    let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
+    assert!(pollster::block_on(dialogs.open(options.clone())).is_err(), "multi-folder fixture rejects single open");
+    assert!(pollster::block_on(dialogs.open_files(options.clone())).is_err(), "multi-folder fixture rejects open_files");
+    assert!(pollster::block_on(dialogs.save(options.clone())).is_err());
+    assert!(pollster::block_on(dialogs.open_folder(options.clone())).is_err(), "multi-folder fixture rejects single open_folder");
+    assert_eq!(pollster::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(first));
+    assert_eq!(pollster::block_on(dialogs.clone().open_folders(options.clone())).unwrap(), None);
+    assert_eq!(pollster::block_on(dialogs.open_folders(options.clone())).unwrap(), Some(vec![]));
+    assert!(pollster::block_on(dialogs.open_folders(options.clone())).is_err(), "exhausted");
+
+    let single = FileDialogs::scripted([ScriptedFileDialog { kind: FileDialogKind::Folder, path: Some("/fixture/a".into()) }]);
+    assert!(pollster::block_on(single.open_folders(options.clone())).is_err(), "single folder fixture rejects open_folders");
+
+    let files = FileDialogs::scripted_files([Some(vec![PathBuf::from("/fixture/a.csv")])]);
+    assert!(pollster::block_on(files.open_folders(options)).is_err(), "multi-file fixture rejects open_folders");
+}
+
 #[derive(Default)]
 struct MultiImport { answers: Vec<Result<Option<Vec<PathBuf>>, String>> }
 
@@ -369,6 +390,81 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     assert_eq!(
         ov.state.answers,
         [Ok(Some(vec![PathBuf::from("/overlay/a.csv"), PathBuf::from("/overlay/b.csv")]))]
+    );
+}
+
+#[test]
+fn an_open_folders_dialog_picks_several_and_a_cancel_picks_none() {
+    fn view(_: &MultiImport, _: &mut Cx<MultiImport>) -> El {
+        el().key("folders").size(80.0, 20.0).on_press(|_: &mut MultiImport, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: "Add Folders".into(),
+                directory: Some("/work".into()),
+                ..Default::default()
+            };
+            tx.open_folders(options, |s: &mut MultiImport, result, _| s.answers.push(result.map_err(|e| e.0)));
+        })
+    }
+    let mut rt = Runtime::new(MultiImport::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.file_dialog_multiple());
+    press_multi(&mut rt);
+    let (kind, options) = rt.file_dialog().expect("the press asked for a folder dialog");
+    assert_eq!((kind, rt.file_dialog_multiple(), options.title.as_str()), (FileDialogKind::Folder, true, "Add Folders"));
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({ "kind": "folder", "multiple": true, "title": "Add Folders", "filters": [], "directory": "/work" })
+    );
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.answers.is_empty() && rt.file_dialog_multiple(), "it stays open across frames");
+
+    let picked = vec![PathBuf::from("/work/项目"), PathBuf::from("/work/b")];
+    rt.resolve_file_dialog_files(Some(picked.clone())).unwrap();
+    assert!(rt.file_dialog().is_none() && !rt.file_dialog_multiple() && rt.state.answers.is_empty());
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.answers, [Ok(Some(picked))]);
+
+    press_multi(&mut rt);
+    rt.resolve_file_dialog_files(None).unwrap();
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.answers[1], Ok(None), "resolve_file_dialog_files(None) cancels");
+
+    press_multi(&mut rt);
+    rt.resolve_file_dialog(None).unwrap();
+    rt.frame(7.0 / 60.0);
+    assert_eq!(rt.state.answers[2], Ok(None), "resolve_file_dialog(None) cancels open_folders too");
+
+    press_multi(&mut rt);
+    rt.resolve_file_dialog(Some("/work/only".into())).unwrap();
+    rt.frame(9.0 / 60.0);
+    assert_eq!(rt.state.answers[3], Ok(Some(vec!["/work/only".into()])));
+
+    press_multi(&mut rt);
+    press_multi(&mut rt);
+    rt.frame(12.0 / 60.0);
+    assert_eq!(rt.state.answers[4], Err("a file dialog is already open".to_owned()));
+    let (id, kind, multiple, _) = rt.take_file_dialog().expect("the host takes open_folders");
+    assert_eq!((kind, multiple), (FileDialogKind::Folder, true));
+    rt.answer_file_dialog(id, Ok(DialogAnswer::Many(Some(vec!["/work/c".into(), "/work/d".into()]))));
+    rt.frame(13.0 / 60.0);
+    assert_eq!(rt.state.answers[5], Ok(Some(vec!["/work/c".into(), "/work/d".into()])));
+
+    press_multi(&mut rt);
+    rt.cancel_file_dialogs();
+    assert!(rt.file_dialog().is_none());
+    assert_eq!(rt.state.answers[6], Ok(None));
+
+    let mut ov = Runtime::new(MultiImport::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    ov.host.native_overlay = true;
+    ov.frame(0.0);
+    press_multi(&mut ov);
+    assert_eq!(ov.file_dialog().map(|(k, _)| k), Some(FileDialogKind::Folder));
+    assert!(ov.file_dialog_multiple());
+    ov.resolve_file_dialog_files(Some(vec![PathBuf::from("/overlay/dir-a"), PathBuf::from("/overlay/dir-b")])).unwrap();
+    ov.frame(2.0 / 60.0);
+    assert_eq!(
+        ov.state.answers,
+        [Ok(Some(vec![PathBuf::from("/overlay/dir-a"), PathBuf::from("/overlay/dir-b")]))]
     );
 }
 

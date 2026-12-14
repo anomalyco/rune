@@ -1,23 +1,19 @@
-//! Node wrapper, default themed card, and interactive typed port handle builders.
+//! Headless node wrapper, fallback node/group bodies, and interactive typed port handles.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, Key, LiveRegion, Phase, Tx, col, el, row, text};
+use rune::{Cursor, Drag, El, Key, LiveRegion, Phase, Tx, el, text};
 
 use super::geometry::port_local_anchor_for_size;
-use super::layers::kit_tone_color;
+use super::look::NodeGraphLook;
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
 use super::state::NodeGraphState;
 use super::types::{
-    DEFAULT_PORT_RADIUS, GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx,
-    PortDirection, PortEndpoint, PortSide, PortSpec,
+    GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
+    PortEndpoint, PortSpec,
 };
 use super::view::SharedCtx;
-use crate::Kit;
-
-/// Hit target diameter for each port handle in world points.
-const PORT_HIT_SIZE: f32 = 18.0;
 
 /// Element key assigned to a mounted node wrapper inside a [`NodeGraph`](super::NodeGraph).
 pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
@@ -27,6 +23,42 @@ pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
 /// Element key assigned to a mounted port handle inside a [`NodeGraph`](super::NodeGraph).
 pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId) -> String {
     [graph_key, ":port:", node_id.as_str(), ":", port_id.as_str()].concat()
+}
+
+/// Minimal headless fallback node/group body painted solely from [`NodeGraphLook`].
+pub(super) fn default_headless_node_view(
+    node: &GraphNode,
+    ctx: NodeRenderCtx,
+    is_group: bool,
+    drop_target: bool,
+    look: NodeGraphLook,
+) -> El {
+    let [w, h] = node.size;
+    let active = ctx.selected || ctx.dragging;
+    let (fill, border_w, border_c, radius) = if is_group {
+        let bw = if drop_target {
+            2.0
+        } else if active {
+            1.5
+        } else {
+            1.0
+        };
+        let bc = if drop_target || active { look.focus_ring } else { look.edge };
+        let fc = if drop_target { look.marquee_fill } else { look.port_ring.alpha(0.45) };
+        (fc, bw, bc, 8.0)
+    } else {
+        let bw = if active { 1.5 } else { 1.0 };
+        let bc = if active { look.focus_ring } else { look.edge };
+        (look.port_ring, bw, bc, 6.0)
+    };
+    el().size(w, h)
+        .radius(radius)
+        .fill(fill)
+        .border(border_w, border_c)
+        .px(10.0)
+        .pt(6.0)
+        .clip_soft(0.0)
+        .child(text(node.title.clone()).color(look.edge_hover).nowrap().truncate().unselectable())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,9 +75,9 @@ pub(super) fn build_node_el<S: 'static>(
     dragging: bool,
     drop_target: bool,
     scale: f32,
-    custom_view: Option<&dyn Fn(&GraphNode, NodeRenderCtx, &Kit) -> El>,
+    render_node: &dyn Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
     shared: &Rc<SharedCtx<S>>,
-    k: &Kit,
+    look: NodeGraphLook,
 ) -> El {
     let [w, h] = eff_size;
     let display_node: Cow<'_, GraphNode> = if eff_size == node.size {
@@ -55,23 +87,18 @@ pub(super) fn build_node_el<S: 'static>(
         sized.size = eff_size;
         Cow::Owned(sized)
     };
-    let body = match custom_view {
-        Some(render) => render(
-            &display_node,
-            NodeRenderCtx { selected, dragging, read_only: shared.read_only, scale },
-            k,
-        ),
-        None if is_group => {
-            default_group_card(&display_node, selected, dragging, drop_target, k)
-        }
-        None => default_node_card(&display_node, selected, dragging, k),
-    };
+    let body = render_node(
+        &display_node,
+        NodeRenderCtx { selected, dragging, read_only: shared.read_only, scale },
+        is_group,
+        drop_target,
+    );
 
     let mut children = Vec::with_capacity(node.ports.len() + 1);
     children.push(body.size(w, h));
     for port in &node.ports {
         if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
-            children.push(build_port_el(state, node, port, anchor, shared, k));
+            children.push(build_port_el(state, node, port, anchor, shared, look));
         }
     }
 
@@ -267,7 +294,7 @@ pub(super) fn build_node_el<S: 'static>(
     if dragging {
         wrapper = wrapper.live_offset(state.drag_live_offset());
     }
-    k.focus_ring(wrapper, 2.0, 2.0)
+    wrapper.focus_ring(look.focus_ring_width, 2.0, look.focus_ring)
 }
 
 fn build_port_el<S: 'static>(
@@ -276,15 +303,16 @@ fn build_port_el<S: 'static>(
     port: &PortSpec,
     anchor: [f32; 2],
     shared: &Rc<SharedCtx<S>>,
-    k: &Kit,
+    look: NodeGraphLook,
 ) -> El {
     let endpoint = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
     let is_source = state.phase().connecting_from() == Some(&endpoint);
     let is_kbd_target =
         matches!(state.phase(), NodeGraphPhase::KeyboardConnecting { from } if from != &endpoint);
-    let dot_color = if is_source { k.c.border_focus } else { kit_tone_color(k, port.tone) };
-    let dot_size = if is_source { DEFAULT_PORT_RADIUS * 2.4 } else { DEFAULT_PORT_RADIUS * 2.0 };
-    let ring_color = if is_source { k.c.bg_base } else { k.c.layer_01 };
+    let dot_color = if is_source { look.focus_ring } else { look.port_tone(port.tone) };
+    let dot_size = if is_source { look.port_radius * 2.4 } else { look.port_radius * 2.0 };
+    let ring_color = if is_source { look.port_active_ring } else { look.port_ring };
+    let hit_size = look.port_hit_size;
 
     let dir_name = match port.direction {
         PortDirection::Input => "input",
@@ -316,19 +344,18 @@ fn build_port_el<S: 'static>(
         .radius(dot_size * 0.5)
         .fill(dot_color)
         .border(1.5, ring_color)
-        .hover_border(k.c.border_focus)
+        .hover_border(look.focus_ring)
         .a11y_hidden();
 
-    let handle = el()
-        .key(port_el_key(&shared.graph_key, &node.id, &port.id))
+    el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
         .role("button")
         .role_description("connection port")
         .label([port.label.as_str(), " ", dir_name, " port"].concat())
         .description(description)
-        .absolute(anchor[0] - PORT_HIT_SIZE * 0.5, anchor[1] - PORT_HIT_SIZE * 0.5)
-        .size(PORT_HIT_SIZE, PORT_HIT_SIZE)
+        .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
+        .size(hit_size, hit_size)
         .center()
-        .radius(PORT_HIT_SIZE * 0.5)
+        .radius(hit_size * 0.5)
         .focusable(true)
         .cursor(if shared.read_only { Cursor::Default } else { Cursor::Crosshair })
         .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
@@ -344,9 +371,8 @@ fn build_port_el<S: 'static>(
             }
             key_ctx.handle_key(s, Some(&key_ep.node), ev, tx)
         })
-        .child(dot);
-
-    k.focus_ring(handle, 2.0, 1.0)
+        .child(dot)
+        .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
 fn handle_port_drag<S: 'static>(
@@ -377,7 +403,7 @@ fn handle_port_drag<S: 'static>(
                 let graph = (ctx.lens)(s);
                 let sc = graph.scale().max(f32::EPSILON);
                 let origin = graph.port_world_position(ep).unwrap_or([0.0, 0.0]);
-                let half = PORT_HIT_SIZE * 0.5;
+                let half = ctx.port_hit_size * 0.5;
                 let grab_x = (d.start_x - half).clamp(-half, half);
                 let grab_y = (d.start_y - half).clamp(-half, half);
                 let world = [origin[0] + grab_x + d.dx / sc, origin[1] + grab_y + d.dy / sc];
@@ -493,207 +519,5 @@ fn handle_port_keyboard_connect<S: 'static>(
                 Err(err) => tx.announce(format!("Cannot connect: {err}"), LiveRegion::Polite),
             }
         }
-    }
-}
-
-fn default_group_card(
-    node: &GraphNode,
-    selected: bool,
-    dragging: bool,
-    drop_target: bool,
-    k: &Kit,
-) -> El {
-    let [w, h] = node.size;
-    let border_width = if drop_target {
-        2.0
-    } else if selected || dragging {
-        1.5
-    } else {
-        1.0
-    };
-    let border_color = if drop_target || selected || dragging {
-        k.c.border_focus
-    } else {
-        k.c.border_strong
-    };
-    let fill_color = if drop_target {
-        k.alpha(k.c.border_focus, 0.12)
-    } else {
-        k.alpha(k.c.layer_02, 0.45)
-    };
-    let accent = kit_tone_color(k, node.tone);
-
-    let header = row()
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .child(el().size(7.0, 7.0).radius(3.5).fill(accent).a11y_hidden())
-        .child(
-            text(node.title.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .shrink()
-                .nowrap()
-                .truncate()
-                .unselectable(),
-        );
-
-    let mut content = col().w_full().h_full().child(header);
-    if let Some(sub) = &node.subtitle {
-        content = content.child(
-            el().w_full().px(10.0).child(
-                text(sub.clone())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .nowrap()
-                    .truncate()
-                    .unselectable(),
-            ),
-        );
-    }
-
-    let mut card = el()
-        .size(w, h)
-        .radius(k.radius.lg)
-        .fill(fill_color)
-        .border(border_width, border_color)
-        .hover_border(if selected || drop_target { k.c.border_focus } else { k.c.border_strong })
-        .clip_soft(0.0)
-        .child(content);
-
-    let label_max_w = (w * 0.44).max(24.0);
-    for port in &node.ports {
-        let Some([lx, ly]) = port_local_anchor_for_size(node, node.size, &port.id) else {
-            continue;
-        };
-        if ly < 32.0 && matches!(port.side, PortSide::Left | PortSide::Right) {
-            continue;
-        }
-        let label_el = port_caption_el(port.side, port.label.clone(), [lx, ly], [w, h], label_max_w, k);
-        card = card.child(label_el);
-    }
-    card
-}
-
-fn default_node_card(node: &GraphNode, selected: bool, dragging: bool, k: &Kit) -> El {
-    let [w, h] = node.size;
-    let border_width = if selected || dragging { 1.5 } else { 1.0 };
-    let border_color = if selected || dragging { k.c.border_focus } else { k.c.border_base };
-    let accent = kit_tone_color(k, node.tone);
-
-    let header = row()
-        .w_full()
-        .h(30.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .fill(k.c.layer_02)
-        .child(el().size(7.0, 7.0).radius(3.5).fill(accent).a11y_hidden())
-        .child(
-            text(node.title.clone())
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .grow(1.0)
-                .shrink()
-                .nowrap()
-                .truncate()
-                .unselectable(),
-        );
-
-    let divider = el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden();
-
-    let mut content = col().w_full().h_full().child(header).child(divider);
-    if let Some(sub) = &node.subtitle {
-        content = content.child(
-            el().w_full().px(10.0).pt(5.0).child(
-                text(sub.clone())
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .nowrap()
-                    .truncate()
-                    .unselectable(),
-            ),
-        );
-    }
-
-    let mut card = el()
-        .size(w, h)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(border_width, border_color)
-        .hover_border(if selected { k.c.border_focus } else { k.c.border_strong })
-        .clip_soft(0.0)
-        .child(content);
-
-    let label_max_w = (w * 0.44).max(24.0);
-    for port in &node.ports {
-        let Some([lx, ly]) = port_local_anchor_for_size(node, node.size, &port.id) else {
-            continue;
-        };
-        if ly < 32.0 && matches!(port.side, PortSide::Left | PortSide::Right) {
-            continue;
-        }
-        let caption = match &port.data_type {
-            Some(dt) if w >= 180.0 => [port.label.as_str(), " (", dt.as_str(), ")"].concat(),
-            _ => port.label.clone(),
-        };
-        let label_el = port_caption_el(port.side, caption, [lx, ly], [w, h], label_max_w, k);
-        card = card.child(label_el);
-    }
-
-    let layers = if dragging { &k.elevation.floating } else { &k.elevation.raised };
-    k.elevate(card, layers)
-}
-
-fn port_caption_el(
-    side: PortSide,
-    caption: String,
-    anchor: [f32; 2],
-    size: [f32; 2],
-    label_max_w: f32,
-    k: &Kit,
-) -> El {
-    let [lx, ly] = anchor;
-    let [w, h] = size;
-    let t = text(caption)
-        .font(k.ty.small)
-        .color(k.c.text_muted)
-        .nowrap()
-        .truncate()
-        .unselectable();
-    let max_x = (w - label_max_w - 4.0).max(4.0);
-    match side {
-        PortSide::Left => el()
-            .absolute(10.0, ly - 8.0)
-            .w(label_max_w)
-            .h(16.0)
-            .center_y()
-            .a11y_hidden()
-            .child(t),
-        PortSide::Right => row()
-            .absolute(w - label_max_w - 10.0, ly - 8.0)
-            .w(label_max_w)
-            .h(16.0)
-            .center_y()
-            .justify_end()
-            .a11y_hidden()
-            .child(t),
-        PortSide::Top => el()
-            .absolute((lx - label_max_w * 0.5).clamp(4.0, max_x), 32.0)
-            .w(label_max_w)
-            .h(14.0)
-            .center()
-            .a11y_hidden()
-            .child(t),
-        PortSide::Bottom => el()
-            .absolute((lx - label_max_w * 0.5).clamp(4.0, max_x), (h - 18.0).max(32.0))
-            .w(label_max_w)
-            .h(14.0)
-            .center()
-            .a11y_hidden()
-            .child(t),
     }
 }

@@ -12,7 +12,7 @@ use super::menu::{client_top_right, track_window_menu};
 use super::{
     FRAMED, SUBCLASS, State, SubclassRef, UnframedAction, adjust_track_height, borders, caption_hit,
     client_point, client_size, dpi_scaled_outer_size, fit_maximized, framed, hit_code, hit_test,
-    nccalcsize_restored, own_caption_button, unframed_action,
+    nccalcsize_restored, own_caption_button, screen_to_client, unframed_action,
 };
 use crate::platform::win32::{dpi_drag, minmaxinfo, nccalcsize, paint_wake};
 use crate::titlebar::{CaptionButton, CaptionState};
@@ -95,9 +95,29 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             // Only a press on a button Rune drew: a caption button the system reports anywhere
             // else is the system's own, and its default procedure handles it.
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if let Some(button) = own_caption_button(state, hwnd, wparam, lparam) => {
+                state.caption_dblclk.note_client_down();
                 state.set(hwnd, CaptionState::Pressed { button, over: true });
                 SetCapture(hwnd);
                 return 0;
+            }
+            WM_NCLBUTTONDOWN => {
+                state.caption_dblclk.note_nc_down(wparam, GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &state.drag_hits.borrow());
+            }
+            // `.window_drag_only()` keeps `HTCAPTION` for native drag, Snap, and right-click
+            // window menu while suppressing Windows' caption double-click zoom/restore (including
+            // cross-region `DragOnly -> Drag` within Windows' native double-click slop).
+            WM_NCLBUTTONDBLCLK
+                if state.caption_dblclk.should_suppress_dblclk(
+                    wparam,
+                    GetDpiForWindow(hwnd),
+                    screen_to_client(hwnd, lparam),
+                    &state.drag_hits.borrow(),
+                ) =>
+            {
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                state.caption_dblclk.note_client_down();
             }
             WM_LBUTTONUP if let CaptionState::Pressed { button, .. } = state.caption.get() => {
                 state.release(hwnd, button, caption_hit(state, hwnd, client_point(lparam)) == Some(button));

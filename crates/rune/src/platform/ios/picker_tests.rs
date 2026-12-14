@@ -181,6 +181,39 @@ fn take_pick_claims_dialog_once_and_delivers_single_and_multi_answers() {
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.many, vec![Ok(None)]);
 
+    // Request a multi-folder dialog and deliver multiple folder paths.
+    rt.update(|_: &mut S, tx: &mut Tx| {
+        tx.open_folders(
+            FileDialogOptions {
+                title: "Add Folders".into(),
+                directory: Some(PathBuf::from("/Work")),
+                ..Default::default()
+            }
+            .filter("Ignored", &["rs"]),
+            |s: &mut S, res, _| {
+                s.many.push(res.map_err(|e| e.0));
+            },
+        );
+    });
+    let req_folders = take_pick(rt.core_mut()).expect("multi-folder dialog claimed");
+    assert_eq!(req_folders.kind, FileDialogKind::Folder);
+    assert!(req_folders.multiple);
+    assert!(!req_folders.handles);
+    assert_eq!(
+        req_folders.content_types,
+        vec![ContentTypeSpec::Identifier("public.folder".into())],
+    );
+    assert_eq!(req_folders.directory, Some(PathBuf::from("/Work")));
+    rt.core_mut().answer_file_dialog(
+        req_folders.id,
+        paths_outcome(true, Some(vec![PathBuf::from("/Work/a"), PathBuf::from("/Work/b")])),
+    );
+    rt.frame(2.5 / 60.0);
+    assert_eq!(
+        rt.state.many[1],
+        Ok(Some(vec![PathBuf::from("/Work/a"), PathBuf::from("/Work/b")])),
+    );
+
     // Request a save dialog and answer with an error outcome.
     rt.update(|_: &mut S, tx: &mut Tx| {
         tx.save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
@@ -276,12 +309,13 @@ fn embed_frame_keeps_file_dialogs_for_ios_rune_view_and_refuses_without_opt_in()
     enable_host_file_dialogs(rt.core_mut());
     let mut clock = FrameClock::new(start);
 
-    // Path and handle dialogs: open_file, open_files, open_folder, save_file, pick_file, pick_files, pick_save_file.
+    // Path and handle dialogs: open_file, open_files, open_folder, open_folders, save_file, pick_file, pick_files, pick_save_file.
     let mut tick = start;
     for (i, expected) in [
         (FileDialogKind::Open, false, false),
         (FileDialogKind::Open, true, false),
         (FileDialogKind::Folder, false, false),
+        (FileDialogKind::Folder, true, false),
         (FileDialogKind::Save, false, false),
         (FileDialogKind::Open, false, true),
         (FileDialogKind::Open, true, true),
@@ -300,13 +334,16 @@ fn embed_frame_keeps_file_dialogs_for_ios_rune_view_and_refuses_without_opt_in()
             2 => tx.open_folder(FileDialogOptions::default(), |s: &mut S, res, _| {
                 s.single.push(res.map_err(|e| e.0));
             }),
-            3 => tx.save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+            3 => tx.open_folders(FileDialogOptions::default(), |s: &mut S, res, _| {
+                s.many.push(res.map_err(|e| e.0));
+            }),
+            4 => tx.save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
                 s.single.push(res.map_err(|e| e.0));
             }),
-            4 => tx.pick_file(FileDialogOptions::default(), |s: &mut S, res, _| {
+            5 => tx.pick_file(FileDialogOptions::default(), |s: &mut S, res, _| {
                 s.handle_names.push(res.map(|h| h.map(|f| f.name().to_owned())).map_err(|e| e.0));
             }),
-            5 => tx.pick_files(FileDialogOptions::default(), |s: &mut S, res, _| {
+            6 => tx.pick_files(FileDialogOptions::default(), |s: &mut S, res, _| {
                 s.handles_counts.push(res.map(|hs| hs.map(|v| v.len())).map_err(|e| e.0));
             }),
             _ => tx.pick_save_file(FileDialogOptions::default(), |s: &mut S, res, _| {
@@ -325,7 +362,7 @@ fn embed_frame_keeps_file_dialogs_for_ios_rune_view_and_refuses_without_opt_in()
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.single, vec![Ok(None), Ok(None), Ok(None)]);
-    assert_eq!(rt.state.many, vec![Ok(None)]);
+    assert_eq!(rt.state.many, vec![Ok(None), Ok(None)]);
     assert_eq!(rt.state.handle_names, vec![Ok(None), Ok(None)]);
     assert_eq!(rt.state.handles_counts, vec![Ok(None)]);
 

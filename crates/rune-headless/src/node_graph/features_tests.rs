@@ -1,7 +1,6 @@
 use rune::{Cx, El, Env, Key, KeyEvent, MagnifyEvent, Mods, Path, Runtime, Tx, WheelEvent, col};
 
 use super::*;
-use crate::Kit;
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-2
@@ -35,12 +34,11 @@ fn node_graph_wheel_mode_zoom_and_pan_modifiers() {
         graph: NodeGraphState,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(800.0, 600.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("ng-wheel")
                 .wheel_mode(WheelMode::Zoom)
-                .build(&s.graph, [800.0, 600.0], &kit),
+                .build(&s.graph, [800.0, 600.0]),
         )
     }
 
@@ -365,7 +363,6 @@ fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(800.0, 600.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("reparent")
@@ -373,7 +370,7 @@ fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
                     a.allow_drop || parent.is_none() || node.as_str() != "n1"
                 })
                 .on_change(|a, ch, _| a.changes.push(ch))
-                .build(&s.graph, [800.0, 600.0], &kit),
+                .build(&s.graph, [800.0, 600.0]),
         )
     }
 
@@ -445,14 +442,13 @@ fn independent_xy_snap_and_two_axis_grid() {
     assert_eq!(g.snap_grid_xy(), Some([16.0, 16.0]));
 
     // Two-axis GridStyle produces non-empty shapes for both dots and lines (and single-axis lines).
-    let kit = Kit::neutral(true);
     g.measure_viewport([400.0, 300.0], 0.0, 0.25, 8.0);
     for grid in [
         GridStyle::dots_xy([48.0, 18.0]),
         GridStyle::lines_xy([64.0, 20.0]),
         GridStyle::lines_xy([40.0, 0.0]),
     ] {
-        g.prepare_build(&kit, grid, 120.0);
+        g.prepare_build(NodeGraphLook::dark(), grid, 120.0);
         assert!(!g.grid_shape().get().is_empty(), "grid {grid:?} should emit primitives");
     }
     assert_eq!(GridStyle::dots_xy([48.0, 18.0]).spacing_xy(), Some([48.0, 18.0]));
@@ -463,12 +459,11 @@ fn independent_xy_snap_and_two_axis_grid() {
         graph: NodeGraphState,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(400.0, 300.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("xy-nudge")
                 .grid(GridStyle::dots_xy([40.0, 12.0]))
-                .build(&s.graph, [400.0, 300.0], &kit),
+                .build(&s.graph, [400.0, 300.0]),
         )
     }
     let mut ng = NodeGraphState::new().with_snap_grid_xy([40.0, 12.0]);
@@ -525,11 +520,10 @@ fn custom_edge_router_drives_draw_hit_test_culling_and_midpoint() {
     assert!(close(back_mid[1], -120.0), "expected midpoint on y=-120 detour, got {back_mid:?}");
 
     // Culling uses custom path bounds: viewport centered around y=-120 still paints the back-edge!
-    let kit = Kit::neutral(true);
     g.measure_viewport([200.0, 100.0], 0.0, 0.25, 8.0);
     let mut tx = Tx::default();
     g.camera_mut().fit_rect([120.0, -150.0, 160.0, 60.0], &mut tx);
-    g.prepare_build(&kit, GridStyle::None, 0.0);
+    g.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
     assert!(!g.edges_shape().get().is_empty());
 
     // Clearing the router restores built-in hit testing (y = -120 no longer hits).
@@ -546,7 +540,6 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         let mut builder = NodeGraph::new(|a: &mut App| &mut a.graph).key("lbl");
         if s.clickable {
             builder = builder.on_edge_label_press(|a, edge_id, _| {
@@ -560,7 +553,7 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
                 }
             });
         }
-        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0], &kit))
+        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0]))
     }
 
     let mut graph = NodeGraphState::new();
@@ -608,4 +601,109 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.graph.edge(&"e1".into()).unwrap().label.as_deref(), Some("OR"));
     assert_eq!(rt.state.pressed.len(), 3);
+}
+
+#[test]
+fn enlarged_port_keeps_off_edge_node_mounted_with_zero_overscan() {
+    struct App {
+        graph: NodeGraphState,
+        port_radius: f32,
+        port_hit_size: f32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("port-cull")
+                .overscan(0.0)
+                .port_radius(s.port_radius)
+                .port_hit_size(s.port_hit_size)
+                .build(&s.graph, [800.0, 600.0]),
+        )
+    }
+
+    // At 800x600 scale 1.0, visible_world spans roughly x in [-399.5, 400.5].
+    // Placing `off` at x = 416.0 puts its left-side port anchor 15.5 world pts past the edge.
+    let mut graph = NodeGraphState::new();
+    graph.add_node(step_node("off", "Off-edge", [416.0, -30.0]));
+
+    let mut rt = Runtime::new(
+        App { graph, port_radius: DEFAULT_PORT_RADIUS, port_hit_size: DEFAULT_PORT_HIT_SIZE },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let node_key = node_el_key("port-cull", &"off".into());
+    let port_key = port_el_key("port-cull", &"off".into(), &"in".into());
+    assert!(rt.state.graph.visible_node_ids([800.0, 600.0], 0.0).is_empty());
+
+    // Default port radius (5.0 => active 6.0) and hit size (18.0 => half 9.0) do not reach 15.5.
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+
+    // Enlarged hit target (40.0 => half 20.0 > 15.5) keeps the node and port mounted.
+    rt.update(|s, _| s.port_hit_size = 40.0);
+    rt.frame(1.0 / 60.0);
+    let elems = rt.elements();
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(port_key.as_str())));
+
+    // Enlarged port radius (16.0 => active dot extent 19.2 > 15.5) also keeps it mounted.
+    rt.update(|s, _| {
+        s.port_hit_size = DEFAULT_PORT_HIT_SIZE;
+        s.port_radius = 16.0;
+    });
+    rt.frame(1.0 / 60.0);
+    let elems = rt.elements();
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(port_key.as_str())));
+}
+
+#[test]
+fn thick_edge_outside_viewport_centerline_is_not_culled_when_stroke_or_glow_intersects() {
+    let mut g = NodeGraphState::new();
+    // At 800x600 scale 1.0, visible_world spans y in [-299.5, 300.5].
+    // Straight edge centerline at y = -332.0 sits 32.5 world pts above the top edge (> 24.0).
+    g.add_node(
+        GraphNode::new("a", "A", [-200.0, -362.0])
+            .size(120.0, 60.0)
+            .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5)),
+    );
+    g.add_node(
+        GraphNode::new("b", "B", [80.0, -362.0])
+            .size(120.0, 60.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)),
+    );
+    let edge = GraphEdge::new("e1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Straight);
+    g.add_edge(edge.clone());
+    g.measure_viewport([800.0, 600.0], 0.0, 0.25, 8.0);
+
+    // Default edge_width (1.75 => pad 24.0 < 32.5) stays culled.
+    g.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
+    assert!(g.edges_shape().get().is_empty());
+
+    // Thick edge (80.0 => half-stroke 40.0 > 32.5) intersects the viewport and is NOT culled.
+    let mut thick = NodeGraphLook::dark();
+    thick.edge_width = 80.0;
+    g.prepare_build(thick, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
+
+    // Custom-routed thick path also uses the expanded stroke margin.
+    g.set_edge_router(|from, _fs, to, _ts, _edge| Some(Path::new().move_to(from).line_to(to)));
+    g.prepare_build(thick, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
+    g.clear_edge_router();
+
+    // Selection extra + glow halo (60.0 + 4.0 + 3.0 = 67.0 => half 33.5 > 32.5) keeps selected
+    // edge painted while unselected resting edge (60.0 => half 30.0 < 32.5) stays culled.
+    let mut glow_look = NodeGraphLook::dark();
+    glow_look.edge_width = 60.0;
+    glow_look.edge_selected_extra = 4.0;
+    g.prepare_build(glow_look, GridStyle::None, 0.0);
+    assert!(g.edges_shape().get().is_empty());
+    g.select_edge(&edge.id, false);
+    g.prepare_build(glow_look, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
 }

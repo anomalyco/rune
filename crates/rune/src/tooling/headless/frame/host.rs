@@ -109,7 +109,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 self.state.reblend_offscreen(self.app.rt_mut());
                 true
             }
-            #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,

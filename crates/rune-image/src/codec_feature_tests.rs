@@ -246,4 +246,61 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         !manifest.contains("wasm-image"),
         "crates/rune-image/Cargo.toml must not declare duplicate renamed image dependency"
     );
+    assert!(
+        !default_line.contains(r#""svg-text""#),
+        "feature `svg-text` must remain opt-in and off by default: {default_line}"
+    );
+    assert!(
+        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "resvg/text"]"#)),
+        "feature `svg-text` must be declared in crates/rune-image/Cargo.toml"
+    );
+}
+
+#[cfg(all(feature = "svg", not(feature = "svg-text")))]
+#[test]
+fn svg_rgba_with_options_gates_text_fonts_behind_svg_text_feature() {
+    let vector_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00ff00"/></svg>"##;
+
+    // Vector-only options (and whitespace-only fallback_family) succeed without `svg-text`.
+    let (w, h, rgba) =
+        crate::svg_rgba_with_options(vector_svg, &crate::SvgRasterOptions::new(16))
+            .expect("vector-only svg_rgba_with_options must succeed without `svg-text`");
+    assert_eq!((w, h), (16, 16));
+    assert!(rgba.chunks_exact(4).any(|px| px[1] > 200 && px[3] == 255));
+
+    let ws_opts = crate::SvgRasterOptions::new(16).fallback_family("   ");
+    assert!(
+        crate::svg_rgba_with_options(vector_svg, &ws_opts).is_ok(),
+        "whitespace-only fallback_family is ignored and stays on the vector path"
+    );
+
+    // Supplying font bytes or a non-empty fallback family fails with an error naming `svg-text`.
+    let font_err = crate::svg_rgba_with_options(
+        vector_svg,
+        &crate::SvgRasterOptions::new(16).font_bytes(&b"dummy-font"[..]),
+    )
+    .expect_err("font_bytes must require `svg-text`");
+    assert!(
+        font_err.0.contains("`svg-text`"),
+        "expected `svg-text` in font_bytes error: {font_err}"
+    );
+
+    let fallback_err = crate::svg_rgba_with_options(
+        vector_svg,
+        &crate::SvgRasterOptions::new(16).fallback_family("SlideSans"),
+    )
+    .expect_err("fallback_family must require `svg-text`");
+    assert!(
+        fallback_err.0.contains("`svg-text`"),
+        "expected `svg-text` in fallback_family error: {fallback_err}"
+    );
+}
+
+#[cfg(not(feature = "svg"))]
+#[test]
+fn svg_rgba_with_options_reports_svg_feature_when_svg_is_disabled() {
+    let vector_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00ff00"/></svg>"##;
+    let err = crate::svg_rgba_with_options(vector_svg, &crate::SvgRasterOptions::new(16))
+        .expect_err("svg_rgba_with_options must fail when `svg` is disabled");
+    assert!(err.0.contains("`svg`"), "expected `svg` in error: {err}");
 }

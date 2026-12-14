@@ -541,6 +541,7 @@ impl Swapchain for NativeSwapchain {
                 raw: self.images[index as usize],
                 drop_guard: None,
                 memory: crate::vulkan::TextureMemory::External,
+                dedicated_slot: false,
                 format: self.config.format,
                 copy_size: crate::CopyExtent {
                     width: self.config.extent.width,

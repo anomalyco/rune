@@ -116,7 +116,7 @@ impl RuntimeCore {
             if any_turned && (self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0) {
                 return true;
             }
-            if self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag && r[2] > r[0] && r[3] > r[1] {
+            if self.tree.nodes[i].window_drag().is_drag() && r[2] > r[0] && r[3] > r[1] {
                 has_drag = true;
                 bounds[0] = bounds[0].min(r[0]);
                 bounds[1] = bounds[1].min(r[1]);

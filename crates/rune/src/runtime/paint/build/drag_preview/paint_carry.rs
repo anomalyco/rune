@@ -20,6 +20,7 @@ pub(crate) struct PaintCarry<'a> {
     wayland_blur_materials: bool,
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
+    suppress_under_punch: bool,
     materials_len: usize,
     material_fallbacks_len: usize,
     wayland_material_blurs_len: usize,
@@ -87,6 +88,7 @@ impl Drop for PaintCarry<'_> {
             paint.windows_acrylic_materials = self.windows_acrylic_materials;
             paint.windows_material_draws.truncate(self.windows_material_draws_len);
         }
+        paint.suppress_under_punch = self.suppress_under_punch;
         paint.materials.truncate(self.materials_len);
         paint.material_fallbacks.truncate(self.material_fallbacks_len);
         paint.wayland_material_blurs.truncate(self.wayland_material_blurs_len);
@@ -146,6 +148,7 @@ impl RuntimeCore {
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
+            suppress_under_punch: std::mem::replace(&mut self.paint.suppress_under_punch, true),
             materials_len: self.paint.materials.len(),
             material_fallbacks_len: self.paint.material_fallbacks.len(),
             wayland_material_blurs_len: self.paint.wayland_material_blurs.len(),

@@ -52,6 +52,21 @@ fn scripted_file_dialogs_tolerate_poisoned_responses_mutex() {
         Ok(Some(vec![PathBuf::from("one.csv"), PathBuf::from("two.csv")]))
     );
 
+    let open_folders = FileDialogs::scripted_folders([Some(vec![
+        PathBuf::from("dir-a"),
+        PathBuf::from("dir-b"),
+    ])]);
+    let mf = scripted_mutex(&open_folders);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = mf.lock().unwrap();
+        panic!("poison open_folders");
+    })).is_err());
+    assert!(mf.is_poisoned());
+    assert_eq!(
+        poll_ready(open_folders.open_folders(FileDialogOptions::default())),
+        Ok(Some(vec![PathBuf::from("dir-a"), PathBuf::from("dir-b")]))
+    );
+
     let pick = FileDialogs::scripted([ScriptedFileDialog {
         kind: FileDialogKind::Open,
         path: Some(PathBuf::from("beta.txt")),

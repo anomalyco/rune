@@ -160,7 +160,7 @@ pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
 #[cfg(target_os = "windows")]
-pub(crate) use input::titlebar::{DragHit, drag_hit_at};
+pub(crate) use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};

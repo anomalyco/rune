@@ -151,6 +151,7 @@ pub use shelf::{
 pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
+pub use svg::{SvgRasterOptions, svg_rgba_with_options};
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;

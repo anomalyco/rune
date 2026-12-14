@@ -402,6 +402,7 @@ impl super::Device {
             raw: vk_image,
             drop_guard,
             memory,
+            dedicated_slot: false,
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
@@ -1167,7 +1168,7 @@ impl crate::Device for super::Device {
             gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(_)
         );
         let mut reserved_dedicated_slot = wants_dedicated
-            && try_reserve_dedicated_host_slot(
+            && try_reserve_dedicated_slot(
                 &self.shared.dedicated_host_buffers,
                 self.shared.dedicated_host_buffer_cap,
             );
@@ -1186,7 +1187,7 @@ impl crate::Device for super::Device {
                 }) {
                     Ok(allocation) => allocation,
                     Err(_) => {
-                        release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
+                        release_dedicated_slot(&self.shared.dedicated_host_buffers);
                         reserved_dedicated_slot = false;
                         allocator
                             .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
@@ -1228,7 +1229,7 @@ impl crate::Device for super::Device {
                 log::warn!("Failed to free buffer allocation after bind failure: {free_err}");
             }
             if reserved_dedicated_slot {
-                release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
+                release_dedicated_slot(&self.shared.dedicated_host_buffers);
             }
             return Err(super::map_host_device_oom_and_ioca_err(err));
         }
@@ -1266,7 +1267,7 @@ impl crate::Device for super::Device {
                             log::warn!("Failed to free buffer allocation: {err}");
                         }
                         if dedicated_host {
-                            release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
+                            release_dedicated_slot(&self.shared.dedicated_host_buffers);
                         }
                     }
                     super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
@@ -1378,44 +1379,97 @@ impl crate::Device for super::Device {
 
         let name = desc.label.unwrap_or("Unlabeled texture");
 
-        let allocation = self
-            .mem_allocator
-            .lock()
-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-                name,
-                requirements: vk::MemoryRequirements {
-                    memory_type_bits: image.requirements.memory_type_bits
-                        & self.valid_ash_memory_types,
-                    ..image.requirements
-                },
-                location: gpu_allocator::MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-            })
-            .inspect_err(|_| {
-                unsafe { self.shared.raw.destroy_image(image.raw, None) };
-            })?;
+        let alloc_requirements = vk::MemoryRequirements {
+            memory_type_bits: image.requirements.memory_type_bits & self.valid_ash_memory_types,
+            ..image.requirements
+        };
+        let wants_dedicated = matches!(
+            device_image_allocation_scheme(
+                image.raw,
+                image.requirements.size,
+                self.shared.private_caps.dedicated_allocation,
+            ),
+            gpu_allocator::vulkan::AllocationScheme::DedicatedImage(_)
+        );
+        let mut reserved_dedicated_slot = wants_dedicated
+            && try_reserve_dedicated_slot(
+                &self.shared.dedicated_device_images,
+                self.shared.dedicated_device_image_cap,
+            );
 
-        self.counters.texture_memory.add(allocation.size() as isize);
+        let allocation = {
+            let mut allocator = self.mem_allocator.lock();
+            if reserved_dedicated_slot {
+                match allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                    name,
+                    requirements: alloc_requirements,
+                    location: gpu_allocator::MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::DedicatedImage(
+                        image.raw,
+                    ),
+                }) {
+                    Ok(allocation) => allocation,
+                    Err(_) => {
+                        release_dedicated_slot(&self.shared.dedicated_device_images);
+                        reserved_dedicated_slot = false;
+                        allocator
+                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                                name,
+                                requirements: alloc_requirements,
+                                location: gpu_allocator::MemoryLocation::GpuOnly,
+                                linear: false,
+                                allocation_scheme:
+                                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                            })
+                            .inspect_err(|_| {
+                                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                            })?
+                    }
+                }
+            } else {
+                allocator
+                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                        name,
+                        requirements: alloc_requirements,
+                        location: gpu_allocator::MemoryLocation::GpuOnly,
+                        linear: false,
+                        allocation_scheme:
+                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    })
+                    .inspect_err(|_| {
+                        unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                    })?
+            }
+        };
 
-        unsafe {
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_image_memory(image.raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_image(image.raw, None) };
-        })?;
+            if let Err(free_err) = self.mem_allocator.lock().free(allocation) {
+                log::warn!("Failed to free texture allocation after bind failure: {free_err}");
+            }
+            if reserved_dedicated_slot {
+                release_dedicated_slot(&self.shared.dedicated_device_images);
+            }
+            return Err(super::map_host_device_oom_err(err));
+        }
 
-        Ok(unsafe {
+        self.counters.texture_memory.add(allocation.size() as isize);
+
+        let mut texture = unsafe {
             self.texture_from_raw(
                 image.raw,
                 desc,
                 None,
                 super::TextureMemory::Allocation(allocation),
             )
-        })
+        };
+        texture.dedicated_slot = reserved_dedicated_slot;
+        Ok(texture)
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
@@ -1435,6 +1489,9 @@ impl crate::Device for super::Device {
                 self.shared.raw.free_memory(memory, None);
             },
             super::TextureMemory::External => {}
+        }
+        if texture.dedicated_slot {
+            release_dedicated_slot(&self.shared.dedicated_device_images);
         }
 
         self.counters.textures.sub(1);
@@ -3326,8 +3383,31 @@ pub(super) fn dedicated_host_buffer_cap(max_memory_allocation_count: u32) -> u32
     (max_memory_allocation_count / 8).min(MAX_DEDICATED_HOST_BUFFERS)
 }
 
-/// Rune: atomically reserves one dedicated host-buffer slot if below `cap`.
-fn try_reserve_dedicated_host_slot(
+/// Rune: minimum memory-requirement size (256 KiB) at which device-local Vulkan
+/// textures (`GpuOnly`) use `AllocationScheme::DedicatedImage` instead of
+/// `gpu-allocator` suballocation.
+///
+/// `gpu-allocator` 0.28.0 scans `memory_blocks` in reverse (`.rev()`), so a small
+/// long-lived texture re-created by an open surface while another window's block
+/// is newest can land inside that transient 4–8 MiB block and pin it after the
+/// window closes. Dedicating `>= 256 KiB` textures immediately returns a closed
+/// window's textures to the driver on drop while keeping `< 256 KiB` textures
+/// suballocated well below Vulkan's `maxMemoryAllocationCount`.
+const DEDICATED_DEVICE_IMAGE_THRESHOLD: u64 = 256 * 1024;
+
+/// Rune: upper bound on simultaneous dedicated device-local textures
+/// (`4096 / 4 = 1024` on minimum-spec Vulkan devices), keeping combined dedicated
+/// host-buffer (`512`) and device-image (`1024`) allocations (`1536`) well below
+/// `maxMemoryAllocationCount` (`4096`).
+pub(super) const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
+
+/// Rune: computes the per-device cap on concurrent dedicated device-local textures.
+pub(super) fn dedicated_device_image_cap(max_memory_allocation_count: u32) -> u32 {
+    (max_memory_allocation_count / 4).min(MAX_DEDICATED_DEVICE_IMAGES)
+}
+
+/// Rune: atomically reserves one dedicated allocation slot if below `cap`.
+fn try_reserve_dedicated_slot(
     counter: &core::sync::atomic::AtomicU32,
     cap: u32,
 ) -> bool {
@@ -3349,13 +3429,13 @@ fn try_reserve_dedicated_host_slot(
     }
 }
 
-/// Rune: releases one previously reserved dedicated host-buffer slot without underflow.
-fn release_dedicated_host_slot(counter: &core::sync::atomic::AtomicU32) {
+/// Rune: releases one previously reserved dedicated allocation slot without underflow.
+fn release_dedicated_slot(counter: &core::sync::atomic::AtomicU32) {
     use core::sync::atomic::Ordering;
     let mut current = counter.load(Ordering::Relaxed);
     loop {
         let Some(next) = current.checked_sub(1) else {
-            debug_assert!(false, "dedicated_host_buffers counter underflow");
+            debug_assert!(false, "dedicated allocation slot counter underflow");
             return;
         };
         match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
@@ -3384,6 +3464,24 @@ fn host_buffer_allocation_scheme(
             gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
         }
         _ => gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+    }
+}
+
+/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan device-local image.
+///
+/// `gpu-allocator` 0.28.0 unconditionally chains `vk::MemoryDedicatedAllocateInfo`
+/// onto `VkMemoryAllocateInfo::pNext` for `DedicatedImage`, which is only valid
+/// when `supports_dedicated` is true (Vulkan 1.1+ on both instance and device, or
+/// `VK_KHR_dedicated_allocation` enabled).
+fn device_image_allocation_scheme(
+    raw: vk::Image,
+    size: u64,
+    supports_dedicated: bool,
+) -> gpu_allocator::vulkan::AllocationScheme {
+    if supports_dedicated && size >= DEDICATED_DEVICE_IMAGE_THRESHOLD {
+        gpu_allocator::vulkan::AllocationScheme::DedicatedImage(raw)
+    } else {
+        gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
     }
 }
 
@@ -3478,8 +3576,8 @@ mod host_buffer_allocation_scheme_tests {
     #[test]
     fn dedicated_host_buffer_slot_cap_reserves_up_to_cap_and_releases() {
         use super::{
-            dedicated_host_buffer_cap, release_dedicated_host_slot,
-            try_reserve_dedicated_host_slot, MAX_DEDICATED_HOST_BUFFERS,
+            dedicated_host_buffer_cap, release_dedicated_slot, try_reserve_dedicated_slot,
+            MAX_DEDICATED_HOST_BUFFERS,
         };
         use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -3492,25 +3590,110 @@ mod host_buffer_allocation_scheme_tests {
         );
 
         let zero = AtomicU32::new(0);
-        assert!(!try_reserve_dedicated_host_slot(&zero, 0));
+        assert!(!try_reserve_dedicated_slot(&zero, 0));
         assert_eq!(zero.load(Ordering::Relaxed), 0);
 
         let counter = AtomicU32::new(0);
         let cap = 3;
         for expected in 1..=cap {
-            assert!(try_reserve_dedicated_host_slot(&counter, cap));
+            assert!(try_reserve_dedicated_slot(&counter, cap));
             assert_eq!(counter.load(Ordering::Relaxed), expected);
         }
-        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
         assert_eq!(counter.load(Ordering::Relaxed), cap);
 
-        release_dedicated_host_slot(&counter);
+        release_dedicated_slot(&counter);
         assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
-        assert!(try_reserve_dedicated_host_slot(&counter, cap));
-        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
+        assert!(try_reserve_dedicated_slot(&counter, cap));
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
 
         for _ in 0..cap {
-            release_dedicated_host_slot(&counter);
+            release_dedicated_slot(&counter);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn device_images_dedicate_at_and_above_threshold_when_supported() {
+        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
+
+        let img = vk::Image::from_raw(0x1234);
+        assert_eq!(
+            device_image_allocation_scheme(img, 0, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 4, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD - 1, true),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, true),
+            AllocationScheme::DedicatedImage(img)
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 8 * 1024 * 1024, true),
+            AllocationScheme::DedicatedImage(img)
+        );
+    }
+
+    #[test]
+    fn device_images_stay_managed_without_dedicated_support() {
+        use super::{device_image_allocation_scheme, DEDICATED_DEVICE_IMAGE_THRESHOLD};
+
+        let img = vk::Image::from_raw(0x5678);
+        assert_eq!(
+            device_image_allocation_scheme(img, DEDICATED_DEVICE_IMAGE_THRESHOLD, false),
+            AllocationScheme::GpuAllocatorManaged
+        );
+        assert_eq!(
+            device_image_allocation_scheme(img, 16 * 1024 * 1024, false),
+            AllocationScheme::GpuAllocatorManaged
+        );
+    }
+
+    #[test]
+    fn dedicated_device_image_slot_cap_exhaustion_fallback_and_release() {
+        use super::{
+            dedicated_device_image_cap, dedicated_host_buffer_cap, release_dedicated_slot,
+            try_reserve_dedicated_slot, MAX_DEDICATED_DEVICE_IMAGES,
+        };
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        assert_eq!(dedicated_device_image_cap(0), 0);
+        assert_eq!(dedicated_device_image_cap(64), 16);
+        assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
+        assert_eq!(
+            dedicated_device_image_cap(u32::MAX),
+            MAX_DEDICATED_DEVICE_IMAGES
+        );
+        assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
+
+        let zero = AtomicU32::new(0);
+        assert!(!try_reserve_dedicated_slot(&zero, 0));
+        assert_eq!(zero.load(Ordering::Relaxed), 0);
+
+        let counter = AtomicU32::new(0);
+        let cap = 4;
+        for expected in 1..=cap {
+            assert!(try_reserve_dedicated_slot(&counter, cap));
+            assert_eq!(counter.load(Ordering::Relaxed), expected);
+        }
+        // Exhausted cap refuses further dedicated slots (caller falls back to GpuAllocatorManaged).
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+        assert_eq!(counter.load(Ordering::Relaxed), cap);
+
+        // Releasing a slot restores capacity for the next dedicated device image.
+        release_dedicated_slot(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
+        assert!(try_reserve_dedicated_slot(&counter, cap));
+        assert!(!try_reserve_dedicated_slot(&counter, cap));
+
+        for _ in 0..cap {
+            release_dedicated_slot(&counter);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }

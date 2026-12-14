@@ -1,0 +1,1 @@
+- Migrated the `Kit`-free `NodeGraph` behavioral engine into `rune-headless` (`feature = "node-graph"`), unified canvas/edge/port/focus styling under `NodeGraphLook` (`.look()`, `.with_look()`, `.edge_width()`, `.port_radius()`, `.port_hit_size()`), and thinned `rune-kit-core::node_graph` into a `Kit`-themed wrapper via `look_from_kit`.

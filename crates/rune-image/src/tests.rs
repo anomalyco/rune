@@ -974,7 +974,7 @@ fn to_rgba_roundtrips_every_supported_format() {
     }
 
     // 6. AVIF still (under avif feature)
-    #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
         let bytes = std::fs::read(&path).unwrap();

@@ -426,6 +426,8 @@ struct FrameState {
     ))]
     external_wake: bool,
     #[cfg(target_os = "windows")]
+    under_alpha_checked: bool,
+    #[cfg(target_os = "windows")]
     win32_ime: reacquire::DeferredIme,
 }
 

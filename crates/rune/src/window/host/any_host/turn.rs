@@ -290,6 +290,11 @@ impl Host {
         if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
             w.request_redraw();
         }
+        // No `El::native_view_under` has been mounted for `OPAQUE_AFTER`: redraw to restore opaque alpha.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &mut self.win && w.native.under_alpha.opaque_due(crate::time::now()) {
+            w.request_redraw();
+        }
         if let Some(w) = &mut self.win && let Some((retry, until)) = w.first_frame.deadline() && retry <= crate::time::now() {
             if until <= crate::time::now() {
                 let notified = w.first_frame.notified();

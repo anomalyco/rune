@@ -122,6 +122,54 @@ impl FrameHost for WindowFrame<'_> {
                 &msg,
             );
         }
+        // Restore `Opaque` swap-chain alpha once `El::native_view_under`'s 2 s cooldown elapses.
+        #[cfg(target_os = "windows")]
+        {
+            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
+            let transparent = self.host.options.transparent;
+            let restore_opaque = self.host.win.as_mut().is_some_and(|w| {
+                let inputs = crate::window::win32::alpha::UnderAlphaInputs {
+                    has_under: false,
+                    has_handover: w.native.mode.handover().is_some(),
+                    rebinding: matches!(
+                        w.native.mode,
+                        crate::window::win32::handover::SurfaceMode::Rebinding { .. }
+                    ),
+                    is_premultiplied: w.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    fixed_premultiplied: crate::window::win32::handover::hold_premultiplied(
+                        transparent,
+                        vendor,
+                        w.config.alpha_mode,
+                    ),
+                    #[cfg(feature = "media")]
+                    external_premultiplied: w.native.video_layers.wants_premultiplied(),
+                    #[cfg(not(feature = "media"))]
+                    external_premultiplied: false,
+                    now: gate_now,
+                };
+                w.native.under_alpha.poll_opaque_restore(inputs)
+            });
+            if restore_opaque {
+                if let Err(error) = self.host.rebind_alpha(false) {
+                    if let Some(w) = self.host.win.as_mut() {
+                        w.native.under_alpha.on_rebind_failed(false);
+                    }
+                    eprintln!("rune: couldn't restore opaque swap-chain alpha after native_view_under: {error}");
+                }
+                #[cfg(feature = "media")]
+                if let Some(w) = self.host.win.as_mut() {
+                    let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
+                    let base = crate::window::win32::handover::hold_premultiplied(
+                        self.host.options.transparent,
+                        vendor,
+                        w.config.alpha_mode,
+                    );
+                    w.native
+                        .video_layers
+                        .hold_premultiplied(base || w.native.under_alpha.is_holding_premultiplied());
+                }
+            }
+        }
         // Win11 compositor-clock pacing gates 1 present per vblank tick BEFORE checking `slot`
         // so skipped duplicate/mixed-refresh wakes never touch the swap-chain semaphore, while
         // `slot` (`FRAME_LATENCY = 2`) stays active alongside it to bound GPU queue depth.
@@ -443,6 +491,15 @@ impl FrameHost for WindowFrame<'_> {
                 .rt_mut()
                 .paint
                 .set_windows_acrylic_materials(l.native.materials.native());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let suppress = crate::window::win32::alpha::should_suppress_under_punch(
+                l.native.mode.handover().is_some(),
+                l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                l.native.under_alpha.is_refused(),
+            );
+            self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         }
         if self.host.frame_reports.wanted() {
             self.host.frame_reports.set_refresh(display_hz(l));
