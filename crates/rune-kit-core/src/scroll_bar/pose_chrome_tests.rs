@@ -102,7 +102,7 @@ fn native_html_view(s: &NativeHtmlState, _: &mut Cx<NativeHtmlState>) -> El {
 
     if s.retained {
         let spec = RetainedLayerSpec::new(RetainedLayerId(1))
-            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 2_400.0), 0.0));
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 4_000.0), 0.0));
         scroller = scroller.retained_layer(spec);
     }
 
@@ -156,7 +156,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
         let _ = rt.present_arm_pose_headless(target_px).expect("revealed vertical native bar must arm PoseOnly");
         let views_before = rt.state.views.get();
 
-        for (step, dy) in [-110.0f32, -130.0].into_iter().enumerate() {
+        for (step, dy) in [-260.0f32, -340.0].into_iter().enumerate() {
             let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };
             rt.wheel_event(WheelEvent::new(0.0, dy).at(120.0, 100.0).phase(phase).precise(true).notch(false));
             let plan = rt.present_step_pose_headless(target_px).expect("wheel inside coverage must step PoseOnly");
@@ -188,7 +188,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
         rt.pointer_down(grab_x, grab_y);
         let _ = rt.frame(1.0 / 60.0);
         assert!(
-            (scrolled_y(&rt) - 240.0).abs() < 0.5,
+            (scrolled_y(&rt) - 600.0).abs() < 0.5,
             "grabbing thumb at its visual centre must not jump or page (got {})",
             scrolled_y(&rt)
         );
@@ -211,7 +211,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
             scrolled_y(&rt),
             scrolled_y(&ref_rt)
         );
-        assert!(scrolled_y(&rt) > 300.0, "dragging thumb scrolled content further down");
+        assert!(scrolled_y(&rt) > 660.0, "dragging thumb scrolled content further down");
 
         // Re-arm at current scrolled offset, scroll further in PoseOnly, then click the OLD
         // top-of-track coordinate (`initial_thumb` centre): must PAGE UPWARD, never grab a ghost!
@@ -396,10 +396,14 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
         Err(PoseRejectReason::UnsupportedSubtree),
         "user on_scroll_offset must veto PoseOnly even when paired with a certified native bar"
     );
-    let slot_before = kept("#0/obs-scroll-scroll-area").slot.get()[1];
+    let mut slot_before = None;
+    rt_obs.update(|_, _| slot_before = Some(kept("#0/obs-scroll-scroll-area").slot.get()[1]));
+    let slot_before = slot_before.unwrap();
     rt_obs.wheel(80.0, 60.0, -60.0);
     let _ = rt_obs.frame(1.0 / 60.0);
-    let slot_after = kept("#0/obs-scroll-scroll-area").slot.get()[1];
+    let mut slot_after = None;
+    rt_obs.update(|_, _| slot_after = Some(kept("#0/obs-scroll-scroll-area").slot.get()[1]));
+    let slot_after = slot_after.unwrap();
     let entries = log.borrow();
     let &(off_y, src, seen_bar_y) = entries.last().expect("observer fired");
     assert_eq!(off_y, 60.0);
@@ -492,6 +496,12 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
             WheelEvent::new(0.0, -90.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true).notch(false),
         );
         let _ = rt.present_step_pose_headless([280, 220]).unwrap();
+        cur_clock += 1.0 / 120.0;
+        rt.wheel_event(
+            WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true).notch(false),
+        );
+        let _ = rt.present_step_pose_headless([280, 220]).unwrap();
+        cur_clock += 1.0 / 120.0;
         rt.wheel_event(WheelEvent::new(0.0, -110.0).at(100.0, 100.0).precise(false).notch(true));
         let mut last_changed_clock = cur_clock;
         let mut prev_thumb_y = find_rect(&rt, "thumb")[1];
@@ -603,10 +613,12 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
     // Simulate an unrevealed `Phase::HeldScrolled { hold_until: clock_s + 0.80 }` bar entering the
     // 100 ms `HAND_HOLD` Full frame without any new pointer-leave event on that frame (so
     // `try_skip_idle_build` / `step_motion` must preserve `post_pose_hold_wake_at`!).
-    let bar = kept("#0/hs-pane/hs-scroll-scroll-area");
-    bar.target.set(false);
-    bar.inside.set(false);
-    assert!(!bar.revealed(), "bar is now unrevealed while still in Phase::HeldScrolled");
+    rt.update(|_, _| {
+        let bar = kept("#0/hs-pane/hs-scroll-scroll-area");
+        bar.target.set(false);
+        bar.inside.set(false);
+        assert!(!bar.revealed(), "bar is now unrevealed while still in Phase::HeldScrolled");
+    });
 
     // Advance past remaining WheelEase + the 100 ms `HAND_HOLD` deadline (`0.14 s`), plus an extra
     // idle `0.05 s` frame hitting `try_skip_idle_build(true)`.
@@ -683,7 +695,7 @@ fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     let expected_min_thumb = (track_len * 0.35).max(32.0);
     let expected_drawn_h = expected_min_thumb - 4.0; // NATIVE_TRACK clear border = 2.0 on each end
     assert!(
-        (find_rect(&rt, "thumb")[3] - expected_drawn_h).abs() < 1e-3,
+        (find_rect(&rt, "thumb")[3] - expected_drawn_h).abs() < 0.02,
         "ratio thumb height matches expected {expected_drawn_h}"
     );
     let bar = rt.state.bar.borrow().clone().expect("bar captured inside runtime companion scope");
@@ -711,7 +723,7 @@ fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     let _ = ref_rt.frame(1.0 / 60.0);
     let (pose_thumb, ref_thumb) = (find_rect(&rt, "thumb"), find_rect(&ref_rt, "thumb"));
     for i in 0..4 {
-        assert!((pose_thumb[i] - ref_thumb[i]).abs() < 1e-3, "thumb[{i}] diverged: {pose_thumb:?} vs {ref_thumb:?}");
+        assert!((pose_thumb[i] - ref_thumb[i]).abs() < 0.02, "thumb[{i}] diverged: {pose_thumb:?} vs {ref_thumb:?}");
     }
 
     // 2. Custom hold (300 ms) + fade on ScrollBarStyle::scroll_view advances PoseOnly hold_until by

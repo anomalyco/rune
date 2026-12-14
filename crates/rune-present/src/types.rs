@@ -295,7 +295,7 @@ impl SnapPolicy {
         let v = sanitize_vec2(value);
         match self {
             Self::WholeDevicePixelWhenSettled if !moving => {
-                Vec2::new((v.x * s).round() / s, (v.y * s).round() / s)
+                Vec2::new((v.x * s + 0.5).floor() / s, (v.y * s + 0.5).floor() / s)
             }
             Self::WholeDevicePixelWhenSettled | Self::SubpixelSixtyFourth => Vec2::new(
                 rune_motion::snap::grid(v.x, s),
