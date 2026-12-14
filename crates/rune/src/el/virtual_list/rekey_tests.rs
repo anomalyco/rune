@@ -347,13 +347,18 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
         }
     }
 
-    let mut apply_step = |step: &str,
-                          old_range: std::ops::Range<usize>,
-                          mid: Vec<RowKey>,
-                          commit: u64,
-                          offset: Option<f64>,
-                          skip_reorder: bool,
-                          expected_dropped: &[&str]| {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_step(
+        spliced: &mut VirtualList,
+        oracle: &mut VirtualList,
+        step: &str,
+        old_range: std::ops::Range<usize>,
+        mid: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        skip_reorder: bool,
+        expected_dropped: &[&str],
+    ) {
         let mut full_keys = oracle.keys.clone();
         full_keys.splice(old_range.clone(), mid.clone());
         let (exp_anchor, renamed) =
@@ -372,11 +377,13 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
         for k in &dropped {
             assert_eq!(spliced.index_of(k), None, "{step}: dropped key {k:?} still indexed");
         }
-        assert_parity(&spliced, &oracle, step);
-    };
+        assert_parity(spliced, oracle, step);
+    }
 
     // 1. Prepend 5 rows at 0..0 (O(1) head_offset shift).
     apply_step(
+        &mut spliced,
+        &mut oracle,
         "prepend",
         0..0,
         (0..5).map(|i| make_key("pre", i)).collect(),
@@ -388,9 +395,11 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
     // 2. Pop-front 3 rows at 0..3 (O(1) negative head_offset shift).
     let pop_keys: Vec<String> = (0..3).map(|i| oracle.keys[i].as_str().to_owned()).collect();
     let pop_refs: Vec<&str> = pop_keys.iter().map(String::as_str).collect();
-    apply_step("pop-front", 0..3, Vec::new(), 3, Some(400.0), false, &pop_refs);
+    apply_step(&mut spliced, &mut oracle, "pop-front", 0..3, Vec::new(), 3, Some(400.0), false, &pop_refs);
     // 3. Deep mid-list insert (linear values_mut shift sweep).
     apply_step(
+        &mut spliced,
+        &mut oracle,
         "mid-insert",
         60..60,
         (0..4).map(|i| make_key("mid", i)).collect(),
@@ -401,6 +410,8 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
     );
     // 4. Near-front insert (small prefix adjust_live_index + head_offset).
     apply_step(
+        &mut spliced,
+        &mut oracle,
         "near-front-insert",
         3..3,
         vec![RowKey::from("nf-0"), RowKey::from("nf-1")],
@@ -415,16 +426,28 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
         .map(|i| oracle.keys[i].as_str().to_owned())
         .collect();
     let tail_refs: Vec<&str> = tail_del.iter().map(String::as_str).collect();
-    apply_step("near-tail-delete", len - 5..len - 2, Vec::new(), 6, Some(2_000.0), false, &tail_refs);
+    apply_step(
+        &mut spliced,
+        &mut oracle,
+        "near-tail-delete",
+        len - 5..len - 2,
+        Vec::new(),
+        6,
+        Some(2_000.0),
+        false,
+        &tail_refs,
+    );
     // 6. Small window reorder (reverse 6 rows, keeping born/measured/known/estimates/no_anchor).
     let reordered: Vec<RowKey> = oracle.keys[40..46].iter().rev().cloned().collect();
-    apply_step("window-reorder", 40..46, reordered, 7, Some(1_100.0), true, &[]);
+    apply_step(&mut spliced, &mut oracle, "window-reorder", 40..46, reordered, 7, Some(1_100.0), true, &[]);
     // 7. Mixed replacement: keep 2 keys from old_range + add 3 new keys, drop the other 2.
     let kept_a = oracle.keys[50].clone();
     let kept_b = oracle.keys[52].clone();
     let drop_a = oracle.keys[51].as_str().to_owned();
     let drop_b = oracle.keys[53].as_str().to_owned();
     apply_step(
+        &mut spliced,
+        &mut oracle,
         "mixed-replace",
         50..54,
         vec![kept_b, RowKey::from("mix-0"), kept_a, RowKey::from("mix-1"), RowKey::from("mix-2")],
