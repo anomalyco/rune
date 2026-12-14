@@ -96,8 +96,11 @@ impl TextSystem {
             }
         }
         let Some((_, idx, blob)) = single else { return false };
+        #[cfg(any(windows, test))]
+        if crate::fonts::optical_scale::scale_for_font(&blob, idx).is_some() {
+            return false;
+        }
         !self.traks.has_trak(&blob, idx)
-            && crate::fonts::optical_scale::scale_for_font(&blob, idx).is_none()
             && (self.family_features.is_empty()
                 || self.face_family_features(&blob, idx).as_deref().unwrap_or(&[])
                     == predicted.unwrap_or(&[]))
