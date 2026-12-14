@@ -592,3 +592,114 @@ fn extended_modifier_paste_chord_buffers_behind_inflight_paste_and_reaches_on_ke
     assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
     assert_eq!(rt.state.app_keys, [(Key::Text("v".into()), hyper)]);
 }
+
+#[test]
+fn edit_action_paste_orders_keystrokes_routes_unfocused_and_rejects_non_editable() {
+    // 1. Focused text_input: EditAction::Paste queues a PasteRequest and buffers subsequent
+    //    keystrokes behind the paste barrier so pasted text lands before typed characters.
+    let mut rt = focused_first();
+    assert!(rt.perform_edit_action(EditAction::Paste));
+    rt.key(text_key("x"));
+    rt.key(text_key("y"));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.first.text, "", "typed keys must wait behind EditAction::Paste barrier");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 1);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 2);
+    let req = rt.edit.paste_queue.pop_outbound().expect("EditAction::Paste queued request");
+    assert!(req.target.is_some());
+
+    assert!(rt.paste_result_queued(req.id, Some(ClipboardContent::new("[WM]"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "[WM]xy");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+
+    // 2. Unfocused with root App::on_paste: EditAction::Paste queues target=None and delivers to
+    //    the app-level paste handler.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    assert!(rt.perform_edit_action(EditAction::Paste));
+    let app_req = rt.edit.paste_queue.pop_outbound().expect("unfocused paste queued");
+    assert!(app_req.target.is_none());
+    assert!(rt.paste_result_queued(app_req.id, Some(ClipboardContent::new("from-wm-paste"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.root_pasted, ["from-wm-paste"]);
+
+    // 3. Disabled and read-only fields without an app-level on_paste handler return false and
+    //    queue nothing.
+    #[derive(Default)]
+    struct NonEditable {
+        disabled_edit: TextEdit,
+        readonly_edit: TextEdit,
+        disable_first: bool,
+    }
+    fn non_editable_view(s: &NonEditable, _: &mut Cx<NonEditable>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(300.0, 200.0)
+            .child(
+                text_input(&s.disabled_edit, style)
+                    .single_line()
+                    .key("disabled")
+                    .size(200.0, 32.0)
+                    .disabled(s.disable_first)
+                    .on_edit(|s: &mut NonEditable| &mut s.disabled_edit),
+            )
+            .child(
+                text_input(&s.readonly_edit, style)
+                    .single_line()
+                    .key("readonly")
+                    .size(200.0, 32.0)
+                    .read_only(true)
+                    .on_edit(|s: &mut NonEditable| &mut s.readonly_edit),
+            )
+    }
+
+    let mut locked = Runtime::new(
+        NonEditable::default(),
+        non_editable_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    locked.set_system_caret_blink(None);
+    locked.frame(0.0);
+
+    locked.update(|_, tx| tx.focus("disabled", false));
+    locked.frame(0.0);
+    locked.update(|s, _| s.disable_first = true);
+    locked.frame(0.0);
+    assert!(!locked.perform_edit_action(EditAction::Paste));
+    assert_eq!(locked.edit.paste_queue.outbound_len(), 0);
+    assert_eq!(locked.edit.paste_queue.pending_len(), 0);
+
+    locked.update(|_, tx| tx.focus("readonly", false));
+    locked.frame(0.0);
+    assert!(!locked.perform_edit_action(EditAction::Paste));
+    assert_eq!(locked.edit.paste_queue.outbound_len(), 0);
+    assert_eq!(locked.edit.paste_queue.pending_len(), 0);
+}
+
+#[test]
+fn edit_action_paste_flushes_earlier_queued_keys_before_arming_barrier() {
+    let mut rt = focused_first();
+    // Queue 'a' without running a frame first, then trigger EditAction::Paste (as WM_PASTE does)
+    // followed by 'b' before the next frame. 'a' must commit ahead of the paste while 'b' waits
+    // behind the paste barrier so the final text is "a[WM]b" rather than "[WM]ab".
+    rt.key(text_key("a"));
+    assert!(rt.perform_edit_action(EditAction::Paste));
+    rt.key(text_key("b"));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.first.text, "a", "key queued before EditAction::Paste must commit first");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 1);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 1, "key queued after EditAction::Paste must buffer");
+    let req = rt.edit.paste_queue.pop_outbound().expect("EditAction::Paste queued request");
+    assert!(req.target.is_some());
+
+    assert!(rt.paste_result_queued(req.id, Some(ClipboardContent::new("[WM]"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "a[WM]b");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+}
