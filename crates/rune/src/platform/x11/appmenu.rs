@@ -97,6 +97,7 @@ impl X11AppMenuState {
 
     /// Drops local announcement tracking without issuing X11 `DeleteProperty` calls (used when
     /// the X11 window has already been destroyed externally).
+    #[cfg(x11)]
     pub(crate) fn discard_announced(&mut self) {
         self.announced = None;
     }

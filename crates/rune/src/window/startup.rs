@@ -270,7 +270,10 @@ impl Windows {
         if self.factory.is_some() { return; }
         loop {
             let mut raw = crate::windows::take_opened();
-            raw.extend(drain_host_shared_windows(&mut self.hosts, crate::quit::quitting()));
+            raw.extend(drain_host_shared_windows(
+                &mut self.hosts,
+                crate::quit::quitting() || crate::quit::cleanup::has_pending_quit(),
+            ));
             let specs = crate::windows::flatten(raw);
             if specs.is_empty() { return; }
             let wayland = is_wayland(event_loop);

@@ -10,7 +10,10 @@ impl Windows {
         }
         if !event_loop.exiting() {
             self.session_lock.poll(event_loop);
-            if !self.quit_cleanup.is_active() {
+            if !self.quit_cleanup.is_active()
+                && !crate::quit::quitting()
+                && !crate::quit::cleanup::has_pending_quit()
+            {
                 self.open_requested(event_loop);
                 self.connect_requested_overlays(event_loop);
             } else {
