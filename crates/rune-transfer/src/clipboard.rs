@@ -128,10 +128,6 @@ pub fn register_html_pill_extractor(extractor: HtmlPillExtractor) {
     HTML_PILL_EXTRACTOR.set(extractor).ok();
 }
 
-/// Returns the registered HTML pill extractor, if text editing has registered one.
-
-
-
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]

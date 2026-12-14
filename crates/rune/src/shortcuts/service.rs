@@ -365,11 +365,11 @@ impl Guard {
 
     #[inline]
     pub(crate) fn drain(&self) {
-        if SHORTCUTS_HOOK.get().is_none() {
-            return;
-        }
         #[cfg(not(target_os = "linux"))]
         {
+            if SHORTCUTS_HOOK.get().is_none() {
+                return;
+            }
             #[cfg(test)]
             if let Some(pause) = BEFORE_DEQUEUE.with(|hook| hook.borrow_mut().take()) { pause(); }
             // Calls wait for the routed host, so another host leaves them for it. Routing changes
