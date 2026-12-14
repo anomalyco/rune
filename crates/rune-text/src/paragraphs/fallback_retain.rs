@@ -31,6 +31,30 @@ pub(super) struct PrimaryFace {
     pub(super) covers_printable_ascii: bool,
 }
 
+/// Resolves `PrimaryFace` before shaping a plain-block paragraph layout.
+pub(super) fn resolve_layout_primary_face(ts: &mut TextSystem, no_pills_or_blocks: bool, style: TextStyle) -> Option<PrimaryFace> {
+    if !no_pills_or_blocks || !ts.script_fallbacks.is_empty() || ts.has_measurer() {
+        return None;
+    }
+    if ts.needs_system_mono(style.family, false) { ts.system_mono(); }
+    if let Family::Named(list) = style.family { ts.load_installed(list); }
+    resolve_stable_primary_face(ts, style.family, style.weight, style.italic)
+}
+
+/// Computes `(stamped_epoch, final_primary_face)` after shaping, preserving `epoch_start` if a
+/// synchronous fallback fired mid-build so earlier paragraphs are refreshed on the next frame.
+pub(super) fn finish_build_epoch(ts: &mut TextSystem, epoch_start: u64, primary_face: Option<PrimaryFace>, style: TextStyle) -> (u64, Option<PrimaryFace>) {
+    if ts.shaped_epoch == epoch_start {
+        return (ts.shaped_epoch, primary_face);
+    }
+    let kept = ts
+        .is_system_fallback_epoch(epoch_start)
+        .then(|| resolve_stable_primary_face(ts, style.family, style.weight, style.italic))
+        .flatten()
+        .filter(|&now| Some(now) == primary_face);
+    (epoch_start, kept)
+}
+
 /// Computes `(newline, blank_box)` using the exact formula in `lay_out_paragraphs`.
 pub(super) fn expected_blank_metrics(ts: &mut TextSystem, style: TextStyle, scale: f32) -> (f32, [f32; 3]) {
     let line = style.line_px() * scale;
@@ -252,6 +276,21 @@ impl TextSystem {
         }
         let prev_primary = p.keyed.as_ref()?.primary_face?;
         self.verify_doc_invariants(p, spec, scale, prev_primary).then_some(prev_primary)
+    }
+
+    /// Computes sole-ownership metadata for a stale `self.paragraphs` hit and attempts promotion/refresh.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_refresh_cached_hit_across_fallback(
+        &mut self, key: u64, prev: &mut layout::PrevLayout<'_>, spec: &TextInput<'_>, effective_proof: SpanProof,
+        input: bool, scale: f32, max_width: Option<f32>, align: Alignment, trimmed_ll: &[LineLayout], whole: u64, g: u32,
+    ) -> Option<Rc<ParagraphLayout>> {
+        let (stale_rc, was_promoted) = { let e = self.paragraphs.get(&key)?; (e.value.clone(), e.is_promoted()) };
+        let same_owned_prev = matches!(prev, layout::PrevLayout::Owned(TextLayout::Paragraphs(p)) if Rc::ptr_eq(p, &stale_rc));
+        let in_last = self.last_paragraphs.as_ref().is_some_and(|l| Rc::ptr_eq(l, &stale_rc));
+        let sole_owner = Rc::strong_count(&stale_rc) == 2 + usize::from(same_owned_prev) + usize::from(in_last) && Rc::weak_count(&stale_rc) == 0;
+        drop(stale_rc);
+        let meta = CachedHitMeta { was_promoted, sole_owner, same_owned_prev, in_last };
+        self.try_refresh_same_key_across_fallback(key, Some(meta), prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g)
     }
 
     /// Promotes (Tier 1) or selectively refreshes (Tier 2) a stale same-key `ParagraphLayout`

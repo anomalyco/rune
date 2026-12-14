@@ -340,17 +340,23 @@ impl Renderer {
 
     /// Deterministic clock-injected variant of [`Self::set_window_focused`].
     pub fn set_window_focused_at(&mut self, focused: bool, now: rune_core::time::Instant) -> bool {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        let policy = d.policy;
-        let (_, retired) = d
-            .retained
-            .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
-        let dropped = retired.is_some();
-        if dropped {
-            d.copy_ring.reset();
-            d.sync_gauge();
+        let dropped = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            let policy = d.policy;
+            let (_, retired) = d
+                .retained
+                .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
+            let dropped = retired.is_some();
+            if dropped {
+                d.copy_ring.reset();
+                d.sync_gauge();
+            }
+            drop(retired);
+            dropped
+        };
+        if !focused && !dropped {
+            let _ = self.mark_damage_retained_volatile();
         }
-        drop(retired);
         dropped
     }
 
@@ -427,6 +433,16 @@ impl Renderer {
     /// idle (zero in-flight command buffers referencing the texture). Returns `true` if marked.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn mark_damage_retained_volatile(&mut self) -> bool {
+        if self
+            .damage
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained
+            .as_allocated()
+            .is_none()
+        {
+            return false;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let gpu_idle = self.live_device_for_trim().is_some_and(|device| {
             matches!(
@@ -437,11 +453,18 @@ impl Renderer {
                         timeout: Some(std::time::Duration::ZERO),
                     },
                 ),
-                Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                Ok(wgpu::PollStatus::QueueEmpty)
             )
         });
         #[cfg(target_arch = "wasm32")]
         let gpu_idle = false;
+        self.mark_damage_retained_volatile_if_confirmed_idle(gpu_idle)
+    }
+
+    /// Marks any allocated retained partial-damage texture `Volatile` when the caller has already
+    /// confirmed via a zero-timeout device poll that the GPU queue is completely idle.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn mark_damage_retained_volatile_if_confirmed_idle(&mut self, gpu_idle: bool) -> bool {
         if !gpu_idle {
             return false;
         }

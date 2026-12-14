@@ -92,7 +92,9 @@ impl RuntimeCore {
             if exit_tx.cold().is_some_and(|c| c.focus_to.is_some()) {
                 redirected = true;
             }
-            if !exit_tx.live_only {
+            if std::mem::take(&mut exit_tx.live_only) {
+                exit_tx.strip_live_only_motion();
+            } else {
                 self.commit.dirty = true;
                 if !exit_tx.local_only {
                     ran_callback = true;

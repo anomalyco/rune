@@ -6,6 +6,7 @@
 //! live only on the GPU, so the page's CPU copy keeps zeros there, and when the renderer uploads
 //! CPU rows over it (an icon placed beside it, a new texture) it is filled again.
 
+mod key;
 mod outline_epoch;
 mod readback;
 
@@ -321,13 +322,18 @@ impl Atlas {
             }
         }
         if !evicted.is_empty() {
+            let mut evicted_mask = 0u32;
             for key in evicted {
                 if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
                     let p = usize::from(g.page);
                     self.shelf_mut(p).forget(g);
                     self.dec_gpu_only(p);
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
                 }
             }
+            self.note_evicted_slots_on_pages(evicted_mask);
             self.clock += 1;
             self.outlines.bump_generation();
         }
@@ -427,13 +433,18 @@ impl Atlas {
         if evicted.is_empty() {
             return;
         }
+        let mut evicted_mask = 0u32;
         for key in evicted {
             if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
                 let p = usize::from(g.page);
                 self.shelf_mut(p).forget(g);
                 self.dec_gpu_only(p);
+                if p < MAX_OVERFLOW_PAGES {
+                    evicted_mask |= 1u32 << p;
+                }
             }
         }
+        self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
     }
 
@@ -553,11 +564,18 @@ impl Atlas {
             }
         }
         if !evicted.is_empty() {
+            let mut evicted_mask = 0u32;
             for key in evicted {
                 if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
-                    self.dec_gpu_only(usize::from(g.page));
+                    let p = usize::from(g.page);
+                    self.shelf_mut(p).forget(g);
+                    self.dec_gpu_only(p);
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
                 }
             }
+            self.note_evicted_slots_on_pages(evicted_mask);
             self.clock += 1;
         }
         let requeued = !queued.is_empty();
@@ -586,13 +604,33 @@ impl Atlas {
         }
     }
 
-    /// Drops every GPU-only outline mask (`Pending`, `Filled`, and `GpuMask`). Their texels stay
-    /// until their shelves are reused.
+    /// Drops every GPU-only outline mask (`Pending`, `Filled`, and `GpuMask`), reclaiming their
+    /// shelf texel counts and advancing per-page eviction generations and `resets`.
     pub(crate) fn forget_outline_masks(&mut self) {
-        self.map.retain(|_, e| !e.outline_filled());
+        let mut evicted_mask = 0u32;
+        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
+        map.retain(|_, e| {
+            if e.outline_filled() {
+                if let Some(g) = e.mask() {
+                    let p = usize::from(g.page);
+                    if p == 0 {
+                        shelf.forget(g);
+                    } else if let Some(page) = pages.get_mut(p - 1) {
+                        page.shelf.forget(g);
+                    }
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
         self.outline_fills = false;
         self.fills.clear();
+        self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
         self.step_outline_epoch(OutlineEpochEvent::Cleared);
     }
@@ -603,15 +641,29 @@ impl Atlas {
     pub(crate) fn forget_outline_records(&mut self) {
         let mut counts = [0u32; MAX_OVERFLOW_PAGES];
         let mut any_gpu_only = false;
-        self.map.retain(|_, e| {
+        let mut evicted_mask = 0u32;
+        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
+        map.retain(|_, e| {
             let keep = !e.uses_outline_record();
-            if keep && e.outline_filled() {
-                any_gpu_only = true;
-                if let Some(g) = e.mask() {
-                    let p = usize::from(g.page);
-                    if p < MAX_OVERFLOW_PAGES {
-                        counts[p] = counts[p].saturating_add(1);
+            if keep {
+                if e.outline_filled() {
+                    any_gpu_only = true;
+                    if let Some(g) = e.mask() {
+                        let p = usize::from(g.page);
+                        if p < MAX_OVERFLOW_PAGES {
+                            counts[p] = counts[p].saturating_add(1);
+                        }
                     }
+                }
+            } else if let Some(g) = e.mask() {
+                let p = usize::from(g.page);
+                if p == 0 {
+                    shelf.forget(g);
+                } else if let Some(page) = pages.get_mut(p - 1) {
+                    page.shelf.forget(g);
+                }
+                if p < MAX_OVERFLOW_PAGES {
+                    evicted_mask |= 1u32 << p;
                 }
             }
             keep
@@ -619,6 +671,7 @@ impl Atlas {
         self.gpu_only_counts = counts;
         self.outline_fills = any_gpu_only;
         self.fills.clear();
+        self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
         self.step_outline_epoch(OutlineEpochEvent::Cleared);
     }
@@ -652,137 +705,5 @@ impl Atlas {
     #[inline]
     pub fn clock(&self) -> u64 {
         self.clock
-    }
-}
-
-impl GlyphKey {
-    pub(crate) const MAX_GLYPH: u32 = (1 << 24) - 1;
-    pub(crate) const MAX_SUBPX: u8 = (1 << 6) - 1;
-    pub(crate) const MAX_SUBPY: u8 = (1 << 2) - 1;
-    pub(crate) const MAX_SKEW: u8 = (1 << 6) - 1;
-    const COLOR_BIT: u64 = 1u64 << 63;
-    const COLOR_META_MASK: u64 = (1u64 << 40) - 1;
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(super) const fn from_raw(
-        font: u64,
-        index: u32,
-        glyph: u32,
-        size: u32,
-        coords: u64,
-        subpx: u8,
-        subpy: u8,
-        dilation: u32,
-        apple: u8,
-        skew: u8,
-        bold: bool,
-        color: bool,
-    ) -> Self {
-        let mut meta = (glyph & Self::MAX_GLYPH) as u64;
-        meta |= ((index & 0xFFFF) as u64) << 24;
-        meta |= ((subpx & Self::MAX_SUBPX) as u64) << 40;
-        meta |= ((subpy & Self::MAX_SUBPY) as u64) << 46;
-        meta |= (apple as u64) << 48;
-        meta |= ((skew & Self::MAX_SKEW) as u64) << 56;
-        if bold {
-            meta |= 1u64 << 62;
-        }
-        if color {
-            meta |= Self::COLOR_BIT;
-        }
-        Self {
-            font,
-            coords,
-            size,
-            dilation,
-            meta,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(crate) fn new(
-        font: u64,
-        index: u32,
-        glyph: u32,
-        size: u32,
-        coords: u64,
-        subpx: u8,
-        subpy: u8,
-        dilation: u32,
-        apple: u8,
-        skew: u8,
-        bold: bool,
-    ) -> Self {
-        debug_assert!(glyph <= Self::MAX_GLYPH && index <= u32::from(u16::MAX));
-        debug_assert!(
-            subpx <= Self::MAX_SUBPX && subpy <= Self::MAX_SUBPY && skew <= Self::MAX_SKEW
-        );
-        Self::from_raw(
-            font, index, glyph, size, coords, subpx, subpy, dilation, apple, skew, bold, false,
-        )
-    }
-
-    #[inline]
-    pub(crate) const fn for_color(self) -> Self {
-        Self {
-            dilation: 0,
-            meta: self.meta & Self::COLOR_META_MASK,
-            ..self
-        }
-    }
-
-    #[inline]
-    pub(super) const fn with_font(self, font: u64, color: bool) -> Self {
-        let meta = if color {
-            self.meta | Self::COLOR_BIT
-        } else {
-            self.meta & !Self::COLOR_BIT
-        };
-        Self { font, meta, ..self }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn with_glyph(self, glyph: u32) -> Self {
-        debug_assert!(glyph <= Self::MAX_GLYPH);
-        Self {
-            meta: (self.meta & !u64::from(Self::MAX_GLYPH)) | u64::from(glyph & Self::MAX_GLYPH),
-            ..self
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn glyph(self) -> u32 {
-        (self.meta & 0x00FF_FFFF) as u32
-    }
-    #[inline]
-    pub(crate) const fn index(self) -> u32 {
-        ((self.meta >> 24) & 0xFFFF) as u32
-    }
-    #[inline]
-    pub(crate) const fn subpx(self) -> u8 {
-        ((self.meta >> 40) & 0x3F) as u8
-    }
-    #[inline]
-    pub(crate) const fn subpy(self) -> u8 {
-        ((self.meta >> 46) & 0x03) as u8
-    }
-    #[inline]
-    pub(crate) const fn apple(self) -> u8 {
-        ((self.meta >> 48) & 0xFF) as u8
-    }
-    #[inline]
-    pub(crate) const fn skew(self) -> u8 {
-        ((self.meta >> 56) & 0x3F) as u8
-    }
-    #[inline]
-    pub(crate) const fn bold(self) -> bool {
-        (self.meta & (1u64 << 62)) != 0
-    }
-    #[inline]
-    pub(super) const fn color(self) -> bool {
-        (self.meta & Self::COLOR_BIT) != 0
     }
 }

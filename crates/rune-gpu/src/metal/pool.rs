@@ -15,7 +15,7 @@ use objc2_metal::{
     MTLCounterDontSample, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor, MTLStoreAction,
     MTLTexture, MTLTextureType,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use crate::lazy_init::{Subresource, SubresourceRange};
 

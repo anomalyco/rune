@@ -36,8 +36,8 @@ fn path_handle_reads_writes_truncates_and_exposes_metadata() {
     assert_eq!(handle.read_bytes().unwrap(), b"short");
 
     // Async write + read round-trip.
-    pollster::block_on(handle.write(b"async-payload")).unwrap();
-    assert_eq!(pollster::block_on(handle.read()).unwrap(), b"async-payload");
+    rune_core::task::block_on(handle.write(b"async-payload")).unwrap();
+    assert_eq!(rune_core::task::block_on(handle.read()).unwrap(), b"async-payload");
 
     // Debug shows name and path, never file contents.
     let dbg = format!("{handle:?}");
@@ -64,8 +64,8 @@ fn memory_handle_has_no_path_and_shares_state_across_clones() {
     handle.reader().unwrap().read_to_end(&mut out).unwrap();
     assert_eq!(out, b"hi");
 
-    pollster::block_on(handle.write(b"updated")).unwrap();
-    assert_eq!(pollster::block_on(clone.read()).unwrap(), b"updated");
+    rune_core::task::block_on(handle.write(b"updated")).unwrap();
+    assert_eq!(rune_core::task::block_on(clone.read()).unwrap(), b"updated");
 
     let dbg = format!("{handle:?}");
     assert!(dbg.contains("录音.txt"));
@@ -117,7 +117,7 @@ fn provider_handle_simulates_pathless_document_read_and_write() {
 
     handle.write_bytes(b"replaced").unwrap();
     assert_eq!(backing.lock().unwrap().as_slice(), b"replaced");
-    assert_eq!(pollster::block_on(handle.read()).unwrap(), b"replaced");
+    assert_eq!(rune_core::task::block_on(handle.read()).unwrap(), b"replaced");
 
     // Default FileHandleProvider::writer returns Unsupported.
     let ro = FileHandle::from_provider("readonly.bin", ReadOnlyDocProvider(b"abc".to_vec()));
@@ -243,20 +243,20 @@ fn file_dialogs_async_pick_methods_work_with_scripted_and_handle_fixtures() {
         ScriptedFileDialog { kind: FileDialogKind::Open, path: Some(PathBuf::from("/fixture/a.csv")) },
         ScriptedFileDialog { kind: FileDialogKind::Save, path: None },
     ]);
-    let h = pollster::block_on(path_fixtures.pick_file(FileDialogOptions::default())).unwrap().unwrap();
+    let h = rune_core::task::block_on(path_fixtures.pick_file(FileDialogOptions::default())).unwrap().unwrap();
     assert_eq!(h.name(), "a.csv");
     assert_eq!(h.path(), Some(Path::new("/fixture/a.csv")));
-    assert!(pollster::block_on(path_fixtures.pick_save_file(FileDialogOptions::default())).unwrap().is_none());
+    assert!(rune_core::task::block_on(path_fixtures.pick_save_file(FileDialogOptions::default())).unwrap().is_none());
 
     let handle_fixtures = FileDialogs::scripted_handles([
         (FileDialogKind::Open, true, Some(vec![FileHandle::from_bytes("one.txt", b"1".to_vec()), FileHandle::from_bytes("two.txt", b"2".to_vec())])),
         (FileDialogKind::Save, false, Some(vec![FileHandle::from_bytes("out.txt", Vec::new())])),
     ]);
-    let many = pollster::block_on(handle_fixtures.pick_files(FileDialogOptions::default())).unwrap().unwrap();
+    let many = rune_core::task::block_on(handle_fixtures.pick_files(FileDialogOptions::default())).unwrap().unwrap();
     assert_eq!(many.len(), 2);
     assert_eq!(many[0].read_bytes().unwrap(), b"1");
     assert_eq!(many[1].read_bytes().unwrap(), b"2");
-    let save = pollster::block_on(handle_fixtures.pick_save_file(FileDialogOptions::default())).unwrap().unwrap();
+    let save = rune_core::task::block_on(handle_fixtures.pick_save_file(FileDialogOptions::default())).unwrap().unwrap();
     save.write_bytes(b"saved").unwrap();
     assert_eq!(save.read_bytes().unwrap(), b"saved");
 }
@@ -308,35 +308,35 @@ fn file_handle_metadata_extension_mime_and_size_work_across_backends() {
 fn assert_ranged_reads(handle: &FileHandle, expected: &[u8]) {
     // 1. Offset 0 (prefix).
     assert_eq!(handle.read_range_bytes(0, 5).unwrap(), &expected[..5]);
-    assert_eq!(pollster::block_on(handle.read_range(0, 5)).unwrap(), &expected[..5]);
+    assert_eq!(rune_core::task::block_on(handle.read_range(0, 5)).unwrap(), &expected[..5]);
 
     // 2. Mid-file range.
     assert_eq!(handle.read_range_bytes(7, 11).unwrap(), &expected[7..18]);
-    assert_eq!(pollster::block_on(handle.read_range(7, 11)).unwrap(), &expected[7..18]);
+    assert_eq!(rune_core::task::block_on(handle.read_range(7, 11)).unwrap(), &expected[7..18]);
 
     // 3. Range extending past EOF returns only the remaining bytes.
     let tail_offset = (expected.len() - 6) as u64;
     assert_eq!(handle.read_range_bytes(tail_offset, 64).unwrap(), &expected[expected.len() - 6..]);
     assert_eq!(
-        pollster::block_on(handle.read_range(tail_offset, 64)).unwrap(),
+        rune_core::task::block_on(handle.read_range(tail_offset, 64)).unwrap(),
         &expected[expected.len() - 6..]
     );
 
     // 4. Offset exactly at EOF and well past EOF (including i64::MAX and u64::MAX) return empty Vec.
     let eof = expected.len() as u64;
     assert!(handle.read_range_bytes(eof, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(eof, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(eof, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(eof + 1024, 16).unwrap().is_empty());
     assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(u64::MAX, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(u64::MAX, 16)).unwrap().is_empty());
 
     // 5. len == 0 returns empty Vec at start, middle, and past EOF.
     assert!(handle.read_range_bytes(0, 0).unwrap().is_empty());
     assert!(handle.read_range_bytes(7, 0).unwrap().is_empty());
     assert!(handle.read_range_bytes(eof + 99, 0).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(7, 0)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(7, 0)).unwrap().is_empty());
 
     // 6. Saturating end arithmetic (huge len does not overflow or OOM).
     assert_eq!(handle.read_range_bytes(tail_offset, usize::MAX).unwrap(), &expected[expected.len() - 6..]);
@@ -345,7 +345,7 @@ fn assert_ranged_reads(handle: &FileHandle, expected: &[u8]) {
     let mut streamed = Vec::new();
     let mut offset = 0u64;
     loop {
-        let chunk = pollster::block_on(handle.read_range(offset, 17)).unwrap();
+        let chunk = rune_core::task::block_on(handle.read_range(offset, 17)).unwrap();
         if chunk.is_empty() {
             break;
         }
@@ -353,7 +353,7 @@ fn assert_ranged_reads(handle: &FileHandle, expected: &[u8]) {
         offset = offset.saturating_add(chunk.len() as u64);
         streamed.extend_from_slice(&chunk);
     }
-    assert_eq!(streamed, pollster::block_on(handle.read()).unwrap());
+    assert_eq!(streamed, rune_core::task::block_on(handle.read()).unwrap());
     assert_eq!(streamed, expected);
 }
 
@@ -371,7 +371,7 @@ fn ranged_reads_and_chunked_streaming_work_across_path_memory_and_default_provid
     path_handle.write_bytes(&[]).unwrap();
     assert!(path_handle.read_range_bytes(0, 16).unwrap().is_empty());
     assert!(path_handle.read_range_bytes(10, 16).unwrap().is_empty());
-    assert!(pollster::block_on(path_handle.read_range(0, 0)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(path_handle.read_range(0, 0)).unwrap().is_empty());
     std::fs::remove_file(&path).ok();
 
     // In-memory handle.
@@ -422,7 +422,7 @@ fn provider_read_range_override_is_used_without_opening_full_reader() {
     );
 
     assert_eq!(handle.read_range_bytes(4, 6).unwrap(), b"456789");
-    assert_eq!(pollster::block_on(handle.read_range(10, 100)).unwrap(), b"abcdef");
+    assert_eq!(rune_core::task::block_on(handle.read_range(10, 100)).unwrap(), b"abcdef");
     assert_eq!(range_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(reader_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -455,7 +455,7 @@ fn path_handle_read_range_at_i64_max_on_short_file_returns_empty() {
     handle.write_bytes(b"short").unwrap();
 
     assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
 
     std::fs::remove_file(&path).ok();
 }
@@ -470,14 +470,14 @@ fn path_handle_zero_len_file_reads_empty_at_all_offsets() {
     // `/proc/self/status` pseudo-files); on a truly empty regular file, `seek` + `read`
     // cleanly yields empty at both offset 0 and positive offsets.
     assert!(handle.read_range_bytes(0, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(0, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(0, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(1, 16).unwrap().is_empty());
     assert!(handle.read_range_bytes(16, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(16, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(16, 16)).unwrap().is_empty());
 
     // `offset >= i64::MAX` short-circuits before seeking to avoid `EINVAL` on filesystems like ext4.
     assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
 
     std::fs::remove_file(&path).ok();
@@ -494,7 +494,7 @@ fn proc_self_status_supports_multi_chunk_reads_and_short_circuits_i64_max() {
     assert_eq!(meta.len(), 0);
 
     let handle = FileHandle::from_path(path);
-    let full = pollster::block_on(handle.read()).unwrap();
+    let full = rune_core::task::block_on(handle.read()).unwrap();
     assert!(full.len() >= 32);
 
     // `st_size == 0` must be treated as unknown length so both chunk 1 (`offset = 0`) and
@@ -504,14 +504,14 @@ fn proc_self_status_supports_multi_chunk_reads_and_short_circuits_i64_max() {
     assert_eq!(chunk1, &full[..16]);
     assert_eq!(chunk2, &full[16..32]);
 
-    let async_chunk1 = pollster::block_on(handle.read_range(0, 16)).unwrap();
-    let async_chunk2 = pollster::block_on(handle.read_range(16, 16)).unwrap();
+    let async_chunk1 = rune_core::task::block_on(handle.read_range(0, 16)).unwrap();
+    let async_chunk2 = rune_core::task::block_on(handle.read_range(16, 16)).unwrap();
     assert_eq!(async_chunk1, &full[..16]);
     assert_eq!(async_chunk2, &full[16..32]);
 
     // `offset >= i64::MAX` still short-circuits before seeking (`EINVAL`).
     assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
-    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(rune_core::task::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
     assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
 }
 

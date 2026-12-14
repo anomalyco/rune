@@ -711,10 +711,7 @@ impl RuntimeCore {
             f(app.states(), false, &mut one);
             if node_local { one.local_only = true; }
             if std::mem::take(&mut one.live_only) {
-                one.commit = Commit::Animate;
-                one.motion = None;
-                one.follow_edge = false;
-                one.color_motion = None;
+                one.strip_live_only_motion();
             } else {
                 dirty = true;
                 if !one.local_only { shared_dirty = true; }

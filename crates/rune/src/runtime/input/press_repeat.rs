@@ -161,7 +161,7 @@ impl RuntimeCore {
         if keys.is_empty() { return false; }
         let Some(held) = self.pointer.press.held() else { return false };
         if held.drag_handler.is_none() { return false; }
-        let Some(i) = self.live_index(&held.path) else { return false };
+        let Some(i) = self.live_index(&held.path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
         if !self.drags_with(i, held.button) { return false; }
         let node = &self.tree.nodes[i];
         if !keys.iter().any(|k| node.named(k)) { return false; }
@@ -186,6 +186,7 @@ impl RuntimeCore {
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = if let Some(i) = self.live_index(path) {
+            if !self.allowed(i) || self.node_disabled(i) { return; }
             self.to_local(i, x, y)
         } else if held.drag_handler.is_some() && self.virtual_drag_alive(path) {
             [d.start_x + dx, d.start_y + dy]

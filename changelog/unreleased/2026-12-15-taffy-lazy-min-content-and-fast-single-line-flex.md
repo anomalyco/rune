@@ -1,0 +1,1 @@
+- Deferred CSS Flexbox `min-width: auto` / `min-height: auto` (`MinContent`) child measurement in `rune-taffy` when bounded by a specified main size or leaf `MaxContent` (preserving exact `padding + border` floors), and added a zero-scratch stack-inline single-line `NoWrap` Flexbox fast path (`1..=16` children) with direct `CompactCache` lookup and 0-ULP layout parity.

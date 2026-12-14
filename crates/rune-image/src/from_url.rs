@@ -87,7 +87,7 @@ impl ImageCache {
     /// [`ImageCache::load`].
     pub fn url(&self, url: &str, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-url\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);
@@ -117,7 +117,7 @@ impl ImageCache {
             }
             std::fmt::Write::write_fmt(&mut srcset, format_args!("{u} {w}w")).ok();
         }
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-url-set\0");
         hash.update(url.as_bytes());
         hash.update(&[0]);

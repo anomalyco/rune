@@ -271,6 +271,7 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+        renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
         let after = renderer.gpu_resource_usage_for(wid);
         let dropped_resources = before

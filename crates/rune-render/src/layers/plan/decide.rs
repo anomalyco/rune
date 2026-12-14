@@ -194,8 +194,19 @@ impl Planner {
                 continue;
             }
             if layer.scroll_fade_blur.is_some() {
-                self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
-                continue;
+                let mut ancestor_sfb = false;
+                let mut p = layer.parent;
+                while let Some(pi) = p {
+                    if matches!(self.dispositions[pi], Disposition::ScrollFadeBlur { .. }) {
+                        ancestor_sfb = true;
+                        break;
+                    }
+                    p = plan[pi].parent;
+                }
+                if !ancestor_sfb {
+                    self.dispositions[index] = Disposition::ScrollFadeBlur { rect };
+                    continue;
+                }
             }
             if layer.blur_atlas {
                 self.dispositions[index] = Disposition::BlurAtlas { rect };

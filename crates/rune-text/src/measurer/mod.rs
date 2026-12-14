@@ -16,10 +16,11 @@ use parley::Alignment;
 use parley::layout::Affinity;
 use rune_core::tok::TextStyle;
 
+mod hit;
 mod layout;
 
 pub use layout::CustomTextLayout;
-pub(crate) use layout::push_highlight_boxes;
+pub(crate) use hit::push_highlight_boxes;
 
 use crate::{Block, HangingIndent, LineHeightMode, TextInput, TextLayout, TextSystem};
 
@@ -394,5 +395,7 @@ impl TextSystem {
     }
 }
 
+#[cfg(test)]
+mod rtl_tests;
 #[cfg(test)]
 mod tests;

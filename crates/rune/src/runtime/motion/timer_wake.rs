@@ -183,9 +183,9 @@ impl FrameState {
         self.compositor_redraw
     }
 
-    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with
-    /// `Baseline::Shadow` intact for `(prepare_seq, viewport, clear, fade_stops, srgb_blend,
-    /// paint, len)`. Never armed for non-shadow (`Hashes`) frames.
+    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with a valid
+    /// baseline (`Baseline::Shadow` or compact `Baseline::Hashes`) for `(prepare_seq, viewport,
+    /// clear, fade_stops, srgb_blend, ui_paint, baseline_paint, len)`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -196,16 +196,18 @@ impl FrameState {
         clear: [f32; 4],
         fade_stops: [f32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
+        baseline_paint: u64,
         len: usize,
     ) {
-        self.default_ui_prepared = DefaultUiPrepared::Shadow {
+        self.default_ui_prepared = DefaultUiPrepared::Prepared {
             prepare_seq,
             viewport,
             clear_bits: clear.map(norm_f32_bits),
             fade_bits: fade_stops.map(norm_f32_bits),
             srgb_blend,
-            paint,
+            ui_paint,
+            baseline_paint,
             len,
         };
     }
@@ -216,7 +218,8 @@ impl FrameState {
     }
 
     /// Consumes the one-shot pre-encode `prepare_ui` latch, verifying target (`viewport`, `clear`)
-    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `paint`, `len`, `shadow_matches`).
+    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `ui_paint`, `len`, and
+    /// `baseline_matches(baseline_paint)`).
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn take_default_ui_prepared(
@@ -226,19 +229,20 @@ impl FrameState {
         clear: [f32; 4],
         fade_stops: [f32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
         len: usize,
-        shadow_matches: bool,
+        baseline_matches: impl FnOnce(u64) -> bool,
     ) -> PreparedUiConsume {
         match std::mem::take(&mut self.default_ui_prepared) {
             DefaultUiPrepared::None => PreparedUiConsume::NotPrepared,
-            DefaultUiPrepared::Shadow {
+            DefaultUiPrepared::Prepared {
                 prepare_seq: seq,
                 viewport: vp,
                 clear_bits,
                 fade_bits,
                 srgb_blend: srgb,
-                paint: p,
+                ui_paint: p,
+                baseline_paint,
                 len: l,
             } => {
                 if vp != viewport || clear_bits != clear.map(norm_f32_bits) {
@@ -246,9 +250,9 @@ impl FrameState {
                 } else if seq == prepare_seq
                     && fade_bits == fade_stops.map(norm_f32_bits)
                     && srgb == srgb_blend
-                    && p == paint
+                    && p == ui_paint
                     && l == len
-                    && shadow_matches
+                    && baseline_matches(baseline_paint)
                 {
                     PreparedUiConsume::Ready
                 } else {
@@ -438,15 +442,16 @@ fn norm_f32_bits(v: f32) -> u32 {
 enum DefaultUiPrepared {
     #[default]
     None,
-    /// Pre-encoded with `Baseline::Shadow` held for this paint; every field is re-verified
-    /// before `draw_default_ui` skips `prepare_ui`.
-    Shadow {
+    /// Pre-encoded with `Baseline::Shadow` or compact `Baseline::Hashes` matching this upload;
+    /// every field is re-verified before `draw_default_ui` skips `prepare_ui`.
+    Prepared {
         prepare_seq: u64,
         viewport: (u32, u32),
         clear_bits: [u32; 4],
         fade_bits: [u32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
+        baseline_paint: u64,
         len: usize,
     },
 }

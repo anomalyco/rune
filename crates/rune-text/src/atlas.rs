@@ -11,6 +11,8 @@ pub mod mask_cache;
 mod shelf;
 mod sparse;
 #[cfg(test)]
+mod evict_gen_tests;
+#[cfg(test)]
 mod tests;
 mod trim;
 

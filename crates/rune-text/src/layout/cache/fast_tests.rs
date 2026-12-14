@@ -67,8 +67,20 @@ fn packed_text_hash_distinguishes_fields_and_shares_color_only_spans() {
         hash::text_hash("hello", &[], base.tracking(0.5), 1.0, None),
         hash::text_hash("hello", &[], base.variations("'wght' 550"), 1.0, None),
         hash::text_hash("hello", &[], base.features("'ss01' 1"), 1.0, None),
-        hash::text_hash("hello", &[], base.optical_sizing(OpticalSize::FontDefault), 1.0, None),
-        hash::text_hash("hello", &[], base.optical_sizing(OpticalSize::Fixed(18.0)), 1.0, None),
+        hash::text_hash(
+            "hello",
+            &[],
+            base.optical_sizing(OpticalSize::FontDefault),
+            1.0,
+            None,
+        ),
+        hash::text_hash(
+            "hello",
+            &[],
+            base.optical_sizing(OpticalSize::Fixed(18.0)),
+            1.0,
+            None,
+        ),
         hash::text_hash("hello", &[], base, 2.0, None),
         hash::text_hash("hello", &[], base, 1.0, Some(200.0)),
     ];
@@ -166,7 +178,8 @@ fn packed_style_hash_avoids_algebraic_float_lane_collisions() {
 fn layout_live_removal_keeps_shape_index_repair_intact_on_warm_hit() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
-    let text = "Surviving layout after layout_live moves another cached width must repair ShapeIndex.";
+    let text =
+        "Surviving layout after layout_live moves another cached width must repair ShapeIndex.";
 
     // Cache two definite widths: hold `wide` so `narrow` is the unheld entry `shapes` points to.
     let wide = ts.layout_rich(text, &[], style, 1.0, Some(320.0));
@@ -198,7 +211,9 @@ fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_en
     // Populate 600 single-width layouts in both systems (promoted across 2 commits so SLRU keeps
     // them warm). On `fallback`, add one extra multi-width layout so `shapes.len() != layouts.len()`,
     // forcing `fallback` onto the full `retain_evicting` sweep while `direct` runs O(|superseded|).
-    let texts: Vec<String> = (0..600).map(|i| format!("row item {i} steady text")).collect();
+    let texts: Vec<String> = (0..600)
+        .map(|i| format!("row item {i} steady text"))
+        .collect();
     let mut shapes = Vec::with_capacity(texts.len());
     for s in &texts {
         drop(direct.layout_rich(s, &[], style, 1.0, Some(300.0)));
@@ -253,16 +268,22 @@ fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_en
             "fallback shape presence mismatch at index {i}"
         );
     }
-    assert_eq!(direct.cached_layout_bytes(), fallback.cached_layout_bytes() - {
-        let mut extra_bytes = 0u64;
-        for e in fallback.layouts.values() {
-            if Rc::ptr_eq(&e.value, &extra_w1) || Rc::ptr_eq(&e.value, &extra_w2) {
-                extra_bytes += e.cost as u64;
+    assert_eq!(
+        direct.cached_layout_bytes(),
+        fallback.cached_layout_bytes() - {
+            let mut extra_bytes = 0u64;
+            for e in fallback.layouts.values() {
+                if Rc::ptr_eq(&e.value, &extra_w1) || Rc::ptr_eq(&e.value, &extra_w2) {
+                    extra_bytes += e.cost as u64;
+                }
             }
+            extra_bytes
         }
-        extra_bytes
-    });
-    assert!(direct.layouts.recycled_count() > 0, "evicted direct entries must recycle into LayoutPool");
+    );
+    assert!(
+        direct.layouts.recycled_count() > 0,
+        "evicted direct entries must recycle into LayoutPool"
+    );
     drop((extra_w1, extra_w2));
 }
 
@@ -292,4 +313,200 @@ fn rest_after_repeat_probe_repairs_shapes_even_when_counts_match() {
     ts.end_commit();
     assert_eq!(ts.cached_layout_count(), 0);
     assert_eq!(ts.shapes.len(), 0);
+}
+#[test]
+fn touch_where_skips_entries_already_at_or_newer_than_target_gen() {
+    use super::super::{Cache, Entry};
+
+    let mut cache: Cache<u32> = Cache::default();
+    cache.insert(1, Entry::new(10, 1, 16, 1));
+    cache.insert(2, Entry::new(20, 5, 16, 2));
+    cache.insert(3, Entry::new(30, 6, 16, 3));
+
+    let mut inspected = Vec::new();
+    cache.touch_where(5, |&v, _| {
+        inspected.push(v);
+        true
+    });
+    // Only key 1 (`used == 1 < 5`) should invoke `pred`; keys 2 (`used == 5`) and 3 (`used == 6`)
+    // must be skipped without overwriting key 3's newer generation `6`.
+    assert_eq!(inspected, vec![10]);
+    assert_eq!(cache.get(&1).unwrap().used, 5);
+    assert_eq!(cache.get(&2).unwrap().used, 5);
+    assert_eq!(cache.get(&3).unwrap().used, 6);
+    assert_eq!(cache.used_gen_bytes(6), cache.get(&3).unwrap().cost as u64);
+}
+
+#[test]
+fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_eviction() {
+    use super::super::maintenance::take_kept_touch_scans;
+
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: insert 2 held layouts (probationary).
+    let kept = ts.layout_rich("Held steady-state layout A", &[], style, 1.0, Some(240.0));
+    let dropped_before_full =
+        ts.layout_rich("Held steady-state layout B", &[], style, 1.0, Some(240.0));
+    ts.end_commit();
+
+    // Commit 1: entries are probationary, so `touch_kept_layouts` runs a full scan and promotes
+    // both entries (`!has_probationary()`).
+    take_kept_touch_scans();
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 1);
+    assert!(!ts.layouts.has_probationary());
+    ts.end_commit();
+
+    // Commits 2..16 (15 commits, age 1..=15 < 16): steady-state `touch_kept_layouts` defers in O(1).
+    for _ in 0..15 {
+        ts.touch_kept_layouts();
+        ts.end_commit();
+    }
+    assert_eq!(
+        take_kept_touch_scans(),
+        0,
+        "steady-state commits within 16-commit window must defer touch_kept_layouts scans",
+    );
+
+    // Commit 17 (age 16): drop `dropped_before_full` before the full scan so only `kept` refreshes
+    // to `last_gen = 17` while `dropped_before_full` remains stale at `used = 1`.
+    drop(dropped_before_full);
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 1);
+    ts.end_commit();
+
+    // Commit 18: defer `touch_kept_layouts`, then call `rest()`: `trim_caches` flushes the
+    // pending touch so `kept` survives and stale `dropped_before_full` is evicted.
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 0);
+    ts.end_commit();
+    ts.rest();
+    assert_eq!(
+        take_kept_touch_scans(),
+        1,
+        "rest() must flush deferred touch_kept_layouts"
+    );
+    assert_eq!(ts.cached_layout_count(), 1);
+    assert!(ts.layouts.values().any(|e| Rc::ptr_eq(&e.value, &kept)));
+
+    // Commit 19 (post-trim reset): full scan re-establishes `Fresh`, then commit 20 defers, then
+    // commit 21 introduces a new probationary layout without calling `touch_kept_layouts`:
+    // `end_commit` must flush the deferred touch before `evict_shared_slru` without clobbering
+    // commit 21's newer layout generation.
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 1);
+    ts.end_commit();
+
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 0);
+    ts.end_commit();
+
+    let fresh = ts.layout_rich(
+        "Fresh commit 21 probationary layout",
+        &[],
+        style,
+        1.0,
+        Some(240.0),
+    );
+    drop(fresh);
+    ts.end_commit();
+    assert_eq!(
+        take_kept_touch_scans(),
+        1,
+        "end_commit() with probationary entries must flush pending kept touch before SLRU",
+    );
+    // Calling `rest()` immediately after commit 21 must preserve BOTH `kept` (held) and `fresh`
+    // (used in commit 21, proving flushing pending gen 20 did not clobber gen 21).
+    ts.rest();
+    assert_eq!(ts.cached_layout_count(), 2);
+    assert!(ts.layouts.values().any(|e| Rc::ptr_eq(&e.value, &kept)));
+    drop(kept);
+}
+
+#[test]
+fn deferred_touch_kept_layouts_preserves_entry_released_after_end_commit_before_rest() {
+    use super::super::maintenance::take_kept_touch_scans;
+
+    let style = TextStyle::new(14.0, 400.0);
+    let kept_text = "Mounted paragraph released after end_commit before rest";
+    let stale_text = "Stale promoted sibling that must still evict on rest";
+
+    // Helper running identical commits up to a deferred commit `g`, dropping `kept` AFTER
+    // `end_commit(g)` and BEFORE calling `trim_op`.
+    let run_scenario = |trim_op: fn(&mut TextSystem)| -> (usize, usize, bool) {
+        let mut ts = TextSystem::default();
+        // Commit 0: insert `kept` and `stale` (both held so both promote on commit 1).
+        let kept = ts.layout_rich(kept_text, &[], style, 1.0, Some(300.0));
+        let kept_ptr = Rc::as_ptr(&kept);
+        let stale = ts.layout_rich(stale_text, &[], style, 1.0, Some(300.0));
+        ts.end_commit();
+
+        // Commit 1: full scan promotes both (`!has_probationary()`).
+        ts.touch_kept_layouts();
+        ts.end_commit();
+
+        // Drop `stale` and advance to commit 17 so the next full scan refreshes ONLY `kept`
+        // (`last_gen = 17`), leaving `stale` at `used = 1`.
+        drop(stale);
+        for _ in 0..15 {
+            ts.touch_kept_layouts();
+            ts.end_commit();
+        }
+        take_kept_touch_scans();
+        ts.touch_kept_layouts();
+        assert_eq!(take_kept_touch_scans(), 1);
+        ts.end_commit();
+
+        // Commit 18: `kept` is STILL held during `touch_kept_layouts()` and `end_commit()`;
+        // steady-state `touch_kept_layouts()` defers in O(1).
+        ts.touch_kept_layouts();
+        assert_eq!(take_kept_touch_scans(), 0, "commit 18 must defer in O(1)");
+        ts.end_commit();
+
+        // Release `kept` AFTER `end_commit(18)` and BEFORE trim/rest!
+        drop(kept);
+        trim_op(&mut ts);
+
+        let count_after = ts.cached_layout_count();
+        let shaped_before = ts.shaped;
+        let resized = ts.layout_rich(kept_text, &[], style, 1.0, Some(120.0));
+        let reused_in_place = ts.shaped == shaped_before && Rc::as_ptr(&resized) == kept_ptr;
+        (count_after, resized.len(), reused_in_place)
+    };
+
+    // 1. `IdleRest` (`rest()`): keeps `kept` (last-commit protection) and evicts `stale`,
+    // allowing post-rest resize to re-break in place with 0 reshapes.
+    let (rest_count, rest_lines, rest_reused) = run_scenario(|ts| {
+        ts.rest();
+    });
+    assert_eq!(
+        rest_count, 1,
+        "rest() must retain deferred last-commit layout and evict stale"
+    );
+    assert!(rest_lines > 1);
+    assert!(
+        rest_reused,
+        "post-rest resize must re-break preserved layout in place"
+    );
+
+    // 2. `ColdTrim` (`trim_after_view_close()`): preserves `kept` with last-commit protection.
+    let (_, cold_lines, cold_reused) = run_scenario(|ts| {
+        ts.trim_after_view_close();
+    });
+    assert!(cold_lines > 1);
+    assert!(
+        cold_reused,
+        "ColdTrim must retain deferred last-commit layout in place"
+    );
+
+    // 3. `ActiveSoft` (`trim_unused()`): preserves `kept` at `age == 0` with identical SLRU recency.
+    let (_, soft_lines, soft_reused) = run_scenario(|ts| {
+        ts.trim_unused();
+    });
+    assert!(soft_lines > 1);
+    assert!(
+        soft_reused,
+        "ActiveSoft must retain deferred last-commit layout in place"
+    );
 }
