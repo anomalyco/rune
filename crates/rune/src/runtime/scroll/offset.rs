@@ -430,11 +430,11 @@ impl RuntimeCore {
         let moving = stack.moving || !stack.closing.is_empty();
         let path = &self.tree.nodes[i].path;
         let owned = self.scroll.requests.owns(path);
-        let view_bottom = self.tree.nodes[i].target[3];
+        let (view_bottom, end_pad) = (self.tree.nodes[i].target[3], f64::from(self.scroll_end_inset_y(i)));
         let end = self.scroll_children(i)
-            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path))
+            .map(|k| f64::from(self.tree.nodes[k].target[3] - view_bottom) + self.virtual_omitted_under(k, path) + end_pad)
             .reduce(f64::max)
-            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path))
+            .unwrap_or_else(|| f64::from(self.tree.nodes[c].target[3] - view_bottom) + self.virtual_omitted_under(c, path) + end_pad)
             .max(0.0);
         let held = self.reduced_motion || owned;
         let st = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id)?;

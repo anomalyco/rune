@@ -325,7 +325,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - content_bottom).max(0.0)
+        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents

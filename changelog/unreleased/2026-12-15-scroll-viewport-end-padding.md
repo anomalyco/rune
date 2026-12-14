@@ -1,0 +1,1 @@
+- Included a scroll viewport's end-edge padding and laid-out border inset in its vertical and horizontal (LTR and RTL) scroll range so scrolling to the end leaves the full end inset visible past the last child while empty padded viewports remain non-scrollable (#7419).

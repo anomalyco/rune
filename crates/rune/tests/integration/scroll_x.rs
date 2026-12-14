@@ -95,7 +95,7 @@ fn horizontal_clamp_follows_reflow_through_a_reversal() {
             .child(el().key("canvas").size(s.0, 40.0).reflow_motion(Spring::new(0.4, 0.0))))
     }
     for dir in [Direction::Ltr, Direction::Rtl] {
-        for start in [80.0, 176.0] {
+        for start in [80.0, 192.0] {
             let mut rt = Runtime::new((640.0, dir), reflow, (480.0, 100.0), Env::new(true, 2.0));
             rt.set_system_reduced_motion(false);
             rt.frame(0.0);
@@ -110,7 +110,7 @@ fn horizontal_clamp_follows_reflow_through_a_reversal() {
                 }
                 let moving = rt.frame(DT);
                 let canvas = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("canvas")).unwrap();
-                let range = f64::from((16.0 + canvas.rect[2] - 480.0).max(0.0));
+                let range = f64::from((32.0 + canvas.rect[2] - 480.0).max(0.0));
                 if k == 0 { assert!(range > 160.0, "must start in flight"); }
                 let max = rt.scroll_max_f64("strip").unwrap().0;
                 assert!((max - range).abs() < 0.02, "{dir:?} frame {k}: max {max}, expected {range}");
