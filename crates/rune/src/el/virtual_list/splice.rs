@@ -187,9 +187,9 @@ impl VirtualList {
         }
 
         let removed_known =
-            track_known && self.known[old_range.clone()].iter().any(OptExtent::is_some);
+            track_known && self.known[old_range.clone()].iter().any(|k| k.is_some());
         let removed_est =
-            track_est && self.estimates[old_range.clone()].iter().any(OptExtent::is_some);
+            track_est && self.estimates[old_range.clone()].iter().any(|e| e.is_some());
         let removed_no_anchor =
             track_no_anchor && self.row_no_anchor[old_range.clone()].iter().any(|&v| v);
 
@@ -201,16 +201,16 @@ impl VirtualList {
         self.born.splice(old_range.clone(), mid_born);
         self.measured.splice(old_range.clone(), mid_measured);
         if track_known {
-            let kept_any_new = mid_known.iter().any(OptExtent::is_some);
+            let kept_any_new = mid_known.iter().any(|k| k.is_some());
             self.known.splice(old_range.clone(), mid_known);
-            if removed_known && !kept_any_new && !self.known.iter().any(OptExtent::is_some) {
+            if removed_known && !kept_any_new && !self.known.iter().any(|k| k.is_some()) {
                 self.known = Vec::new();
             }
         }
         if track_est {
-            let kept_any_new = mid_estimates.iter().any(OptExtent::is_some);
+            let kept_any_new = mid_estimates.iter().any(|e| e.is_some());
             self.estimates.splice(old_range.clone(), mid_estimates);
-            if removed_est && !kept_any_new && !self.estimates.iter().any(OptExtent::is_some) {
+            if removed_est && !kept_any_new && !self.estimates.iter().any(|e| e.is_some()) {
                 self.estimates = Vec::new();
             }
         }

@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;

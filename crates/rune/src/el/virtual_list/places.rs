@@ -61,11 +61,6 @@ impl Places {
     }
 
     #[inline]
-    fn encode(&self, live: usize) -> u32 {
-        row_index_u32(live).wrapping_sub(self.head_offset)
-    }
-
-    #[inline]
     fn decode(&self, raw: u32) -> usize {
         raw.wrapping_add(self.head_offset) as usize
     }
@@ -159,7 +154,8 @@ impl Places {
         hash: u32,
         i: usize,
     ) -> bool {
-        let raw = self.encode(i);
+        let head = self.head_offset;
+        let raw = row_index_u32(i).wrapping_sub(head);
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(raw);
@@ -167,7 +163,7 @@ impl Places {
                 true
             }
             std::collections::hash_map::Entry::Occupied(e) => {
-                if keys[self.decode(*e.get())].as_bytes() == key.as_bytes()
+                if keys[e.get().wrapping_add(head) as usize].as_bytes() == key.as_bytes()
                     || self.collided.contains_key(key.as_str())
                 {
                     return false;
@@ -188,14 +184,15 @@ impl Places {
     }
 
     pub(super) fn insert_hashed(&mut self, keys: &[RowKey], key: &RowKey, hash: u32, i: usize) {
-        let raw = self.encode(i);
+        let head = self.head_offset;
+        let raw = row_index_u32(i).wrapping_sub(head);
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(raw);
             }
             std::collections::hash_map::Entry::Occupied(e) => {
                 debug_assert_ne!(
-                    keys[self.decode(*e.get())].as_bytes(),
+                    keys[e.get().wrapping_add(head) as usize].as_bytes(),
                     key.as_bytes(),
                     "virtual row keys must be unique"
                 );
@@ -242,9 +239,10 @@ impl Places {
 
     #[inline]
     fn adjust_live_index(&mut self, key: &RowKey, live_i: usize, add_raw: u32) {
+        let head = self.head_offset;
         let hash = Self::hash(key);
         if let Some(raw) = self.by_hash.get_mut(&hash)
-            && self.decode(*raw) == live_i
+            && (raw.wrapping_add(head) as usize) == live_i
         {
             *raw = raw.wrapping_add(add_raw);
             return;

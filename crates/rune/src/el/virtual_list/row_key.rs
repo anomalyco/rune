@@ -319,3 +319,23 @@ impl DerefMut for RowKeySet {
         &mut self.0
     }
 }
+
+impl<'a> IntoIterator for &'a RowKeySet {
+    type Item = &'a RowKey;
+    type IntoIter = std::collections::hash_set::Iter<'a, RowKey>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for RowKeySet {
+    type Item = RowKey;
+    type IntoIter = std::collections::hash_set::IntoIter<RowKey>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}

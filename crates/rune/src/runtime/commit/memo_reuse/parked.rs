@@ -14,19 +14,19 @@ use std::collections::VecDeque;
 use super::*;
 
 mod check;
+mod data;
 mod snapshot;
 mod splice;
-mod types;
 
 pub(in crate::runtime) use snapshot::stage_unmounted_for_park;
 pub(super) use splice::{
     try_splice_parked_list, try_splice_parked_memo, try_splice_parked_sibling_range,
 };
-pub(crate) use types::{ParkedFlatSubtree, ParkedKey, ParkedVirtualMeta};
-pub(in crate::runtime) use types::{
+pub(crate) use data::{ParkedFlatSubtree, ParkedKey, ParkedVirtualMeta};
+pub(in crate::runtime) use data::{
     MAX_PARKED_BYTES, MAX_PARKED_NODES, MAX_PARKED_SUBTREES, MIN_PARK_LEN, PARKED_TAFFY_SENTINEL,
 };
-use types::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
+use data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
 
 /// Bounded oldest-first LRU deck of parked flattened subtrees (newest at back) owned by
 /// [`crate::memo::MemoCache`], reporting its Rust-heap bytes into `rune.runtime.memo.cold`.
