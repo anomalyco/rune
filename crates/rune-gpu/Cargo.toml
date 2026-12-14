@@ -61,7 +61,7 @@ wgpu = { workspace = true, features = ["webgpu"] }
 blake3 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 # Native Metal runtime WGSL->MSL translation (gated behind default `metal-wgsl-compiler`).
-naga = { version = "~30.0.1", default-features = false, features = ["msl-out"], optional = true }
+naga = { version = "~30.0.1", default-features = false, features = ["msl-out", "wgsl-in"], optional = true }
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }

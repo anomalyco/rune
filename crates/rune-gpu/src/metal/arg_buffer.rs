@@ -19,10 +19,7 @@ use objc2_metal::{
 };
 use parking_lot::Mutex;
 #[cfg(feature = "metal-wgsl-compiler")]
-use wgpu::naga::{
-    self,
-    valid::{Capabilities, ValidationFlags, Validator},
-};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::binding_array::{
     ARGUMENT_ENTRY_BYTES, TextureArrayElemInfo, argument_buffer_byte_len,
