@@ -11,7 +11,7 @@ use super::grid::{
     FwdCursor, GRID_THRESHOLD, GridKind, HitGrids, RevCursor, SpatialGrid, find_rev_query,
 };
 use crate::present::{
-    FrameId, HitEntry, HitQuery, LayerContentKey, PresentBridge, PresentRect, PresentedFrame,
+    FrameId, HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame,
     RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetId,
     TargetRegistry,
 };
@@ -60,7 +60,6 @@ fn snap_target(t: &RetainedTargetBinding) -> TargetSnap {
 /// [`RetainedLayerId`] so 120 Hz `PoseOnly` scroll ticks and target-identical recaptures reuse the
 /// same grid without rebuilding.
 struct LayerTargetGrid {
-    key: LayerContentKey,
     targets_snap: Vec<TargetSnap>,
     origin_x: f32,
     origin_y: f32,
@@ -117,7 +116,6 @@ impl LayerTargetGrid {
             [x0, y0, x1, y1]
         });
         Some(Self {
-            key: content.key,
             targets_snap: content.targets.iter().map(snap_target).collect(),
             origin_x,
             origin_y,
@@ -192,14 +190,10 @@ impl PresentedRunCache {
                 continue;
             }
             live_eligible += 1;
-            let fresh = match self.layer_grids.get_mut(&content.layer_id) {
-                Some(Some(g)) if g.key == content.key => true,
-                Some(Some(g)) if g.matches_targets(content) => {
-                    g.key = content.key;
-                    true
-                }
-                _ => false,
-            };
+            let fresh = self
+                .layer_grids
+                .get(&content.layer_id)
+                .is_some_and(|slot| slot.as_ref().is_some_and(|g| g.matches_targets(content)));
             if !fresh {
                 let built = LayerTargetGrid::build(content);
                 #[cfg(test)]
@@ -235,7 +229,7 @@ impl PresentedRunCache {
         self.layer_grids
             .get(&content.layer_id)
             .and_then(|slot| slot.as_ref())
-            .filter(|g| g.key == content.key || g.matches_targets(content))
+            .filter(|g| g.matches_targets(content))
     }
 
     #[inline]

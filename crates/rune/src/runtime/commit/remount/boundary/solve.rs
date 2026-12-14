@@ -743,6 +743,7 @@ impl Measurement<'_> {
             return true;
         }
         let reflow_relaid = reflow.is_some();
+        let had_waiting = matches!(nodes[i].text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting());
         if is_live {
             if nodes[i]
                 .cold
@@ -767,7 +768,7 @@ impl Measurement<'_> {
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
         relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-        if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
+        if !epoch_bumped && (reflow_relaid || had_waiting || nodes[i].text_epoch() != prev_text_epoch) {
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
         }
         if has_inline {
