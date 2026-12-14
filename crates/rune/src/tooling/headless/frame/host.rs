@@ -468,6 +468,10 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         for id in rt.take_after_presented() {
             rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ov) = self.app.overlay_mut() {
+            ov.deliver_committed_headless();
+        }
         crate::time::now()
     }
 

@@ -284,6 +284,7 @@ impl OverlayCore {
         frame::record_presented(false);
         let after_ids = app.rt_mut().take_after_presented();
         self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
+        self.note_overlay_committed(app, false, true);
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
         self.after_hidden_shown(app);
@@ -417,7 +418,10 @@ impl OverlayCore {
         self.tick_frame_hold(now);
         let gate = frame::Gate {
             prewarm: false, occluded: false, awaiting_frame: false,
-            dirty: self.dirty || app.rt().has_input_waiting() || app.rt().has_pending_after_presented(),
+            dirty: self.dirty
+                || app.rt().has_input_waiting()
+                || app.rt().has_pending_after_presented()
+                || self.after_committed.has_waiting_commit(),
             idle: self.idle, retry: self.backoff.deadline(),
             missed_this_turn: self.turn_frame.missed(),
             held: self.frame_hold.is_holding(),
@@ -446,7 +450,10 @@ impl OverlayCore {
         };
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return false };
         let origin = self.origin.map_or_else(|| self.cpu_window_origin(&window), |p| (p.x, p.y));
-        let Some(hwnd) = crate::platform::win32::hwnd(&window) else { return false };
+        let Some(hwnd) = crate::platform::win32::hwnd(&window) else {
+            self.fail_waiting_after_committed(app);
+            return false;
+        };
         let prev_degraded = self.cpu.as_ref().and_then(|c| c.engine.active_degraded());
         let outcome = {
             let Some(cpu) = self.cpu.as_mut() else { return false };
@@ -454,15 +461,18 @@ impl OverlayCore {
             cpu.engine.paint_and_present(self.name, hwnd as isize, origin, size, alpha, app.rt_mut())
         };
         let mut presented = false;
+        let mut committed = false;
         match outcome {
             CpuPaintOutcome::Presented { degraded, .. } => {
                 presented = true;
+                committed = true;
                 if degraded != prev_degraded {
                     *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
                 frame::record_presented(false);
             }
             CpuPaintOutcome::Unchanged { degraded } => {
+                committed = true;
                 if degraded != prev_degraded {
                     *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
@@ -483,6 +493,7 @@ impl OverlayCore {
                 );
             }
         }
+        self.note_overlay_committed(app, false, committed);
         let submitted = crate::time::now();
         crate::haptics::flush_live(app.rt_mut(), true);
         if presented {

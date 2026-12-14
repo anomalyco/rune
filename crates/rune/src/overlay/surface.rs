@@ -336,6 +336,7 @@ impl OverlayCore {
         self.drain_tokens_none();
         self.hide(app);
         self.discard_after_presented_on_hide(app);
+        self.fail_after_committed(app);
         self.release();
         clear_detached_render_tier(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

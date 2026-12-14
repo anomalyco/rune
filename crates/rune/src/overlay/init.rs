@@ -160,6 +160,7 @@ impl OverlayCore {
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
+            after_committed: committed::AfterCommittedState::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
             outside_all_outputs: false,
@@ -170,6 +171,12 @@ impl OverlayCore {
             closed: false,
             #[cfg(test)]
             layer_frame_pending: false,
+            #[cfg(test)]
+            test_presented_once: false,
+            #[cfg(test)]
+            test_present_mode: None,
+            #[cfg(test)]
+            test_layer_can_present: None,
             #[cfg(test)]
             test_window_backing: false,
             #[cfg(test)]

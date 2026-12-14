@@ -120,7 +120,7 @@ impl Member for DesktopOverlay {
 
     fn stale(&self) -> bool {
         let rt = self.overlay.rt();
-        rt.stale() || rt.text.families_behind()
+        rt.stale() || rt.text.families_behind() || self.overlay.has_waiting_after_committed()
     }
 
     fn advance(&mut self, dt: f64) {
@@ -279,6 +279,7 @@ impl Member for DesktopOverlay {
         for id in rt.take_after_presented() {
             rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
+        self.overlay.deliver_committed_headless();
         Ok(())
     }
 

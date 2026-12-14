@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
+use super::{AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
 use crate::OverlaySpec;
 use crate::el::Tx;
 use crate::overlay::{
@@ -300,6 +300,7 @@ pub(super) fn build_parts<T: 'static>(
 
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let after_committed_slot = AfterCommittedSlot::new(shared.clone());
     let typed = TypedOverlayApp {
         rt,
         compositor,
@@ -309,6 +310,7 @@ pub(super) fn build_parts<T: 'static>(
         shared,
         after_hidden_slot,
         after_presented_slot,
+        after_committed_slot,
         scenes,
     };
     (core, typed, inherited)
