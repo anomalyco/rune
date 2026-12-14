@@ -729,7 +729,7 @@ impl TextSystem {
         }
     }
     pub(super) fn resolve_route_families(
-        &self,
+        &mut self,
         scratch: &ShapeScratch,
         family: Family,
         has_mono_span: bool,

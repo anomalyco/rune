@@ -134,7 +134,7 @@ pub(crate) fn plain_layout_keys(
     max_width: Option<f32>,
     family_features_hash: u64,
 ) -> (u64, u64, u64) {
-    let raw_sk = text_hash_with_proof(text, &[], SpanProof::PAINT_ONLY, style, scale, None);
+    let raw_sk = text_hash_with_proof(text, &[], SpanProof::UNCERTIFIED, style, scale, None);
     let sk = mix_family_features_hash(raw_sk, family_features_hash);
     let key = break_key(
         sk,
