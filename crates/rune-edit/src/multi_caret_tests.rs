@@ -77,16 +77,19 @@ gaXmma");
 beXa
 gaXma");
 
-    // History JSON roundtrip preserves secondary carets.
-    let json = e.history_json(128, 1024 * 1024).expect("history json");
-    let mut restored = TextEdit::new(&e.text);
-    restored.set_carets(Caret::caret(3), [Caret::caret(9), Caret::caret(14)]);
-    assert!(restored.restore_history_json(&json));
-    restored.undo();
-    assert_eq!(restored.text, "alXYpha
+    #[cfg(feature = "json")]
+    {
+        // History JSON roundtrip preserves secondary carets.
+        let json = e.history_json(128, 1024 * 1024).expect("history json");
+        let mut restored = TextEdit::new(&e.text);
+        restored.set_carets(Caret::caret(3), [Caret::caret(9), Caret::caret(14)]);
+        assert!(restored.restore_history_json(&json));
+        restored.undo();
+        assert_eq!(restored.text, "alXYpha
 beXYta
 gaXYmma");
-    assert_eq!(restored.carets(), vec![Caret::caret(4), Caret::caret(12), Caret::caret(19)]);
+        assert_eq!(restored.carets(), vec![Caret::caret(4), Caret::caret(12), Caret::caret(19)]);
+    }
 }
 
 #[test]

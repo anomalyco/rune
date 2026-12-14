@@ -9,7 +9,9 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+#[cfg(feature = "json")]
+use zeroize::Zeroizing;
 
 use rune_core::color::Color;
 use rune_text::Link;
@@ -26,6 +28,7 @@ mod display_map;
 mod document;
 mod format;
 mod history;
+#[cfg(feature = "json")]
 mod history_json;
 mod html;
 mod ime;

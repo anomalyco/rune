@@ -7,7 +7,14 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+# JSON serialization and parsing in `rune-core` and `rune-edit` (`prefs::Prefs`, `Theme::from_json` /
+# `Theme::from_value`, `Tracked<T>` serde impls, Bodymovin/dotLottie JSON parsing, and
+# `TextEdit::history_json` / `restore_history_json`). On by default and implied by `devtools`,
+# `tooling`, `hot`, and `dbus`. Disable with `default-features = false` so lower-level crates
+# (`rune-core`, `rune-edit`, `rune-gpu`, `rune-image`, `rune-paint`, `rune-present`, `rune-render`,
+# `rune-spell`, `rune-text`) omit `serde` / `serde_json`.
+json = ["rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -44,7 +51,7 @@ webgl = ["wgpu/webgl", "rune-render/webgl"]
 # `rune-preview` from the dependency graph and compile out `playground`, `rewind`, `motion_gate`,
 # `tooling::inspect_socket`, and `tooling::preview`; debug and test builds always compile
 # `playground`, `rewind`, and `motion_gate`.
-devtools = ["dep:rune-preview"]
+devtools = ["dep:rune-preview", "dep:rustc-demangle", "json"]
 tooling = ["devtools"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
@@ -229,7 +236,7 @@ wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
 # working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
 # No effect on other platforms.
-dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus"]
+dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-lite", "dep:serde", "dep:zbus", "json"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (x11rb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
@@ -359,8 +366,8 @@ objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "
 # AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
 accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
-# Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
-rustc-demangle = "0.1"
+# Names for the interaction watchdog's stack samples (`tooling::interaction::stack`), gated behind `devtools`.
+rustc-demangle = { version = "0.1", optional = true }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
 objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSTrackingArea", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSVisualEffectView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
@@ -409,7 +416,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Wind
 
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.
-accesskit_android = { version = "0.9.1", optional = true }
+accesskit_android = { version = "0.10", optional = true }
 # Raw JNI and Android NDK bindings for `platform::android` (already in the dependency graph via `winit`).
 jni-sys = "0.3"
 ndk-sys = "0.6"

@@ -2,6 +2,7 @@
 //! separator edges, reset by double-clicking, and remembered across launches.
 
 use super::*;
+#[cfg(feature = "json")]
 use crate::prefs::Prefs;
 use crate::{Cursor, Drag, Phase};
 
@@ -11,7 +12,9 @@ pub(super) const SIDE_MIN: f32 = 180.0;
 pub(super) const SIDE_MAX: f32 = 560.0;
 pub(super) const STAGE_MIN: f32 = 200.0;
 
+#[cfg(feature = "json")]
 const PREF_SIDEBAR: &str = "playground_sidebar_w";
+#[cfg(feature = "json")]
 const PREF_SIDE: &str = "playground_side_w";
 
 #[derive(Default)]
@@ -27,6 +30,7 @@ impl Widths {
         }
     }
 
+    #[cfg(feature = "json")]
     pub(super) fn prefs(app_id: &str) -> Self {
         let load_id = app_id.to_owned();
         let save_id = app_id.to_owned();
@@ -50,11 +54,17 @@ impl Widths {
             })),
         }
     }
+
+    #[cfg(not(feature = "json"))]
+    pub(super) fn prefs(_app_id: &str) -> Self {
+        Self::default()
+    }
 }
 
 impl<S: 'static> Playground<S> {
     /// Keeps the story list's and side column's widths from one run to the next. Windowed apps
-    /// that don't set this store them in [`Prefs`] automatically.
+    /// that don't set this store them in `rune::prefs::Prefs` automatically when the `json`
+    /// feature is enabled (a no-op when `json` is disabled).
     pub fn widths(mut self, load: impl FnOnce() -> (f32, f32) + 'static, save: impl Fn(f32, f32) + 'static) -> Self {
         self.widths = Widths { load: Some(Box::new(load)), save: Some(Rc::new(save)) };
         self

@@ -367,12 +367,14 @@ impl<T> From<T> for Tracked<T> {
 }
 
 /// Serializes the value, recording a read.
+#[cfg(feature = "json")]
 impl<T: serde::Serialize> serde::Serialize for Tracked<T> {
     fn serialize<Z: serde::Serializer>(&self, s: Z) -> Result<Z::Ok, Z::Error> {
         (**self).serialize(s)
     }
 }
 
+#[cfg(feature = "json")]
 impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         T::deserialize(d).map(Tracked::new)
