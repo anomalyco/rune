@@ -208,7 +208,7 @@ impl VirtualList {
             return ((scroll - top).max(0.0), pinned);
         }
         let offset = if pinned {
-            self.extent() + self.tail - f64::from(self.viewport)
+            self.extent() + self.tail + f64::from(self.viewport_end_inset.max(0.0)) - f64::from(self.viewport)
         } else {
             scroll - top
         };

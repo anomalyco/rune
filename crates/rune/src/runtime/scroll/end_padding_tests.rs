@@ -350,3 +350,59 @@ fn stick_bottom_padded_growth_stack_threshold_and_shrunk_end() {
         last_after[1] + last_after[3]
     );
 }
+
+#[test]
+fn virtual_padded_viewport_reports_end_visible_rows_at_max_scroll() {
+    #[derive(Default)]
+    struct VirtualState {
+        visible: Vec<std::ops::Range<usize>>,
+    }
+
+    fn view(_: &VirtualState, _: &mut Cx<VirtualState>) -> El {
+        col().size(200.0, 100.0).child(
+            col()
+                .key("vp")
+                .size(200.0, 100.0)
+                .pb(20.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .virtual_rows(
+                            10,
+                            20.0,
+                            |_: &VirtualState, i| std::borrow::Cow::Owned(format!("r{i}")),
+                            |_: &VirtualState, _| el().w_full().h(20.0).fill(Color::WHITE),
+                        )
+                        .on_visible_rows(|s: &mut VirtualState, r| {
+                            s.visible.push(r);
+                            false
+                        }),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(VirtualState::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt, 60);
+
+    // 10 * 20 pt rows + 20 pt viewport bottom padding - 100 pt viewport = 120 pt max scroll.
+    assert_eq!(rt.scroll_max_f64("vp").unwrap().1, 120.0);
+    assert_eq!(rt.state.visible.last(), Some(&(0..5)));
+
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    settle(&mut rt, 60);
+
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 120.0);
+    assert_eq!(
+        rt.state.visible.last(),
+        Some(&(6..10)),
+        "scrolling to max 120 with 20 pt bottom padding must report rows 6..10, got {:?}",
+        rt.state.visible
+    );
+    let v = rt.commit.virtuals.values().next().expect("virtual list");
+    assert_eq!(v.camera_max_offset(), 120.0);
+    assert_eq!(v.visible_range(120.0, false), 6..10);
+    assert_eq!(v.visible_range(0.0, true), 6..10);
+}
