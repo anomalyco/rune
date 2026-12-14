@@ -413,3 +413,66 @@ fn pinch_zoom_runtime_and_in_canvas_coordinate_mapping_round_trip() {
     handle.close();
     let _ = mgr.drain_all(None);
 }
+
+#[test]
+fn pinch_pixel_budget_rounding_overshoot_and_native_max_dim_aspect_ratio_and_quarter_step_crossing() {
+    use super::viewport_keyboard::{
+        MAX_PINCH_SURFACE_PIXELS, pinched_surface_scale, resolve_web_surface_geometry,
+    };
+
+    // Counterexample: 1502x1477 CSS @ DPR 2.0, pinch 1.375 -> raw 2.75.
+    // Unrounded 1502*2.75 * 1477*2.75 = 16,777,090.375 <= 16,777,216,
+    // but rounded (4131 x 4062) = 16,780,122 > 16,777,216! Must step down to 2.5.
+    let g_round = resolve_web_surface_geometry(
+        (3004, 2954),
+        Some((1502.0, 1477.0)),
+        2.0,
+        1.375,
+        true,
+        8192,
+    )
+    .expect("rounding overshoot geometry");
+    assert_eq!(g_round.scale, 2.5);
+    assert_eq!(g_round.physical, (3755, 3693));
+    assert!(
+        u64::from(g_round.physical.0) * u64::from(g_round.physical.1) <= MAX_PINCH_SURFACE_PIXELS,
+        "rounded physical area {} must not exceed MAX_PINCH_SURFACE_PIXELS",
+        u64::from(g_round.physical.0) * u64::from(g_round.physical.1),
+    );
+
+    // Native exceeds max_dim: 5000x2000 CSS @ DPR 2.0, max_dim = 8192 (wants 10000x4000).
+    // Must isotropically scale down to ~1.6384 -> physical (8192, 3277), preserving 2.5:1
+    // aspect ratio and logical viewport ~ (5000, 2000) without squashing to 4096x2000.
+    for (pinch, eligible) in [(1.0_f32, true), (1.5_f32, true), (1.0_f32, false)] {
+        let g_wide = resolve_web_surface_geometry(
+            (10_000, 4_000),
+            Some((5000.0, 2000.0)),
+            2.0,
+            pinch,
+            eligible,
+            8192,
+        )
+        .expect("native max_dim geometry");
+        assert!(g_wide.physical.0 <= 8192 && g_wide.physical.1 <= 8192);
+        assert_eq!(g_wide.physical.0, 8192);
+        assert!((g_wide.scale - (8192.0 / 5000.0)).abs() < 1e-3);
+        assert!(
+            (g_wide.viewport.0 - 5000.0).abs() < 1.0 && (g_wide.viewport.1 - 2000.0).abs() < 1.0,
+            "viewport {:?} must preserve 5000x2000 without aspect-ratio squash",
+            g_wide.viewport,
+        );
+        let aspect = g_wide.viewport.0 / g_wide.viewport.1;
+        assert!((aspect - 2.5).abs() < 1e-3, "aspect {aspect} must stay 2.5:1");
+    }
+
+    // Small pinch delta across the quarter-step midpoint (1.06249 -> 1.06251 @ DPR 2.0,
+    // delta = 2e-5 < 1e-4) must cross cleanly from 2.0 to 2.25 without being swallowed.
+    let s_lo = pinched_surface_scale(2.0, 1.06249, (800.0, 600.0), 8192);
+    let s_hi = pinched_surface_scale(2.0, 1.06251, (800.0, 600.0), 8192);
+    assert_eq!(s_lo, 2.0);
+    assert_eq!(s_hi, 2.25);
+    let g_lo = resolve_web_surface_geometry((1600, 1200), Some((800.0, 600.0)), 2.0, 1.06249, true, 8192).unwrap();
+    let g_hi = resolve_web_surface_geometry((1600, 1200), Some((800.0, 600.0)), 2.0, 1.06251, true, 8192).unwrap();
+    assert_eq!((g_lo.scale, g_lo.physical), (2.0, (1600, 1200)));
+    assert_eq!((g_hi.scale, g_hi.physical), (2.25, (1800, 1350)));
+}

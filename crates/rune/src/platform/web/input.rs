@@ -183,6 +183,7 @@ impl Bridge {
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
+        let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
         let fast_running = running.clone();
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
@@ -242,7 +243,7 @@ impl Bridge {
         Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
-            device_scale: web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32),
+            device_scale,
             pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
             announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,

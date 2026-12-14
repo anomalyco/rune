@@ -488,14 +488,45 @@ pub(crate) const fn pinch_scale_eligible(
     !embedded && !document && !fit_height && is_gpu
 }
 
+/// Computes the rounded physical dimensions `(w, h)` for a CSS box at backing scale `scale`.
+#[inline]
+fn rounded_surface_dims(css_size: (f32, f32), scale: f32) -> (u64, u64) {
+    let rw = (css_size.0 as f64 * scale as f64).round().max(1.0) as u64;
+    let rh = (css_size.1 as f64 * scale as f64).round().max(1.0) as u64;
+    (rw, rh)
+}
+
+/// Computes an isotropic scale whose rounded physical dimensions stay within `max_dim` along both
+/// axes without squashing the logical aspect ratio.
+#[inline]
+fn isotropic_dim_capped_scale(css_size: (f32, f32), max_dim: u32) -> f32 {
+    let limit = max_dim.max(1) as f64;
+    let max_side = (css_size.0 as f64).max(css_size.1 as f64);
+    if !max_side.is_finite() || max_side <= 0.0 {
+        return 1.0;
+    }
+    let mut s = (limit / max_side) as f32;
+    let limit_u64 = max_dim.max(1) as u64;
+    // Guard against f32 rounding nudging the rounded dominant side 1 px past `max_dim`.
+    while s > 1e-3 {
+        let (rw, rh) = rounded_surface_dims(css_size, s);
+        if rw <= limit_u64 && rh <= limit_u64 {
+            break;
+        }
+        s = (s - 1e-4).max(1e-3);
+    }
+    sanitize_device_scale(s)
+}
+
 /// Computes the effective backing-store scale for a canvas of CSS size `css_size` under
 /// `device_scale` and browser `pinch_scale`, respecting `max_dim` and [`MAX_PINCH_SURFACE_PIXELS`].
 ///
 /// - When unpinched (`pinch <= 1.01`), preserves exact unquantized fractional `device_scale`
-///   without ever downgrading native high-DPI displays (e.g. 6K).
+///   without ever downgrading native high-DPI displays (e.g. 6K), unless a side exceeds
+///   `max_dim`, in which case the scale caps isotropically so logical aspect ratio never squashes.
 /// - When pinched, snaps `device_scale * pinch` to [`PINCH_SCALE_STEP`] (`0.25`) increments never
-///   below `device_scale`, and isotropically floors below both `max_dim` and
-///   `MAX_PINCH_SURFACE_PIXELS.max(base_px)` so logical aspect ratio never squashes.
+///   below `base` (when `base` fits `max_dim`), and steps down by [`PINCH_SCALE_STEP`] whenever
+///   the **rounded** physical dimensions exceed `max_dim` or `MAX_PINCH_SURFACE_PIXELS.max(base_px)`.
 pub(crate) fn pinched_surface_scale(
     device_scale: f32,
     pinch_scale: f32,
@@ -504,30 +535,46 @@ pub(crate) fn pinched_surface_scale(
 ) -> f32 {
     let base = sanitize_device_scale(device_scale);
     let pinch = sanitize_pinch_scale(pinch_scale);
+    let (cw, ch) = css_size;
+    let has_css = cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0;
+    if !has_css {
+        if pinch <= 1.0 {
+            return base;
+        }
+        let raw = base * pinch;
+        return ((raw / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP).max(base);
+    }
+    let limit_u64 = max_dim.max(1) as u64;
+    let (base_rw, base_rh) = rounded_surface_dims(css_size, base);
+    if base_rw > limit_u64 || base_rh > limit_u64 {
+        return isotropic_dim_capped_scale(css_size, max_dim);
+    }
     if pinch <= 1.0 {
         return base;
     }
     let raw = base * pinch;
     let stepped = ((raw / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP).max(base);
-    let (cw, ch) = css_size;
-    if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
-        return stepped;
-    }
-    let limit = max_dim.max(1) as f64;
+    let limit = limit_u64 as f64;
     let cw64 = cw as f64;
     let ch64 = ch as f64;
-    let base_w = (cw64 * base as f64).round().max(1.0).min(limit) as u64;
-    let base_h = (ch64 * base as f64).round().max(1.0).min(limit) as u64;
-    let max_px = MAX_PINCH_SURFACE_PIXELS.max(base_w.saturating_mul(base_h)) as f64;
+    let pixel_budget = MAX_PINCH_SURFACE_PIXELS.max(base_rw.saturating_mul(base_rh));
     let dim_cap = (limit / cw64).min(limit / ch64);
-    let area_cap = (max_px / (cw64 * ch64)).sqrt();
+    let area_cap = (pixel_budget as f64 / (cw64 * ch64)).sqrt();
     let cap = dim_cap.min(area_cap);
     if !cap.is_finite() || cap <= base as f64 {
         return base;
     }
     let capped = (stepped as f64).min(cap);
-    let floored = ((capped / PINCH_SCALE_STEP as f64).floor() * PINCH_SCALE_STEP as f64) as f32;
-    floored.max(base)
+    let mut candidate =
+        (((capped / PINCH_SCALE_STEP as f64).floor() * PINCH_SCALE_STEP as f64) as f32).max(base);
+    while candidate > base {
+        let (rw, rh) = rounded_surface_dims(css_size, candidate);
+        if rw <= limit_u64 && rh <= limit_u64 && rw.saturating_mul(rh) <= pixel_budget {
+            return candidate;
+        }
+        candidate = (candidate - PINCH_SCALE_STEP).max(base);
+    }
+    base
 }
 
 /// Resolves the physical canvas dimensions, logical viewport, and effective scale for a web
@@ -563,20 +610,19 @@ pub(crate) fn resolve_web_surface_geometry(
     let css_for_scale = css.unwrap_or((fixed_base.0 as f32 / base, fixed_base.1 as f32 / base));
     let scale = if pinch_eligible {
         pinched_surface_scale(base, pinch_scale, css_for_scale, limit)
+    } else if fixed_base.0 > limit || fixed_base.1 > limit {
+        isotropic_dim_capped_scale(css_for_scale, limit)
     } else {
         base
     };
-    let raw_physical = if scale > base {
-        (
-            (css_for_scale.0 * scale).round().max(1.0) as u32,
-            (css_for_scale.1 * scale).round().max(1.0) as u32,
-        )
+    let raw_physical = if (scale - base).abs() > 1e-6 {
+        let (rw, rh) = rounded_surface_dims(css_for_scale, scale);
+        (rw.min(limit as u64) as u32, rh.min(limit as u64) as u32)
     } else {
-        fixed_base
+        (fixed_base.0.min(limit), fixed_base.1.min(limit))
     };
-    let physical = (raw_physical.0.min(limit), raw_physical.1.min(limit));
-    let viewport = (physical.0 as f32 / scale, physical.1 as f32 / scale);
-    Some(WebSurfaceGeometry { physical, viewport, scale })
+    let viewport = (raw_physical.0 as f32 / scale, raw_physical.1 as f32 / scale);
+    Some(WebSurfaceGeometry { physical: raw_physical, viewport, scale })
 }
 
 /// Converts a winit physical pointer/touch coordinate (reported at `winit_scale`, i.e. browser

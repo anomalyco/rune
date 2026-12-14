@@ -90,7 +90,7 @@ impl Running {
         let visual_moved = self.input.visual_viewport != parsed;
         self.input.visual_viewport = parsed;
         let pinch_scale = web_math::viewport_keyboard::sanitize_pinch_scale(pinch_scale);
-        let pinch_moved = (self.input.pinch_scale - pinch_scale).abs() > 1e-4;
+        let pinch_moved = pinch_scale != self.input.pinch_scale;
         self.input.pinch_scale = pinch_scale;
         let (phys, scale) = (window.inner_size(), self.current_device_scale(window));
         let text_focused = self.app.rt().web_has_text_proxy_focus();
