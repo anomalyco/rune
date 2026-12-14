@@ -815,7 +815,7 @@ fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
 
     let _handle = app_handle.overlay(|| {
         (
-            OverlaySpec::new("queued-hud", (120.0, 40.0), |_: &(), _| el()),
+            OverlaySpec::new("queued-hud", (120.0, 40.0), |_: &usize, _| el()),
             7usize,
         )
     });
