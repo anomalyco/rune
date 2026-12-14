@@ -4594,7 +4594,6 @@ name = "rune-preview"
 version = "0.0.1"
 dependencies = [
  "libc",
- "rune-core",
  "serde_json",
 ]
 

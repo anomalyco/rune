@@ -9,14 +9,20 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
+#[cfg(feature = "metal-ray-query")]
+use objc2_metal::MTLAccelerationStructureCommandEncoder;
 use objc2_metal::{
-    MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder, MTLBlitPassDescriptor,
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePassDescriptor, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLEvent,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor,
 };
+#[cfg(feature = "metal-ray-query")]
+use wgpu::custom::BlasCompactCallback;
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
 use super::super::encode::{clear_subresource, zero_shared_subresource};
+#[cfg(feature = "metal-ray-query")]
+use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Callback, Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
@@ -136,6 +142,7 @@ impl Shared {
         )
     }
 
+    #[cfg(feature = "metal-ray-query")]
     pub(in super::super) fn accel_encoder(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -470,13 +477,20 @@ impl Shared {
         }
     }
 
-    /// Queues a custom completion callback once submitted GPU work finishes (passed `lost`).
-    pub(in super::super) fn after_custom(&self, f: impl FnOnce(bool) + Send + 'static) {
-        self.after(Callback::Custom(Box::new(f)));
+    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
+    #[cfg(feature = "metal-ray-query")]
+    pub(in super::super) fn after_blas_compact(
+        &self,
+        blas: Arc<BlasRaw>,
+        generation: u64,
+        callback: BlasCompactCallback,
+    ) {
+        self.after(Callback::BlasCompact(blas, generation, callback));
     }
 
     /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),
     /// strictly ordered after prior clears, uploads, and held work.
+    #[cfg(feature = "metal-ray-query")]
     pub(in super::super) fn submit_accel_command(
         &self,
         encode: impl FnOnce(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>),

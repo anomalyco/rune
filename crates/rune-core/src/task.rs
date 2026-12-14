@@ -58,7 +58,10 @@ pub(crate) enum Tidy {
     Idle { last: Option<crate::time::Instant> },
     /// Work ran since the last tidy; run the hook once nothing arrives before `due`
     /// (when a hook is installed), or unconditionally when a pool worker exits.
-    Pending { last: Option<crate::time::Instant>, due: crate::time::Instant },
+    Pending {
+        last: Option<crate::time::Instant>,
+        due: crate::time::Instant,
+    },
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -95,7 +98,8 @@ impl Tidy {
     }
 
     pub(crate) fn wait(self, now: crate::time::Instant, has_hook: bool) -> Option<Duration> {
-        self.due(has_hook).map(|due| due.saturating_duration_since(now))
+        self.due(has_hook)
+            .map(|due| due.saturating_duration_since(now))
     }
 
     pub(crate) fn take_due(&mut self, now: crate::time::Instant, has_hook: bool) -> bool {
@@ -125,10 +129,10 @@ impl Tidy {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-mod web;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod pool;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web;
 
 mod queue;
 pub use queue::{Queue, queue};
@@ -193,7 +197,11 @@ pub fn spawn_background(
 
 /// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
 /// timers do not park pool worker threads), or a timer on the web.
-pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+pub fn spawn_after(
+    name: impl Into<String>,
+    delay: Duration,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         pool::run_after(name.into(), delay, Box::new(work))
@@ -216,31 +224,34 @@ pub fn serve<T: Send + 'static>(
 ) -> std::io::Result<()> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        std::thread::Builder::new().name(name.into()).spawn(move || {
-            use std::sync::mpsc::RecvTimeoutError;
-            let mut tidy = Tidy::new();
-            loop {
-                // Without a hook, or before the first message and after a tidy, wait untimed.
-                let got = match tidy.wait(crate::time::now(), has_idle()) {
-                    Some(wait) => rx.recv_timeout(wait),
-                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                };
-                let message = match got {
-                    Ok(message) => message,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if tidy.take_due(crate::time::now(), has_idle()) {
-                            idle();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                let mut tidy = Tidy::new();
+                loop {
+                    // Without a hook, or before the first message and after a tidy, wait untimed.
+                    let got = match tidy.wait(crate::time::now(), has_idle()) {
+                        Some(wait) => rx.recv_timeout(wait),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    let message = match got {
+                        Ok(message) => message,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if tidy.take_due(crate::time::now(), has_idle()) {
+                                idle();
+                            }
+                            continue;
                         }
-                        continue;
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    if each(message).is_break() {
+                        return;
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-                if each(message).is_break() {
-                    return;
+                    tidy = tidy.on_work(crate::time::now());
                 }
-                tidy = tidy.on_work(crate::time::now());
-            }
-        }).map(drop)
+            })
+            .map(drop)
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -287,7 +298,9 @@ pub fn start_runners() {
 /// does it the blocking way. Ask [`can_wait`] before starting what the promise stands for (a
 /// request), so code that can't wait doesn't start it and then do it again the blocking way.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub fn wait(promise: &js_sys::Promise) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
+pub fn wait(
+    promise: &js_sys::Promise,
+) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     web::wait(promise)
 }
 
@@ -389,7 +402,10 @@ mod block_on_tests {
                 Poll::Pending
             }
         }
-        let fut = Threaded { done: Arc::new(AtomicBool::new(false)), spawned: false };
+        let fut = Threaded {
+            done: Arc::new(AtomicBool::new(false)),
+            spawned: false,
+        };
         assert_eq!(block_on(fut), "done");
     }
 

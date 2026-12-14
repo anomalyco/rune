@@ -256,7 +256,10 @@ impl Shared {
                     Ok(())
                 }),
                 Callback::Done(f) => f(),
-                Callback::Custom(f) => f(lost),
+                #[cfg(feature = "metal-ray-query")]
+                Callback::BlasCompact(blas, generation, f) => {
+                    super::super::ray_query::finish_prepare_compact(&blas, generation, lost, f)
+                }
                 Callback::Lost(f, reason, message) => f(reason, message),
             }
         }

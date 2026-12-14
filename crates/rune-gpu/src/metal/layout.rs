@@ -113,7 +113,8 @@ pub(crate) struct GroupRaw {
     /// buffers, retained here and declared via `useResource:` on render/compute encoders.
     pub(super) indirect_resources: Vec<super::arg_buffer::ResourceUse>,
     /// Deduplicated TLAS resources bound by this group with their unioned shader-stage visibility.
-    pub(super) tlas_uses: Vec<(wgpu::ShaderStages, super::rt_hooks::ErasedAccel)>,
+    #[cfg(feature = "metal-ray-query")]
+    pub(super) tlas_uses: Vec<(wgpu::ShaderStages, Arc<super::ray_query::TlasRaw>)>,
     /// Samplers referenced via `gpuResourceID()` inside Tier 2 argument buffers (not `MTLResource`,
     /// so not passed to `useResource:`, but retained until GPU execution completes).
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
@@ -136,7 +137,8 @@ pub(super) struct StageBinds {
     /// Immutable Tier 2 binding-array argument buffers at relative stage buffer slots.
     pub(super) arg_buffers: Vec<(u8, Obj<dyn MTLBuffer>)>,
     /// Bound top-level acceleration structures at relative stage buffer slots.
-    pub(super) acceleration_structures: Vec<(u8, super::rt_hooks::ErasedAccel)>,
+    #[cfg(feature = "metal-ray-query")]
+    pub(super) acceleration_structures: Vec<(u8, Arc<super::ray_query::TlasRaw>)>,
     pub(super) textures: Vec<(u8, Obj<dyn MTLTexture>)>,
     pub(super) samplers: Vec<(u8, Obj<dyn MTLSamplerState>)>,
 }
@@ -620,16 +622,38 @@ impl BindGroup {
                             group.invalid = true;
                             return BindGroup { raw: Arc::new(group) };
                         };
-                        if !super::rt_hooks::bind_tlas(
-                            shared,
-                            device_id,
-                            label,
-                            entry,
-                            at,
-                            tlas,
-                            &mut group.tlas_uses,
-                            &mut binds.acceleration_structures,
-                        ) {
+                        #[cfg(feature = "metal-ray-query")]
+                        {
+                            let Some(mt) = tlas.as_custom::<super::ray_query::MetalTlas>() else {
+                                shared.report(
+                                    wgpu::ErrorFilter::Validation,
+                                    format!("{label}: binding {} TLAS does not belong to Rune's Metal backend", entry.binding),
+                                );
+                                group.invalid = true;
+                                return BindGroup { raw: Arc::new(group) };
+                            };
+                            if mt.raw.device_id != device_id || !mt.raw.is_valid() {
+                                shared.report(
+                                    wgpu::ErrorFilter::Validation,
+                                    format!("{label}: binding {} TLAS is invalid or belongs to another device", entry.binding),
+                                );
+                                group.invalid = true;
+                                return BindGroup { raw: Arc::new(group) };
+                            }
+                            binds.acceleration_structures.push((at, mt.raw.clone()));
+                            if let Some((vis, _)) = group.tlas_uses.iter_mut().find(|(_, existing)| Arc::ptr_eq(existing, &mt.raw)) {
+                                *vis |= entry.visibility;
+                            } else {
+                                group.tlas_uses.push((entry.visibility, mt.raw.clone()));
+                            }
+                        }
+                        #[cfg(not(feature = "metal-ray-query"))]
+                        {
+                            let _ = (at, tlas);
+                            shared.report(
+                                wgpu::ErrorFilter::Validation,
+                                format!("{label}: binding {} TLAS requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)", entry.binding),
+                            );
                             group.invalid = true;
                             return BindGroup { raw: Arc::new(group) };
                         }

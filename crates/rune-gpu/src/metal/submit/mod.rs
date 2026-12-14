@@ -457,7 +457,8 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
-    Custom(Box<dyn FnOnce(bool) + Send>),
+    #[cfg(feature = "metal-ray-query")]
+    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
     Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
 }

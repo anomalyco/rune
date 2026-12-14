@@ -16,7 +16,9 @@ use rune_core::sync::Mutex;
 use super::super::Obj;
 use super::super::queue::MetalQueue;
 use super::super::submit::State;
-use super::{ErrorScopes, Lost, MetalDevice, Shared, probe_residency_set};
+#[cfg(feature = "metal-ray-query")]
+use super::probe_residency_set;
+use super::{ErrorScopes, Lost, MetalDevice, Shared};
 
 pub(in crate::metal) fn new(
     device: Obj<dyn MTLDevice>,
@@ -87,15 +89,13 @@ pub(in crate::metal) fn new(
         x4: device.supportsTextureSampleCount(4),
         x8: device.supportsTextureSampleCount(8),
     };
-    if desc.required_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-        super::super::ray_query::register();
-    }
     let hw_rq = crate::ray_query::adapter_limits(caps);
     let ray_query_limits = crate::ray_query::RayQueryLimits::clamp_for_device(
         desc.required_features,
         &desc.required_limits,
         hw_rq,
     );
+    #[cfg(feature = "metal-ray-query")]
     let supports_residency_set = probe_residency_set(&device);
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let supports_bgr10_xr = caps.apple3 && objc2::available!(macos = 11.0, ios = 10.0, tvos = 10.0, visionos = 1.0);
@@ -114,8 +114,9 @@ pub(in crate::metal) fn new(
         device_features: desc.required_features,
         binding_array_limits,
         ray_query_limits,
+        #[cfg(feature = "metal-ray-query")]
         supports_residency_set,
-        #[cfg(test)]
+        #[cfg(all(test, feature = "metal-ray-query"))]
         force_legacy_residency: AtomicBool::new(false),
         counter_caps,
         timestamp_period,
@@ -134,6 +135,7 @@ pub(in crate::metal) fn new(
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
         default_external_texture_params: OnceLock::new(),
+        #[cfg(feature = "metal-ray-query")]
         rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),

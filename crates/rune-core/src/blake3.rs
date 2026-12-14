@@ -116,8 +116,19 @@ impl PartialEq<String> for HexString {
 }
 
 /// A 256-bit BLAKE3 hash digest.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Eq, Hash)]
 pub struct Hash([u8; OUT_LEN]);
+
+impl PartialEq for Hash {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            diff |= a ^ b;
+        }
+        core::hint::black_box(diff) == 0
+    }
+}
 
 impl Hash {
     /// Constructs a [`Hash`] from raw digest bytes.

@@ -502,8 +502,7 @@ pub(in super::super) fn encode_build<'a>(
             for plan in &tlas_plans {
                 let Some(dst) = plan.tlas.raw.as_ref() else { continue };
                 if use_residency_set {
-                    let erased: Vec<_> = plan.dependencies.iter().map(|d| d.clone() as super::super::rt_hooks::ErasedAccel).collect();
-                    rec.add_rt_dependencies(&erased);
+                    rec.add_rt_dependencies(&plan.dependencies);
                 } else {
                     for dep in &plan.dependencies {
                         if let Some(dep_raw) = dep.raw.as_ref() {
