@@ -12268,3 +12268,80 @@ index eb9706843d..1c1d7870d3 100644
 +        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
      }
  }
+diff --git a/src/platform_impl/web/event_loop/runner.rs b/src/platform_impl/web/event_loop/runner.rs
+index d9ba3d3734..30ccf9f0df 100644
+--- a/src/platform_impl/web/event_loop/runner.rs
++++ b/src/platform_impl/web/event_loop/runner.rs
+@@ -198,6 +198,7 @@ impl Shared {
+
+     pub fn notify_destroy_window(&self, id: WindowId) {
+         self.0.destroy_pending.borrow_mut().push_back(id);
++        self.send_events::<EventWrapper>(iter::empty());
+     }
+
+     // Set the event callback to use for the event loop runner
+@@ -570,8 +571,10 @@ impl Shared {
+                 event: WindowEvent::RedrawRequested,
+             });
+         }
++        self.process_destroy_pending_windows();
+
+         self.handle_event(Event::AboutToWait);
++        self.process_destroy_pending_windows();
+
+         self.apply_control_flow();
+         // If the event loop is closed, it has been closed this iteration and now the closing
+diff --git a/src/platform_impl/web/window.rs b/src/platform_impl/web/window.rs
+index 29ca730299..618b2912bc 100644
+--- a/src/platform_impl/web/window.rs
++++ b/src/platform_impl/web/window.rs
+@@ -12,7 +12,7 @@ use super::r#async::Dispatcher;
+ use super::{backend, ActiveEventLoop, Fullscreen};
+ use web_sys::HtmlCanvasElement;
+
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::VecDeque;
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -25,7 +25,7 @@ pub struct Inner {
+     id: WindowId,
+     pub window: web_sys::Window,
+     canvas: Rc<RefCell<backend::Canvas>>,
+-    destroy_fn: Option<Box<dyn FnOnce()>>,
++    destroy_fn: Cell<Option<Box<dyn FnOnce()>>>,
+ }
+
+ impl Window {
+@@ -51,7 +51,7 @@ impl Window {
+         let runner = target.runner.clone();
+         let destroy_fn = Box::new(move || runner.notify_destroy_window(RootWI(id)));
+
+-        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Some(destroy_fn) };
++        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Cell::new(Some(destroy_fn)) };
+
+         inner.set_title(&attr.title);
+         inner.set_maximized(attr.maximized);
+@@ -420,8 +420,22 @@ impl Inner {
+     }
+ }
+
++impl Drop for Window {
++    fn drop(&mut self) {
++        self.inner.dispatch(|inner| {
++            if let Ok(mut canvas) = inner.canvas.try_borrow_mut() {
++                canvas.remove_listeners();
++            }
++            if let Some(destroy_fn) = inner.destroy_fn.take() {
++                destroy_fn();
++            }
++        });
++    }
++}
++
+ impl Drop for Inner {
+     fn drop(&mut self) {
++        self.canvas.borrow_mut().remove_listeners();
+         if let Some(destroy_fn) = self.destroy_fn.take() {
+             destroy_fn();
+         }

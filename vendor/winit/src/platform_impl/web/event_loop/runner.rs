@@ -198,6 +198,7 @@ impl Shared {
 
     pub fn notify_destroy_window(&self, id: WindowId) {
         self.0.destroy_pending.borrow_mut().push_back(id);
+        self.send_events::<EventWrapper>(iter::empty());
     }
 
     // Set the event callback to use for the event loop runner
@@ -570,8 +571,10 @@ impl Shared {
                 event: WindowEvent::RedrawRequested,
             });
         }
+        self.process_destroy_pending_windows();
 
         self.handle_event(Event::AboutToWait);
+        self.process_destroy_pending_windows();
 
         self.apply_control_flow();
         // If the event loop is closed, it has been closed this iteration and now the closing

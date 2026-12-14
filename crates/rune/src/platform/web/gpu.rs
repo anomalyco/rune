@@ -33,6 +33,7 @@ pub(super) struct GpuSideConfig {
 
 /// The GPU's side of the page: its device, the canvas's surface and Rune's renderer.
 pub(super) struct GpuSide {
+    _gpu_watch: health::GpuWatch,
     pub(super) gpu: Gpu,
     pub(super) surface: wgpu::Surface<'static>,
     pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
@@ -249,7 +250,7 @@ pub(super) fn gpu_side(
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
     let watch_proxy = proxy.clone();
-    let restore = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
+    let (restore, _gpu_watch) = health::watch(&gpu.device, gpu.lost_flag(), gpu.error_gen_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
         *lost.borrow_mut() = Some(if !is_device_loss {
             Loss::TerminalError(why)
         } else if is_gl {
@@ -290,6 +291,7 @@ pub(super) fn gpu_side(
         super::web_math::SurfaceHealth::default()
     };
     let side = GpuSide {
+        _gpu_watch,
         gpu,
         surface,
         canvas,

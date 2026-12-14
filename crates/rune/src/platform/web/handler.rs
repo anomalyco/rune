@@ -542,12 +542,8 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
-        if self.islands.has_window(window_id) {
-            self.islands.drain_lost_devices(&mut self.shared_webgpu);
-            self.islands.window_event(window_id, event, &self.proxy);
-            if self.islands.should_exit_loop() { event_loop.exit(); }
-            return;
-        }
+        let primary_id = self.window.as_deref().map(Window::id);
+        let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
             self.occluded = occluded;

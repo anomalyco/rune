@@ -147,6 +147,7 @@ export function watchGpu(device, onError, onLost, terminal) {
     } catch {
         // Ignore loader hook errors so GPU health watching always installs.
     }
+    return dispose;
 }
 
 // Clears any single-slot JS `device.onuncapturederror` handler installed by an embedded renderer

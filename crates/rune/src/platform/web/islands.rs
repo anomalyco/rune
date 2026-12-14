@@ -9,11 +9,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use winit::event::WindowEvent;
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::platform::web::WindowExtWebSys;
 use winit::window::{Window, WindowId};
 
-use crate::app::{IslandControl, SharedCore};
+use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
 
 use super::web_math::islands::IslandRegistry;
@@ -251,6 +251,33 @@ impl IslandManager {
                 self.registry.borrow().primary_alive(),
             );
             slot.close(mark_invisible);
+        }
+    }
+
+    /// Routes `event` for `window_id`: dispatches live sibling-island events (exiting the loop if
+    /// the last island unmounts with no live primary), drops stale events from closed islands or
+    /// retired primary windows, and returns `Some(event)` only when `window_id` matches the active
+    /// primary window.
+    pub(super) fn filter_primary_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        primary_window_id: Option<WindowId>,
+        window_id: WindowId,
+        event: WindowEvent,
+        proxy: &EventLoopProxy<Wake>,
+        shared_webgpu: &mut Option<super::SharedWebGpu>,
+    ) -> Option<WindowEvent> {
+        match classify_web_window_event(self.has_window(window_id), primary_window_id, window_id) {
+            WebWindowEventTarget::Island => {
+                self.drain_lost_devices(shared_webgpu);
+                self.window_event(window_id, event, proxy);
+                if self.should_exit_loop() {
+                    event_loop.exit();
+                }
+                None
+            }
+            WebWindowEventTarget::Stale => None,
+            WebWindowEventTarget::Primary => Some(event),
         }
     }
 
