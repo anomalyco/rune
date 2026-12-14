@@ -201,10 +201,10 @@ pub(crate) struct MenuGuard {
     /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
     #[cfg(target_os = "windows")]
     win32: Option<win32::Native>,
-    /// Deferred Win32 HWND remembered when `attach_window` ran before `NATIVE_MENU_HOOK`
-    /// registered (for example when `AppHandle::set_menu` is first called after window creation).
+    /// Lightweight Win32 `WM_ENTERMENULOOP` modal-turn subclass kept on standard OS-decorated
+    /// windows while `NATIVE_MENU_HOOK` is unregistered (also retains the `HWND` for lazy upgrade).
     #[cfg(target_os = "windows")]
-    pending_hwnd: Option<usize>,
+    win32_modal_turns: Option<win32::ModalTurnsGuard>,
     /// Attached per-window Linux `com.canonical.dbusmenu` global menu controller.
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     linux: Option<linux::Native>,
@@ -251,7 +251,7 @@ impl MenuGuard {
             #[cfg(target_os = "windows")]
             win32: None,
             #[cfg(target_os = "windows")]
-            pending_hwnd: None,
+            win32_modal_turns: None,
             #[cfg(all(target_os = "linux", feature = "dbus"))]
             linux: None,
             #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -281,22 +281,21 @@ impl MenuGuard {
     /// instead so Rune's custom chrome is not clobbered.
     #[cfg(target_os = "windows")]
     pub(crate) fn attach_window(&mut self, window: &winit::window::Window) {
+        self.win32_modal_turns = None;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else {
-            self.pending_hwnd = None;
             return;
         };
         let Some(h) = NATIVE_MENU_HOOK.get() else {
-            self.pending_hwnd = Some(hwnd as usize);
+            self.win32_modal_turns = win32::ModalTurnsGuard::new(hwnd);
             return;
         };
-        self.pending_hwnd = None;
         (h.attach_hwnd)(self, hwnd);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(test, target_os = "windows"))]
     pub(super) fn attach_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
         register_native_menu();
-        self.pending_hwnd = None;
+        self.win32_modal_turns = None;
         self.attach_hwnd_impl(hwnd);
     }
 
@@ -359,7 +358,7 @@ impl MenuGuard {
     pub(crate) fn detach_window(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            self.pending_hwnd = None;
+            self.win32_modal_turns = None;
         }
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         {
@@ -390,7 +389,7 @@ impl MenuGuard {
     pub(crate) fn detach_destroyed(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            self.pending_hwnd = None;
+            self.win32_modal_turns = None;
         }
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         {
@@ -554,8 +553,10 @@ impl MenuGuard {
 
     fn drain_impl(&mut self) {
         #[cfg(target_os = "windows")]
-        if self.win32.is_none() && let Some(hwnd) = self.pending_hwnd.take() {
-            self.attach_hwnd_impl(hwnd as windows_sys::Win32::Foundation::HWND);
+        if self.win32.is_none() && let Some(guard) = self.win32_modal_turns.take() {
+            let hwnd = guard.hwnd();
+            drop(guard);
+            self.attach_hwnd_impl(hwnd);
             return;
         }
         // Reconcile async D-Bus registration or disconnect before checking whether descriptions

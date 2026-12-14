@@ -412,13 +412,13 @@ impl<S: 'static> App<S> {
         /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
         ///   coarse wall-clock drift detection.
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
-        /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
-        /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
-        /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
-        /// / X11 `XFixes`, iOS `UIPasteboardChangedNotification`, Android listener; no-op on web).
-        /// Headless scripts deliver it with `{"clipboard_change": true}`.
-        on_clipboard_change(f: fn(&mut S, &mut Tx)) => on_clipboard_change;
-        /// macOS: runs on the main thread with each link the system opens with this app
+    }
+    /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
+    /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
+    /// `NSPasteboard.changeCount` poll, Linux Wayland/X11, iOS, Android; no-op on web).
+    /// Headless scripts deliver it with `{"clipboard_change": true}`.
+    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] crate::clipboard::watch::register_clipboard_watch(); self.on_clipboard_change = Some(f); self }
+    app_setters! { @some /// macOS: runs on the main thread with each link the system opens with this app
         /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
         /// it, which runs before the window's first frame. Each runs in arrival order as an
         /// `AppHandle::update`, so a window it opens through a handle opens in the same turn. The

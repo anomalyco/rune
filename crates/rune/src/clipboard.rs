@@ -158,7 +158,7 @@ fn register_clipboard_cold() {
     });
 }
 
-#[cfg(test)]
+#[inline(always)]
 pub(crate) fn clipboard_hook_registered() -> bool {
     CLIPBOARD_HOOK.get().is_some()
 }

@@ -926,8 +926,11 @@ fn shell_service_builders_and_tx_apis_register_hooks() {
     };
 
     let app = App::new(AppSpec::new("shell-hooks", (120.0, 80.0), || (), |_, _| el()))
+        .on_clipboard_change(|_, _| {})
         .menu_item(MenuItem::new("Refresh", |_, _| {}))
         .global_shortcut("ctrl+shift+k", |_, _| {});
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(clipboard_watch_registered(), "App::on_clipboard_change must register CLIPBOARD_WATCH_HOOK");
     let _ = AboutPanel::new();
     let _ = app.handle().take_menu_errors();
     let _ = app.handle().take_shortcut_errors();

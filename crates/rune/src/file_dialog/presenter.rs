@@ -25,6 +25,7 @@ use super::windows_show_outcome;
 /// One window's native file dialog: shows what its runtime asks for, and queues the answer
 /// after `wake` brings the host back to poll it. The dialog's future owns copies of the
 /// options and the window's handle, never the app's state or the runtime.
+#[derive(Default)]
 pub(crate) struct Presenter {
     #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
@@ -42,19 +43,6 @@ struct Wake(Waker);
 impl std::task::Wake for Wake {
     fn wake(self: Arc<Self>) { (self.0)() }
     fn wake_by_ref(self: &Arc<Self>) { (self.0)() }
-}
-
-impl Default for Presenter {
-    fn default() -> Self {
-        Self {
-            showing: None,
-            #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-            sheet_parent: None,
-            wake: None,
-            task_wake: None,
-            virtual_dialogs: false,
-        }
-    }
 }
 
 impl Presenter {
@@ -285,10 +273,6 @@ struct FileDialogHooks {
     open_standalone: fn(&mut Presenter, &mut crate::runtime::RuntimeCore) -> bool,
     cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
     stop: fn(&mut Presenter),
-    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-    window_focus: fn(&winit::window::Window, bool),
-    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-    window_hidden: fn(&winit::window::Window),
 }
 
 static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
@@ -313,10 +297,6 @@ fn register_file_dialog_cold() {
         open_standalone: Presenter::open_standalone_core_impl,
         cancel: Presenter::cancel_core_impl,
         stop: Presenter::stop_impl,
-        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        window_focus: super::portal::window_focus,
-        #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        window_hidden: super::portal::window_hidden,
     });
 }
 
@@ -325,20 +305,44 @@ pub(crate) fn file_dialog_hook_registered() -> bool {
     FILE_DIALOG_HOOK.get().is_some()
 }
 
+/// Focused X11 window id kept lightweight outside `portal.rs` (zero zbus/portal code rooted) so
+/// direct `FileDialogs::native()` calls and background-window dialogs observe the true focused
+/// parent window even before `FILE_DIALOG_HOOK` registers.
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-#[inline]
+static FOCUSED_X11_PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+pub(super) fn focused_x11_parent() -> u32 {
+    FOCUSED_X11_PARENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
-    if let Some(h) = FILE_DIALOG_HOOK.get() {
-        (h.window_focus)(window, focused);
+    use std::sync::atomic::Ordering;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    crate::platform::wayland::foreign::wire::window_focus(window, focused);
+    let Ok(handle) = window.window_handle() else { return };
+    let id = match handle.as_raw() {
+        RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
+        RawWindowHandle::Xcb(w) => w.window.get(),
+        _ => 0,
+    };
+    if id == 0 {
+        return;
+    }
+    if focused {
+        FOCUSED_X11_PARENT.store(id, Ordering::Relaxed);
+    } else {
+        FOCUSED_X11_PARENT
+            .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
     }
 }
 
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-#[inline]
 pub(crate) fn window_hidden(window: &winit::window::Window) {
-    if let Some(h) = FILE_DIALOG_HOOK.get() {
-        (h.window_hidden)(window);
-    }
+    crate::platform::wayland::foreign::wire::window_hidden(window);
 }
 
 fn show_over_impl(
@@ -356,10 +360,10 @@ fn show_over_impl(
         options,
         crate::platform::win32::hwnd(window),
     ));
-    // Ensure the portal parent tracks `window` even if `FILE_DIALOG_HOOK` registered after focus.
+    // The portal's parent is the focused window (`window_focus`).
     #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
     return {
-        super::portal::window_focus(window, true);
+        let _ = window;
         Box::pin(portal_show_outcome(kind, multiple, options))
     };
     #[cfg(all(

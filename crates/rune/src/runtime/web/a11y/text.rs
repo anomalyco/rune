@@ -3,7 +3,9 @@
 
 use super::{A11yItem, A11yRun, round1};
 
-pub(super) use super::helpers::{clean_slice, clean_slice_for};
+pub(super) use super::helpers::clean_slice;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) use super::helpers::clean_slice_for;
 
 /// Inline link help as an accessible description: plain words, omitted when empty or an exact
 /// duplicate of the link's own label.
