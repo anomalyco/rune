@@ -2,10 +2,11 @@
 //! for rune-light's `shader_first_use` example and `builtin_shaders` test, which between them
 //! build every pipeline Rune and its effect crates ship.
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::csd_corners::CsdCorners;
 use super::{
     Renderer,
     backdrop_blur::{BackdropBlur, filter::BackdropFilterGpu},
-    csd_corners::CsdCorners,
     damaged::retained::{Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit},
     draw::compact_glyph::pipeline as compact_glyph,
     layer_blur,
@@ -210,7 +211,7 @@ fn build_mipmap_downsample(device: &wgpu::Device) {
         label: Some("mipmap builtin warmup"),
     });
     let mut generator = rune_gpu::mipmap::MipmapGenerator::new(device);
-    let _ = generator.generate(&mut encoder, &tex);
+    generator.generate(&mut encoder, &tex).ok();
 }
 
 impl Renderer {
@@ -337,6 +338,7 @@ impl Renderer {
                 drop(DamageOffsetBlit::new(device, self.format));
                 drop(DamageClear::new(device, self.format));
                 drop(BackdropBlit::new(device, self.format));
+                #[cfg(not(target_arch = "wasm32"))]
                 drop(CsdCorners::new(device, self.format));
             })),
             ("layer_effects", ms(|| {
@@ -365,7 +367,7 @@ impl Renderer {
             if let Ok(mut windfoil) = Renderer::try_create(device, self.format, false) {
                 windfoil.ensure_fill_pass(device);
                 if device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
-                    let _ = windfoil.compile_subpixel_now(device);
+                    windfoil.compile_subpixel_now(device).ok();
                 }
                 if matches!(self.uber, variant::Uber::Classic) {
                     windfoil.build_layout_builtins(device);

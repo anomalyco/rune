@@ -151,8 +151,8 @@ fn backend_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
     // SAFETY: borrows the Vulkan HAL adapter only to copy its immutable
     // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
     if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
-        let props = hal.physical_device_capabilities().properties();
-        return (props.api_version, props.driver_version, props.pipeline_cache_uuid);
+        let p = hal.physical_device_capabilities().properties();
+        return (p.api_version, p.driver_version, p.pipeline_cache_uuid);
     }
     (0, 0, [0u8; 16])
 }
@@ -165,16 +165,11 @@ fn backend_device_props(_adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
 }
 
 #[allow(unsafe_code)]
-fn create_wgpu_pipeline_cache(device: &wgpu::Device, initial_data: Option<&[u8]>) -> wgpu::PipelineCache {
-    // SAFETY: `Features::PIPELINE_CACHE` was verified when opening `DeviceDiskCache` for `device`.
-    // `initial_data` was validated (regular file, `O_NOFOLLOW`, bounded size, magic, key, BLAKE3
-    // checksum), and `fallback: true` cleanly starts an empty cache if the driver rejects it.
+fn create_wgpu_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
+    // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`; `data` passed
+    // regular-file/`O_NOFOLLOW`/magic/key/BLAKE3 checks and `fallback: true` recovers on rejection.
     unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some(platform_cache_label()),
-            data: initial_data,
-            fallback: true,
-        })
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some(platform_cache_label()), data, fallback: true })
     }
 }
 
@@ -209,12 +204,17 @@ pub enum DiskReleaseAction {
     FlushThenRelease([u8; 32], Arc<SaveCoordinator>, u64),
 }
 
+#[cfg(target_os = "macos")]
+const METALAR_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Reopened `wgpu::PipelineCache` handle and associated disk-verification metadata.
 pub struct ReopenedHandle {
     pub cache: wgpu::PipelineCache,
     pub loaded_hash: Option<[u8; 32]>,
     #[cfg(target_os = "macos")]
-    pub metal_cache_id: u64,
+    pub metal_epoch_probe: Option<wgpu::PipelineCache>,
+    #[cfg(target_os = "macos")]
+    pub metal_legacy_migrate: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -282,19 +282,23 @@ fn encode_metal_direct_desc(cache_id: u64, target: Option<(&[u8; 32], &Path)>) -
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn query_metal_cache_epoch(device: &wgpu::Device, cache_id: u64) -> Option<u64> {
+fn create_metal_epoch_probe(device: &wgpu::Device, cache_id: u64) -> Option<wgpu::PipelineCache> {
+    if cache_id == 0 {
+        return None;
+    }
     let mut probe = [0u8; 16];
     probe[..8].copy_from_slice(METAL_EPOCH_PROBE_MAGIC);
     probe[8..16].copy_from_slice(&cache_id.to_le_bytes());
-    // SAFETY: `RUNEMPE1` is a pure read-only epoch lookup returning the 8-byte `added_count`.
+    // SAFETY: `RUNEMPE1` returns a lightweight handle holding only `Arc<AtomicU64>` (zero Metal resources).
     let handle = unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: None,
-            data: Some(&probe),
-            fallback: true,
-        })
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data: Some(&probe), fallback: true })
     };
-    Some(u64::from_le_bytes(handle.get_data()?.try_into().ok()?))
+    handle.get_data().filter(|b| b.len() == 8).map(|_| handle)
+}
+
+#[cfg(target_os = "macos")]
+fn read_metal_epoch(probe: &wgpu::PipelineCache) -> Option<u64> {
+    Some(u64::from_le_bytes(probe.get_data()?.try_into().ok()?))
 }
 
 #[cfg(target_os = "macos")]
@@ -326,33 +330,43 @@ fn prune_orphan_metalars(dir: &Path, keep_key: &[u8; 32]) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let keep_name = format!("{}{}.metalar", super::METAL_FILE_PREFIX, super::KeyHexPrefix(keep_key));
     let (now, current_pid) = (rune_core::time::system_now(), std::process::id());
+    let mut live_stems: Vec<String> = Vec::new();
+    let mut metalars: Vec<(String, PathBuf, Option<std::time::SystemTime>)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
-        if name_str == keep_name || !name_str.starts_with(super::METAL_FILE_PREFIX) {
+        if !name_str.starts_with(super::METAL_FILE_PREFIX) {
             continue;
         }
-        if let Some(stem) = name_str.strip_suffix(".metalar") {
-            if !dir.join(format!("{stem}.bin")).exists() {
-                drop(fs::remove_file(entry.path()));
+        if let Some(stem) = name_str.strip_suffix(".bin") {
+            live_stems.push(stem.to_owned());
+        } else if let Some(rest) = name_str.strip_prefix(super::METAL_FILE_PREFIX).and_then(|s| s.strip_suffix(".tmp")) {
+            // Preserve any stem with an in-flight `.tmp` or `.metalar.tmp` save; prune expired foreign `.metalar.tmp`.
+            let inner = rest.strip_suffix(".metalar").unwrap_or(rest);
+            let mut parts = inner.split('-');
+            if let (Some(key_hex), Some(pid), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+                live_stems.push(format!("{}{key_hex}", super::METAL_FILE_PREFIX));
+                if rest.ends_with(".metalar")
+                    && pid.parse::<u32>().is_ok_and(|p| p != current_pid)
+                    && entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|m| super::storage::is_expired_orphan_tmp(m, now, super::TMP_ORPHAN_AGE))
+                {
+                    drop(fs::remove_file(entry.path()));
+                }
             }
-        } else if let Some(stem) = name_str
-            .strip_prefix(super::METAL_FILE_PREFIX)
-            .and_then(|s| s.strip_suffix(".metalar.tmp"))
-        {
-            let mut parts = stem.split('-');
-            let foreign = matches!(
-                (parts.next(), parts.next(), parts.next(), parts.next()),
-                (Some(_), Some(pid), Some(_), None) if pid.parse::<u32>().is_ok_and(|p| p != current_pid)
-            );
-            if foreign
-                && entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|m| super::storage::is_expired_orphan_tmp(m, now, super::TMP_ORPHAN_AGE))
-            {
-                drop(fs::remove_file(entry.path()));
-            }
+        } else if name_str != keep_name && let Some(stem) = name_str.strip_suffix(".metalar") {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            metalars.push((stem.to_owned(), entry.path(), modified));
+        }
+    }
+    for (stem, path, modified) in metalars {
+        if live_stems.iter().any(|s| s == &stem) || dir.join(format!("{stem}.bin")).exists() {
+            continue;
+        }
+        if modified.is_some_and(|m| super::storage::is_expired_orphan_tmp(m, now, METALAR_ORPHAN_GRACE)) {
+            drop(fs::remove_file(path));
         }
     }
 }
@@ -394,17 +408,8 @@ fn sync_metal_cache_payload(
     sidecar[8..40].copy_from_slice(metal_key);
     sidecar[40..48].copy_from_slice(&(raw_metalar.len() as u64).to_le_bytes());
     sidecar[48..80].copy_from_slice(raw_hash.as_bytes());
-    match super::storage::write_cache_file_atomic_in_dir_with_prefix(
-        dir,
-        super::METAL_FILE_PREFIX,
-        key,
-        &sidecar,
-        policy,
-    ) {
-        Ok(_) => {
-            prune_orphan_metalars(dir, key);
-            SyncOutcome::Persisted { hash: full_hash, wrote_disk: true }
-        }
+    match super::storage::write_cache_file_atomic_in_dir_with_prefix(dir, super::METAL_FILE_PREFIX, key, &sidecar, policy) {
+        Ok(_) => { prune_orphan_metalars(dir, key); SyncOutcome::Persisted { hash: full_hash, wrote_disk: true } }
         Err(_) => SyncOutcome::Failed,
     }
 }
@@ -418,7 +423,7 @@ pub struct DeviceDiskCache {
     key: [u8; 32],
     coordinator: Arc<SaveCoordinator>,
     #[cfg(target_os = "macos")]
-    metal_cache_id: u64,
+    metal_epoch_probe: Option<wgpu::PipelineCache>,
     #[cfg(target_os = "macos")]
     metal_observed_epoch: AtomicU64,
 }
@@ -452,38 +457,28 @@ impl DeviceDiskCache {
             return None;
         }
         let gl_cache = nvidia_gl_cache_env();
-        if !should_open_disk_cache(
-            env_override,
-            api_enabled,
-            cfg!(target_os = "linux"),
-            info.vendor,
-            &info.driver,
-            &info.driver_info,
-            gl_cache,
-        ) {
+        if !should_open_disk_cache(env_override, api_enabled, cfg!(target_os = "linux"), info.vendor, &info.driver, &info.driver_info, gl_cache) {
             return None;
         }
         let (api_version, driver_version, pipeline_cache_uuid) = backend_device_props(adapter);
         let key = compute_cache_key(&CacheKeyInput {
-            vendor: info.vendor,
-            device: info.device,
-            name: &info.name,
-            driver: &info.driver,
-            driver_info: &info.driver_info,
-            api_version,
-            driver_version,
-            pipeline_cache_uuid,
+            vendor: info.vendor, device: info.device, name: &info.name, driver: &info.driver,
+            driver_info: &info.driver_info, api_version, driver_version, pipeline_cache_uuid,
             ptr_width: std::mem::size_of::<usize>() as u8,
-            shader_fingerprint: current_shader_fingerprint(),
-            app_id: current_app_identity(),
+            shader_fingerprint: current_shader_fingerprint(), app_id: current_app_identity(),
         });
         let reopened = Self::reopen_handle(device, &key);
+        let coordinator = Arc::new(SaveCoordinator::new(reopened.loaded_hash));
+        #[cfg(target_os = "macos")]
+        if reopened.metal_legacy_migrate {
+            coordinator.mark_dirty();
+        }
         Some(Self {
             handle: CacheHandleState::Open(reopened.cache),
             key,
-            coordinator: Arc::new(SaveCoordinator::new(reopened.loaded_hash)),
+            coordinator,
             #[cfg(target_os = "macos")]
-            metal_cache_id: reopened.metal_cache_id,
+            metal_epoch_probe: reopened.metal_epoch_probe,
             #[cfg(target_os = "macos")]
             metal_observed_epoch: AtomicU64::new(0),
         })
@@ -496,7 +491,7 @@ impl DeviceDiskCache {
         {
             let cache_id = NEXT_METAL_CACHE_ID.fetch_add(1, Ordering::Relaxed);
             if let Some(dir) = platform_cache_dir()
-                && let Some((payload, legacy_hash)) = read_cache_file(
+                && let Some((payload, _)) = read_cache_file(
                     &cache_file_path_in_dir_with_prefix(&dir, super::METAL_FILE_PREFIX, key),
                     key,
                 )
@@ -512,24 +507,23 @@ impl DeviceDiskCache {
                         None => (None, None),
                     };
                     let desc = encode_metal_direct_desc(cache_id, target);
-                    return ReopenedHandle {
-                        cache: create_wgpu_pipeline_cache(device, Some(&desc)),
-                        loaded_hash,
-                        metal_cache_id: cache_id,
-                    };
+                    let cache = create_wgpu_pipeline_cache(device, Some(&desc));
+                    let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
+                    return ReopenedHandle { cache, loaded_hash, metal_epoch_probe, metal_legacy_migrate: false };
                 }
+                // Legacy `RUNEMPC1` `.bin`: leave `loaded_hash: None` and trigger one-time migration
+                // to the direct `.metalar` + 160 B sidecar format so later launches avoid `/tmp`.
                 return ReopenedHandle {
                     cache: create_wgpu_pipeline_cache(device, Some(&payload)),
-                    loaded_hash: Some(legacy_hash),
-                    metal_cache_id: 0,
+                    loaded_hash: None,
+                    metal_epoch_probe: None,
+                    metal_legacy_migrate: true,
                 };
             }
             let desc = encode_metal_direct_desc(cache_id, None);
-            ReopenedHandle {
-                cache: create_wgpu_pipeline_cache(device, Some(&desc)),
-                loaded_hash: None,
-                metal_cache_id: cache_id,
-            }
+            let cache = create_wgpu_pipeline_cache(device, Some(&desc));
+            let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
+            ReopenedHandle { cache, loaded_hash: None, metal_epoch_probe, metal_legacy_migrate: false }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -585,7 +579,7 @@ impl DeviceDiskCache {
                 if discard.is_none() {
                     #[cfg(target_os = "macos")]
                     {
-                        self.metal_cache_id = reopened.metal_cache_id;
+                        self.metal_epoch_probe = reopened.metal_epoch_probe;
                         self.metal_observed_epoch.store(0, Ordering::Release);
                     }
                     self.coordinator.note_reopened(
@@ -593,6 +587,10 @@ impl DeviceDiskCache {
                         observed_reopen_gen,
                         matches!(mode, AcquireMode::ExternalPin),
                     );
+                    #[cfg(target_os = "macos")]
+                    if reopened.metal_legacy_migrate {
+                        self.coordinator.mark_dirty();
+                    }
                 } else {
                     match mode {
                         AcquireMode::InternalBorrow => self.coordinator.begin_borrow(),
@@ -623,24 +621,30 @@ impl DeviceDiskCache {
     pub fn coordinator(&self) -> Arc<SaveCoordinator> { Arc::clone(&self.coordinator) }
     pub fn save_handle(&self) -> ([u8; 32], Arc<SaveCoordinator>) { (self.key, Arc::clone(&self.coordinator)) }
 
+    /// Syncs `SaveCoordinator` against live macOS `MTLBinaryArchive` additions (including lazy
+    /// `XrSpecializer` specializations compiled at draw time) without needing `&wgpu::Device`.
+    /// Returns `true` if a live Metal probe answered (so callers know dirtying is exact).
+    pub fn sync_metal_epoch(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(probe) = &self.metal_epoch_probe
+            && let Some(epoch) = read_metal_epoch(probe)
+        {
+            let prev = self.metal_observed_epoch.fetch_max(epoch, Ordering::AcqRel);
+            if epoch > prev {
+                self.mark_dirty();
+            }
+            return true;
+        }
+        false
+    }
+
     /// Marks the cache dirty only when a pipeline was actually compiled/added to the archive.
     /// On macOS `MTLBinaryArchive`, 100% `FailOnBinaryArchiveMiss` hits leave `added_count`
     /// unchanged so warm launches spawn zero background save threads.
-    pub fn note_compiled(&self, device: &wgpu::Device) {
-        #[cfg(target_os = "macos")]
-        {
-            if self.metal_cache_id != 0
-                && let Some(epoch) = query_metal_cache_epoch(device, self.metal_cache_id)
-            {
-                let prev = self.metal_observed_epoch.fetch_max(epoch, Ordering::AcqRel);
-                if epoch <= prev {
-                    return;
-                }
-            }
+    pub fn note_compiled(&self) {
+        if !self.sync_metal_epoch() {
+            self.mark_dirty();
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = device;
-        self.mark_dirty();
     }
 
     /// Requests releasing the `wgpu::PipelineCache` handle on `give_back()` / `clear_for_park()`.
@@ -648,12 +652,13 @@ impl DeviceDiskCache {
         if matches!(self.handle, CacheHandleState::Released) {
             return DiskReleaseAction::None;
         }
+        self.sync_metal_epoch();
         match self.coordinator.request_release() {
-            ReleaseDecision::ReleaseNow => match step_cache_handle(
-                &mut self.handle,
-                CacheHandleEvent::Release { can_release_now: true },
-            ) {
-                CacheHandleEffect::DropOutsideLock(pc) => DiskReleaseAction::DropOutsideLock(pc),
+            ReleaseDecision::ReleaseNow => match step_cache_handle(&mut self.handle, CacheHandleEvent::Release { can_release_now: true }) {
+                CacheHandleEffect::DropOutsideLock(pc) => {
+                    #[cfg(target_os = "macos")] { self.metal_epoch_probe = None; }
+                    DiskReleaseAction::DropOutsideLock(pc)
+                }
                 _ => DiskReleaseAction::None,
             },
             ReleaseDecision::FlushThenRelease { ticket } => {
@@ -669,11 +674,13 @@ impl DeviceDiskCache {
     /// Releases the `wgpu::PipelineCache` handle after a save drained, only if `ticket` is still
     /// current (no new borrow, external pin, or `mark_dirty` intervened).
     pub fn release_for_ticket(&mut self, ticket: u64) -> Option<wgpu::PipelineCache> {
-        if !self.coordinator.can_release_for_ticket(ticket) {
-            return None;
-        }
+        self.sync_metal_epoch();
+        if !self.coordinator.can_release_for_ticket(ticket) { return None; }
         match step_cache_handle(&mut self.handle, CacheHandleEvent::SaveDrained) {
-            CacheHandleEffect::DropOutsideLock(pc) => Some(pc),
+            CacheHandleEffect::DropOutsideLock(pc) => {
+                #[cfg(target_os = "macos")] { self.metal_epoch_probe = None; }
+                Some(pc)
+            }
             _ => None,
         }
     }
@@ -691,11 +698,7 @@ impl DeviceDiskCache {
             .then(platform_cache_dir)
             .flatten();
         let Some(dir) = cache_dir else {
-            if let Some(ticket) = release_ticket
-                && coordinator.clear_unpersistable_dirty(ticket)
-            {
-                on_release(ticket);
-            }
+            if let Some(ticket) = release_ticket && coordinator.clear_unpersistable_dirty(ticket) { on_release(ticket); }
             return;
         };
         let policy = platform_prune_policy();
@@ -704,10 +707,7 @@ impl DeviceDiskCache {
         loop {
             let (first_gen, prev_worker) = match coordinator.try_begin_spawn_for(pending_release) {
                 BeginSpawn::Spawn { gen_id, prev_worker } => (gen_id, prev_worker),
-                BeginSpawn::AlreadyCleanRelease(ticket) => {
-                    on_release(ticket);
-                    return;
-                }
+                BeginSpawn::AlreadyCleanRelease(ticket) => { on_release(ticket); return; }
                 BeginSpawn::Skip => return,
             };
             // Join any previously finished worker BEFORE spawning the next worker or clearing
@@ -739,16 +739,7 @@ impl DeviceDiskCache {
                                 sync_metal_cache_payload(&thread_dir, &key, &bytes, policy, &coordinator)
                             }
                             #[cfg(not(target_os = "macos"))]
-                            {
-                                sync_cache_payload_with_prefix(
-                                    &thread_dir,
-                                    platform_file_prefix(),
-                                    &key,
-                                    &bytes,
-                                    policy,
-                                    &coordinator,
-                                )
-                            }
+                            { sync_cache_payload_with_prefix(&thread_dir, platform_file_prefix(), &key, &bytes, policy, &coordinator) }
                         }
                         None => SyncOutcome::Failed,
                     };
@@ -756,9 +747,7 @@ impl DeviceDiskCache {
                         FinishStep::Continue(next) => current = Some(next),
                         FinishStep::Done { release_ticket } => {
                             guard.armed = false;
-                            if let Some(ticket) = release_ticket {
-                                thread_rel(ticket);
-                            }
+                            if let Some(ticket) = release_ticket { thread_rel(ticket); }
                             return;
                         }
                     }
@@ -767,10 +756,7 @@ impl DeviceDiskCache {
             });
             match coordinator.finish_spawn(spawn.ok()) {
                 FinishSpawnAction::Done => return,
-                FinishSpawnAction::Release(ticket) => {
-                    on_release(ticket);
-                    return;
-                }
+                FinishSpawnAction::Release(ticket) => { on_release(ticket); return; }
                 FinishSpawnAction::Respawn { release_ticket } => pending_release = release_ticket,
             }
         }

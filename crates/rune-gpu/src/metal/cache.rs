@@ -54,15 +54,15 @@ fn register_epoch(cache_id: u64, counter: Arc<AtomicU64>) {
     }
 }
 
-fn lookup_epoch(cache_id: u64) -> u64 {
+fn lookup_epoch_counter(cache_id: u64) -> Option<Arc<AtomicU64>> {
     if cache_id == 0 {
-        return 0;
+        return None;
     }
     let table = CACHE_EPOCHS.lock();
     table
         .iter()
         .find(|(id, _)| *id == cache_id)
-        .map_or(0, |(_, counter)| counter.load(Ordering::Acquire))
+        .map(|(_, counter)| Arc::clone(counter))
 }
 
 fn unregister_epoch(cache_id: u64) {
@@ -139,8 +139,8 @@ pub(crate) struct PipelineCache {
     key: [u8; 32],
     /// Non-zero when registered in `CACHE_EPOCHS` for `RUNEMPF1` miss tracking.
     registry_id: u64,
-    /// Present only on lightweight `RUNEMPE1` epoch probe handles.
-    probe_epoch: Option<u64>,
+    /// Present only on lightweight `RUNEMPE1` epoch probe handles; holds no Metal resources.
+    probe_epoch: Option<Arc<AtomicU64>>,
     /// Pipelines the archive lacked, for tests.
     #[cfg(test)]
     pub(super) misses: AtomicU64,
@@ -289,7 +289,7 @@ impl PipelineCache {
                     backing: ArchiveBacking::Memory,
                     key: [0u8; 32],
                     registry_id: 0,
-                    probe_epoch: Some(lookup_epoch(cache_id)),
+                    probe_epoch: lookup_epoch_counter(cache_id),
                     #[cfg(test)]
                     misses: AtomicU64::new(0),
                 },
@@ -369,8 +369,8 @@ impl PipelineCache {
 
 impl PipelineCacheInterface for PipelineCache {
     fn get_data(&self) -> Option<Vec<u8>> {
-        if let Some(epoch) = self.probe_epoch {
-            return Some(epoch.to_le_bytes().to_vec());
+        if let Some(counter) = &self.probe_epoch {
+            return Some(counter.load(Ordering::Acquire).to_le_bytes().to_vec());
         }
         let inner = self.inner.as_ref()?;
         if inner.added_count.load(Ordering::Acquire) == 0

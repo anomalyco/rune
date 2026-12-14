@@ -231,7 +231,7 @@ pub fn note_pipeline_compiled(device: &wgpu::Device) {
     if let Some(cache) = for_device(device) {
         cache.read_disk_cache(|dc| {
             if let Some(dc) = dc {
-                dc.note_compiled(device);
+                dc.note_compiled();
             }
         });
     }
@@ -246,7 +246,11 @@ pub fn flush_pipeline_cache_async(device: &wgpu::Device) {
     if let Some(cache) = for_device(device)
         && let Some((key, coordinator)) = cache
             .read_disk_cache(|dc| {
-                dc.filter(|dc| dc.has_pending()).map(DeviceDiskCache::save_handle)
+                dc.inspect(|dc| {
+                    dc.sync_metal_epoch();
+                })
+                .filter(|dc| dc.has_pending())
+                .map(DeviceDiskCache::save_handle)
             })
             .flatten()
     {

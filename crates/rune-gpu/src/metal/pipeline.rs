@@ -70,6 +70,29 @@ enum XrFunctions {
     Retained,
 }
 
+/// Outcome of compiling a lazy `BGR10_XR` / `BGR10_XR_sRGB` specialization.
+enum XrCompileResult {
+    Ready(Obj<dyn MTLRenderPipelineState>),
+    /// Transient built-in library reload raced `drop_builtin_shader_library()`; leave slot empty to retry.
+    RetryBuiltin,
+    /// Permanent compile failure (e.g. Metal rejected the descriptor or builtins were disabled).
+    Failed,
+}
+
+/// Resolves a precompiled built-in function, retrying once immediately if a concurrent
+/// `drop_builtin_shader_library()` invalidated an in-flight load generation (`builtin_lib.rs`).
+fn resolve_builtin_fn(shared: &Shared, key: &str) -> Result<Obj<dyn objc2_metal::MTLFunction>, bool> {
+    for _ in 0..2 {
+        if let Some(found) = super::builtin::find(shared, key) {
+            return Ok(found.function);
+        }
+        if !shared.builtin_usable() {
+            return Err(false);
+        }
+    }
+    Err(shared.builtin_usable())
+}
+
 /// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
 /// for single-sample pipelines targeting `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
 #[derive(Debug)]
@@ -81,10 +104,10 @@ struct XrSpecializer {
     cache: Option<Weak<ArchiveInner>>,
     /// Bit `i` is set when color attachment `i` targeted `wgpu::TextureFormat::Rgba16Float`.
     rgba16f_mask: u8,
-    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (only slot 0 is XR).
-    slot0_bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
-    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (only slot 0 is XR).
-    slot0_bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (populated only on `Ready`).
+    slot0_bgr10_xr: OnceLock<Obj<dyn MTLRenderPipelineState>>,
+    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (populated only on `Ready`).
+    slot0_bgr10_xr_srgb: OnceLock<Obj<dyn MTLRenderPipelineState>>,
     /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
     other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
 }
@@ -107,12 +130,18 @@ impl XrSpecializer {
         }
     }
 
-    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> Option<Obj<dyn MTLRenderPipelineState>> {
+    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> XrCompileResult {
         let desc = self.descriptor.lock();
         if let XrFunctions::Builtin { vs, fs } = &self.functions {
-            let vs_fn = super::builtin::find(shared, vs)?.function;
+            let vs_fn = match resolve_builtin_fn(shared, vs) {
+                Ok(f) => f,
+                Err(retry) => return if retry { XrCompileResult::RetryBuiltin } else { XrCompileResult::Failed },
+            };
             let fs_fn = match fs.as_deref() {
-                Some(k) => Some(super::builtin::find(shared, k)?.function),
+                Some(k) => match resolve_builtin_fn(shared, k) {
+                    Ok(f) => Some(f),
+                    Err(retry) => return if retry { XrCompileResult::RetryBuiltin } else { XrCompileResult::Failed },
+                },
                 None => None,
             };
             desc.setVertexFunction(Some(&vs_fn));
@@ -152,7 +181,10 @@ impl XrSpecializer {
             desc.setVertexFunction(None);
             desc.setFragmentFunction(None);
         }
-        compiled
+        match compiled {
+            Some(state) => XrCompileResult::Ready(state),
+            None => XrCompileResult::Failed,
+        }
     }
 }
 
@@ -234,13 +266,16 @@ impl PipelineRaw {
                 crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.slot0_bgr10_xr_srgb,
             };
             if let Some(cached) = slot.get() {
-                return cached.as_deref().map(PipelineStateRef::Borrowed);
+                return Some(PipelineStateRef::Borrowed(cached));
             }
             let shared = shared();
-            return slot
-                .get_or_init(|| xr.compile(&shared, key))
-                .as_deref()
-                .map(PipelineStateRef::Borrowed);
+            return match xr.compile(&shared, key) {
+                XrCompileResult::Ready(state) => {
+                    slot.set(state).ok();
+                    slot.get().map(|s| PipelineStateRef::Borrowed(s))
+                }
+                XrCompileResult::RetryBuiltin | XrCompileResult::Failed => None,
+            };
         }
         if let Some((_, cached)) = xr.other.lock().iter().find(|(k, _)| *k == key) {
             return cached.clone().map(PipelineStateRef::Owned);
@@ -251,8 +286,17 @@ impl PipelineRaw {
         if let Some((_, cached)) = other.iter().find(|(k, _)| *k == key) {
             return cached.clone().map(PipelineStateRef::Owned);
         }
-        other.push((key, compiled.clone()));
-        compiled.map(PipelineStateRef::Owned)
+        match compiled {
+            XrCompileResult::Ready(state) => {
+                other.push((key, Some(state.clone())));
+                Some(PipelineStateRef::Owned(state))
+            }
+            XrCompileResult::RetryBuiltin => None,
+            XrCompileResult::Failed => {
+                other.push((key, None));
+                None
+            }
+        }
     }
 }
 
