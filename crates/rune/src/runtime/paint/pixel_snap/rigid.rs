@@ -389,8 +389,14 @@ impl Glides {
                         let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(span) };
                         (fc, tc, trv, span)
                     }
-                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, .. } => {
-                        let next_to = if hold_corr[a] { target_corr[a].unwrap_or(to_corr) } else { 0.0 };
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, held, target } => {
+                        let next_to = if hold_corr[a] {
+                            target_corr[a].unwrap_or(to_corr)
+                        } else if held && target.is_some() {
+                            tr.corr[a]
+                        } else {
+                            0.0
+                        };
                         if (next_to - to_corr).abs() >= RIGID_EPS {
                             let fc = tr.corr[a];
                             let span = target_span_for(fc, next_to);

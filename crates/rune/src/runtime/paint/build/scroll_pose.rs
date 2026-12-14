@@ -212,10 +212,16 @@ impl RuntimeCore {
             return;
         };
         let (drawn_now, exact_now, s64) = (st.paint_drawn_y, st.paint_exact_y, f64::from(s));
-        let pinned_tracking = st.pinned()
-            && !st.user_hand_moving()
-            && st.slack.height() == 0.0
-            && self.pointer.touch_scroll().is_none_or(|ts| ts.id() != scroll_id || ts.horizontal());
+        let direct_y = st.user_hand_moving();
+        let touch_y = self.pointer.touch_scroll().is_some_and(|ts| ts.id() == scroll_id && !ts.horizontal());
+        let scroll_driven = matches!(
+            st.mode,
+            scroll_mode::ScrollMode::Wheel { .. }
+                | scroll_mode::ScrollMode::Glide { .. }
+                | scroll_mode::ScrollMode::Momentum { .. }
+        ) || st.slack.height() != 0.0
+            || touch_y;
+        let pinned_tracking = st.pinned() && !direct_y && !scroll_driven;
         let aim_y = if pinned_tracking { self.viewport_pinned_aim_y(paint_scroll_idx, st) } else { None };
         let n = &self.tree.nodes[i];
         let own_rigid = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
@@ -276,10 +282,10 @@ impl RuntimeCore {
             }
             (pc.rigid_corr[1], pc.rigid_gliding[1]) = (0.0, false);
         } else if !masked && !own_rigid {
-            let rdy_moving = cum_row_dy.abs() > 1e-4;
-            if pc.rigid_gliding[1] || rdy_moving || self.paint.pixel_snap.has_active_rigid(node_id) {
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_targeted(
-                    node_id, row_raw, [false, pc.rigid_gliding[1] || rdy_moving], [false, false], [false, false], [None, None], true,
+            let moving_y = scroll_driven || cum_row_dy.abs() > 1e-4;
+            if moving_y || direct_y || self.paint.pixel_snap.has_active_rigid(node_id) {
+                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
+                    node_id, row_raw, [false, moving_y], [false, direct_y], [false, false], [false, false], [None, None], true,
                 );
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (corr[1], gliding[1]);
             } else {

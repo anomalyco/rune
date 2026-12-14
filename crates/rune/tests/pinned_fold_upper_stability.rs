@@ -567,15 +567,15 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
                     .map(|(&y, &p)| ((y - p) - expected_wheel_px).abs())
                     .fold(0.0_f32, f32::max);
                 assert!(
-                    max_abs_delta_a <= 0.55,
+                    max_abs_delta_a <= 0.05,
                     "{tag}: Cohort A detach delta err {max_abs_delta_a} px exceeded wheel step {expected_wheel_px}"
                 );
                 assert!(
-                    max_abs_delta_m <= 0.55,
+                    max_abs_delta_m <= 0.05,
                     "{tag}: Cohort M detach delta err {max_abs_delta_m} px exceeded wheel step {expected_wheel_px}"
                 );
                 let cohort_diff = ((m[0] - prev_m_detach[0]) - (a[0] - prev_a_detach[0])).abs();
-                assert!(cohort_diff <= 0.55, "{tag}: Cohort M vs A detach pop {cohort_diff} px");
+                assert!(cohort_diff <= 0.05, "{tag}: Cohort M vs A detach pop {cohort_diff} px");
             } else if f > 6 {
                 assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must stay detached");
             }
