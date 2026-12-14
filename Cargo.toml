@@ -298,7 +298,7 @@ opt-level = 0
 
 [profile.release]
 codegen-units = 16
-incremental = true
+strip = "symbols"
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
