@@ -117,13 +117,29 @@ impl RuntimeCore {
     /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
     /// loop on screen is one a step can't draw, or a step would show or hide anything.
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, checking())
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, checking(), &mut patched)?;
+        Ok(patched)
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::loop_step`] that clears and writes the
+    /// ascending patched instance indices into caller-owned `out`, retaining its capacity across
+    /// frames.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn loop_step_into(
+        &mut self,
+        dt: f64,
+        out: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        self.loop_step_with_check_into(dt, checking(), out)
     }
 
     /// A loop-only step that only says what it would draw, for the ordinary frame that runs
     /// instead to be compared with (`loop_checked`), whether or not `RUNE_LOOP_CHECK` is set.
     pub(crate) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
-        self.loop_step_with_check(dt, true)
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, true, &mut patched)?;
+        Ok(patched)
     }
 
     #[cfg(test)]
@@ -141,7 +157,20 @@ impl RuntimeCore {
         self.paint.keep.force_copy = on;
     }
 
+    #[cfg(test)]
     pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, check, &mut patched)?;
+        Ok(patched)
+    }
+
+    pub(super) fn loop_step_with_check_into(
+        &mut self,
+        dt: f64,
+        check: bool,
+        patched: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        patched.clear();
         if self.paint.has_busy_retained_layers() || self.paint.keep.cycles.retained_conflict {
             return Err("retained present");
         }
@@ -278,18 +307,17 @@ impl RuntimeCore {
         self.t = t;
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
-        let mut patched = Vec::new();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
-        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, &mut patched, false);
-        let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
-        self.apply_opacity_plan(&opacity_plan, wall, &mut patched);
+        self.sample_cycle_slots(patched);
+        self.apply_rotations(&turns, patched);
+        self.paint.apply_slides(&self.tree.nodes, &self.scene, &mut self.instances, patched, false);
+        let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
+        self.apply_opacity_plan(&opacity_plan, wall, patched);
         if !scroll_steps.is_empty() {
-            self.apply_scroll_steps(&scroll_steps, &mut patched);
+            self.apply_scroll_steps(&scroll_steps, patched);
         }
         let applied_caret_pulse = caret_plan.is_some();
         if let Some(cp) = caret_plan {
-            self.apply_caret_pulse(cp, wall, &mut patched);
+            self.apply_caret_pulse(cp, wall, patched);
         }
         let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
@@ -310,13 +338,13 @@ impl RuntimeCore {
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
-        self.sync_loop_step_upload_prefix(&patched, None);
+        self.sync_loop_step_upload_prefix(patched, None);
         if non_quiet_slots {
             self.paint.fast.clear_idle_stamp();
         } else {
             self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);
         }
-        Ok(patched)
+        Ok(())
     }
 
     /// `RUNE_LOOP_CHECK=1` is set (`checking`).

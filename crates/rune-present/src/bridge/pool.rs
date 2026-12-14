@@ -11,11 +11,15 @@ use std::sync::Arc;
 
 use rune_motion::NodeId;
 use rune_paint::Instance;
+use rustc_hash::FxHashMap;
 
-use super::PresentBridge;
-use crate::content::{MAX_OVERLAY_OCCLUDERS, RetainedLayerContent, RetainedTargetBinding};
+use super::{FallbackPose, PresentBridge};
+use super::commit::FallbackEntry;
+use crate::content::{
+    MAX_OVERLAY_OCCLUDERS, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
+};
 use crate::geom::PresentRect;
-use crate::types::HitRegion;
+use crate::types::{HitRegion, RetainedLayerId};
 
 /// Maximum number of recycled buffers retained per pool on one window's [`PresentBridge`].
 const MAX_POOLED_BUFFERS: usize = 2;
@@ -55,6 +59,13 @@ pub(super) struct CaptureBufferPool {
     free_overlay_local_rects: Vec<Vec<PresentRect>>,
     free_overlay_occluders: Vec<Vec<PresentRect>>,
     pub(super) scratch_hit_regions: Vec<HitRegion>,
+    pub(super) scratch_eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+    pub(super) scratch_fallbacks: Vec<FallbackEntry>,
+    pub(super) scratch_next_order: Vec<RetainedLayerId>,
+    pub(super) scratch_live_ids: Vec<RetainedLayerId>,
+    pub(super) scratch_gone: Vec<RetainedLayerId>,
+    pub(super) scratch_handled_removed: Vec<RetainedLayerId>,
+    pub(super) scratch_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
 }
 
 impl CaptureBufferPool {
@@ -402,6 +413,13 @@ impl CaptureBufferPool {
         self.free_overlay_local_rects = Vec::new();
         self.free_overlay_occluders = Vec::new();
         self.scratch_hit_regions = Vec::new();
+        self.scratch_eligible = Vec::new();
+        self.scratch_fallbacks = Vec::new();
+        self.scratch_next_order = Vec::new();
+        self.scratch_live_ids = Vec::new();
+        self.scratch_gone = Vec::new();
+        self.scratch_handled_removed = Vec::new();
+        self.scratch_fallback_poses = FxHashMap::default();
     }
 
     fn pooled_bytes(&self) -> usize {
@@ -426,11 +444,31 @@ impl CaptureBufferPool {
 
     /// Approximate Rust heap bytes retained across all pooled capture buffers and commit scratch.
     pub(super) fn approx_heap_bytes(&self) -> usize {
+        let id_scratch = self
+            .scratch_next_order
+            .capacity()
+            .saturating_add(self.scratch_live_ids.capacity())
+            .saturating_add(self.scratch_gone.capacity())
+            .saturating_add(self.scratch_handled_removed.capacity())
+            .saturating_mul(core::mem::size_of::<RetainedLayerId>());
         self.pooled_bytes()
             + self
                 .scratch_hit_regions
                 .capacity()
                 .saturating_mul(core::mem::size_of::<HitRegion>())
+            + self
+                .scratch_eligible
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(RetainedLayerSpec, RetainedLayerContent)>())
+            + self
+                .scratch_fallbacks
+                .capacity()
+                .saturating_mul(core::mem::size_of::<FallbackEntry>())
+            + id_scratch
+            + self
+                .scratch_fallback_poses
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(RetainedLayerId, FallbackPose)>())
     }
 }
 

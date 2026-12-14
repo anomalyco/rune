@@ -327,15 +327,22 @@ impl RuntimeCore {
     /// Mounted `(node_idx, start_byte, end_byte)` highlight ranges for the active `host_owned`
     /// selection, including mounted rows strictly between two unmounted endpoints.
     pub(crate) fn host_selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        self.host_selection_ranges_into(&mut out);
+        out
+    }
+
+    pub(in crate::runtime) fn host_selection_ranges_into(&self, out: &mut Vec<(usize, usize, usize)>) {
+        out.clear();
         let Some((anchor, focus)) = self.active_host_endpoints() else {
-            return Vec::new();
+            return;
         };
         let (start, end) = match self.compare_virtual_endpoints(&anchor, &focus) {
             VirtualSelectionQuery::Ready(Ordering::Greater) => (focus, anchor),
             VirtualSelectionQuery::Ready(Ordering::Less | Ordering::Equal) => (anchor, focus),
-            VirtualSelectionQuery::Unmounted | VirtualSelectionQuery::Missing => return Vec::new(),
+            VirtualSelectionQuery::Unmounted | VirtualSelectionQuery::Missing => return,
         };
-        self.host_mounted_ranges_between(&start, &end)
+        self.host_mounted_ranges_between_into(&start, &end, out);
     }
 
     /// Mounted `(node_idx, start_byte, end_byte)` ranges for ordered endpoints `start <= end` in
@@ -345,44 +352,58 @@ impl RuntimeCore {
         start: &VirtualSelectionEndpoint,
         end: &VirtualSelectionEndpoint,
     ) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        self.host_mounted_ranges_between_into(start, end, &mut out);
+        out
+    }
+
+    fn host_mounted_ranges_between_into(
+        &self,
+        start: &VirtualSelectionEndpoint,
+        end: &VirtualSelectionEndpoint,
+        out: &mut Vec<(usize, usize, usize)>,
+    ) {
+        out.clear();
         if start.list_path() != end.list_path() {
-            return Vec::new();
+            return;
         }
         let list_path = start.list_path();
         let Some(list_node) = self.selection_live(list_path) else {
-            return Vec::new();
+            return;
         };
         let Some(v) = self.commit.virtuals.get(list_path) else {
-            return Vec::new();
+            return;
         };
         if v.selection.scope.inert || v.selection.scope.selection_off {
-            return Vec::new();
+            return;
         }
         let (Some(r0), Some(r1)) = (v.index_of(start.row_key()), v.index_of(end.row_key())) else {
-            return Vec::new();
+            return;
         };
         if r0 > r1 {
-            return Vec::new();
+            return;
         }
         let list_end = self.tree.subtree_end(list_node);
         let group = v.selection.scope.group_path.as_deref().and_then(|gp| self.selection_live(gp));
 
         if start.same_element(end) {
             if !v.is_mounted(r0) {
-                return Vec::new();
+                return;
             }
             let Some(i) = self.selection_live(&start.full_path()).filter(|&i| self.is_selectable(i)) else {
-                return Vec::new();
+                return;
             };
             let content = self.content_of(i);
             let a = content.floor_char_boundary(start.byte_offset().min(content.len()));
             let b = content.floor_char_boundary(end.byte_offset().min(content.len()));
-            return if a < b { vec![(i, a, b)] } else { Vec::new() };
+            if a < b {
+                out.push((i, a, b));
+            }
+            return;
         }
         let Some(g) = group else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::new();
         let start_node = v
             .is_mounted(r0)
             .then(|| self.selection_live(&start.full_path()).filter(|&i| self.member(i, g)))
@@ -392,7 +413,7 @@ impl RuntimeCore {
             .then(|| self.selection_live(&end.full_path()).filter(|&i| self.member(i, g)))
             .flatten();
         if (v.is_mounted(r0) && start_node.is_none()) || (v.is_mounted(r1) && end_node.is_none()) {
-            return Vec::new();
+            return;
         }
 
         for r in v.mounted_indices() {
@@ -431,7 +452,6 @@ impl RuntimeCore {
                 }
             }
         }
-        out
     }
 
     /// `true` when the active `host_owned` selection is non-empty (without building unmounted rows).
@@ -622,10 +642,84 @@ impl RuntimeCore {
     /// Selection highlight ranges to paint (`empty` when the active selectable selection belongs
     /// to a group with host-managed selection chrome).
     pub(in crate::runtime) fn painted_selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        self.painted_selection_ranges_into(&mut out);
+        out
+    }
+
+    /// Writes active selection highlight ranges into `out` (clearing it first and preserving its
+    /// capacity across frames).
+    pub(in crate::runtime) fn painted_selection_ranges_into(
+        &self,
+        out: &mut Vec<(usize, usize, usize)>,
+    ) {
+        use virtual_selection::EndRef;
+        out.clear();
+        let Some(sel) = self.edit.selectable.phase.selection() else {
+            return;
+        };
         if self.is_selection_ui_hidden() {
-            Vec::new()
+            return;
+        }
+        if sel.host_owned {
+            self.host_selection_ranges_into(out);
+            return;
+        }
+        let Some(h) = self.selection_holder_end() else {
+            return;
+        };
+        let Some(f) = self.focus_holder_end(h) else {
+            return;
+        };
+        if f == h {
+            let EndRef::Mounted(i) = h else {
+                return;
+            };
+            let (a, b) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
+            if a < b && b <= self.content_of(i).len() {
+                out.push((i, a, b));
+            }
+            return;
+        }
+        let ((first, a), (last, b)) = if self.tree_order(h) < self.tree_order(f) {
+            ((h, sel.anchor), (f, sel.focus))
         } else {
-            self.selection_ranges()
+            ((f, sel.focus), (h, sel.anchor))
+        };
+        let Some(g_path) = self.end_group_path(h) else {
+            return;
+        };
+        let Some(g) = self.selection_live(g_path) else {
+            return;
+        };
+        if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
+            for j in (i0..=i1).filter(|&j| self.member(j, g)) {
+                let len = self.content_of(j).len();
+                let (s, e) = (
+                    if j == i0 { a.min(len) } else { 0 },
+                    if j == i1 { b.min(len) } else { len },
+                );
+                if s < e {
+                    out.push((j, s, e));
+                }
+            }
+            return;
+        }
+        let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
+        for j in self.group_texts(g) {
+            let end_j = EndRef::Mounted(j);
+            let ord = self.tree_order(end_j);
+            if ord < first_ord || ord > last_ord {
+                continue;
+            }
+            let len = self.content_of(j).len();
+            let (s, e) = (
+                if end_j == first { a.min(len) } else { 0 },
+                if end_j == last { b.min(len) } else { len },
+            );
+            if s < e {
+                out.push((j, s, e));
+            }
         }
     }
 

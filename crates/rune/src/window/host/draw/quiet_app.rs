@@ -346,7 +346,9 @@ impl WindowFrame<'_> {
             &mut *self.host.app,
             info,
         ) {
-            self.state.looped = None;
+            if let Some(buf) = self.state.looped.take() {
+                super::quiet::recycle_loop_patched_scratch(buf);
+            }
             self.state.ran_loop_step = false;
         }
     }

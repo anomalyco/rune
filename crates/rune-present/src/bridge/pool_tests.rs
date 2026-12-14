@@ -405,3 +405,47 @@ fn displaced_same_owner_timeline_recycles_immediately_and_heap_bytes_include_com
         "approx_heap_bytes must account for base_overlay_hits and chrome_paint_spans"
     );
 }
+
+#[test]
+fn commit_captures_retains_frame_captures_and_scratch_vec_capacities_across_commits() {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
+
+    // Frame 0 (snapshot): warms frame_captures, scratch_eligible, scratch_next_order.
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 0, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 0, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    let cap_captures = bridge.frame_captures.capacity();
+    let cap_eligible = bridge.capture_pool.scratch_eligible.capacity();
+    let cap_order = bridge.capture_pool.scratch_next_order.capacity();
+    assert!(cap_captures >= 2, "frame_captures must retain capacity via drain(..)");
+    assert!(cap_eligible >= 2, "scratch_eligible must retain capacity");
+    assert!(cap_order >= 2 || bridge.committed_order.capacity() >= 2);
+
+    // Frame 1 (patch): warms scratch_live_ids and reuses existing capacities.
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 1, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 1, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    let cap_live = bridge.capture_pool.scratch_live_ids.capacity();
+    assert!(cap_live >= 2, "scratch_live_ids must retain capacity");
+    assert_eq!(bridge.frame_captures.capacity(), cap_captures);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), cap_eligible);
+
+    // Frame 2 (steady patch): capacities remain warm with zero drops or reallocations.
+    let cap_order_before = bridge.capture_pool.scratch_next_order.capacity();
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 2, 32, 4, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 2, 32, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    assert_eq!(bridge.frame_captures.capacity(), cap_captures);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), cap_eligible);
+    assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), cap_live);
+    assert!(cap_order_before >= 2 && bridge.capture_pool.scratch_next_order.capacity() >= 2);
+
+    // Full idle rest releases all pooled commit scratch back to zero.
+    bridge.contents.clear();
+    bridge.committed.clear();
+    let _ = bridge.rest(true);
+    assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), 0);
+    assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), 0);
+    assert_eq!(bridge.capture_pool.scratch_next_order.capacity(), 0);
+}
