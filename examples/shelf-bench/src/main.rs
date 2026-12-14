@@ -24,9 +24,9 @@ use crate::layout::{
     build_card, empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
 };
 use crate::probes::{
-    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
-    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed,
-    first_pixels_json, idle_ram_json, parse_args,
+    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeRecorder, ProbeState,
+    SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed, first_pixels_json,
+    idle_ram_json, parse_args,
 };
 use crate::tiles::{Catalog, ITEM_COUNT, TAG_KEYS, TAGS, format_prefixed_usize};
 

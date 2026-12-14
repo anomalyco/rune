@@ -79,8 +79,7 @@ impl<T: Send + 'static> PrewarmInitState<T> {
 }
 
 pub(super) trait PrewarmInit<S> {
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn start(&mut self);
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
@@ -100,7 +99,7 @@ where
     T: Send + 'static,
     F: FnOnce(T) -> S + 'static,
 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn start(&mut self) {
         self.state.borrow_mut().start();
     }
@@ -164,8 +163,7 @@ impl<S: 'static> App<S> {
     }
 
     /// Starts any [`App::init_send`] prewarm closure on `"rune-app-init"` if still `Cold`.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn start_prewarm_init(&mut self) {
         if let AppInit::Prewarm(prewarm) = &mut self.init {
             prewarm.start();
