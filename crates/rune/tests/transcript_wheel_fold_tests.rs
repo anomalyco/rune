@@ -105,13 +105,15 @@ fn run_case_e_scenario(
     let mut rt = make_case_e_runtime(scale, curve);
     assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: must start open & pinned");
 
-    // Start animated fold collapse and advance into peak collapse velocity (~25–33 ms).
+    // Start animated fold collapse and advance to ~42–50 ms where single-frame drop exceeds
+    // 20 pt at both 60/120 Hz while the 120 pt wheel target stays strictly below st.max across
+    // collapse, speed-capped animated tail growth, and settlement.
     rt.update(|s, tx| {
         s.open = false;
         tx.animated();
     });
     rt.frame(0.0);
-    let warmup_frames = if hz >= 100.0 { 3 } else { 1 };
+    let warmup_frames = if hz >= 100.0 { 5 } else { 3 };
     for w in 0..warmup_frames {
         rt.frame(dt);
         assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: lost pin during warmup f={w}");
@@ -225,9 +227,14 @@ fn run_case_e_scenario(
         }
     }
 
-    // Confirm the viewport stayed detached and settled at the expected target on the large notch.
+    // Confirm the viewport stayed detached and settled at the reachable target on the large notch.
     assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: must end detached");
     if notch_dy >= 100.0 {
+        let settled_max = rt.scroll_max_f64("vp").expect("settled max").1;
+        assert!(
+            wheel_target < settled_max - 1.0,
+            "{tag}: 120 pt wheel target must stay strictly below settled_max (target={wheel_target:.2}, settled_max={settled_max:.2})"
+        );
         let final_off = rt.scroll_offset_f64("vp").expect("final offset").1;
         assert!(
             (final_off - expected_land_off).abs() <= 1e-3,
