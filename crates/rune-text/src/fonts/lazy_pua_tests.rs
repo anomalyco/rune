@@ -30,7 +30,7 @@ fn static_pua_font() -> &'static [u8] {
 fn static_pua_subsets() -> (&'static [u8], &'static [u8]) {
     static PAIR: OnceLock<(&'static [u8], &'static [u8])> = OnceLock::new();
     *PAIR.get_or_init(|| {
-        let a = make_test_font("Lazy Multi Subset Icons", &['\u{E0A0}'], false);
+        let a = make_test_font("Lazy Multi Subset Icons", &['\u{E700}'], false);
         let b = make_test_font("Lazy Multi Subset Icons", &['\u{F120}'], false);
         (Box::leak(a.into_boxed_slice()), Box::leak(b.into_boxed_slice()))
     })
@@ -285,7 +285,7 @@ fn lazy_pua_multi_subset_faces_register_additively_without_erasing_earlier_subse
     );
     let style = TextStyle::new(14.0, 400.0);
 
-    let runs = layout_glyph_runs(&mut ts, "\u{E0A0}\u{F120}", style);
+    let runs = layout_glyph_runs(&mut ts, "\u{E700}\u{F120}", style);
     let fam_id = ts
         .font_cx
         .collection

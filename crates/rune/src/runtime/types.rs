@@ -434,6 +434,8 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+    /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
+    pub(super) shut_exits: Vec<NodeId>,
 }
 
 impl Stack {

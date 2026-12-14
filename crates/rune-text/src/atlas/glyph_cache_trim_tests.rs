@@ -614,7 +614,8 @@ fn cold_trim_and_rest_reclaim_idle_overflow_pages_and_sparse_tall_page0() {
 
 #[test]
 fn evict_to_and_rest_pin_mounted_rc_layouts_without_touch_kept_layouts() {
-    let mut text = TextSystem::default();
+    let _lang = crate::ThreadLanguageGuard::new();
+    let mut text = TextSystem::with_config(FontConfig::new().system_fonts(false));
     let style = TextStyle::new(13.0, 400.0);
 
     // Commit 0: hold one layout Rc (mounted node) while dropping 300 large unheld layouts.
