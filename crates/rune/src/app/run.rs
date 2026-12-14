@@ -78,15 +78,18 @@ impl<T: Send + 'static> PrewarmInitState<T> {
     }
 }
 
-impl<T> Drop for PrewarmInitState<T> {
+/// RAII wrapper around [`PrewarmInitState`] that joins and reaps any still-`Running`
+/// `"rune-app-init"` worker when dropped before [`PrewarmInitState::take`] (e.g. `EventLoop::build()`
+/// failure, invalid `--scene`, or early drop) without double-panicking on unwind.
+struct PrewarmInitSlot<T>(PrewarmInitState<T>);
+
+impl<T> Drop for PrewarmInitSlot<T> {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Self::Running(handle) = std::mem::replace(self, Self::Taken) {
-            // Reap any in-flight `"rune-app-init"` worker when startup fails before
-            // `try_into_parts` (e.g. `EventLoop::build()` error, invalid `--scene`, or early
-            // drop) so user prewarm work never leaks detached past `App::try_run`. Ignore worker
-            // panics here so error/unwind paths never double-panic.
-            let _ = handle.join();
+        if let PrewarmInitState::Running(handle) =
+            std::mem::replace(&mut self.0, PrewarmInitState::Taken)
+        {
+            let _reaped = handle.join().is_ok();
         }
     }
 }
@@ -103,7 +106,7 @@ pub(super) trait PrewarmInit<S> {
 }
 
 struct TypedPrewarmInit<T, F> {
-    state: Rc<RefCell<PrewarmInitState<T>>>,
+    state: Rc<RefCell<PrewarmInitSlot<T>>>,
     finish: Option<F>,
 }
 
@@ -114,24 +117,24 @@ where
 {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn start(&mut self) {
-        self.state.borrow_mut().start();
+        self.state.borrow_mut().0.start();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn starter(&self) -> Box<dyn FnOnce()> {
         let state = Rc::clone(&self.state);
-        Box::new(move || state.borrow_mut().start())
+        Box::new(move || state.borrow_mut().0.start())
     }
 
     fn finish(mut self: Box<Self>) -> S {
         let finish = self.finish.take().expect("PrewarmInit::finish called once");
-        let prewarmed = self.state.borrow_mut().take();
+        let prewarmed = self.state.borrow_mut().0.take();
         finish(prewarmed)
     }
 
     #[cfg(test)]
     fn is_running(&self) -> bool {
-        self.state.borrow().is_running()
+        self.state.borrow().0.is_running()
     }
 }
 
@@ -171,7 +174,7 @@ impl<S: 'static> App<S> {
         F: FnOnce(T) -> S + 'static,
     {
         self.init = AppInit::Prewarm(Box::new(TypedPrewarmInit {
-            state: Rc::new(RefCell::new(PrewarmInitState::Cold(Box::new(prewarm)))),
+            state: Rc::new(RefCell::new(PrewarmInitSlot(PrewarmInitState::Cold(Box::new(prewarm))))),
             finish: Some(finish),
         }));
         self
