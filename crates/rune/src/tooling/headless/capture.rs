@@ -501,10 +501,10 @@ pub(super) fn rebind_capture_target(
         tr.all = args.trace_all;
         win.app.rt_mut().frame.enable_trace_channels(true);
         win.app.rt_mut().scene.store_mut().audit_retargets(true);
-        state.trace = Some(tr);
+        state.trace = Some(Box::new(tr));
     }
     if state.gate.is_none() && gate_out.is_some() {
-        state.gate = Some(win.app.new_gate(fps));
+        state.gate = Some(Box::new(win.app.new_gate(fps)));
     }
     publish_run(args, script, timeline, scale, win.size);
     Ok(())

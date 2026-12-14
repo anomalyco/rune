@@ -1,15 +1,6 @@
 //! Stack-budget regression tests for `keycaps::Overlay`, `HeadlessLoop`, and `run_headless_pool`.
 
 use super::super::frame::HeadlessLoop;
-use crate::tooling::headless_run;
-use crate::{Align, App, AppSpec, Color, Cx, OverlaySpec, ScreenEdge, WindowSpec, el, text};
-
-fn tmp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("rune-stack-budget-{tag}-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 #[test]
 fn headless_types_stay_within_stack_budget() {
@@ -20,19 +11,28 @@ fn headless_types_stay_within_stack_budget() {
     );
     assert!(
         std::mem::size_of::<HeadlessLoop<'_>>() <= 2048,
-        "HeadlessLoop grew to {} bytes (budget <= 2048); keep HeadlessGpu and HeadlessCpu boxed",
+        "HeadlessLoop grew to {} bytes (budget <= 2048); keep large backends and telemetry boxed",
         std::mem::size_of::<HeadlessLoop<'_>>(),
     );
 }
 
+#[cfg(all(
+    not(any(target_os = "android", target_os = "ios")),
+    any(debug_assertions, feature = "tooling"),
+))]
 #[test]
 fn headless_pool_runs_on_2mib_thread_stack() {
+    use crate::tooling::headless_run;
+    use crate::{Align, App, AppSpec, Color, Cx, OverlaySpec, ScreenEdge, WindowSpec, el, text};
+
     let handle = std::thread::Builder::new()
         .name("rune-headless-2mib".into())
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let _turn = headless_run::test_turn();
-            let dir = tmp_dir("2mib");
+            let dir = std::env::temp_dir().join(format!("rune-stack-budget-2mib-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).unwrap();
 
             // 1. Multi-window + overlay `--tree` run through `run_headless_pool`.
             let tree_path = dir.join("tree.json");

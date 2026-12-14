@@ -137,14 +137,14 @@ pub(super) fn run_headless_pool(
             Some(&w.key),
         );
         reports.set_refresh(Some(fps));
-        let trace = args.trace.as_ref().map(|p| -> Result<Trace, String> {
+        let trace = args.trace.as_ref().map(|p| -> Result<Box<Trace>, String> {
             let mut trace = Trace::try_open(p, w.size, fps, scale)?;
             trace.all = args.trace_all;
-            Ok(trace)
+            Ok(Box::new(trace))
         }).transpose().map_err(StartError::Headless)?;
         w.app.rt_mut().frame.enable_trace_channels(trace.is_some());
         w.app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
-        let gate = gate_out.as_ref().map(|_| w.app.new_gate(fps));
+        let gate = gate_out.as_ref().map(|_| Box::new(w.app.new_gate(fps)));
         (reports, trace, gate, w.limits, w.app.has_compositor())
     } else {
         let mut reports = crate::frame::encoded::FrameReports::default();
@@ -270,7 +270,7 @@ pub(super) fn run_headless_pool(
             if is_input {
                 script_had_input = true;
             }
-            if let Some(g) = state.gate.as_mut() && is_input {
+            if let Some(g) = state.gate.as_deref_mut() && is_input {
                 g.input("script");
             }
             if let Kind::SelectWindow(key) = &e.kind {
