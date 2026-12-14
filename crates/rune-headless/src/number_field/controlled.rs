@@ -79,6 +79,7 @@ pub(super) fn synced_lens(
     let Some(ctrl) = controlled.cloned() else {
         return lens.clone();
     };
+    let fallible = lens.is_fallible();
     let lens = lens.clone();
     let codec = codec.cloned();
     NumberFieldLens::from_erased_opt(move |s| {
@@ -86,4 +87,5 @@ pub(super) fn synced_lens(
         sync_if_idle(nf, &ctrl, spec, codec.as_deref());
         Some(nf)
     })
+    .with_fallible(fallible)
 }

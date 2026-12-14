@@ -30,6 +30,7 @@ fn edit_access_opt<F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 
 #[derive(Clone)]
 pub struct NumberFieldLens {
     access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NumberFieldState>>,
+    fallible: bool,
 }
 
 impl NumberFieldLens {
@@ -37,7 +38,10 @@ impl NumberFieldLens {
     pub fn new<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access_opt(move |s| Some(f(s.downcast::<S>())))) }
+        Self {
+            access: Rc::new(lens_access_opt(move |s| Some(f(s.downcast::<S>())))),
+            fallible: false,
+        }
     }
 
     /// Creates a fallible lens projecting `&mut S` to `Option<&mut NumberFieldState>`.
@@ -47,21 +51,33 @@ impl NumberFieldLens {
     pub fn new_opt<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut NumberFieldState> + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access_opt(move |s| f(s.downcast::<S>()))) }
+        Self {
+            access: Rc::new(lens_access_opt(move |s| f(s.downcast::<S>()))),
+            fallible: true,
+        }
     }
 
     /// Creates a lens directly over [`StateAccess`].
     pub fn from_erased(
         f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access_opt(move |s| Some(f(s)))) }
+        Self { access: Rc::new(lens_access_opt(move |s| Some(f(s)))), fallible: false }
     }
 
     /// Creates a fallible lens directly over [`StateAccess`].
     pub fn from_erased_opt(
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NumberFieldState> + 'static,
     ) -> Self {
-        Self { access: Rc::new(lens_access_opt(f)) }
+        Self { access: Rc::new(lens_access_opt(f)), fallible: true }
+    }
+
+    pub(super) fn is_fallible(&self) -> bool {
+        self.fallible
+    }
+
+    pub(super) fn with_fallible(mut self, fallible: bool) -> Self {
+        self.fallible = fallible;
+        self
     }
 
     pub(super) fn try_call<'a>(&self, state: StateAccess<'a>) -> Option<&'a mut NumberFieldState> {
@@ -180,8 +196,12 @@ pub(super) struct Callbacks {
 }
 
 impl Callbacks {
-    /// Emits `on_change` and (if the target still exists) `on_change_text`. Returns `false` when a
-    /// change callback dismissed the target so a trailing commit should be skipped.
+    fn target_alive(&self, state: StateAccess<'_>) -> bool {
+        !self.lens.is_fallible() || self.lens.try_call(state).is_some()
+    }
+
+    /// Emits `on_change` and (if a fallible target still exists) `on_change_text`. Returns `false`
+    /// when a change callback dismissed a fallible target so a trailing commit should be skipped.
     pub(super) fn emit_change(
         &self,
         mut state: StateAccess<'_>,
@@ -195,13 +215,13 @@ impl Callbacks {
             ran = true;
         }
         if let Some(cb) = &self.on_change_text {
-            if ran && self.lens.try_call(state.reborrow()).is_none() {
+            if ran && !self.target_alive(state.reborrow()) {
                 return false;
             }
             cb.call(state.reborrow(), text, tx);
             ran = true;
         }
-        !ran || self.lens.try_call(state).is_some()
+        !ran || self.target_alive(state)
     }
 
     pub(super) fn emit_commit(
@@ -217,7 +237,7 @@ impl Callbacks {
             ran = true;
         }
         if let Some(cb) = &self.on_commit_text
-            && (!ran || self.lens.try_call(state.reborrow()).is_some())
+            && (!ran || self.target_alive(state.reborrow()))
         {
             cb.call(state, text, tx);
         }
@@ -241,7 +261,7 @@ impl Callbacks {
             ran = true;
         }
         if let Some(cb) = &self.on_scrub_text
-            && (!ran || self.lens.try_call(state.reborrow()).is_some())
+            && (!ran || self.target_alive(state.reborrow()))
         {
             cb.call(state, text, phase, tx);
         }

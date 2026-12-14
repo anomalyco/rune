@@ -913,6 +913,8 @@ fn kit_number_field_on_edit_opt_suppresses_trailing_callbacks_and_stale_focus_ch
         s.focus_events.clear();
     });
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focus_events, vec![true]);
+    rt.state.focus_events.clear();
     let other = find(&rt, "other").rect;
     rt.state.dialog = None;
     rt.pointer_move(other[0] + 8.0, other[1] + other[3] * 0.5);

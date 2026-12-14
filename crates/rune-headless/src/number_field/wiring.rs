@@ -148,7 +148,7 @@ impl NumberFieldWiring {
         }
         if let Some(f) = &self.on_focus_change {
             let handler = match &self.lens {
-                Some(lens) => {
+                Some(lens) if lens.is_fallible() => {
                     let (lens, f) = (lens.clone(), f.clone());
                     BoolHandler::from_erased(move |mut s, focused, tx| {
                         if lens.try_call(s.reborrow()).is_some() {
@@ -156,7 +156,7 @@ impl NumberFieldWiring {
                         }
                     })
                 }
-                None => f.clone(),
+                _ => f.clone(),
             };
             e = e.on_focus_change_handler(handler);
         }

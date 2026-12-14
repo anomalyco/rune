@@ -695,3 +695,65 @@ fn on_edit_opt_guards_on_focus_change_when_target_is_gone() {
     assert!(rt.state.focus_events.is_empty(), "stale focus must not invoke on_focus_change");
     assert!(rt.state.declines > 0);
 }
+
+#[test]
+fn infallible_on_edit_skips_post_callback_rechecks_when_on_change_removes_target() {
+    struct App {
+        dialog: Option<NumberFieldState>,
+        fallback: NumberFieldState,
+        changes: Vec<Option<f64>>,
+        change_texts: Vec<Option<String>>,
+        commits: Vec<Option<f64>>,
+        commit_texts: Vec<Option<String>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let snap = s.dialog.as_ref().unwrap_or(&s.fallback);
+        NumberField::new(snap)
+            .label("Infallible")
+            .range(0.0..=100.0)
+            .step(1.0)
+            .integer()
+            .container(row().key("nf-root").size(200.0, 28.0))
+            .input(
+                text_input(snap.edit(), TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("input")
+                    .size(140.0, 28.0),
+            )
+            .increment_button(el().key("inc").size(24.0, 28.0))
+            .on_edit(|a: &mut App| a.dialog.as_mut().expect("infallible lens must not be re-called"))
+            .on_change(|a: &mut App, v| {
+                a.changes.push(v);
+                a.dialog = None;
+            })
+            .on_change_text(|a: &mut App, t| a.change_texts.push(t.map(str::to_owned)))
+            .on_commit(|a: &mut App, v| a.commits.push(v))
+            .on_commit_text(|a: &mut App, t| a.commit_texts.push(t.map(str::to_owned)))
+            .build()
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            dialog: Some(NumberFieldState::new(Some(10.0))),
+            fallback: NumberFieldState::new(Some(0.0)),
+            changes: vec![],
+            change_texts: vec![],
+            commits: vec![],
+            commit_texts: vec![],
+        },
+        view,
+        (220.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Stepper press: `on_change` clears `dialog`, and infallible lens is NOT re-called before
+    // `on_change_text`, `on_commit`, or `on_commit_text` (zero panic, backwards compatible).
+    click_key(&mut rt, "inc");
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.changes, vec![Some(11.0)]);
+    assert_eq!(rt.state.change_texts, vec![Some("11".to_owned())]);
+    assert_eq!(rt.state.commits, vec![Some(11.0)]);
+    assert_eq!(rt.state.commit_texts, vec![Some("11".to_owned())]);
+}
