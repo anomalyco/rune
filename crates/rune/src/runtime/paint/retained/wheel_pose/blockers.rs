@@ -128,14 +128,18 @@ impl RuntimeCore {
         .min_by(f64::total_cmp)
     }
 
-    /// Returns `true` when every stationary chrome `LayerMaskDraw` and `LayerDropShadowDraw` is
-    /// strictly disjoint from (or an invariant outer wrapper around) the armed/candidate retained
-    /// layer scissor and never spans into or encloses the retained instance range.
+    /// Returns `true` when every stationary chrome `LayerMaskDraw`, `LayerDropShadowDraw`, and
+    /// `LayerMotionBlurDraw` is strictly disjoint from (or, for masks/drop shadows, an invariant
+    /// outer wrapper around) the armed/candidate retained layer scissor and never spans into or
+    /// encloses the retained instance range.
     pub(in crate::runtime::paint::retained) fn pose_chrome_effect_rects_clear(
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
-        if self.paint.layer_masks.is_empty() && self.paint.layer_drop_shadows.is_empty() {
+        if self.paint.layer_masks.is_empty()
+            && self.paint.layer_drop_shadows.is_empty()
+            && self.paint.layer_motion_blurs.is_empty()
+        {
             return true;
         }
         let Some((outer_clip_px, retained_span)) = self.pose_target_clip_and_span(target_viewport)
@@ -181,6 +185,20 @@ impl RuntimeCore {
             if !rects_disjoint(reach_rect, outer_clip_px)
                 && !rect_contains(box_rect, outer_clip_px)
             {
+                return false;
+            }
+        }
+        for mb in &self.paint.layer_motion_blurs {
+            if !self.layer_instance_disjoint_from_retained(mb.layer_instance, retained_span) {
+                return false;
+            }
+            let smear_rect = [
+                mb.box_rect[0] - mb.reach_px[0],
+                mb.box_rect[1] - mb.reach_px[1],
+                mb.box_rect[0] + mb.box_rect[2] + mb.reach_px[0],
+                mb.box_rect[1] + mb.box_rect[3] + mb.reach_px[1],
+            ];
+            if !rects_disjoint(smear_rect, outer_clip_px) {
                 return false;
             }
         }

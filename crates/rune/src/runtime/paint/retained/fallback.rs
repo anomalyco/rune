@@ -16,6 +16,19 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::pixel_snap;
 
+impl crate::runtime::paint::state::PaintState {
+    /// Returns `true` when any host/offscreen effect side-table holds entries whose instance
+    /// indices are not re-based by `apply_composite_shifts` during presenter-only re-composition.
+    #[inline]
+    pub(super) fn has_untracked_recomposite_effects(&self) -> bool {
+        !self.host_dot_cycles.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.backdrop_filters.is_empty()
+    }
+}
+
 impl RuntimeCore {
     /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
     /// retained layers to the presenter, and composites the active `PresentedFrame` into
@@ -76,6 +89,20 @@ impl RuntimeCore {
             );
             for ds in &mut self.paint.layer_drop_shadows {
                 ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance);
+            }
+            for mb in &mut self.paint.layer_motion_blurs {
+                mb.layer_instance = bridge.shifts.offset_for(mb.layer_instance);
+            }
+            for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                sfb.layer_instance = bridge.shifts.offset_for(sfb.layer_instance);
+                for r in &mut sfb.exempt_ranges {
+                    r.start = bridge.shifts.offset_for(r.start);
+                    r.end = bridge.shifts.offset_for(r.end);
+                }
+                sfb.refresh_hash();
+                if let Some(m) = self.instances.get_mut(sfb.layer_instance as usize) {
+                    m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+                }
             }
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
@@ -342,6 +369,12 @@ impl RuntimeCore {
                 .layer_masks
                 .truncate(cap.mask_start.min(self.paint.layer_masks.len()));
             self.paint
+                .layer_motion_blurs
+                .retain(|mb| (mb.layer_instance as usize) < inst_start);
+            self.paint
+                .layer_scroll_fade_blurs
+                .retain(|sfb| (sfb.layer_instance as usize) < inst_start);
+            self.paint
                 .layer_drop_shadows
                 .retain(|ds| (ds.layer_instance as usize) < inst_start);
             self.paint
@@ -415,23 +448,37 @@ impl RuntimeCore {
                     eff_clip_px,
                 );
             }
-            for sh in &mut self.paint.element_shaders[shader_start..] {
-                sh.element_rect[0] += dx_px;
-                sh.element_rect[1] += dy_px;
-            }
-            for mask in &mut self.paint.layer_masks[mask_start..] {
-                mask.box_rect[0] += dx_px;
-                mask.box_rect[1] += dy_px;
-            }
             if dx_px != 0.0 || dy_px != 0.0 {
-                for ds in &mut self.paint.layer_drop_shadows {
-                    if ds.layer_instance as usize >= inst_start {
-                        ds.translate(dx_px, dy_px);
-                        if let Some(m) = self.instances.get_mut(ds.layer_instance as usize) {
-                            m.uv = crate::render::pack_u64_f32(ds.state_hash);
+                macro_rules! shift_draws {
+                    ($draws:expr) => {
+                        for d in $draws {
+                            d.translate(dx_px, dy_px);
+                            if let Some(m) = self.instances.get_mut(d.layer_instance as usize) {
+                                m.uv = crate::render::pack_u64_f32(d.state_hash);
+                            }
                         }
-                    }
+                    };
                 }
+                shift_draws!(&mut self.paint.element_shaders[shader_start..]);
+                shift_draws!(&mut self.paint.layer_masks[mask_start..]);
+                shift_draws!(
+                    self.paint
+                        .layer_motion_blurs
+                        .iter_mut()
+                        .filter(|mb| mb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_scroll_fade_blurs
+                        .iter_mut()
+                        .filter(|sfb| sfb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_drop_shadows
+                        .iter_mut()
+                        .filter(|ds| ds.layer_instance as usize >= inst_start)
+                );
             }
             let isolate_opacity = (pose.opacity < 1.0 - 1e-4 || pose.force_isolated)
                 && (self.instances.len() > inst_start || self.surfaces.len() > cap.surface_start);
@@ -470,6 +517,21 @@ impl RuntimeCore {
                 }
                 for mask in &mut self.paint.layer_masks[mask_start..] {
                     mask.layer_instance = mask.layer_instance.saturating_add(1);
+                }
+                for mb in &mut self.paint.layer_motion_blurs {
+                    if mb.layer_instance as usize >= inst_start {
+                        mb.layer_instance = mb.layer_instance.saturating_add(1);
+                    }
+                }
+                for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                    let prev_hash = sfb.state_hash;
+                    let shifted = sfb.layer_instance >= inst_start as u32;
+                    sfb.shift_instances_from(inst_start as u32, 1);
+                    if (shifted || sfb.state_hash != prev_hash)
+                        && let Some(m) = self.instances.get_mut(sfb.layer_instance as usize)
+                    {
+                        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+                    }
                 }
                 for ds in &mut self.paint.layer_drop_shadows {
                     ds.shift_instances_from(inst_start as u32, 1);

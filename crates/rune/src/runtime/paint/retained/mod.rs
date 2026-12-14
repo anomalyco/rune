@@ -33,6 +33,8 @@ mod pose;
 #[cfg(test)]
 mod pose_focus_hold_tests;
 #[cfg(test)]
+mod side_table_tests;
+#[cfg(test)]
 mod sticky_pose_tests;
 #[cfg(test)]
 mod timeline_pose_tests;
@@ -562,11 +564,9 @@ impl RuntimeCore {
         }
         if self.paint.element_shaders.len() > cap.shader_start
             || self.paint.layer_masks.len() > cap.mask_start
-            || self
-                .paint
-                .layer_drop_shadows
-                .iter()
-                .any(|ds| ds.layer_instance as usize >= inst_start)
+            || self.paint.layer_drop_shadows.iter().any(|d| d.layer_instance as usize >= inst_start)
+            || self.paint.layer_motion_blurs.iter().any(|d| d.layer_instance as usize >= inst_start)
+            || self.paint.layer_scroll_fade_blurs.iter().any(|d| d.layer_instance as usize >= inst_start)
         {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
         }

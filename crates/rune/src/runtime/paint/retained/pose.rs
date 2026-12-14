@@ -689,8 +689,7 @@ impl RuntimeCore {
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
             {
                 let needs_build = self.has_post_composite_overlays()
-                    || !self.paint.host_dot_cycles.is_empty()
-                    || !self.paint.layer_drop_shadows.is_empty()
+                    || self.paint.has_untracked_recomposite_effects()
                     || self.paint.pixel_snap.easing();
                 if !needs_build && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                     let pos = self.pointer.pos;
@@ -726,7 +725,7 @@ impl RuntimeCore {
             && let Some(frame) = bridge.sample_or_latest(now_s)
             && Some(frame.frame_id) != bridge.last_composited_frame_id()
         {
-            let host_effects = !self.paint.host_dot_cycles.is_empty() || !self.paint.layer_drop_shadows.is_empty();
+            let host_effects = self.paint.has_untracked_recomposite_effects();
             if !host_effects && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                 self.paint.present = Some(bridge);
                 self.sync_captured_drawn_rects_for_frame(&frame, None);
