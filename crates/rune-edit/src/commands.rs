@@ -269,12 +269,41 @@ impl TextEdit {
         out
     }
 
-    fn paragraph_start(&self, at: usize) -> usize {
+    pub(super) fn paragraph_start(&self, at: usize) -> usize {
         if self.is_masked() { 0 } else { input::str_line_edge(&self.text, at.min(self.text.len()), false) }
     }
 
     pub(super) fn paragraph_end(&self, at: usize) -> usize {
         if self.is_masked() { self.text.len() } else { input::str_line_edge(&self.text, at.min(self.text.len()), true) }
+    }
+
+    pub(super) fn paragraph_jump(&self, at: usize, down: bool, macos: bool) -> usize {
+        if self.is_masked() {
+            return if down { self.text.len() } else { 0 };
+        }
+        let at = at.min(self.text.len());
+        if !down {
+            let start = self.paragraph_start(at);
+            if at > start {
+                start
+            } else if start > 0 {
+                self.paragraph_start(start - 1)
+            } else {
+                0
+            }
+        } else if macos {
+            let end = self.paragraph_end(at);
+            if at < end {
+                end
+            } else if end < self.text.len() {
+                self.paragraph_end((end + 1).min(self.text.len()))
+            } else {
+                end
+            }
+        } else {
+            let end = self.paragraph_end(at);
+            (end + 1).min(self.text.len())
+        }
     }
 
     /// The UAX #29 word range around byte `at` of `self.text` (for `selectWord:`):

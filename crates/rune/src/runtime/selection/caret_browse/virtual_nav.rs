@@ -88,10 +88,12 @@ impl RuntimeCore {
         shift: bool,
         goal_x: Option<f32>,
     ) -> Option<Target> {
-        let forward = matches!(mov, CaretMove::Down | CaretMove::Right | CaretMove::WordRight);
+        let forward = matches!(mov, CaretMove::Down | CaretMove::ParagraphDown | CaretMove::Right | CaretMove::WordRight);
         let landing = match mov {
             CaretMove::Down => Landing::TopAtX(goal_x.unwrap_or(0.0)),
             CaretMove::Up => Landing::BottomAtX(goal_x.unwrap_or(0.0)),
+            CaretMove::ParagraphDown => if self.kbd.key_platform == crate::KeyPlatform::Mac { Landing::End } else { Landing::Start },
+            CaretMove::ParagraphUp => Landing::Start,
             CaretMove::Right => Landing::Start,
             CaretMove::Left => Landing::End,
             CaretMove::WordRight => Landing::WordForward,
@@ -371,6 +373,11 @@ impl RuntimeCore {
                 (r, Landing::Start, 1)
             }
             CaretMove::Up => (cur_row.saturating_sub(1), Landing::End, -1),
+            CaretMove::ParagraphDown => {
+                let r = (cur_row + 1).min(v.keys.len().saturating_sub(1));
+                (r, if self.kbd.key_platform == crate::KeyPlatform::Mac { Landing::End } else { Landing::Start }, 1)
+            }
+            CaretMove::ParagraphUp => (cur_row.saturating_sub(1), Landing::Start, -1),
             CaretMove::Right | CaretMove::WordRight => {
                 let r = (cur_row + 1).min(v.keys.len().saturating_sub(1));
                 (r, if mov == CaretMove::WordRight { Landing::WordForward } else { Landing::Start }, 1)

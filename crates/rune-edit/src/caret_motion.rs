@@ -383,6 +383,8 @@ pub enum CaretMove {
     WordRight,
     Up,
     Down,
+    ParagraphUp,
+    ParagraphDown,
     LineStart,
     LineEnd,
     DocStart,
@@ -437,6 +439,11 @@ pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform,
     } else {
         m.cmd && !m.ctrl && !m.logo
     };
+    let paragraph = if macos {
+        m.alt && !m.ctrl && !m.cmd && !m.logo
+    } else {
+        m.ctrl && !m.alt && !m.logo
+    };
     let mov = match &ev.key {
         Key::Left if line => CaretMove::LineStart,
         Key::Left if word => CaretMove::WordLeft,
@@ -445,8 +452,10 @@ pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform,
         Key::Right if word => CaretMove::WordRight,
         Key::Right => CaretMove::Right,
         Key::Up if line => CaretMove::DocStart,
+        Key::Up if paragraph => CaretMove::ParagraphUp,
         Key::Up => CaretMove::Up,
         Key::Down if line => CaretMove::DocEnd,
+        Key::Down if paragraph => CaretMove::ParagraphDown,
         Key::Down => CaretMove::Down,
         Key::Home => if home_end_is_doc(m, macos, line_home_end) { CaretMove::DocStart } else { CaretMove::LineStart },
         Key::End => if home_end_is_doc(m, macos, line_home_end) { CaretMove::DocEnd } else { CaretMove::LineEnd },
