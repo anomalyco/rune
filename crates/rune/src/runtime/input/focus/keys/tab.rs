@@ -8,7 +8,12 @@ use super::*;
 pub(in crate::runtime) enum FocusKeyOutcome {
     /// Focus navigation did not handle the key.
     Ignored,
-    /// Focus navigation consumed the key (moved focus, activated a control, or redirected exit).
+    /// Built-in focus navigation handled the key in place without running a state-mutating app
+    /// handler (no view commit is needed unless a focus callback dirtied `commit.dirty` or queued
+    /// frame work).
+    Local,
+    /// Focus navigation consumed the key by running an app handler or redirecting focus exit
+    /// (requires a view commit unless the handler asked for `Tx::live_only`).
     Handled,
     /// Tab reached a boundary under `preserve_host_focus(true)` and released Rune focus back to
     /// the host page: commit the blur/callbacks while leaving the key unconsumed so the browser
@@ -184,7 +189,7 @@ impl RuntimeCore {
                 merge(tx, cb_tx);
             }
             tx.local_only = true;
-            return FocusKeyOutcome::Handled;
+            return FocusKeyOutcome::Local;
         }
         let trap_modal = self.modal_tab_scope();
         let exit_at_boundary = self.should_exit_focus_at_tab_boundary(trap_modal, layer_scope);
@@ -194,6 +199,7 @@ impl RuntimeCore {
             option_tab,
         };
         match self.caret_row_tab(app, shift, &tab_ctx, tx) {
+            FocusKeyOutcome::Local => return FocusKeyOutcome::Local,
             FocusKeyOutcome::Handled => return FocusKeyOutcome::Handled,
             FocusKeyOutcome::FocusExited => return FocusKeyOutcome::FocusExited,
             FocusKeyOutcome::Ignored => {}
@@ -202,7 +208,7 @@ impl RuntimeCore {
         if order.is_empty() {
             if trap_modal.is_some() {
                 tx.local_only = true;
-                return FocusKeyOutcome::Handled;
+                return FocusKeyOutcome::Local;
             }
             if exit_at_boundary && self.has_focus() {
                 let exit = if shift {
@@ -308,7 +314,7 @@ impl RuntimeCore {
             self.focus_and_reveal_links(app, target, shift, tx);
         }
         tx.local_only = true;
-        FocusKeyOutcome::Handled
+        FocusKeyOutcome::Local
     }
 
     /// Enters Rune keyboard focus from the host page on `Tab` (`backward == false`, landing on

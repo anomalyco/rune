@@ -366,6 +366,10 @@ impl SurfaceInterface for MetalSurface {
             }
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
+            if let Some(prev) = &prev_configured {
+                prev.shared.cancel_pace_wake(self.id);
+                prev.shared.drain_surface(self.id);
+            }
 
             layer.setDevice(Some(&device.shared.device));
             layer.setPixelFormat(mtl_format);
@@ -394,16 +398,7 @@ impl SurfaceInterface for MetalSurface {
             }
             prev_configured
         };
-        if let Some(prev) = prev_configured {
-            prev.shared.cancel_pace_wake(self.id);
-            while let Some(oldest) = prev.shared.oldest_in_flight_surface(self.id) {
-                prev.shared.pace_surface(self.id, 0);
-                if prev.shared.oldest_in_flight_surface(self.id) == Some(oldest) {
-                    break;
-                }
-            }
-            drop(prev);
-        }
+        drop(prev_configured);
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {

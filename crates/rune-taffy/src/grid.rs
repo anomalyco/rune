@@ -528,7 +528,7 @@ where
                 } else {
                     let rt = s.grid_rows[row_base + item.row_track as usize];
                     let col_est = track::definite_equal_track_size(&ct, inner_node_size.width);
-                    track::inline_min_may_depend_on_row_size(view, &item, col_est)
+                    track::inline_min_may_depend_on_row_size(view, &item, &rt, inner_node_size.height, col_est)
                         .then_some(Size { width: col_est, height: Some(rt.base_size) })
                 }
             }) else {

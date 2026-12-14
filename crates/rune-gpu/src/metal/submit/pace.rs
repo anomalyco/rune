@@ -344,6 +344,35 @@ impl Shared {
         self.pace_wait_surface(Some(surface_id), max_in_flight);
     }
 
+    /// Drains every unretired submission on `surface_id` before reconfiguring its `CAMetalLayer`.
+    ///
+    /// Waits for Metal to mark each pending command buffer through the surface's newest in-flight
+    /// submission completed (which terminates cleanly even on GPU fault), then retires them so
+    /// every `CAMetalDrawable` returns before layer properties change.
+    pub(in super::super) fn drain_surface(&self, surface_id: u64) {
+        let target = {
+            let signaled = self.event.signaledValue();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return;
+            }
+            st.prune_retired_frames(signaled);
+            st.frames
+                .iter()
+                .filter(|f| f.surface_id == surface_id)
+                .map(|f| f.value)
+                .max()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.wait_cbs_through(target);
+        self.retire_inner(true, false);
+        let signaled = self.event.signaledValue();
+        self.lock().prune_retired_frames(signaled);
+    }
+
     /// Non-blocking per-surface in-flight gate: returns `Ok(())` when `surface_id` has room for
     /// another in-flight frame, or `Err(oldest_value)` without blocking when `max_in_flight`
     /// presented frames have not yet retired.

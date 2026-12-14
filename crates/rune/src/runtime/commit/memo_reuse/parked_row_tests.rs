@@ -381,7 +381,16 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     );
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
 
-    let saved_y = rt.scroll_offset_f64("list-tab").expect("scrolled list-tab").1;
+    // Scroll back to y = 0.0 before leaving Tab 0 so the parked snapshot captures the top window
+    // and warm-splices cleanly on Tab 0 return (a scroll request during return disqualifies splice).
+    rt.update(|s, tx| {
+        tx.instant();
+        tx.scroll_to_y("list-tab", 0.0);
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
 
     // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.
     rt.update(|s, tx| {
@@ -396,11 +405,10 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     );
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 1);
 
-    // Switch back to Tab 0: restore scroll position so parked window matches meta.mounted and splices cleanly.
+    // Switch back to Tab 0: warm splice hits via O(1) entry_index and clears the parked entry.
     let splices_before = rt.commit.memo.parked.splice_count();
     rt.update(|s, tx| {
         tx.instant();
-        tx.scroll_to_y_f64("list-tab", saved_y);
         s.tab = 0;
     });
     rt.frame(1.0 / 60.0);

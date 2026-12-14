@@ -379,7 +379,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
             &[FrameStage::Redraw, FrameStage::Runtime]
         } else {
             // Settled capture frame takes IdlePaintSkip (Paint already ran on seq=0).
-            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Motion, FrameStage::Encode, FrameStage::Submit]
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Motion, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
         };
         for &stage in required {
             assert!(

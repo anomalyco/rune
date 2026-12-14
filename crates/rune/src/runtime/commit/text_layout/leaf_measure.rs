@@ -178,9 +178,16 @@ fn compute_layout_inner(
                     && !spec.truncate_fade
                     && spec.cold.text_columns.is_active()
                     && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential);
-            let min_key = (i, known.height.is_none());
+            // Non-input horizontal text MinContent layout never inspects `known.height` (only
+            // `input` placeholder height depends on `known.height.is_none()`, and even then a
+            // definite `known.height` ignores `ch`). Sharing the cached probe skips redundant
+            // post-row MinContent re-breaks without bypassing height-dependent non-text leaves.
+            let min_key = (i, nodes[i].input.is_some() && known.height.is_none());
+            let cached_min = min_content_cache
+                .get(&min_key)
+                .or_else(|| known.height.is_some().then(|| min_content_cache.get(&(i, true))).flatten());
             if cache_min_content
-                && let Some(&(ep, cw, ch, cbase)) = min_content_cache.get(&min_key)
+                && let Some(&(ep, cw, ch, cbase)) = cached_min
                 && ep == text.text_epoch()
             {
                 if want_baseline {
