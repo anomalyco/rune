@@ -247,6 +247,25 @@ fn copy_join_size_and_blank_line_joining() {
     assert!(!j.push(&c, 0..1, "C", false, usize::MAX));
     assert!(!j.push(&d, 0..1, "D", true, usize::MAX));
     assert_eq!(j.finish(), "A\tB\n\nC\tD");
+
+    // Non-empty text whose entire range is stripped by .uncopied(...) must NOT insert a phantom blank line.
+    let mut uncopied = spec("hidden", [1, 1]);
+    uncopied.cold.uncopied = vec![(0, 6)];
+    let mut j = CopyJoin::default();
+    assert!(!j.push(&a, 0..1, "A", false, usize::MAX));
+    assert!(!j.push(&uncopied, 0..6, "", false, usize::MAX));
+    assert!(!j.push(&b, 0..1, "B", false, usize::MAX));
+    assert_eq!(j.finish(), "A\nB");
+
+    // Partial first piece with cap smaller than prefix.len() must never panic in finish().
+    for cap in [0usize, 1, 2, 3, 4] {
+        let mut j = CopyJoin::default();
+        let mut pref = spec("hello", [1, 1]);
+        pref.cold.copy_prefix = Some("• ".into()); // 4 UTF-8 bytes
+        assert!(j.push(&pref, 0..2, "he", false, cap));
+        let out = j.finish();
+        assert!(out.len() <= cap, "cap={cap} produced {out:?}");
+    }
 }
 
 #[test]

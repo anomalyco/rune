@@ -540,25 +540,27 @@ impl RuntimeCore {
         last_byte: usize,
         max_bytes: usize,
     ) -> Option<SelectionCopyResult> {
-        let (mut texts, mut byte_limit_reached) = (Vec::new(), false);
+        let mut texts = Vec::new();
         let mut mounted_provider_ranges: Option<Vec<(usize, usize, usize)>> = None;
 
-        let drawn = if first_end == last_end {
+        let (drawn, byte_limit_reached) = if first_end == last_end {
             let mut out = CopyJoin::default();
-            match first_end {
+            let capped = match first_end {
                 EndRef::Mounted(i) => {
                     let piece = self.selected_piece(i, first_byte..last_byte, None);
-                    byte_limit_reached = out.push(self.tree.nodes[i].text()?, first_byte..last_byte, piece.text(), false, max_bytes);
+                    let capped = out.push(self.tree.nodes[i].text()?, first_byte..last_byte, piece.text(), false, max_bytes);
                     texts.push(piece);
+                    capped
                 }
                 EndRef::Offscreen(vi, ti) => {
                     let t = self.offscreen_text(vi, ti);
                     let piece = offscreen_piece(t, first_byte..last_byte, None);
-                    byte_limit_reached = out.push(&t.spec, first_byte..last_byte, piece.text(), false, max_bytes);
+                    let capped = out.push(&t.spec, first_byte..last_byte, piece.text(), false, max_bytes);
                     texts.push(piece);
+                    capped
                 }
-            }
-            out.finish()
+            };
+            (out.finish(), capped)
         } else if let (EndRef::Offscreen(vi0, ti0), EndRef::Offscreen(vi1, _)) = (first_end, last_end)
             && vi0 == vi1
         {
@@ -568,24 +570,23 @@ impl RuntimeCore {
             let kept = v.selection.pins.texts();
             let row_key = &kept[ti0].row_key;
             let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
-            byte_limit_reached = push_offscreen_texts(
+            let capped = push_offscreen_texts(
                 kept.iter().filter(|t| &t.row_key == row_key),
                 g_path,
                 |t| first_ord.with_leaf_order(t.order_in_row),
                 &first_ord, first_byte, &last_ord, last_byte, false, max_bytes,
                 &mut out, &mut texts,
             );
-            out.finish()
+            (out.finish(), capped)
         } else {
             let ranges = self.selection_ranges();
             let (text, capped) = self.join_mounted_ranges(&ranges, max_bytes, |i, range, _| {
                 texts.push(self.selected_piece(i, range, None));
             });
-            byte_limit_reached = capped;
             if !self.selection_spans_unmounted() {
                 mounted_provider_ranges = Some(ranges);
             }
-            text
+            (text, capped)
         };
         if drawn.is_empty() && !byte_limit_reached { return None; }
         if let Some(ranges) = mounted_provider_ranges

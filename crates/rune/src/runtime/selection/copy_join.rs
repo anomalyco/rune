@@ -53,7 +53,9 @@ impl CopyJoin {
     pub(crate) fn push(&mut self, spec: &TextSpec, range: Range<usize>, piece: &str, beside: bool, cap: usize) -> bool {
         let prefix = spec.cold.copy_prefix.as_deref().filter(|_| from_start(spec, &range)).unwrap_or("");
         if piece.is_empty() && prefix.is_empty() {
-            self.push_empty(spec, beside);
+            if spec.content_str().is_empty() {
+                self.push_empty(spec, beside);
+            }
             return false;
         }
         let (sep_tab, newlines) = if self.pieces > 0 {
@@ -73,17 +75,22 @@ impl CopyJoin {
         } else {
             (false, 0)
         };
-        if self.pieces == 0 {
-            self.first_prefix = prefix.len();
-            self.first_whole = is_whole_copied(spec, &range);
-        }
+        let is_first = self.pieces == 0;
         let lead_len = usize::from(sep_tab) + newlines + prefix.len();
         self.pieces += 1;
         self.after = spec.cold.copy_breaks[1];
         self.pending_breaks = 0;
         self.want_breaks = 0;
         if self.out.len() + lead_len > cap {
+            if is_first {
+                self.first_prefix = 0;
+                self.first_whole = is_whole_copied(spec, &range);
+            }
             return true;
+        }
+        if is_first {
+            self.first_prefix = prefix.len();
+            self.first_whole = is_whole_copied(spec, &range);
         }
         if sep_tab {
             self.out.push('\t');
@@ -104,7 +111,8 @@ impl CopyJoin {
     /// covering the whole copied text of that element keeps it.
     pub(crate) fn finish(mut self) -> String {
         if self.pieces == 1 && self.first_prefix > 0 && !self.first_whole {
-            self.out.drain(..self.first_prefix);
+            let cut = floor_boundary(&self.out, self.first_prefix.min(self.out.len()));
+            self.out.drain(..cut);
         }
         self.out
     }

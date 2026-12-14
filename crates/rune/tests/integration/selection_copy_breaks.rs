@@ -463,3 +463,161 @@ fn boundary_and_table_regression_guards_for_empty_texts() {
     rt_t3.frame(0.016);
     assert_eq!(rt_t3.selected_text().as_deref(), Some("A\tB\n\nC\tD"));
 }
+
+#[test]
+fn uncopied_row_does_not_insert_phantom_blank_line_and_tight_byte_cap_never_panics() {
+    fn uncopied_view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().w_full().h_full().child(
+            col()
+                .key("grp")
+                .w(320.0)
+                .selection_group(true)
+                .child(text("Alpha").key("a").font(style).w_full().selectable(true))
+                .child(
+                    text("CHROME")
+                        .key("u")
+                        .font(style)
+                        .w_full()
+                        .uncopied(0..6)
+                        .selectable(true),
+                )
+                .child(text("Beta").key("b").font(style).w_full().selectable(true)),
+        )
+    }
+
+    let mut rt = Runtime::new((), uncopied_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("grp"));
+    rt.frame(0.016);
+    assert_eq!(
+        rt.selected_text().as_deref(),
+        Some("Alpha\nBeta"),
+        "fully .uncopied(..) non-empty row must not insert a phantom blank line"
+    );
+    assert_eq!(finish_incremental_copy(&rt, 4), "Alpha\nBeta");
+
+    // Bounded copy where max_bytes < copy_prefix.len() on a partial single-piece selection must not panic.
+    fn prefix_view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().w_full().h_full().child(
+            text("hello world")
+                .key("item")
+                .font(style)
+                .w(320.0)
+                .copy_prefix("• ")
+                .selectable(true),
+        )
+    }
+
+    let mut rt_pref = Runtime::new((), prefix_view, (320.0, 120.0), Env::new(true, 1.0));
+    rt_pref.frame(0.0);
+    rt_pref.update(|_, tx| tx.select_text("item", 0..5));
+    rt_pref.frame(0.016);
+    for cap in [0usize, 1, 2, 3, 4] {
+        let mut job = rt_pref
+            .begin_selection_copy()
+            .expect("begin_selection_copy")
+            .with_max_bytes(cap);
+        match rt_pref.step_selection_copy(&mut job, rune::SelectionCopyBudget::rows(4)) {
+            rune::SelectionCopyStep::Complete(res) => {
+                assert!(res.byte_limit_reached(), "cap={cap} must mark byte_limit_reached");
+                assert!(res.text().len() <= cap, "cap={cap} exceeded limit: {:?}", res.text());
+            }
+            other => panic!("cap={cap}: unexpected step {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy() {
+    use rune::{GrowthSpec, ScrollSpec};
+
+    struct App {
+        rows: usize,
+        viewport_h: f32,
+    }
+    const ROW_H: f32 = 24.0;
+    fn parity_view(s: &App, _: &mut Cx<App>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().key("root").size(360.0, s.viewport_h).child(
+            col()
+                .key("scroll")
+                .size(360.0, s.viewport_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_overscan(0.0, 0.0)
+                        .virtual_rows(
+                            s.rows,
+                            ROW_H,
+                            |_: &App, i| format!("r{i:02}").into(),
+                            move |_, i| {
+                                if i == 5 {
+                                    // Collapsed zero-height clipping ancestor around an empty selectable text node:
+                                    // must be excluded both when mounted and when walked offscreen.
+                                    col().w_full().h(ROW_H).child(
+                                        col()
+                                            .w_full()
+                                            .h(0.0)
+                                            .clip_rounded(0.0)
+                                            .child(text("").key("hidden_empty").font(style).w_full().selectable(true)),
+                                    )
+                                } else if i == 6 {
+                                    // Visible empty row: must still preserve a blank line both mounted and offscreen.
+                                    col().w_full().h(ROW_H).child(
+                                        text("").key("blank").font(style).truncate().selectable(true),
+                                    )
+                                } else {
+                                    col().w_full().h(ROW_H).child(
+                                        text(format!("line-{i:02}"))
+                                            .key("t")
+                                            .font(style)
+                                            .w_full()
+                                            .selectable(true),
+                                    )
+                                }
+                            },
+                        ),
+                ),
+        )
+    }
+
+    // All 9 rows mounted (viewport 300 >= 9 * 24 = 216).
+    let mut rt_mounted = Runtime::new(
+        App { rows: 9, viewport_h: 300.0 },
+        parity_view,
+        (360.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_mounted.frame(0.0);
+    rt_mounted.update(|_, tx| tx.select_all_text("rows"));
+    rt_mounted.frame(0.016);
+    let mounted_text = rt_mounted.selected_text().expect("mounted selected_text");
+    assert_eq!(
+        mounted_text,
+        "line-00\nline-01\nline-02\nline-03\nline-04\n\nline-07\nline-08",
+        "mounted copy must skip collapsed clipping empty row 5 and preserve visible blank row 6"
+    );
+
+    // Rows 5..8 unmounted (viewport 72 -> only first 3 rows mounted).
+    let mut rt_offscreen = Runtime::new(
+        App { rows: 9, viewport_h: 72.0 },
+        parity_view,
+        (360.0, 72.0),
+        Env::new(true, 1.0),
+    );
+    rt_offscreen.frame(0.0);
+    rt_offscreen.update(|_, tx| tx.select_all_text("rows"));
+    rt_offscreen.frame(0.016);
+    assert_eq!(
+        rt_offscreen.selected_text().as_deref(),
+        Some(mounted_text.as_str()),
+        "offscreen copy must match mounted copy for collapsed clipping ancestors around empty text"
+    );
+    assert_eq!(finish_incremental_copy(&rt_offscreen, 2), mounted_text);
+}
