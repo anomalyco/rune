@@ -437,8 +437,8 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
                 interior_max_lsb = interior_max_lsb.max(px_max);
                 let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
                 let in_translucent = (51..89).contains(&x) && (17..47).contains(&y);
-                let on_aa_edge = rrect_sdf(px, py, children[0].rect, 6.0).abs() <= 0.5
-                    || rrect_sdf(px, py, children[2].rect, 16.0).abs() <= 0.5;
+                let on_aa_edge = rrect_sdf(px, py, children[0].rect, 6.0).abs() < 0.5
+                    || rrect_sdf(px, py, children[2].rect, 16.0).abs() < 0.5;
                 if !in_translucent && !on_aa_edge {
                     opaque_interior_max_lsb = opaque_interior_max_lsb.max(px_max);
                     opaque_interior_pixels += 1;
