@@ -10,7 +10,7 @@ macro_rules! app_setters {
         $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $a; self } )*
     };
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m:meta])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
     };
     (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
