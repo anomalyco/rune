@@ -250,7 +250,6 @@ fn non_recursive_root_and_child_dir_watch_skips_target_and_git() {
     assert!(!rec.iter().any(|p| p.ends_with("node_modules")));
     assert!(!rec.iter().any(|p| p.ends_with("__pycache__")));
 
-    // ProjectLayout::watch_roots produces the same non-recursive root + child-dir split.
     let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
     let (layout_rec, layout_non_rec) = layout.watch_roots();
     assert!(layout_non_rec.iter().any(|p| p == &layout.base));
@@ -291,7 +290,6 @@ fn incremental_single_path_diff_avoids_full_walk_and_shares_arc_buffers() {
     .unwrap();
     let main_arc_before = Arc::clone(&baseline["external/src/main.rs"]);
 
-    // Modify only view.rs; incremental diff inspects only view.rs and keeps main.rs Arc untouched.
     fs::write(&view_rs, "pub fn v() -> u32 { 22 }\n").unwrap();
     let diff = scan_incremental_paths(
         &mut cache,
@@ -313,7 +311,6 @@ fn incremental_single_path_diff_avoids_full_walk_and_shares_arc_buffers() {
         &baseline["external/src/main.rs"]
     ));
 
-    // Re-scanning unchanged file produces an empty diff.
     let noop = scan_incremental_paths(
         &mut cache,
         &mut baseline,
@@ -322,7 +319,6 @@ fn incremental_single_path_diff_avoids_full_walk_and_shares_arc_buffers() {
     .unwrap();
     assert!(noop.is_empty());
 
-    // Adding a new file reports added; deleting it reports removed.
     fs::write(&extra_rs, "pub fn extra() {}\n").unwrap();
     let added = scan_incremental_paths(
         &mut cache,
@@ -358,7 +354,6 @@ fn need_rescan_triggers_one_shot_rescan_without_latching_polling_fallback() {
     );
     assert!(watcher.is_event_driven());
 
-    // Transient need_rescan() returns FullRescan ONCE and preserves event-driven mode.
     tx.send(WatchSignal::Rescan).unwrap();
     assert_eq!(
         watcher.wait_for_events(Duration::from_millis(100)),
@@ -369,7 +364,6 @@ fn need_rescan_triggers_one_shot_rescan_without_latching_polling_fallback() {
         "transient need_rescan() must not permanently latch fallback_polling"
     );
 
-    // Next edit still arrives via the fast incremental Paths signal.
     let lib = PathBuf::from("/ws/src/lib.rs");
     tx.send(WatchSignal::Paths(vec![lib.clone()])).unwrap();
     assert_eq!(
@@ -378,13 +372,154 @@ fn need_rescan_triggers_one_shot_rescan_without_latching_polling_fallback() {
     );
     assert!(watcher.is_event_driven());
 
-    // Only a fatal watcher error latches polling fallback.
     tx.send(WatchSignal::FallbackToPoll).unwrap();
     assert_eq!(
         watcher.wait_for_events(Duration::from_millis(100)),
         WatchEvent::FullRescan
     );
     assert!(!watcher.is_event_driven());
+}
+
+#[test]
+fn reconcile_watches_adds_new_dirs_prunes_removed_dirs_and_drops_watcher_on_fallback() {
+    let tmp = TempDir::new("reconcile-and-drop");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    if !watcher.is_event_driven() {
+        return;
+    }
+    assert!(watcher.has_live_watcher());
+
+    // Simulate directories appearing during a kernel overflow (`need_rescan()`): `assets/` must
+    // be picked up while `target/` stays excluded.
+    let assets = layout.base.join("assets");
+    let target = layout.base.join("target");
+    fs::create_dir_all(&assets).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    watcher.force_reconcile_for_test();
+    let (reg_rec, _) = watcher.registered_roots();
+    assert!(reg_rec.contains(&assets));
+    assert!(!reg_rec.contains(&target));
+
+    // Removing `assets/` and reconciling prunes the stale watch entry.
+    fs::remove_dir_all(&assets).unwrap();
+    watcher.force_reconcile_for_test();
+    let (reg_rec_after, _) = watcher.registered_roots();
+    assert!(!reg_rec_after.contains(&assets));
+
+    // Transitioning permanently to polling drops the live OS watcher handle.
+    watcher.force_polling_fallback_for_test();
+    assert!(!watcher.is_event_driven());
+    assert!(!watcher.has_live_watcher());
+}
+
+#[test]
+fn recreated_directory_is_rewatched_and_reports_subsequent_edits() {
+    let tmp = TempDir::new("dir-recreate");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let view = src.join("view.rs");
+    fs::write(&view, "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_events(Duration::from_millis(25));
+    }
+
+    // Delete `src/` completely, recreate `src/`, and settle the structural watch update.
+    fs::remove_dir_all(&src).unwrap();
+    let _ = watcher.wait_for_events(Duration::from_millis(120));
+    fs::create_dir_all(&src).unwrap();
+    fs::write(&view, "pub fn v() -> u32 { 2 }\n").unwrap();
+    let _ = watcher.wait_for_events(Duration::from_millis(200));
+
+    // Subsequent edit inside the recreated `src/` must still be observed.
+    let writer_path = view.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&writer_path, "pub fn v() -> u32 { 3 }\n").unwrap();
+    });
+    let ev = watcher.wait_for_events(Duration::from_secs(2));
+    handle.join().unwrap();
+    assert_ne!(ev, WatchEvent::Timeout);
+    assert_eq!(
+        fs::read_to_string(&view).unwrap(),
+        "pub fn v() -> u32 { 3 }\n"
+    );
+}
+
+#[test]
+fn atomic_save_via_temp_rename_delivers_target_path_and_updates_incremental_diff() {
+    let tmp = TempDir::new("atomic-rename-save");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let view = root.join("src/view.rs");
+    fs::write(&view, "pub fn v() -> u32 { 1 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let (rec, non_rec) = layout.watch_roots();
+    let watcher = FileWatcher::from_roots(&rec, &non_rec);
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_events(Duration::from_millis(25));
+    }
+
+    let tmp_file = root.join("src/.view.rs.tmp");
+    let target = view.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&tmp_file, "pub fn v() -> u32 { 42 }\n").unwrap();
+        fs::rename(&tmp_file, &target).unwrap();
+    });
+    let ev = watcher.wait_for_events(Duration::from_secs(2));
+    handle.join().unwrap();
+
+    match ev {
+        WatchEvent::Paths(paths) => {
+            assert!(
+                paths.iter().all(|p| !is_ignored_file(p)),
+                "temp file must be filtered out: {paths:?}"
+            );
+            let candidates: Vec<(String, PathBuf)> = paths
+                .iter()
+                .filter_map(|p| layout.key_for_path(p).map(|k| (k, p.clone())))
+                .collect();
+            let diff = scan_incremental_paths(&mut cache, &mut baseline, &candidates).unwrap();
+            assert_eq!(diff.modified, vec!["external/src/view.rs"]);
+        }
+        WatchEvent::FullRescan => {
+            let next = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+            assert_eq!(
+                next["external/src/view.rs"].as_ref(),
+                b"pub fn v() -> u32 { 42 }\n"
+            );
+        }
+        WatchEvent::Timeout => panic!("expected filesystem event after atomic save-via-rename"),
+    }
 }
 
 #[test]
@@ -399,7 +534,6 @@ fn file_watcher_coalesces_writes_without_120ms_poll_delay() {
     fs::write(&target_file, "pub fn view() -> u32 { 1 }\n").unwrap();
 
     let watcher = FileWatcher::from_roots(&[root.clone()], &[]);
-    // Drain any initial FSEvents startup burst on macOS before checking idle timeout.
     if watcher.is_event_driven() {
         let _ = watcher.wait_for_change(Duration::from_millis(20));
         assert_eq!(
@@ -412,7 +546,6 @@ fn file_watcher_coalesces_writes_without_120ms_poll_delay() {
     let handle = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(15));
         fs::write(&writer_path, "pub fn view() -> u32 { 2 }\n").unwrap();
-        // Rapid second write within the settle window should coalesce.
         fs::write(&writer_path, "pub fn view() -> u32 { 3 }\n").unwrap();
     });
 

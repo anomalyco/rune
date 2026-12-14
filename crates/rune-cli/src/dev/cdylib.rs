@@ -39,7 +39,7 @@ use crate::watch::{
 pub use linker::{
     DetectedFastLinker, FastLinkerProbe, TargetPlatform, detect_fast_linker,
     fast_linker_rustc_args, has_explicit_linker_in_cargo_config, has_explicit_linker_in_env,
-    host_target_platform, sysroot_rust_lld_dir,
+    host_target_platform, host_target_triple, select_linux_linker_flag, sysroot_rust_lld_dir,
 };
 pub use staging::{
     CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, CdylibControl, KEEP_GENERATIONS, cleanup_stale_generations,

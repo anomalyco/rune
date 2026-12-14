@@ -19,8 +19,8 @@ use super::{
     detect_cdylib_target, dylib_prefix_and_ext, fast_linker_rustc_args,
     has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
     has_explicit_linker_in_env, next_generation_in_dir, parse_shadow_generation,
-    scan_cdylib_changes, shadow_filename, stage_shadow_copy, stage_shadow_copy_and_notify,
-    sysroot_rust_lld_dir,
+    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, stage_shadow_copy,
+    stage_shadow_copy_and_notify, sysroot_rust_lld_dir,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -227,10 +227,8 @@ fn notify_callback_fires_after_atomic_rename_and_before_manifest_and_cleanup() {
     let mut callback_ran = false;
     let staged = stage_shadow_copy_and_notify(&built, &staging, 3, "dll", |dest| {
         callback_ran = true;
-        // gen-3.dll is already atomically renamed and readable by the host.
         assert_eq!(dest, staging.join("gen-3.dll"));
         assert_eq!(fs::read(dest).unwrap(), b"v3");
-        // current.json still points to gen-2 and gen-1 has not been pruned yet.
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
         assert_eq!(manifest["generation"], 2);
@@ -240,7 +238,6 @@ fn notify_callback_fires_after_atomic_rename_and_before_manifest_and_cleanup() {
 
     assert!(callback_ran);
     assert_eq!(staged, staging.join("gen-3.dll"));
-    // After returning, current.json is updated to gen-3 and stale gen-1 is pruned.
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
     assert_eq!(manifest["generation"], 3);
@@ -316,8 +313,7 @@ fn warm_cdylib_args_use_cargo_rustc_offline_leaf_cgu64_and_clear_rustc_wrapper()
 }
 
 #[test]
-fn fast_linker_flags_match_windows_linux_macos_and_respect_explicit_config() {
-    // Windows MSVC: rust-lld > lld-link > link.exe, always with /DEBUG:NONE.
+fn fast_linker_flags_match_windows_linux_macos_and_respect_target_scoped_config() {
     assert_eq!(
         fast_linker_rustc_args(
             TargetPlatform::WindowsMsvc,
@@ -350,7 +346,6 @@ fn fast_linker_flags_match_windows_linux_macos_and_respect_explicit_config() {
         vec!["-C", "link-arg=/DEBUG:NONE"]
     );
 
-    // Linux: wild > mold > ld.lld > default.
     assert_eq!(
         fast_linker_rustc_args(
             TargetPlatform::Linux,
@@ -391,13 +386,11 @@ fn fast_linker_flags_match_windows_linux_macos_and_respect_explicit_config() {
         fast_linker_rustc_args(TargetPlatform::Linux, FastLinkerProbe::default(), false).is_empty()
     );
 
-    // macOS: split-debuginfo=off skips dsymutil on ld_prime.
     assert_eq!(
         fast_linker_rustc_args(TargetPlatform::MacOs, FastLinkerProbe::default(), false),
         vec!["-C", "split-debuginfo=off"]
     );
 
-    // Explicit user linker disables auto-selection on every platform.
     for platform in [
         TargetPlatform::WindowsMsvc,
         TargetPlatform::Linux,
@@ -417,28 +410,76 @@ fn fast_linker_flags_match_windows_linux_macos_and_respect_explicit_config() {
         );
     }
 
+    // Target-scoped `.cargo/config.toml` detection: Windows linker does not disable Linux/macOS.
+    let win_only_cfg = "[target.x86_64-pc-windows-msvc]\nlinker = \"lld-link\"\n";
     assert!(has_explicit_linker_in_cargo_config(
-        "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n"
-    ));
-    assert!(has_explicit_linker_in_cargo_config(
-        "[target.'cfg(all())']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n"
+        win_only_cfg,
+        "x86_64-pc-windows-msvc"
     ));
     assert!(!has_explicit_linker_in_cargo_config(
-        "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n"
+        win_only_cfg,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        win_only_cfg,
+        "aarch64-apple-darwin"
     ));
 
-    assert!(has_explicit_linker_in_env(&[(
+    let linux_cfg_expr =
+        "[target.'cfg(target_os = \"linux\")']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n";
+    assert!(has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "aarch64-apple-darwin"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "x86_64-pc-windows-msvc"
+    ));
+
+    assert!(has_explicit_linker_in_cargo_config(
+        "[target.'cfg(all())']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]\n",
+        "aarch64-apple-darwin"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+        "x86_64-unknown-linux-gnu"
+    ));
+
+    // Env var detection respects active target triple and recognizes CARGO_BUILD_RUSTFLAGS.
+    let win_env = vec![(
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER".to_string(),
-        "lld-link".to_string()
-    )]));
-    assert!(has_explicit_linker_in_env(&[(
-        "RUSTFLAGS".to_string(),
-        "-C link-arg=--ld-path=wild".to_string()
-    )]));
-    assert!(!has_explicit_linker_in_env(&[(
-        "RUSTFLAGS".to_string(),
-        "-C debuginfo=0".to_string()
-    )]));
+        "lld-link".to_string(),
+    )];
+    assert!(has_explicit_linker_in_env(
+        &win_env,
+        "x86_64-pc-windows-msvc"
+    ));
+    assert!(!has_explicit_linker_in_env(
+        &win_env,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(has_explicit_linker_in_env(
+        &[(
+            "CARGO_BUILD_RUSTFLAGS".to_string(),
+            "-C link-arg=-fuse-ld=mold".to_string()
+        )],
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(has_explicit_linker_in_env(
+        &[(
+            "RUSTFLAGS".to_string(),
+            "-C link-arg=--ld-path=wild".to_string()
+        )],
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_env(
+        &[("RUSTFLAGS".to_string(), "-C debuginfo=0".to_string())],
+        "x86_64-unknown-linux-gnu"
+    ));
 
     let tmp = TempDir::new("sysroot-lld");
     let bin = tmp.path().join("lib/rustlib/x86_64-pc-windows-msvc/bin");
@@ -452,6 +493,41 @@ fn fast_linker_flags_match_windows_linux_macos_and_respect_explicit_config() {
         sysroot_rust_lld_dir(tmp.path(), "x86_64-pc-windows-msvc"),
         Some(bin)
     );
+}
+
+#[test]
+fn linux_linker_probe_verifies_cc_driver_flag_support() {
+    let tmp = TempDir::new("linux-cc-probe");
+    let bin = tmp.path().to_path_buf();
+    fs::write(bin.join("wild"), b"").unwrap();
+    fs::write(bin.join("mold"), b"").unwrap();
+    fs::write(bin.join("ld.lld"), b"").unwrap();
+    let dirs = vec![bin];
+
+    // Clang-like cc accepting --ld-path=wild picks wild.
+    let clang_probe = select_linux_linker_flag(&dirs, |f| f == "--ld-path=wild");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, clang_probe, false),
+        vec!["-C", "link-arg=--ld-path=wild"]
+    );
+
+    // GCC 12+ rejects Clang's --ld-path=wild and accepts -fuse-ld=mold -> picks mold.
+    let gcc12_probe = select_linux_linker_flag(&dirs, |f| f == "-fuse-ld=mold");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, gcc12_probe, false),
+        vec!["-C", "link-arg=-fuse-ld=mold"]
+    );
+
+    // Older GCC rejects both --ld-path=wild and -fuse-ld=mold, accepts -fuse-ld=lld -> picks lld.
+    let old_gcc_probe = select_linux_linker_flag(&dirs, |f| f == "-fuse-ld=lld");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, old_gcc_probe, false),
+        vec!["-C", "link-arg=-fuse-ld=lld"]
+    );
+
+    // Driver rejecting all candidate flags falls back cleanly to default linker.
+    let unsupported_probe = select_linux_linker_flag(&dirs, |_| false);
+    assert!(fast_linker_rustc_args(TargetPlatform::Linux, unsupported_probe, false).is_empty());
 }
 
 #[test]
@@ -481,14 +557,13 @@ fn cdylib_incremental_scan_handles_single_file_edit_and_full_rescan() {
     .unwrap();
     assert_eq!(diff.all_changed(), vec!["external/src/lib.rs"]);
 
-    // Full rescan path (`paths = None`) also picks up edits cleanly.
     fs::write(&lib_rs, "pub fn a() -> u32 { 333 }\n").unwrap();
     let full_diff = scan_cdylib_changes(&layout, &mut cache, &mut baseline, None).unwrap();
     assert_eq!(full_diff.all_changed(), vec!["external/src/lib.rs"]);
 }
 
 #[test]
-fn cdylib_control_broadcasts_reload_lines_and_cleans_owned_staging_dir() {
+fn cdylib_control_broadcasts_reload_lines_and_replays_latest_on_late_connect() {
     let control = CdylibControl::new(None).unwrap();
     let staging = control.staging_dir().to_path_buf();
     assert!(staging.is_dir());
@@ -507,18 +582,36 @@ fn cdylib_control_broadcasts_reload_lines_and_cleans_owned_staging_dir() {
     });
 
     for _ in 0..200 {
-        if !control.inner.clients.lock().unwrap().is_empty() {
+        if !control.inner.state.lock().unwrap().clients.is_empty() {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
 
-    let staged_path = staging.join("gen-3.dll");
-    let count = control.notify_reload(3, &staged_path);
+    let staged_v3 = staging.join("gen-3.dll");
+    let count = control.notify_reload(3, &staged_v3);
     assert_eq!(count, 1);
 
     let line = client.join().unwrap();
-    assert_eq!(line, format!("RELOAD 3 {}\n", staged_path.display()));
+    assert_eq!(line, format!("RELOAD 3 {}\n", staged_v3.display()));
+
+    // A host connecting AFTER notify_reload (e.g. racing with current.json write) immediately
+    // receives the latest published generation replayed on accept.
+    let late_stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    late_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut late_reader = BufReader::new(late_stream);
+    let mut replayed = String::new();
+    late_reader.read_line(&mut replayed).unwrap();
+    assert_eq!(replayed, format!("RELOAD 3 {}\n", staged_v3.display()));
+
+    // Subsequent broadcast also reaches the late-connected client.
+    let staged_v4 = staging.join("gen-4.dll");
+    assert_eq!(control.notify_reload(4, &staged_v4), 1);
+    let mut next_line = String::new();
+    late_reader.read_line(&mut next_line).unwrap();
+    assert_eq!(next_line, format!("RELOAD 4 {}\n", staged_v4.display()));
 
     drop(control);
     assert!(

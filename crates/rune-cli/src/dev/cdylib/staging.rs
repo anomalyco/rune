@@ -173,13 +173,28 @@ pub fn stage_shadow_copy(
     stage_shadow_copy_and_notify(built_lib, staging_dir, generation, ext, |_| {})
 }
 
+#[derive(Clone)]
+struct StagedReload {
+    generation: u64,
+    payload: String,
+}
+
+pub(super) struct ControlState {
+    pub(super) clients: Vec<(u64, TcpStream)>,
+    latest: Option<StagedReload>,
+}
+
 pub(super) struct ControlInner {
-    pub(super) clients: Mutex<Vec<(u64, TcpStream)>>,
+    pub(super) state: Mutex<ControlState>,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
 
 /// Manages a per-session `cdylib` staging directory and loopback notification server.
+///
+/// Tracks the latest published reload generation alongside the connected client list under one
+/// lock and replays it immediately on newly accepted TCP connections (outside the lock) so a host
+/// connecting after broadcast and before `current.json` publication never misses a reload.
 pub struct CdylibControl {
     staging_dir: PathBuf,
     owned_dir: Option<PathBuf>,
@@ -212,7 +227,10 @@ impl CdylibControl {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let control_addr = listener.local_addr()?;
         let inner = Arc::new(ControlInner {
-            clients: Mutex::new(Vec::new()),
+            state: Mutex::new(ControlState {
+                clients: Vec::new(),
+                latest: None,
+            }),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
@@ -229,19 +247,32 @@ impl CdylibControl {
                     };
                     stream.set_nodelay(true).ok();
                     let id = accept_inner.next_id.fetch_add(1, Ordering::Relaxed);
-                    let rejected = {
-                        let Ok(mut guard) = accept_inner.clients.lock() else {
+                    let (replay_payload, replay_stream, rejected) = {
+                        let Ok(mut guard) = accept_inner.state.lock() else {
                             continue;
                         };
                         if accept_inner.closed.load(Ordering::Acquire) {
-                            Some(stream)
+                            (None, None, Some(stream))
                         } else {
-                            guard.push((id, stream));
-                            None
+                            let replay = guard.latest.as_ref().map(|r| r.payload.clone());
+                            let clone_stream =
+                                replay.as_ref().and_then(|_| stream.try_clone().ok());
+                            guard.clients.push((id, stream));
+                            (replay, clone_stream, None)
                         }
                     };
                     if rejected.is_some() {
                         break;
+                    }
+                    if let (Some(payload), Some(mut stream)) = (replay_payload, replay_stream) {
+                        stream
+                            .set_write_timeout(Some(Duration::from_millis(250)))
+                            .ok();
+                        let ok =
+                            stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
+                        if !ok && let Ok(mut guard) = accept_inner.state.lock() {
+                            guard.clients.retain(|(cid, _)| *cid != id);
+                        }
                     }
                 }
             })
@@ -272,15 +303,27 @@ impl CdylibControl {
             .env("RUNE_HOT", "1");
     }
 
-    /// Snapshots connected client sockets out of the mutex before performing blocking TCP writes,
-    /// pushes `RELOAD <generation> <path>\n` to each client, and prunes disconnected clients.
+    /// Atomically records the latest published reload and snapshots connected client sockets out
+    /// of the mutex before performing blocking TCP writes, pushes `RELOAD <generation> <path>\n`
+    /// to each client, and prunes disconnected clients.
     pub fn notify_reload(&self, generation: u64, staged_path: &Path) -> usize {
         let payload = format!("RELOAD {generation} {}\n", staged_path.display());
         let snapshot: Vec<(u64, Option<TcpStream>)> = {
-            let Ok(guard) = self.inner.clients.lock() else {
+            let Ok(mut guard) = self.inner.state.lock() else {
                 return 0;
             };
+            if guard
+                .latest
+                .as_ref()
+                .is_none_or(|prev| generation >= prev.generation)
+            {
+                guard.latest = Some(StagedReload {
+                    generation,
+                    payload: payload.clone(),
+                });
+            }
             guard
+                .clients
                 .iter()
                 .map(|(id, stream)| (*id, stream.try_clone().ok()))
                 .collect()
@@ -305,9 +348,9 @@ impl CdylibControl {
         }
 
         if !dead_ids.is_empty()
-            && let Ok(mut guard) = self.inner.clients.lock()
+            && let Ok(mut guard) = self.inner.state.lock()
         {
-            guard.retain(|(id, _)| !dead_ids.contains(id));
+            guard.clients.retain(|(id, _)| !dead_ids.contains(id));
         }
         notified
     }
@@ -316,8 +359,8 @@ impl CdylibControl {
 impl Drop for CdylibControl {
     fn drop(&mut self) {
         self.inner.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.inner.clients.lock() {
-            guard.clear();
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.clients.clear();
         }
         TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();
         if let Some(dir) = self.owned_dir.take() {
