@@ -42,7 +42,7 @@ pub mod witness;
 pub use codec::{RECORDING_VERSION, check_json};
 pub use evidence::dump;
 #[cfg(feature = "png")]
-pub use evidence::sheet;
+pub use evidence::{SheetImage, sheet};
 pub use handovers::Handover;
 pub(crate) use recording::NodeMotionProbe;
 pub use recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};

@@ -435,25 +435,65 @@ fn backdrop_error(path: &Path, detail: &dyn std::fmt::Display) -> String {
 /// The backdrop scaled to cover `size` pixels, centred and cropped, as opaque sRGB RGBA.
 #[cfg(feature = "png")]
 pub(super) fn fit_backdrop(path: &Path, (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
-    let fail = |e: ::image::ImageError| backdrop_error(path, &e);
-    let (iw, ih) = ::image::image_dimensions(path).map_err(fail)?;
+    use std::io::Read as _;
+    const HEADER_PROBE_BYTES: usize = 256 * 1024;
+    if w == 0 || h == 0 {
+        return Err(backdrop_error(path, &"empty backdrop output size"));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| backdrop_error(path, &e))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(HEADER_PROBE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| backdrop_error(path, &e))?;
+    let probe_limits = crate::image::ImageLimits::new()
+        .with_max_source_side(u32::MAX)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    let info = match crate::image::probe_raster(&bytes, probe_limits) {
+        Ok(info) => info,
+        Err(_) if bytes.len() == HEADER_PROBE_BYTES => {
+            file.read_to_end(&mut bytes).map_err(|e| backdrop_error(path, &e))?;
+            crate::image::probe_raster(&bytes, probe_limits).map_err(|e| backdrop_error(path, &e))?
+        }
+        Err(e) => return Err(backdrop_error(path, &e)),
+    };
+    let [iw, ih] = info.encoded_size;
     if iw.max(ih) > MAX_BACKDROP {
         return Err(backdrop_error(path, &format_args!("{iw}x{ih} pixels; a backdrop is at most {MAX_BACKDROP} pixels a side")));
     }
-    let image = ::image::open(path).map_err(fail)?.into_rgba8();
-    let (iw, ih) = image.dimensions();
+    file.read_to_end(&mut bytes).map_err(|e| backdrop_error(path, &e))?;
+    let decoded = crate::image::png_rgba8(&bytes).map_err(|e| backdrop_error(path, &e))?;
+    let (iw, ih) = decoded.dimensions();
     // The centred part of the source with the output's aspect, then scaled to the output.
     let (cw, ch) = if u64::from(iw) * u64::from(h) > u64::from(ih) * u64::from(w) {
         (((f64::from(ih) * f64::from(w) / f64::from(h)).round() as u32).clamp(1, iw), ih)
     } else {
         (iw, ((f64::from(iw) * f64::from(h) / f64::from(w)).round() as u32).clamp(1, ih))
     };
-    let crop = ::image::imageops::crop_imm(&image, (iw - cw) / 2, (ih - ch) / 2, cw, ch);
-    let image = if (cw, ch) == (w, h) { crop.to_image() } else { ::image::imageops::resize(&*crop, w, h, ::image::imageops::FilterType::CatmullRom) };
+    let cropped = if (cw, ch) == (iw, ih) {
+        decoded.into_raw()
+    } else {
+        let raw = decoded.as_raw();
+        let x0 = ((iw - cw) / 2) as usize;
+        let y0 = ((ih - ch) / 2) as usize;
+        let src_stride = (iw as usize) * 4;
+        let row_bytes = (cw as usize) * 4;
+        let mut buf = Vec::with_capacity(row_bytes * (ch as usize));
+        for y in 0..ch as usize {
+            let start = (y0 + y) * src_stride + x0 * 4;
+            buf.extend_from_slice(&raw[start..start + row_bytes]);
+        }
+        buf
+    };
+    let resized = if (cw, ch) == (w, h) {
+        cropped
+    } else {
+        crate::platform::app_icon::resize::resize_icon_rgba(cw, ch, &cropped, w, h)
+    };
     let len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or_else(|| format!("{w}x{h} pixels is too large"))?;
     let mut out = Vec::with_capacity(len);
-    for p in image.pixels() {
-        let [r, g, b, a] = p.0;
+    for &[r, g, b, a] in resized.as_chunks::<4>().0 {
         if a == 255 {
             out.extend([r, g, b, 255]);
         } else if a == 0 {

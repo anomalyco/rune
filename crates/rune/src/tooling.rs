@@ -695,7 +695,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
         None => {
             #[cfg(feature = "png")]
             {
-                let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
+                let (w, h) = probe_image_dimensions(path)?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
             #[cfg(not(feature = "png"))]
@@ -706,6 +706,34 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
         }
     }}).transpose()?;
     crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size)
+}
+
+/// Reads bounded header bytes from `path` and probes its encoded `(width, height)` via
+/// `rune_image::probe_raster` without decoding pixel data.
+#[cfg(feature = "png")]
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> {
+    use std::io::Read as _;
+    const HEADER_PROBE_BYTES: usize = 256 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|e| path_error(path, &e))?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(HEADER_PROBE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| path_error(path, &e))?;
+    let limits = crate::image::ImageLimits::new()
+        .with_max_source_side(u32::MAX)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    let info = match crate::image::probe_raster(&buf, limits) {
+        Ok(info) => info,
+        Err(_) if buf.len() == HEADER_PROBE_BYTES => {
+            file.read_to_end(&mut buf).map_err(|e| path_error(path, &e))?;
+            crate::image::probe_raster(&buf, limits).map_err(|e| path_error(path, &e))?
+        }
+        Err(e) => return Err(path_error(path, &e)),
+    };
+    Ok((info.encoded_size[0], info.encoded_size[1]))
 }
 
 #[cfg(test)]
