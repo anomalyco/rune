@@ -78,6 +78,7 @@ pub(in crate::runtime) struct CompanionStore {
     commits_at_last_trim: std::cell::Cell<u64>,
     gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
     prewarm_shaders: RefCell<Vec<crate::ShaderSpec>>,
+    callback_scratch: RefCell<Vec<(std::rc::Rc<dyn std::any::Any>, SlotCallback)>>,
 }
 
 impl CompanionStore {
@@ -93,6 +94,7 @@ impl CompanionStore {
             commits_at_last_trim: std::cell::Cell::new(0),
             gpu_resource_reads: RefCell::new(Vec::new()),
             prewarm_shaders: RefCell::new(Vec::new()),
+            callback_scratch: RefCell::new(Vec::new()),
         }
     }
 
@@ -201,19 +203,23 @@ impl CompanionStore {
         runtime_commit_gen: u64,
         pick: fn(&CompanionSlot) -> Option<&SlotCallback>,
     ) {
-        let callbacks: Vec<(std::rc::Rc<dyn std::any::Any>, SlotCallback)> = {
+        let mut callbacks = std::mem::take(&mut *self.callback_scratch.borrow_mut());
+        callbacks.clear();
+        {
             let inner = self.inner.borrow();
             inner.commit_gen.set(runtime_commit_gen);
-            inner
-                .slots
-                .values()
-                .filter_map(|s| {
-                    pick(s).map(|cb| (std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)))
-                })
-                .collect()
-        };
-        for (value, cb) in callbacks {
+            for s in inner.slots.values() {
+                if let Some(cb) = pick(s) {
+                    callbacks.push((std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)));
+                }
+            }
+        }
+        for (value, cb) in callbacks.drain(..) {
             cb(value.as_ref(), runtime_commit_gen);
+        }
+        let mut scratch = self.callback_scratch.borrow_mut();
+        if callbacks.capacity() > scratch.capacity() {
+            *scratch = callbacks;
         }
     }
 

@@ -23,7 +23,7 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
+    for _ in 0..24 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
 fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, x: f32, y: f32, delta: f32) {
@@ -830,8 +830,8 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         r.set_system_reduced_motion(false);
         r.set_wheel_glide(false);
         settle(r);
-        // Jump past 8,192 pt at 1.25x so `deep_scroll_y` engages `has_scroll_err && recompute_drawn_y`.
-        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.0));
+        // Jump to 10,000.2 pt (12,500.25 px at 1.25x) so non-zero `scroll_dy_err` engages `has_scroll_err && recompute_drawn_y`.
+        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 10_000.2));
         settle(r);
     }
     copy.paint.keep.force_copy = true;

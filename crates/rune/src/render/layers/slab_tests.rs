@@ -343,8 +343,10 @@ fn parked_cached_target_survives_slab_growth_and_reuses_cleanly() {
     // Frame 2: hide cached layer (parks into `layers.retained`) and allocate 18 burst targets so
     // the slab grows to 32 while the cached target is parked; parked targets must rebind to the
     // new slab generation immediately so the old buffer is released.
-    rt.state = State { show_cached: false, burst: 18 };
-    rt.invalidate();
+    rt.update(|s, tx| {
+        *s = State { show_cached: false, burst: 18 };
+        tx.instant();
+    });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(device, queue, &out, &mut rt);
     assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
@@ -358,8 +360,10 @@ fn parked_cached_target_survives_slab_growth_and_reuses_cleanly() {
 
     // Frame 3: bring cached layer back (reclaimed from `retained` as `Disposition::Cached`) and
     // verify its pixels composite cleanly from the grown quad slab.
-    rt.state = State { show_cached: true, burst: 0 };
-    rt.invalidate();
+    rt.update(|s, tx| {
+        *s = State { show_cached: true, burst: 0 };
+        tx.instant();
+    });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(device, queue, &out, &mut rt);
     let px = out.read(device);
@@ -663,7 +667,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
     let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer2.layers.spare_policy = SparePolicy::STANDARD;
     let medium: Vec<Instance> = (0..4)
-        .flat_map(|i| isolated_group([(i as f32) * 512.0, 0.0, 512.0, 256.0], [0.2, 0.6, 0.4, 1.0]))
+        .flat_map(|i| isolated_group([(i as f32) * 512.0, 0.0, 510.0, 254.0], [0.2, 0.6, 0.4, 1.0]))
         .collect();
     renderer2.prepare(device, queue, &mut atlas, &medium, (2048, 512));
     renderer2.prepare(device, queue, &mut atlas, &[], (2048, 512));
@@ -824,15 +828,15 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
     };
     // Parent P uses a 192x64 bucket (> 2x a 64x64 bucket) so 12x12 layers can never claim P's spare.
     let make_parent_and_cached_child = || -> Vec<Instance> {
-        let mut child_open = Instance::begin_layer([112.0, 16.0, 64.0, 32.0], NO_CLIP, LayerSpec::default());
+        let mut child_open = Instance::begin_layer([112.0, 16.0, 64.0, 30.0], NO_CLIP, LayerSpec::default());
         child_open.params[3] = 1.0;
         child_open.radii = crate::render::pack_u64_f32(777);
         child_open.uv = crate::render::pack_u64_f32(1);
         vec![
-            Instance::begin_layer([16.0, 16.0, 192.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
-            solid([16.0, 16.0, 192.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+            Instance::begin_layer([16.0, 16.0, 190.0, 30.0], NO_CLIP, LayerSpec { opacity: 0.99, ..Default::default() }),
+            solid([16.0, 16.0, 190.0, 30.0], [1.0, 0.0, 0.0, 1.0]),
             child_open,
-            solid([112.0, 16.0, 64.0, 32.0], [0.0, 0.0, 1.0, 1.0]),
+            solid([112.0, 16.0, 64.0, 30.0], [0.0, 0.0, 1.0, 1.0]),
             Instance::end_layer(),
             Instance::end_layer(),
         ]

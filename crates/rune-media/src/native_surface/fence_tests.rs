@@ -431,16 +431,23 @@ mod linux_fence_tests {
 mod macos_fence_tests {
     #![allow(unsafe_code)]
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use super::super::macos::PixelBuffer;
     use super::super::*;
     use objc2::rc::Retained;
     use objc2_foundation::NSObject;
+    #[cfg(feature = "wgpu-metal-fallback")]
     use objc2_metal::{MTLDevice, MTLSharedEvent};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::sync::mpsc;
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::time::Duration;
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     fn solid_bgra(bgra: [u8; 4]) -> PixelBuffer {
         PixelBuffer::from_bytes(&ByteFrame {
             width: 8,
@@ -463,6 +470,7 @@ mod macos_fence_tests {
         assert!(err.contains("MTLSharedEvent"), "unexpected error: {err}");
     }
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     #[test]
     fn macos_metal_shared_event_defer_and_gpu_wait() {
         let Some(gpu) = Gpu::headless_wgpu() else { return };

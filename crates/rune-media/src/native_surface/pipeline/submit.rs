@@ -211,7 +211,7 @@ impl SurfaceRenderer {
                 // submits it after one that is.
                 resolves.park((queue, timestamps.finish()));
                 resolves.submit();
-                completion.wake();
+                completion.wake_for_callback();
             });
         } else {
             encoder.on_submitted_work_done(move || {

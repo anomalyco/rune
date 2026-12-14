@@ -340,17 +340,23 @@ impl Renderer {
 
     /// Deterministic clock-injected variant of [`Self::set_window_focused`].
     pub fn set_window_focused_at(&mut self, focused: bool, now: rune_core::time::Instant) -> bool {
-        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        let policy = d.policy;
-        let (_, retired) = d
-            .retained
-            .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
-        let dropped = retired.is_some();
-        if dropped {
-            d.copy_ring.reset();
-            d.sync_gauge();
+        let dropped = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            let policy = d.policy;
+            let (_, retired) = d
+                .retained
+                .step_with_clock(RetainedEvent::WindowFocus { focused }, policy, || now);
+            let dropped = retired.is_some();
+            if dropped {
+                d.copy_ring.reset();
+                d.sync_gauge();
+            }
+            drop(retired);
+            dropped
+        };
+        if !focused && !dropped {
+            let _ = self.mark_damage_retained_volatile();
         }
-        drop(retired);
         dropped
     }
 
@@ -409,21 +415,88 @@ impl Renderer {
     }
 
     /// Releases retained partial damage and all spare layer targets once the window has been
-    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) or active damage expires.
+    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
     pub fn trim_unfocused_resources(&mut self, now: rune_core::time::Instant) -> bool {
-        let sustained = self.is_damage_sustained_unfocused_at(now);
+        if !self.is_damage_sustained_unfocused_at(now) {
+            return false;
+        }
         let dropped_damage = self.trim_damage_active_at(now);
         let had_spares = !self.layers.spare.is_empty();
-        if sustained || dropped_damage {
-            self.layers.trim_spare(0);
-            self.trim_layer_slabs();
-            self.sync_layers_and_staging_gauges();
+        self.layers.trim_spare(0);
+        self.trim_layer_slabs();
+        self.sync_layers_and_staging_gauges();
+        dropped_damage || had_spares
+    }
+
+    /// Marks any allocated retained partial-damage texture `Volatile` on Apple Metal backends
+    /// **only** after a non-blocking zero-timeout device poll confirms the GPU queue is completely
+    /// idle (zero in-flight command buffers referencing the texture). Returns `true` if marked.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn mark_damage_retained_volatile(&mut self) -> bool {
+        if self
+            .damage
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained
+            .as_allocated()
+            .is_none()
+        {
+            return false;
         }
-        dropped_damage || (sustained && had_spares)
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_idle = self.live_device_for_trim().is_some_and(|device| {
+            matches!(
+                rune_gpu::health::poll(
+                    &device,
+                    wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::ZERO),
+                    },
+                ),
+                Ok(wgpu::PollStatus::QueueEmpty)
+            )
+        });
+        #[cfg(target_arch = "wasm32")]
+        let gpu_idle = false;
+        self.mark_damage_retained_volatile_if_confirmed_idle(gpu_idle)
+    }
+
+    /// Marks any allocated retained partial-damage texture `Volatile` when the caller has already
+    /// confirmed via a zero-timeout device poll that the GPU queue is completely idle.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn mark_damage_retained_volatile_if_confirmed_idle(&mut self, gpu_idle: bool) -> bool {
+        if !gpu_idle {
+            return false;
+        }
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = d.retained.as_allocated() {
+            super::retained::purge::mark_volatile(r);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-promotes any allocated retained partial-damage texture back to `NonVolatile` via
+    /// `promote`; if the OS reclaimed its pages (`PurgeableState::Empty`), drops it and resets
+    /// retained damage to `Cold` (returning `true` when invalidated so callers never draw garbage).
+    pub fn promote_damage_retained_with(
+        &mut self,
+        promote: impl FnMut(&wgpu::Texture) -> Option<rune_gpu::PurgeableState>,
+    ) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let retired = d.retained.promote_or_invalidate_with(promote);
+        let invalidated = retired.is_some();
+        if invalidated {
+            d.copy_ring.reset();
+            d.sync_gauge();
+        }
+        drop(retired);
+        invalidated
     }
 
     /// Releases stale damage and resets the copy ring after `16` non-partial draws,
-    /// `4 s` behind or current without a partial draw, or `2 s` of window unfocus.
+    /// `2 s` behind or current without a partial draw, or `2 s` of window unfocus.
     /// Blit/clear pipelines stay warm.
     pub fn trim_damage_active(&mut self) -> bool {
         self.trim_damage_active_at(rune_core::time::now())

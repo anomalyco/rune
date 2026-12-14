@@ -68,7 +68,7 @@ impl AvifOrientation {
     /// Applies this `D4` transform directly to a straight-alpha RGBA8 buffer in pure Rust,
     /// without depending on the optional `image` crate.
     #[cfg_attr(
-        not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))),
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
         allow(dead_code)
     )]
     pub(crate) fn apply_rgba(
@@ -108,21 +108,12 @@ impl AvifOrientation {
         Ok((dw, dh, out))
     }
 
-    /// Converts this `D4` transform into [`image::metadata::Orientation`], matching
-    /// `DynamicImage::apply_orientation` (`Rotate90FlipH` = rotate 90° CW then flip horizontally;
+    /// Converts this `D4` transform into [`crate::decode::orient::Orientation`]
+    /// (`Rotate90FlipH` = rotate 90° CW then flip horizontally;
     /// `Rotate270FlipH` = rotate 270° CW then flip horizontally).
-    #[cfg(all(
-        test,
-        any(
-            feature = "png",
-            all(
-                not(all(target_arch = "wasm32", target_os = "unknown")),
-                any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
-            )
-        )
-    ))]
-    pub(super) const fn to_image_orientation(self) -> crate::image_crate::metadata::Orientation {
-        use crate::image_crate::metadata::Orientation;
+    #[cfg(test)]
+    pub(super) const fn to_image_orientation(self) -> crate::decode::orient::Orientation {
+        use crate::decode::orient::Orientation;
         match (self.cw_turns & 0x03, self.flip_h) {
             (0, false) => Orientation::NoTransforms,
             (1, false) => Orientation::Rotate90,

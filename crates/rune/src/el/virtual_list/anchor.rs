@@ -225,7 +225,7 @@ impl VirtualList {
         {
             return None;
         }
-        let top = f64::from(self.top);
+        let top = self.top;
         let list_offset = (scroll_offset - top).max(0.0);
         let limit = scroll_offset + f64::from(self.viewport) - top;
         if !limit.is_finite() || limit <= list_offset {

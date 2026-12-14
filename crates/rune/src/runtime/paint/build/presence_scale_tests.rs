@@ -231,6 +231,8 @@ fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
     assert!(approx(blur_layers[1].fill[3], 0.5, 1e-4), "inner opacity layer applies alpha once to children");
 
     // 3. Backdrop effect with `effect_applies_opacity(true)`: same no-double-alpha invariant.
+    //    Include an overlapping box fill (matching `rt_blur` above) so `end_layer` keeps the
+    //    inner opacity-only layer instead of folding a lone child primitive inline.
     let mut rt_fx = Runtime::new(
         (),
         |(), _: &mut Cx<()>| {
@@ -238,6 +240,7 @@ fn turned_opacity_does_not_fold_across_rounded_clip_or_backdrop_effects() {
                 el().key("fx")
                     .absolute(40.0, 40.0)
                     .size(80.0, 60.0)
+                    .fill(RED)
                     .effect_backdrop(true)
                     .effect_applies_opacity(true)
                     .rotate(0.35)

@@ -89,7 +89,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 
@@ -362,8 +362,10 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 ## Agent tooling
 
 Debug builds always include headless CLI flags; release builds opt in with
-`features = ["tooling"]`. Headless runs use the real renderer and layout engine on a deterministic
-virtual clock with no display server:
+`features = ["tooling"]`. The `--keys` and `--pointer` screencast overlays require
+`features = ["keys-overlay"]` (for example `--features keys-overlay`) in both debug and release
+builds. Headless runs use the real renderer and layout engine on a deterministic virtual clock
+with no display server:
 
 ```sh
 S=target/debug/settings

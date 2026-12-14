@@ -59,12 +59,12 @@ use self::linux as backend;
 mod macos;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 pub(crate) mod nv12;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 mod pcm;
-#[cfg(any(target_os = "windows", test))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
 mod playout;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod phases;
@@ -77,9 +77,21 @@ mod thumbnails;
 mod turn;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod virtual_plan;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 mod unsupported;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 use unsupported as backend;
 mod waker;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
@@ -87,10 +99,48 @@ mod waker;
 mod web;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::web as backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 use self::windows as backend;
+#[cfg(all(target_os = "windows", not(feature = "windows-media")))]
+mod windows {
+    use super::Shared;
+    use crate::native_surface::NativeSurface;
+    use std::sync::Arc;
+
+    /// Stub handle exposed on Windows when `windows-media` is disabled so `rune`'s Win32 video
+    /// layer bridge compiles without Media Foundation or WASAPI bindings.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LayerSurface {
+        /// Unique among the process's layers, never 0.
+        pub id: u64,
+        pub handle: usize,
+    }
+
+    /// Stub layer status returned on Windows when `windows-media` is disabled.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct LayerStatus {
+        pub surface: Option<LayerSurface>,
+        pub showing: bool,
+        pub running: bool,
+        pub refused: bool,
+    }
+
+    pub(crate) fn release_removed_device() {}
+
+    pub(crate) fn layer(_: &Arc<Shared>, _: Option<(u32, u32)>) -> LayerStatus {
+        LayerStatus { refused: true, ..LayerStatus::default() }
+    }
+
+    pub(crate) fn layer_showing(_: &Arc<Shared>, _: (u32, u32)) -> bool {
+        false
+    }
+
+    pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
+}
 
 pub(crate) use control::Control;
 pub use control::fold;
@@ -157,7 +207,7 @@ pub(crate) struct VirtualFrameRequest {
 #[cfg_attr(
     not(any(
         all(target_os = "macos", feature = "macos-media"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "windows-media"),
         target_os = "linux",
         target_os = "android"
     )),
@@ -227,11 +277,11 @@ static BACKEND: Backend = Backend {
     pull: backend::pull,
     due: backend::due,
     #[cfg(target_os = "windows")]
-    layer: backend::layer,
+    layer: windows::layer,
     #[cfg(target_os = "windows")]
-    layer_showing: backend::layer_showing,
+    layer_showing: windows::layer_showing,
     #[cfg(target_os = "windows")]
-    unlayer: backend::unlayer,
+    unlayer: windows::unlayer,
 };
 
 /// Windows: shows shared's video in a compositor layer, or (None) asks for none.
@@ -263,6 +313,11 @@ pub fn enable_playback() {
 
 pub(crate) fn playback_enabled() -> bool {
     PLAYBACK.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
+    linux::note_surface_submitted(shared, frame_id);
 }
 
 /// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
@@ -323,12 +378,12 @@ mod mac_pip_state;
 #[allow(dead_code)]
 mod mac_playback;
 #[cfg(test)]
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "windows", feature = "windows-media")))]
 #[path = "windows/machine.rs"]
 #[allow(dead_code)]
 mod win_machine;
 #[cfg(test)]
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(all(target_os = "windows", feature = "windows-media")))]
 #[path = "windows/audio/endpoint.rs"]
 #[allow(dead_code)]
 mod win_audio_endpoint;

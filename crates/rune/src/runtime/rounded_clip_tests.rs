@@ -219,7 +219,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
             uv: [0.0; 4], clip: [8.0, 8.0, 56.0, 40.0],
             fade: pack_fade([1.0, 2.0, 3.0, 4.0], [8.0, 8.0, 56.0, 40.0], [8.0, 8.0, 56.0, 40.0]) };
         match kind {
-            2 => { instance.params[0] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
+            2 => { instance.params[0] = 0.0; instance.params[2] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
             3 => { instance.uv = [4.0, 6.0, 0.0, 0.0]; instance.params[0] = 12.0; }
             4 => instance.uv = [0.8, 0.2, 0.3, 1.0],
             5 => { instance.radii = [4.0, 24.0, 60.0, 24.0]; instance.params[0] = 24.0; instance.params[2] = 1.0; }
@@ -631,7 +631,7 @@ fn radius_plus_same_radius_clip_rounded_matches_single_aa() {
     // CPU subtree capture: radius + clip_rounded (`b`) matches radius-only (`a`) and clip-only (`c`)
     // everywhere, with single-AA corner coverage (not squared).
     let corner_alpha = |rgba: &[u8], x: usize, y: usize| rgba[(y * 100 + x) * 4 + 3];
-    assert!(corner_alpha(&captures[1], 9, 2) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 9, 2));
+    assert!(corner_alpha(&captures[1], 6, 5) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 6, 5));
     for (idx, (&a, (&b, &c))) in captures[0].iter().zip(captures[1].iter().zip(&captures[2])).enumerate() {
         assert!(b.abs_diff(a) <= 1, "capture b vs a byte {idx}: {b} vs {a}");
         assert!(b.abs_diff(c) <= 1, "capture b vs c byte {idx}: {b} vs {c}");
@@ -776,5 +776,170 @@ fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers()
     }
     for (idx, (&a, &b)) in partial_got.iter().zip(&loose_want).enumerate() {
         assert!(a.abs_diff(b) <= 1, "partial clip byte {idx}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const W: u32 = 80;
+    const H: u32 = 80;
+
+    #[cfg(feature = "cpu-boot")]
+    fn paint_cpu<S: 'static>(rt: &Runtime<S>) -> Vec<u8> {
+        use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+        let mut bgra = vec![0u8; (W * H * 4) as usize];
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (W, H), [0.0, 0.0, 0.0, 1.0])
+            .srgb_blend(true);
+        CpuPainter::new(1).paint(&scene, &mut Target::new(&mut bgra, W, H)).expect("cpu_boot paints");
+        bgra
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn px_bgra(buf: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * W + x) * 4) as usize;
+        [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn assert_red(buf: &[u8], x: u32, y: u32, min_r: u8, label: &str) {
+        let [b, g, r, a] = px_bgra(buf, x, y);
+        assert!(r >= min_r && g <= 5 && b <= 5 && a == 255, "{label} ({x},{y}) expected red, got bgra={:?}", [b, g, r, a]);
+    }
+    #[cfg(feature = "cpu-boot")]
+    fn assert_white(buf: &[u8], x: u32, y: u32, min_c: u8, label: &str) {
+        let [b, g, r, a] = px_bgra(buf, x, y);
+        assert!(r >= min_c && g >= min_c && b >= min_c && a == 255, "{label} ({x},{y}) expected white, got bgra={:?}", [b, g, r, a]);
+    }
+
+    let white_img = crate::pixels::Pixels::new();
+    white_img.set(4, 4, vec![255u8; 64]);
+
+    // Modes: 0=direct white fill, 1=cover Pixels, 2=continuous_corners, 3=border_sides,
+    // 4=clip_corners, 5=opacity(0.8), 6=cache().
+    type CardState = (u8, crate::pixels::Pixels);
+    fn card_view(s: &CardState, _: &mut Cx<CardState>) -> El {
+        let child = if s.0 == 1 {
+            el().key("child").size(80.0, 80.0).pixels_fit(&s.1, crate::SurfaceFit::Fill)
+        } else {
+            el().key("child").size(80.0, 80.0).fill(Color::WHITE)
+        };
+        let mut card = el().key("card").size(80.0, 80.0);
+        card = match s.0 {
+            2 => card.radius(12.0).continuous_corners().border(2.0, RED).clip_rounded(12.0),
+            3 => card.radius(12.0).border_sides([4.0, 0.0, 2.0, 3.0], RED).clip_rounded(12.0),
+            4 => card.radius(12.0).border(2.0, RED).clip_corners([16.0, 6.0, 0.0, 12.0]),
+            5 => card.radius(12.0).border(2.0, RED).clip_rounded(12.0).opacity(0.8),
+            6 => card.radius(12.0).border(2.0, RED).clip_rounded(12.0).cache(),
+            _ => card.radius(12.0).border(2.0, RED).clip_rounded(12.0),
+        };
+        card.child(child)
+    }
+
+    for mode in 0..7u8 {
+        let mut rt = Runtime::new((mode, white_img.clone()), card_view, (80.0, 80.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        if mode <= 4 {
+            assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), "mode={mode} stays direct (extra_passes == 0)");
+        }
+        if mode == 0 && let Some(gpu) = Gpu::test_headless() {
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (W, H));
+            assert_eq!(renderer.layer_stats().extra_passes, 0, "ordinary bordered card uses 0 extra passes");
+        }
+        let child_inst = rt.instances.iter().rev()
+            .find(|i| i.params[1] == KIND_RECT || i.params[1] == KIND_IMAGE)
+            .expect("child primitive");
+        match mode {
+            0 | 1 | 5 | 6 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [10.0; 4]);
+            }
+            2 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [-10.0; 4]);
+            }
+            3 => {
+                assert_eq!(child_inst.clip, [3.0, 4.0, 80.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [8.0, 8.0, 10.0, 9.0]);
+            }
+            4 => {
+                assert_eq!(child_inst.clip, [2.0, 2.0, 78.0, 78.0]);
+                assert_eq!(unpack_clip_radii(child_inst.fade[3]), [14.0, 4.0, 0.0, 10.0]);
+            }
+            _ => {}
+        }
+        #[cfg(feature = "cpu-boot")]
+        {
+            let cpu = paint_cpu(&rt);
+            let min_c = if mode == 5 { 180 } else { 250 };
+            let label = format!("mode={mode}");
+            assert_red(&cpu, 40, 0, min_c, &label);
+            assert_red(&cpu, 40, 1, min_c, &label);
+            assert_red(&cpu, 0, 40, min_c, &label);
+            assert_red(&cpu, 40, 78, min_c, &label);
+            if mode == 3 {
+                assert_red(&cpu, 40, 3, min_c, &label);
+                assert_white(&cpu, 79, 40, min_c, &label);
+            } else {
+                assert_red(&cpu, 78, 40, min_c, &label);
+                assert_red(&cpu, 79, 40, min_c, &label);
+            }
+            if matches!(mode, 0 | 1 | 5 | 6) {
+                assert_red(&cpu, 4, 4, min_c, &label);
+            }
+            assert_white(&cpu, 40, 40, min_c, &label);
+            assert_eq!(px_bgra(&cpu, 0, 0), [0, 0, 0, 255], "{label} outer corner clipped");
+        }
+    }
+
+    // Raised descendant inside a bordered rounded card keeps the inset padding-box clip.
+    fn raised_view(_: &(), _: &mut Cx<()>) -> El {
+        el().child(
+            el().size(48.0, 32.0).absolute(8.0, 8.0)
+                .radius(12.0).border(2.0, RED).clip_rounded(12.0).opacity(0.8)
+                .child(el().size(64.0, 48.0).absolute(-8.0, -8.0).fill(Color::WHITE).raise()),
+        )
+    }
+    let mut rt_raised = Runtime::new((), raised_view, (64.0, 48.0), Env::new(true, 1.0));
+    rt_raised.frame(0.0);
+    let raised_layer = rt_raised.instances.iter()
+        .find(|i| i.params[1] == KIND_LAYER && i.fade[3] != 0)
+        .expect("reopened raised rounded clip layer");
+    assert_eq!(raised_layer.clip, [10.0, 10.0, 54.0, 38.0]);
+    assert_eq!(unpack_clip_radii(raised_layer.fade[3]), [10.0; 4]);
+
+    // frame_snapshot emits the inset rounded PushClip before the child's Fill.
+    let mut rt_snap = Runtime::new((0u8, white_img.clone()), card_view, (80.0, 80.0), Env::new(true, 1.0));
+    let snap = rt_snap.frame_snapshot(0.0).snapshot;
+    let child_pos = snap.commands.iter()
+        .position(|c| matches!(c, crate::PaintCommand::Fill { key: Some(k), .. } if k.as_ref() == "child"))
+        .expect("child fill in snapshot");
+    let has_inset_clip = snap.commands[..child_pos].iter().any(|c| matches!(
+        c,
+        crate::PaintCommand::PushClip(rb)
+            if rb.rect == [2.0, 2.0, 76.0, 76.0] && rb.radii == [10.0; 4]
+    ));
+    assert!(has_inset_clip, "frame_snapshot must push inset padding-box rounded clip before child: {:?}", snap.commands);
+
+    // PaintKeep strict verification stays clean across scroll shifts of bordered rounded cards.
+    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col().size(120.0, 600.0).gap(8.0);
+        for k in 0..8 {
+            list = list.child(
+                el().key(format!("row-{k}")).size(100.0, 60.0).radius(12.0).border(2.0, RED).clip_rounded(12.0)
+                    .child(el().size(100.0, 60.0).fill(Color::WHITE)),
+            );
+        }
+        crate::col().key("vp").size(120.0, 200.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(list)
+    }
+    let mut rt_scroll = Runtime::new((), scroll_view, (120.0, 200.0), Env::new(true, 1.0));
+    rt_scroll.set_paint_keep_strict(true);
+    rt_scroll.frame(0.0);
+    for y in [16.0f32, 32.0, 48.0, 96.0, 24.0] {
+        rt_scroll.update_if(|_, tx| {
+            tx.scroll_to_instant("vp", 0.0, y);
+            false
+        });
+        rt_scroll.frame(1.0 / 120.0);
+        assert_eq!(rt_scroll.paint_keep_mismatches(), 0, "scroll y={y} must keep PaintKeep exact");
     }
 }

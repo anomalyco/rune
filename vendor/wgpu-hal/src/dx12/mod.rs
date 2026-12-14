@@ -1148,7 +1148,11 @@ pub struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.rtv_pool.lock().free_handle(self.null_rtv_handle);
+        let retired = {
+            let mut pool = self.rtv_pool.lock();
+            pool.free_handle(self.null_rtv_handle)
+        };
+        drop(retired);
         if self
             .shared
             .private_caps

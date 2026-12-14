@@ -1,15 +1,19 @@
-//! Per-load image decode budgets and retention policies for [`crate::ImageCache::load_with_limits`],
+//! Per-load and cache-default image decode budgets and retention policies for
+//! [`crate::ImageCache::with_default_limits`], [`crate::ImageCache::load_with_limits`],
 //! [`crate::ImageCache::load_keyed_with_limits`],
 //! [`crate::ImageCache::load_scaled_with_limits`],
-//! [`crate::ImageCache::file_with_limits`], and
-//! [`crate::ImageCache::file_scaled_with_limits`].
+//! [`crate::ImageCache::load_resized_with_limits`],
+//! [`crate::ImageCache::file_with_limits`], [`crate::ImageCache::file_scaled_with_limits`], and
+//! [`crate::ImageCache::file_resized_with_limits`].
 use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
-/// Per-load decode limits and CPU retention policy for [`crate::ImageCache::load_with_limits`],
+/// Per-load (or cache-wide via [`crate::ImageCache::with_default_limits`]) decode limits and CPU
+/// retention policy for [`crate::ImageCache::load_with_limits`],
 /// [`crate::ImageCache::load_keyed_with_limits`],
 /// [`crate::ImageCache::load_scaled_with_limits`],
-/// [`crate::ImageCache::file_with_limits`], and
-/// [`crate::ImageCache::file_scaled_with_limits`].
+/// [`crate::ImageCache::load_resized_with_limits`],
+/// [`crate::ImageCache::file_with_limits`], [`crate::ImageCache::file_scaled_with_limits`], and
+/// [`crate::ImageCache::file_resized_with_limits`].
 ///
 /// Defaults to Rune's global raster ceiling (8192 px per side, 8192 × 8192 total pixels, and
 /// 256 MiB decoded RGBA8 buffer). Callers that only render smaller preview surfaces can tighten
@@ -118,13 +122,12 @@ impl ImageLimits {
     }
 
     /// Opts in to a higher intermediate source buffer allocation cap (`max_source_alloc` bytes)
-    /// during scaled loads for formats that cannot stream rows or DCT-scale during decode (such as
-    /// interlaced PNG, WebP, BMP, AVIF, or 1:1 JPEG).
+    /// during scaled loads for formats that cannot stream rows during decode (such as interlaced
+    /// PNG, JPEG, WebP, BMP, or AVIF).
     ///
-    /// Non-interlaced PNGs stream row-by-row into the linear-light resampler and baseline JPEGs
-    /// use DCT scaling (1/2, 1/4, 1/8) when downscaling, so they typically stay within the default
-    /// 256 MiB allocation cap without raising this limit. Decoded outputs remain capped by
-    /// [`Self::max_alloc`].
+    /// Non-interlaced PNGs stream row-by-row into the linear-light resampler and JPEGs decode into
+    /// a 3-byte RGB8 intermediate before downsampling directly to RGBA8 (skipping a 4-byte full-
+    /// size RGBA8 buffer). Decoded outputs remain capped by [`Self::max_alloc`].
     pub const fn with_max_source_alloc(mut self, max_source_alloc: u64) -> Self {
         self.max_source_alloc = Some(max_source_alloc);
         self
@@ -303,7 +306,7 @@ impl ImageLimits {
     ///
     /// Returns `None` when the effective pixel budget is zero, because `0` disables the limit in
     /// `rav1d`; callers must reject the decode before opening `rav1d`.
-    #[cfg_attr(not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
     pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
         if px == 0 {
@@ -402,7 +405,7 @@ impl ImageLimits {
     /// Promotes source side and pixel limits for web header preflight on scaled loads, where the
     /// browser resizes during `createImageBitmap` without returning a full-size RGBA buffer to
     /// WASM. Output dimensions are still validated against `self.fits(nw, nh, 4)`.
-    #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
     pub(crate) const fn for_web_scaled_preflight(self) -> Self {
         Self {
             max_side: self.max_source_side(),

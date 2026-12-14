@@ -1,0 +1,1 @@
+- Skip unchanged WebGPU frame acquisitions and submissions while deferred offscreen text shaping finishes on web (#7194).

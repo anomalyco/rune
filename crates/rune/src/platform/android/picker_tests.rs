@@ -306,6 +306,17 @@ fn path_dialogs_and_open_folder_are_refused_with_errors() {
     rt.frame(1.0 / 60.0);
     let err = rt.state.paths.pop().unwrap().unwrap_err();
     assert!(err.contains("folder"), "expected folder error, got: {err}");
+
+    // open_folders
+    rt.update(|_, tx| {
+        tx.open_folders(FileDialogOptions::default(), |s: &mut AppState, res, _| {
+            s.many_paths.push(res.map_err(|e| e.0));
+        });
+    });
+    assert_eq!(take_pick(rt.core_mut()), PickStep::Refused);
+    rt.frame(1.0 / 60.0);
+    let err = rt.state.many_paths.pop().unwrap().unwrap_err();
+    assert!(err.contains("folder"), "expected folder error, got: {err}");
 }
 
 #[test]

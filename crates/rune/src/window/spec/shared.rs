@@ -262,8 +262,17 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
-        /// Handles IME events for a custom editor in this window.
-        on_ime(f: fn(&mut S, &Ime, &mut Tx) -> bool) => on_ime;
+    }
+
+    /// Handles IME events for a custom editor in this window.
+    #[inline]
+    pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
+        crate::runtime::hooks::register_edit();
+        self.on_ime = Some(f);
+        self
+    }
+
+    spec_setters! { @opt
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
         /// Intercepts user-initiated close requests on this window.
@@ -315,19 +324,24 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// (`Runtime::window_key` identifies this window), like
         /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
         on_frame_drawn(f: impl FnMut(&crate::Runtime<S>) + Send + 'static) => on_frame_drawn;
-        /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
-        /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
-        /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
-        /// satisfied (see [`compose`](crate::compose)).
-        ///
-        /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
-        /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
-        /// drops it without affecting the primary window's compositor or shared GPU device.
-        ///
-        /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
-        /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
-        /// shared native windows are unsupported.
-        compositor(compositor: impl crate::compose::Compositor<S> + Send) => compositor;
+    }
+
+    /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
+    /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
+    /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
+    /// satisfied (see [`compose`](crate::compose)).
+    ///
+    /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
+    /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
+    /// drops it without affecting the primary window's compositor or shared GPU device.
+    ///
+    /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
+    /// shared native windows are unsupported.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     spec_setters! { @map
@@ -432,6 +446,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// their first use, overriding the list inherited from [`App::prewarm_shaders`](crate::App::prewarm_shaders). Ignored on
     /// `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }

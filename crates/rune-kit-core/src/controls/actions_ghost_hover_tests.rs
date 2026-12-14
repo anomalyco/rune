@@ -50,7 +50,8 @@ fn ghost_muted_lights_icon_on_hover_and_press_with_zero_view_commits() {
         disabled_presses: usize,
     }
 
-    fn view(s: &App, _: &mut Cx<App>) -> El {
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.keyboard_focus_only();
         s.view_runs.set(s.view_runs.get() + 1);
         let k = distinct_ghost_kit();
         let mut no_hover_kit = distinct_ghost_kit();

@@ -5,111 +5,11 @@
 
 use std::cmp::Reverse;
 
+use super::check::{
+    attach_taffy_children, estimate_nodes_backing_bytes, rect_bits_eq, scope_eq,
+    under_mounted_virtual_list, validate_flat_slice, virtual_has_offscreen_focus_or_pin,
+};
 use super::*;
-
-#[inline]
-fn attach_taffy_children(n: &Node) -> bool {
-    n.text().is_none_or(|t| {
-        t.cold.inline_boxes.is_empty()
-            && t.cold.trailing_last_line.is_none()
-            && t.cold.line_widgets.is_empty()
-    })
-}
-
-#[inline]
-fn scope_eq(
-    a: &crate::runtime::selectable::virtual_selection::Scope,
-    b: &crate::runtime::selectable::virtual_selection::Scope,
-) -> bool {
-    a.group_path == b.group_path
-        && a.inert == b.inert
-        && a.selection_off == b.selection_off
-        && a.freeze_while_selected == b.freeze_while_selected
-        && a.in_secure == b.in_secure
-}
-
-#[inline]
-fn rect_bits_eq(a: MRect, b: MRect) -> bool {
-    a.x.to_bits() == b.x.to_bits()
-        && a.y.to_bits() == b.y.to_bits()
-        && a.w.to_bits() == b.w.to_bits()
-        && a.h.to_bits() == b.h.to_bits()
-}
-
-#[inline]
-fn virtual_has_offscreen_focus_or_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
-    let offscreen_focus = v
-        .focused_row
-        .as_deref()
-        .and_then(|k| v.index_of(k))
-        .is_some_and(|i| !v.is_mounted(i));
-    let offscreen_pin = !v.selection.pins.texts().is_empty()
-        || v.selection
-            .pins
-            .rows()
-            .iter()
-            .filter_map(|k| v.index_of(k))
-            .any(|i| !v.is_mounted(i));
-    offscreen_focus || offscreen_pin
-}
-
-fn virtual_node_is_parkable(
-    old: &Node,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-) -> bool {
-    let Some(v) = virtuals.get(old.path.as_str()) else {
-        return false;
-    };
-    v.indexed
-        && v.mounted.is_some()
-        && v.measured_env().is_some()
-        && !v.has_deferred_overscan_fill()
-        && v.reveal_selected.is_none()
-        && !v.selection.scope.in_secure
-        && !virtual_has_offscreen_focus_or_pin(v)
-}
-
-fn node_is_parkable(
-    old: &Node,
-    taffy: &LayoutEngine,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    outgoing_epoch: u64,
-) -> bool {
-    let is_vlist = old.virtual_list();
-    !old.is_moved_stub()
-        && !old.path.is_empty()
-        && !old.is_secure()
-        && !old.in_secure()
-        && (!is_vlist || virtual_node_is_parkable(old, virtuals))
-        && !old.virtual_items()
-        && (!old.has_text() || old.text_epoch() == outgoing_epoch)
-        && taffy.can_reuse(old.id.0, old.taffy)
-        && old.handlers.get().is_none_or(|h| h.modal.is_none())
-        && old
-            .vis
-            .cold
-            .get()
-            .is_none_or(|v| v.image_menu.is_none() && !v.has_surface())
-        && old.text().is_none_or(|t| {
-            t.cold.live.is_none() && !t.cold.pills.iter().any(crate::text::PillChip::has_image)
-        })
-        && old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
-            r.input.is_none()
-                && !r.live.iter().any(|b| {
-                    matches!(
-                        b.property,
-                        crate::live::Property::Width | crate::live::Property::Height
-                    )
-                })
-                && r.retired_size_frac == 0
-                && r.live_placeholder.is_none()
-                && r.aspect_fit.is_none()
-                && r.above.is_none()
-                && r.portal.is_none()
-                && r.native_view.is_none()
-                && (r.growth.is_none() || is_vlist)
-        })
-}
 
 #[cfg(not(feature = "baseline-taffy"))]
 #[inline]
@@ -252,68 +152,6 @@ fn try_reuse_live_core(
     Some(Arc::clone(core))
 }
 
-fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
-    let rc_hdr = 2 * size_of::<usize>();
-    let mut seen: HashSet<usize> = HashSet::default();
-    let mut bytes = 0usize;
-    for n in nodes {
-        if let Some(p) = n.path.as_rc()
-            && seen.insert(std::ptr::from_ref(p.as_ref()).cast::<u8>().addr())
-        {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(p.len());
-        }
-        if let Some(k) = n.key.as_ref()
-            && seen.insert(std::ptr::from_ref(k.as_ref()).cast::<u8>().addr())
-        {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(k.len());
-        }
-        if let Some(h) = n.handlers.get()
-            && seen.insert(std::ptr::from_ref(h).addr())
-        {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(h));
-            if let Some(r) = h.rare.get()
-                && seen.insert(std::ptr::from_ref(r).addr())
-            {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(r));
-            }
-        }
-        if let Some(ex) = n.vis.cold.extra_get()
-            && seen.insert(std::ptr::from_ref(ex).addr())
-        {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(ex));
-            if let Some(vc) = ex.cold.get()
-                && seen.insert(std::ptr::from_ref(vc).addr())
-            {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(vc));
-                if let Some(vr) = vc.rare.get()
-                    && seen.insert(std::ptr::from_ref(vr).addr())
-                {
-                    bytes = bytes
-                        .saturating_add(rc_hdr)
-                        .saturating_add(vr.retained_bytes());
-                }
-            }
-        }
-        if let Some(ex) = n.cold.extra() {
-            bytes = bytes.saturating_add(size_of_val(ex));
-            if let Some(tn) = ex.text.as_ref() {
-                let spec: &crate::el::TextSpec = &tn.spec;
-                if seen.insert(std::ptr::from_ref(spec).addr()) {
-                    bytes = bytes
-                        .saturating_add(rc_hdr)
-                        .saturating_add(spec.retained_bytes(&mut seen));
-                }
-            }
-            if let Some(c) = ex.cold.get()
-                && seen.insert(std::ptr::from_ref(c).addr())
-            {
-                bytes = bytes.saturating_add(c.retained_bytes(&mut seen, false));
-            }
-        }
-    }
-    bytes
-}
-
 struct SortedSpan {
     start: usize,
     len: usize,
@@ -346,52 +184,6 @@ fn collect_nested_spans(
         }
     }
     nested.into_boxed_slice()
-}
-
-fn validate_flat_slice(
-    key: ParkedKey,
-    flat: &FlattenedMemo,
-    old_nodes: &[Node],
-    taffy: &LayoutEngine,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    outgoing_epoch: u64,
-) -> bool {
-    let Some(end) = flat.start.checked_add(flat.len) else {
-        return false;
-    };
-    if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&flat.len)
-        || flat.start == 0
-        || end > old_nodes.len()
-    {
-        return false;
-    }
-    let slice = &old_nodes[flat.start..end];
-    if slice[0].id != flat.root_id || slice[flat.len - 1].id != flat.last_id {
-        return false;
-    }
-    let Some(old_parent) = slice[0].parent() else {
-        return false;
-    };
-    if old_parent >= flat.start {
-        return false;
-    }
-    let is_sibling = matches!(key, ParkedKey::Sibling(_));
-    for (k, old) in slice.iter().enumerate() {
-        if is_sibling && old.virtual_list() {
-            return false;
-        }
-        if !node_is_parkable(old, taffy, virtuals, outgoing_epoch)
-            || taffy.measure_hash(old.id.0).is_none()
-        {
-            return false;
-        }
-        match old.parent() {
-            Some(p) if p == old_parent && (k == 0 || is_sibling) => {}
-            Some(p) if p >= flat.start && p < flat.start + k => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 /// Collects the direct child row keys mounted under `slice[list_rel]` in preorder and verifies
@@ -436,6 +228,9 @@ fn build_parked_subtree(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     outgoing_epoch: u64,
     nested_flats: Box<[NestedFlat]>,
+    memo_owned: &HashSet<usize>,
+    local_seen: &mut HashSet<usize>,
+    probe_seen: &mut HashSet<usize>,
     max_bytes: usize,
 ) -> Option<ParkedFlatSubtree> {
     let slice = &old_nodes[flat.start..flat.start + flat.len];
@@ -491,11 +286,16 @@ fn build_parked_subtree(
             let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
             let measured_env = v.measured_env()?;
             parked_virtuals.push(ParkedVirtualMeta {
-                path: old.path.as_str().into(), mounted, mounted_keys,
+                path: old.path.as_str().into(),
+                mounted,
+                mounted_keys,
                 row_reads: v.row_reads.clone(),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),
-                scroll_path: v.scroll_path.as_str().into(), horizontal: v.horizontal,
-                grid_cols: v.grid_cols, measured_env, selection_scope: v.selection.scope.clone(),
+                scroll_path: v.scroll_path.as_str().into(),
+                horizontal: v.horizontal,
+                grid_cols: v.grid_cols,
+                measured_env,
+                selection_scope: v.selection.scope.clone(),
             });
         }
 
@@ -516,6 +316,11 @@ fn build_parked_subtree(
         n.set_elided(None);
         n.clear_run_layout();
         n.clear_tabular_layout();
+        if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            for b in &mut rare.live {
+                b.seen = None;
+            }
+        }
         // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `TextSpec`'s
         // cached `shape_key` so warm splices re-link from `TextSystem::layouts` without pinning `Rc`.
         if n.has_text() {
@@ -575,11 +380,16 @@ fn build_parked_subtree(
         }
     }
 
-    let virtuals_bytes: usize = parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
+    let virtuals_bytes: usize =
+        parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
     let snap_bytes = layout_snap.as_ref().map_or(0, ParkedLayoutSnap::estimated_bytes);
     let estimated_bytes = size_of::<ParkedFlatCore>()
-        .saturating_add(estimate_nodes_backing_bytes(&nodes))
-        .saturating_add(nodes.len().saturating_mul(size_of::<Node>() + size_of::<CompactStyle>() + size_of::<u32>()))
+        .saturating_add(estimate_nodes_backing_bytes(&nodes, memo_owned, local_seen, probe_seen))
+        .saturating_add(
+            nodes
+                .len()
+                .saturating_mul(size_of::<Node>() + size_of::<CompactStyle>() + size_of::<u32>()),
+        )
         .saturating_add(snap_bytes)
         .saturating_add(measures.len().saturating_mul(size_of::<(u32, u64)>()))
         .saturating_add(children.len().saturating_mul(size_of::<u32>()))
@@ -593,13 +403,25 @@ fn build_parked_subtree(
 
     #[allow(clippy::arc_with_non_send_sync)]
     let core = Arc::new(ParkedFlatCore {
-        key, root_id: flat.root_id, inherited: flat.inherited, hover_within: flat.hover_within,
-        text_epoch: outgoing_epoch, scale_bits: flat.inherited.scale_bits, has_pixel_aspect, has_pixels,
-        nodes: nodes.into_boxed_slice(), styles: styles.into_boxed_slice(), layout_snap,
-        measures: measures.into_boxed_slice(), child_ends: child_ends.into_boxed_slice(),
-        children: children.into_boxed_slice(), motions: motions.into_boxed_slice(),
-        hover_withins: hover_withins.into_boxed_slice(), nested_flats,
-        virtuals: Arc::from(parked_virtuals), estimated_bytes,
+        key,
+        root_id: flat.root_id,
+        inherited: flat.inherited,
+        hover_within: flat.hover_within,
+        text_epoch: outgoing_epoch,
+        scale_bits: flat.inherited.scale_bits,
+        has_pixel_aspect,
+        has_pixels,
+        nodes: nodes.into_boxed_slice(),
+        styles: styles.into_boxed_slice(),
+        layout_snap,
+        measures: measures.into_boxed_slice(),
+        child_ends: child_ends.into_boxed_slice(),
+        children: children.into_boxed_slice(),
+        motions: motions.into_boxed_slice(),
+        hover_withins: hover_withins.into_boxed_slice(),
+        nested_flats,
+        virtuals: Arc::from(parked_virtuals),
+        estimated_bytes,
     });
     Some(ParkedFlatSubtree::new_pending(core))
 }
@@ -662,16 +484,17 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
         return;
     }
 
+    let old_live = &old_nodes[..old_present_len];
     let eligible = |flat: &FlattenedMemo| -> bool {
         (MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&flat.len)
             && flat.start > 0
             && flat.start + flat.len <= old_present_len
-            && !old_nodes[flat.start].is_moved_stub()
-            && taffy.can_reuse(flat.root_id.0, old_nodes[flat.start].taffy)
+            && !old_live[flat.start].is_moved_stub()
+            && taffy.can_reuse(flat.root_id.0, old_live[flat.start].taffy)
     };
     let mut candidates: Vec<(ParkedKey, usize, usize)> = Vec::new();
     for (&id, flat) in &memo.flattened {
-        if eligible(flat) {
+        if eligible(flat) && !under_mounted_virtual_list(old_live, flat.start, taffy) {
             candidates.push((ParkedKey::Memo(id), flat.start, flat.len));
         }
     }
@@ -703,7 +526,13 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     );
     let mut push_span = |target: FlatTarget, nf: &FlattenedMemo| {
         if nf.len > 0 {
-            all_spans.push(SortedSpan { start: nf.start, len: nf.len, target, inherited: nf.inherited, hover_within: nf.hover_within });
+            all_spans.push(SortedSpan {
+                start: nf.start,
+                len: nf.len,
+                target,
+                inherited: nf.inherited,
+                hover_within: nf.hover_within,
+            });
         }
     };
     for (&id, nf) in &memo.flattened { push_span(FlatTarget::Memo(id), nf); }
@@ -722,7 +551,9 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
     // `candidates` is sorted by ascending `start`, so `end <= max_covered_end` is an O(1) exact
     // containment check against all previously parked spans without an O(M^2) vector scan.
     let mut max_covered_end = 0usize;
-    let old_live = &old_nodes[..old_present_len];
+    let mut memo_owned: Option<HashSet<usize>> = None;
+    let mut local_seen: HashSet<usize> = HashSet::default();
+    let mut probe_seen: HashSet<usize> = HashSet::default();
 
     for (key, start, len) in candidates {
         if memo.park_staging.len() >= MAX_PARKED_SUBTREES
@@ -763,6 +594,13 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
         if !validate_flat_slice(key, flat, old_live, taffy, virtuals, outgoing_epoch) {
             continue;
         }
+        let owned = memo_owned.get_or_insert_with(|| {
+            let mut set = HashSet::default();
+            if !memo.is_empty() {
+                memo.seed_owned_rc_addrs(&mut set);
+            }
+            set
+        });
         let nested = collect_nested_spans(&all_spans, key, start, end);
         if let Some(parked) = build_parked_subtree(
             key,
@@ -773,6 +611,9 @@ pub(in crate::runtime) fn stage_unmounted_for_park(
             virtuals,
             outgoing_epoch,
             nested,
+            owned,
+            &mut local_seen,
+            &mut probe_seen,
             max_bytes.saturating_sub(staged_bytes),
         ) {
             staged_nodes += parked.core.nodes.len();

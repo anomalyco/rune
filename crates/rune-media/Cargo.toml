@@ -6,7 +6,7 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["macos-media", "metal-backend", "web-video", "rune-gpu/default"]
+default = ["macos-media", "metal-backend", "web-video", "wgpu-metal-fallback", "windows-media", "rune-gpu/default"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
@@ -42,6 +42,15 @@ ogg-audio = ["macos-media", "dep:symphonia", "dep:opuscule"]
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
 # `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
 web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+# macOS and iOS: enable `wgpu/metal` (`wgpu-hal/metal`) interop alongside `metal-backend`.
+wgpu-metal-fallback = ["wgpu/metal", "rune-gpu/wgpu-metal-fallback"]
+# Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
+# recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
+# `default-features = false` for `NativeSurface`-only D3D11/D3D12 consumers),
+# `Win32_Media_MediaFoundation` and `Win32_Media_Audio` bindings are omitted and those operations
+# report unsupported cleanly. No effect on other platforms.
+windows-media = ["windows/Win32_Media_Audio", "windows/Win32_Media_MediaFoundation"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -49,13 +58,12 @@ rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
 symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
 opuscule = { version = "0.2.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -64,10 +72,6 @@ wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "Document", "Element", "Event", "EventTarget", "HtmlCanvasElement", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "MediaError", "OffscreenCanvas", "Url", "VideoFrame", "Window"] }
 wgpu = { workspace = true, features = ["webgpu"] }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-# wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
-# nor `naga/msl-out`.
-wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # Duplex voice audio (`voice`): `AVAudioSession` voice-chat mode, `NSBundle` preflight, and
@@ -93,11 +97,9 @@ objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLDevice
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
 # The video pass's precompiled DX12 bytecode (`native_surface::dxbc`): the WGSL's hash, and the driver's answer.
-blake3 = { workspace = true }
-pollster = { workspace = true }
 # D3D12 shared textures (`native_surface::windows`), Media Foundation, D3D11 and WASAPI (`video::windows`):
 # COM interfaces only; their DLLs load on the first clip through `GetProcAddress`, so the import table gains nothing.
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
 # `#[windows::core::implement]` (WASAPI `IMMNotificationClient`) names this crate.
 windows-core = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_Performance"] }
@@ -120,6 +122,11 @@ required-features = ["macos-media"]
 [[test]]
 name = "media_stream_windows"
 harness = false
+required-features = ["windows-media"]
+
+[[test]]
+name = "step_after_seek_windows"
+required-features = ["windows-media"]
 
 [[test]]
 name = "step_after_seek_macos"

@@ -572,14 +572,17 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
 
     let mut fast = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
     let mut ref_rt = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
-    fast.set_system_reduced_motion(false);
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
     fast.wall_start = Some(crate::time::now());
-    ref_rt.set_system_reduced_motion(false);
     fast.frame(0.0);
     ref_rt.frame(0.0);
     assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
-    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
-    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
+    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 16.0));
     fast.frame(DT);
     ref_rt.frame(DT);
 
@@ -620,4 +623,147 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
             "node {i}: loop_step clips {a:?} differed from fresh build {b:?}"
         );
     }
+}
+
+#[test]
+fn pooled_ranges_recycles_capacity_across_frames_and_clears_on_rest() {
+    clear_range_pool_for_test();
+    let ptr_before;
+    let cap_before;
+    {
+        let mut ranges = PooledRanges::take();
+        ranges.as_mut_vec().push((1, 0, 5));
+        ranges.as_mut_vec().push((2, 3, 9));
+        assert_eq!(&*ranges, &[(1, 0, 5), (2, 3, 9)]);
+        ptr_before = ranges.as_ptr();
+        cap_before = ranges.capacity();
+        assert!(cap_before >= 2);
+    }
+    let reused = PooledRanges::take();
+    assert!(reused.is_empty(), "recycled PooledRanges must start cleared");
+    assert_eq!(reused.capacity(), cap_before, "PooledRanges must retain capacity across frames");
+    assert_eq!(reused.as_ptr(), ptr_before, "PooledRanges must reuse the exact same buffer");
+    drop(reused);
+
+    clear_range_pool_for_test();
+    let fresh = PooledRanges::take();
+    assert_eq!(fresh.capacity(), 0, "idle rest clears cached PooledRanges capacity");
+}
+
+#[test]
+fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
+    use crate::{Color, ScrollSpec, row};
+
+    const DT: f64 = 1.0 / 600.0;
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut content = col().key("content").w_full().gap(6.0);
+        content = content.child(el().size(200.0, 140.0));
+        for i in 0..4usize {
+            content = content.child(
+                el().key(format!("card-{i}"))
+                    .size(200.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+            );
+        }
+        content = content.child(el().size(200.0, 500.0));
+        row()
+            .w_full()
+            .h_full()
+            .child(col().key("scroller").size(240.0, 360.0).scroll(ScrollSpec { stick_bottom: false }).child(content))
+    }
+
+    let mut rt_into = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
+    let mut rt_alloc = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
+    for rt in [&mut rt_into, &mut rt_alloc] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
+    let now = crate::time::now();
+    rt_into.wall_start = Some(now);
+    rt_alloc.wall_start = Some(now);
+    rt_into.frame(0.0);
+    rt_alloc.frame(0.0);
+    rt_into.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    rt_alloc.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    rt_into.frame(DT);
+    rt_alloc.frame(DT);
+
+    let mut scratch = Vec::with_capacity(64);
+    let ptr0 = scratch.as_ptr();
+    let cap0 = scratch.capacity();
+    for step in 0..10u32 {
+        rt_into
+            .core_mut()
+            .loop_step_into(DT, &mut scratch)
+            .unwrap_or_else(|why| panic!("step {step}: loop_step_into declined: {why}"));
+        let expected = rt_alloc
+            .core_mut()
+            .loop_step(DT)
+            .unwrap_or_else(|why| panic!("step {step}: loop_step declined: {why}"));
+        assert_eq!(scratch, expected, "step {step}: loop_step_into must match loop_step");
+        assert!(!scratch.is_empty());
+        assert_eq!(scratch.as_ptr(), ptr0, "step {step}: loop_step_into must not reallocate scratch");
+        assert_eq!(scratch.capacity(), cap0);
+    }
+}
+
+#[test]
+fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_order() {
+    use crate::{TextMark, text};
+
+    fn view(marks: &Vec<TextMark>, cx: &mut Cx<Vec<TextMark>>) -> El {
+        if !marks.is_empty() {
+            cx.mark_texts(marks.iter().cloned());
+        }
+        col()
+            .child(text("hello rune").key("first").size(120.0, 20.0).selectable(true))
+            .child(text("world text").key("second").size(120.0, 20.0).selectable(true))
+    }
+
+    let mut rt = Runtime::new(Vec::new(), view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let first_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("first"))
+        .unwrap()
+        .path
+        .to_string();
+    let second_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("second"))
+        .unwrap()
+        .path
+        .to_string();
+    rt.state = vec![
+        TextMark::new(second_path, 0..5, "world"),
+        TextMark::new(first_path.clone(), 0..5, "hello"),
+        TextMark::new(first_path, 6..10, "rune"),
+    ];
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let expected_marks = rt.core().mark_ranges();
+    assert_eq!(expected_marks.len(), 3);
+    assert!(expected_marks[0].0 <= expected_marks[1].0 && expected_marks[1].0 <= expected_marks[2].0);
+
+    let mut buf = Vec::with_capacity(8);
+    let ptr = buf.as_ptr();
+    let cap = buf.capacity();
+    for _ in 0..4 {
+        rt.core().mark_ranges_into(&mut buf);
+        assert_eq!(buf, expected_marks);
+        assert_eq!(buf.as_ptr(), ptr, "mark_ranges_into must reuse caller Vec without realloc");
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    rt.core().painted_selection_ranges_into(&mut buf);
+    assert!(buf.is_empty());
+    assert_eq!(buf.as_ptr(), ptr, "painted_selection_ranges_into must retain capacity when empty");
 }

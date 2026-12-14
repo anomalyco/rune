@@ -116,8 +116,8 @@ impl Drop for Inner {
 
 /// The handles a page's paste or drop event listed: `[{ id, name, type, size }]`, at most
 /// [`MAX_WEB_FILES`].
+#[cfg(any(target_arch = "wasm32", test))]
 #[doc(hidden)]
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
 pub fn from_event(files: &serde_json::Value) -> Vec<WebFile> {
     let Some(files) = files.as_array() else {
         return Vec::new();

@@ -6,6 +6,8 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
+#[cfg(test)]
+use std::ffi::c_char;
 use std::time::Duration;
 
 use super::{Permission, Urgency};
@@ -516,4 +518,17 @@ pub(crate) fn is_interrupted_permission_result(
 /// Whether `ActivityManager.RunningAppProcessInfo.importance` indicates a foreground process.
 pub(crate) const fn is_process_foreground(importance: i32) -> bool {
     importance == IMPORTANCE_FOREGROUND
+}
+
+/// Encodes a raw 16-byte `prctl(PR_GET_NAME)` buffer into `out` as a NUL-terminated Modified
+/// UTF-8 C string suitable for `JavaVMAttachArgs::name`.
+///
+/// Delegates to [`rune_core::android_jni::encode_modified_utf8_thread_name`] so `rune` and
+/// `rune-notify` share one canonical encoder.
+#[cfg(test)]
+pub(crate) fn encode_modified_utf8_thread_name(
+    raw_comm: &[u8; 16],
+    out: &mut [u8; 32],
+) -> Option<*mut c_char> {
+    rune_core::android_jni::encode_modified_utf8_thread_name(raw_comm, out)
 }

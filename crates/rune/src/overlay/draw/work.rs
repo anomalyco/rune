@@ -97,7 +97,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
         return false;
     }
     match reason {
-        #[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
         ReacquireReason::NativeMaterials => {
             // Rebuild with the updated native-materials state into a replacement drawable.
             #[cfg(target_os = "macos")]
@@ -110,7 +110,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
                 let native = overlay.core.surface.live().is_some_and(|l| l.materials.native());
                 overlay.app.rt_mut().paint.set_windows_acrylic_materials(native);
             }
-            #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             overlay.app.rt_mut().paint.set_native_materials(true);
             overlay.looped = None;
             let more = overlay.app.frame(0.0);
@@ -348,6 +348,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         drop((encoder, view, frame));
         overlay.core.note_frame_texture_released(overlay.app);
         overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+        if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
         return crate::time::now();
     }
     let terminal = overlay.core.is_terminal_gpu_policy();
@@ -355,7 +356,10 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     // Submit synchronously first so any submit-time device loss is detected BEFORE
     // `pre_present_notify()`, `layer.request_frame()`, or `queue.present()`, and so `frame`
     // is dropped strictly before any surface teardown.
-    let submitted_on_worker = if capture.is_none() && after_presented_ids.is_empty() {
+    let submitted_on_worker = if capture.is_none()
+        && after_presented_ids.is_empty()
+        && !overlay.core.after_committed.has_waiting_commit()
+    {
         let (Some(live), Some(renderer), Some(gpu)) = (
             overlay.core.surface.live_mut(),
             overlay.core.renderer.as_mut(),
@@ -395,6 +399,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             drop((encoder, frame));
             overlay.core.note_frame_texture_released(overlay.app);
             overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+            if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
             return crate::time::now();
         };
         renderer.submit(&gpu.queue, encoder);
@@ -408,6 +413,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
         overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+        if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
         return crate::time::now();
     }
     let (Some(live), Some(renderer), Some(gpu)) = (
@@ -421,6 +427,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
         overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+        if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
         return crate::time::now();
     };
     if let Some(batch) = capture.take() {
@@ -433,6 +440,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
         overlay.core.record_overlay_presented(overlay.app, after_presented_ids, None);
+        if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
         return crate::time::now();
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -440,7 +448,12 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         || (!overlay.prewarm && overlay.core.after_presented.has_pending_wayland_presentation());
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     let want_present_feedback = !after_presented_ids.is_empty();
-    let frame::PresentSubmitted { materials_ok, after_presented_wait } = frame::present_submitted(
+    let frame::PresentSubmitted {
+        materials_ok,
+        after_presented_wait,
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        wayland_frame_id,
+    } = frame::present_submitted(
         live,
         gpu,
         overlay.app.rt(),
@@ -460,6 +473,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     live.slot.presented_surface(Some(&live.surface));
     frame::record_presented(overlay.prewarm);
     crate::render::gpu_events::presented();
+    let committed_ok = materials_ok && !gpu.is_lost();
     if !gpu.is_lost() {
         if overlay.prewarm {
             renderer.warm_element_shaders(&gpu.device);
@@ -472,15 +486,23 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if !overlay.prewarm
-        && let Some(crate::frame::after_presented::WaitKind::WaylandPresentation(seq)) = after_presented_wait
-    {
-        overlay.core.after_presented.rearm_wayland_presentation(seq);
+    if !overlay.prewarm {
+        if let Some(crate::frame::after_presented::WaitKind::WaylandPresentation(seq)) = after_presented_wait {
+            overlay.core.after_presented.rearm_wayland_presentation(seq);
+        }
+        if let Some(frame_id) = wayland_frame_id {
+            overlay.core.after_presented.rearm_wayland_frame(frame_id);
+        }
     }
     overlay.core.record_overlay_presented(overlay.app, after_presented_ids, after_presented_wait);
     if terminal {
         let _ = overlay.core.poll_device_for_terminal_loss(overlay.app);
     }
+    overlay.core.note_overlay_committed(
+        overlay.app,
+        overlay.prewarm,
+        committed_ok && !overlay.core.gpu_loss_failed(),
+    );
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     if !materials_ok {
         overlay.app.rt_mut().paint.set_windows_acrylic_materials(false);

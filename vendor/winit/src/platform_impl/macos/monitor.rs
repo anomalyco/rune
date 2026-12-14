@@ -2,19 +2,20 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::ptr::{self, NonNull};
 
-use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
-use core_foundation::base::{CFRelease, TCFType};
-use core_foundation::string::CFString;
-use core_foundation::uuid::{CFUUIDGetUUIDBytes, CFUUID};
-use core_graphics::display::{
-    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGDisplayCopyDisplayMode,
-};
+use dispatch2::run_on_main;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
-use objc2_foundation::{ns_string, run_on_main, MainThreadMarker, NSNumber, NSPoint, NSRect};
-use tracing::warn;
+use objc2_core_foundation::{CFRetained, CFUUID};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
+    CGDisplayMode, CGDisplayModelNumber, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError,
+    CGGetActiveDisplayList, CGMainDisplayID,
+};
+use objc2_foundation::{ns_string, NSNumber, NSPoint, NSRect};
+use crate::tracing::warn;
 
 use super::ffi;
 use crate::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
@@ -59,27 +60,12 @@ impl std::fmt::Debug for VideoModeHandle {
     }
 }
 
-pub struct NativeDisplayMode(pub ffi::CGDisplayModeRef);
+#[derive(Clone)]
+pub struct NativeDisplayMode(pub CFRetained<CGDisplayMode>);
 
+// SAFETY: `CGDisplayMode` is an immutable CoreGraphics value.
 unsafe impl Send for NativeDisplayMode {}
 unsafe impl Sync for NativeDisplayMode {}
-
-impl Drop for NativeDisplayMode {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::CGDisplayModeRelease(self.0);
-        }
-    }
-}
-
-impl Clone for NativeDisplayMode {
-    fn clone(&self) -> Self {
-        unsafe {
-            ffi::CGDisplayModeRetain(self.0);
-        }
-        NativeDisplayMode(self.0)
-    }
-}
 
 impl VideoModeHandle {
     pub fn size(&self) -> PhysicalSize<u32> {
@@ -109,19 +95,14 @@ impl VideoModeHandle {
 /// NOTE: I'd be perfectly valid to store `[u8; 16]` in here instead, we only store `CFUUID` to
 /// avoid having to re-create it when we want to fetch the display ID.
 #[derive(Clone)]
-pub struct MonitorHandle(CFUUID);
-
-// SAFETY: CFUUID is immutable.
-// FIXME(madsmtm): Upstream this into `objc2-core-foundation`.
-unsafe impl Send for MonitorHandle {}
-unsafe impl Sync for MonitorHandle {}
+pub struct MonitorHandle(CFRetained<CFUUID>);
 
 type MonitorUuid = [u8; 16];
 
 impl MonitorHandle {
     /// Internal comparisons of [`MonitorHandle`]s are done first requesting a UUID for the handle.
     fn uuid(&self) -> MonitorUuid {
-        let uuid = unsafe { CFUUIDGetUUIDBytes(self.0.as_concrete_TypeRef()) };
+        let uuid = self.0.uuid_bytes();
         MonitorUuid::from([
             uuid.byte0,
             uuid.byte1,
@@ -143,7 +124,7 @@ impl MonitorHandle {
     }
 
     fn display_id(&self) -> CGDirectDisplayID {
-        unsafe { ffi::CGDisplayGetDisplayIDFromUUID(self.0.as_concrete_TypeRef()) }
+        unsafe { ffi::CGDisplayGetDisplayIDFromUUID(&self.0) }
     }
 
     #[track_caller]
@@ -153,11 +134,8 @@ impl MonitorHandle {
             // `CGDisplayCreateUUIDFromDisplayID` checks kCGNullDirectDisplay internally.
             warn!("constructing monitor from invalid display ID 0; falling back to main monitor");
         }
-        let ptr = unsafe { ffi::CGDisplayCreateUUIDFromDisplayID(display_id) };
-        if ptr.is_null() {
-            return None;
-        }
-        Some(Self(unsafe { CFUUID::wrap_under_create_rule(ptr) }))
+        let ptr = unsafe { ffi::CGDisplayCreateUUIDFromDisplayID(display_id) }?;
+        Some(Self(unsafe { CFRetained::from_raw(ptr) }))
     }
 }
 
@@ -188,21 +166,34 @@ impl std::hash::Hash for MonitorHandle {
 }
 
 pub fn available_monitors() -> VecDeque<MonitorHandle> {
-    if let Ok(displays) = CGDisplay::active_displays() {
-        let mut monitors = VecDeque::with_capacity(displays.len());
-        for display in displays {
-            // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
-            monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
-        }
-        monitors
-    } else {
-        VecDeque::with_capacity(0)
+    let mut count = 0u32;
+    let status = unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) };
+    if status != CGError::Success || count == 0 {
+        return VecDeque::with_capacity(0);
     }
+    let mut displays = vec![0 as CGDirectDisplayID; count as usize];
+    let status = unsafe { CGGetActiveDisplayList(count, displays.as_mut_ptr(), &mut count) };
+    if status != CGError::Success {
+        return VecDeque::with_capacity(0);
+    }
+    displays.truncate(count as usize);
+    let mut monitors = VecDeque::with_capacity(displays.len());
+    for display in displays {
+        if let Some(monitor) = MonitorHandle::new(display) {
+            monitors.push_back(monitor);
+        } else {
+            warn!(display_id = display, "skipping active display with invalid display ID");
+        }
+    }
+    monitors
 }
 
-pub fn primary_monitor() -> MonitorHandle {
-    // Display ID just fetched from `CGMainDisplayID`, should be fine to unwrap.
-    MonitorHandle::new(CGDisplay::main().id).expect("invalid display ID")
+pub fn primary_monitor() -> Option<MonitorHandle> {
+    let display_id = CGMainDisplayID();
+    if display_id == 0 {
+        return None;
+    }
+    MonitorHandle::new(display_id)
 }
 
 impl fmt::Debug for MonitorHandle {
@@ -222,7 +213,7 @@ impl MonitorHandle {
     // TODO: Be smarter about this:
     // <https://github.com/glfw/glfw/blob/57cbded0760a50b9039ee0cb3f3c14f60145567c/src/cocoa_monitor.m#L44-L126>
     pub fn name(&self) -> Option<String> {
-        let screen_num = CGDisplay::new(self.display_id()).model_number();
+        let screen_num = CGDisplayModelNumber(self.display_id());
         Some(format!("Monitor #{screen_num}"))
     }
 
@@ -232,9 +223,9 @@ impl MonitorHandle {
     }
 
     pub fn size(&self) -> PhysicalSize<u32> {
-        let display = CGDisplay::new(self.display_id());
-        let height = display.pixels_high();
-        let width = display.pixels_wide();
+        let id = self.display_id();
+        let height = CGDisplayPixelsHigh(id);
+        let width = CGDisplayPixelsWide(id);
         PhysicalSize::from_logical::<_, f64>((width as f64, height as f64), self.scale_factor())
     }
 
@@ -243,7 +234,7 @@ impl MonitorHandle {
         // This is already in screen coordinates. If we were using `NSScreen`,
         // then a conversion would've been needed:
         // flip_window_screen_coordinates(self.ns_screen(mtm)?.frame())
-        let bounds = unsafe { CGDisplayBounds(self.native_identifier()) };
+        let bounds = CGDisplayBounds(self.native_identifier());
         let position = LogicalPosition::new(bounds.origin.x, bounds.origin.y);
         position.to_physical(self.scale_factor())
     }
@@ -258,15 +249,14 @@ impl MonitorHandle {
     }
 
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
-        unsafe {
-            let current_display_mode =
-                NativeDisplayMode(CGDisplayCopyDisplayMode(self.display_id()) as _);
-            let refresh_rate = ffi::CGDisplayModeGetRefreshRate(current_display_mode.0);
-            if refresh_rate > 0.0 {
-                return Some((refresh_rate * 1000.0).round() as u32);
-            }
+        let current_display_mode = CGDisplayCopyDisplayMode(self.display_id());
+        let refresh_rate = CGDisplayMode::refresh_rate(current_display_mode.as_deref());
+        if refresh_rate > 0.0 {
+            return Some((refresh_rate * 1000.0).round() as u32);
+        }
 
-            let mut display_link = std::ptr::null_mut();
+        unsafe {
+            let mut display_link = ptr::null_mut();
             if ffi::CVDisplayLinkCreateWithCGDisplay(self.display_id(), &mut display_link)
                 != ffi::kCVReturnSuccess
             {
@@ -288,65 +278,64 @@ impl MonitorHandle {
         let refresh_rate_millihertz = self.refresh_rate_millihertz().unwrap_or(0);
         let monitor = self.clone();
 
-        unsafe {
-            let modes = {
-                let array = ffi::CGDisplayCopyAllDisplayModes(self.display_id(), std::ptr::null());
-                if array.is_null() {
+        let modes = {
+            let array = unsafe { CGDisplayCopyAllDisplayModes(self.display_id(), None) };
+            match array {
+                None => {
                     // Occasionally, certain CalDigit Thunderbolt Hubs report a spurious monitor
                     // during sleep/wake/cycling monitors. It tends to have null
                     // or 1 video mode only. See <https://github.com/bevyengine/bevy/issues/17827>.
                     warn!(monitor = ?self, "failed to get a list of display modes");
                     Vec::new()
-                } else {
-                    let array_count = CFArrayGetCount(array);
-                    let modes: Vec<_> = (0..array_count)
-                        .map(move |i| {
-                            let mode = CFArrayGetValueAtIndex(array, i) as *mut _;
-                            ffi::CGDisplayModeRetain(mode);
-                            mode
+                },
+                Some(array) => {
+                    let array_count = array.count();
+                    (0..array_count)
+                        .filter_map(|i| {
+                            let ptr = unsafe { array.value_at_index(i) } as *mut CGDisplayMode;
+                            NonNull::new(ptr).map(|ptr| unsafe { CFRetained::retain(ptr) })
                         })
-                        .collect();
-                    CFRelease(array as *const _);
-                    modes
-                }
+                        .collect()
+                },
+            }
+        };
+
+        modes.into_iter().map(move |mode| {
+            let cg_refresh_rate_hertz = CGDisplayMode::refresh_rate(Some(&mode));
+
+            // CGDisplayModeGetRefreshRate returns 0.0 for any display that
+            // isn't a CRT
+            let refresh_rate_millihertz = if cg_refresh_rate_hertz > 0.0 {
+                (cg_refresh_rate_hertz * 1000.0).round() as u32
+            } else {
+                refresh_rate_millihertz
             };
 
-            modes.into_iter().map(move |mode| {
-                let cg_refresh_rate_hertz = ffi::CGDisplayModeGetRefreshRate(mode);
+            #[allow(deprecated)]
+            let pixel_encoding = CGDisplayMode::pixel_encoding(Some(&mode))
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let bit_depth = if pixel_encoding.eq_ignore_ascii_case(ffi::IO32BitDirectPixels) {
+                32
+            } else if pixel_encoding.eq_ignore_ascii_case(ffi::IO16BitDirectPixels) {
+                16
+            } else if pixel_encoding.eq_ignore_ascii_case(ffi::kIO30BitDirectPixels) {
+                30
+            } else {
+                unimplemented!()
+            };
 
-                // CGDisplayModeGetRefreshRate returns 0.0 for any display that
-                // isn't a CRT
-                let refresh_rate_millihertz = if cg_refresh_rate_hertz > 0.0 {
-                    (cg_refresh_rate_hertz * 1000.0).round() as u32
-                } else {
-                    refresh_rate_millihertz
-                };
-
-                let pixel_encoding =
-                    CFString::wrap_under_create_rule(ffi::CGDisplayModeCopyPixelEncoding(mode))
-                        .to_string();
-                let bit_depth = if pixel_encoding.eq_ignore_ascii_case(ffi::IO32BitDirectPixels) {
-                    32
-                } else if pixel_encoding.eq_ignore_ascii_case(ffi::IO16BitDirectPixels) {
-                    16
-                } else if pixel_encoding.eq_ignore_ascii_case(ffi::kIO30BitDirectPixels) {
-                    30
-                } else {
-                    unimplemented!()
-                };
-
-                VideoModeHandle {
-                    size: PhysicalSize::new(
-                        ffi::CGDisplayModeGetPixelWidth(mode) as u32,
-                        ffi::CGDisplayModeGetPixelHeight(mode) as u32,
-                    ),
-                    refresh_rate_millihertz,
-                    bit_depth,
-                    monitor: monitor.clone(),
-                    native_mode: NativeDisplayMode(mode),
-                }
-            })
-        }
+            VideoModeHandle {
+                size: PhysicalSize::new(
+                    CGDisplayMode::pixel_width(Some(&mode)) as u32,
+                    CGDisplayMode::pixel_height(Some(&mode)) as u32,
+                ),
+                refresh_rate_millihertz,
+                bit_depth,
+                monitor: monitor.clone(),
+                native_mode: NativeDisplayMode(mode),
+            }
+        })
     }
 
     pub(crate) fn ns_screen(&self, mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
@@ -377,13 +366,11 @@ pub(crate) fn get_display_id(screen: &NSScreen) -> u32 {
         // to be an NSNumber. See documentation for `deviceDescription` for details:
         // <https://developer.apple.com/documentation/appkit/nsscreen/1388360-devicedescription?language=objc>
         let obj = device_description
-            .get(key)
+            .objectForKey(key)
             .expect("failed getting screen display id from device description");
-        let obj: *const AnyObject = obj;
-        let obj: *const NSNumber = obj.cast();
-        let obj: &NSNumber = unsafe { &*obj };
-
-        obj.as_u32()
+        obj.downcast::<NSNumber>()
+            .expect("NSScreenNumber value must be an NSNumber")
+            .as_u32()
     })
 }
 
@@ -402,7 +389,7 @@ pub(crate) fn flip_window_screen_coordinates(frame: NSRect) -> NSPoint {
     // It is intentional that we use `CGMainDisplayID` (as opposed to
     // `NSScreen::mainScreen`), because that's what the screen coordinates
     // are relative to, no matter which display the window is currently on.
-    let main_screen_height = CGDisplay::main().bounds().size.height;
+    let main_screen_height = CGDisplayBounds(CGMainDisplayID()).size.height;
 
     let y = main_screen_height - frame.size.height - frame.origin.y;
     NSPoint::new(frame.origin.x, y)

@@ -272,11 +272,29 @@ pub(super) fn check_unkeyed_shifts_release(
     new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
+    check_unkeyed_shifts_release_with_abs(
+        old_nodes, nodes, reused, node_index, taffy, old_unkeyed, new_unkeyed, snap, true,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_unkeyed_shifts_release_with_abs(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    snap: &mut Vec<bool>,
+    has_unkeyed_abs: bool,
+) {
     let mut touched = Vec::new();
     let mut no_warnings = None;
     check_unkeyed_shifts_inner(
         old_nodes, nodes, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
-        &mut touched, snap, false,
+        &mut touched, snap, false, has_unkeyed_abs,
     );
 }
 
@@ -314,6 +332,21 @@ thread_local! {
         std::cell::RefCell::new(UnkeyedScratch::default());
 }
 
+/// Whether `summary` recorded any unkeyed `Position::Absolute` node in `nodes`.
+/// Runs in O(1) when `summary.unkeyed_out_of_flow` is empty (typical for in-flow trees).
+#[inline]
+pub(super) fn has_unkeyed_abs(
+    summary: &scan::TreeScanSummary,
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+) -> bool {
+    summary
+        .unkeyed_out_of_flow
+        .iter()
+        .any(|&i| taffy.style(nodes[i].taffy).position() == Position::Absolute)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_unkeyed_shifts_into(
     old_nodes: &[Node],
@@ -327,10 +360,30 @@ pub(super) fn check_unkeyed_shifts_into(
     touched: &mut Vec<usize>,
     snap: &mut Vec<bool>,
 ) {
+    check_unkeyed_shifts_with_abs(
+        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
+        touched, snap, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_unkeyed_shifts_with_abs(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+    has_unkeyed_abs: bool,
+) {
     let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
     check_unkeyed_shifts_inner(
         old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        touched, snap, check_warn,
+        touched, snap, check_warn, has_unkeyed_abs,
     );
 }
 
@@ -347,9 +400,10 @@ fn check_unkeyed_shifts_inner(
     touched: &mut Vec<usize>,
     snap: &mut Vec<bool>,
     check_warn: bool,
+    has_unkeyed_abs: bool,
 ) {
     snap.clear();
-    if old_nodes.is_empty() || nodes.is_empty() {
+    if old_nodes.is_empty() || nodes.is_empty() || (!check_warn && !has_unkeyed_abs) {
         return;
     }
 
@@ -411,7 +465,7 @@ fn check_unkeyed_shifts_inner(
                 let Some(p) = n.parent() else { return };
                 if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
                     new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
-                    if taffy.style(n.taffy).position() == Position::Absolute {
+                    if !n.in_flow() && taffy.style(n.taffy).position() == Position::Absolute {
                         sc.abs_candidates.push(i);
                     }
                 }

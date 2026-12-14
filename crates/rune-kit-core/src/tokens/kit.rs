@@ -488,6 +488,30 @@ impl TextRoles {
     }
 }
 
+/// Semantic design-token bundle read by every `rune-kit` component.
+///
+/// Construct a custom theme either from a three-colour seed with [`Kit::from_palette`] or by
+/// overriding selected fields via struct update syntax from [`Kit::neutral`], attaching typed
+/// third-party tokens with [`Kit::with_ext`]:
+///
+/// ```no_run
+/// use rune_kit_core::{Kit, PaletteSeed, Radius};
+///
+/// // 1. Derive an accessible palette from three seed colours:
+/// # let seed = PaletteSeed { bg: rune::Color::BLACK, fg: rune::Color::WHITE, accent: rune::Color::WHITE };
+/// let _seeded = Kit::from_palette(seed);
+///
+/// // 2. Override specific fields forward-compatibly so future `Kit` fields keep defaults:
+/// let base = Kit::neutral(true);
+/// let _custom = Kit {
+///     c: base.c,
+///     radius: Radius { md: 10.0, ..base.radius },
+///     ..Kit::neutral(true)
+/// };
+/// ```
+///
+/// Struct update from [`Kit::neutral`] (`..Kit::neutral(dark)`) stays forward-compatible as new
+/// fields are added to `Kit`, while preserving direct field construction for themes.
 #[derive(Clone, Debug)]
 pub struct Kit {
     pub dark: bool,

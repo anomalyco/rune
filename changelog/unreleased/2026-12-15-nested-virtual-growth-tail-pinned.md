@@ -1,0 +1,1 @@
+- Fix bottom-pinned scroll views stopping follow of growing rows inside nested virtual growth stacks (such as padded chat threads with trailing siblings), keeping visible trailing siblings stationary and hittable without affecting detached-scroll reader anchoring.

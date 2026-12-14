@@ -1,7 +1,7 @@
 //! TextInput and Textarea (`@opencode/ui` forms/text-input, forms/textarea), and the older
 //! TextField (`components/text-field`).
 
-use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row, text_input};
+use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row};
 
 use crate::{Acts, Kit, State};
 
@@ -63,16 +63,17 @@ pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bo
     shell(k, e, state, invalid && !disabled, focused && !disabled)
 }
 
-/// Shared inner `text_input` setup for `TextInput`, `TextArea` and `TextField`.
-pub(crate) fn editor_input(
+/// Shared inner `text_input` setup for `TextInput`, `TextArea`, `TextField`, and `CodeEditor`:
+/// moves an already-detached `TextEdit::view_snapshot` into `El` without a second clone or wipe.
+pub(crate) fn editor_input_owned(
     k: &Kit,
-    edit: &TextEdit,
+    edit: TextEdit,
     style: TextStyle,
     ink: Color,
     placeholder: String,
     hint: Color,
 ) -> El {
-    text_input(edit, style)
+    El::text_input_owned(edit, style)
         .key("input")
         .color(ink)
         .rich_style(kit_rich_style(k))
@@ -228,6 +229,9 @@ macro_rules! common_field_setters {
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);
             [edit_unit] animate_edit_layout => animate_edit_layout;
+            /// Virtual keyboard Enter/Return key action hint
+            /// ([`El::enter_key_hint`](rune::El::enter_key_hint), HTML `enterkeyhint`).
+            [vis] enter_key_hint(hint: rune::EnterKeyHint);
             [edit S] on_change(f: impl Fn(&mut S, &mut Tx) + 'static) => change;
             [edit S] on_key(f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) => key;
             [set] invalid(i: bool) => invalid;

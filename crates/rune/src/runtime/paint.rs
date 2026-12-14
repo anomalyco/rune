@@ -31,4 +31,6 @@ pub(super) mod tracks;
 pub(super) mod web_image;
 
 #[cfg(test)]
+mod grid_reshape_tests;
+#[cfg(test)]
 mod rigid_snap_tests;

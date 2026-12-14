@@ -13,6 +13,136 @@ const SKIRT: f32 = 256.0;
 /// The largest texture side a canvas may have before a GPU says: WebGPU's default limit.
 pub(super) const CPU_MAX_DIM: u32 = 8192;
 
+/// Target geometry and format options for probing a detached WebGPU `<canvas>` before locking the
+/// host `<canvas>` to `"webgpu"`.
+#[derive(Clone, Copy)]
+pub(super) struct ProbeTarget {
+    /// Fallback physical size used only if live CSS geometry is unavailable (`0`) after
+    /// `adapter.request_device(...)` resolves.
+    pub(super) known_size: Option<(u32, u32)>,
+    pub(super) spec_size: (f32, f32),
+    pub(super) fallback_scale: f32,
+    pub(super) fallback_inner_size: (u32, u32),
+    pub(super) embedded: bool,
+    pub(super) fit_height: bool,
+    pub(super) document: bool,
+    pub(super) srgb_blend: bool,
+    pub(super) transparent: bool,
+}
+
+impl ProbeTarget {
+    /// Captures static probe options and fallback window metrics before spawning an async WebGPU
+    /// setup or recovery task; live DPR, viewport, CSS box, and document view height are sampled
+    /// freshly inside [`Self::resolve_size`] after `adapter.request_device(...)` resolves.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_window(
+        window: &Window,
+        known_size: Option<(u32, u32)>,
+        spec_size: (f32, f32),
+        embedded: bool,
+        fit_height: bool,
+        document: bool,
+        srgb_blend: bool,
+        transparent: bool,
+    ) -> Self {
+        let fallback_scale = window.scale_factor() as f32;
+        let inner = window.inner_size();
+        Self {
+            known_size,
+            spec_size,
+            fallback_scale,
+            fallback_inner_size: (inner.width, inner.height),
+            embedded,
+            fit_height,
+            document,
+            srgb_blend,
+            transparent,
+        }
+    }
+
+    /// Samples fresh live DPR, viewport, CSS box, hidden/detached state, and document view height
+    /// once `max_dim` is known so any resize or DPR change during async device init probes the
+    /// current target size.
+    pub(super) fn resolve_size(self, canvas: &web_sys::HtmlCanvasElement, max_dim: u32) -> (u32, u32) {
+        let win = web_sys::window();
+        let base_scale = win
+            .as_ref()
+            .map(|w| w.device_pixel_ratio() as f32)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(self.fallback_scale)
+            .max(1e-3);
+        let live_inner_css = win.as_ref().and_then(|w| {
+            let iw = w.inner_width().ok()?.as_f64()? as f32;
+            let ih = w.inner_height().ok()?.as_f64()? as f32;
+            (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
+        });
+        let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
+        let scale = if web_math::viewport_keyboard::pinch_scale_eligible(
+            self.embedded,
+            self.document,
+            self.fit_height,
+            true,
+        ) {
+            let css_for_pinch = if css.0 > 0.0 && css.1 > 0.0 {
+                css
+            } else {
+                live_inner_css.unwrap_or((
+                    self.fallback_inner_size.0 as f32 / base_scale,
+                    self.fallback_inner_size.1 as f32 / base_scale,
+                ))
+            };
+            web_math::viewport_keyboard::pinched_surface_scale(
+                base_scale,
+                super::platform::visual_viewport_scale(),
+                css_for_pinch,
+                max_dim,
+            )
+        } else {
+            base_scale
+        };
+        let inner_w = match live_inner_css {
+            Some((iw, _)) => (iw * scale).round().max(1.0) as u32,
+            None => (self.fallback_inner_size.0 as f32 * (scale / base_scale)).round().max(1.0) as u32,
+        };
+        let inner_h = if self.fit_height {
+            if css.1 > 0.0 {
+                (css.1 * scale).round().max(1.0) as u32
+            } else {
+                0
+            }
+        } else {
+            match live_inner_css {
+                Some((_, ih)) => (ih * scale).round().max(1.0) as u32,
+                None => (self.fallback_inner_size.1 as f32 * (scale / base_scale)).round().max(1.0) as u32,
+            }
+        };
+        let inner = (inner_w, inner_h);
+        let document_view_css = self.document.then(|| {
+            let reported = large_viewport();
+            if reported > 0.0 {
+                reported
+            } else if let Some((_, ih)) = live_inner_css {
+                ih
+            } else {
+                inner.1 as f32 / scale
+            }
+        });
+        let hidden_or_detached = super::health::canvas_hidden_or_detached(canvas);
+        web_math::startup::resolve_webgpu_probe_size(web_math::startup::WebGpuProbeSizeInput {
+            known_physical: self.known_size,
+            hidden_or_detached,
+            css,
+            inner,
+            spec: self.spec_size,
+            scale,
+            fit_height: self.fit_height,
+            document_view_css,
+            document_skirt: SKIRT,
+            max_dim,
+        })
+    }
+}
+
 /// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
 #[derive(Clone)]
 pub(super) struct ResizeRedraw {
@@ -64,17 +194,58 @@ impl Running {
         self.draw.gpu().map_or(CPU_MAX_DIM, |side| side.gpu.device.limits().max_texture_dimension_2d.max(1))
     }
 
+    pub(super) fn pinch_zoom_eligible(&self) -> bool {
+        web_math::viewport_keyboard::pinch_scale_eligible(
+            self.embedded,
+            self.document,
+            self.input.fit_height,
+            matches!(self.draw, super::gpu::Draw::Gpu(_)),
+        )
+    }
+
+    pub(super) fn current_device_scale(&self, window: &Window) -> f32 {
+        let win_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
+        let live = web_sys::window()
+            .map(|w| w.device_pixel_ratio() as f32)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(web_math::viewport_keyboard::sanitize_device_scale);
+        live.unwrap_or_else(|| {
+            if self.input.device_scale.is_finite() && self.input.device_scale > 0.0 {
+                self.input.device_scale
+            } else {
+                win_scale
+            }
+        })
+    }
+
     pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
+        let _ = self.resize_surface_changed(window, size, scale);
+    }
+
+    pub(super) fn resize_surface_changed(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) -> bool {
+        let base_scale = web_math::viewport_keyboard::sanitize_device_scale(scale);
+        self.input.device_scale = base_scale;
         let max_dim = self.max_dim();
         if self.document {
             // The canvas covers a band of the page: size it before the box is measured.
-            let (view, band) = band_css(window, scale, max_dim);
+            let (view, band) = band_css(window, base_scale, max_dim);
             set_band_height(window, band);
             self.app.rt_mut().set_band(band, view);
         }
-        let size = window.canvas().map_or(size, |c| canvas_physical(&c, size, scale));
-        self.suspended = size.width == 0 || size.height == 0;
-        if self.suspended {
+        let css_rect = window.canvas().map(|c| {
+            let r = c.get_bounding_client_rect();
+            (r.width() as f32, r.height() as f32)
+        });
+        let Some(geom) = web_math::viewport_keyboard::resolve_web_surface_geometry(
+            (size.width, size.height),
+            css_rect,
+            base_scale,
+            self.input.pinch_scale,
+            self.pinch_zoom_eligible(),
+            max_dim,
+        ) else {
+            let was_suspended = self.suspended;
+            self.suspended = true;
             self.frame_reports.clear_input();
             self.last_presented = None;
             if let Some(side) = self.draw.gpu_mut() {
@@ -83,12 +254,18 @@ impl Running {
                 let _ = gpu::unconfigure_surface(side);
             }
             if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
-            return;
-        }
-        let next = (size.width.min(max_dim), size.height.min(max_dim));
+            return !was_suspended;
+        };
+        let was_suspended = self.suspended;
+        self.suspended = false;
+        let prev_size = self.size;
+        let prev_scale = self.app.rt().window_scale();
+        let prev_vp = self.app.rt().window_viewport();
+        let next = geom.physical;
         let document = self.document;
         let hidden = !self.shared.is_visible();
         let occluded = self.raf_wake.is_occluded();
+        let mut reconfigured = false;
         if let Some(side) = self.draw.gpu_mut() {
             match web_math::plan_web_surface_resize(
                 side.backend,
@@ -107,6 +284,7 @@ impl Running {
                     side.renderer.disarm_pose();
                     gpu::configure_surface(side);
                     self.last_presented = None;
+                    reconfigured = true;
                 }
                 web_math::WebResizeSurfaceAction::DeferConfigureWhileCovered { size: kept } => {
                     side.config.width = kept.0;
@@ -115,6 +293,7 @@ impl Running {
                     side.renderer.disarm_pose();
                     gpu::on_covered_resized(side);
                     self.last_presented = None;
+                    reconfigured = true;
                 }
                 web_math::WebResizeSurfaceAction::Keep => {}
             }
@@ -124,7 +303,20 @@ impl Running {
             if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             self.size = next;
         }
-        self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
+        self.set_surface_viewport(geom.viewport, geom.scale);
+        was_suspended
+            || reconfigured
+            || self.size != prev_size
+            || (geom.scale - prev_scale).abs() > 1e-4
+            || (geom.viewport.0 - prev_vp.0).abs() > 1e-3
+            || (geom.viewport.1 - prev_vp.1).abs() > 1e-3
+    }
+
+    /// Re-evaluates backing-store physical size and viewport scale after a GPU/CPU mode
+    /// transition (or cold start while already pinch-zoomed), returning `true` when changed.
+    pub(super) fn sync_surface_scale(&mut self, window: &Window) -> bool {
+        let scale = self.current_device_scale(window);
+        self.resize_surface_changed(window, window.inner_size(), scale)
     }
 
     /// Unconfigures this canvas's WebGPU `GPUCanvasContext` if configured, invalidating cached
@@ -179,17 +371,19 @@ impl Running {
     }
 }
 
+fn document_view_css(window: &Window, scale: f32) -> f32 {
+    let scale = scale.max(1e-3);
+    let reported = large_viewport();
+    if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale }
+}
+
 /// A page's band in CSS points: `view`, how much of the document the window shows at once, and
 /// `band`, the canvas that covers it. The view height is the *largest* viewport (`100lvh`), so a
 /// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
 /// stays inside the device's limit; a viewport already at the limit has no skirt.
 pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    let scale = scale.max(1e-3);
-    let reported = large_viewport();
-    let view = if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale };
-    let max = max_dim as f32 / scale;
-    let band = (view + 2.0 * SKIRT).min(max.max(view));
-    (view, band)
+    let view = document_view_css(window, scale);
+    web_math::startup::band_css_for_view(view, scale, SKIRT, max_dim)
 }
 
 /// The canvas's CSS height is its band, in points.
@@ -200,15 +394,4 @@ pub(super) fn set_band_height(window: &Window, band: f32) {
             canvas.style().set_property("height", height.as_str()).ok();
         }
     }
-}
-
-/// The canvas's size in device pixels: its CSS box times `scale` when the browser's own
-/// `devicePixelContentBoxSize` (what winit reports) disagrees, as Chromium's emulated device
-/// scale does by reporting CSS pixels. Trusting it would lay out at a fraction of the box.
-fn canvas_physical(canvas: &web_sys::HtmlCanvasElement, reported: winit::dpi::PhysicalSize<u32>, scale: f32) -> winit::dpi::PhysicalSize<u32> {
-    let rect = canvas.get_bounding_client_rect();
-    let (w, h) = (rect.width() as f32, rect.height() as f32);
-    if w <= 0.0 || h <= 0.0 { return reported; }
-    let fix = |got: u32, css: f32| { let want = (css * scale).round().max(1.0); if (got as f32 - want).abs() > scale.ceil() + 1.0 { want as u32 } else { got } };
-    winit::dpi::PhysicalSize::new(fix(reported.width, w), fix(reported.height, h))
 }

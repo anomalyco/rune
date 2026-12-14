@@ -5,10 +5,13 @@ use super::caps::{
     parse_colorimetry, parse_framerate, unpack_video_frame,
 };
 use super::state::{
-    GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost, MISSING_GSTREAMER_HINT, ResolvedSource,
-    format_gst_error, format_missing_element_error, format_missing_library_error, gst_ns_to_secs,
+    DecodedFrame, FIRST_FRAME_HOLD_MAX, FirstFrameHold, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
+    MISSING_GSTREAMER_HINT, PARK_IDLE, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive,
+    WorkerDriveInput, check_first_frame_hold, decide_worker_drive, format_gst_error,
+    format_missing_element_error, format_missing_library_error, gst_ns_to_secs, is_start_seek,
     next_due, normalize_duration_ns, percent_encode_file_path, run_linux_turn, sanitize_time,
-    secs_to_gst_ns, validate_headers, validate_source_syntax, validate_url,
+    secs_to_gst_ns, should_wake_on_video_frame, validate_headers, validate_source_syntax,
+    validate_url,
 };
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 use std::path::PathBuf;
@@ -45,6 +48,7 @@ struct MockGstHost {
     rate_changes: Vec<f32>,
     stops: usize,
     starts: usize,
+    pulled_notes: usize,
 }
 
 impl MockGstHost {
@@ -130,11 +134,15 @@ impl LinuxMediaHost for MockGstHost {
         self.ended
     }
 
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)> {
-        self.next_frame.take()
+    fn note_pulled(&mut self, _now: rune_core::time::Instant) {
+        self.pulled_notes += 1;
     }
 
-    fn push_frame(&mut self, _frame: ByteFrame, frame_id: u64) -> Result<(), String> {
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)> {
+        self.next_frame.take().map(|(frame, pts)| (DecodedFrame::Bytes(frame), pts, alloc_id()))
+    }
+
+    fn push_frame(&mut self, _frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
         if let Some(err) = self.push_error.clone() {
             return Err(err);
         }
@@ -583,4 +591,300 @@ fn dlopen_missing_gstreamer_library_returns_diagnostic_error() {
     let err = super::abi::dlopen_library(c"lib__rune_nonexistent_gst_test_30__.so.0").unwrap_err();
     assert!(err.contains("lib__rune_nonexistent_gst_test_30__.so.0"), "{err}");
     assert!(err.contains(MISSING_GSTREAMER_HINT), "{err}");
+}
+
+fn base_drive_input(now: rune_core::time::Instant) -> WorkerDriveInput {
+    WorkerDriveInput {
+        kind: Kind::Video,
+        want_playing: false,
+        has_pending_seek: false,
+        seeking: false,
+        eos: false,
+        want_muted: false,
+        has_audio: true,
+        is_parked: false,
+        applied_playing: false,
+        paused_since: None,
+        last_pulled_at: now,
+        now,
+    }
+}
+
+#[test]
+fn paused_video_waits_3s_then_parks_to_null_waits_forever_and_unparks_on_resume_or_seek() {
+    let t0 = rune_core::time::now();
+    let mut input = base_drive_input(t0);
+    input.paused_since = Some(t0);
+
+    // Within 3 s grace window: single bounded wait for the remaining duration.
+    assert_eq!(
+        decide_worker_drive(input),
+        WorkerDrive::WaitBeforePark { remaining: PARK_IDLE, undrawn: false }
+    );
+    input.now = t0 + Duration::from_secs(1);
+    assert_eq!(
+        decide_worker_drive(input),
+        WorkerDrive::WaitBeforePark { remaining: Duration::from_secs(2), undrawn: false }
+    );
+
+    // At 3 s elapsed: tear down pipeline to GST_STATE_NULL.
+    input.now = t0 + PARK_IDLE;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::ParkToNull);
+
+    // Once parked and paused: block indefinitely on condvar (0 wakeups/s).
+    input.is_parked = true;
+    input.now = t0 + Duration::from_secs(60);
+    assert_eq!(decide_worker_drive(input), WorkerDrive::WaitParkedForever);
+
+    // Mute/volume edits while paused & parked must stay parked without rebuilding.
+    input.want_muted = true;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::WaitParkedForever);
+
+    // Resume (play) while drawn -> Unpark to rebuild and seek to parked position.
+    input.want_playing = true;
+    input.last_pulled_at = input.now;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::Unpark);
+
+    // Seeking while paused & parked -> Unpark cleanly even while paused.
+    input.want_playing = false;
+    input.has_pending_seek = true;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::Unpark);
+
+    // User pausing an actively playing clip pauses pipeline with undrawn = false first.
+    let mut user_pause = base_drive_input(t0);
+    user_pause.want_playing = false;
+    user_pause.applied_playing = true;
+    assert_eq!(
+        decide_worker_drive(user_pause),
+        WorkerDrive::PausePipeline { undrawn: false }
+    );
+}
+
+#[test]
+fn muted_and_silent_undrawn_video_pauses_parks_and_resumes_when_pulled() {
+    let t0 = rune_core::time::now();
+    for (want_muted, has_audio) in [(true, true), (false, false)] {
+        let mut input = base_drive_input(t0);
+        input.want_playing = true;
+        input.applied_playing = true;
+        input.want_muted = want_muted;
+        input.has_audio = has_audio;
+        input.last_pulled_at = t0;
+
+        // Within 250 ms draw window: normal playback + unpack.
+        input.now = t0 + UNDRAWN_PAUSE;
+        assert_eq!(decide_worker_drive(input), WorkerDrive::PlayUnpack);
+
+        // Beyond 250 ms without pull(): auto-pause the pipeline.
+        let t_pause = t0 + UNDRAWN_PAUSE + Duration::from_millis(1);
+        input.now = t_pause;
+        assert_eq!(
+            decide_worker_drive(input),
+            WorkerDrive::PausePipeline { undrawn: true }
+        );
+
+        // Once paused while still undrawn: single 3 s countdown, then park to Null, then wait forever.
+        input.applied_playing = false;
+        input.paused_since = Some(t_pause);
+        assert_eq!(
+            decide_worker_drive(input),
+            WorkerDrive::WaitBeforePark { remaining: PARK_IDLE, undrawn: true }
+        );
+
+        input.now = t_pause + PARK_IDLE;
+        assert_eq!(decide_worker_drive(input), WorkerDrive::ParkToNull);
+
+        input.is_parked = true;
+        input.now = t_pause + Duration::from_secs(30);
+        assert_eq!(decide_worker_drive(input), WorkerDrive::WaitParkedForever);
+
+        // When pull() pokes note_pulled(), the parked video unparks and resumes seamlessly.
+        input.last_pulled_at = input.now;
+        assert_eq!(decide_worker_drive(input), WorkerDrive::Unpark);
+
+        // If pulled before the 3 s park elapsed, it resumes directly from Paused without rebuild.
+        input.is_parked = false;
+        assert_eq!(decide_worker_drive(input), WorkerDrive::PlayUnpack);
+    }
+}
+
+#[test]
+fn unmuted_audible_undrawn_video_drops_samples_and_audio_never_auto_pauses() {
+    let t0 = rune_core::time::now();
+
+    // Unmuted video with audio playing while undrawn: keep audio playing, drop video samples
+    // without unpack() or wake_windows().
+    let mut video = base_drive_input(t0);
+    video.want_playing = true;
+    video.applied_playing = true;
+    video.want_muted = false;
+    video.has_audio = true;
+    video.last_pulled_at = t0;
+    video.now = t0 + UNDRAWN_PAUSE + Duration::from_millis(50);
+    assert_eq!(decide_worker_drive(video), WorkerDrive::PlayDropVideo);
+
+    // Once EOS is reached while undrawn, pause instead of spinning on appsink.
+    video.eos = true;
+    assert_eq!(
+        decide_worker_drive(video),
+        WorkerDrive::PausePipeline { undrawn: false }
+    );
+
+    // Audio-only clips have no surface and never pull(), so they must keep playing even muted.
+    let mut audio = base_drive_input(t0);
+    audio.kind = Kind::Audio;
+    audio.want_playing = true;
+    audio.applied_playing = true;
+    audio.want_muted = true;
+    audio.last_pulled_at = t0;
+    audio.now = t0 + Duration::from_secs(10);
+    assert_eq!(decide_worker_drive(audio), WorkerDrive::PlayAudio);
+}
+
+#[test]
+fn redundant_window_wake_suppressed_when_frame_already_queued_or_undrawn() {
+    // Fresh frame when drawn and queue was empty -> wake UI.
+    assert!(should_wake_on_video_frame(false, false, false, false));
+    // Queue already holds an unconsumed latest_frame -> do NOT re-wake windows.
+    assert!(!should_wake_on_video_frame(true, false, false, false));
+    // Undrawn video -> do NOT wake windows for routine frames.
+    assert!(!should_wake_on_video_frame(false, true, false, false));
+    // Metadata change or seek completion still wakes UI even if a frame was queued.
+    assert!(should_wake_on_video_frame(true, false, true, false));
+    assert!(should_wake_on_video_frame(true, false, false, true));
+}
+
+#[test]
+fn hold_first_frame_preserves_pts0_at_start_and_loop_restart_with_bounded_timeout() {
+    let t0 = rune_core::time::now();
+
+    assert!(is_start_seek(0.0, false));
+    assert!(is_start_seek(0.0005, false));
+    assert!(is_start_seek(2.5, true));
+    assert!(!is_start_seek(1.5, false));
+
+    // Not armed or frame not yet stored -> inactive.
+    assert_eq!(
+        check_first_frame_hold(false, Some(t0), true, t0),
+        FirstFrameHold::Inactive
+    );
+    assert_eq!(
+        check_first_frame_hold(true, None, true, t0),
+        FirstFrameHold::Inactive
+    );
+
+    // Armed and pts == 0 frame stored -> holds until consumed by take_frame().
+    assert_eq!(
+        check_first_frame_hold(true, Some(t0), true, t0 + Duration::from_millis(100)),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(100))
+    );
+
+    // Once take_frame() pops latest_frame -> immediately inactive.
+    assert_eq!(
+        check_first_frame_hold(true, Some(t0), false, t0 + Duration::from_millis(16)),
+        FirstFrameHold::Inactive
+    );
+
+    // If UI never consumes within FIRST_FRAME_HOLD_MAX -> expires cleanly without deadlock.
+    assert_eq!(
+        check_first_frame_hold(true, Some(t0), true, t0 + FIRST_FRAME_HOLD_MAX),
+        FirstFrameHold::Expired
+    );
+}
+
+#[test]
+fn run_linux_turn_notes_pulled_only_for_video_pull_not_drive() {
+    let source = MediaSource::Url("https://example.com/clip.mp4".into());
+    let mut ctl = video_control();
+    let mut host = MockGstHost::new();
+    let t0 = rune_core::time::now();
+
+    // drive() (push_video = false) must NOT mark the video as drawn.
+    let _ = run_linux_turn(&mut ctl, &source, &[], &mut host, t0, false);
+    assert_eq!(host.pulled_notes, 0);
+
+    // pull() (push_video = true) marks the video as drawn every turn.
+    let _ = run_linux_turn(&mut ctl, &source, &[], &mut host, t0 + Duration::from_millis(16), true);
+    assert_eq!(host.pulled_notes, 1);
+
+    // Audio clips never call note_pulled even if push_video were true.
+    let mut audio_ctl = audio_control();
+    let mut audio_host = MockGstHost::new();
+    let _ = run_linux_turn(&mut audio_ctl, &source, &[], &mut audio_host, t0, true);
+    assert_eq!(audio_host.pulled_notes, 0);
+}
+
+#[test]
+fn hold_first_frame_expiry_into_muted_undrawn_wait_sets_undrawn_and_wakes_on_pull() {
+    let t0 = rune_core::time::now();
+
+    // Off-screen muted video started playing right away: hold_first_frame holds frame 0 in Paused
+    // (`applied_playing == false`, `paused_since == Some(t0)`) until FIRST_FRAME_HOLD_MAX expires.
+    let t_expire = t0 + FIRST_FRAME_HOLD_MAX;
+    assert_eq!(
+        check_first_frame_hold(true, Some(t0), true, t_expire),
+        FirstFrameHold::Expired
+    );
+
+    // Immediately after hold expiry, `now - last_pulled_at == 500 ms > UNDRAWN_PAUSE`, yet
+    // `applied_playing` is STILL false (never entered Playing). `decide_worker_drive` MUST return
+    // `WaitBeforePark { undrawn: true }` so the worker sets `undrawn_suppressed = true` before
+    // sleeping and wakes immediately when the video returns onscreen.
+    let mut input = base_drive_input(t_expire);
+    input.want_playing = true;
+    input.want_muted = true;
+    input.applied_playing = false;
+    input.paused_since = Some(t0);
+    input.last_pulled_at = t0;
+    assert_eq!(
+        decide_worker_drive(input),
+        WorkerDrive::WaitBeforePark {
+            remaining: PARK_IDLE - FIRST_FRAME_HOLD_MAX,
+            undrawn: true,
+        }
+    );
+
+    // Returning onscreen calls note_pulled(t_return), immediately switching back to PlayUnpack.
+    let t_return = t_expire + Duration::from_millis(100);
+    input.now = t_return;
+    input.last_pulled_at = t_return;
+    assert_eq!(decide_worker_drive(input), WorkerDrive::PlayUnpack);
+}
+
+#[test]
+fn hold_first_frame_stays_held_after_take_frame_until_gpu_submit_clears_it() {
+    let t0 = rune_core::time::now();
+    // Phase 1: frame 0 queued in latest_frame (awaiting take_frame).
+    let latest_queued = true;
+    let held_frame_id: Option<u64> = None;
+    assert_eq!(
+        check_first_frame_hold(
+            true,
+            Some(t0),
+            latest_queued || held_frame_id.is_some(),
+            t0 + Duration::from_millis(16),
+        ),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(16))
+    );
+
+    // Phase 2: take_frame popped latest_frame and pushed frame_id = 1 to NativeSurface while an
+    // async SurfaceRenderer is still compiling shaders: hold MUST stay active so frame 1/2 cannot
+    // overwrite frame 0 before SurfaceRenderer::submit draws it.
+    let latest_queued = false;
+    let held_frame_id = Some(1u64);
+    assert_eq!(
+        check_first_frame_hold(
+            true,
+            Some(t0),
+            latest_queued || held_frame_id.is_some(),
+            t0 + Duration::from_millis(80),
+        ),
+        FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - Duration::from_millis(80))
+    );
+
+    // Phase 3: SurfaceRenderer::submit submits frame_id = 1, clearing hold_first_frame + held_frame_id.
+    assert_eq!(
+        check_first_frame_hold(false, None, false, t0 + Duration::from_millis(90)),
+        FirstFrameHold::Inactive
+    );
 }

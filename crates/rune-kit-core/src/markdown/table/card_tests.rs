@@ -215,12 +215,35 @@ fn wide_table_card_aligns_wrapped_header_clips_hover_streams_and_overlays_bar_wi
             assert!(bar_opacity(&rt) > 0.9, "scale={scale}: overlay bar reveals on table hover");
 
             let want = hover.premul(1.0);
-            let r1_hover = rt.instances.iter().find(|i| {
-                i.params[1] == rune::render::KIND_RECT
-                    && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
-                    && (i.rect[1] - r1[1] * scale).abs() < 2.0
-            }).expect("hovered last row paints overlay");
-            let clip_r = rune::render::unpack_clip_radii(r1_hover.fade[3]);
+            let (r1_idx, r1_hover) = rt
+                .instances
+                .iter()
+                .enumerate()
+                .find(|(_, i)| {
+                    i.params[1] == rune::render::KIND_RECT
+                        && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+                        && (i.rect[1] - r1[1] * scale).abs() < 2.0
+                })
+                .expect("hovered last row paints overlay");
+            let mut clip_r = rune::render::unpack_clip_radii(r1_hover.fade[3]);
+            if clip_r == [0.0; 4] {
+                let mut layers = Vec::new();
+                for inst in &rt.instances[..r1_idx] {
+                    if inst.params[1] == rune::render::KIND_LAYER {
+                        layers.push(inst);
+                    } else if inst.params[1] == rune::render::KIND_LAYER_END {
+                        layers.pop();
+                    }
+                }
+                if let Some(radii) = layers
+                    .iter()
+                    .rev()
+                    .map(|l| rune::render::unpack_clip_radii(l.fade[3]))
+                    .find(|&r| r != [0.0; 4])
+                {
+                    clip_r = radii;
+                }
+            }
             assert!((clip_r[2] - 4.0 * scale).abs() < 0.01 && (clip_r[3] - 4.0 * scale).abs() < 0.01, "bottom hover corners clip to 4pt: {clip_r:?}");
 
             let (lx, ly) = rt.find("https://example.com/bottom").expect("bottom-row link present");

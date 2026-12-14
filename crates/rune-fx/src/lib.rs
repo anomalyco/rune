@@ -17,6 +17,9 @@ mod binds;
 mod catalog;
 mod cpu;
 mod fill;
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 mod pack;
 mod params;
 mod pipes;

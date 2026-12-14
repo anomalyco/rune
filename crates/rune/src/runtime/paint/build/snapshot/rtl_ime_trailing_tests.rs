@@ -708,7 +708,10 @@ fn trailing_on_last_line_works_under_custom_text_measurer() {
 
     // 7. Narrowing `fit_msg` from 100pt to 60pt wraps "0123456789ab" into 2 full 60pt lines
     //    (60 + 8 + 40 > 60) and transitions trailing child cleanly onto a new line below.
-    rt.update(|s, _| s.width = 60.0);
+    rt.update(|s, tx| {
+        s.width = 60.0;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     let els_narrow = rt.elements();
     let fit_msg2 = find_el(&els_narrow, "fit_msg").rect;

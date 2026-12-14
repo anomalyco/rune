@@ -23,7 +23,7 @@ use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions, Save
 pub(super) mod live;
 
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-pub(super) use live::{show, show_files, show_outcome, show_save, show_standalone_outcome};
+pub(super) use live::{show, show_files, show_folders, show_outcome, show_save, show_standalone_outcome};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +35,20 @@ pub(super) const DEFAULT_SAVE_FILTER_LABEL: &str = "Format:";
 /// Returns `Some(s)` when `opt` is non-blank and free of interior NUL characters.
 pub(super) fn non_blank_label(opt: Option<&str>) -> Option<&str> {
     opt.filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+}
+
+/// Clears options ignored by folder dialogs (`file_name` and `filters`) before constructing an
+/// `rfd::AsyncFileDialog`, so `rfd`'s macOS backend never appends `file_name` onto
+/// `starting_directory` during `pick_folder` / `pick_folders`.
+pub(super) fn sanitize_rfd_options(
+    kind: FileDialogKind,
+    mut options: FileDialogOptions,
+) -> FileDialogOptions {
+    if kind == FileDialogKind::Folder {
+        options.file_name = None;
+        options.filters.clear();
+    }
+    options
 }
 
 /// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
@@ -84,7 +98,7 @@ impl OpenPanelConfig {
             can_choose_directories: kind == FileDialogKind::Folder
                 || (kind == FileDialogKind::Open && options.allow_directories),
             can_create_directories: kind == FileDialogKind::Folder,
-            allows_multiple_selection: multiple && kind == FileDialogKind::Open,
+            allows_multiple_selection: multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder),
             title: (!options.title.is_empty()).then(|| options.title.clone()),
             directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
             file_name: if kind == FileDialogKind::Open {

@@ -12,6 +12,7 @@ impl Host {
 
     /// Whether the window opened without its accessibility adapter and its first frame is up.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
     pub(in crate::window) fn a11y_owed(&self) -> bool {
         self.win.as_ref().is_some_and(|w| w.native.a11y_start.owed(w.first_frame.ready()))
     }
@@ -21,6 +22,7 @@ impl Host {
     /// window's content change so they ask again; on Linux the turn's own sync sends the tree, and
     /// the focus and place its events carried while it had no adapter are restored first.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
     pub(in crate::window) fn a11y_after_frame(&mut self) {
         if !self.a11y_owed() { return; }
         let Some(w) = self.win.as_ref() else { return };

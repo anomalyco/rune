@@ -15,7 +15,7 @@ use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
 use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
-use tracing::warn;
+use crate::tracing::warn;
 
 use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};

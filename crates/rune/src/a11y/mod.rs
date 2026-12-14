@@ -19,6 +19,7 @@ pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, Semantic
 pub(crate) mod actions;
 #[cfg(test)]
 mod actions_tests;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) mod android;
 #[cfg(test)]
 mod announce_tests;
@@ -35,11 +36,13 @@ mod covered_tests;
 mod current_tests;
 #[cfg(test)]
 mod custom_actions_tests;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) mod dump;
 #[cfg(test)]
 mod dump_tests;
 #[cfg(test)]
 mod help_name_tests;
+#[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios;
 #[cfg(test)]
 mod ios_tests;
@@ -90,7 +93,7 @@ pub(crate) fn macos_assistive_client_active() -> bool { false }
 /// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
 /// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
 /// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))), allow(dead_code))]
 pub(crate) fn system_screen_reader_active() -> bool {
     #[cfg(all(feature = "accessibility", target_os = "macos"))]
     return macos::screen_reader_active();
@@ -449,7 +452,7 @@ impl AccessibilityLink {
         self.update_paced_with_interval(rt, throttle, now, throttle::SYNC_INTERVAL)
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
     pub(super) fn update_paced_with_interval(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -470,8 +473,16 @@ impl AccessibilityLink {
         let view = rt.semantic_view();
         let mut streaming = live_visible && tree::streaming_active(view);
         let mut motion = live_visible && view.non_streaming_motion_active();
+        let pending_commit = tree::has_pending_commit(view);
+        if streaming
+            && !dragging
+            && !rt.a11y_scroll_active()
+            && !rt.host.window_motion_moving()
+        {
+            motion = false;
+        }
         let commit_free_streaming = streaming
-            && !tree::has_pending_commit(view)
+            && !pending_commit
             && !matches!(*throttle, throttle::State::Holding { .. });
         let dirty = tree::dirty_state_for_turn(view, dragging);
         if commit_free_streaming {
@@ -526,7 +537,7 @@ impl AccessibilityLink {
     /// Runs paced tree building and `dispatch`, recording the full combined
     /// `update_paced_with_interval + dispatch` duration into `last_sync_dur` so
     /// [`throttle::adaptive_interval`] reflects total accessibility work.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
     pub(super) fn sync_paced_with(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -550,64 +561,60 @@ impl AccessibilityLink {
 }
 
 /// One surface's platform adapter.
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub(crate) struct Adapter {
     link: AccessibilityLink,
     throttle: throttle::State,
     last_sync_dur: std::time::Duration,
-    #[cfg(all(feature = "accessibility", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     inner: windows::Adapter,
-    #[cfg(all(feature = "accessibility", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     inner: macos::Adapter,
-    #[cfg(all(feature = "accessibility", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     inner: unix::Adapter,
 }
 
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 impl Adapter {
-    /// An adapter for `window`, waking its host with `wake`. `None` where Rune has no adapter
-    /// (the `accessibility` feature off, the web, iOS).
+    /// An adapter for `window`, waking its host with `wake`.
     #[allow(unused_variables)]
     pub(crate) fn new(window: &winit::window::Window, wake: crate::Waker) -> Option<Self> {
         let link = AccessibilityLink::with_wake(wake);
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         return windows::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
             .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
-        #[cfg(all(feature = "accessibility", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         return macos::Adapter::new(window, Activation(link.shared.clone()), Actions(link.shared.clone()))
             .map(|inner| Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner });
-        #[cfg(all(feature = "accessibility", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         return Self::surface(link);
-        #[allow(unreachable_code)]
-        None
     }
 
     /// An adapter for a surface with no winit window (a Linux layer surface), on platforms where
     /// the tree needs no window handle.
     #[allow(unused_variables, dead_code)]
     pub(crate) fn windowless(wake: crate::Waker) -> Option<Self> {
-        #[cfg(all(feature = "accessibility", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         return Self::surface(AccessibilityLink::with_wake(wake));
-        #[allow(unreachable_code)]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
-    #[cfg(all(feature = "accessibility", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn surface(link: AccessibilityLink) -> Option<Self> {
         let shared = &link.shared;
         let inner = unix::Adapter::new(Activation(shared.clone()), Actions(shared.clone()), Deactivation(shared.clone()));
         Some(Adapter { link, throttle: throttle::State::default(), last_sync_dur: std::time::Duration::ZERO, inner })
     }
 
-    #[allow(unused_variables)]
     fn send(&mut self, update: TreeUpdate) {
-        #[cfg(feature = "accessibility")]
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         self.inner.update(update);
     }
 
     /// The window gained or lost key focus. Windows tracks it from the window's own messages.
     #[allow(unused_variables)]
     pub(crate) fn focus(&mut self, focused: bool) {
-        #[cfg(all(feature = "accessibility", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.inner.focus(focused);
     }
 
@@ -615,7 +622,7 @@ impl Adapter {
     /// places the tree from it.
     #[allow(unused_variables)]
     pub(crate) fn bounds(&mut self, outer: [f64; 4], inner: [f64; 4]) {
-        #[cfg(all(feature = "accessibility", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         self.inner.bounds(outer, inner);
     }
 
@@ -629,19 +636,18 @@ impl Adapter {
     }
 
     /// Runs what the adapter heard on `rt`: activation, deactivation and actions. True when
-    /// an action was queued for the next frame. Windows hosts call it from the wake, not from
-    /// `about_to_wait`, where a redraw request would wait for the loop's next wake.
+    /// an action was queued for the next frame.
     pub(crate) fn receive_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
         let queued = self.link.receive(rt, name);
         if !rt.a11y_active() {
             self.throttle.reset();
             self.last_sync_dur = std::time::Duration::ZERO;
-            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
             self.inner.clear_pending_events();
-            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             self.inner.deactivate();
         } else {
-            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             self.inner.ensure_active();
         }
         queued
@@ -651,7 +657,6 @@ impl Adapter {
     /// adapter existed asks again.
     #[cfg(target_os = "windows")]
     pub(crate) fn notify_structure(&self) {
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
         self.inner.notify(tree::Changes { structure: true, moved: false }, false, crate::time::now());
     }
 
@@ -660,7 +665,7 @@ impl Adapter {
     /// redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
         let throttle = self.throttle.deadline();
-        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let min_opt = |a: Option<crate::time::Instant>, b: Option<crate::time::Instant>| match (a, b) {
                 (Some(x), Some(y)) => Some(x.min(y)),
@@ -672,7 +677,7 @@ impl Adapter {
             #[cfg(target_os = "macos")]
             return due;
         }
-        #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos"))))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         throttle
     }
 
@@ -683,13 +688,11 @@ impl Adapter {
     }
 
     /// Sends the tree's changes since the last update, deferring geometry-only updates while
-    /// non-streaming motion runs (bounded by [`throttle::MOTION_MAX_DEFER`]) and pacing
-    /// streaming / background poll commits using an adaptive post-sync cooldown measured over
-    /// the full tree-build + platform-dispatch duration.
+    /// non-streaming motion runs and pacing streaming / background poll commits adaptively.
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let now = crate::time::now();
-        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.inner.try_deactivate_idle(now) {
             #[cfg(target_os = "windows")]
             self.inner.clear_pending_events();
@@ -703,24 +706,15 @@ impl Adapter {
             &mut self.last_sync_dur,
             crate::time::now,
             |rt, update| {
-                #[cfg(all(
-                    feature = "accessibility",
-                    any(target_os = "windows", target_os = "macos", target_os = "linux")
-                ))]
                 self.inner.update(update);
-                #[cfg(all(feature = "accessibility", target_os = "windows"))]
+                #[cfg(target_os = "windows")]
                 self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
-                #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+                #[cfg(not(target_os = "windows"))]
                 let _ = rt;
-                #[cfg(not(all(
-                    feature = "accessibility",
-                    any(target_os = "windows", target_os = "macos", target_os = "linux")
-                )))]
-                let _ = update;
             },
         );
         if !synced {
-            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
             if rt.a11y_motion_active() {
                 self.inner.defer_pending_events_for_motion();
             } else {
@@ -730,9 +724,9 @@ impl Adapter {
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let now = crate::time::now();
-        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if self.inner.try_deactivate_idle(now) {
             #[cfg(target_os = "windows")]
             self.inner.clear_pending_events();
@@ -746,7 +740,7 @@ impl Adapter {
             self.dispatch(rt, update);
             self.last_sync_dur = crate::time::now().saturating_duration_since(sync_start);
         } else {
-            #[cfg(all(feature = "accessibility", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
             if rt.a11y_motion_active() {
                 self.inner.defer_pending_events_for_motion();
             } else {
@@ -755,12 +749,48 @@ impl Adapter {
         }
     }
 
-    #[cfg_attr(not(all(feature = "accessibility", target_os = "windows")), allow(unused_variables))]
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     fn dispatch(&mut self, rt: &crate::runtime::RuntimeCore, update: TreeUpdate) {
         self.send(update);
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         self.inner.notify(rt.a11y_changes(), rt.a11y_motion_active(), crate::time::now());
     }
+}
+
+/// Uninhabited desktop accessibility adapter when OS accessibility is compiled out
+/// (`accessibility` feature disabled, or targets without a desktop AccessKit adapter).
+///
+/// Lets LLVM prove `Option<Adapter>` is always `None` so host accessibility dispatch and
+/// `a11y::tree` fold away completely from lean builds while [`Runtime::accessibility_tree`]
+/// stays available when called directly.
+#[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
+#[allow(dead_code)]
+pub(crate) enum Adapter {}
+
+#[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]
+#[allow(dead_code)]
+impl Adapter {
+    #[inline(always)]
+    pub(crate) fn new(_window: &winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
+    #[inline(always)]
+    pub(crate) fn windowless(_wake: crate::Waker) -> Option<Self> { None }
+    #[inline(always)]
+    pub(crate) fn focus(&mut self, _focused: bool) { match *self {} }
+    #[inline(always)]
+    pub(crate) fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
+    #[inline(always)]
+    pub(crate) fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
+    #[inline(always)]
+    pub(crate) fn receive_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
+    #[cfg(target_os = "windows")]
+    #[inline(always)]
+    pub(crate) fn notify_structure(&self) { match *self {} }
+    #[inline(always)]
+    pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> { match *self {} }
+    #[inline(always)]
+    pub(crate) fn is_deferred(&self) -> bool { match *self {} }
+    #[inline(always)]
+    pub(crate) fn sync_core(&mut self, _rt: &mut crate::runtime::RuntimeCore) { match *self {} }
 }
 
 /// `RUNE_A11Y_LOG=1`: log activations, actions and updates to stderr.

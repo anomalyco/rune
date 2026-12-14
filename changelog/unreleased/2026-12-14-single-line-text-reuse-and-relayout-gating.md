@@ -1,0 +1,1 @@
+- Perf: keep un-elided single-line (`!wrap`) `TextLayout`s across Taffy leaf measurement, width-changing `Relayout` passes (`Alignment::Start` `.truncate()` / `max_lines`), and non-memo `Rebuild` passes, and gate redundant `Relayout` full-tree pre-scans (`dirty_text_nodes`, `reused` epoch checks, `aspect_fit`, `trailing_last_line`, and auto `line_widgets`).

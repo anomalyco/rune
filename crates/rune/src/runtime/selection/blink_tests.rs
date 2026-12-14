@@ -221,3 +221,43 @@ fn pulse_mode_follows_cosine_curve_resets_on_activity_and_rests_at_idle_cutoff()
     assert_eq!(pulse_alpha(0.5, 0.0), 1.0);
     assert_eq!(pulse_alpha(0.5, f64::INFINITY), 1.0);
 }
+
+#[test]
+fn hard_state_and_peek_hard_step_track_visible_hidden_resting_and_reject_mismatches() {
+    let mut blink = CaretBlink::default();
+    let target = fp(9, 4, 12);
+    let other = fp(9, 5, 12);
+    let timing = CaretBlinkTiming { on: 0.5, off: 0.5 };
+    let mode = BlinkMode::Hard(timing);
+
+    assert_eq!(blink.hard_state(), None);
+    assert_eq!(blink.peek_hard_step(target, 0.0, timing, 0.0), None);
+
+    let _ = blink.step(BlinkEvent::Observe { target, mode, now: 1.0 });
+    assert_eq!(blink.hard_state(), Some((target, 1.0)));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 1.25), Some((1.0, Some(1.5))));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 1.5), Some((0.0, Some(2.0))));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 2.0), Some((1.0, Some(2.5))));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 61.0), Some((1.0, None)));
+
+    // Mismatched target, started, backwards clock, or invalid timing fail closed.
+    assert_eq!(blink.peek_hard_step(other, 1.0, timing, 1.5), None);
+    assert_eq!(blink.peek_hard_step(target, 1.1, timing, 1.5), None);
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 0.5), None);
+    assert_eq!(
+        blink.peek_hard_step(target, 1.0, CaretBlinkTiming { on: 0.0, off: 0.5 }, 1.5),
+        None
+    );
+
+    // Tick into Resting: hard_state becomes None while peek_hard_step still resolves Resting >= 60s.
+    let (attempt, _) = blink.due().unwrap();
+    let _ = blink.step(BlinkEvent::Tick { attempt, now: 61.0, timing });
+    assert_eq!(blink.hard_state(), None);
+    assert!(matches!(blink.state(), BlinkState::Resting { .. }));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 61.0), Some((1.0, None)));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 60.0), None);
+
+    // Activity resets cleanly and fails closed.
+    blink.activity();
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 61.0), None);
+}

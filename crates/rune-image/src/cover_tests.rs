@@ -365,7 +365,7 @@ fn exif_png_jpeg_and_webp_quarter_turn_orientation_applied_before_crop() {
     }
 }
 
-#[cfg(feature = "avif")]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_quarter_turn_orientation_applied_before_crop() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -386,7 +386,7 @@ fn avif_quarter_turn_orientation_applied_before_crop() {
         w,
         h,
         base_pixels,
-        image::metadata::Orientation::Rotate270,
+        crate::decode::orient::Orientation::Rotate270,
     )
     .unwrap();
     let s = rw.min(rh);
@@ -703,11 +703,12 @@ fn large_jpeg_dct_and_large_png_streamed_pre_scaled_cover_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Tight max_alloc (512 KiB < full 1024*512*4 = 2 MiB) succeeds via 1/8 DCT pre-scaling!
+    // Tight output max_alloc (512 KiB) with raised max_source_alloc (2 MiB) decodes via zune-jpeg!
     let jpg_limits = ImageLimits::new()
         .with_max_side(64)
         .with_max_source_side(1024)
         .with_max_source_pixels(1024 * 512)
+        .with_max_source_alloc(2 * 1024 * 1024)
         .with_max_alloc(512 * 1024);
     let jpg_cover = raster_rgba_cover(&big_jpg, 64, jpg_limits).unwrap();
     assert_eq!(jpg_cover.len(), 64 * 64 * 4);

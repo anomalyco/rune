@@ -45,7 +45,11 @@ impl ImageAtlas {
             }
             return;
         }
-        if self.gpu_budget_active() && !p.is_tail_page() {
+        let has_pending = !p.pending.is_empty();
+        let is_deferred = |slot: &crate::slots::Slot| -> bool {
+            has_pending && p.pending.iter().any(|w| w.same_slot(slot.x, slot.y, slot.w))
+        };
+        if self.gpu_budget_active() && !self.budget_indices_dirty && !p.is_tail_page() {
             for &key @ (id, _level) in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key)
                     && slot.page == page
@@ -53,6 +57,7 @@ impl ImageAtlas {
                     && slot.upload_rev != 0
                     && slot.x + slot.w <= p.width
                     && slot.y + slot.h <= p.height
+                    && !is_deferred(slot)
                 {
                     out.push((id, slot.upload_rev));
                 }
@@ -65,6 +70,7 @@ impl ImageAtlas {
                 && slot.upload_rev != 0
                 && slot.x + slot.w <= p.width
                 && slot.y + slot.h <= p.height
+                && !is_deferred(slot)
             {
                 out.push((id, slot.upload_rev));
             }
@@ -130,7 +136,7 @@ impl ImageAtlas {
             let Some(s) = self.slots.get(&key) else {
                 return true;
             };
-            !s.shown
+            !s.exposure.is_shown()
                 || (s.frame == 0
                     && !s.relocate
                     && !self.starts.contains_key(&id)
@@ -176,6 +182,7 @@ impl ImageAtlas {
         self.unmanaged_slots.clear();
         self.unmanaged_pages.clear();
         self.budget_pages_dirty = false;
+        self.budget_indices_dirty = false;
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reloads);
@@ -234,7 +241,7 @@ impl ImageAtlas {
             let sr = [slot.x, slot.y, slot.w, slot.h];
             rects.iter().any(|&r| crate::pixels::rect_contains(r, sr))
         };
-        if self.gpu_budget_active() && !p.is_tail_page() && !p.is_standalone_image() {
+        if self.gpu_budget_active() && !self.budget_indices_dirty && !p.is_tail_page() && !p.is_standalone_image() {
             self.unmanaged_slots
                 .iter()
                 .all(|k| self.slots.get(k).is_none_or(check))

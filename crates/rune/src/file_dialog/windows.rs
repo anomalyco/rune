@@ -59,7 +59,7 @@ pub(super) fn dialog_options(
     if kind == FileDialogKind::Folder {
         flags |= FOS_PICKFOLDERS;
     }
-    if kind == FileDialogKind::Open && multiple {
+    if matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) && multiple {
         flags |= FOS_ALLOWMULTISELECT;
     }
     if options.add_to_recent {
@@ -314,7 +314,7 @@ fn complete_slot(slot: &Mutex<Slot>, outcome: DialogOutcome) {
 fn cancelled_answer(kind: FileDialogKind, multiple: bool) -> DialogAnswer {
     match kind {
         FileDialogKind::Save => DialogAnswer::Saved(None),
-        FileDialogKind::Open if multiple => DialogAnswer::Many(None),
+        FileDialogKind::Open | FileDialogKind::Folder if multiple => DialogAnswer::Many(None),
         FileDialogKind::Open | FileDialogKind::Folder => DialogAnswer::Single(None),
     }
 }
@@ -329,6 +329,13 @@ pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> Fi
 #[cfg(feature = "native-file-dialog")]
 pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesResult {
     show_outcome(FileDialogKind::Open, true, options, None)
+        .await
+        .map(DialogAnswer::into_many)
+}
+
+#[cfg(feature = "native-file-dialog")]
+pub(super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesResult {
+    show_outcome(FileDialogKind::Folder, true, options, None)
         .await
         .map(DialogAnswer::into_many)
 }
@@ -453,15 +460,11 @@ fn run_dialog(
             match unsafe { dialog.Show(Some(owner)) } {
                 Ok(()) => {}
                 Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => {
-                    return Ok(if kind == FileDialogKind::Open && multiple {
-                        DialogAnswer::Many(None)
-                    } else {
-                        DialogAnswer::Single(None)
-                    });
+                    return Ok(cancelled_answer(kind, multiple));
                 }
                 Err(err) => return Err(com_error(err)),
             }
-            if kind == FileDialogKind::Open && multiple {
+            if multiple {
                 // SAFETY: `open_dialog` completed with `S_OK`.
                 let items = unsafe { open_dialog.GetResults().map_err(com_error)? };
                 // SAFETY: `items` is a live `IShellItemArray` on this STA thread.

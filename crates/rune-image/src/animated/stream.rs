@@ -638,11 +638,11 @@ impl StreamMotion {
                 for _ in 0..index {
                     frames.next()?.ok()?;
                 }
-                let mut buf = frames.next()?.ok()?.into_buffer();
+                let mut frame = frames.next()?.ok()?;
                 if let Some(transform) = &self.transform {
-                    transform.apply_rgba(&mut buf);
+                    transform.apply_rgba(&mut frame.rgba);
                 }
-                let (w, h) = (buf.width(), buf.height());
+                let (w, h) = (frame.width, frame.height);
                 let max_source_side = if self.max_px.is_some() {
                     self.limits.max_source_side()
                 } else {
@@ -651,7 +651,7 @@ impl StreamMotion {
                 let (w, h, mut raw) = crate::mips::maybe_downsample_rgba_with_max_source(
                     w,
                     h,
-                    buf.into_raw(),
+                    frame.rgba,
                     self.max_px,
                     max_source_side,
                 )

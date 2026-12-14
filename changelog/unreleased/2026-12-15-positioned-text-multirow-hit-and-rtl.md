@@ -1,0 +1,1 @@
+- Fixed `PositionedText` hit-testing, RTL direction inference, and AccessKit chunking on multi-row and multi-column lines without `'\n'` breaks by scoping outer-edge/inner scans, per-character direction lookup, `edge_line_hit`, and a11y chunks to matching visual rows (with two-column gap parity).

@@ -45,9 +45,8 @@ struct Tracked {
     weak: Weak<NativeViewInner>,
 }
 
-/// Per-canvas coordinator managing hosted [`El::native_view`](crate::El::native_view) DOM overlay
-/// wrappers and focus handoff for one Rune web bridge instance.
-pub(crate) struct NativeViews {
+/// Concrete per-canvas coordinator stored behind [`NativeViews`]'s lazy hook shell.
+struct NativeViewsInner {
     host_id: u64,
     handle: JsValue,
     tracked: Vec<Tracked>,
@@ -55,7 +54,7 @@ pub(crate) struct NativeViews {
     inbox: Rc<FocusInbox>,
 }
 
-impl NativeViews {
+impl NativeViewsInner {
     pub(crate) fn new(handle: JsValue) -> Self {
         Self {
             host_id: next_host_id(),
@@ -192,8 +191,213 @@ impl NativeViews {
     }
 }
 
-impl Drop for NativeViews {
+impl Drop for NativeViewsInner {
     fn drop(&mut self) {
         self.detach_all();
+    }
+}
+
+#[allow(clippy::type_complexity)]
+struct NativeViewWebHooks {
+    create: fn(JsValue, Option<Rc<dyn Fn()>>) -> Box<dyn std::any::Any>,
+    set_wake: fn(&dyn std::any::Any, Rc<dyn Fn()>),
+    schedule_focus: fn(&dyn std::any::Any, ResponderCommand),
+    has_pending_focus_events: fn(&dyn std::any::Any) -> bool,
+    take_focus_events: fn(&dyn std::any::Any) -> Vec<PlatformFocusEvent>,
+    has_hosted_first_responder: fn(&dyn std::any::Any) -> bool,
+    schedule_reclaim_on_rune_press: fn(&dyn std::any::Any),
+    sync: fn(&mut dyn std::any::Any, &[NativeViewDraw], f32, f64),
+    detach_all: fn(&mut dyn std::any::Any),
+    drop_inner: fn(Box<dyn std::any::Any>),
+}
+
+static WEB_NATIVE_VIEW_HOOK: crate::runtime::hooks::HookSlot<NativeViewWebHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+fn create_impl(handle: JsValue, wake: Option<Rc<dyn Fn()>>) -> Box<dyn std::any::Any> {
+    let inner = NativeViewsInner::new(handle);
+    if let Some(wake) = wake {
+        inner.set_wake(wake);
+    }
+    Box::new(inner)
+}
+
+fn downcast_ref(inner: &dyn std::any::Any) -> &NativeViewsInner {
+    inner
+        .downcast_ref::<NativeViewsInner>()
+        .expect("web NativeViews hook state type mismatch")
+}
+
+fn downcast_mut(inner: &mut dyn std::any::Any) -> &mut NativeViewsInner {
+    inner
+        .downcast_mut::<NativeViewsInner>()
+        .expect("web NativeViews hook state type mismatch")
+}
+
+fn set_wake_impl(inner: &dyn std::any::Any, wake: Rc<dyn Fn()>) {
+    downcast_ref(inner).set_wake(wake);
+}
+
+fn schedule_focus_impl(inner: &dyn std::any::Any, cmd: ResponderCommand) {
+    downcast_ref(inner).schedule_focus(cmd);
+}
+
+fn has_pending_focus_events_impl(inner: &dyn std::any::Any) -> bool {
+    downcast_ref(inner).has_pending_focus_events()
+}
+
+fn take_focus_events_impl(inner: &dyn std::any::Any) -> Vec<PlatformFocusEvent> {
+    downcast_ref(inner).take_focus_events()
+}
+
+fn has_hosted_first_responder_impl(inner: &dyn std::any::Any) -> bool {
+    downcast_ref(inner).has_hosted_first_responder()
+}
+
+fn schedule_reclaim_on_rune_press_impl(inner: &dyn std::any::Any) {
+    downcast_ref(inner).schedule_reclaim_on_rune_press();
+}
+
+fn sync_impl(inner: &mut dyn std::any::Any, draws: &[NativeViewDraw], scale: f32, doc_y: f64) {
+    downcast_mut(inner).sync(draws, scale, doc_y);
+}
+
+fn detach_all_impl(inner: &mut dyn std::any::Any) {
+    downcast_mut(inner).detach_all();
+}
+
+fn drop_inner_impl(boxed: Box<dyn std::any::Any>) {
+    if let Ok(mut inner) = boxed.downcast::<NativeViewsInner>() {
+        inner.detach_all();
+    }
+}
+
+#[inline]
+pub(crate) fn register_native_views() {
+    if WEB_NATIVE_VIEW_HOOK.get().is_some() {
+        return;
+    }
+    register_native_views_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_native_views_cold() {
+    WEB_NATIVE_VIEW_HOOK.register(NativeViewWebHooks {
+        create: create_impl,
+        set_wake: set_wake_impl,
+        schedule_focus: schedule_focus_impl,
+        has_pending_focus_events: has_pending_focus_events_impl,
+        take_focus_events: take_focus_events_impl,
+        has_hosted_first_responder: has_hosted_first_responder_impl,
+        schedule_reclaim_on_rune_press: schedule_reclaim_on_rune_press_impl,
+        sync: sync_impl,
+        detach_all: detach_all_impl,
+        drop_inner: drop_inner_impl,
+    });
+}
+
+/// Per-canvas coordinator managing hosted [`El::native_view`](crate::El::native_view) DOM overlay
+/// wrappers and focus handoff, lazily initialized through [`WEB_NATIVE_VIEW_HOOK`].
+pub(crate) struct NativeViews {
+    handle: JsValue,
+    wake: std::cell::RefCell<Option<Rc<dyn Fn()>>>,
+    inner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
+}
+
+impl NativeViews {
+    pub(crate) fn new(handle: JsValue) -> Self {
+        Self {
+            handle,
+            wake: std::cell::RefCell::new(None),
+            inner: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        *self.wake.borrow_mut() = Some(Rc::clone(&wake));
+        if let Some(inner) = self.inner.borrow().as_deref()
+            && let Some(h) = WEB_NATIVE_VIEW_HOOK.get()
+        {
+            (h.set_wake)(inner, wake);
+        }
+    }
+
+    pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
+        let Some(h) = WEB_NATIVE_VIEW_HOOK.get() else {
+            return;
+        };
+        let mut slot = self.inner.borrow_mut();
+        let inner = slot
+            .get_or_insert_with(|| (h.create)(self.handle.clone(), self.wake.borrow().clone()));
+        (h.schedule_focus)(inner.as_ref(), cmd);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_focus_events(&self) -> bool {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), WEB_NATIVE_VIEW_HOOK.get()) else {
+            return false;
+        };
+        (h.has_pending_focus_events)(inner)
+    }
+
+    pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), WEB_NATIVE_VIEW_HOOK.get()) else {
+            return Vec::new();
+        };
+        (h.take_focus_events)(inner)
+    }
+
+    pub(crate) fn has_hosted_first_responder(&self) -> bool {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), WEB_NATIVE_VIEW_HOOK.get()) else {
+            return false;
+        };
+        (h.has_hosted_first_responder)(inner)
+    }
+
+    pub(crate) fn schedule_reclaim_on_rune_press(&self) {
+        let slot = self.inner.borrow();
+        let (Some(inner), Some(h)) = (slot.as_deref(), WEB_NATIVE_VIEW_HOOK.get()) else {
+            return;
+        };
+        (h.schedule_reclaim_on_rune_press)(inner);
+    }
+
+    pub(crate) fn sync(&mut self, draws: &[NativeViewDraw], scale: f32, doc_y_offset: f64) {
+        let slot = self.inner.get_mut();
+        if slot.is_none() && draws.is_empty() {
+            return;
+        }
+        let Some(h) = WEB_NATIVE_VIEW_HOOK.get() else {
+            debug_assert!(
+                draws.is_empty(),
+                "NativeViews::sync dispatched without native view hook registered"
+            );
+            return;
+        };
+        let inner = slot
+            .get_or_insert_with(|| (h.create)(self.handle.clone(), self.wake.borrow().clone()));
+        (h.sync)(inner.as_mut(), draws, scale, doc_y_offset);
+    }
+
+    pub(crate) fn detach_all(&mut self) {
+        if let Some(inner) = self.inner.get_mut().as_deref_mut()
+            && let Some(h) = WEB_NATIVE_VIEW_HOOK.get()
+        {
+            (h.detach_all)(inner);
+        }
+    }
+}
+
+impl Drop for NativeViews {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.get_mut().take()
+            && let Some(h) = WEB_NATIVE_VIEW_HOOK.get()
+        {
+            (h.drop_inner)(inner);
+        }
     }
 }

@@ -24,34 +24,59 @@
 //! - **Locale detection**: [`system_languages`] reads the OS's preferred languages and
 //!   [`negotiate`] matches them to the supported locales by language, likely script, and region.
 
+#[cfg(any(feature = "runtime", feature = "codegen"))]
 mod catalog;
 #[cfg(feature = "codegen")]
 pub mod codegen;
+#[cfg(any(feature = "runtime", feature = "codegen"))]
 mod format;
+#[cfg(feature = "runtime")]
 mod i18n;
+#[cfg(feature = "runtime")]
 mod locale;
+#[cfg(feature = "runtime")]
 mod system;
+#[cfg(feature = "runtime")]
 mod template;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 mod web_intl;
 
+#[cfg(feature = "runtime")]
 pub use catalog::Catalog;
+#[cfg(feature = "runtime")]
 pub use catalog::Key;
+#[cfg(feature = "runtime")]
 pub use catalog::LocaleInfo;
+#[cfg(feature = "runtime")]
 pub use catalog::Messages;
+#[cfg(feature = "runtime")]
 pub use catalog::PluralKey;
+#[cfg(feature = "runtime")]
 pub use catalog::find;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub use fixed_decimal::Decimal;
+#[cfg(feature = "runtime")]
 pub use format::LocaleFormats;
+#[cfg(any(feature = "runtime", feature = "codegen"))]
 pub use format::PluralCategory;
+#[cfg(feature = "runtime")]
 pub use i18n::I18n;
+#[cfg(feature = "runtime")]
 pub use locale::negotiate;
+#[cfg(feature = "runtime")]
 pub use rune_core::TrackedToken;
+#[cfg(feature = "runtime")]
 pub use system::posix_languages;
+#[cfg(feature = "runtime")]
 pub use system::system_languages;
+#[cfg(feature = "runtime")]
 pub use template::Part;
+#[cfg(feature = "runtime")]
 pub use template::parts;
+#[cfg(feature = "runtime")]
 pub use template::render;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 pub use web_intl::Decimal;

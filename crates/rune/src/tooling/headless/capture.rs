@@ -164,6 +164,31 @@ impl OutputSink<'_> {
     }
 }
 
+/// Readback ring slot count for `args`: single-frame runs (`--frames 1` or bare
+/// `--first-pixels`) allocate `1` staging slot instead of [`crate::tooling::record::DEPTH`]
+/// (`3`), saving 2 full-frame DMA buffers (`32.8 MiB` at 2560×1600).
+pub(super) fn readback_depth_for(args: &Args) -> usize {
+    if args.frames == Some(1)
+        || (args.first_pixels
+            && args.frames.is_none()
+            && args.duration.is_none()
+            && args.video.is_none()
+            && args.out.is_none()
+            && args.strip.is_none())
+    {
+        1
+    } else {
+        crate::tooling::record::DEPTH
+    }
+}
+
+/// Whether any output sink (`--snap`, `--out`, `--strip`, `--video`, or `FrameSink`) consumes
+/// decoded CPU pixels for `shot`. Bare `--first-pixels` runs need no CPU un-premultiply decode.
+#[inline]
+pub(super) const fn shot_needs_decoded_pixels(shot: crate::tooling::Shot) -> bool {
+    shot.snap || shot.dump || shot.video || shot.sink
+}
+
 /// Computes physical pixel dimensions for `size` at `scale`, clamped to `1..=max_dim`.
 pub(super) fn clamped_dims_px(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
     let max = max_dim.max(1);
@@ -239,6 +264,7 @@ impl HeadlessLoop<'_> {
         let res = {
             let Some(g) = self.gpu.as_mut() else { return };
             let (wp, hp, fmt, premul) = (self.wp, self.hp, g.target_format, g.alpha.is_none());
+            let depth = readback_depth_for(self.args);
             let rb = g.readback.get_or_insert_with(|| {
                 crate::tooling::record::Readback::with_format(
                     &g.gpu.device,
@@ -246,7 +272,7 @@ impl HeadlessLoop<'_> {
                     hp,
                     fmt,
                     premul,
-                    crate::tooling::record::DEPTH,
+                    depth,
                 )
             });
             let (rb_fmt, rb_premul) = (rb.format(), rb.premultiplied());
@@ -279,15 +305,22 @@ impl HeadlessLoop<'_> {
         match res {
             Ok((done, rb_fmt, rb_premul)) => {
                 if let Some(g) = self.gpu.as_mut() { g.in_flight.clear(); }
-                let decoded: Vec<_> = done
-                    .into_iter()
-                    .map(|(shot, raw)| (shot, self.decode_readback_frame(shot, raw, rb_fmt, rb_premul)))
-                    .collect();
+                let mut pixel_bytes = 0usize;
+                let mut decoded = Vec::new();
+                for (shot, raw) in done {
+                    if shot_needs_decoded_pixels(shot.shot) {
+                        let frame = self.decode_readback_frame(shot, raw, rb_fmt, rb_premul);
+                        pixel_bytes = frame.byte_len();
+                        decoded.push((shot, frame));
+                    } else {
+                        pixel_bytes = raw.len();
+                    }
+                }
                 let marker = json!({
                     "headless_ms": self.launched.elapsed().as_secs_f64() * 1000.0,
                     "state_ms": self.state_ms, "runtime_ms": self.runtime_ms, "gpu_init_ms": self.init_ms,
                     "frame_cpu_ms": frame_cpu_ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
-                    "pixel_bytes": decoded.last().map_or(0, |(_, f)| f.byte_len()),
+                    "pixel_bytes": pixel_bytes,
                 });
                 println!("rune-first-pixels {marker}");
                 std::io::stdout().flush().unwrap();
@@ -369,6 +402,7 @@ pub(super) fn rebind_capture_target(
     timeline: &Timeline,
     scale: f32,
     fps: f64,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
     let new_gpu_sink = if state.gpu.as_ref().is_none_or(|g| g.gpu_sink.is_none()) {
@@ -424,7 +458,8 @@ pub(super) fn rebind_capture_target(
             rt.invalidate();
         }
         let _ = win.app.frame(0.0);
-    } else if state.gpu.is_some()
+    } else if cfg!(feature = "cpu-boot")
+        && state.gpu.is_some()
         && !need_hard_gpu
         && !gpu_has_sink
         && state.cpu_first == crate::CpuFirst::Only
@@ -501,10 +536,11 @@ pub(super) fn rebind_capture_target(
         tr.all = args.trace_all;
         win.app.rt_mut().frame.enable_trace_channels(true);
         win.app.rt_mut().scene.store_mut().audit_retargets(true);
-        state.trace = Some(tr);
+        state.trace = Some(Box::new(tr));
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if state.gate.is_none() && gate_out.is_some() {
-        state.gate = Some(win.app.new_gate(fps));
+        state.gate = Some(Box::new(win.app.new_gate(fps)));
     }
     publish_run(args, script, timeline, scale, win.size);
     Ok(())

@@ -405,14 +405,21 @@ fn make_owned(
         })],
         ..Default::default()
     }));
-    gpu.queue.submit([encoder.finish()]);
+    let submission = gpu.queue.submit([encoder.finish()]);
     if SLOT.is_stopped() {
         if let Some(owner) = &owner {
             gpu.prepare_clean_drop_for(owner, true);
         }
         return BuildOutcome::Failed;
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(
+        &gpu.device,
+        wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(2)),
+        },
+    )
+    .ok();
     if let Some(owner) = &owner
         && (gpu.sample_removal() || gpu.is_lost() || owner.is_failed())
     {
@@ -465,9 +472,33 @@ pub(super) fn take() -> Option<(Gpu, Renderer)> {
     take_from_slot(&SLOT)
 }
 
-/// `prewarm_gpu` is macOS's; elsewhere the surface decides the adapter.
-pub(super) fn start() {}
-pub(super) fn start_for(_mode: crate::CpuFirst) {}
+/// Starts prewarming the primary hardware GPU and renderer off the UI thread ahead of the first
+/// window on Windows (DX12) and Linux (Vulkan).
+pub(super) fn start() {
+    start_for(crate::CpuFirst::Auto);
+}
+
+/// Starts prewarming the primary GPU and renderer according to `mode` on Windows and Linux.
+/// Skips `CpuFirst::Only` (window opens on CPU only) and avoids speculative software adapters on
+/// `CpuFirst::Auto`.
+pub(super) fn start_for(mode: crate::CpuFirst) {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let resolved = mode.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref());
+        if resolved == crate::CpuFirst::Only || live().is_some() {
+            return;
+        }
+        // Keep speculative prewarm hardware-only for both `Auto` and `Gpu` so software adapters
+        // (WARP / llvmpipe) are never warmed speculatively, and preserve `NoHardwareAdapter` +
+        // `running_hardware_only` slot metadata for Linux handover classification.
+        let hardware_only = matches!(resolved, crate::CpuFirst::Auto | crate::CpuFirst::Gpu);
+        WarmSlot::start_warm_outcome(&SLOT, LINGER, hardware_only, move || {
+            make_owned(wgpu::Features::empty(), None, hardware_only)
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let _ = mode;
+}
 
 /// Non-blocking discard: what's parked goes, and a thread still making one drops it when done.
 #[cfg_attr(test, allow(dead_code))]

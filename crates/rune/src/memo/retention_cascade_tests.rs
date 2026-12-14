@@ -712,3 +712,209 @@ fn slru_enforces_parent_first_for_direct_wrappers_revisits_skipped_leaves_and_pr
     );
     assert_cold_gauge_exact(&cache);
 }
+
+#[test]
+fn virtual_row_cold_entries_use_isolated_budget_drop_on_removal_and_protect_tabs() {
+    use super::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+
+    let mut cache = MemoCache::default();
+
+    // 1. Seed 4 view-level tab memos (`virtual_row == 0`) across 2 commits so they promote,
+    //    then unmount them so they sit warm in the tab/view SLRU pool.
+    for _ in 0..2 {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        for t in 0..4u32 {
+            drop(memo(format!("tab-{t}"), 0u32, || text(format!("Tab {t} payload"))));
+        }
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+
+    // 2. Churn `VIRTUAL_ROW_COLD_MAX_ENTRIES + 128` offscreen virtual-row memos (`virtual_row != 0`)
+    //    across commits: cold virtual-row count and bytes must stay within the compact isolated
+    //    budget, never evict the 4 cold tabs, and never pollute `GhostRing`.
+    let total_vrows = VIRTUAL_ROW_COLD_MAX_ENTRIES + 128;
+    for chunk_start in (0..total_vrows).step_by(32) {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo("active-shell", 0u32, el));
+        for i in chunk_start..(chunk_start + 32).min(total_vrows) {
+            let tag = virtual_row_tag("list", &format!("k-{i}"));
+            drop(in_virtual_row(tag, || {
+                memo(format!("row-{i}"), 0u32, || text("x".repeat(3072)))
+            }));
+        }
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+    // Move the last batch cold too.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        cache.cold_virtual_row_len() <= VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        "cold virtual-row entries ({}) must stay <= {VIRTUAL_ROW_COLD_MAX_ENTRIES}",
+        cache.cold_virtual_row_len(),
+    );
+    assert!(
+        cache.cold_virtual_row_bytes() <= VIRTUAL_ROW_COLD_MAX_BYTES,
+        "cold virtual-row bytes ({}) must stay <= {VIRTUAL_ROW_COLD_MAX_BYTES}",
+        cache.cold_virtual_row_bytes(),
+    );
+    assert_eq!(cache.cold_view_len(), 4, "all 4 cold tab memos must survive virtual-row churn");
+    for t in 0..4u32 {
+        assert!(cache.entries.contains_key(format!("tab-{t}").as_str()), "tab-{t} preserved");
+    }
+    assert_eq!(cache.ghost.len(), 0, "virtual-row cold evictions must not pollute tab GhostRing");
+    assert_cold_gauge_exact(&cache);
+
+    // 3. Explicit virtual-list row drop (`note_dropped_virtual_row`) immediately evicts cold
+    //    entries for the dropped row while preserving still-live rows and other scrolled-out rows.
+    let tag_drop = virtual_row_tag("list", "deleted-row");
+    let tag_keep = virtual_row_tag("list", "scrolled-row");
+    let tag_live = virtual_row_tag("list", "live-row");
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    for (tag, name) in [(tag_drop, "d"), (tag_keep, "k"), (tag_live, "l")] {
+        drop(in_virtual_row(tag, || memo(name, 0u32, || text("row"))));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    // Next commit: `tag_live` stays mounted, `tag_drop` and `tag_keep` unmount, and the list
+    // reports both `tag_drop` and (defensively) `tag_live` as dropped.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    drop(in_virtual_row(tag_live, || memo("l", 0u32, || text("row"))));
+    cache = g.finish().0;
+    cache.note_dropped_virtual_row(tag_drop);
+    cache.note_dropped_virtual_row(tag_live);
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        !cache.entries.values().any(|e| e.virtual_row == tag_drop),
+        "cold entry whose virtual list dropped it must evict immediately",
+    );
+    assert!(
+        cache.entries.values().any(|e| e.virtual_row == tag_keep && e.cold_since != 0),
+        "scrolled-out virtual row not dropped by its list stays warm within budget",
+    );
+    assert!(
+        cache.entries.values().any(|e| e.virtual_row == tag_live && e.cold_since == 0),
+        "still-live virtual row must never be dropped even if its tag was noted",
+    );
+    assert_cold_gauge_exact(&cache);
+}
+
+#[test]
+fn live_runtime_virtual_rows_evict_dropped_row_memos_on_splice_and_full_rekey() {
+    use std::borrow::Cow;
+    use std::cell::Cell;
+
+    use crate::{Cx, El, GrowthSpec, Runtime, ScrollSpec, VirtualFill};
+
+    struct ListState {
+        keys: Vec<String>,
+        k2_builds: Rc<Cell<usize>>,
+        k3_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_rows(
+                                s.keys.len(),
+                                24.0,
+                                |s: &ListState, i| Cow::Borrowed(s.keys[i].as_str()),
+                                |s: &ListState, i| {
+                                    let k = &s.keys[i];
+                                    let k2_builds = Rc::clone(&s.k2_builds);
+                                    let k3_builds = Rc::clone(&s.k3_builds);
+                                    memo(format!("row-{k}"), 1u32, || {
+                                        if k == "k2" {
+                                            k2_builds.set(k2_builds.get() + 1);
+                                        } else if k == "k3" {
+                                            k3_builds.set(k3_builds.get() + 1);
+                                        }
+                                        text(k.as_str()).h(24.0)
+                                    })
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    let k2_builds = Rc::new(Cell::new(0usize));
+    let k3_builds = Rc::new(Cell::new(0usize));
+    let mut rt = Runtime::new(
+        ListState {
+            keys: (0..40).map(|i| format!("k{i}")).collect(),
+            k2_builds: Rc::clone(&k2_builds),
+            k3_builds: Rc::clone(&k3_builds),
+        },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(k2_builds.get(), 1);
+    assert_eq!(k3_builds.get(), 1);
+    assert!(rt.commit.memo_live_len() > 0);
+    assert_eq!(rt.commit.memo_len(), rt.commit.memo_live_len());
+
+    // 1. Bounded splice deletion (1 of 40 keys <= 25%) routes through live TLS MemoCache and
+    //    evicts k2 immediately on keep_since instead of retaining it cold.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys.remove(2);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.memo_len(),
+        rt.commit.memo_live_len(),
+        "bounded splice deletion must evict dropped virtual-row memo immediately (zero cold entries)",
+    );
+    assert_eq!(k3_builds.get(), 1, "surviving mounted row k3 stays cached");
+
+    // Re-inserting k2 must rebuild it (proving its prior memo was actually evicted, not cold-hit).
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys.insert(2, "k2".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(k2_builds.get(), 2, "re-inserted k2 must build fresh after splice eviction");
+    assert_eq!(k3_builds.get(), 1, "surviving mounted row k3 still cached");
+
+    // 2. Full rekey (> 25% keys replaced) also routes dropped keys to the live TLS MemoCache and
+    //    evicts all dropped mounted rows immediately with zero cold remnants.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys = (0..40).map(|i| format!("fresh-{i}")).collect();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo_live_len() > 0);
+    assert_eq!(
+        rt.commit.memo_len(),
+        rt.commit.memo_live_len(),
+        "full rekey must evict dropped virtual-row memos immediately (zero cold entries)",
+    );
+}

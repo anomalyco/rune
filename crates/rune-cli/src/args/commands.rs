@@ -144,6 +144,12 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
                 let v = value_or_next(args, &mut i, "--mode", inline)?;
                 opts.mode = Some(DevMode::parse(v)?);
             }
+            "--cdylib" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--cdylib does not take a value"));
+                }
+                opts.mode = Some(DevMode::Cdylib);
+            }
             "--interactive" => {
                 if let Some(v) = inline {
                     opts.interactive = Some(parse_bool_flag("--interactive", v)?);

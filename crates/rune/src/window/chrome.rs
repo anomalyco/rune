@@ -421,7 +421,7 @@ fn is_wayland_window(window: &Window) -> bool {
 #[cfg_attr(
     all(
         target_os = "macos",
-        not(any(feature = "tooling", feature = "hot", debug_assertions, test)),
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)),
     ),
     allow(dead_code)
 )]

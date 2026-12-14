@@ -12,7 +12,7 @@
 mod css_color;
 mod defs;
 mod geom;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 mod web;
 
 use zeno::Transform;
@@ -558,7 +558,7 @@ fn build_draw_op(
     })
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 pub(super) fn rasterize_web(
     icon: IconData<'_>,
     px: u32,

@@ -191,6 +191,7 @@ pub(crate) struct ExportFrameParts {
     pub(crate) flags: u16,
     pub(crate) ui_alloc_bytes: u64,
     pub(crate) ui_alloc_count: u32,
+    pub(crate) ui_net_alloc_bytes: i64,
     pub(crate) stages_us: [u32; EXPORT_STAGE_COUNT],
     pub(crate) host_spans: [HostSpanEntry; EXPORT_TOP_SPANS],
     pub(crate) host_span_len: u8,
@@ -211,12 +212,14 @@ pub(crate) struct ExportFrameParts {
     pub(crate) target_lag_us: Option<i32>,
 }
 
-/// Compact microsecond record retained inside the lazy rolling export ring (`== 176 B`, 0 padding).
+/// Compact microsecond record retained inside the lazy rolling export ring (`== 184 B`, 0 padding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportFrame {
     pub seq: u64,
     /// Elapsed microseconds since the monitor's monotonic epoch timestamp.
     pub at_us: u64,
+    /// Signed UI-thread net retained bytes (`alloc - dealloc`), valid when [`Self::has_alloc`].
+    ui_net_alloc_bytes_raw: i64,
     /// Measured CPU frame work (`update + encode`) in microseconds (`NONE_US` = `None`).
     work_us_raw: u32,
     /// Input-to-frame latency in microseconds (`NONE_US` = `None`).
@@ -266,7 +269,7 @@ pub struct ExportFrame {
     /// Exclusive Rune [`rune::FrameStage`] durations packed as 25 × 24-bit microsecond slots (`<= 16.78 s`).
     stages_us_raw: [[u8; 3]; EXPORT_STAGE_COUNT],
 }
-const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 176);
+const _: () = assert!(std::mem::size_of::<ExportFrame>() <= 184);
 
 impl ExportFrame {
     pub(crate) fn from_parts(p: ExportFrameParts) -> Self {
@@ -308,6 +311,7 @@ impl ExportFrame {
         Self {
             seq: p.seq,
             at_us: p.at_us,
+            ui_net_alloc_bytes_raw: p.ui_net_alloc_bytes,
             work_us_raw,
             input_to_frame_us_raw,
             ui_alloc_bytes_raw,
@@ -457,6 +461,10 @@ impl ExportFrame {
         u64::from(self.ui_alloc_bytes_raw)
     }
     #[inline]
+    pub fn ui_net_alloc_bytes(&self) -> i64 {
+        self.ui_net_alloc_bytes_raw
+    }
+    #[inline]
     pub fn omitted_host_us(&self) -> u32 {
         unpack_u24(self.omitted_host_us_raw)
     }
@@ -507,7 +515,11 @@ impl ExportFrame {
     }
     #[inline]
     pub(crate) fn add_ui_alloc(&mut self, delta: procwatch::alloc::ThreadTraffic) {
-        if !self.has_alloc() && delta.bytes == 0 && delta.requests == 0 {
+        if !self.has_alloc()
+            && delta.bytes == 0
+            && delta.dealloc_bytes == 0
+            && delta.requests == 0
+        {
             return;
         }
         let mut saturated = false;
@@ -525,6 +537,9 @@ impl ExportFrame {
         } else {
             next_count as u32
         };
+        self.ui_net_alloc_bytes_raw = self
+            .ui_net_alloc_bytes_raw
+            .saturating_add(delta.net_bytes());
         self.flags |= EXPORT_FLAG_HAS_ALLOC;
         if saturated {
             self.flags |= EXPORT_FLAG_SATURATED;

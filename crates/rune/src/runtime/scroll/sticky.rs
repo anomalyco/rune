@@ -435,12 +435,17 @@ impl RuntimeCore {
                 // their parent's final box ejects them above the viewport on the press frame.
                 if growth_parent {
                     if nd.growth.is_none()
-                        && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
                         && let Some(p) = n.parent()
+                        && let Some(g) = self.motion.grows.get(&nd.id)
+                        && (g.shutting_fold()
+                            || (nd.glide.is_some()
+                                && self.scroll.fold_sections.contains_key(&(nd.id, self.tree.nodes[p].id))))
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
                         let remaining = (row_h - (nd.target[3] - nd.target[1])).max(0.0);
-                        frame[3] += lost.min(remaining);
+                        if remaining > 0.0 {
+                            frame[3] += lost.min(remaining);
+                        }
                     }
                     // A stack owns its section bounds too; never borrow an outer fold's
                     // remaining height after reaching a virtual list or growth stack.

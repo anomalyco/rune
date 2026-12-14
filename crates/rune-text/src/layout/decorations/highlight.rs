@@ -41,6 +41,7 @@ impl TextSystem {
             return;
         }
         let mut cache = (highlights.len() > 1).then(HighlightLineCache::default);
+        let mut box_cache = (highlights.len() > 1).then(super::super::cursor::RangeBoxCache::default);
         for h in highlights {
             let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
             if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) {
@@ -54,11 +55,17 @@ impl TextSystem {
             match flow {
                 TextFlow::Custom(c) => crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out),
                 TextFlow::Single(l) => {
-                    let boxes = range_boxes(l, a, b, false);
+                    let boxes = match box_cache.as_mut() {
+                        Some(bc) => bc.range_boxes(l, 0, a, b),
+                        None => range_boxes(l, a, b, false),
+                    };
                     push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
                 }
                 TextFlow::Columns(cl) => {
-                    let all_boxes = range_boxes(&cl.layout, a, b, false);
+                    let all_boxes = match box_cache.as_mut() {
+                        Some(bc) => bc.range_boxes(&cl.layout, 0, a, b),
+                        None => range_boxes(&cl.layout, a, b, false),
+                    };
                     for (ci, col) in cl.columns.iter().enumerate() {
                         if col.height < rows.start || 0.0 > rows.end {
                             continue;
@@ -79,7 +86,10 @@ impl TextSystem {
                             continue;
                         }
                         let clipped = p.clip(a, b);
-                        let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, false));
+                        let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| match box_cache.as_mut() {
+                            Some(bc) => bc.range_boxes(p.layout, p.index, sa, sb),
+                            None => range_boxes(p.layout, sa, sb, false),
+                        });
                         flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
                         let base_line = pl.paragraph_line_offset(p.index);

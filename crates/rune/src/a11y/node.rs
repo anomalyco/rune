@@ -128,17 +128,34 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     let n = &view.nodes()[i];
     let text_spec = n.text_spec().filter(|_| n.input.is_none());
     let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
-    role_with_text(view, i, has_text)
+    role_with_text(view, i, has_text, None)
 }
 
 /// `O(1)` role resolution without reading text content: agrees identically with [`role`] for
 /// every non-text container and for every `roles::leaf_control` check.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(super) fn role_without_text(view: SemanticView<'_>, i: usize) -> Option<Role> {
-    role_with_text(view, i, false)
+    role_with_text(view, i, false, None)
 }
 
-fn role_with_text(view: SemanticView<'_>, i: usize, has_text: bool) -> Option<Role> {
+/// Like [`role_without_text`], using a caller-supplied `can_focus_here` precomputed top-down
+/// during Step 1 to avoid walking ancestors via `view.can_focus(i)`.
+#[inline]
+pub(super) fn role_without_text_s1(
+    view: SemanticView<'_>,
+    i: usize,
+    can_focus_here: bool,
+) -> Option<Role> {
+    role_with_text(view, i, false, Some(can_focus_here))
+}
+
+fn role_with_text(
+    view: SemanticView<'_>,
+    i: usize,
+    has_text: bool,
+    can_focus_override: Option<bool>,
+) -> Option<Role> {
     let n = &view.nodes()[i];
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
@@ -170,7 +187,8 @@ fn role_with_text(view: SemanticView<'_>, i: usize, has_text: bool) -> Option<Ro
             && n.a11y.explicit_group
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
         let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
-        (input.is_some() || view.can_focus(i) || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
+        let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
+        (input.is_some() || can_focus || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
     })
 }
 
@@ -193,6 +211,12 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
         n.input.is_some() || roles::spec(n.role()).is_some()
     };
     has_role.then_some(desc)
+}
+
+/// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHasher) {
+    g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
+    g.caret.hash(h);
 }
 
 /// Hashes everything [`build_node`] and its text/grid sub-nodes read of node `i` (besides its
@@ -307,7 +331,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             input.spellcheck.hash(&mut h);
             if input.spellcheck && !long_field {
                 input.spellcheck_skip.hash(&mut h);
-                crate::spell::revision().hash(&mut h);
+                crate::runtime::hooks::spell_revision().hash(&mut h);
                 if e.focused {
                     view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
                 }
@@ -368,8 +392,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {
-        g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
-        g.caret.hash(&mut h);
+        crate::runtime::hooks::a11y_hash_grid_node(g, &mut h);
     }
     let sub_print = text::text_sub_print(view, i, w, long_field, text_content_hash);
     (h.finish(), sub_print)

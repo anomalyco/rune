@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     rune_build_rev();
+    rune_dylib_abi_fingerprint();
     x11_cfg();
     desktop_embed_cfg();
 }
@@ -30,11 +31,49 @@ fn rune_build_rev() {
         return;
     }
 
+    println!("cargo::rerun-if-env-changed=RUNE_TRACK_GIT_HEAD");
+    println!("cargo::rerun-if-env-changed=CI");
+    let track_git_head = std::env::var_os("RUNE_TRACK_GIT_HEAD").is_some_and(|v| v == "1")
+        || std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+        || env("PROFILE") == "release";
+
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
-    let rev = git_head_rev_with_watches(&manifest_dir)
+    let rev = git_head_rev(&manifest_dir, track_git_head)
         .or_else(|| cargo_git_checkout_rev(&manifest_dir))
         .unwrap_or_default();
     println!("cargo::rustc-env=RUNE_BUILD_REV={rev}");
+}
+
+/// Emits a non-empty compile-time compiler, target, and profile fingerprint for
+/// `rune::hot::RUNE_DYLIB_ABI_HASH` so host binaries and hot-reloaded `cdylib` modules verify
+/// exact toolchain and build-flag identity even when `RUNE_DYLIB_RUSTC_TAG` is unset.
+fn rune_dylib_abi_fingerprint() {
+    println!("cargo::rerun-if-env-changed=RUNE_DYLIB_RUSTC_TAG");
+    if let Some(tag) = std::env::var_os("RUNE_DYLIB_RUSTC_TAG")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().replace(['\r', '\n'], " "))
+        .filter(|s| !s.is_empty())
+    {
+        println!("cargo::rustc-env=RUNE_DYLIB_ABI_FINGERPRINT={tag}");
+        return;
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let rustc_vv = std::process::Command::new(&rustc)
+        .arg("-Vv")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().replace(['\r', '\n'], " "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rustc-unknown".to_owned());
+    let target = env("TARGET").to_string_lossy().into_owned();
+    let profile = env("PROFILE").to_string_lossy().into_owned();
+    let opt_level = env("OPT_LEVEL").to_string_lossy().into_owned();
+    let debug = env("DEBUG").to_string_lossy().into_owned();
+    println!(
+        "cargo::rustc-env=RUNE_DYLIB_ABI_FINGERPRINT={rustc_vv}|target={target}|profile={profile}|opt={opt_level}|debug={debug}"
+    );
 }
 
 fn is_valid_git_sha(sha: &str) -> bool {
@@ -56,11 +95,13 @@ fn watch_git_path(dir: &Path, rel: &str) {
     }
 }
 
-fn git_head_rev_with_watches(dir: &Path) -> Option<String> {
+fn git_head_rev(dir: &Path, watch_head: bool) -> Option<String> {
     let rev = git_stdout(dir, &["rev-parse", "HEAD"]).filter(|s| is_valid_git_sha(s))?;
-    watch_git_path(dir, "HEAD");
-    if let Some(symref) = git_stdout(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        watch_git_path(dir, &symref);
+    if watch_head {
+        watch_git_path(dir, "HEAD");
+        if let Some(symref) = git_stdout(dir, &["symbolic-ref", "-q", "HEAD"]) {
+            watch_git_path(dir, &symref);
+        }
     }
     Some(rev)
 }
@@ -97,7 +138,7 @@ fn desktop_embed_cfg() {
 
 /// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where X11 windows, overlays,
 /// shortcuts, pointer queries and arboard's clipboard are compiled in. `cfg(wayland_only)`: the
-/// same targets without it, Wayland only, with the clipboard on wl-clipboard-rs (Cargo.toml, `x11`).
+/// same targets without it, Wayland only, with the clipboard on Wayland data-control (Cargo.toml, `x11`).
 fn x11_cfg() {
     println!("cargo::rustc-check-cfg=cfg(x11)");
     println!("cargo::rustc-check-cfg=cfg(wayland_only)");

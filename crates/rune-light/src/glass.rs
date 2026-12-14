@@ -310,6 +310,7 @@ pub(crate) fn pyramid_mip_dims(width: u32, height: u32) -> Vec<(u32, u32)> {
 
 impl GlassRenderer {
     pub fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> GlassRenderer {
+        crate::metal::register_builtin_library();
         let f = wgpu::ShaderStages::FRAGMENT;
         let limits = device.limits();
         let max_glass = max_storage_items(&limits, std::mem::size_of::<Glass>());

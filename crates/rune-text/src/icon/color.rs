@@ -435,7 +435,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
     let mut rgba = super::color_canvas::rasterize_web(icon, px, current, stroke_scale)?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
@@ -448,7 +448,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(all(not(feature = "svg"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 fn rasterize(_: IconData<'_>, _: u32, _: &str, _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }

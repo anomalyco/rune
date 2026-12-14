@@ -580,6 +580,7 @@ impl NumberPad {
                 show_backspace: self.show_backspace,
                 action: self.action,
                 labels: self.labels,
+                focus_routed: self.route_to_focus,
                 focusable_keys: self.focusable_keys,
                 press_scale: self.press_scale,
                 hold_config: self.hold_config,

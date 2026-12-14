@@ -944,3 +944,51 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
 
     let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
 }
+
+#[test]
+fn effective_vp_changed_edges_reuses_fixed_clip_sidebar_across_viewport_resize() {
+    let mut k = PaintKeep::default();
+    (k.prev_vp, k.vp) = ([0.0, 0.0, 400.0, 200.0], [0.0, 0.0, 500.0, 200.0]);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, 200.0], [0.0, 0.0, 120.0, 200.0]), 0);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 420.0, 200.0], [0.0, 0.0, 420.0, 200.0]), 1 << 2);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, f32::NAN, 200.0], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, f32::INFINITY], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let (card, accent) = (Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 }, Color { r: 0.7, g: 0.3, b: 0.2, a: 1.0 });
+        let iso = col().key("iso_layer").size(120.0, 24.0).opacity(0.6).blur(4.0)
+            .child(el().key("layer_overflow").absolute(430.0, 0.0).size(40.0, 20.0).fill(accent));
+        let sidebar = col().key("sidebar").size(120.0, 200.0).clip_soft(0.0)
+            .child(el().key("flush").size(120.0, 32.0).fill(card))
+            .child(el().key("unsnapped").size(120.0, 24.0).pixel_snap(false).fill(accent))
+            .child(iso);
+        row().key("root").w_full().h_full().child(sidebar).child(el().key("main").grow(1.0).h_full().fill(Color::BLACK))
+    }
+    let make = || Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for r in [&mut strict, &mut copy, &mut fresh] { r.frame(0.0); }
+
+    for &(w, expect_kept) in &[(500.0f32, true), (320.0, true), (80.0, false)] {
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_viewport((w, 200.0), 1.0); }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(strict.core().paint.keep.check_mismatches, 0, "w={w}: check mismatch");
+            assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "w={w}: verify mismatch");
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "w={w}: copy must match fresh paint byte-for-byte",
+        );
+        if expect_kept {
+            assert!(copy.core().paint.keep.last_kept >= 2, "w={w}: fixed-clip sidebar children must reuse PaintKeep");
+        }
+    }
+}

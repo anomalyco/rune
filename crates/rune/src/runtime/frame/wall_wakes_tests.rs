@@ -11,8 +11,8 @@ fn el_and_node_64bit_sizes_remain_untouched() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El 64-bit size must remain 160 B");
     assert_eq!(
         std::mem::size_of::<crate::runtime::Node>(),
-        144,
-        "Node 64-bit size must remain 144 B",
+        136,
+        "Node 64-bit size must remain 136 B",
     );
 }
 
@@ -423,15 +423,15 @@ fn wants_clock_watch_tracks_cx_clock_generation_across_memo_relayout_retained_an
         |s: &MemoState, cx: &mut Cx<MemoState>| {
             s.views.set(s.views.get() + 1);
             match s.mode {
-                0 => text(format!("off:{}", s.unrelated)).key("body"),
-                1 => text(format!("direct:{}:{}", cx.clock_generation(), s.unrelated)).key("body"),
+                0 => text(format!("off:{}", s.unrelated)).key("body").transition(crate::Transition::none()),
+                1 => text(format!("direct:{}:{}", cx.clock_generation(), s.unrelated)).key("body").transition(crate::Transition::none()),
                 _ => col()
                     .w_full()
                     .h_full()
                     .child(text(format!("u:{}", s.unrelated)).key("u"))
                     .child(memo("clock-memo", 0u8, || {
                         s.memo_builds.set(s.memo_builds.get() + 1);
-                        text(format!("gen:{}", cx.clock_generation())).key("m")
+                        text(format!("gen:{}", cx.clock_generation()))
                     })),
             }
         },

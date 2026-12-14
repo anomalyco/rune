@@ -27,10 +27,10 @@ pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod mobile;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod writer;
 
 #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
@@ -76,13 +76,13 @@ pub(crate) const MAX_INFLIGHT_PER_CLIENT: usize = 8;
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) const MAX_INFLIGHT_GLOBAL: usize = 64;
 /// Maximum deferred `wait` / `awaitFrame` entries parked on the UI coordinator.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PENDING_WAITS: usize = 64;
 /// Maximum concurrent paced `input` batches parked on the UI coordinator.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PACED_BATCHES: usize = 16;
 /// Maximum concurrent in-flight `snap` GPU readback callbacks across all windows.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) const MAX_PENDING_SNAPS: usize = 32;
 /// Maximum UTF-16 code units allowed in a Win32 named pipe path (`\\.\pipe\<name>`).
 pub(crate) const MAX_WINDOWS_PIPE_UNITS: usize = 256;
@@ -104,7 +104,7 @@ pub(crate) const MAX_PACED_INPUT_SPAN_S: f64 = 60.0;
 
 /// Error returned when `--inspect-socket` is requested without dev tooling enabled.
 pub(crate) const TOOLING_DISABLED_ERROR: &str =
-    "--inspect-socket requires a debug build or the rune/tooling feature (run with --features rune/tooling)";
+    "--inspect-socket requires a debug build with the default rune/json feature or the rune/tooling feature (run with --features rune/tooling)";
 
 /// Error returned on targets lacking both Unix domain sockets and Windows named pipes.
 #[cfg_attr(any(unix, windows), allow(dead_code))]
@@ -220,7 +220,7 @@ pub(crate) struct VirtualClock {
     pending_dt: f64,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 impl VirtualClock {
     /// Whether this window is currently driven by manual virtual clock steps instead of wall time.
     #[inline]
@@ -274,7 +274,7 @@ impl VirtualClock {
 }
 
 /// Per-window state maintained for live inspector socket commands (`Host::inspect`).
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct HostInspectState {
     pub(crate) last_down: (f32, f32),
@@ -291,7 +291,7 @@ pub(crate) struct HostInspectState {
     pub(crate) offscreen_presents: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 impl HostInspectState {
     #[inline]
     pub(crate) const fn virtual_clock_enabled(&self) -> bool {

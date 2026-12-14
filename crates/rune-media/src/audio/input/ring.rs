@@ -136,7 +136,14 @@ pub(crate) fn chunk_rms_peak(samples: &[f32]) -> (f32, f32) {
 
 /// Decodes little-endian `f32` PCM samples from `bytes` into `out`, reusing `out`'s capacity
 /// and ignoring any trailing partial sample (< 4 bytes).
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "windows-media"),
+        target_os = "macos",
+        target_os = "linux"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn decode_f32_le_into(bytes: &[u8], out: &mut Vec<f32>) {
     out.clear();
     let (chunks, _) = bytes.as_chunks::<4>();

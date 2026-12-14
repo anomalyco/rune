@@ -3,6 +3,7 @@
 
 //! The analyzer API.
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use parlance::{BaseDirection, Language, LineBreak, WordBreak};
@@ -16,6 +17,9 @@ use crate::analysis::{Analysis, analyze_text};
 pub struct Analyzer {
     pub(crate) bidi: BidiResolver,
     pub(crate) segmenters: crate::analysis::Segmenters,
+    /// Reusable line-boundary buffer avoiding per-paragraph heap allocations in `analyze_text`
+    /// (Rune: vendor/parley_engine.patch).
+    pub(crate) line_boundary_positions: Vec<usize>,
 }
 
 impl core::fmt::Debug for Analyzer {

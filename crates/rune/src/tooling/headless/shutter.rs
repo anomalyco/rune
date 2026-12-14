@@ -1,12 +1,15 @@
 //! Temporal supersampling (motion blur) shutter configuration and linear-light subframe
 //! accumulator for headless capture and [`super::HeadlessStepper`].
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use std::sync::LazyLock;
 
 // This module is loaded via `#[path]`, so child modules resolve relative to `headless/`.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[path = "shutter/driver.rs"]
 mod driver;
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) use driver::try_run_shuttered_frame;
 
 /// Maximum number of temporal subframes per captured frame for `--shutter` / [`Shutter`].
@@ -127,6 +130,7 @@ impl Shutter {
 
     /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`) of
     /// integer frame `frame_index` at `fps`, computed directly from integer indices for zero drift.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn sample_time(self, frame_index: u64, sample_index: u32, fps: f64) -> f64 {
         let offset =
@@ -136,6 +140,7 @@ impl Shutter {
 
     /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`)
     /// starting at nominal frame time `frame_start_s` at `fps`.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn sample_time_from(self, frame_start_s: f64, sample_index: u32, fps: f64) -> f64 {
@@ -145,21 +150,25 @@ impl Shutter {
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 static SRGB_U8_TO_LINEAR: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|i| crate::color::srgb_decode(i as f32 / 255.0)));
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 fn srgb_u8_to_linear(b: u8) -> f32 {
     SRGB_U8_TO_LINEAR[usize::from(b)]
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[inline]
 fn linear_to_srgb_u8(v: f32) -> u8 {
     (crate::color::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[inline]
 fn norm_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8
@@ -167,6 +176,7 @@ fn norm_to_u8(v: f32) -> u8 {
 
 /// Pure-integer IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even), safe on all
 /// architectures including emulators without `F16C`.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[inline]
 pub(super) fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -214,6 +224,7 @@ pub(super) fn f32_to_f16_bits(value: f32) -> u16 {
 ///
 /// Allocates one `Vec<f32>` (`width * height * 4` floats) and reuses its capacity across every
 /// captured frame so memory stays strictly bounded over arbitrarily long videos.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) struct ShutterAccumulator {
     width: u32,
     height: u32,
@@ -221,6 +232,7 @@ pub(crate) struct ShutterAccumulator {
     rgba: Vec<f32>,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl ShutterAccumulator {
     pub(crate) const fn new() -> Self {
         Self { width: 0, height: 0, samples: 0, rgba: Vec::new() }

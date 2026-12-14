@@ -14,6 +14,8 @@
 //! (the same baseline Rune's precompiled wgpu uber shader uses) so the caller can cache the lower
 //! version once per device.
 
+#![cfg_attr(not(any(test, feature = "metal-wgsl-compiler")), allow(dead_code, unused_imports))]
+
 use std::fmt::Write;
 
 /// Highest initial MSL version requested on devices that do not support `MTLGPUFamily::Metal3`.

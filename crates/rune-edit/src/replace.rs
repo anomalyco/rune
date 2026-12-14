@@ -6,9 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let prev = s[..i].grapheme_indices(true).next_back();
-    prev.map_or(0, |(j, _)| j)
+    rune_text::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -29,8 +27,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    s[i..].graphemes(true).next().map_or(i, |g| i + g.len())
+    rune_text::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
@@ -114,6 +111,31 @@ pub(crate) fn flat_offset(text: &str, runs: &[(usize, usize)], at: usize) -> usi
         .map_or(at, |&(end, total)| at.min(end - (total - before)));
     at - before
 }
+/// Sanitized input slice: borrows the caller's `&str` with zero allocation when no line-break
+/// normalization is needed, or owns a volatile-wiped [`Wiped`] buffer otherwise.
+pub(crate) enum Sanitized<'a> {
+    Borrowed(&'a str),
+    Owned(Wiped),
+}
+
+impl Sanitized<'_> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(w) => w.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for Sanitized<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl TextEdit {
     /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
     /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
@@ -122,31 +144,39 @@ impl TextEdit {
     /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
+        match Self::sanitize_with(self.is_single_line(), self.secure, s) {
+            Sanitized::Borrowed(b) => Wiped(b.to_owned()),
+            Sanitized::Owned(w) => w,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sanitize_borrowed<'a>(&self, s: &'a str) -> Sanitized<'a> {
         Self::sanitize_with(self.is_single_line(), self.secure, s)
     }
 
-    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Wiped {
-        let mut out = Wiped(String::with_capacity(s.len()));
+    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Sanitized<'_> {
         if single_line {
             if !s.contains(is_line_break) {
-                out.push_str(s);
-            } else {
-                out.extend(s.chars().filter(|&c| !is_line_break(c)));
+                return Sanitized::Borrowed(s);
             }
-        } else if !s.contains('\r') {
-            // Most pastes: copied whole, not a character at a time.
-            out.push_str(s);
-        } else {
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                match (c, chars.peek()) {
-                    ('\r', Some('\n')) => {}
-                    ('\r', _) if secure => out.push('\n'),
-                    _ => out.push(c),
-                }
+            let mut out = Wiped(String::with_capacity(s.len()));
+            out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            return Sanitized::Owned(out);
+        }
+        if !s.contains('\r') {
+            return Sanitized::Borrowed(s);
+        }
+        let mut out = Wiped(String::with_capacity(s.len()));
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('\r', Some('\n')) => {}
+                ('\r', _) if secure => out.push('\n'),
+                _ => out.push(c),
             }
         }
-        out
+        Sanitized::Owned(out)
     }
 
     /// Core replacement engine updating `text`, `marks`, `blocks`, and `soft_breaks` together.
@@ -268,8 +298,22 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        self.text.replace_range(a..b, s);
-        self.content_rev.bump();
+        if &self.text[a..b] != s {
+            let prefix_aligned = a & !7;
+            let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
+            let prev_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.text.replace_range(a..b, s);
+            let new_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
+        }
         self.shift_display_transforms_for_replace(a, b, s.len());
         self.record_group_shift(a, b - a, s.len());
         self.anchor = a + s.len();

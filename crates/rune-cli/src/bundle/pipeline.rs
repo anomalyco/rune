@@ -1,0 +1,313 @@
+//! End-to-end execution pipeline for `rune bundle`: Cargo build (or `--bin-path`),
+//! platform packaging, SHA-256/BLAKE3 hashing, `--dry-run`, and `<stem>.bundle.json` receipt.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::CliError;
+use crate::args::error_fmt;
+use crate::bundle::archive::hash_file;
+use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
+use crate::bundle::{
+    BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs, CommandSpec, linux,
+    macos, windows,
+};
+use crate::cargo_program;
+
+/// CLI entry point for `rune bundle`.
+pub fn run(args: &BundleArgs) -> Result<(), CliError> {
+    let cwd = env::current_dir()
+        .map_err(|err| error_fmt(format_args!("failed to read current directory: {err}")))?;
+    let cfg = resolve_bundle_config(args, &cwd)?;
+    let receipt = execute_bundle(&cfg)?;
+
+    if cfg.json {
+        println!("{}", receipt.to_json_pretty()?);
+    } else {
+        let mode = if cfg.dry_run { " (dry-run)" } else { "" };
+        println!(
+            "Bundled {} {} ({}) [{}]{mode}",
+            receipt.name, receipt.version, receipt.app_id, receipt.target
+        );
+        for art in &receipt.artifacts {
+            let hash_info = match &art.sha256 {
+                Some(sha) => format!(" ({} bytes, sha256:{})", art.bytes, &sha[..12]),
+                None => " (dir)".to_string(),
+            };
+            println!("  [{:<9}] {}{hash_info}", art.format.as_str(), art.path.display());
+        }
+        if !cfg.dry_run {
+            println!("  [receipt  ] {}", receipt_path(&cfg).display());
+        }
+    }
+    Ok(())
+}
+
+/// Returns the deterministic path for `<out_dir>/<stem>.bundle.json`.
+pub fn receipt_path(cfg: &ResolvedBundleConfig) -> PathBuf {
+    cfg.out_dir.join(format!("{}.bundle.json", cfg.artifact_stem()))
+}
+
+/// Builds the `cargo build` command spec used when `--bin-path` is not supplied.
+pub fn build_cargo_build_command(cfg: &ResolvedBundleConfig) -> CommandSpec {
+    let mut args = vec!["build".to_string()];
+    if let Some(manifest) = &cfg.manifest_path {
+        args.push("--manifest-path".to_string());
+        args.push(manifest.to_string_lossy().into_owned());
+    }
+    args.push("-p".to_string());
+    args.push(cfg.package.clone());
+    args.push("--bin".to_string());
+    args.push(cfg.bin.clone());
+    if !cfg.debug {
+        args.push("--release".to_string());
+    }
+    if cfg.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
+    if !cfg.features.is_empty() {
+        args.push("--features".to_string());
+        args.push(cfg.features.join(","));
+    }
+    if let Some(triple) = &cfg.target_triple {
+        args.push("--target".to_string());
+        args.push(triple.clone());
+    }
+    if let Some(target_dir) = &cfg.target_dir {
+        args.push("--target-dir".to_string());
+        args.push(target_dir.to_string_lossy().into_owned());
+    }
+    let cargo = cargo_program().to_string_lossy().into_owned();
+    CommandSpec::new(cargo, args)
+}
+
+/// Executes packaging for a resolved [`ResolvedBundleConfig`] and emits `<stem>.bundle.json`.
+pub fn execute_bundle(cfg: &ResolvedBundleConfig) -> Result<BundleReceipt, CliError> {
+    let host_os = BundleTargetOs::current().unwrap_or(BundleTargetOs::Linux);
+    execute_bundle_for_host(cfg, host_os)
+}
+
+/// Testable entry point allowing an explicit `host_os` to be injected.
+pub fn execute_bundle_for_host(
+    cfg: &ResolvedBundleConfig,
+    host_os: BundleTargetOs,
+) -> Result<BundleReceipt, CliError> {
+    if cfg.dry_run {
+        return build_dry_run_receipt(cfg, host_os);
+    }
+
+    let binary = resolve_or_build_binary(cfg)?;
+    fs::create_dir_all(&cfg.out_dir).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to create output directory {}: {err}",
+            cfg.out_dir.display()
+        ))
+    })?;
+
+    let (raw_artifacts, signed, notarized) = match cfg.target_os {
+        BundleTargetOs::MacOs => {
+            let res = macos::package_macos(cfg, &binary, host_os)?;
+            (res.artifacts, res.signed, res.notarized)
+        }
+        BundleTargetOs::Windows => {
+            let res = windows::package_windows(cfg, &binary, host_os)?;
+            (res.artifacts, res.signed, false)
+        }
+        BundleTargetOs::Linux => {
+            let res = linux::package_linux(cfg, &binary, host_os)?;
+            (res.artifacts, false, false)
+        }
+    };
+
+    let mut artifacts = Vec::with_capacity(raw_artifacts.len());
+    for (format, path) in raw_artifacts {
+        artifacts.push(measure_artifact(format, path)?);
+    }
+
+    let receipt = BundleReceipt {
+        schema: 1,
+        app_id: cfg.app_id.clone(),
+        name: cfg.name.clone(),
+        executable: cfg.bin.clone(),
+        version: cfg.version.clone(),
+        build_version: cfg.build_version.clone(),
+        target: cfg.target_label(),
+        signed,
+        notarized,
+        artifacts,
+    };
+
+    let mut json = receipt.to_json_pretty()?;
+    json.push('\n');
+    let rpath = receipt_path(cfg);
+    fs::write(&rpath, json.as_bytes()).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to write bundle receipt {}: {err}",
+            rpath.display()
+        ))
+    })?;
+
+    Ok(receipt)
+}
+
+fn build_dry_run_receipt(
+    cfg: &ResolvedBundleConfig,
+    host_os: BundleTargetOs,
+) -> Result<BundleReceipt, CliError> {
+    let (signed, notarized) = match cfg.target_os {
+        BundleTargetOs::MacOs => {
+            let mode = macos::resolve_sign_mode(cfg, host_os)?;
+            if cfg.notarize {
+                macos::resolve_notary_auth(&cfg.env)?;
+            }
+            (mode.is_some(), cfg.notarize)
+        }
+        BundleTargetOs::Windows => {
+            let method = windows::resolve_windows_sign_method(cfg)?;
+            (method.is_some(), false)
+        }
+        BundleTargetOs::Linux => (false, false),
+    };
+
+    let artifacts = cfg
+        .formats
+        .iter()
+        .map(|&format| {
+            let path = match cfg.target_os {
+                BundleTargetOs::MacOs => macos::planned_output_path(cfg, format),
+                BundleTargetOs::Windows => windows::planned_output_path(cfg, format),
+                BundleTargetOs::Linux => linux::planned_output_path(cfg, format),
+            };
+            BundleArtifact {
+                format,
+                path,
+                bytes: 0,
+                sha256: None,
+                blake3: None,
+            }
+        })
+        .collect();
+
+    Ok(BundleReceipt {
+        schema: 1,
+        app_id: cfg.app_id.clone(),
+        name: cfg.name.clone(),
+        executable: cfg.bin.clone(),
+        version: cfg.version.clone(),
+        build_version: cfg.build_version.clone(),
+        target: cfg.target_label(),
+        signed,
+        notarized,
+        artifacts,
+    })
+}
+
+fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliError> {
+    if let Some(bin_path) = &cfg.bin_path {
+        if !bin_path.is_file() {
+            return Err(error_fmt(format_args!(
+                "--bin-path binary not found: {}",
+                bin_path.display()
+            )));
+        }
+        return Ok(bin_path.clone());
+    }
+
+    let spec = build_cargo_build_command(cfg);
+    run_command_spec(&spec, "cargo build")?;
+
+    let target_root = cfg
+        .target_dir
+        .clone()
+        .unwrap_or_else(|| cfg.workspace_root.join("target"));
+    let profile = if cfg.debug { "debug" } else { "release" };
+    let exe_name = match cfg.target_os {
+        BundleTargetOs::Windows if !cfg.bin.to_ascii_lowercase().ends_with(".exe") => {
+            format!("{}.exe", cfg.bin)
+        }
+        _ => cfg.bin.clone(),
+    };
+    let mut candidate = target_root;
+    if let Some(triple) = &cfg.target_triple {
+        candidate = candidate.join(triple);
+    }
+    candidate = candidate.join(profile).join(&exe_name);
+    if !candidate.is_file() {
+        return Err(error_fmt(format_args!(
+            "built binary not found at {} (pass `--bin-path` if using a custom target layout)",
+            candidate.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+fn measure_artifact(format: BundleFormat, path: PathBuf) -> Result<BundleArtifact, CliError> {
+    if path.is_dir() {
+        let bytes = dir_byte_size(&path)?;
+        Ok(BundleArtifact {
+            format,
+            path,
+            bytes,
+            sha256: None,
+            blake3: None,
+        })
+    } else {
+        let (bytes, sha256, blake3) = hash_file(&path)?;
+        Ok(BundleArtifact {
+            format,
+            path,
+            bytes,
+            sha256: Some(sha256),
+            blake3: Some(blake3),
+        })
+    }
+}
+
+fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(root)
+        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", root.display())))?
+    {
+        let entry = entry.map_err(|err| error_fmt(format_args!("failed to read dir entry: {err}")))?;
+        let path = entry.path();
+        let meta = fs::metadata(&path)
+            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+        if meta.is_dir() {
+            total = total.saturating_add(dir_byte_size(&path)?);
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Runs an external tool described by [`CommandSpec`] and surfaces combined diagnostics on failure.
+pub(crate) fn run_command_spec(spec: &CommandSpec, label: &str) -> Result<(), CliError> {
+    let output = Command::new(&spec.program)
+        .args(&spec.args)
+        .output()
+        .map_err(|err| {
+            error_fmt(format_args!(
+                "failed to invoke `{}` ({label}): {err}",
+                spec.program
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(error_fmt(format_args!(
+            "`{}` ({label}) failed with status {}:\n{}{}",
+            spec.program,
+            output.status,
+            stderr.trim(),
+            if stdout.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", stdout.trim())
+            }
+        )));
+    }
+    Ok(())
+}

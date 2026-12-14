@@ -308,6 +308,23 @@ impl Surface {
             .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
             .is_some_and(swapchain::NativeSwapchain::presents_rects)
     }
+
+    /// Rune: caps the timeout of the next `acquire_texture` call on this surface's active native
+    /// Vulkan swap chain (one-shot, consumed by that acquire). Passing `None` clears any pending
+    /// cap. Returns `true` when applied to a configured native Vulkan swap chain, or `false` when
+    /// unconfigured or not backed by a native Vulkan swap chain.
+    pub fn set_next_acquire_timeout(&self, timeout: Option<core::time::Duration>) -> bool {
+        let mut swapchain = self.swapchain.write();
+        if let Some(sc) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        {
+            sc.set_next_acquire_timeout(timeout);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -564,6 +581,10 @@ struct DeviceShared {
     /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
     dedicated_host_buffers: core::sync::atomic::AtomicU32,
     dedicated_host_buffer_cap: u32,
+    /// Rune: live device-local textures holding a dedicated allocation slot, capped at
+    /// `dedicated_device_image_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_device_images: core::sync::atomic::AtomicU32,
+    dedicated_device_image_cap: u32,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -865,6 +886,8 @@ pub enum TextureMemory {
 pub struct Texture {
     raw: vk::Image,
     memory: TextureMemory,
+    /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
+    pub(crate) dedicated_slot: bool,
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,

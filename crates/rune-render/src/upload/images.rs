@@ -83,6 +83,12 @@ impl Renderer {
             || self.uploads.block_images.last_atlas_id != Some(atlas_id)
             || self.uploads.block_images.last_full_sync_epoch != full_sync_epoch;
 
+        if rune_gpu::uses_shared_textures(device)
+            && (images.has_any_unsealed_frees() || self.has_pending_shelf_free_fences())
+        {
+            self.poll_shared_shelf_fences(device, images);
+        }
+
         // Fast O(1) steady-state exit when nothing changed since the previous frame.
         if !full_sync
             && !layout_changed
@@ -142,6 +148,9 @@ impl Renderer {
         }
 
         let mut next_retry: Vec<usize> = Vec::new();
+        let mut shelf_budget = rune_image::pixels::SHELF_UPLOAD_BUDGET_BYTES;
+        let mut shelf_deferred_any = false;
+        let mut deferred_budgeted = false;
         for &index in &to_visit {
             if index >= new_len {
                 continue;
@@ -262,7 +271,9 @@ impl Renderer {
                 let texture = Self::image_texture(device, width, height);
                 if let Some((old, _)) = &prev
                     && is_append_only_grow
-                    && staging.try_copy_texture_rows(old, &texture, old.height())
+                    && (staging.try_copy_texture_rows(old, &texture, old.height())
+                        || (rune_gpu::uses_shared_textures(device)
+                            && rune_gpu::copy_shared_texture_rect(old, &texture, 0, 0, old.width(), old.height())))
                 {
                     #[cfg(any(test, feature = "test-hooks"))]
                     crate::upload::worker::note_gpu_copy();
@@ -270,6 +281,7 @@ impl Renderer {
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
+                images.retire_all_page_frees(index);
                 self.uploads.block_images.mip_levels[index] = 0;
                 self.uploads.block_images.keys[index] = None;
                 self.uploads.block_images.page_kinds[index] = None;
@@ -289,20 +301,29 @@ impl Renderer {
                     height,
                     recreated,
                     force_full,
+                    &mut shelf_budget,
+                    &mut shelf_deferred_any,
+                    &mut deferred_budgeted,
                     &mut dropped_or_replaced,
                 )
             } else {
                 let texture = &self.images[index].as_ref().unwrap().0;
                 let mut wrote = false;
-                images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                    wrote = true;
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    crate::upload::worker::note_texture_write();
-                    staging.write_texture_rect(texture, x, y, w, h, bytes);
-                });
+                deferred_budgeted |= images.drain_page_uploads_budgeted(
+                    index,
+                    force_full,
+                    &mut shelf_budget,
+                    &mut shelf_deferred_any,
+                    |x, y, w, h, bytes| {
+                        wrote = true;
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        crate::upload::worker::note_texture_write();
+                        staging.write_texture_rect(texture, x, y, w, h, bytes);
+                    },
+                );
                 wrote
             };
-            if images.pages[index].needs_upload_retry() {
+            if images.page_needs_upload_retry(index) {
                 next_retry.push(index);
             }
             if recreated || uploaded {
@@ -317,6 +338,9 @@ impl Renderer {
         to_visit.clear();
         self.uploads.block_images.dirty_scratch = to_visit;
         self.uploads.block_images.retry_pages = next_retry;
+        if deferred_budgeted && let Some(wake) = &self.frame_wake {
+            wake.notify();
+        }
         self.uploads.block_images.last_atlas_id = Some(atlas_id);
         self.uploads.block_images.last_full_sync_epoch = images.full_sync_epoch();
         self.uploads.block_images.last_dirty_epoch = images.dirty_epoch();
@@ -590,9 +614,9 @@ mod tests {
     fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         if let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             && let Ok(pair) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         {
             return Some(pair);
         }
@@ -602,11 +626,11 @@ mod tests {
             descriptor.backends = wgpu::Backends::NOOP;
             descriptor.backend_options.noop.enable = true;
             let instance = wgpu::Instance::new(descriptor);
-            let adapter = pollster::block_on(
+            let adapter = rune_core::task::block_on(
                 instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
             )
             .ok()?;
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
         }
         #[cfg(not(feature = "test-gpu-noop"))]
         {
@@ -688,5 +712,83 @@ mod tests {
         assert!(!rune_image::gpu_budget_active());
         let _ = renderer.give_back(true, &mut resident, &images);
         assert!(!renderer.has_images());
+    }
+
+    #[test]
+    fn worker_evict_unshown_for_device_drops_only_unshown_slots() {
+        let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let key = crate::DeviceKey::next();
+        let lost = Arc::new(AtomicBool::new(false));
+        let _guard = crate::upload::worker::ImageUploadGuard::register(&device, &queue, key, lost);
+        let dev_key = key.as_u64();
+
+        let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+        let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+        let shown = cache.rgba(w, 64, vec![200u8; w as usize * 64 * 4]);
+        let offscreen = cache.rgba(w, 64, vec![50u8; w as usize * 64 * 4]);
+        assert_eq!(shown.wait(), Ok([w, 64]));
+        assert_eq!(offscreen.wait(), Ok([w, 64]));
+        shown.warm();
+        offscreen.warm();
+
+        let deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !(shown.is_resident_on(dev_key) && offscreen.is_resident_on(dev_key)) {
+            assert!(
+                rune_core::time::now() < deadline,
+                "warmed standalone images must become resident"
+            );
+            std::thread::yield_now();
+        }
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(rune_image::pixels::Backing::Gpu);
+        atlas.set_gpu_device_key(Some(dev_key));
+        assert!(atlas.place(shown.pixels(), [w as f32, 64.0]).is_some());
+        atlas.end_frame();
+
+        let keep = atlas.active_gpu_slot_ptrs();
+        let now = rune_core::time::now();
+        // Recently uploaded/touched texture in another window (< REST_EVICT_STALE_AGE) is preserved.
+        assert!(!crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            now,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
+        assert!(offscreen.is_resident_on(dev_key), "fresh sibling-window texture must stay warm");
+
+        // Once strictly stale (>= REST_EVICT_STALE_AGE), unshown texture evicts while shown stays.
+        let later = now + crate::upload::worker::REST_EVICT_STALE_AGE + std::time::Duration::from_secs(1);
+        assert!(crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            later,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
+        assert!(
+            shown.is_resident_on(dev_key),
+            "shown standalone texture must stay resident across rest"
+        );
+        assert!(
+            !offscreen.is_resident_on(dev_key),
+            "stale unshown standalone texture must evict on rest"
+        );
+
+        // A single oversized texture exceeding max_bytes must never self-evict on publish.
+        crate::upload::worker::set_resident_budget_for_test(dev_key, 8, 1);
+        let huge = cache.rgba(w, 64, vec![99u8; w as usize * 64 * 4]);
+        assert_eq!(huge.wait(), Ok([w, 64]));
+        huge.warm();
+        let huge_deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !huge.is_resident_on(dev_key) {
+            assert!(
+                rune_core::time::now() < huge_deadline,
+                "single oversized texture must stay resident and never self-evict"
+            );
+            std::thread::yield_now();
+        }
     }
 }

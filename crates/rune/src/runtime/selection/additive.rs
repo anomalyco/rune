@@ -150,7 +150,6 @@ pub(super) fn input_glyph_offset(
     ty: f32,
     s: f32,
 ) -> Option<usize> {
-    use unicode_segmentation::UnicodeSegmentation;
     if edit.is_secure() || edit.text.is_empty() || display.is_empty() {
         return None;
     }
@@ -162,7 +161,10 @@ pub(super) fn input_glyph_offset(
     if rest.starts_with(['\n', '\r']) {
         return None;
     }
-    let db = da + rest.graphemes(true).next()?.len();
+    let db = rune_text::segmenter::next_grapheme_boundary(display, da);
+    if db <= da {
+        return None;
+    }
     let (px, py) = (tx * s, ty * s);
     let inside = flow
         .range_boxes(da, db, true)

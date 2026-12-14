@@ -186,6 +186,7 @@ impl Tx {
     }
 
     fn prewarm_shader_inner(&mut self, spec: crate::ShaderSpec) {
+        crate::runtime::hooks::register_shader();
         self.cold_mut().prewarm_shaders.push(spec);
     }
 
@@ -193,6 +194,7 @@ impl Tx {
     /// compilation on this window's or overlay's GPU renderer, like [`Self::prewarm_shader`].
     /// Ignored on `wasm32`.
     pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
+        crate::runtime::hooks::register_shader();
         self.cold_mut().prewarm_shaders.extend(specs);
     }
 
@@ -212,7 +214,7 @@ impl Tx {
         let f: crate::runtime::web_export::StaticHtmlReadFn = Box::new(move |s, snap, tx| {
             if let Some(s) = s.cast::<S>() { f(s, snap, tx); }
         });
-        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+        self.push_static_html_read(opts, f);
     }
 
     /// [`Self::snapshot_static_html`] delivering the active state via [`StateAccess`] so
@@ -224,6 +226,17 @@ impl Tx {
     ) {
         let f: crate::runtime::web_export::StaticHtmlReadFn =
             Box::new(move |s, snap, tx| f(StateAccess::new(s), snap, tx));
-        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+        self.push_static_html_read(opts, f);
+    }
+
+    fn push_static_html_read(
+        &mut self,
+        opts: crate::StaticHtmlOptions,
+        f: crate::runtime::web_export::StaticHtmlReadFn,
+    ) {
+        crate::runtime::web_export::register_static_html_snapshot();
+        self.cold_mut()
+            .pick_reads
+            .push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
     }
 }

@@ -2,7 +2,7 @@
 //! Shaped-layout cache stale SLRU eviction budgets and oversized `parley::LayoutContext` scratch
 //! reset state machine.
 
-use super::{Cache, Entry};
+use super::{Cache, CacheValue, Entry};
 
 /// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
 /// multi-MiB scratch vectors behind.
@@ -99,6 +99,25 @@ impl LayoutCxScratch {
 pub(crate) const STALE_BYTES: usize = 16 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_BYTES: usize = 384 << 10;
+
+/// Maximum commit-generation age (commits elapsed without re-use) for unreferenced single-hit
+/// probationary entries (`!is_promoted()`, `Rc::strong_count == 1`) in `layouts` + `paragraphs`.
+/// Entries strictly older than `PROB_MAX_AGE_COMMITS` (`age >= 3`) age out immediately on
+/// `end_commit()` / `trim_unused()` and recycle into `LayoutPool`, recording their `shape_key`
+/// in `ShapeGhostRing` so cyclic tab revisits promote directly into the protected SLRU.
+pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 2;
+
+/// Shared entry-byte cap for unreferenced single-hit probationary entries (`!is_promoted()`)
+/// within the `PROB_MAX_AGE_COMMITS` window across `layouts` + `paragraphs` (applied against
+/// probationary entry bytes rather than full-table `map_bytes()` so sparse tables never starve
+/// probationary headroom). Native desktop caps probationary entries at `2 MiB` (preserving
+/// post-close cold-trim and active-trim headroom while preventing one-shot dynamic list churn
+/// from occupying the `16 MiB` protected SLRU); `wasm32`, `ios`, and `android` cap them at
+/// `256 KiB`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const PROB_STALE_BYTES: usize = 2 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub(crate) const PROB_STALE_BYTES: usize = 256 << 10;
 
 /// Fixed slot cap for the recently-evicted `shape_key` ghost ring (power of two).
 pub(super) const SHAPE_GHOST_CAP: usize = 4096;
@@ -340,10 +359,29 @@ impl SlruPlan {
         prot: &mut [(u32, usize)],
         prob: &mut Vec<(u32, usize)>,
         entry_budget: usize,
+        prob_cap: Option<usize>,
     ) -> Self {
-        let prot_cap = entry_budget
-            .saturating_mul(SLRU_PROTECTED_NUM)
-            / SLRU_PROTECTED_DEN;
+        let prot_cap = match prob_cap {
+            Some(cap) => {
+                let max_reserve = (entry_budget / SLRU_PROTECTED_DEN).min(cap);
+                let (reserve_cutoff, _, all_fit) = compute_cutoff(prob, max_reserve);
+                let admitted_prob = match all_fit {
+                    Some(used) => used,
+                    None => {
+                        let mut sim = reserve_cutoff;
+                        let mut used = 0usize;
+                        for &(age, cost) in prob.iter() {
+                            if sim.admit(age, cost) {
+                                used = used.saturating_add(cost);
+                            }
+                        }
+                        used
+                    }
+                };
+                entry_budget.saturating_sub(admitted_prob)
+            }
+            None => entry_budget.saturating_mul(SLRU_PROTECTED_NUM) / SLRU_PROTECTED_DEN,
+        };
         let (mut prot_cutoff, prot_younger, all_prot_bytes) = compute_cutoff(prot, prot_cap);
         let prot_used = match all_prot_bytes {
             Some(used) => used,
@@ -358,13 +396,17 @@ impl SlruPlan {
                     }
                 }
                 // Cap `prot_cutoff.room` at the simulated `used - prot_younger` so `retain` never
-                // exceeds `prot_used` in any HashMap order while giving 100% of unused protected
-                // headroom to probationary.
+                // exceeds `prot_used` in any HashMap order while giving unused protected headroom
+                // to probationary (bounded by `prob_cap` when configured).
                 prot_cutoff.room = used.saturating_sub(prot_younger);
                 used
             }
         };
-        let prob_budget = entry_budget.saturating_sub(prot_used);
+        let remaining = entry_budget.saturating_sub(prot_used);
+        let prob_budget = match prob_cap {
+            Some(cap) => remaining.min(cap),
+            None => remaining,
+        };
         let (prob_cutoff, _, _) = compute_cutoff(prob, prob_budget);
         Self {
             prot: prot_cutoff,
@@ -385,15 +427,54 @@ impl SlruPlan {
     }
 }
 
+#[derive(Default)]
+struct ProbTracker {
+    has: bool,
+    oldest: u32,
+    bytes: u64,
+}
+
+impl ProbTracker {
+    #[inline]
+    fn record<T>(&mut self, e: &Entry<T>, g: u32) {
+        if !e.is_promoted() {
+            if !self.has || g.wrapping_sub(e.used) > g.wrapping_sub(self.oldest) {
+                self.has = true;
+                self.oldest = e.used;
+            }
+            self.bytes = self.bytes.saturating_add(e.cost as u64);
+        }
+    }
+
+    #[inline]
+    fn sync<T>(self, cache: &mut Cache<T>) {
+        cache.sync_prob_scan(self.has, self.oldest, self.bytes);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STALE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_stale_scans() -> usize {
+    STALE_SCANS.with(|c| c.replace(0))
+}
+
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
 /// hashbrown `map_bytes()` outgrow `budget` bytes, using 2-segment scan-resistant SLRU while
 /// preserving entries pinned live by mounted nodes (`CachePinned::is_pinned`).
-pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) {
+pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32, budget: usize) {
+    cache.prune_detached();
     if cache.heap_bytes() <= budget {
         return;
     }
     shrink_oversized_map(cache, budget);
     let entry_budget = budget.saturating_sub(cache.map_bytes());
+    if cache.total_bytes().saturating_sub(cache.used_gen_bytes(g)) <= entry_budget as u64 {
+        return;
+    }
     let mut stale_bytes = 0usize;
     for e in cache.values() {
         if e.used == g || e.value.is_pinned() {
@@ -417,120 +498,180 @@ pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usi
             prob.push(item);
         }
     }
-    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget);
+    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
+    let mut pt = ProbTracker::default();
     cache.retain(|_, e| {
-        if e.used == g || e.value.is_pinned() {
-            return true;
+        let keep = e.used == g || e.value.is_pinned() || plan.keep(e, g.wrapping_sub(e.used));
+        if keep {
+            pt.record(e, g);
         }
-        plan.keep(e, g.wrapping_sub(e.used))
+        keep
     });
+    pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }
 
+#[inline]
+fn is_over_age<T>(e: &Entry<T>, age: u32, max_age: Option<u32>) -> bool {
+    max_age.is_some_and(|ma| age >= ma) || (!e.is_promoted() && age > PROB_MAX_AGE_COMMITS)
+}
+
+struct StaleScan {
+    has_over_age: bool,
+    stale_bytes: usize,
+    prob_stale_bytes: usize,
+    prob: ProbTracker,
+}
+
+fn scan_stale<T: CachePinned>(cache: &Cache<T>, g: u32, max_age: Option<u32>) -> StaleScan {
+    #[cfg(test)]
+    if cache.len() > 0 {
+        STALE_SCANS.with(|c| c.set(c.get() + 1));
+    }
+    let mut out = StaleScan {
+        has_over_age: false,
+        stale_bytes: 0,
+        prob_stale_bytes: 0,
+        prob: ProbTracker::default(),
+    };
+    for e in cache.values() {
+        let promoted = e.is_promoted();
+        if !promoted {
+            out.prob.record(e, g);
+        }
+        if e.used == g || e.value.is_pinned() {
+            continue;
+        }
+        let age = g.wrapping_sub(e.used);
+        if is_over_age(e, age, max_age) {
+            out.has_over_age = true;
+        } else {
+            let cost = e.cost as usize;
+            out.stale_bytes = out.stale_bytes.saturating_add(cost);
+            if !promoted {
+                out.prob_stale_bytes = out.prob_stale_bytes.saturating_add(cost);
+            }
+        }
+    }
+    out
+}
+
+fn collect_slru_items<T: CachePinned>(
+    cache: &Cache<T>,
+    g: u32,
+    max_age: Option<u32>,
+    prot: &mut Vec<(u32, usize)>,
+    prob: &mut Vec<(u32, usize)>,
+) {
+    for e in cache.values() {
+        if e.used == g || e.value.is_pinned() {
+            continue;
+        }
+        let age = g.wrapping_sub(e.used);
+        if is_over_age(e, age, max_age) {
+            continue;
+        }
+        if e.is_promoted() {
+            prot.push((age, e.cost as usize));
+        } else {
+            prob.push((age, e.cost as usize));
+        }
+    }
+}
+
 /// Jointly evicts unpinned stale entries across `layouts` and `paragraphs` under one shared
-/// `budget` using 2-segment scan-resistant SLRU, recycling evicted single-owner `Layout<Ink>`
-/// buffers (including inner `ParagraphLayout` layouts) into `layouts`'s `LayoutPool` when
-/// `recycle` is true and updating `shapes` in `O(evicted)`.
+/// `budget` using 2-segment scan-resistant SLRU, capping unreferenced single-hit probationary
+/// entries to `PROB_STALE_BYTES` and aging them out strictly past `PROB_MAX_AGE_COMMITS`,
+/// recycling evicted single-owner `Layout<Ink>` buffers (including inner `ParagraphLayout`
+/// layouts) into `layouts`'s `LayoutPool` when `recycle` is true and updating `shapes` in
+/// `O(evicted)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evict_shared_slru(
     layouts: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     shapes: &mut super::ShapeIndex,
     layout_ids: &mut crate::layout::id::LayoutIds,
+    glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     g: u32,
     budget: usize,
     max_age: Option<u32>,
     recycle: bool,
 ) {
+    layouts.prune_detached();
+    paragraphs.prune_detached();
     if !recycle {
         layouts.clear_ghost();
+        paragraphs.clear_ghost();
     }
-    if max_age.is_none() && layouts.heap_bytes().saturating_add(paragraphs.heap_bytes()) <= budget {
+    if max_age.is_none()
+        && !layouts.has_probationary()
+        && !paragraphs.has_probationary()
+        && layouts.heap_bytes().saturating_add(paragraphs.heap_bytes()) <= budget
+    {
         return;
     }
     shrink_oversized_shared(layouts, paragraphs, budget);
-    let entry_budget =
-        budget.saturating_sub(layouts.map_bytes().saturating_add(paragraphs.map_bytes()));
-    let mut has_over_age = false;
-    let mut stale_bytes = 0usize;
-    for e in layouts.values() {
-        if e.used == g || e.value.is_pinned() {
-            continue;
-        }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            has_over_age = true;
-        } else {
-            stale_bytes = stale_bytes.saturating_add(e.cost as usize);
+    let map_bytes = layouts.map_bytes().saturating_add(paragraphs.map_bytes());
+    let entry_budget = budget.saturating_sub(map_bytes);
+    let prob_cap = PROB_STALE_BYTES.min(entry_budget);
+    // O(1) fast-out when no entry in either cache can possibly be over-age or exceed the stale or
+    // probationary budgets (`used_gen_bytes(g)` is a sound lower bound on current-commit bytes;
+    // `oldest_prob_gen` and `prob_bytes` are conservative upper bounds on probationary age/bytes).
+    if max_age.is_none() {
+        let total_entries = layouts.total_bytes().saturating_add(paragraphs.total_bytes());
+        let cur_entries = layouts
+            .used_gen_bytes(g)
+            .saturating_add(paragraphs.used_gen_bytes(g));
+        let max_stale = total_entries.saturating_sub(cur_entries);
+        let l_prob_ok = !layouts.has_probationary()
+            || g.wrapping_sub(layouts.oldest_prob_gen()) <= PROB_MAX_AGE_COMMITS;
+        let p_prob_ok = !paragraphs.has_probationary()
+            || g.wrapping_sub(paragraphs.oldest_prob_gen()) <= PROB_MAX_AGE_COMMITS;
+        let max_prob_stale = layouts
+            .prob_bytes()
+            .saturating_add(paragraphs.prob_bytes())
+            .min(max_stale);
+        if l_prob_ok
+            && p_prob_ok
+            && max_stale <= entry_budget as u64
+            && max_prob_stale <= prob_cap as u64
+        {
+            return;
         }
     }
-    for e in paragraphs.values() {
-        if e.used == g || e.value.is_pinned() {
-            continue;
-        }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            has_over_age = true;
-        } else {
-            stale_bytes = stale_bytes.saturating_add(e.cost as usize);
-        }
-    }
-    if !has_over_age && stale_bytes <= entry_budget {
+    let l_scan = scan_stale(layouts, g, max_age);
+    let p_scan = scan_stale(paragraphs, g, max_age);
+    l_scan.prob.sync(layouts);
+    p_scan.prob.sync(paragraphs);
+    let has_over_age = l_scan.has_over_age || p_scan.has_over_age;
+    let stale_bytes = l_scan.stale_bytes.saturating_add(p_scan.stale_bytes);
+    let prob_stale_bytes = l_scan
+        .prob_stale_bytes
+        .saturating_add(p_scan.prob_stale_bytes);
+    if !has_over_age && stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
         return;
     }
-    if stale_bytes <= entry_budget {
-        let ma = max_age.unwrap_or(u32::MAX);
-        layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
-            e.used == g || e.value.is_pinned() || g.wrapping_sub(e.used) < ma
-        });
-        paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
-            e.used == g || e.value.is_pinned() || g.wrapping_sub(e.used) < ma
-        });
-        shrink_oversized_shared(layouts, paragraphs, budget);
-        return;
-    }
-    let mut prot = Vec::new();
-    let mut prob = Vec::new();
-    for e in layouts.values() {
-        if e.used == g || e.value.is_pinned() {
-            continue;
-        }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            continue;
-        }
-        if e.is_promoted() {
-            prot.push((age, e.cost as usize));
-        } else {
-            prob.push((age, e.cost as usize));
-        }
-    }
-    for e in paragraphs.values() {
-        if e.used == g || e.value.is_pinned() {
-            continue;
-        }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            continue;
-        }
-        if e.is_promoted() {
-            prot.push((age, e.cost as usize));
-        } else {
-            prob.push((age, e.cost as usize));
-        }
-    }
-    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget);
+    let mut plan = if stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
+        None
+    } else {
+        let mut prot = Vec::new();
+        let mut prob = Vec::new();
+        collect_slru_items(layouts, g, max_age, &mut prot, &mut prob);
+        collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
+        Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
+    };
     let mut evicted_shapes: Vec<u64> = Vec::new();
-    layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
-        if e.used == g || e.value.is_pinned() {
-            return true;
-        }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            return false;
-        }
-        let keep = plan.keep(e, age);
-        if !keep && recycle && e.shape != 0 {
+    let mut l_prob = ProbTracker::default();
+    layouts.retain_evicting(shapes, layout_ids, glyph_cache, recycle, |_, e| {
+        let keep = if e.used == g || e.value.is_pinned() {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
+        if keep {
+            l_prob.record(e, g);
+        } else if recycle && e.shape != 0 {
             evicted_shapes.push(e.shape);
         }
         keep
@@ -538,16 +679,27 @@ pub(super) fn evict_shared_slru(
     if recycle {
         layouts.record_ghost_shapes(&evicted_shapes);
     }
-    paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
-        if e.used == g || e.value.is_pinned() {
-            return true;
+    l_prob.sync(layouts);
+    let mut evicted_para_shapes: Vec<u64> = Vec::new();
+    let mut p_prob = ProbTracker::default();
+    paragraphs.retain_evicting(layouts, layout_ids, glyph_cache, recycle, |_, e| {
+        let keep = if e.used == g || e.value.is_pinned() {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
+        if keep {
+            p_prob.record(e, g);
+        } else if recycle && e.shape != 0 {
+            evicted_para_shapes.push(e.shape);
         }
-        let age = g.wrapping_sub(e.used);
-        if max_age.is_some_and(|ma| age >= ma) {
-            return false;
-        }
-        plan.keep(e, age)
+        keep
     });
+    if recycle {
+        paragraphs.record_ghost_shapes(&evicted_para_shapes);
+    }
+    p_prob.sync(paragraphs);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
 
@@ -557,13 +709,14 @@ pub(super) fn evict_shared_slru(
 /// allocations when non-pinned entries already satisfy `(budget, max_age)`, keeping repeated
 /// `trim_unused()` calls allocation-free.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(super) fn evict_stale_to<T>(
+pub(super) fn evict_stale_to<T: CacheValue>(
     cache: &mut Cache<T>,
     g: u32,
     budget: usize,
     max_age: u32,
     mut keep_always: impl FnMut(&Entry<T>) -> bool,
 ) {
+    cache.prune_detached();
     shrink_oversized_map(cache, budget);
     let entry_budget = budget.saturating_sub(cache.map_bytes());
     let mut has_over_age = false;
@@ -582,38 +735,41 @@ pub(super) fn evict_stale_to<T>(
     if !has_over_age && stale_bytes <= entry_budget {
         return;
     }
-    if stale_bytes <= entry_budget {
-        cache.retain(|_, e| keep_always(e) || g.wrapping_sub(e.used) < max_age);
-        shrink_oversized_map(cache, budget);
-        return;
-    }
-    let mut prot = Vec::new();
-    let mut prob = Vec::new();
-    for e in cache.values() {
-        if keep_always(e) {
-            continue;
+    let mut plan = if stale_bytes <= entry_budget {
+        None
+    } else {
+        let mut prot = Vec::new();
+        let mut prob = Vec::new();
+        for e in cache.values() {
+            if keep_always(e) {
+                continue;
+            }
+            let age = g.wrapping_sub(e.used);
+            if age >= max_age {
+                continue;
+            }
+            if e.is_promoted() {
+                prot.push((age, e.cost as usize));
+            } else {
+                prob.push((age, e.cost as usize));
+            }
         }
-        let age = g.wrapping_sub(e.used);
-        if age >= max_age {
-            continue;
-        }
-        if e.is_promoted() {
-            prot.push((age, e.cost as usize));
-        } else {
-            prob.push((age, e.cost as usize));
-        }
-    }
-    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget);
+        Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, None))
+    };
+    let mut pt = ProbTracker::default();
     cache.retain(|_, e| {
-        if keep_always(e) {
-            return true;
+        let keep = if keep_always(e) {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            age < max_age && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
+        if keep {
+            pt.record(e, g);
         }
-        let age = g.wrapping_sub(e.used);
-        if age >= max_age {
-            return false;
-        }
-        plan.keep(e, age)
+        keep
     });
+    pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }
 

@@ -356,7 +356,7 @@ fn vendored_winit_macos_fullscreen_hide_defers_order_out_and_patch_matches() {
         "self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen)",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen)",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen)",
-        "#[method(windowDidFailToExitFullScreen:)]",
+        "#[unsafe(method(windowDidFailToExitFullScreen:))]",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen)",
         "pub fn cancel_pending_hide(&self)",
         "self.window().styleMask().contains(NSWindowStyleMask::FullScreen)",
@@ -381,13 +381,233 @@ fn vendored_winit_macos_fullscreen_hide_defers_order_out_and_patch_matches() {
     for needle in [
         "diff --git a/src/platform_impl/macos/fullscreen_hide.rs b/src/platform_impl/macos/fullscreen_hide.rs",
         "+    fullscreen_hide: Cell<FullscreenHideState>,",
-        "+        #[method(windowDidFailToExitFullScreen:)]",
+        "+        #[unsafe(method(windowDidFailToExitFullScreen:))]",
         "+    pub fn cancel_pending_hide(&self) {",
         "+    fn cancel_pending_hide(&self);",
     ] {
         assert!(
             patch.contains(needle),
             "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vendored_winit_macos_constraints_hidden_fullscreen_and_headless_guards_match_patch() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let delegate = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/macos/window_delegate.rs"),
+    )
+    .expect("read vendor/winit macOS window_delegate.rs")
+    .replace("\r\n", "\n");
+    let monitor = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/macos/monitor.rs"),
+    )
+    .expect("read vendor/winit macOS monitor.rs")
+    .replace("\r\n", "\n");
+    let event_loop = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/macos/event_loop.rs"),
+    )
+    .expect("read vendor/winit macOS event_loop.rs")
+    .replace("\r\n", "\n");
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch")
+        .replace("\r\n", "\n");
+
+    // #7285: min/max inner size clamping skips non-restored windows and preserves top-left.
+    for needle in [
+        "fn clamped_frame_preserving_top_left(",
+        "fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize)",
+        "window.isMiniaturized()",
+        "window.isZoomed()",
+        "self.ivars().pending_fullscreen.borrow().is_some()",
+        ".frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), clamped_content))",
+        "window.setFrame_display(new_frame, window.isVisible());",
+        "fn clamped_frame_preserves_top_left_when_growing_or_shrinking_height()",
+    ] {
+        assert!(
+            delegate.contains(needle),
+            "macOS window_delegate.rs must contain `{needle}` for #7285",
+        );
+    }
+
+    // #7284: hidden set_fullscreen defers into pending_fullscreen, clears on set_visible(false)
+    // so a subsequent reveal does not enter fullscreen, flushes on reveal in cancel_pending_hide,
+    // and preserves deferred set_maximized(true) across windowWillEnterFullScreen:.
+    for needle in [
+        "pending_fullscreen: RefCell<Option<Fullscreen>>,",
+        "deferred_maximized: Cell<Option<bool>>,",
+        "self.ivars().pending_fullscreen.replace(None);",
+        "delegate.set_fullscreen_inner(attrs.fullscreen.map(Into::into), attrs.visible);",
+        "if let Some(fullscreen) = self.ivars().pending_fullscreen.take() {",
+        "self.set_fullscreen_inner(Some(fullscreen), true);",
+        ".or_else(|| self.ivars().pending_fullscreen.borrow().clone())",
+        "fn set_fullscreen_inner(&self, fullscreen: Option<Fullscreen>, allow_while_hidden: bool)",
+        "fn fullscreen_entry_maximized(",
+        "fn fullscreen_entry_maximized_preserves_deferred_request_over_native_zoom()",
+    ] {
+        assert!(
+            delegate.contains(needle),
+            "macOS window_delegate.rs must contain `{needle}` for #7284",
+        );
+    }
+    // Hidden set_fullscreen(Some) -> set_visible(false) -> reveal must clear pending_fullscreen.
+    let set_visible_false_block = delegate
+        .split("pub fn set_visible(&self, visible: bool)")
+        .nth(1)
+        .and_then(|s| s.split("false => {").nth(1))
+        .and_then(|s| s.split("pub fn is_visible").next())
+        .expect("locate set_visible(false) arm in window_delegate.rs");
+    assert!(
+        set_visible_false_block.contains("self.ivars().initial_fullscreen.set(false);")
+            && set_visible_false_block.contains("self.ivars().pending_fullscreen.replace(None);")
+            && set_visible_false_block.contains("self.ivars().deferred_maximized.set(None);"),
+        "set_visible(false) must clear initial_fullscreen, pending_fullscreen, and deferred_maximized so a later reveal does not enter fullscreen",
+    );
+
+    // #7280: headless / disconnected screen guards without panicking, resolving screen before
+    // self.is_zoomed() mutates borderless style masks in set_maximized.
+    for needle in [
+        "let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm))",
+        "let Some(new_screen) = monitor.ns_screen(mtm) else {",
+        "if self.window().screen().as_deref() != Some(&*new_screen) {",
+    ] {
+        assert!(
+            delegate.contains(needle),
+            "macOS window_delegate.rs must contain `{needle}` for #7280",
+        );
+    }
+    let set_maximized_body = delegate
+        .split("pub fn set_maximized(&self, maximized: bool)")
+        .nth(1)
+        .and_then(|s| s.split("pub(crate) fn fullscreen(&self)").next())
+        .expect("locate set_maximized body in window_delegate.rs");
+    let screen_lookup_pos = set_maximized_body
+        .find("self.window().screen().or_else(|| NSScreen::mainScreen(mtm))")
+        .expect("set_maximized must resolve screen");
+    let is_zoomed_pos = set_maximized_body
+        .find("let is_zoomed = self.is_zoomed();")
+        .expect("set_maximized must call self.is_zoomed()");
+    assert!(
+        screen_lookup_pos < is_zoomed_pos,
+        "set_maximized must resolve non-resizable screen before calling self.is_zoomed()",
+    );
+    assert!(
+        !delegate.contains(".expect(\"no screen found\")")
+            && !delegate.contains(".expect(\"expected screen to be available\")"),
+        "macOS window_delegate.rs must not panic when NSScreen is unavailable",
+    );
+    assert!(
+        monitor.contains("pub fn primary_monitor() -> Option<MonitorHandle>")
+            && monitor.contains("if display_id == 0 {")
+            && !monitor.contains(".expect(\"invalid display ID\")"),
+        "macOS monitor.rs must return Option and skip invalid display IDs without panicking",
+    );
+    assert!(
+        event_loop.contains("pub fn primary_monitor(&self) -> Option<MonitorHandle> {\n        monitor::primary_monitor()\n    }"),
+        "macOS event_loop.rs must forward Option<MonitorHandle> from monitor::primary_monitor",
+    );
+
+    for needle in [
+        "+    pending_fullscreen: RefCell<Option<Fullscreen>>,",
+        "+    fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize) {",
+        "+fn clamped_frame_preserving_top_left(",
+        "+pub fn primary_monitor() -> Option<MonitorHandle> {",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record macOS hardening `{needle}`",
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn vendored_winit_x11_dpi_hints_and_windows_focus_maximize_dpi_match_patch() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let x11_window = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/linux/x11/window.rs"),
+    )
+    .expect("read vendor/winit X11 window.rs")
+    .replace("\r\n", "\n");
+    let win_window = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/windows/window.rs"),
+    )
+    .expect("read vendor/winit Windows window.rs")
+    .replace("\r\n", "\n");
+    let win_util = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/windows/util.rs"),
+    )
+    .expect("read vendor/winit Windows util.rs")
+    .replace("\r\n", "\n");
+    let win_event_loop = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/windows/event_loop.rs"),
+    )
+    .expect("read vendor/winit Windows event_loop.rs")
+    .replace("\r\n", "\n");
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch")
+        .replace("\r\n", "\n");
+
+    // #7279: X11 WM_NORMAL_HINTS uses absolute new_scale_factor while physical size uses ratio.
+    for needle in [
+        "fn dpi_normal_hints(",
+        "cast_size_to_hint(size, new_scale_factor)",
+        "fn adjust_size_for_dpi(",
+        "fn dpi_normal_hints_uses_absolute_new_scale_factor()",
+    ] {
+        assert!(
+            x11_window.contains(needle),
+            "X11 window.rs must contain `{needle}` for #7279",
+        );
+    }
+
+    // #7276: Windows force_window_active uses AllowSetForegroundWindow without SendInput(VK_LMENU).
+    assert!(
+        win_window.contains("AllowSetForegroundWindow(GetCurrentProcessId())")
+            && !win_window.contains("SendInput(")
+            && !win_window.contains("VK_LMENU"),
+        "Windows window.rs must replace SendInput(VK_LMENU) with AllowSetForegroundWindow(GetCurrentProcessId())",
+    );
+
+    // #7273: Windows WM_DPICHANGED refits still-maximized windows to rcWork + DPI frame overhang.
+    for needle in [
+        "pub(crate) static GET_SYSTEM_METRICS_FOR_DPI: Lazy<Option<GetSystemMetricsForDpi>> =",
+        "pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) -> RECT",
+        "pub(crate) fn maximized_frame_overhang(dpi: u32) -> (i32, i32)",
+        "fn maximized_outer_rect_expands_work_area_by_frame_overhang()",
+    ] {
+        assert!(
+            win_util.contains(needle),
+            "Windows util.rs must contain `{needle}` for #7273",
+        );
+    }
+    for needle in [
+        "let still_maximized: bool;",
+        "should_refit_maximized_on_dpi_change(",
+        "WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN",
+        "fn maximized_dpi_refit_excludes_fullscreen_windows()",
+        "MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST)",
+        "util::maximized_frame_overhang(new_dpi_x)",
+        "util::maximized_outer_rect(monitor_info.rcWork, fx, fy)",
+        "SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED",
+    ] {
+        assert!(
+            win_event_loop.contains(needle),
+            "Windows event_loop.rs must contain `{needle}` for #7273",
+        );
+    }
+
+    for needle in [
+        "+fn dpi_normal_hints(",
+        "+    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 {",
+        "+pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) -> RECT {",
+        "+            let (new_outer_rect, swp_flags) = if still_maximized {",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record cross-platform hardening `{needle}`",
         );
     }
 }

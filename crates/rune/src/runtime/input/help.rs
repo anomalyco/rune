@@ -19,7 +19,7 @@
 use super::*;
 
 mod cut;
-mod draw;
+pub(in crate::runtime) mod draw;
 mod machine;
 use machine::*;
 
@@ -130,13 +130,14 @@ fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 /// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
 /// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
 #[derive(Clone, Debug)]
-struct Drawn {
+pub(in crate::runtime) struct Drawn {
     text: String,
     icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     anchor: [f32; 4],
     side: crate::Side,
     alpha: f32,
     scale: f32,
+    pub(super) secure: bool,
 }
 
 fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -250,11 +251,12 @@ impl capture::PointerState {
         }
     }
 
-    /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
+    /// A tooltip waits for a frame at or after its delay to draw, fades in/out, or still needs its landing frame.
     #[inline]
     pub(super) fn tooltip_waiting(&self, clock: f64, fade: [f64; 2]) -> bool {
         matches!(self.help.state, Tip::Waiting { since, open, .. } if clock + 1e-6 < since + open)
             || self.tooltip_fading(clock, fade)
+            || self.help.fade_in_unsettled
     }
 
     /// Steps the tooltip's state. `help_wake_deadline` exposes `Tip::Waiting` directly to
@@ -530,6 +532,9 @@ impl RuntimeCore {
                 None,
             );
         }
+        if !self.pointer.hovers() {
+            return (OverRef::Away, None);
+        }
         let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else {
             return (OverRef::Away, None);
         };
@@ -653,7 +658,8 @@ impl RuntimeCore {
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
                     let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };
-                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
+                    let secure = self.tree.node_is_secure(i);
+                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in, secure };
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.fade_in_unsettled =
                         motion && (t < 1.0 || (d.scale - 1.0).abs() > 1e-4);

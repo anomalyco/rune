@@ -267,6 +267,22 @@ impl RetainedRegistry {
         self.ingress.has_live(|id, gen_id| self.is_entry_live(id, gen_id))
     }
 
+    /// Whether `path` lies at or under any queued live dirty region.
+    pub(crate) fn path_under_pending_live(&self, path: &str) -> bool {
+        if self.mounted.is_empty() {
+            return false;
+        }
+        self.ingress.has_live(|id, gen_id| {
+            self.is_entry_live(id, gen_id)
+                && self.mounted.get(&id).is_some_and(|e| {
+                    path == e.path
+                        || path
+                            .strip_prefix(e.path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
+    }
+
     /// Drops stale/unmounted entries from the ingress queue (updating `stale_dropped`) and returns
     /// whether at least one live mount still awaits splicing.
     pub(crate) fn prune_and_has_live(&mut self) -> bool {

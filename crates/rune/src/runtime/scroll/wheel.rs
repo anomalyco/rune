@@ -127,6 +127,9 @@ pub(crate) struct WheelEase {
     /// Its target was the viewport's end when a notch set it: a stick-to-bottom viewport whose end
     /// grows under it (a reply streaming) takes its target with the end, and lands pinned.
     to_end: bool,
+    /// Explicitly detached via `Tx::release_stick_bottom` while this ease was running: do not
+    /// follow bottom growth or re-pin upon landing even if the ease finishes at `st.max`.
+    released_pin: bool,
 }
 
 impl WheelEase {
@@ -165,6 +168,7 @@ impl WheelEase {
             fresh: true,
             applied: from,
             to_end: false,
+            released_pin: false,
         }
     }
 
@@ -204,6 +208,7 @@ impl WheelEase {
             fresh: false,
             applied: at,
             to_end: false,
+            released_pin: false,
         }
     }
 
@@ -237,6 +242,21 @@ impl WheelEase {
     /// A notch sent it to the end: the viewport's end when `at_end`.
     pub(crate) fn aimed_at_end(&mut self, at_end: bool) {
         self.to_end = at_end;
+        if at_end {
+            self.released_pin = false;
+        }
+    }
+
+    /// Explicit `Tx::release_stick_bottom` detachment while this ease is in flight: stops chasing
+    /// bottom growth and keeps the viewport detached when the ease lands.
+    pub(in crate::runtime) fn release_pin(&mut self) {
+        self.to_end = false;
+        self.released_pin = true;
+    }
+
+    /// Whether this ease was explicitly detached via [`Self::release_pin`].
+    pub(in crate::runtime) fn was_released(&self) -> bool {
+        self.released_pin
     }
 
     /// The offset now.
@@ -365,10 +385,84 @@ impl WheelEase {
         moving
     }
 
+    /// Keeps both the ease's target and its current position inside `[lo, hi]` when the viewport's
+    /// scroll bounds shrink underneath an active wheel glide.
+    ///
+    /// If the current value was overtaken past a bound (`value() > hi` or `value() < lo`):
+    /// - When the clamped target sits at that bound (or within `THERE` device pixels), lands
+    ///   immediately at the bound so the ease completes on this frame instead of retaining a stale
+    ///   out-of-bounds origin (`from > hi`) that would jump back if `hi` grows next frame.
+    /// - Otherwise rebases the active segment from the bound toward the clamped target, capping a
+    ///   Bézier segment's duration to its remaining time so repeated collapse frames never stretch
+    ///   ease duration, and preserving only velocity already moving toward the target.
+    pub(in crate::runtime) fn clamp_bounds(&mut self, lo: f64, hi: f64, scale: f64) {
+        let hi = hi.max(lo);
+        let to = self.to.clamp(lo, hi);
+        let cur = self.value();
+        if cur > hi || cur < lo {
+            let edge = cur.clamp(lo, hi);
+            let delta = to - edge;
+            if self.done() || (delta * scale).abs() < THERE {
+                self.land_at(edge);
+                self.applied = edge;
+                return;
+            }
+            let v = if self.fresh && self.t == 0.0 {
+                0.0
+            } else {
+                let v = self.velocity();
+                if v * delta > 0.0 { v } else { 0.0 }
+            };
+            match self.kind {
+                CurveKind::Bezier { base, duration: prev_dur, .. } => {
+                    let remaining = (prev_dur - self.t).max(0.0);
+                    let bound = if (v * scale).abs() < THERE {
+                        f64::INFINITY
+                    } else {
+                        delta / v * 2.5
+                    };
+                    let dur = remaining.min(duration(delta, scale)).min(bound);
+                    if dur < THERE {
+                        self.land_at(to);
+                        self.applied = to;
+                        return;
+                    }
+                    let ease = if self.fresh && self.t == 0.0 {
+                        base
+                    } else {
+                        let slope = (v * dur / delta).clamp(0.0, 1000.0) as f32;
+                        let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
+                        let y2 = base.y2.clamp(0.0, 1.0);
+                        let y1 = (rx1 * slope).clamp(0.0, y2);
+                        CubicBezier::new(rx1, y1, base.x2, y2)
+                    };
+                    self.from = edge;
+                    self.to = to;
+                    self.t = 0.0;
+                    self.applied = edge;
+                    self.kind = CurveKind::Bezier { base, ease, duration: dur };
+                }
+                CurveKind::Spring { spring, .. } => {
+                    let v0 = f64::from(super::offset::retarget_v(spring, edge, v as f32, to));
+                    self.from = edge;
+                    self.to = to;
+                    self.t = 0.0;
+                    self.applied = edge;
+                    self.kind = CurveKind::Spring { spring, v0, landed: false };
+                }
+            }
+        } else if to != self.to {
+            self.retarget(to, scale);
+            self.to = self.to.clamp(lo, hi);
+            self.applied = self.applied.clamp(lo, hi);
+        }
+    }
+
     fn land_at(&mut self, to: f64) {
         self.from = to;
         self.to = to;
         self.t = 0.0;
+        self.fresh = false;
         match &mut self.kind {
             CurveKind::Bezier { duration, .. } => *duration = 0.0,
             CurveKind::Spring { v0, landed, .. } => {

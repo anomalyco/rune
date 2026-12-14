@@ -12,11 +12,11 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
     MTLTriangleFillMode, MTLWinding,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;
-use super::binding::{BoundGroup, StageSlots, StoreCache, recycle_pass_keep};
+use super::binding::{BoundGroup, StageSlots, StoreCache};
 use super::compute::PassBindings;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
@@ -150,7 +150,6 @@ impl PassBindState {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
@@ -174,6 +173,7 @@ pub(crate) struct MetalPass {
     occlusion: Option<Box<OcclusionTracker>>,
 }
 send_sync!(MetalPass);
+super::shader::debug_stub!(MetalPass);
 
 #[inline]
 pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
@@ -185,7 +185,7 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), None)
+        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
     }
 
     fn new(
@@ -194,11 +194,12 @@ impl MetalPass {
         context: PassContext,
         compact_xr: CompactColorTargets,
         keep: Keep,
+        bindings: PassBindings,
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
             rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
-            raster: RasterState::default(), bindings: PassBindings::new(),
+            raster: RasterState::default(), bindings,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), occlusion,
         }
@@ -385,6 +386,7 @@ fn apply(
             }
             super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, &mut state.vertex_clobbered);
         }
+        #[cfg(feature = "metal-ray-query")]
         for (slot, _) in &binds.acceleration_structures {
             stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
         }
@@ -392,20 +394,39 @@ fn apply(
     if !group.indirect_resources.is_empty() {
         super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
     }
-    super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
+    #[cfg(feature = "metal-ray-query")]
+    {
+        super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
+    }
+    #[cfg(not(feature = "metal-ray-query"))]
+    {
+        let _ = (rec, keep);
+        true
+    }
 }
 
 
 impl Drop for MetalPass {
     fn drop(&mut self) {
+        let had_raw = self.raw.is_some();
         let unclosed = self.raw.as_deref().and_then(|raw| {
             let active = query::disable_active_occlusion(raw, self.occlusion.as_deref_mut());
             raw.endEncoding();
             active
         });
-        recycle_pass_keep(&self.rec, &mut self.keep);
+        let shared = {
+            let mut rec = self.rec.lock();
+            if !rec.is_poisoned() {
+                rec.keep.append(&mut self.keep);
+            }
+            rec.shared_arc()
+        };
+        shared.recycle(std::mem::take(&mut self.keep));
+        if had_raw {
+            let bindings = std::mem::replace(&mut self.bindings, PassBindings::new());
+            shared.pool.recycle_pass_bindings(bindings);
+        }
         if let Some(index) = unclosed && !std::thread::panicking() {
-            let shared = self.rec.lock().shared_arc();
             shared.report(
                 wgpu::ErrorFilter::Validation,
                 format!("RenderPass ended with active occlusion query {index} (missing end_occlusion_query)"),

@@ -263,7 +263,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
     #[cfg(feature = "web-video")]
-    crate::video::enable_playback();
+    crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -301,7 +301,7 @@ fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
 fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
     #[cfg(feature = "web-video")]
-    crate::video::enable_playback();
+    crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -575,11 +575,21 @@ impl Browser {
     /// Retires only the primary inline canvas when independent sibling islands are still alive,
     /// or exits the entire loop when no siblings remain.
     fn retire_primary_or_end(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, false);
+    }
+
+    /// Retires only the primary canvas (even when non-embedded) while healthy sibling islands are
+    /// mounted so `shared_webgpu` stays intact, exiting the event loop only if no siblings remain.
+    fn retire_primary_preserving_islands(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, true);
+    }
+
+    fn retire_primary_or_end_inner(&mut self, event_loop: &ActiveEventLoop, preserve_non_embedded: bool) {
         let primary_group = self.running.borrow().as_ref().and_then(|r| r.app.state_group());
         if let Some(group) = primary_group {
             self.islands.unmount_group(group);
         }
-        if self.islands.is_empty() || !self.embedded {
+        if self.islands.is_empty() || (!preserve_non_embedded && !self.embedded) {
             self.end(event_loop);
             return;
         }

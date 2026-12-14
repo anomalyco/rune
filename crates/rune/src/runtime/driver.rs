@@ -101,16 +101,30 @@ pub(crate) trait AppDriver: ViewDriver {
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self);
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll;
     fn has_on_panic(&self) -> bool;
     fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool;
     fn playground_typing(&self) -> bool;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64;
     /// Records that app state `S` may have been mutated during this driver borrow so any peer
     /// windows sharing `S` mark dirty and wake for the next frame.
     fn notify_state_changed(&mut self) {}
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum HotSlotPoll {
+    /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
+    Continue,
+    /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`
+    /// and rebuilding while the host saves `DevState` and restarts cleanly.
+    RestartRequired,
 }
 
 type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
@@ -143,6 +157,8 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) turn_scope_open: bool,
     #[cfg(feature = "hot")]
     pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    pub(crate) hot_slot: Option<crate::hot::HotViewSlot<S>>,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &super::PanicReport, &mut Cx<S>) -> El>>,
     #[allow(clippy::type_complexity)]
@@ -177,6 +193,8 @@ impl<S: 'static> RuntimeHooks<S> {
             turn_scope_open: false,
             #[cfg(feature = "hot")]
             setup: None,
+            #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+            hot_slot: None,
             panic_fallback: None,
             on_panic: None,
             playground: None,
@@ -211,6 +229,27 @@ impl<'a, S: 'static> AppRef<'a, S> {
 
     fn view_inner(self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         let mut cx = Cx { core: cx, _s: PhantomData };
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot {
+            let root = match self.hooks.playground.as_deref() {
+                Some(playground) => {
+                    let view = if crate::hot::originals_only() {
+                        slot.fallback_table().view
+                    } else {
+                        slot.table().view
+                    };
+                    playground.view(self.state, view, &mut cx, viewport)
+                }
+                None => {
+                    if crate::hot::originals_only() {
+                        (slot.fallback_table().view)(self.state, &mut cx)
+                    } else {
+                        slot.view(self.state, &mut cx)
+                    }
+                }
+            };
+            return (root, cx.core);
+        }
         let root = match self.hooks.playground.as_deref() {
             Some(playground) => playground.view(self.state, self.hooks.view, &mut cx, viewport),
             None => crate::playground::call(self.hooks.view, self.state, &mut cx),
@@ -291,19 +330,53 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     }
 
     fn has_poll(&self) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_poll)
+        {
+            return true;
+        }
         self.poll.is_some()
     }
 
     fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_poll()
+        {
+            return slot.poll(self.state, clock, tx);
+        }
         let Some(poll) = self.poll else { return false };
         app_call!(poll, self.state, clock, tx)
     }
 
     fn has_on_key(&self) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_on_key)
+        {
+            return true;
+        }
         self.on_key.is_some()
     }
 
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_on_key()
+        {
+            let state = match &mut self.hooks.playground {
+                Some(playground) => playground.key_state(self.state),
+                None => Some(&mut *self.state),
+            };
+            return state.is_some_and(|state| slot.on_key(state, ev.clone(), tx));
+        }
         let Some(f) = self.on_key else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
@@ -495,13 +568,80 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     #[cfg(feature = "hot")]
     fn has_hot_setup(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .hooks
+            .hot_slot
+            .as_ref()
+            .is_some_and(crate::hot::HotViewSlot::has_setup)
+        {
+            return true;
+        }
         self.hooks.setup.is_some()
     }
 
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(slot) = &self.hooks.hot_slot
+            && slot.has_setup()
+        {
+            let waker = slot
+                .setup_waker()
+                .or_else(|| self.hooks.setup.as_ref().map(|(_, w)| w.clone()))
+                .unwrap_or_else(|| std::sync::Arc::new(|| {}));
+            slot.setup(self.state, waker);
+            return;
+        }
         if let Some((f, waker)) = &self.hooks.setup {
             crate::hot::patched_or_original!("setup", *f, self.state, waker.clone());
+        }
+    }
+
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    #[allow(unsafe_code)]
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll {
+        let Some(slot) = self.hooks.hot_slot.as_mut() else {
+            return HotSlotPoll::Continue;
+        };
+        // SAFETY: caller upheld `Runtime::set_hot_view_slot`'s `unsafe` contract (trusted staged
+        // `cdylib`s matching `S` and valid descriptor/entry symbols); `HotViewSlot` additionally
+        // validates `HotAbiDescriptor` before resolving or calling any Rust entry symbol.
+        let result = unsafe { slot.poll_staged_in_frame() };
+        let Some(result) = result else {
+            return HotSlotPoll::Continue;
+        };
+        match result {
+            Ok(crate::hot::ReloadOutcome::InPlace { .. }) => HotSlotPoll::Continue,
+            Ok(crate::hot::ReloadOutcome::RestartRequired {
+                generation,
+                previous_schema,
+                new_schema,
+            }) => {
+                eprintln!(
+                    "rune-hot: state schema changed on gen-{generation} ({previous_schema:#x} -> {new_schema:#x}); requesting clean restart"
+                );
+                HotSlotPoll::RestartRequired
+            }
+            Ok(crate::hot::ReloadOutcome::AbiMismatch {
+                generation,
+                mismatch,
+            }) => {
+                eprintln!(
+                    "rune-hot: rejected cdylib gen-{generation} due to ABI mismatch: {mismatch:?}"
+                );
+                HotSlotPoll::Continue
+            }
+            Ok(crate::hot::ReloadOutcome::Panicked { generation }) => {
+                eprintln!(
+                    "rune-hot: cdylib gen-{generation} panicked while loading view table; keeping previous generation"
+                );
+                HotSlotPoll::Continue
+            }
+            Err(err) => {
+                eprintln!("rune-hot: failed to load staged cdylib: {err}");
+                HotSlotPoll::Continue
+            }
         }
     }
 
@@ -523,6 +663,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref_mut().map(crate::playground::Live::driver_mut)
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool {
         self.hooks.playground.as_deref_mut().is_some_and(|p| p.apply(clock, self.state))
     }
@@ -531,6 +672,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref().is_some_and(|p| p.typing(self.state))
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64 {
         match self.hooks.playground.as_deref() {
             Some(p) => p.played,

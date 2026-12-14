@@ -18,9 +18,10 @@ pub(in crate::runtime) use elision::{clamp_probe_stats, last_line_width, reset_c
 #[cfg(test)]
 use elision::{cut_bounds, has_pill_overlap};
 pub(in crate::runtime) use leaf_measure::{
-    compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_live,
-    compute_layout_with_trailing_masked, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_masked_secure_snapshot,
+    compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_masked,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[cfg(test)]
 use leaf_measure::placeholder_height;
@@ -114,15 +115,44 @@ pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: 
     let (y0, y1) = (r[1] + inset[1], r[1] + r[3] - inset[3]);
     let (lo, hi) = layout.extent().unwrap_or((0.0, layout.full_width()));
     let th = text_height(spec, layout, scale) / scale;
-    let origin = [text_x(spec, x0, x1, layout.full_width() / scale, layout.flow()), text_y(spec, y0, y1, th)];
+    let origin = [text_x_flow(spec, x0, x1, layout.full_width() / scale, layout, 1.0 / scale), text_y(spec, y0, y1, th)];
     let x = origin[0] + lo / scale;
     (MRect::new(x, origin[1], ((hi - lo) / scale).min(x1 - x).max(0.0),
         th.min((y1 - y0).max(0.0))), origin)
 }
 
-/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text aligns each line
-/// inside the wrap width itself, so it starts at `x0`. A right-to-left paragraph (`flow`, its
-/// layout's base level) starts at its right edge; wrapped, its lines already end there.
+/// The wrap advance (in device px) that Parley aligned a wrapped layout against, or `None` when
+/// unavailable (empty, unconstrained, multi-column, or custom measurer layouts).
+fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
+    let valid = |w: f32| w.is_finite() && w > 0.0 && w < 1e6;
+    match flow {
+        TextFlow::Single(l) => Some(l.layout_max_advance()).filter(|&w| valid(w)),
+        TextFlow::Paragraphs(p) => p
+            .paragraphs
+            .iter()
+            .find_map(|q| Some(q.layout.layout_max_advance()).filter(|&w| valid(w))),
+        TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+    }
+}
+
+/// Like [`text_x`], using `flow`'s Parley wrap advance (scaled by `to_box`) for wrapped RTL
+/// `Align::Start` lines so short lines never double-align past `x1` while mid-spring width
+/// differences stay pinned flush to `x1`.
+pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: TextFlow<'_>, to_box: f32) -> f32 {
+    let dir = flow.flow();
+    if line_alignment(spec) != parley::Alignment::Start {
+        return x0;
+    }
+    if dir == crate::el::Flow::Rtl && spec.wrap {
+        return layout_wrap_width(flow).map_or(x0, |w| x1 - w * to_box);
+    }
+    text_x(spec, x0, x1, width, dir)
+}
+
+/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text with non-start
+/// alignment aligns each line inside the wrap width itself, so it starts at `x0`. A right-to-left
+/// paragraph (`flow`, its layout's base level) starts at its right edge; wrapped RTL lines use
+/// [`text_x_flow`] to align against the layout's wrap advance rather than `full_width`.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
     if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
@@ -237,9 +267,9 @@ pub(in crate::runtime) fn release_kept_layouts(
         let Some(was) = o.text_spec() else { continue };
         match laid {
             Some(TextLayout::Single(ref l)) => {
-                if let Some(lid) = text.layout_id(l) {
-                    released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single(lid)));
-                }
+                let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
+                let addr = std::ptr::from_ref(&**l).addr();
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
             }
             Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
                 released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
@@ -247,6 +277,7 @@ pub(in crate::runtime) fn release_kept_layouts(
             _ => {}
         }
         let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
+        let was_paragraphs = matches!(laid, Some(TextLayout::Paragraphs(_)));
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
         if next.text_layout().is_none()
@@ -254,8 +285,20 @@ pub(in crate::runtime) fn release_kept_layouts(
             && let Some(l @ TextLayout::Paragraphs(_)) = laid
         {
             next.set_text_layout(Some(l));
+        } else if can_carry_single_line_across_rebuild(o, was, next, text.text_epoch())
+            && let Some(l @ (TextLayout::Single(_) | TextLayout::Custom(_))) = laid
+        {
+            let ep = o.text_epoch();
+            next.set_text_layout(Some(l));
+            next.set_text_epoch(ep);
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
+        // `ParagraphLayout` shapes each paragraph under its own key (not `TextSystem::shapes`),
+        // so skip the full-document `edited()` memcmp and `supersede` sweep for paragraph layouts.
+        if !was_paragraphs
+            && let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec())
+            && now.shape() != was.shape()
+            && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref()))
+        {
             text.supersede(shape);
         }
     }
@@ -344,6 +387,173 @@ pub(in crate::runtime) fn release_non_paragraph_layout(node: &mut Node) {
     }
 }
 
+#[inline]
+fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
+    let wc = was.cold.get();
+    let nc = now.cold.get();
+    if wc.is_none() && nc.is_none() {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (wc, nc)
+        && std::ptr::eq(a, b)
+    {
+        return a.rare.get().is_none_or(|r| {
+            r.live.is_none()
+                && r.advance_in.is_none()
+                && r.positioned.is_none()
+                && r.text_path.is_none()
+        });
+    }
+    was.cold.live.is_none()
+        && now.cold.live.is_none()
+        && was.cold.advance_in.is_none()
+        && now.cold.advance_in.is_none()
+        && was.positioned().is_none()
+        && now.positioned().is_none()
+        && !was.has_text_path()
+        && !now.has_text_path()
+        && was.cold.text_indent.to_bits() == now.cold.text_indent.to_bits()
+        && was.cold.hanging_indent == now.cold.hanging_indent
+        && was.cold.blocks == now.cold.blocks
+        && was.cold.code_block_style == now.cold.code_block_style
+        && was.cold.line_layouts.len() == now.cold.line_layouts.len()
+        && was
+            .cold
+            .line_layouts
+            .iter()
+            .zip(&now.cold.line_layouts)
+            .all(|(a, b)| a.hash_bits() == b.hash_bits())
+        && was.cold.middle_truncate == now.cold.middle_truncate
+}
+
+/// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt
+/// `next` across a non-memo `Rebuild`.
+#[inline]
+fn can_carry_single_line_across_rebuild(
+    old: &Node,
+    was: &TextSpec,
+    next: &Node,
+    cur_text_epoch: u64,
+) -> bool {
+    if old.elided.is_some()
+        || old.text_epoch() != cur_text_epoch
+        || old.input.is_some()
+        || next.input.is_some()
+        || old.is_secure()
+        || old.in_secure()
+        || next.is_secure()
+        || next.in_secure()
+        || next.text_layout().is_some()
+    {
+        return false;
+    }
+    let Some(now) = next.text_spec() else { return false };
+    !was.wrap
+        && !now.wrap
+        && !was.by_line
+        && !now.by_line
+        && !was.redacted
+        && !now.redacted
+        && was.shape().is_some()
+        && was.shape() == now.shape()
+        && was.align == now.align
+        && was.truncate == now.truncate
+        && was.truncate_fade == now.truncate_fade
+        && was.max_lines == now.max_lines
+        && was.exact_lines == now.exact_lines
+        && was.elide() == now.elide()
+        && was.spans.is_empty() == now.spans.is_empty()
+        && was.content == now.content
+        && (TextSpec::style_ptr_eq(was, now) || was.style == now.style)
+        && same_single_line_cold_attrs(was, now)
+}
+
+/// Whether an un-elided `!spec.wrap` single-line layout still fits at content width `w` without
+/// triggering `truncated` / `clamped` elision (matching `lay_out_text_inner` and
+/// `elide_custom_layout` exactly).
+#[inline]
+pub(in crate::runtime) fn single_line_fits_without_elision(
+    layout: &TextLayout,
+    spec: &TextSpec,
+    w: f32,
+    scale: f32,
+) -> bool {
+    let end_mode = || {
+        spec.elide() == crate::el::Elide::End
+            || (spec.elide() == crate::el::Elide::Middle
+                && spec
+                    .cold
+                    .get()
+                    .and_then(|c| c.middle_truncate.as_ref())
+                    .and_then(|m| m.tail_graphemes)
+                    == Some(0))
+    };
+    match layout {
+        TextLayout::Single(l) => {
+            let max_w = w * scale;
+            if spec.truncate {
+                let trunc_w = l
+                    .get(0)
+                    .map_or(l.full_width(), |ln| ln.metrics().indent + ln.metrics().advance);
+                if trunc_w > max_w + 0.5 {
+                    return false;
+                }
+            }
+            let lines = spec.max_lines as usize;
+            if lines > 0 {
+                if l.len() > lines {
+                    return false;
+                }
+                if end_mode() {
+                    if elision::last_line_width(l, lines) > max_w + 0.5 {
+                        return false;
+                    }
+                } else if !l.lines().all(|line| {
+                    let m = line.metrics();
+                    let room = (m.inline_max_coord - m.inline_min_coord).min(max_w);
+                    m.indent + m.advance - m.hanging_advance <= room + 0.5
+                }) {
+                    return false;
+                }
+            }
+            true
+        }
+        TextLayout::Custom(c) => {
+            if c.scale.to_bits() != scale.to_bits() {
+                return false;
+            }
+            let max_w = w.max(0.0) * c.scale;
+            if spec.truncate && custom_first_line_width(c) > w * c.scale + 0.5 {
+                return false;
+            }
+            let lines = spec.max_lines as usize;
+            if lines > 0 {
+                let n = c.measured.lines.len();
+                if n > lines {
+                    return false;
+                }
+                let line_adv = |line: &crate::text::MeasuredLine| {
+                    let adv = if line.advance.is_finite() { line.advance.max(0.0) } else { 0.0 };
+                    adv * c.scale
+                };
+                if end_mode() {
+                    let last_w = n
+                        .min(lines)
+                        .checked_sub(1)
+                        .map_or(0.0, |i| line_adv(&c.measured.lines[i]));
+                    if last_w > max_w + 0.5 {
+                        return false;
+                    }
+                } else if !c.measured.lines.iter().all(|line| line_adv(line) <= max_w + 0.5) {
+                    return false;
+                }
+            }
+            true
+        }
+        TextLayout::Paragraphs(_) | TextLayout::Columns(_) => false,
+    }
+}
+
 /// Whether a non-live text node moved from `old` can keep its preserved `text_layout` and
 /// `elided` state without calling `lay_out_text` again.
 #[allow(clippy::too_many_arguments)]
@@ -358,16 +568,70 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
     epoch_stale: bool,
     reflow: Option<tracks::ReflowState>,
 ) -> bool {
-    node.text_layout().is_some()
-        && !epoch_stale
-        && !reflow.is_some_and(|r| r.live)
+    let Some(layout) = node.text_layout() else { return false };
+    if epoch_stale
+        || matches!(layout, TextLayout::Paragraphs(p) if p.waiting())
+        || reflow.is_some_and(|r| r.live)
+        || node.input.is_some()
+        || spec.redacted
+        || node.is_secure()
+        || node.in_secure()
+        || spec.cold.advance_in.is_some()
+        || spec.shape().is_none_or(|(sb, _)| sb != scale.to_bits())
+        || seq_columns_height_changed(spec, old, node, tables)
+    {
+        return false;
+    }
+    if laid_content_width(old, tables, reflow) == w {
+        // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
+        // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
+        // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
+        // nodes), so re-checking `parley::Layout` line widths is unnecessary.
+        if (!old.is_moved_stub() || reflow.is_some())
+            && !spec.wrap
+            && node.elided.is_none()
+            && (spec.truncate || spec.max_lines > 0)
+        {
+            return single_line_fits_without_elision(layout, spec, w, scale);
+        }
+        return true;
+    }
+    if !text_width_sensitive(spec) {
+        return spec.align == Align::Start;
+    }
+    !spec.wrap
+        && node.elided.is_none()
+        && spec.align == Align::Start
+        && reflow.is_none()
+        && single_line_fits_without_elision(layout, spec, w, scale)
+}
+
+/// Whether a non-memo-reused text node that already carries an un-elided `!spec.wrap` layout
+/// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
+/// leaf measurement) can skip `lay_out_text` at final content width `w`.
+#[inline]
+pub(in crate::runtime) fn can_keep_carried_single_line_layout(
+    node: &Node,
+    spec: &TextSpec,
+    w: f32,
+    scale: f32,
+    epoch_stale: bool,
+) -> bool {
+    let Some(layout) = node.text_layout() else { return false };
+    !epoch_stale
+        && !spec.wrap
+        && node.elided.is_none()
         && node.input.is_none()
         && !spec.redacted
         && !node.is_secure()
+        && !node.in_secure()
+        && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none()
+        && spec.positioned().is_none()
+        && !spec.has_text_path()
         && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
-        && !seq_columns_height_changed(spec, old, node, tables)
+        && matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
+        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
 }
 
 /// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.

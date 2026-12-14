@@ -63,7 +63,7 @@ impl Browser {
         let canvas = window.and_then(|w| w.canvas());
         let mut running = self.running.borrow_mut();
         let Some(r) = &mut *running else { return CpuCanvasFallback::Unchanged };
-        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
+        let mut side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
                 if let Some(cpu) = r.draw.cpu_mut() { cpu.set_boot_cap(false); }
@@ -88,11 +88,20 @@ impl Browser {
         if let Some(mark) = mark {
             crate::marks::mark(mark);
         }
-        if side.backend == wgpu::Backend::BrowserWebGpu {
-            self.shared_webgpu = None;
-        }
+        let matches_shared = side.backend == wgpu::Backend::BrowserWebGpu
+            && self
+                .shared_webgpu
+                .as_ref()
+                .is_some_and(|shared| side.gpu.device == shared.device);
+        let shared_alive = !r.owns_gpu_device && matches_shared;
         let lost_epoch = side.gpu.device_key().as_u64();
-        side.gpu.device.destroy();
+        let _ = gpu::unconfigure_surface(&mut side);
+        if !shared_alive {
+            if matches_shared {
+                self.shared_webgpu = None;
+            }
+            side.gpu.device.destroy();
+        }
         drop(side);
         r.mark_gpu_device_lost(Some(lost_epoch));
         r.sync_gpu_panic_state();
@@ -104,6 +113,9 @@ impl Browser {
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.reset_shader_statuses();
+        if let Some(w) = window.or(self.window.as_ref()) {
+            let _ = r.sync_surface_scale(w);
+        }
         if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
         if let Some(w) = window { r.request_redraw(w); }
         CpuCanvasFallback::Switched
@@ -137,6 +149,31 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
+        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, false);
+    }
+
+    /// Fatal handler for per-canvas `Loss::SwapchainError`: when an inline primary canvas shares
+    /// its WebGPU device with live independent sibling islands, retires only the failed primary
+    /// surface (unconfiguring/dropping it without destroying `shared_webgpu`) instead of tearing
+    /// down the entire event loop.
+    pub(super) fn fail_swapchain_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        stage: crate::GpuFallbackStage,
+        reason: &str,
+        message: &str,
+    ) {
+        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, true);
+    }
+
+    fn fail_gpu_fatal_inner(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        stage: crate::GpuFallbackStage,
+        reason: &str,
+        message: &str,
+        preserve_siblings: bool,
+    ) {
         let canvas = self.window.as_ref().and_then(|w| w.canvas());
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
@@ -154,7 +191,11 @@ impl Browser {
             canvas_hidden_after,
             quitting,
         );
-        self.end(event_loop);
+        if preserve_siblings && (self.embedded || !self.islands.is_empty()) {
+            self.retire_primary_preserving_islands(event_loop);
+        } else {
+            self.end(event_loop);
+        }
     }
 
     /// Cancels any in-flight or scheduled WebGPU device-loss recovery and discards any pending
@@ -264,7 +305,8 @@ impl Browser {
                 _ => return,
             }
         };
-        let Some(canvas) = self.window.as_ref().and_then(|w| w.canvas()) else { return };
+        let Some(window) = self.window.clone() else { return };
+        let Some(canvas) = window.canvas() else { return };
         let (features, size, srgb_blend) = {
             let running = self.running.borrow();
             let Some(r) = &*running else { return };
@@ -275,13 +317,14 @@ impl Browser {
         };
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
         let transparent = self.transparent;
+        let probe_target = self.webgpu_probe_target(&window, Some(size), srgb_blend);
         let (pending, proxy, shared) = (
             self.pending_webgpu_recovery.clone(),
             self.proxy.clone(),
             self.shared.clone(),
         );
         wasm_bindgen_futures::spawn_local(async move {
-            let result = gpu::try_webgpu(&canvas, features, reject_software, srgb_blend, transparent).await;
+            let result = gpu::try_webgpu(&canvas, features, reject_software, probe_target).await;
             if shared.quitting.load(Ordering::Acquire) {
                 if let Ok((gpu, _)) = result { gpu.device.destroy(); }
                 return;
@@ -387,6 +430,9 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
+                            if let Some(window) = &self.window {
+                                let _ = r.sync_surface_scale(window);
+                            }
                             crate::marks::mark("web.gpu.restored");
                             if let Some(window) = &self.window { r.request_redraw(window); }
                         }

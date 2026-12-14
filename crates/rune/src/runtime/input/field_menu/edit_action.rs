@@ -16,7 +16,7 @@ pub(crate) enum EditAction {
     Redo,
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "ios", target_os = "windows", test)), allow(dead_code))]
 impl RuntimeCore {
     fn focused_is_secure(&self) -> bool {
         self.focused_input().is_some_and(|i| i.edit.is_secure())
@@ -57,7 +57,7 @@ impl RuntimeCore {
     }
 
     /// Whether a host responder editing action can run right now without reading the OS clipboard.
-    pub(crate) fn can_perform_edit_action(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+    pub(in crate::runtime) fn can_perform_edit_action_impl(&self, app: &mut dyn AppDriver, action: EditAction) -> bool {
         match action {
             EditAction::Copy => {
                 if self.focused_input().is_some() {
@@ -89,11 +89,11 @@ impl RuntimeCore {
     /// Executes a host responder editing action directly against the focused field or selection,
     /// latching any resulting `copy_request` or `paste_request` immediately so the host can flush
     /// its clipboard client without waiting for the next frame tick.
-    pub(crate) fn perform_edit_action(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
+    pub(in crate::runtime) fn perform_edit_action_impl(&mut self, app: &mut dyn AppDriver, action: EditAction) -> bool {
         match action {
             EditAction::Copy => {
                 if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::Copy) {
+                    if !self.can_perform_edit_action_impl(app, EditAction::Copy) {
                         return false;
                     }
                     let mut tx = self.transaction(app);
@@ -114,7 +114,7 @@ impl RuntimeCore {
                 }
             }
             EditAction::Cut => {
-                if !self.can_perform_edit_action(app, EditAction::Cut) {
+                if !self.can_perform_edit_action_impl(app, EditAction::Cut) {
                     return false;
                 }
                 let mut tx = self.transaction(app);
@@ -139,7 +139,7 @@ impl RuntimeCore {
             }
             EditAction::SelectAll => {
                 if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::SelectAll) {
+                    if !self.can_perform_edit_action_impl(app, EditAction::SelectAll) {
                         return false;
                     }
                     let ev = KeyEvent {
@@ -176,7 +176,7 @@ impl RuntimeCore {
                 }
             }
             EditAction::Undo | EditAction::Redo => {
-                if !self.can_perform_edit_action(app, action) {
+                if !self.can_perform_edit_action_impl(app, action) {
                     return false;
                 }
                 let mut tx = self.transaction(app);

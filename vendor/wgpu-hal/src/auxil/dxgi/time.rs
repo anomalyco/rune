@@ -1,6 +1,10 @@
 #![allow(dead_code, reason = "IPresentationManager is unused currently")]
 
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+}
 
 pub enum PresentationTimer {
     /// DXGI uses [`QueryPerformanceCounter()`]
@@ -41,8 +45,9 @@ impl core::fmt::Debug for PresentationTimer {
 impl PresentationTimer {
     /// Create a presentation timer using QueryPerformanceFrequency (what DXGI uses for presentation times)
     pub fn new_dxgi() -> Self {
-        let mut frequency = 0;
-        unsafe { QueryPerformanceFrequency(&mut frequency) }.unwrap();
+        let mut frequency = 0i64;
+        let ok = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        assert!(ok != 0, "QueryPerformanceFrequency failed");
 
         Self::Dxgi {
             frequency: frequency
@@ -77,8 +82,9 @@ impl PresentationTimer {
         // Always do u128 math _after_ hitting the timing function.
         match *self {
             PresentationTimer::Dxgi { frequency } => {
-                let mut counter = 0;
-                unsafe { QueryPerformanceCounter(&mut counter) }.unwrap();
+                let mut counter = 0i64;
+                let ok = unsafe { QueryPerformanceCounter(&mut counter) };
+                assert!(ok != 0, "QueryPerformanceCounter failed");
 
                 // counter * (1_000_000_000 / freq) but re-ordered to make more precise
                 (counter as u128 * 1_000_000_000) / frequency as u128

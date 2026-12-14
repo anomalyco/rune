@@ -302,8 +302,18 @@ impl<S: 'static> Runtime<S> {
 
         core_mut pub fn key(&mut self, ev: KeyEvent);
         core_mut pub fn repeat_key(&mut self, ev: KeyEvent);
-        core_mut pub fn ime(&mut self, ev: Ime);
-        core_mut pub fn finish_composition(&mut self);
+    }
+
+    #[inline]
+    pub fn ime(&mut self, ev: Ime) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().ime(ev);
+    }
+
+    #[inline]
+    pub fn finish_composition(&mut self) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().finish_composition();
     }
 
     #[inline(always)]
@@ -332,6 +342,9 @@ impl<S: 'static> Runtime<S> {
         core_mut pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState);
         /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
         core pub fn key_modifier_state(&self) -> crate::KeyModifierState;
+        /// Currently held standard keyboard modifiers (`shift`, `ctrl`, `alt`, `logo`, `cmd`),
+        /// updated immediately as physical keyboard and modifier events arrive.
+        core pub fn held_mods(&self) -> crate::Mods;
         /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media)), matching
         /// [`App::media_keys`](crate::App::media_keys). Off by default so apps without it receive
         /// no media key events.
@@ -438,6 +451,16 @@ impl<S: 'static> Runtime<S> {
         /// request, minimize, or window menu request; for `Menu`, `tx.key_fallback()` reports
         /// `Some(KeyFallback::Menu)` and an unconsumed press counts as handled).
         driver pub fn physical_key_input_with_fallback(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>, fallback: crate::KeyFallback);
+        /// Like [`Self::physical_key_input`], with an optional logical [`KeyEvent`] and a
+        /// layout-level logical modifier override (such as
+        /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+        /// `ISO_Level3_Shift`).
+        ///
+        /// Pass `key: None` for standalone modifier presses/releases or
+        /// [`PhysicalInput::Modifiers`] observations. Returns `true` when the host needs to
+        /// request a frame for this event (and `false` for a no-op observation at rest when no
+        /// handler or pending modifier release reacts).
+        driver pub fn physical_key_input_with_modifier(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, logical_modifier: Option<crate::Modifier>) -> bool;
         #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android"), allow(dead_code))]
         driver pub(crate) fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool;
         driver pub(crate) fn physical_then(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>) -> bool;

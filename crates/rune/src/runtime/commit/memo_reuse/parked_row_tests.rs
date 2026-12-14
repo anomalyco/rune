@@ -169,3 +169,303 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     assert_same_tree(&rt_m, &rt_f, "unmount-tiny");
     assert_eq!(rt_m.commit.memo.parked.len(), 0, "3-node subtree (< MIN_PARK_LEN) must not park");
 }
+
+#[test]
+fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
+    use std::borrow::Cow;
+
+    use crate::{GrowthSpec, ScrollSpec};
+
+    struct ClosureTab {
+        active: usize,
+        large_capture: bool,
+    }
+    fn memo_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            let large = s.large_capture;
+            memo("closure-tab", large, move || {
+                let mut rows = Vec::with_capacity(6);
+                for i in 0..6 {
+                    let row_el = if large {
+                        let payload = [i as u8; 512];
+                        let rare_payload = [i as u8; 512];
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(payload);
+                            })
+                            .on_double_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(rare_payload);
+                            })
+                    } else {
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(|_: &mut ClosureTab| {})
+                            .on_double_press(|_: &mut ClosureTab| {})
+                    };
+                    rows.push(row_el);
+                }
+                col().w_full().h(200.0).children(rows)
+            })
+        } else {
+            memo("other-tab", 1u32, || col().w_full().h(200.0).child(text("Other").key("o")))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    // 1. Memo-backed parked subtree: MemoCache::cold_bytes() already accounts the shared handler
+    // closures on `rune.runtime.memo.cold`, so ParkedFlatCore must NOT double-charge them.
+    let measure_memo = |large_capture: bool| -> (usize, u64) {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            memo_view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "closure tab must park on unmount");
+        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+    };
+    let (memo_parked_small, memo_cold_small) = measure_memo(false);
+    let (memo_parked_large, memo_cold_large) = measure_memo(true);
+    assert!(
+        memo_cold_large >= memo_cold_small + 5 * 1024,
+        "MemoCache cold entry must account captured closures (small={memo_cold_small}, large={memo_cold_large})",
+    );
+    assert!(
+        memo_parked_large < memo_parked_small + 1024,
+        "ParkedFlatCore must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
+    );
+
+    // 2. Unmemoized `ParkedKey::List` (`virtual_rows` inside a `memo::region`, outside `memo(...)`):
+    // its row closures are NOT in `MemoCache`, so `ParkedFlatCore` must include their captured bytes.
+    fn list_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            crate::memo::region("list-tab", || {
+                col()
+                    .key("scroll-host")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+                        6,
+                        20.0,
+                        |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
+                        |st: &ClosureTab, i| {
+                            if st.large_capture {
+                                let payload = [i as u8; 512];
+                                let rare_payload = [i as u8; 512];
+                                el().size(40.0, 20.0)
+                                    .on_press(move |_: &mut ClosureTab| {
+                                        std::hint::black_box(payload);
+                                    })
+                                    .on_double_press(move |_: &mut ClosureTab| {
+                                        std::hint::black_box(rare_payload);
+                                    })
+                            } else {
+                                el().size(40.0, 20.0)
+                                    .on_press(|_: &mut ClosureTab| {})
+                                    .on_double_press(|_: &mut ClosureTab| {})
+                            }
+                        },
+                    ))
+            })
+        } else {
+            el().key("other").w_full().h(200.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let measure_list = |large_capture: bool| -> (usize, u64) {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            list_view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "virtual_rows list must park on unmount");
+        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+    };
+    let (list_small, list_cold_small) = measure_list(false);
+    let (list_large, list_cold_large) = measure_list(true);
+    assert_eq!(
+        list_cold_large, list_cold_small,
+        "region-wrapped list must not account row closures in MemoCache cold bytes",
+    );
+    assert!(
+        list_large >= list_small + 6 * 1024,
+        "unmemoized ParkedKey::List must include captured inline & rare closure heap bytes (small={list_small}, large={list_large})",
+    );
+}
+
+#[test]
+fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_still_park() {
+    use std::borrow::Cow;
+
+    use crate::{GrowthSpec, ScrollSpec, VirtualFill};
+
+    struct ListTabState {
+        tab: u8,
+        tick: u32,
+    }
+
+    fn view(s: &ListTabState, _: &mut Cx<ListTabState>) -> El {
+        let _ = s.tick;
+        let body = if s.tab == 0 {
+            crate::memo::region("list-tab", || {
+                col()
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_fill(VirtualFill::Eager)
+                            .virtual_overscan(0.5, 0.25)
+                            .virtual_rows(
+                                120,
+                                24.0,
+                                |_: &ListTabState, i| Cow::Owned(format!("r-{i}")),
+                                |_: &ListTabState, i| {
+                                    // 5-node row memo (>= MIN_PARK_LEN = 4) inside a live virtual list.
+                                    memo(format!("vrow-{i}"), 1u32, || {
+                                        row().w_full().h(24.0).children([
+                                            text(format!("{i}")).key("n"),
+                                            el().size(2.0, 14.0).fill(Color::WHITE).key("bar"),
+                                            text("item").key("lbl"),
+                                            text("meta").key("meta"),
+                                        ])
+                                    })
+                                },
+                            ),
+                    )
+            })
+        } else {
+            col().key("other-tab").w_full().h(200.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(
+        ListTabState { tab: 0, tick: 0 },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+
+    // Scroll far enough to unmount top row memos while `rows` virtual list stays mounted:
+    // individual scrolled-out `ParkedKey::Memo` rows must NOT park into `ParkedSubtrees`.
+    for _ in 0..8 {
+        rt.wheel(180.0, 100.0, -300.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tick += 1;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        0,
+        "scrolled-out row memos under a still-mounted virtual list must not park",
+    );
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+
+    // Scroll back to y = 0.0 before leaving Tab 0 so the parked snapshot captures the top window
+    // and warm-splices cleanly on Tab 0 return (a scroll request during return disqualifies splice).
+    rt.update(|s, tx| {
+        tx.instant();
+        tx.scroll_to_y("list-tab", 0.0);
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+
+    // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.commit.memo.parked.len(),
+        1,
+        "whole unmounted virtual list must still park cleanly for warm tab return",
+    );
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 1);
+
+    // Switch back to Tab 0: warm splice hits via O(1) entry_index and clears the parked entry.
+    let splices_before = rt.commit.memo.parked.splice_count();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = 0;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.commit.memo.parked.splice_count() > splices_before,
+        "returning to Tab 0 must splice the parked virtual list",
+    );
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+}
+
+#[test]
+fn parked_subtrees_entry_index_stays_exact_across_churn_eviction_and_rest() {
+    struct MultiTab {
+        tab: usize,
+    }
+
+    fn view(s: &MultiTab, _: &mut Cx<MultiTab>) -> El {
+        let t = s.tab;
+        col().key("root").w_full().h_full().child(memo(format!("mt-{t}"), 1u32, || {
+            col().w_full().h(120.0).children([
+                text(format!("Title {t}")).key("a"),
+                text("Subtitle").key("b"),
+                text("Body").key("c"),
+                text("Footer").key("d"),
+            ])
+        }))
+    }
+
+    let mut rt = Runtime::new(MultiTab { tab: 0 }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for next_tab in 1..=6 {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.tab = next_tab;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.entry_index_len(), rt.commit.memo.parked.len());
+    }
+    assert_eq!(rt.commit.memo.parked.len(), 6);
+
+    // Jump back to a middle parked tab (tab 2) -> O(1) splice hit and index stays synchronized.
+    let splices_before = rt.commit.memo.parked.splice_count();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tab = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.splice_count(), splices_before + 1);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), rt.commit.memo.parked.len());
+
+    rt.rest();
+    assert_eq!(rt.commit.memo.parked.len(), 0);
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+}

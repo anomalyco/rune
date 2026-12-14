@@ -117,7 +117,7 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
             }
         });
     }
-    if !core.pointer.is_touch_input() && core.press_retains_hover_capture() && let Some(captured) = core.pointer.press.path() {
+    if !core.pointer.is_touch_input() && !core.pointer.is_touch_coasting() && core.press_retains_hover_capture() && let Some(captured) = core.pointer.press.path() {
         for path in &core.pointer.hover_within {
             if !has(&inside, path) && holds(path, captured)
                 && let Some(i) = core.tree.find_path(path, |i| core.allowed(i) && !core.tree.nodes[i].handlers.hover_tracks_bounds)
@@ -402,6 +402,7 @@ fn hover_within_large_window_reuses_present_hits_cache_and_skips_unrelated_moves
     }
     assert_eq!(rt.core().present_hits_rebuilds(), 1, "present_hits built once and reused across moves");
 
+    let _ = step(&mut rt, &mut t);
     rt.pointer_leave();
     assert_eq!(step(&mut rt, &mut t), ["card_outer-", "card_mid-", "card_inner-"]);
     rt.rest();

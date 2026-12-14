@@ -278,6 +278,8 @@ fn direct_keys_lost_observes_pre_commit_bound_edit_composition() {
     rt.ime(Ime::Preedit("hao".into(), None, Vec::new()));
     rt.frame(0.0);
     assert!(rt.core().focused_input().is_some_and(|i| i.edit.is_composing()));
+    // Clear the synthetic unkeyed-IME release marker so keys_lost() isolates FinishIme detection.
+    rt.core_mut().kbd.clear_ime_key_up();
     rt.update(|s, _| {
         assert!(s.edit.finish_composition());
     });

@@ -348,17 +348,40 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         kv(out, b"{ \"name\": ", sys.name, write_json_str)?;
         write_ranked_tail(out, sys.total_us, sys.max_us, None, sys.count)?;
     }
+    close_array(out, exp.top_systems.is_empty(), b"]")?;
+    if !exp.stage_memory.is_empty() {
+        // Cumulative across all attempted frames since export ring start/clear (including omitted
+        // quiet attempts and frames older than ring capacity), matching summary.ring counters.
+        out.write_all(b",\n    \"stageMemoryScope\": \"attempts\",\n    \"stageMemory\": [")?;
+        for (i, row) in exp.stage_memory.iter().enumerate() {
+            out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
+            kv(
+                out,
+                b"{ \"stage\": ",
+                stage_name_by_index(usize::from(row.stage_idx)),
+                write_json_str,
+            )?;
+            kv(out, b", \"grossBytes\": ", row.gross_bytes, write_u64)?;
+            kv(
+                out,
+                b", \"netBytes\": ",
+                i128::from(row.net_bytes),
+                write_i128,
+            )?;
+            out.write_all(b" }")?;
+        }
+        close_array(out, false, b"]")?;
+    }
     if let Some(gpu) = exp.gpu_summary {
-        close_array(out, exp.top_systems.is_empty(), b"],\n    \"gpu\": ")?;
+        out.write_all(b",\n    \"gpu\": ")?;
         write!(out, "{{ \"samples\": {}", gpu.samples)?;
         kv(out, b", \"meanMs\": ", gpu.mean_us, write_us_as_ms)?;
         kv(out, b", \"p50Ms\": ", u64::from(gpu.p50_us), write_us_as_ms)?;
         kv(out, b", \"p95Ms\": ", u64::from(gpu.p95_us), write_us_as_ms)?;
         kv(out, b", \"maxMs\": ", u64::from(gpu.max_us), write_us_as_ms)?;
-        out.write_all(b" }\n  }")
-    } else {
-        close_array(out, exp.top_systems.is_empty(), b"]\n  }")
+        out.write_all(b" }")?;
     }
+    out.write_all(b"\n  }")
 }
 
 fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
@@ -383,6 +406,12 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         write_opt(out, alloc.then_some(f.ui_alloc_bytes()), write_u64)?;
         out.write_all(b", \"allocCount\": ")?;
         write_opt(out, alloc.then_some(u64::from(f.ui_alloc_count)), write_u64)?;
+        out.write_all(b", \"netAllocBytes\": ")?;
+        write_opt(
+            out,
+            alloc.then_some(i128::from(f.ui_net_alloc_bytes())),
+            write_i128,
+        )?;
         out.write_all(b", \"stagesMs\": ")?;
         if f.stage_valid() {
             out.write_all(b"{")?;
@@ -480,13 +509,16 @@ fn write_spikes(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
 fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     let seq_base = exp.frames.first().map_or(0, |f| f.seq);
     let at_base_us = exp.frames.first().map_or(0, |f| f.at_us);
-    let has_diag_cols = exp.frames.iter().any(ExportFrame::has_diag_cols);
+    let has_net_alloc_col = exp.frames.iter().any(ExportFrame::has_alloc);
+    let has_diag_cols = has_net_alloc_col || exp.frames.iter().any(ExportFrame::has_diag_cols);
     let has_gpu_cols = has_diag_cols
         || exp
             .frames
             .iter()
             .any(|f| f.has_gpu_stats() || f.gpu_us().is_some());
-    let cols = if has_diag_cols {
+    let cols = if has_net_alloc_col {
+        "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\",\"gpuUs\",\"drawCalls\",\"renderPasses\",\"damagePct\",\"path\",\"wholeWhy\",\"paintPasses\",\"pacing\",\"presentWaitUs\",\"presentDtUs\",\"targetLagUs\",\"netAllocB\"]"
+    } else if has_diag_cols {
         "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\",\"gpuUs\",\"drawCalls\",\"renderPasses\",\"damagePct\",\"path\",\"wholeWhy\",\"paintPasses\",\"pacing\",\"presentWaitUs\",\"presentDtUs\",\"targetLagUs\"]"
     } else if has_gpu_cols {
         "[\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\",\"gpuUs\",\"drawCalls\",\"renderPasses\",\"damagePct\"]"
@@ -569,6 +601,9 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
             write_comma_opt_u64(out, f.present_wait_us().map(u64::from))?;
             write_comma_opt_u64(out, f.present_dt_us().map(u64::from))?;
             write_comma_opt_i64(out, f.target_lag_us().map(i64::from))?;
+        }
+        if has_net_alloc_col {
+            write_comma_opt_i64(out, f.has_alloc().then_some(f.ui_net_alloc_bytes()))?;
         }
         out.write_all(b"]")?;
     }

@@ -128,13 +128,6 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         Self::build(limit, false, None)
     }
 
-    /// Creates an ungauged budget stamped with the active runtime's own commit generation
-    /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
-    #[cfg(feature = "code-editor")]
-    pub(crate) fn per_runtime(limit: usize) -> Self {
-        Self::build(limit, true, None)
-    }
-
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
         Self::build(limit, false, Some(procwatch::Lease::empty(gauge)))
     }

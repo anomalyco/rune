@@ -99,67 +99,46 @@ pub(crate) enum SaveOutcome {
 type SaveStateFn<S> = Box<dyn FnMut(&S) -> Vec<u8>>;
 type RestoreStateFn<S> = Box<dyn FnMut(&mut S, &[u8])>;
 
-/// Per-window saved-state callbacks and optional initial bytes carried on [`App`](crate::App).
-pub(crate) struct SavedStateHooks<S> {
-    save: Option<SaveStateFn<S>>,
-    restore: Option<RestoreStateFn<S>>,
+/// Non-generic initial/staged saved-state byte buffer backing [`SavedStateHooks<S>`].
+#[derive(Default)]
+struct SavedStateBuffer {
     initial: Option<Vec<u8>>,
     from_staged: bool,
 }
 
-impl<S> Default for SavedStateHooks<S> {
-    fn default() -> Self {
-        Self {
-            save: None,
-            restore: None,
-            initial: None,
-            from_staged: false,
-        }
-    }
-}
-
-impl<S> SavedStateHooks<S> {
-    /// Constructs default hooks pre-populated with any root payload staged by the platform host
-    /// (for example Android `nativeRestoreState` before `nativeInit`), so
-    /// [`App::initial_saved_state`](crate::App::initial_saved_state) works immediately.
-    pub(crate) fn with_staged_root() -> Self {
+impl SavedStateBuffer {
+    #[inline(never)]
+    fn with_staged_root() -> Self {
         match peek_pending_root_bytes() {
-            Some(bytes) => Self {
-                save: None,
-                restore: None,
-                initial: Some(bytes),
-                from_staged: true,
-            },
+            Some(bytes) => Self { initial: Some(bytes), from_staged: true },
             None => Self::default(),
         }
     }
 
-    /// Rebinds a staged initial payload to `key` when constructing a [`WindowSpec`](crate::WindowSpec)
-    /// so secondary windows inspect their own staged bytes rather than `"main"`'s.
-    pub(crate) fn rebind_staged_key(&mut self, key: &str) {
+    #[inline(never)]
+    fn rebind_staged_key(&mut self, key: &str) {
         if self.from_staged {
             self.initial = peek_pending_key_bytes(key);
         }
     }
 
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn clear_staged_initial(&mut self) {
+    #[inline(never)]
+    fn clear_staged_initial(&mut self) {
         if self.from_staged {
             self.initial = None;
             self.from_staged = false;
         }
     }
 
-    pub(crate) fn initial(&self) -> Option<&[u8]> {
-        self.initial.as_deref()
-    }
-
-    pub(crate) fn take_initial(&mut self) -> Option<Vec<u8>> {
+    #[inline(never)]
+    fn take_initial(&mut self) -> Option<Vec<u8>> {
         self.from_staged = false;
         self.initial.take()
     }
 
-    pub(crate) fn set_initial(&mut self, bytes: Vec<u8>) {
+    #[inline(never)]
+    fn set_initial(&mut self, bytes: Vec<u8>) {
         self.from_staged = false;
         if bytes.is_empty() {
             self.initial = None;
@@ -176,36 +155,130 @@ impl<S> SavedStateHooks<S> {
         self.initial = Some(bytes);
     }
 
+    /// Validates `bytes` for runtime restoration, buffering it when no restore handler is
+    /// registered yet and returning `true` only when the caller should invoke the handler now.
+    #[inline(never)]
+    fn prepare_restore(&mut self, has_restore: bool, bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > MAX_SAVED_STATE_BYTES {
+            if bytes.len() > MAX_SAVED_STATE_BYTES {
+                eprintln!(
+                    "rune: ignoring oversized saved state ({} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+                    bytes.len(),
+                );
+            }
+            return false;
+        }
+        if !has_restore {
+            self.set_initial(bytes.to_vec());
+            return false;
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn resolve_startup_bytes(&mut self) -> Option<Vec<u8>> {
+        let pending_from_staged = self.from_staged;
+        let initial = self.take_initial();
+        if pending_from_staged {
+            take_pending_bundle()
+                .and_then(|mut bundle| bundle.take_root_bytes())
+                .or(initial)
+        } else {
+            initial.or_else(|| take_pending_bundle().and_then(|mut bundle| bundle.take_root_bytes()))
+        }
+    }
+}
+
+#[inline(never)]
+fn finalize_save_bytes(bytes: Vec<u8>) -> SaveOutcome {
+    if bytes.is_empty() {
+        return SaveOutcome::Empty;
+    }
+    if bytes.len() > MAX_SAVED_STATE_BYTES {
+        eprintln!(
+            "rune: dropping oversized saved state ({} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+            bytes.len(),
+        );
+        return SaveOutcome::Oversized(bytes.len());
+    }
+    SaveOutcome::Bytes(bytes)
+}
+
+/// Per-window saved-state callbacks and optional initial bytes carried on [`App`](crate::App).
+pub(crate) struct SavedStateHooks<S> {
+    save: Option<SaveStateFn<S>>,
+    restore: Option<RestoreStateFn<S>>,
+    buf: SavedStateBuffer,
+}
+
+impl<S> Default for SavedStateHooks<S> {
+    #[inline]
+    fn default() -> Self {
+        Self { save: None, restore: None, buf: SavedStateBuffer::default() }
+    }
+}
+
+impl<S> SavedStateHooks<S> {
+    /// Constructs default hooks pre-populated with any root payload staged by the platform host
+    /// (for example Android `nativeRestoreState` before `nativeInit`), so
+    /// [`App::initial_saved_state`](crate::App::initial_saved_state) works immediately.
+    #[inline]
+    pub(crate) fn with_staged_root() -> Self {
+        Self { save: None, restore: None, buf: SavedStateBuffer::with_staged_root() }
+    }
+
+    /// Rebinds a staged initial payload to `key` when constructing a [`WindowSpec`](crate::WindowSpec)
+    /// so secondary windows inspect their own staged bytes rather than `"main"`'s.
+    #[inline]
+    pub(crate) fn rebind_staged_key(&mut self, key: &str) {
+        self.buf.rebind_staged_key(key);
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn clear_staged_initial(&mut self) {
+        self.buf.clear_staged_initial();
+    }
+
+    #[inline]
+    pub(crate) fn initial(&self) -> Option<&[u8]> {
+        self.buf.initial.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn take_initial(&mut self) -> Option<Vec<u8>> {
+        self.buf.take_initial()
+    }
+
+    #[inline]
+    pub(crate) fn set_initial(&mut self, bytes: Vec<u8>) {
+        self.buf.set_initial(bytes);
+    }
+
+    #[inline]
     pub(crate) fn has_restore(&self) -> bool {
         self.restore.is_some()
     }
 
+    #[inline]
     pub(crate) fn set_save(&mut self, save: impl FnMut(&S) -> Vec<u8> + 'static) {
         self.save = Some(Box::new(save));
     }
 
+    #[inline]
     pub(crate) fn set_restore(&mut self, restore: impl FnMut(&mut S, &[u8]) + 'static) {
         self.restore = Some(Box::new(restore));
     }
 
+    #[inline(never)]
     pub(crate) fn save(&mut self, state: &S) -> SaveOutcome {
         let Some(save) = self.save.as_mut() else {
             return SaveOutcome::Empty;
         };
-        let bytes = save(state);
-        if bytes.is_empty() {
-            return SaveOutcome::Empty;
-        }
-        if bytes.len() > MAX_SAVED_STATE_BYTES {
-            eprintln!(
-                "rune: dropping oversized saved state ({} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
-                bytes.len(),
-            );
-            return SaveOutcome::Oversized(bytes.len());
-        }
-        SaveOutcome::Bytes(bytes)
+        finalize_save_bytes(save(state))
     }
 
+    #[inline(never)]
     pub(crate) fn restore(&mut self, state: &mut S, bytes: &[u8]) -> bool {
         if bytes.is_empty() || bytes.len() > MAX_SAVED_STATE_BYTES {
             return false;
@@ -351,7 +424,7 @@ pub(crate) fn encode_bundle(
         out.extend_from_slice(payload);
     }
 
-    let digest = blake3::hash(&out[body_start..]);
+    let digest = rune_core::blake3::hash(&out[body_start..]);
     out[12..44].copy_from_slice(digest.as_bytes());
     Ok(out)
 }
@@ -382,7 +455,7 @@ pub(crate) fn decode_bundle(bytes: &[u8]) -> Option<SavedBundle> {
     if declared_body_len != body.len() {
         return None;
     }
-    let expected_hash = blake3::hash(body);
+    let expected_hash = rune_core::blake3::hash(body);
     if expected_hash.as_bytes() != &bytes[12..44] {
         return None;
     }
@@ -525,27 +598,32 @@ pub struct SavedStateRuntime<S: 'static> {
 
 impl<S: 'static> SavedStateRuntime<S> {
     /// Borrows the underlying headless [`Runtime`](crate::Runtime).
+    #[inline]
     pub fn runtime(&self) -> &crate::runtime::Runtime<S> {
         &self.runtime
     }
 
     /// Mutably borrows the underlying headless [`Runtime`](crate::Runtime).
+    #[inline]
     pub fn runtime_mut(&mut self) -> &mut crate::runtime::Runtime<S> {
         &mut self.runtime
     }
 
     /// Borrows the live app state.
+    #[inline]
     pub fn state(&self) -> &S {
         &self.runtime.state
     }
 
     /// Mutably borrows the live app state.
+    #[inline]
     pub fn state_mut(&mut self) -> &mut S {
         &mut self.runtime.state
     }
 
     /// Runs the registered `on_save_state` hook and returns its bytes when non-empty and within
     /// [`MAX_SAVED_STATE_BYTES`]. Returns `None` for empty or oversized payloads without panicking.
+    #[inline(never)]
     pub fn save_state(&mut self) -> Option<Vec<u8>> {
         let hooks = &mut self.hooks;
         match self.runtime.in_turn_scope(|rt| hooks.save(&rt.state)) {
@@ -560,42 +638,40 @@ impl<S: 'static> SavedStateRuntime<S> {
     ///
     /// Empty or oversized (`>` [`MAX_SAVED_STATE_BYTES`]) payloads are ignored cleanly and return
     /// `false`.
+    #[inline(never)]
     pub fn restore_saved_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_SAVED_STATE_BYTES {
-            if bytes.len() > MAX_SAVED_STATE_BYTES {
-                eprintln!(
-                    "rune: ignoring oversized saved state ({} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
-                    bytes.len(),
-                );
-            }
+        let has_restore = self.hooks.has_restore();
+        if !self.hooks.buf.prepare_restore(has_restore, bytes) {
             return false;
         }
-        if !self.hooks.has_restore() {
-            self.hooks.set_initial(bytes.to_vec());
-            return false;
-        }
-        let hooks = &mut self.hooks;
-        let mut applied = false;
-        self.runtime.update(|state, _| {
-            applied = hooks.restore(state, bytes);
-        });
-        applied
+        self.apply_restore_bytes(bytes)
     }
 
     /// Registers (or replaces) the restore handler on a live headless runtime and immediately
     /// flushes any buffered saved state that arrived before the handler was registered.
+    #[inline]
     pub fn set_on_restore_state(
         &mut self,
         restore: impl FnMut(&mut S, &[u8]) + 'static,
     ) -> bool {
-        self.hooks.set_restore(restore);
+        self.set_on_restore_state_boxed(Box::new(restore))
+    }
+
+    #[inline(never)]
+    fn set_on_restore_state_boxed(&mut self, restore: RestoreStateFn<S>) -> bool {
+        self.hooks.restore = Some(restore);
         let Some(pending) = self.hooks.take_initial() else {
             return false;
         };
+        self.apply_restore_bytes(&pending)
+    }
+
+    #[inline(never)]
+    fn apply_restore_bytes(&mut self, bytes: &[u8]) -> bool {
         let hooks = &mut self.hooks;
         let mut applied = false;
         self.runtime.update(|state, _| {
-            applied = hooks.restore(state, &pending);
+            applied = hooks.restore(state, bytes);
         });
         applied
     }
@@ -608,6 +684,7 @@ impl<S: 'static> crate::App<S> {
     /// Return an empty `Vec` when nothing needs to be persisted. Payloads larger than
     /// [`MAX_SAVED_STATE_BYTES`] (`256 KiB`) are rejected cleanly with a warning instead of
     /// crashing Android's Binder transaction with `TransactionTooLargeException`.
+    #[inline]
     pub fn on_save_state(mut self, save: impl FnMut(&S) -> Vec<u8> + 'static) -> Self {
         self.saved_state.set_save(save);
         self
@@ -618,6 +695,7 @@ impl<S: 'static> crate::App<S> {
     ///
     /// Never called with an empty slice; oversized or corrupt payloads are rejected before this
     /// callback runs.
+    #[inline]
     pub fn on_restore_state(mut self, restore: impl FnMut(&mut S, &[u8]) + 'static) -> Self {
         self.saved_state.set_restore(restore);
         self
@@ -628,6 +706,7 @@ impl<S: 'static> crate::App<S> {
     /// On Android, Rune stores the saved bytes and in-activity page stack in `Activity`'s
     /// `savedInstanceState` `Bundle` (capped at [`MAX_SAVED_STATE_BYTES`]) and restores them
     /// before frame 1 after background process death.
+    #[inline]
     pub fn saved_state(
         self,
         save: impl FnMut(&S) -> Vec<u8> + 'static,
@@ -641,6 +720,7 @@ impl<S: 'static> crate::App<S> {
     ///
     /// Empty payloads clear any initial state; payloads exceeding [`MAX_SAVED_STATE_BYTES`] are
     /// rejected cleanly without panicking.
+    #[inline]
     pub fn with_saved_state(mut self, bytes: Vec<u8>) -> Self {
         self.saved_state.set_initial(bytes);
         self
@@ -649,6 +729,7 @@ impl<S: 'static> crate::App<S> {
     /// Returns any initial saved-state bytes attached to this app via [`Self::with_saved_state`]
     /// or staged by the platform host (for example Android `onCreate(savedInstanceState)`), or
     /// `None` when none are present.
+    #[inline]
     pub fn initial_saved_state(&self) -> Option<&[u8]> {
         self.saved_state.initial()
     }
@@ -659,6 +740,7 @@ impl<S: 'static> crate::App<S> {
     /// Runs `AppSpec::init`, delivers any initial or staged saved state to `on_restore_state`
     /// before `AppSpec::setup` and the first `view`, and retains both hooks for save/restore
     /// round-trips.
+    #[inline(never)]
     pub fn into_saved_state_runtime(
         mut self,
         viewport: (f32, f32),
@@ -666,21 +748,10 @@ impl<S: 'static> crate::App<S> {
     ) -> SavedStateRuntime<S> {
         let mut hooks = std::mem::take(&mut self.saved_state);
         let (spec, mut state, _shared, config) = self.into_parts(None);
-        let pending_from_staged = hooks.from_staged;
-        let initial = hooks.take_initial();
-        let bytes = if pending_from_staged {
-            take_pending_bundle()
-                .and_then(|mut bundle| bundle.take_root_bytes())
-                .or(initial)
-        } else {
-            initial.or_else(|| {
-                take_pending_bundle().and_then(|mut bundle| bundle.take_root_bytes())
-            })
-        };
-        if let Some(bytes) = bytes {
-            if !hooks.restore(&mut state, &bytes) {
-                hooks.set_initial(bytes);
-            }
+        if let Some(bytes) = hooks.buf.resolve_startup_bytes()
+            && !hooks.restore(&mut state, &bytes)
+        {
+            hooks.set_initial(bytes);
         }
         let runtime = crate::tooling::runtime_for_configured(
             &spec,

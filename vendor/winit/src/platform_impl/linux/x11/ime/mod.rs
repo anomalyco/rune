@@ -245,20 +245,20 @@ impl Ime {
                     context.set_allowed(true);
                     if was_focused {
                         if let Err(err) = context.focus(&self.xconn) {
-                            tracing::warn!("failed to focus X11 input context: {err:?}");
+                            crate::tracing::warn!("failed to focus X11 input context: {err:?}");
                         }
                     }
                 } else {
                     context.set_allowed(false);
                     if let Err(err) = context.reset(&self.xconn) {
-                        tracing::warn!("failed to reset X11 input context: {err:?}");
+                        crate::tracing::warn!("failed to reset X11 input context: {err:?}");
                     }
                     if let Err(err) = context.unfocus(&self.xconn) {
-                        tracing::warn!("failed to unfocus X11 input context: {err:?}");
+                        crate::tracing::warn!("failed to unfocus X11 input context: {err:?}");
                     }
                 }
                 if let Err(err) = self.xconn.flush_requests() {
-                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                    crate::tracing::warn!("failed to flush X11 IME requests: {err:?}");
                 }
                 let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
                 self.inner
@@ -279,7 +279,7 @@ impl Ime {
         // Remove context for that window without dropping its focus or allowed tracking.
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
             if let Err(err) = unsafe { self.inner.destroy_ic_if_necessary(context.ic) } {
-                tracing::warn!("failed to destroy X11 input context: {err:?}");
+                crate::tracing::warn!("failed to destroy X11 input context: {err:?}");
             }
         }
 
@@ -292,15 +292,15 @@ impl Ime {
                 }
                 if was_focused {
                     if let Err(err) = self.focus(window) {
-                        tracing::warn!("failed to focus X11 input context: {err:?}");
+                        crate::tracing::warn!("failed to focus X11 input context: {err:?}");
                     }
                 } else if let Err(err) = self.xconn.flush_requests() {
-                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                    crate::tracing::warn!("failed to flush X11 IME requests: {err:?}");
                 }
             },
             Err(err) => {
                 self.inner.contexts.insert(window, None);
-                tracing::warn!("failed to recreate X11 input context: {err:?}");
+                crate::tracing::warn!("failed to recreate X11 input context: {err:?}");
             },
         }
     }

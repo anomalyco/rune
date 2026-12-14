@@ -605,3 +605,346 @@ fn bench_5000_char_page_perf() {
         hit_med_ns,
     );
 }
+
+#[test]
+fn rtl_positioned_text_caret_hit_blank_line_and_a11y_chunks() {
+    // Line 0: "שלום\n" right-to-left at x=[90, 80, 70, 60], width 10, y=20..34.
+    // Line 1: "\n" (blank line inheriting RTL, anchored at right edge x=100).
+    // Line 2: "עולם" right-to-left at x=[90, 80, 70, 60], width 10, y=54..68.
+    let text = "שלום\n\nעולם";
+    let rects = vec![
+        [90.0, 20.0, 10.0, 14.0], // ש (0..2)
+        [80.0, 20.0, 10.0, 14.0], // ל (2..4)
+        [70.0, 20.0, 10.0, 14.0], // ו (4..6)
+        [60.0, 20.0, 10.0, 14.0], // ם (6..8)
+        [0.0; 4],                 // \n (8..9)
+        [0.0; 4],                 // \n (9..10)
+        [90.0, 54.0, 10.0, 14.0], // ע (10..12)
+        [80.0, 54.0, 10.0, 14.0], // ו (12..14)
+        [70.0, 54.0, 10.0, 14.0], // ל (14..16)
+        [60.0, 54.0, 10.0, 14.0], // ם (16..18)
+    ];
+    let pt = PositionedText::new(text, rects);
+
+    // Carets advance right-to-left across logical bytes of line 0.
+    assert_eq!(pt.caret(0), Some([100.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(2), Some([90.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(4), Some([80.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(6), Some([70.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(8), Some([60.0, 20.0, 0.0, 14.0]));
+    // Blank line between RTL lines anchors at the right edge (x1 = 100.0).
+    assert_eq!(pt.caret(9), Some([100.0, 34.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(10), Some([100.0, 54.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(18), Some([60.0, 54.0, 0.0, 14.0]));
+
+    // Exact char hit-testing splits glyphs right=leading, left=trailing.
+    assert_eq!(pt.hit(98.0, 27.0), (0, Some(0)));
+    assert_eq!(pt.hit(92.0, 27.0), (2, Some(0)));
+    assert_eq!(pt.hit(68.0, 27.0), (6, Some(6)));
+    assert_eq!(pt.hit(62.0, 27.0), (8, Some(6)));
+
+    // Outside line bounds (hit_on_line): right of x1 -> logical start, left of x0 -> logical end.
+    assert_eq!(pt.hit(130.0, 27.0), (0, None));
+    assert_eq!(pt.hit(20.0, 27.0), (8, Some(6)));
+
+    // Vertical movement preserves right-edge goal_x across RTL lines.
+    assert_eq!(pt.move_line_strict(0, true, None), Some((9, 100.0)));
+    assert_eq!(pt.move_line_strict(9, true, Some(100.0)), Some((10, 100.0)));
+    assert_eq!(pt.move_line_strict(18, false, None), Some((9, 60.0)));
+    assert_eq!(pt.move_line_strict(9, false, Some(60.0)), Some((8, 60.0)));
+
+    // AccessKit chunks carry `rtl: true` and monotonic right-relative character positions.
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks[0].rtl);
+    assert_eq!(chunks[0].rect, [60.0, 20.0, 40.0, 14.0]);
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(chunks[0].widths, vec![10.0, 10.0, 10.0, 10.0, 0.0]);
+    assert!(chunks[1].rtl);
+    assert_eq!(chunks[1].rect[0], 100.0);
+    assert!(chunks[2].rtl);
+    assert_eq!(chunks[2].positions, vec![0.0, 10.0, 20.0, 30.0]);
+}
+
+#[test]
+fn rtl_single_char_and_arabic_ligature_subdivide_right_to_left() {
+    // Single-character RTL line falls back to first-strong direction detection.
+    let single = PositionedText::new("ש", vec![[50.0, 10.0, 10.0, 14.0]]);
+    assert_eq!(single.caret(0), Some([60.0, 10.0, 0.0, 14.0]));
+    assert_eq!(single.caret(2), Some([50.0, 10.0, 0.0, 14.0]));
+    assert_eq!(single.hit(58.0, 17.0), (0, Some(0)));
+    assert_eq!(single.hit(52.0, 17.0), (2, Some(0)));
+    assert_eq!(single.hit(80.0, 17.0), (0, None));
+    assert_eq!(single.hit(20.0, 17.0), (2, Some(0)));
+    let single_chunks: Vec<PositionedA11yChunk> = single.a11y_lines().collect();
+    assert_eq!(single_chunks.len(), 1);
+    assert!(single_chunks[0].rtl);
+    assert_eq!(single_chunks[0].positions, vec![0.0]);
+    assert_eq!(single_chunks[0].widths, vec![10.0]);
+
+    // Arabic Lam-Alef ligature ("لا") sharing one box [40..56] subdivides right-to-left:
+    // 'ل' (0..2) takes the right half [48..56], 'ا' (2..4) takes the left half [40..48].
+    let lig = PositionedText::new("لا", vec![[40.0, 20.0, 16.0, 14.0]; 2]);
+    assert_eq!(lig.caret(0), Some([56.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.caret(2), Some([48.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.caret(4), Some([40.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.hit(54.0, 27.0), (0, Some(0)));
+    assert_eq!(lig.hit(50.0, 27.0), (2, Some(0)));
+    assert_eq!(lig.hit(46.0, 27.0), (2, Some(2)));
+    assert_eq!(lig.hit(42.0, 27.0), (4, Some(2)));
+    let lig_chunks: Vec<PositionedA11yChunk> = lig.a11y_lines().collect();
+    assert_eq!(lig_chunks.len(), 1);
+    assert!(lig_chunks[0].rtl);
+    assert_eq!(lig_chunks[0].rect, [40.0, 20.0, 16.0, 14.0]);
+    assert_eq!(lig_chunks[0].positions, vec![0.0, 8.0]);
+    assert_eq!(lig_chunks[0].widths, vec![8.0, 8.0]);
+}
+
+#[test]
+fn mixed_bidi_positioned_text_splits_a11y_runs_and_preserves_ltr_digit_geometry() {
+    // Mixed RTL + LTR digits "אב12": Hebrew RTL at [30..40], [20..30]; digits LTR at [0..10], [10..20].
+    let pt = PositionedText::new(
+        "אב12",
+        vec![
+            [30.0, 20.0, 10.0, 14.0], // א (0..2)
+            [20.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [0.0, 20.0, 10.0, 14.0],  // 1 (4..5)
+            [10.0, 20.0, 10.0, 14.0], // 2 (5..6)
+        ],
+    );
+
+    // AccessKit chunks split into two monotonic directional runs on line 0.
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!((chunks[0].line_idx, chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0, 0..4, true, false));
+    assert_eq!(chunks[0].rect, [20.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[0].widths, vec![10.0, 10.0]);
+    assert_eq!((chunks[1].line_idx, chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (0, 4..6, false, true));
+    assert_eq!(chunks[1].rect, [0.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[1].widths, vec![10.0, 10.0]);
+
+    // Carets follow RTL across "אב" (40 -> 30) and LTR across "12" (0 -> 10 -> 20).
+    assert_eq!(pt.caret(0), Some([40.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(2), Some([30.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(4), Some([0.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(5), Some([10.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(6), Some([20.0, 20.0, 0.0, 14.0]));
+
+    // Hit-testing splits Hebrew right=leading/left=trailing and digits left=leading/right=trailing
+    // both on exact-char hits and vertical-fallback `hit_on_line` hits.
+    assert_eq!(pt.hit(38.0, 27.0), (0, Some(0)));
+    assert_eq!(pt.hit(32.0, 27.0), (2, Some(0)));
+    assert_eq!(pt.hit(28.0, 27.0), (2, Some(2)));
+    assert_eq!(pt.hit(22.0, 27.0), (4, Some(2)));
+    assert_eq!(pt.hit(2.0, 27.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 27.0), (5, Some(4)));
+    assert_eq!(pt.hit(12.0, 27.0), (5, Some(5)));
+    assert_eq!(pt.hit(18.0, 27.0), (6, Some(5)));
+    assert_eq!(pt.hit(2.0, 10.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 10.0), (5, Some(4)));
+
+    // Outer edge hits resolve from the visually leftmost ('1' LTR -> byte 4) and visually
+    // rightmost ('א' RTL -> byte 0) character's own run direction.
+    assert_eq!(pt.hit(-10.0, 27.0), (4, None));
+    assert_eq!(pt.hit(60.0, 27.0), (0, None));
+}
+
+#[test]
+fn mixed_bidi_positioned_text_splits_monotonic_a11y_chunks_across_zero_area_space() {
+    // "אב12 34": RTL "אב" at [60, 50], LTR "12" at [30, 40], zero-area space, LTR "34" at [0, 10].
+    let pt = PositionedText::new(
+        "אב12 34",
+        vec![
+            [60.0, 20.0, 10.0, 14.0], // א (0..2)
+            [50.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [30.0, 20.0, 10.0, 14.0], // 1 (4..5)
+            [40.0, 20.0, 10.0, 14.0], // 2 (5..6)
+            [0.0; 4],                 // ' ' (6..7)
+            [0.0, 20.0, 10.0, 14.0],  // 3 (7..8)
+            [10.0, 20.0, 10.0, 14.0], // 4 (8..9)
+        ],
+    );
+
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!((chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0..4, true, false));
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!((chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (4..7, false, true));
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0, 20.0]);
+    assert_eq!((chunks[2].range.clone(), chunks[2].rtl, chunks[2].continues_line), (7..9, false, true));
+    assert_eq!(chunks[2].positions, vec![0.0, 10.0]);
+
+    for chunk in &chunks {
+        assert!(
+            chunk.positions.windows(2).all(|w| w[0] <= w[1]),
+            "chunk {:?} positions must be non-decreasing: {:?}",
+            chunk.range,
+            chunk.positions,
+        );
+    }
+}
+
+#[test]
+fn multirow_ltr_outer_edges_and_shorter_lower_row_respect_y() {
+    // (a) Equal-width multi-row '\n'-less LTR paragraph: row 0 "ABCD" (y=20..34), row 1 "EFGH" (y=38..52).
+    let mut b = PageBuilder::new();
+    let r0 = b.push_line("ABCD", 40.0, 20.0, 10.0, 14.0, "");
+    let r1 = b.push_line("EFGH", 40.0, 38.0, 10.0, 14.0, "");
+    let eq = b.build();
+    assert_eq!(eq.line_count(), 1);
+    assert_eq!(eq.hit(120.0, 27.0), (r0.end, Some(r0.end - 1)));
+    assert_eq!(eq.hit(120.0, 45.0), (r1.end, Some(r1.end - 1)));
+    assert_eq!(eq.hit(10.0, 27.0), (r0.start, None));
+    assert_eq!(eq.hit(10.0, 45.0), (r1.start, None));
+    assert_eq!(eq.edge_line_hit(120.0, true), r0.end);
+    assert_eq!(eq.edge_line_hit(120.0, false), r1.end);
+    assert_eq!(eq.edge_line_hit(10.0, true), r0.start);
+    assert_eq!(eq.edge_line_hit(10.0, false), r1.start);
+
+    // (b) Wider upper row "ABCDEFGH" (x=40..120, y=20..34) above shorter lower row "IJ" (x=40..60, y=38..52).
+    let mut b = PageBuilder::new();
+    let upper = b.push_line("ABCDEFGH", 40.0, 20.0, 10.0, 14.0, "");
+    let lower = b.push_line("IJ", 40.0, 38.0, 10.0, 14.0, "");
+    let wide = b.build();
+    // Clicking right of shorter lower row inside row 0's span (row1_x1..row0_x1) and >= l.x1 must stay on row 1.
+    assert_eq!(wide.hit(90.0, 45.0), (lower.end, Some(lower.end - 1)));
+    assert_eq!(wide.hit(160.0, 45.0), (lower.end, Some(lower.end - 1)));
+    assert_eq!(wide.hit(160.0, 27.0), (upper.end, Some(upper.end - 1)));
+}
+
+#[test]
+fn indented_multirow_ltr_ending_on_single_glyph_row_stays_ltr() {
+    // First-line indent (x=60..110) followed by a 1-glyph final row '!' at x=20..30 (left of row 0's first glyph).
+    let mut b = PageBuilder::new();
+    let r0 = b.push_line("Hello", 60.0, 20.0, 10.0, 14.0, "");
+    let r1 = b.push_line("!", 20.0, 38.0, 10.0, 14.0, "");
+    let pt = b.build();
+    assert!(!pt.inner.lines[0].rtl);
+    assert!(!pt.char_is_rtl(0, 5));
+    assert_eq!(pt.caret(r1.start), Some([20.0, 38.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(r1.end), Some([30.0, 38.0, 0.0, 14.0]));
+    assert_eq!(pt.hit(22.0, 45.0), (r1.start, Some(r1.start)));
+    assert_eq!(pt.hit(28.0, 45.0), (r1.end, Some(r1.start)));
+    assert_eq!(pt.hit(5.0, 45.0), (r1.start, None));
+    assert_eq!(pt.hit(45.0, 45.0), (r1.end, Some(r1.start)));
+    assert_eq!(pt.hit(140.0, 45.0), (r1.end, Some(r1.start)));
+    assert_eq!(pt.hit(140.0, 27.0), (r0.end, Some(r0.end - 1)));
+
+    // Isolated strong RTL single glyph on a wrapped LTR row still resolves to RTL via first_strong_char.
+    let mut b = PageBuilder::new();
+    let _ = b.push_line("Hello", 60.0, 20.0, 10.0, 14.0, "");
+    let rtl_solo = b.push_line("א", 20.0, 38.0, 10.0, 14.0, "");
+    let mixed = b.build();
+    assert!(!mixed.inner.lines[0].rtl);
+    assert!(mixed.char_is_rtl(0, 5));
+    assert_eq!(mixed.caret(rtl_solo.start), Some([30.0, 38.0, 0.0, 14.0]));
+    assert_eq!(mixed.caret(rtl_solo.end), Some([20.0, 38.0, 0.0, 14.0]));
+}
+
+#[test]
+fn multicolumn_continuous_paragraph_gutter_edges_and_short_column_drag() {
+    // One '\n'-less line spanning two columns: Col 1 (3 rows, x=40..120), Col 2 (2 rows, x=220..300).
+    let mut b = PageBuilder::new();
+    let c1_r0 = b.push_line("Col1Row0", 40.0, 20.0, 10.0, 14.0, "");
+    let _c1_r1 = b.push_line("Col1Row1", 40.0, 38.0, 10.0, 14.0, "");
+    let c1_r2 = b.push_line("Col1Row2", 40.0, 56.0, 10.0, 14.0, "");
+    let c2_r0 = b.push_line("Col2Row0", 220.0, 20.0, 10.0, 14.0, "");
+    let c2_r1 = b.push_line("Col2Row1", 220.0, 38.0, 10.0, 14.0, "");
+    let pt = b.build();
+    assert_eq!(pt.line_count(), 1);
+
+    // Gutter clicks resolve to the nearer column on the clicked row.
+    assert_eq!(pt.hit(150.0, 27.0), (c1_r0.end, Some(c1_r0.end - 1)));
+    assert_eq!(pt.hit(190.0, 27.0), (c2_r0.start, None));
+    // Outer left/right edges respect the clicked row.
+    assert_eq!(pt.hit(10.0, 27.0), (c1_r0.start, None));
+    assert_eq!(pt.hit(10.0, 63.0), (c1_r2.start, None));
+    assert_eq!(pt.hit(340.0, 27.0), (c2_r0.end, Some(c2_r0.end - 1)));
+    assert_eq!(pt.hit(340.0, 45.0), (c2_r1.end, Some(c2_r1.end - 1)));
+    // Dragging below shorter column 2 (at Col 1 row 2's y=63, x inside Col 2) stays in Col 2 row 1.
+    assert_eq!(pt.hit(252.0, 63.0), (c2_r1.start + 3, Some(c2_r1.start + 3)));
+    assert_eq!(pt.hit(258.0, 63.0), (c2_r1.start + 4, Some(c2_r1.start + 3)));
+}
+
+#[test]
+fn multirow_rtl_and_mixed_bidi_hits_and_per_row_a11y_chunks() {
+    // Multi-row '\n'-less RTL: row 0 "שלום" (y=20..34), row 1 "עולם" (y=38..52).
+    let rtl = PositionedText::new(
+        "שלוםעולם",
+        vec![
+            [90.0, 20.0, 10.0, 14.0], [80.0, 20.0, 10.0, 14.0], [70.0, 20.0, 10.0, 14.0], [60.0, 20.0, 10.0, 14.0],
+            [90.0, 38.0, 10.0, 14.0], [80.0, 38.0, 10.0, 14.0], [70.0, 38.0, 10.0, 14.0], [60.0, 38.0, 10.0, 14.0],
+        ],
+    );
+    assert!(rtl.inner.lines[0].rtl);
+    assert_eq!(rtl.hit(130.0, 27.0), (0, None));
+    assert_eq!(rtl.hit(20.0, 27.0), (8, Some(6)));
+    assert_eq!(rtl.hit(130.0, 45.0), (8, None));
+    assert_eq!(rtl.hit(20.0, 45.0), (16, Some(14)));
+    let rtl_chunks: Vec<PositionedA11yChunk> = rtl.a11y_lines().collect();
+    assert_eq!(rtl_chunks.len(), 2);
+    assert_eq!((rtl_chunks[0].range.clone(), rtl_chunks[0].rect, rtl_chunks[0].rtl, rtl_chunks[0].continues_line), (0..8, [60.0, 20.0, 40.0, 14.0], true, false));
+    assert_eq!((rtl_chunks[1].range.clone(), rtl_chunks[1].rect, rtl_chunks[1].rtl, rtl_chunks[1].continues_line), (8..16, [60.0, 38.0, 40.0, 14.0], true, true));
+
+    // Multi-row '\n'-less mixed BiDi: row 0 "אב12" (y=20..34), row 1 "גד" (y=38..52).
+    let bidi = PositionedText::new(
+        "אב12גד",
+        vec![
+            [30.0, 20.0, 10.0, 14.0], [20.0, 20.0, 10.0, 14.0], [0.0, 20.0, 10.0, 14.0], [10.0, 20.0, 10.0, 14.0],
+            [30.0, 38.0, 10.0, 14.0], [20.0, 38.0, 10.0, 14.0],
+        ],
+    );
+    assert_eq!(bidi.hit(-10.0, 27.0), (4, None));
+    assert_eq!(bidi.hit(60.0, 27.0), (0, None));
+    assert_eq!(bidi.hit(-10.0, 45.0), (10, Some(8)));
+    assert_eq!(bidi.hit(60.0, 45.0), (6, None));
+    let bidi_chunks: Vec<PositionedA11yChunk> = bidi.a11y_lines().collect();
+    assert_eq!(bidi_chunks.len(), 3);
+    assert_eq!((bidi_chunks[0].range.clone(), bidi_chunks[0].rect, bidi_chunks[0].rtl, bidi_chunks[0].continues_line), (0..4, [20.0, 20.0, 20.0, 14.0], true, false));
+    assert_eq!((bidi_chunks[1].range.clone(), bidi_chunks[1].rect, bidi_chunks[1].rtl, bidi_chunks[1].continues_line), (4..6, [0.0, 20.0, 20.0, 14.0], false, true));
+    assert_eq!((bidi_chunks[2].range.clone(), bidi_chunks[2].rect, bidi_chunks[2].rtl, bidi_chunks[2].continues_line), (6..10, [20.0, 38.0, 20.0, 14.0], true, true));
+}
+
+#[test]
+fn tight_leading_superscript_short_left_col_and_stepped_a11y_rows() {
+    // (a) Tight-leading overlapping rows ([0,0,10,20] & [0,18,10,20]) must not subdivide as a ligature.
+    let tight = PositionedText::new("AB", vec![[0.0, 0.0, 10.0, 20.0], [0.0, 18.0, 10.0, 20.0]]);
+    assert_eq!(&*tight.inner.rects, [[0.0, 0.0, 10.0, 20.0], [0.0, 18.0, 10.0, 20.0]].as_slice());
+    assert_eq!(tight.hit(20.0, 5.0), (1, Some(0)));
+    assert_eq!(tight.hit(20.0, 30.0), (2, Some(1)));
+
+    // (b) Baseline [0,10,10,20] + superscript [10,4,6,10] (40% of sup height) stay in one visual row.
+    let sup = PositionedText::new("X2", vec![[0.0, 10.0, 10.0, 20.0], [10.0, 4.0, 6.0, 10.0]]);
+    assert_eq!(sup.hit(40.0, 20.0), (2, Some(1)));
+    assert_eq!(sup.hit(40.0, 8.0), (2, Some(1)));
+    assert_eq!(sup.hit(-5.0, 8.0), (0, None));
+    let sub = PositionedText::new("X2", vec![[0.0, 10.0, 10.0, 20.0], [10.0, 24.0, 6.0, 10.0]]);
+    assert_eq!(sub.hit(40.0, 20.0), (2, Some(1)));
+
+    // (c) Clicking far right of a short left-column row stays on that row (same-column y-band
+    // safeguard), while clicking below a right-column row's inter-glyph gap switches cleanly.
+    let mut b = PageBuilder::new();
+    let _c1_wide = b.push_line("Col1FullRow0", 40.0, 20.0, 10.0, 14.0, "");
+    let c1_short = b.push_line("Hi", 40.0, 38.0, 10.0, 14.0, "");
+    let _c1_r2 = b.push_line("Col1Row2", 40.0, 56.0, 10.0, 14.0, "");
+    let _c2_r0 = b.push_line("Col2Row0", 220.0, 20.0, 10.0, 14.0, "");
+    let c2_r1_start = b.text.len();
+    b.text.push_str("Ab Cd");
+    b.rects.extend_from_slice(&[
+        [220.0, 38.0, 10.0, 14.0], [230.0, 38.0, 10.0, 14.0], [0.0; 4],
+        [250.0, 38.0, 10.0, 14.0], [260.0, 38.0, 10.0, 14.0],
+    ]);
+    let cols = b.build();
+    assert_eq!(cols.hit(150.0, 45.0), (c1_short.end, Some(c1_short.end - 1)));
+    assert_eq!(cols.hit(245.0, 63.0), (c2_r1_start + 2, Some(c2_r1_start + 1)));
+    assert_eq!(cols.hit(247.0, 63.0), (c2_r1_start + 3, Some(c2_r1_start + 3)));
+
+    // (d) Consecutive LTR rows with strictly increasing X split into 2 a11y chunks vertically.
+    let stepped = PositionedText::new("AB", vec![[0.0, 0.0, 40.0, 20.0], [50.0, 25.0, 40.0, 20.0]]);
+    let chunks: Vec<PositionedA11yChunk> = stepped.a11y_lines().collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!((chunks[0].range.clone(), chunks[0].rect, chunks[0].continues_line), (0..1, [0.0, 0.0, 40.0, 20.0], false));
+    assert_eq!((chunks[1].range.clone(), chunks[1].rect, chunks[1].continues_line), (1..2, [50.0, 25.0, 40.0, 20.0], true));
+}

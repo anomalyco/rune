@@ -428,13 +428,18 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             false,
             cfg!(target_os = "macos"),
         );
-        note_cpu_frame_rest(
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let drew = note_cpu_frame_rest(
             &mut self.host.rest,
             self.state.hidden,
             self.state.presented,
             now,
             rest::low_memory(),
         );
+        #[cfg(target_os = "macos")]
+        if drew {
+            rest::note_active_frame_at(now);
+        }
         self.backend.after_settle(self.host, &self.state, now);
         if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);

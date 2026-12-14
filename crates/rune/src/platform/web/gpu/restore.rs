@@ -228,7 +228,37 @@ pub(in crate::platform::web) fn acquire_texture(
     use web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};
     let mut retries = 1u8;
     loop {
-        let (frame, status) = match side.surface.get_current_texture() {
+        let cur_gen = side.configure_gen.get();
+        let scopes = if side.backend == wgpu::Backend::BrowserWebGpu
+            && side.checked_acquire_gen.get() != cur_gen
+        {
+            side.checked_acquire_gen.set(cur_gen);
+            super::super::health::Scopes::push(&side.gpu.device)
+        } else {
+            None
+        };
+        let current = side.surface.get_current_texture();
+        if let Some(scopes) = scopes {
+            let error_gen = side.gpu.error_gen_flag();
+            let gpu_lost = side.gpu.lost_flag();
+            let configure_gen = side.configure_gen.clone();
+            let lost = side.lost.clone();
+            let proxy = side.proxy.clone();
+            scopes.pop(move |err| {
+                let Some(err) = err else { return };
+                if configure_gen.get() != cur_gen {
+                    return;
+                }
+                error_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                if !gpu_lost.load(std::sync::atomic::Ordering::Acquire)
+                    && lost.borrow().is_none()
+                {
+                    *lost.borrow_mut() = Some(super::Loss::SwapchainError(err));
+                    proxy.send_event(Wake::App).ok();
+                }
+            });
+        }
+        let (frame, status) = match current {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 (Some(frame), WebAcquireStatus::Ready)

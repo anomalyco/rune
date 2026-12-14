@@ -127,8 +127,11 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         rt_copy.core_mut().paint.keep.force_copy = true;
 
         let step = |dbg: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, dt: f64, label: &str| {
+            dbg.core_mut().clear_idle_stamp_for_test();
             dbg.frame(dt);
+            copy.core_mut().clear_idle_stamp_for_test();
             copy.frame(dt);
+            fresh.core_mut().clear_idle_stamp_for_test();
             fresh.core_mut().paint.keep.off_once = true;
             fresh.frame(dt);
             assert_eq!(dbg.paint_keep_mismatches(), 0, "{tag} {label}: strict keep_check mismatch");
@@ -309,8 +312,11 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     rt_copy.core_mut().paint.keep.force_copy = true;
 
     let step = |dbg: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: &mut Runtime<S>, dt: f64, label: &str| {
+        dbg.core_mut().clear_idle_stamp_for_test();
         dbg.frame(dt);
+        copy.core_mut().clear_idle_stamp_for_test();
         copy.frame(dt);
+        fresh.core_mut().clear_idle_stamp_for_test();
         fresh.core_mut().paint.keep.off_once = true;
         fresh.frame(dt);
         assert_eq!(dbg.paint_keep_mismatches(), 0, "{label}: strict keep_check mismatch");

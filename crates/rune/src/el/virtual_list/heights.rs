@@ -9,7 +9,7 @@ mod env;
 mod known;
 mod stamp;
 
-pub(crate) use env::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use env::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
 pub(super) use env::normalize_known_height;
 pub(super) use stamp::StampSlot;
 
@@ -268,7 +268,9 @@ impl VirtualList {
             self.heights_cache.clear_reconcile();
             self.known.clear();
             self.estimates = Vec::new();
-            self.measured.fill(OptExtent::NONE);
+            let (a, b) = self.measured.as_mut_slices();
+            a.fill(OptExtent::NONE);
+            b.fill(OptExtent::NONE);
             self.heights_cache.measured_count = 0;
             self.heights_cache.known_count = 0;
             self.heights_cache.estimates_count = 0;

@@ -334,7 +334,7 @@ pub fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances: usize
 }
 
 /// Layer target dimensions are rounded up to whole 64-pixel buckets.
-const BUCKET: u32 = 64;
+pub(super) const BUCKET: u32 = 64;
 
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 pub fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {

@@ -235,7 +235,7 @@ fn macos_wheel_input_handles_precise_notched_and_shift_routing() {
     );
     assert_eq!(precise.dx, -4.5);
     assert_eq!(precise.dy, 12.0);
-    assert!(precise.precise && !precise.notch && precise.ticks.is_none());
+    assert!(precise.precise && !precise.notch && precise.ticks.is_none() && precise.ticks_x.is_none());
 
     let notched = macos_wheel_input(
         0.0,
@@ -248,6 +248,7 @@ fn macos_wheel_input_handles_precise_notched_and_shift_routing() {
     assert_eq!(notched.dx, 0.0);
     assert_eq!(notched.dy, -MACOS_WHEEL_LINE_POINTS);
     assert_eq!(notched.ticks, Some(-1.0));
+    assert_eq!(notched.ticks_x, Some(0.0));
     assert!(!notched.precise && notched.notch);
 
     let shifted = macos_wheel_input(
@@ -265,6 +266,42 @@ fn macos_wheel_input_handles_precise_notched_and_shift_routing() {
     assert_eq!(shifted.dy, 0.0);
     assert_eq!(shifted.unrouted_dy, Some(2.0 * MACOS_WHEEL_LINE_POINTS));
     assert_eq!(shifted.ticks, Some(2.0));
+    assert_eq!(shifted.ticks_x, Some(0.0));
+
+    // Native horizontal notched wheel (e.g. tilt-wheel or thumb wheel) populates ticks_x without
+    // setting unrouted_dy, distinct from Shift+vertical.
+    let horiz = macos_wheel_input(
+        -2.0,
+        0.0,
+        false,
+        Mods::default(),
+        GesturePhase::Moved,
+        false,
+    );
+    assert_eq!(horiz.dx, -2.0 * MACOS_WHEEL_LINE_POINTS);
+    assert_eq!(horiz.dy, 0.0);
+    assert_eq!(horiz.ticks, Some(0.0));
+    assert_eq!(horiz.ticks_x, Some(-2.0));
+    assert_eq!(horiz.unrouted_dy, None);
+    assert!(!horiz.precise && horiz.notch);
+
+    let horiz_shifted = macos_wheel_input(
+        0.5,
+        0.0,
+        false,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+        GesturePhase::Moved,
+        false,
+    );
+    assert_eq!(horiz_shifted.dx, 0.5 * MACOS_WHEEL_LINE_POINTS);
+    assert_eq!(horiz_shifted.dy, 0.0);
+    assert_eq!(horiz_shifted.ticks, Some(0.0));
+    assert_eq!(horiz_shifted.ticks_x, Some(0.5));
+    assert_eq!(horiz_shifted.unrouted_dy, None);
+    assert!(!horiz_shifted.precise && horiz_shifted.notch);
 
     let nan = macos_wheel_input(
         f64::NAN,
@@ -276,5 +313,6 @@ fn macos_wheel_input_handles_precise_notched_and_shift_routing() {
     );
     assert_eq!(nan.dx, 0.0);
     assert_eq!(nan.dy, 0.0);
+    assert!(nan.ticks.is_none() && nan.ticks_x.is_none());
     assert!(nan.cancelled);
 }

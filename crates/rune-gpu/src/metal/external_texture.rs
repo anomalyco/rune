@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2_metal::{MTLResource, MTLTexture};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::ExternalTextureInterface;
 
 use crate::external_texture::{
@@ -50,11 +50,11 @@ pub(super) struct BoundExternalTexture {
 }
 
 /// Native Metal backing type for `wgpu::ExternalTexture`.
-#[derive(Debug)]
 pub(crate) struct MetalExternalTexture {
     device_id: usize,
     state: Mutex<ExternalTextureState>,
 }
+super::shader::debug_stub!(MetalExternalTexture);
 
 /// Extracts pure validation metadata from a native Metal texture view.
 fn view_plane_info(view: &ViewRaw) -> PlaneInfo {

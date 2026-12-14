@@ -7,23 +7,27 @@ use super::*;
 
 macro_rules! app_setters {
     (@set $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $a; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $a; self } )*
     };
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some($a); self } )*
+    };
+    (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ ; $hook:path; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$($f).+ = Some($a); self } )*
     };
     (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
     };
     (@box $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(Box::new($a)); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(Box::new($a)); self } )*
     };
     (@rc $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(std::rc::Rc::new($a)); self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(std::rc::Rc::new($a)); self } )*
     };
     (@panic_rc $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
         $(
             $(#[$m])*
+            #[inline]
             pub fn $fn(mut self, $a: $T) -> Self {
                 self.runtime.recover_panics = true;
                 self.runtime.$f = Some(std::rc::Rc::new($a));
@@ -32,7 +36,7 @@ macro_rules! app_setters {
         )*
     };
     (@map $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ = $val:expr; )*) => {
-        $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $val; self } )*
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = $val; self } )*
     };
 }
 pub(super) use app_setters;
@@ -186,10 +190,13 @@ impl<S: 'static> App<S> {
         media_keys => runtime.media_keys;
     }
 
-    app_setters! { @box
-        /// Draw every frame of the app's window (and headless renders) through `compositor`
-        /// instead of Rune's default pass (see `compose`).
-        compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
+    /// Draw every frame of the app's window (and headless renders) through `compositor`
+    /// instead of Rune's default pass (see `compose`).
+    #[inline]
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     /// Draw every frame of the app's window (and headless renders) through a state-free
@@ -274,12 +281,11 @@ impl<S: 'static> App<S> {
     /// `On` by default on macOS and in a Mac's browser, `WindfoilChromium` elsewhere.
     /// `OverlaySpec::font_smoothing` overrides it per overlay, and
     /// `Tx::set_font_smoothing` switches it while running.
+    #[inline]
     pub fn font_smoothing(mut self, mode: crate::FontSmoothing) -> Self {
         self.runtime.font_smoothing = mode;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_font_smoothing(mode);
-        }
+        inherit_overlays_font_smoothing(&mut self.overlays, mode);
         self
     }
 
@@ -306,9 +312,9 @@ impl<S: 'static> App<S> {
     /// let spec = AppSpec::new("Chat", (640.0, 480.0), || (), |_, _| el());
     /// App::new(spec).emoji_family("Twemoji").run();
     /// ```
+    #[inline]
     pub fn emoji_family(mut self, family: impl Into<String>) -> Self {
-        let family = family.into();
-        self.runtime.emoji_family = crate::text::normalize_emoji_family(Some(&family));
+        set_emoji_family_slot(&mut self.runtime.emoji_family, family.into());
         self
     }
 
@@ -319,15 +325,9 @@ impl<S: 'static> App<S> {
     /// Registered script fallback families are tried **after** a run's own families and **before**
     /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
     /// primary font. Repeated calls for the same script append deduplicated families in order.
+    #[inline]
     pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
-        let key = script.into().as_bytes();
-        let names = crate::text::parse_script_families(family.as_ref());
-        if !names.is_empty() {
-            let slot = self.runtime.script_fallbacks.entry(key).or_default();
-            for name in names {
-                if !slot.contains(&name) { slot.push(name); }
-            }
-        }
+        insert_script_fallback(&mut self.runtime.script_fallbacks, script.into(), family.as_ref());
         self
     }
 
@@ -350,13 +350,16 @@ impl<S: 'static> App<S> {
     /// clears any earlier launch default for `family`. Switch or clear at runtime with
     /// [`Tx::set_family_features`] or
     /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
-    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
-        let feats = crate::text::parse_css_features(css.as_ref());
-        self.family_feature_list(family, feats)
+    #[inline]
+    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let css = css.as_ref();
+        set_family_features_css(&mut self.runtime.family_features, family.as_ref(), css);
+        self
     }
 
     /// Registers default OpenType `(tag, value)` features for `family` at launch (see
     /// [`Self::family_features`]).
+    #[inline]
     pub fn family_feature_list(
         mut self,
         family: impl AsRef<str>,
@@ -364,11 +367,7 @@ impl<S: 'static> App<S> {
     ) -> Self {
         if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
             let feats = crate::text::normalize_feature_list(features);
-            if feats.is_empty() {
-                self.runtime.family_features.remove(&key);
-            } else {
-                self.runtime.family_features.insert(key, feats);
-            }
+            apply_family_features_slot(&mut self.runtime.family_features, key, feats);
         }
         self
     }
@@ -409,13 +408,16 @@ impl<S: 'static> App<S> {
     ///     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
     ///     .run();
     /// ```
+    #[inline]
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
-        self.prewarm_effects = effects.into();
+        let effects = effects.into();
+        if !effects.is_empty() {
+            rune_render::effect_warm::register_for_effects(effects);
+        }
+        self.prewarm_effects = effects;
         self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.set_prewarm_effects(self.prewarm_effects);
-        }
+        inherit_overlays_prewarm_effects(&mut self.overlays, effects);
         self
     }
 
@@ -441,16 +443,16 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }
 
+    #[inline]
     fn set_prewarm_shaders_inner(&mut self, specs: Vec<crate::ShaderSpec>) {
         self.prewarm_shaders = specs;
         #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
-        }
+        inherit_overlays_prewarm_shaders(&mut self.overlays, &self.prewarm_shaders);
     }
 
     /// Sets an explicit idle-worker floor for Rune's shared native task pool (disabling default
@@ -496,6 +498,7 @@ impl<S: 'static> App<S> {
     /// along the bottom, or the View menu's Playground item opens it over the app. Shown in debug
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
         if playground.is_enabled() && crate::playground::offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
@@ -507,5 +510,86 @@ impl<S: 'static> App<S> {
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
         self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_font_smoothing(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    mode: crate::FontSmoothing,
+) {
+    for overlay in overlays {
+        overlay.inherit_font_smoothing(mode);
+    }
+}
+
+#[inline(never)]
+fn set_emoji_family_slot(slot: &mut Option<String>, family: String) {
+    *slot = crate::text::normalize_emoji_family(Some(&family));
+}
+
+#[inline(never)]
+fn insert_script_fallback(
+    map: &mut crate::text::ScriptFallbackMap,
+    script: crate::ScriptTag,
+    family: &str,
+) {
+    let key = script.as_bytes();
+    let names = crate::text::parse_script_families(family);
+    if !names.is_empty() {
+        let slot = map.entry(key).or_default();
+        for name in names {
+            if !slot.contains(&name) {
+                slot.push(name);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn set_family_features_css(
+    map: &mut crate::text::FamilyFeatureMap,
+    family: &str,
+    css: &str,
+) {
+    let feats = crate::text::parse_css_features(css);
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        apply_family_features_slot(map, key, feats);
+    }
+}
+
+#[inline(never)]
+fn apply_family_features_slot(
+    map: &mut crate::text::FamilyFeatureMap,
+    key: String,
+    feats: Vec<([u8; 4], u16)>,
+) {
+    if feats.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, feats);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_prewarm_effects(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    effects: crate::PrewarmEffects,
+) {
+    for overlay in overlays {
+        overlay.set_prewarm_effects(effects);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn inherit_overlays_prewarm_shaders(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    specs: &[crate::ShaderSpec],
+) {
+    for overlay in overlays {
+        overlay.inherit_prewarm_shaders(specs);
     }
 }

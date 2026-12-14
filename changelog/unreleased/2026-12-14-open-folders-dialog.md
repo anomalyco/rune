@@ -1,0 +1,1 @@
+- **Multi-folder picker (`Tx::open_folders`, #7024):** Added `Tx::open_folders`, `FileDialogs::open_folders`, and `FileDialogs::scripted_folders` to pick multiple folders in one dialog across macOS, Windows, Linux (XDG desktop portal), iOS, and headless `--tree` scripts.

@@ -621,7 +621,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
-    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 200, [0.0, 0.0]).is_some());
     assert_eq!(text.atlas.page_count(), 2);
     assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
@@ -629,13 +629,19 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
-    if cfg!(target_vendor = "apple") {
-        assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
+    if cfg!(target_vendor = "apple")
+        || !renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        assert_eq!(
+            renderer.atlas_pages[0].0.height(),
+            1024,
+            "Apple Silicon and non-COPY_SRC pages stay off blit shrink",
+        );
     } else {
         assert_eq!(
             renderer.atlas_pages[0].0.height(),
             ATLAS_START_ROWS,
-            "non-Apple trim_unused must shrink 4x oversized live glyph atlas page",
+            "non-Apple COPY_SRC trim_unused must shrink 4x oversized live glyph atlas page",
         );
         if gpu.backend() != wgpu::Backend::Noop {
             assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
@@ -678,7 +684,9 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         min_rows,
         "4x oversized OutlineStore must shrink GPU outline texture back to MIN_ROWS",
     );
-    if !cfg!(target_vendor = "apple") && gpu.backend() != wgpu::Backend::Noop {
+    if shrunk_outlines.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        && gpu.backend() != wgpu::Backend::Noop
+    {
         let read_rows = 4u32;
         let bytes_per_row = WIDTH * 16;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {

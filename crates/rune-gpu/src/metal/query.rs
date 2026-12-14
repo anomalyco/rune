@@ -37,7 +37,7 @@ use objc2_metal::{
     MTLCounterSamplingPoint, MTLCounterSet, MTLDevice, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLResourceOptions, MTLStorageMode, MTLVisibilityResultMode,
 };
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use crate::query_check::{
@@ -121,7 +121,6 @@ impl QueryRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct QuerySet {
     pub(super) raw: Arc<QueryRaw>,
     /// Declared kind for supported query types (`None` for unsupported `PipelineStatistics`).
@@ -129,6 +128,7 @@ pub(crate) struct QuerySet {
     /// The queries the set was made with, which a resolve's range must fit.
     pub(super) count: u32,
 }
+super::shader::debug_stub!(QuerySet);
 
 pub(super) fn counter_error_filter(code: isize) -> wgpu::ErrorFilter {
     match MTLCounterSampleBufferError(code) {

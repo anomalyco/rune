@@ -1,3 +1,4 @@
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
 use super::PopupMenuStyle;
@@ -102,12 +103,24 @@ pub enum PopupEntry {
 
 /// The items of a native pop-up or context menu. Ids must be unique across the menu and its
 /// submenus.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PopupMenu {
     pub(crate) entries: Vec<PopupEntry>,
     pub(crate) selected: Option<String>,
     pub(crate) style: Option<PopupMenuStyle>,
     pub(crate) access_key: Option<char>,
+}
+
+impl Default for PopupMenu {
+    fn default() -> Self {
+        super::register_popup_menu();
+        Self {
+            entries: Vec::new(),
+            selected: None,
+            style: None,
+            access_key: None,
+        }
+    }
 }
 
 impl PopupMenu {
@@ -217,12 +230,14 @@ impl PopupMenu {
 
     /// The menu as the web bridge and `--tree` read it. Only the top menu carries its `style`,
     /// the one the page draws every level with.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> Value {
         let mut v = self.entries_json();
         if let Some(style) = &self.style { v["style"] = style.to_json(); }
         v
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     fn entries_json(&self) -> Value {
         let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
             PopupEntry::Item(item) => {

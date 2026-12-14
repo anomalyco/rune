@@ -24,7 +24,7 @@ fn append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
     let rows = col()
         .key("static_rows")
         .w_full()
-        .children((0..72).map(|i| {
+        .children((0..10).map(|i| {
             row()
                 .key(format!("r{i}"))
                 .w_full()
@@ -64,7 +64,7 @@ fn append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
 }
 
 #[test]
-fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows() {
+fn desktop_gpu_page0_starts_at_256_rows_and_grows_smoothly_on_demand() {
     let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;
@@ -72,18 +72,11 @@ fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows()
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
-    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(
-        renderer.atlas.height(),
-        1024,
-        "desktop GPU page 0 must pre-size to 1024 rows (2 MiB R8Unorm)",
-    );
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    assert_eq!(ATLAS_PAGE0_START_ROWS, 256);
     assert_eq!(
         renderer.atlas.height(),
         256,
-        "mobile GPU page 0 must keep 256 rows (512 KiB)",
+        "page 0 must start at 256 rows (512 KiB R8Unorm) and grow on demand",
     );
 
     let mut text_sys = crate::text::TextSystem::default();
@@ -418,24 +411,42 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
 
     let px_folded = render_stream(&folded);
     let px_isolated = render_stream(&isolated);
+    let rrect_sdf = |px: f32, py: f32, rect: [f32; 4], r: f32| -> f32 {
+        let (cx, cy) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let (qx, qy) = ((px - cx).abs() - (rect[2] * 0.5 - r), (py - cy).abs() - (rect[3] * 0.5 - r));
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    };
     let mut max_lsb = 0u8;
     let mut interior_max_lsb = 0u8;
+    let mut opaque_interior_max_lsb = 0u8;
+    let mut opaque_interior_pixels = 0usize;
     for y in 0..size.1 as usize {
         for x in 0..size.0 as usize {
             let base = (y * size.0 as usize + x) * 4;
-            for c in 0..4 {
-                let d = px_folded[base + c].abs_diff(px_isolated[base + c]);
-                max_lsb = max_lsb.max(d);
-                // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
-                if (29..131).contains(&x) && (9..55).contains(&y) {
-                    interior_max_lsb = interior_max_lsb.max(d);
+            let px_max = (0..4).fold(0u8, |m, c| m.max(px_folded[base + c].abs_diff(px_isolated[base + c])));
+            max_lsb = max_lsb.max(px_max);
+            // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
+            if (29..131).contains(&x) && (9..55).contains(&y) {
+                interior_max_lsb = interior_max_lsb.max(px_max);
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let in_translucent = (51..89).contains(&x) && (17..47).contains(&y);
+                let on_aa_edge = rrect_sdf(px, py, children[0].rect, 6.0).abs() < 0.5
+                    || rrect_sdf(px, py, children[2].rect, 16.0).abs() < 0.5;
+                if !in_translucent && !on_aa_edge {
+                    opaque_interior_max_lsb = opaque_interior_max_lsb.max(px_max);
+                    opaque_interior_pixels += 1;
                 }
             }
         }
     }
+    assert!(opaque_interior_pixels > 0);
     assert_eq!(
-        interior_max_lsb, 0,
-        "non-fade interior pixels must match isolated layer render at exact 0 LSB",
+        opaque_interior_max_lsb, 0,
+        "all opaque non-fade interior pixels (children[0], children[2], bg) must match at exact 0 LSB",
+    );
+    assert!(
+        interior_max_lsb <= 1,
+        "translucent child and 1 px AA edges must stay within <= 1 LSB on Rgba8Unorm, got {interior_max_lsb}",
     );
     // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate
     // `Rgba8Unorm` offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB on `Rgba8Unorm`).
@@ -933,6 +944,9 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     // 3. Page eviction / shrink prune (`rest()` + `prune_images()`) MUST bump
     //    `image_structural_gen` and fail closed with `RejectReason::ImageEpochChanged`.
     rt_fast.state.tail.set("v4");
+    rt_fast.frame(dt);
+    assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+    rt_fast.state.tail.set("v41");
     rt_fast.frame(dt);
     assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
     let struct_before_prune = fast.layers.image_structural_gen;

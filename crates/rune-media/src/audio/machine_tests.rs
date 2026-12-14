@@ -273,3 +273,41 @@ fn frames_duration_conversions_are_exact() {
     assert_eq!(frames_to_duration(100, 0), Duration::ZERO);
     assert_eq!(duration_to_frames(Duration::from_secs(1), 0), 0);
 }
+
+#[test]
+fn pre_start_staged_frames_do_not_extrapolate_heard_before_playback_progress() {
+    let t0 = rune_core::time::now();
+    let mut phase = Phase::default();
+    run(&mut phase, Event::Play { now: t0 });
+    run(&mut phase, Event::Wrote { frames: 512, latency: 512, now: t0 });
+
+    // Even after 200 ms on the clock, zero frames have been confirmed played, so `heard_at` must
+    // stay at 0 and `latency_at` must still account for all 512 staged frames.
+    let t1 = t0 + Duration::from_millis(200);
+    assert_eq!(phase.heard_at(t1, RATE), 0);
+    assert_eq!(phase.latency_at(t1, RATE), 512);
+
+    // Pausing before playback starts rewinds all 512 staged frames instead of skipping them.
+    assert_eq!(run(&mut phase, Event::Pause { now: t1 }), vec![Effect::WakeWorker]);
+    assert_eq!(
+        run(&mut phase, Event::PauseFlushed { latency: 512 }),
+        vec![Effect::RewindTail(512)]
+    );
+    assert_eq!(phase.heard_at(t1, RATE), 0);
+
+    // Same invariant when resuming from a non-zero `segment_base` before new frames play.
+    let t2 = t1 + Duration::from_millis(10);
+    run(&mut phase, Event::Play { now: t2 });
+    run(&mut phase, Event::Wrote { frames: 2_400, latency: 1_200, now: t2 });
+    assert_eq!(phase.heard_at(t2, RATE), 1_200);
+    run(&mut phase, Event::Pause { now: t2 });
+    assert_eq!(
+        run(&mut phase, Event::PauseFlushed { latency: 1_200 }),
+        vec![Effect::RewindTail(1_200)]
+    );
+
+    let t3 = t2 + Duration::from_millis(20);
+    run(&mut phase, Event::Play { now: t3 });
+    run(&mut phase, Event::Wrote { frames: 320, latency: 320, now: t3 });
+    assert_eq!(phase.heard_at(t3 + Duration::from_millis(100), RATE), 1_200);
+}

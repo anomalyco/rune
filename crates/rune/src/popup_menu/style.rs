@@ -2,6 +2,7 @@
 //! own elements rather than the system's. Native menus (macOS, Windows) draw as the system does
 //! and ignore it.
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Map, Value};
 
 use crate::Color;
@@ -67,6 +68,7 @@ impl PopupMenuStyle {
     /// and line height when positive and finite, other lengths as non-negative finite points.
     /// The page sets the font family as its own style property, so a browser rejects a family it
     /// can't parse on its own and keeps the default.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> Value {
         let mut v = Map::new();
         let colors = [("bg", self.background), ("fg", self.text), ("muted", self.muted), ("line", self.separator), ("hover", self.highlight)];

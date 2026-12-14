@@ -87,6 +87,72 @@ impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> Drop for Worker
     }
 }
 
+/// Maximum time [`WarmSlot::take`] waits for an in-flight background prewarm build before
+/// returning `None` so startup falls back cleanly instead of wedging on a slow or hung driver.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const TAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Unwind guard for `rune-gpu-warm`: marks build `Failed` and wakes waiters if `make`/`prepare` panics.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+struct BuildGuard<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> {
+    handle: H,
+    seq: u64,
+    armed: bool,
+    _marker: std::marker::PhantomData<fn() -> (T, C)>,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> BuildGuard<H, T, C> {
+    fn new(handle: H, seq: u64) -> Self { Self { handle, seq, armed: true, _marker: std::marker::PhantomData } }
+    fn disarm(&mut self) { self.armed = false; }
+}
+
+impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> Drop for BuildGuard<H, T, C> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let slot = self.handle.slot();
+        let now = slot.clock.now();
+        let mut inner = slot.lock();
+        inner.running_hardware_only = false;
+        inner.last_build = Some((self.seq, BuildFinish::Failed));
+        let fx = step(&mut inner.state, Event::BuildFinished { ok: false, now });
+        let settle = slot.apply_effects(&mut inner, fx, &mut None);
+        drop(inner);
+        drop(settle.dropped);
+    }
+}
+
+/// Unwind guard for `warm_then` offscreen frames: exits `Running` and wakes waiters on panic.
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+struct WarmFrameGuard<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> {
+    handle: H,
+    armed: bool,
+    _marker: std::marker::PhantomData<fn() -> (T, C)>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", all(test, not(target_os = "macos")))), allow(dead_code))]
+impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> WarmFrameGuard<H, T, C> {
+    fn new(handle: H) -> Self { Self { handle, armed: true, _marker: std::marker::PhantomData } }
+    fn disarm(&mut self) { self.armed = false; }
+}
+
+impl<H: SlotHandle<T, C>, T: Send + 'static, C: Clock + 'static> Drop for WarmFrameGuard<H, T, C> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let slot = self.handle.slot();
+        let now = slot.clock.now();
+        let mut inner = slot.lock();
+        let fx = step(&mut inner.state, Event::FinishWarmFrame { ok: false, now });
+        let settle = slot.apply_effects(&mut inner, fx, &mut None);
+        drop(inner);
+        drop(settle.dropped);
+    }
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     pub(crate) const fn new(clock: C) -> Self {
@@ -319,6 +385,20 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         }
     }
 
+    /// Requirement-aware speculative prewarm entry point: preserves `hardware_only` slot metadata
+    /// and [`BuildOutcome::NoHardwareAdapter`] classification so concurrent or subsequent Linux
+    /// `warm_then_checked` callers observe the exact adapter outcome without poisoning software
+    /// fallback or waking late.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn start_warm_outcome<H: SlotHandle<T, C>>(
+        handle: H,
+        linger: Duration,
+        hardware_only: bool,
+        make: impl FnOnce() -> BuildOutcome<T> + Send + 'static,
+    ) {
+        let _ = Self::try_start_warm_outcome(handle, linger, hardware_only, None, make, None);
+    }
+
     /// Starts a warm-up build if the slot is idle, joins a compatible in-flight build, or returns
     /// `StartWarm::WaitAndRetry` without consuming `make` or `prepare` when a discarded build or a
     /// stricter `hardware_only` build is draining while this caller permits software GPUs.
@@ -379,8 +459,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         let thread_handle = handle.clone();
         let spawned = std::thread::Builder::new().name("rune-gpu-warm".into()).spawn(move || {
             let _guard = WorkerGuard::new(thread_handle.clone());
+            let mut build_guard = BuildGuard::new(thread_handle.clone(), my_seq);
             let slot = thread_handle.slot();
             if slot.is_stopped() {
+                build_guard.disarm();
                 return;
             }
             let (mut made, finish_kind) = match make() {
@@ -399,6 +481,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             }
             let now = slot.clock.now();
             let mut inner = slot.lock();
+            build_guard.disarm();
             let was_discarded = matches!(inner.state, State::Running { discarded: true, .. });
             inner.running_hardware_only = false;
             let recorded = if made.is_some() && !was_discarded {
@@ -535,9 +618,11 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             drop(settle.dropped);
 
             if let Some(item) = settle.taken {
+                let mut frame_guard = WarmFrameGuard::new(worker_handle.clone());
                 let mut updated = if slot.is_stopped() { None } else { frame(item) };
                 let now = slot.clock.now();
                 let mut inner = slot.lock();
+                frame_guard.disarm();
                 let fx = step(&mut inner.state, Event::FinishWarmFrame { ok: updated.is_some(), now });
                 let settle = slot.apply_effects(&mut inner, fx, &mut updated);
                 drop(inner);
@@ -597,12 +682,25 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         }
     }
 
-    /// Takes the warmed/parked payload, waiting while a build or warm-frame is in flight.
+    /// Takes the warmed/parked payload, waiting up to [`TAKE_TIMEOUT`] while a build or
+    /// warm-frame is in flight before falling back to `None` so startup can never deadlock.
     /// Returns `None` immediately when idle, cancelled, or shut down.
     pub(crate) fn take(&self) -> Option<T> {
+        let deadline = self.clock.now() + TAKE_TIMEOUT;
         let mut inner = self.lock();
         while matches!(inner.state, State::Running { .. }) {
-            inner = self.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+            let now = self.clock.now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, timeout) = self
+                .changed
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+            if timeout.timed_out() && matches!(inner.state, State::Running { .. }) {
+                return None;
+            }
         }
         let fx = step(&mut inner.state, Event::Take);
         let settle = self.apply_effects(&mut inner, fx, &mut None);

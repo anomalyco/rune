@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::SystemServices::LANG_KOREAN;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW, HKL,
     MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, VIRTUAL_KEY, VK_ABNT_C2, VK_ADD, VK_CAPITAL, VK_CLEAR,
     VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
     VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK,
@@ -19,14 +19,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_NUMPAD8, VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
-use windows_sys::Win32::UI::TextServices::HKL;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, MSG, PM_NOREMOVE, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
     WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use smol_str::SmolStr;
-use tracing::{trace, warn};
+use crate::tracing::{trace, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::event::{ElementState, KeyEvent};
@@ -408,7 +407,7 @@ impl KeyEventBuilder {
                 key_state,
                 caps_lock_on,
                 num_lock_on,
-                locale_id as HKL,
+                locale_id as usize as HKL,
                 &mut layouts,
             );
             if let Some(event) = event {
@@ -430,7 +429,7 @@ impl KeyEventBuilder {
                     key_state,
                     caps_lock_on,
                     num_lock_on,
-                    locale_id as HKL,
+                    locale_id as usize as HKL,
                     layouts,
                 );
                 if let Some(event) = event {
@@ -448,7 +447,7 @@ impl KeyEventBuilder {
                         key_state,
                         caps_lock_on,
                         num_lock_on,
-                        locale_id as HKL,
+                        locale_id as usize as HKL,
                         layouts,
                     );
                     if let Some(event) = event {
@@ -491,7 +490,7 @@ impl KeyEventBuilder {
         let physical_key = scancode_to_physicalkey(scancode as u32);
         let mods =
             if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
-        let layout = layouts.layouts.get(&(locale_id as u64)).unwrap();
+        let layout = layouts.layouts.get(&(locale_id as usize as u64)).unwrap();
         let logical_key = layout.get_key(mods, num_lock_on, vk, &physical_key);
         let key_without_modifiers =
             layout.get_key(WindowsModifiers::empty(), false, vk, &physical_key);
@@ -568,7 +567,9 @@ impl PartialKeyEventInfo {
         let scancode = if lparam_struct.scancode == 0 {
             // In some cases (often with media keys) the device reports a scancode of 0 but a
             // valid virtual key. In these cases we obtain the scancode from the virtual key.
-            unsafe { MapVirtualKeyExW(vkey as u32, MAPVK_VK_TO_VSC_EX, layout.hkl as HKL) as u16 }
+            unsafe {
+                MapVirtualKeyExW(vkey as u32, MAPVK_VK_TO_VSC_EX, layout.hkl as usize as HKL) as u16
+            }
         } else {
             new_ex_scancode(lparam_struct.scancode, lparam_struct.extended)
         };
@@ -580,7 +581,7 @@ impl PartialKeyEventInfo {
         } else {
             scancode_to_physicalkey(scancode as u32)
         };
-        let location = get_location(scancode, layout.hkl as HKL);
+        let location = get_location(scancode, layout.hkl as usize as HKL);
 
         let kbd_state = get_kbd_state();
         let mods = WindowsModifiers::active_modifiers(&kbd_state);
@@ -1133,6 +1134,7 @@ mod rune_posted_key_handler_tests {
     //! posts `TranslateMessage`'s copy itself, where the driver log shows it: after the key-up,
     //! with the key-down's `lParam`.
     use std::mem::MaybeUninit;
+    use std::ptr;
 
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET;
@@ -1158,16 +1160,16 @@ mod rune_posted_key_handler_tests {
         let mut msg = MaybeUninit::<MSG>::zeroed();
         // SAFETY: plain Win32 calls on this thread's own queue; `msg` is written before it is read.
         unsafe {
-            PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, PM_NOREMOVE);
+            PeekMessageW(msg.as_mut_ptr(), ptr::null_mut(), 0, 0, PM_NOREMOVE);
             let thread = GetCurrentThreadId();
             for &(kind, wparam, lparam) in messages {
                 assert_ne!(PostThreadMessageW(thread, kind, wparam, lparam), 0, "post {kind:#x}");
             }
             let mut typed = String::new();
-            while PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, PM_REMOVE) != 0 {
+            while PeekMessageW(msg.as_mut_ptr(), ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let m = msg.assume_init_ref();
                 let mut result = ProcResult::DefWindowProc(m.wParam);
-                for ev in builder.process_message(0, m.message, m.wParam, m.lParam, false, &mut result) {
+                for ev in builder.process_message(ptr::null_mut(), m.message, m.wParam, m.lParam, false, &mut result) {
                     if ev.event.state == ElementState::Pressed {
                         typed.push_str(ev.event.text.as_deref().unwrap_or(""));
                     }
@@ -1291,7 +1293,7 @@ mod rune_posted_key_handler_tests {
 
         let b = KeyEventBuilder::default();
         let mut res = ProcResult::DefWindowProc(VK_F4 as usize);
-        let press = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | 1, false, &mut res);
+        let press = b.process_message(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | 1, false, &mut res);
         assert_eq!(press.len(), 1);
         assert_eq!(press[0].event.state, ElementState::Pressed);
         assert_eq!(press[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
@@ -1300,12 +1302,12 @@ mod rune_posted_key_handler_tests {
         assert!(!press[0].is_synthetic);
         assert!(matches!(res, ProcResult::Value(0)));
 
-        let repeat = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | 1, false, &mut res);
+        let repeat = b.process_message(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | 1, false, &mut res);
         assert_eq!(repeat.len(), 1);
         assert_eq!(repeat[0].event.state, ElementState::Pressed);
         assert!(repeat[0].event.repeat);
 
-        let release = b.process_message(0, WM_SYSKEYUP, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, false, &mut res);
+        let release = b.process_message(ptr::null_mut(), WM_SYSKEYUP, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, false, &mut res);
         assert_eq!(release.len(), 1);
         assert_eq!(release[0].event.state, ElementState::Released);
         assert_eq!(release[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
@@ -1580,7 +1582,7 @@ pub(crate) fn physicalkey_to_scancode(physical_key: PhysicalKey) -> Option<u32> 
 
     let hkl = unsafe { GetKeyboardLayout(0) };
 
-    let primary_lang_id = primarylangid(loword(hkl as u32));
+    let primary_lang_id = primarylangid(loword(hkl as usize as u32));
     let is_korean = primary_lang_id as u32 == LANG_KOREAN;
 
     let code = match physical_key {

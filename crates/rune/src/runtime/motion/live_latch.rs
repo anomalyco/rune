@@ -356,9 +356,14 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
+        self.latch_live_with_lead(pending, 0.0)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn latch_live_with_lead(&mut self, pending: bool, delay_lead: f64) -> bool {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0))
     }
 }
 

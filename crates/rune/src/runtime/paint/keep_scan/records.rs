@@ -4,6 +4,8 @@ use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift}
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
+use crate::render::{KIND_LAYER, KIND_LAYER_END};
+#[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
@@ -121,9 +123,11 @@ impl RuntimeCore {
         }
         if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
+            k.recs[i].set_layout_vis(false);
             let mut cur = self.tree.nodes[i].parent();
             while let Some(p) = cur {
                 k.shift[p].flags &= !shift::SHIFT_VIS;
+                k.recs[p].set_layout_vis(false);
                 cur = self.tree.nodes[p].parent();
             }
         }
@@ -164,6 +168,10 @@ impl RuntimeCore {
         let o = self.paint.keep.verify[r] as usize;
         if let Some(plan) = self.paint.keep.verify_shift[r] {
             shift::check_shifted(self, r, o, plan);
+            return;
+        }
+        if let Some(plan) = self.paint.keep.verify_layout_shift.get(r).copied().flatten() {
+            super::layout_shift::check_layout_shifted(self, r, o, plan);
             return;
         }
         let k = &self.paint.keep;
@@ -210,6 +218,81 @@ impl RuntimeCore {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(shifted, path, differ);
         }
+    }
+
+    /// Debug builds: compares freshly painted instances byte-for-byte against a horizontally
+    /// layout-shifted subtree slice from `was`.
+    pub(in crate::runtime::paint::keep) fn instances_match_layout_shift(
+        &self,
+        o: usize,
+        len: usize,
+        now: PaintRec,
+        was: PaintRec,
+        sp: &shift::ShiftPlan,
+    ) -> bool {
+        let prev_inst = prev_paint_slices(&self.paint, was).instances;
+        let resampled = self.resampled_was_instances_for_shift(o, len, was.inst[0], prev_inst);
+        let kept = resampled.as_deref().unwrap_or(prev_inst);
+        let painted = &self.instances[now.inst[0] as usize..now.inst[1] as usize];
+        if painted.len() != kept.len() { return false; }
+        let has_inner = (sp.flags & shift::INNER_CLIP) != 0;
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        let mut depth = 0u32;
+        let ok = painted.iter().zip(kept).all(|(p, q)| {
+            let (mut exp, kind) = (*q, q.params[1]);
+            if kind == KIND_LAYER_END {
+                depth = depth.saturating_sub(1);
+            } else {
+                if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
+                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
+                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }
+                if kind == KIND_LAYER { depth += 1; }
+            }
+            bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
+        });
+        ok && depth == 0
+    }
+
+    /// Debug builds: strictly bit-exact (`to_bits()`) hit/wheel/overlay/help/drop rect verification
+    /// for horizontal layout-shifted reuse (no `near_rect` masking).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint::keep) fn check_layout_shifted_hits(
+        &self,
+        r: usize,
+        now: PaintRec,
+        was: PaintRec,
+        ddx: f32,
+        outer_clip: [f32; 4],
+        s: f32,
+        pow2: bool,
+        differ: &mut Vec<&'static str>,
+    ) {
+        let k = &self.paint.keep;
+        let prev = prev_paint_slices(&self.paint, was);
+        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
+        let eq_node = |id: NodeId, a: [f32; 4], b: [f32; 4], for_hit: bool| {
+            let [x0, x1] = if pow2 {
+                [b[0] + ddx, b[2] + ddx]
+            } else {
+                match super::layout_shift::node_hit_x_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
+                    Some(bx) => bx,
+                    None => return false,
+                }
+            };
+            a.map(f32::to_bits) == [x0, b[1], x1, b[3]].map(f32::to_bits)
+        };
+        let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
+        let (ah, bh) = (&self.hit.hits[range(now_hits)], prev.hits);
+        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_node(i1, r1, r2, true)) { differ.push("hits"); }
+        let (aw, bw) = (&self.hit.wheel_hits[range(now.wheel(&k.rec_extras))], prev.wheel);
+        if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_node(i1, r1, r2, false)) { differ.push("wheel hits"); }
+        let (ao, bo) = (&self.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev.overlay);
+        if ao.len() != bo.len() || ao.iter().zip(bo).any(|(&r1, &r2)| r1.map(f32::to_bits) != [r2[0] + ddx, r2[1], r2[2] + ddx, r2[3]].map(f32::to_bits)) { differ.push("overlay hits"); }
+        let (ahp, bhp) = (&self.hit.help_hits[range(now.help(&k.rec_extras))], prev.help);
+        if ahp.len() != bhp.len() || ahp.iter().zip(bhp).any(|(&(i1, r1, s1, l1), &(i2, r2, s2, l2))| i1 != i2 || !eq_node(i1, r1, r2, false) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize || l1 != l2) { differ.push("help hits"); }
+        let (ad, bd) = (&self.hit.drop_hits[range(now.drop_hits(&k.rec_extras))], prev.drop);
+        if ad.len() != bd.len() || ad.iter().zip(bd).any(|(&(i1, r1, s1), &(i2, r2, s2))| i1 != i2 || !eq_node(i1, r1, r2, false) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize) { differ.push("drop hits"); }
     }
 
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.

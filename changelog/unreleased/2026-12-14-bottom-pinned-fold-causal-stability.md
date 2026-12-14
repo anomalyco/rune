@@ -1,0 +1,1 @@
+- Fixed bottom-pinned fold animations causing unchanged rows above the fold to jump on the first and last frames by tracking per-stack causal pinned-growth prefix shifts, keeping viewport `SnapPhase` unpolluted by animated `GrowTrack` deltas, and target-locking rigid scroll glides with monotone release spans.

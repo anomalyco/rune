@@ -28,10 +28,15 @@ mod spelling_tests;
 mod tests;
 mod uncopied;
 
+pub(crate) use line_cache::grid_sub_print;
 pub(in crate::a11y) use line_cache::{LineCache, text_sub_print};
 pub(in crate::a11y) use long_field::build_lines_box;
 pub(crate) use long_field::{lines_box_print, uses_long_field};
 pub(super) use runs::{Line, byte_at, lines};
+pub(crate) use spelling::{
+    field_display_misspelled, field_display_misspelled_in_bands, split_lines_for_spelling,
+    split_lines_for_spelling_with,
+};
 
 /// Local laid-out lines returned by [`node_lines_local`]: either an owned `Vec<Line>` or a
 /// zero-copy `Arc<[Line]>` hit from `A11yTree::line_cache`.
@@ -118,7 +123,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     let n = &nodes[i];
     if n.is_secure() || n.role() == "list-marker" { return; }
     if let Some(g) = n.vis.grid.as_deref() {
-        return grid_rows(view, i, g, w, out);
+        return crate::runtime::hooks::a11y_grid_rows(view, i, g, w, out);
     }
     let Some(spec) = n.text_spec() else { return };
     let me = out.len() - 1;
@@ -329,7 +334,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
 /// A terminal grid's rows as its text lines, top to bottom: each row's text (its pinned
 /// cells in their columns) with every character's place on the cell grid, so a reader moves
 /// through the screen by character, word and line.
-fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
+pub(crate) fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
     let n = &view.nodes()[i];
     let me = out.len() - 1;
     let r = view.drawn()[i];
@@ -602,9 +607,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         if !covers || lines.is_empty() || lines.len() > LINK_BASE as usize - 2 {
             return None;
         }
-        let misspelled = spelling::field_display_misspelled(view, i, &content);
+        let misspelled = crate::runtime::hooks::a11y_field_display_misspelled(view, i, &content);
         if !misspelled.is_empty() {
-            lines = spelling::split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
+            lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
         return Some((content, lines));
     }
@@ -630,9 +635,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
     if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
         uncopied::strip_lines(&content, spec, &mut lines);
     } else if n.input.is_some() && !n.is_secure() {
-        let misspelled = spelling::field_display_misspelled(view, i, &content);
+        let misspelled = crate::runtime::hooks::a11y_field_display_misspelled(view, i, &content);
         if !misspelled.is_empty() {
-            lines = spelling::split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
+            lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
     }
     lines = runs::chunk_lines(&content, lines);

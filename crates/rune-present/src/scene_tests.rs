@@ -858,3 +858,43 @@ fn property_only_patch_coalescing_preserves_structural_and_generation_barriers()
     });
     assert!(p1.try_coalesce_property_only(p3_surf).is_err());
 }
+
+#[test]
+fn settled_scroll_offset_half_pixel_tie_matches_pixel_snap_round() {
+    let policy = SnapPolicy::WholeDevicePixelWhenSettled;
+    let s1 = policy.snap_scroll_offset(Vec2::new(0.0, 220.5), 1.0, false);
+    assert_eq!(s1.x.to_bits(), 0.0f32.to_bits());
+    assert_eq!(s1.y, 220.0);
+    let s2 = policy.snap_scroll_offset(Vec2::new(0.0, 110.25), 2.0, false);
+    assert_eq!(s2.x.to_bits(), 0.0f32.to_bits());
+    assert_eq!(s2.y, 110.0);
+
+    let vp = PresentRect::new(0.0, 0.0, 300.0, 300.0);
+    let pop = PopulatedRange::vertical(0.0, 1_000.0);
+    for (dpi, initial_y, expected_snapped_y) in [(1.0f32, 220.5f32, 220.0f32), (2.0, 110.25, 110.0)] {
+        let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, dpi);
+        let layer = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+            .with_scroll(ScrollConfig::vertical(pop, initial_y));
+        let frame = presenter
+            .apply_snapshot(
+                SceneSnapshot::new(
+                    SceneGeneration(1),
+                    SurfaceGeneration(1),
+                    DeviceGeneration(1),
+                    1,
+                    vp,
+                    dpi,
+                    vec![layer],
+                ),
+                0.0,
+            )
+            .unwrap();
+        let sample = &frame.layers[0];
+        assert_eq!(sample.snapped_scroll_offset.y, expected_snapped_y);
+        assert_eq!(
+            compute_pose_projection_from_base(sample, Vec2::ZERO, dpi),
+            [0.0, 220.0, 0.0, 0.0],
+            "settled half-pixel scroll at dpi={dpi} must yield dy_px == -220.0",
+        );
+    }
+}

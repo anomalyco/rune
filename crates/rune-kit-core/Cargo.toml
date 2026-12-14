@@ -8,6 +8,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 [dependencies]
 procwatch = { workspace = true }
 rune = { workspace = true }
+rune-core = { workspace = true, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
@@ -15,9 +16,7 @@ rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 # Search's accent folding (`search`): NFD, the data Parley already links.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-unicode-segmentation = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-miniz_oxide = { workspace = true, optional = true }
 skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
@@ -55,13 +54,13 @@ web-sys = { workspace = true, optional = true, features = [
 
 [features]
 default = ["syntax"]
-# Individual authoring and studio components (off by default here; bundled by `studio` and always
-# enabled by the `rune-kit` compatibility facade).
+# Individual authoring and studio components (off by default here; bundled by `studio` and enabled
+# by default on the `rune-kit` compatibility facade, opt-out via `default-features = false`).
 ansi-log = []
 chart = []
 code-editor = []
 media-viewer = ["timeline", "zoom-pan"]
-node-graph = ["zoom-pan"]
+node-graph = ["zoom-pan", "rune-headless/node-graph"]
 number-pad = []
 sortable = []
 swipe-row = []
@@ -98,7 +97,7 @@ mermaid = ["markdown", "dep:rune-mermaid"]
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = [
     "markdown",
-    "dep:miniz_oxide",
+    "dep:rune-core",
     "dep:skrifa",
     "dep:tiny-skia",
     "dep:wasmi",

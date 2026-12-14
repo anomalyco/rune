@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
+use super::{AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, OverlayApp, TypedOverlayApp};
 use crate::OverlaySpec;
 use crate::el::Tx;
 use crate::overlay::{
@@ -91,6 +91,7 @@ pub(crate) type OverlayBuilder =
 pub(crate) fn make_pending_overlay<T: 'static>(
     build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
 ) -> (OverlayBuilder, OverlayHandle<T>) {
+    crate::runtime::hooks::register_overlay();
     let (shared, handle) = OverlayHandle::<T>::pending();
     let builder: OverlayBuilder = Box::new(move |defaults| {
         if shared.core.is_closed() {
@@ -300,6 +301,7 @@ pub(super) fn build_parts<T: 'static>(
 
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
+    let after_committed_slot = AfterCommittedSlot::new(shared.clone());
     let typed = TypedOverlayApp {
         rt,
         compositor,
@@ -309,6 +311,7 @@ pub(super) fn build_parts<T: 'static>(
         shared,
         after_hidden_slot,
         after_presented_slot,
+        after_committed_slot,
         scenes,
     };
     (core, typed, inherited)
@@ -321,6 +324,7 @@ impl OverlayHost {
         app: &AppSpec<S>,
         app_defaults: AppOverlayDefaults,
     ) -> (Self, OverlayHandle<T>) {
+        crate::runtime::hooks::register_overlay();
         let defaults = OverlayDefaults::bare_from_spec(app, app_defaults);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let host = Self::from_shared(spec, state, &defaults, shared);
@@ -333,6 +337,7 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
+        crate::runtime::hooks::register_overlay();
         let (core, typed, inherited) = build_parts(spec, state, defaults, shared);
         OverlayHost {
             core,

@@ -129,3 +129,140 @@ fn ready_async_fallbacks_block_resting_settle_and_notify_replaced_waker() {
     let idle_after = crate::window::Presented::settle_core(&mut presented, rt.core(), &config, false, None, true, false);
     assert!(idle_after, "window settles cleanly once async fallbacks have been applied");
 }
+
+#[test]
+fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
+    use std::rc::Rc;
+
+    use crate::text::{FontConfig, TextLayout, TextSystem, system_fonts_enabled};
+    use crate::{Cx, El, TextEdit, TextStyle, text_input};
+
+    if !system_fonts_enabled() {
+        return;
+    }
+
+    struct State {
+        label: String,
+        edit: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(320.0, 420.0)
+            .gap(8.0)
+            .child(text(&s.label).key("label").font(TextStyle::new(14.0, 400.0)))
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("editor")
+                    .w(240.0),
+            )
+    }
+
+    fn editor_layout(rt: &Runtime<State>) -> Rc<crate::text::ParagraphLayout> {
+        let node = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("editor"))
+            .expect("editor node");
+        match node.text_layout() {
+            Some(TextLayout::Paragraphs(p)) => p.clone(),
+            _ => panic!("expected TextLayout::Paragraphs on multiline text_input"),
+        }
+    }
+
+    // 600 wrapping ASCII lines settle completely on Frame 0 with 0 waiting lines.
+    let doc: String = (0..600)
+        .map(|i| {
+            format!(
+                "Line {i:03}: unaffected wrapping prose inside a separate multiline editor note"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ts = TextSystem::with_config(
+        FontConfig::new()
+            .families("Inter", "ui-monospace")
+            .system_fonts(true),
+    );
+    // Include PUA U+E000 in the initial label: `needs_no_font` skips any OS lookup on Frame 0
+    // while shaping a `.notdef` glyph so `has_unresolved_fallback` is deterministically armed
+    // even on hosts where a prewarmed synchronous CJK fallback hit fires immediately on Frame 1.
+    let mut rt = Runtime::with_text(
+        State { label: "A\u{E000}".to_owned(), edit: TextEdit::new(&doc) },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    let (tx, rx) = mpsc::channel();
+    rt.set_live_waker(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    rt.core_mut().enable_async_system_fallbacks();
+
+    rt.frame(0.0);
+    let pl0 = editor_layout(&rt);
+    assert_eq!(pl0.paragraphs.len(), 600);
+    assert!(!pl0.waiting(), "600-line wrapping editor must start settled with 0 waiting lines");
+    let ptrs0: Vec<usize> = pl0
+        .paragraphs
+        .iter()
+        .map(|p| Rc::as_ptr(&p.layout).addr())
+        .collect();
+    let epoch0 = rt.text.text_epoch();
+    let shaped_before_label = rt.text.shaped;
+    drop(pl0);
+
+    // Update only the separate label to "に" to trigger CJK fallback arrival.
+    rt.update(|s, _| s.label = "に".to_owned());
+    rt.frame(1.0 / 60.0);
+
+    if rt.text.text_epoch() == epoch0 {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("async CJK fallback worker must wake the runtime");
+        assert!(
+            rt.text.async_fallbacks_ready(),
+            "arrived CJK fallback must be ready in the inbox before Frame 2"
+        );
+        let shaped_before_arrival = rt.text.shaped;
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.text.async_fallbacks_ready());
+        assert!(
+            rt.text.text_epoch() > epoch0,
+            "CJK fallback arrival must advance text_epoch"
+        );
+        let arrival_shapes = rt.text.shaped - shaped_before_arrival;
+        assert_eq!(
+            arrival_shapes, 1,
+            "fallback arrival frame must shape only the 1 label and 0 editor paragraphs"
+        );
+    } else {
+        // Prewarmed synchronous cache hit armed by Frame 0's unresolved glyph: run a follow-up
+        // frame so any `text_epoch_behind` relayout completes and verify only the label shaped.
+        rt.frame(2.0 / 60.0);
+        assert!(
+            rt.text.shaped - shaped_before_label <= 2,
+            "sync fallback arrival must not rebuild the 600-line editor; shaped {}",
+            rt.text.shaped - shaped_before_label
+        );
+    }
+    assert!(
+        rt.text.text_epoch() > epoch0,
+        "fallback arrival must have advanced text_epoch (no vacuous pass)"
+    );
+
+    let pl1 = editor_layout(&rt);
+    assert_eq!(pl1.paragraphs.len(), 600);
+    assert!(!pl1.waiting(), "editor must remain settled with 0 waiting lines after arrival");
+    let ptrs1: Vec<usize> = pl1
+        .paragraphs
+        .iter()
+        .map(|p| Rc::as_ptr(&p.layout).addr())
+        .collect();
+    assert_eq!(
+        ptrs1, ptrs0,
+        "every paragraph in the unchanged multiline editor must keep identical Rc<Layout> pointer"
+    );
+}

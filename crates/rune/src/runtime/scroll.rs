@@ -23,6 +23,8 @@ pub(super) mod wheel;
 pub(super) mod x;
 
 #[cfg(test)]
+mod end_padding_tests;
+#[cfg(test)]
 mod overscroll_tests;
 #[cfg(test)]
 mod touch_coast_tests;

@@ -50,7 +50,7 @@ fn el_node_and_tx_sizes_remain_within_budgets() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay 136 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -684,7 +684,7 @@ fn tracked_cx_invalidation_rebuilds_only_views_that_query_keymap_state() {
     let after_mount = builds.get();
 
     click(&mut rt, "editor");
-    assert_eq!(builds.get(), after_mount + 1, "focus move commits once without extra keymap invalidation");
+    assert_eq!(builds.get(), after_mount, "in-place focus move does not rebuild non-querying view");
     let after_focus = builds.get();
     rt.key(ctrl('k'));
     rt.frame(0.0);

@@ -292,7 +292,7 @@ pub(crate) struct AndroidWheel {
     pub dx: f32,
     /// Vertical content delta in logical dp (positive moves content down, matching `WheelEvent::dy`).
     pub dy: f32,
-    /// Raw horizontal axis units in Rune sign convention (`-AXIS_HSCROLL`).
+    /// Raw horizontal axis units in Rune sign convention (`-AXIS_HSCROLL`), preserved in `WheelEvent::ticks_x`.
     pub raw_h_ticks: f32,
     /// Raw vertical axis units in Rune sign convention (`+AXIS_VSCROLL`), preserved in `WheelEvent::ticks`.
     pub raw_v_ticks: f32,
@@ -447,6 +447,7 @@ pub(crate) fn apply_android_wheel(
             .precise(false)
             .notch(wheel.notch)
             .ticks(Some(wheel.raw_v_ticks))
+            .ticks_x(Some(wheel.raw_h_ticks))
             .unrouted_dy(unrouted_dy.map(|d| d / zoom)),
     );
 }

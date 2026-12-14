@@ -74,6 +74,10 @@ pub(super) fn append_offscreen_piece(
     let a = if &ord == first_ord { first_byte.min(len) } else { 0 };
     let b = if &ord == last_ord { last_byte.min(len) } else { len };
     if a >= b {
+        if len == 0 {
+            out.push_empty(&t.spec, !*first_in_row && t.tab_before);
+            *first_in_row = false;
+        }
         return false;
     }
     let piece = offscreen_piece(t, a..b, base_path);
@@ -152,7 +156,7 @@ impl RuntimeCore {
                 let res = collect_virtual_row_selection_with_state(
                     &row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
                 );
-                crate::runtime::selectable::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                crate::runtime::hooks::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                 res
             }
             Some(Source::Stored) => {
@@ -160,7 +164,7 @@ impl RuntimeCore {
                     let res = collect_virtual_row_selection_with_state(
                         row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
                     );
-                    crate::runtime::selectable::freeze::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                    crate::runtime::hooks::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                     res
                 } else {
                     (0, false)
@@ -188,8 +192,13 @@ impl RuntimeCore {
                 None => build(),
             }
         }
+        let mut pinned = false;
         if let Some(v) = self.commit.virtuals.get_mut(list_path) {
             v.selection.pins.sync(PinsEvent::Pin { key: row_key, texts, providers });
+            pinned = true;
+        }
+        if pinned {
+            self.commit.sync_virtuals_gauge();
         }
     }
 
@@ -246,7 +255,12 @@ impl RuntimeCore {
                     let len = t.spec.content_str().len();
                     let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
                     let b = if end_ref == last_end { last_byte.min(len) } else { len };
-                    if a >= b { continue; }
+                    if a >= b {
+                        if len == 0 {
+                            out.push_empty(&t.spec, t.tab_before);
+                        }
+                        continue;
+                    }
                     let piece = offscreen_piece(t, a..b, base_path);
                     let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
                     texts.push(piece);
@@ -304,6 +318,11 @@ impl RuntimeCore {
         let a = if end_ref == ctx.first_end { ctx.first_byte.min(len) } else { 0 };
         let b = if end_ref == ctx.last_end { ctx.last_byte.min(len) } else { len };
         if a >= b {
+            if len == 0 && let Some(spec) = self.tree.nodes[j].text() {
+                let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
+                ctx.out.push_empty(spec, beside);
+                ctx.prev_mounted = Some(j);
+            }
             return false;
         }
         let piece = self.selected_piece(j, a..b, ctx.base);

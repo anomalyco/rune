@@ -31,12 +31,14 @@ const ALL_MODES: [WebDrawMode; 13] = [
     WebDrawMode::Moving,
 ];
 
-const ALL_EVENTS: [WebDrawEvent; 20] = [
+const ALL_EVENTS: [WebDrawEvent; 22] = [
     WebDrawEvent::WebGlLostPause,
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: true },
     WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false },
     WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: true },
     WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false },
+    WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true },
+    WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false },
     WebDrawEvent::TerminalLatch,
     WebDrawEvent::PendingGpuFailed { restoring: false },
     WebDrawEvent::PendingGpuFailed { restoring: true },
@@ -158,8 +160,9 @@ impl DevDraw {
                 }
                 _ => Vec::new(),
             },
-            // handover.rs failed_shader
-            WebDrawEvent::ShaderFailedFallback { has_cpu_canvas } => match *self {
+            // handover/loss.rs failed_shader & handle_swapchain_error
+            WebDrawEvent::ShaderFailedFallback { has_cpu_canvas }
+            | WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas } => match *self {
                 Self::HandingOver => {
                     *self = Self::Cpu { failed: true };
                     vec![DevEffect::EnterCpuFailed { clear_last_presented: true }]
@@ -574,6 +577,22 @@ fn every_cpu_fallback_and_startup_path_records_its_own_named_reason() {
         assert_eq!(m, WebDrawMode::Cpu(CpuReason::ShaderFailed));
     }
 
+    // Post-configure WebGPU swapchain failure enters InitFailed from both Gpu and HandingOver.
+    for start in [WebDrawMode::Gpu, WebDrawMode::HandingOver] {
+        let mut m = start;
+        assert_eq!(
+            m.step(WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true }).into_iter().collect::<Vec<_>>(),
+            [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: true }],
+        );
+        assert_eq!(m, WebDrawMode::Cpu(CpuReason::InitFailed));
+    }
+    let mut mode = WebDrawMode::HandingOver;
+    assert_eq!(
+        mode.step(WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false }).into_iter().collect::<Vec<_>>(),
+        [WebDrawEffect::EnterCpu { reason: CpuReason::InitFailed, clear_last_presented: true }],
+    );
+    assert_eq!(mode, WebDrawMode::Cpu(CpuReason::InitFailed));
+
     // Hand-over timeout enters HandoverTimedOut (and ignores non-HandingOver states).
     let mut mode = WebDrawMode::HandingOver;
     assert_eq!(
@@ -630,6 +649,7 @@ fn pause_terminal_and_missing_cpu_canvas_preserve_invariants() {
     for event in [
         WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false },
         WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false },
+        WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false },
         WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false },
         WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas: false },
     ] {

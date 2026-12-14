@@ -123,6 +123,7 @@ impl HubCore {
     }
 
     pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let shortcut = shortcut.clone();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find(&shortcut).ok_or(ShortcutError::UnknownId)?;
@@ -135,6 +136,7 @@ impl HubCore {
 
     #[cfg(test)]
     pub(crate) fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find_double_press(modifier).ok_or(ShortcutError::UnknownId)?;
             Ok((id, engine.sink.clone()))
@@ -146,10 +148,12 @@ impl HubCore {
 
 impl<S: 'static> Hub<S> {
     pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+        super::register_shortcuts();
         self.pending.lock().unwrap().push((trigger, details, handler));
     }
 
     pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
+        super::register_shortcuts();
         let (id, stamp) = self.core.prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
         if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {

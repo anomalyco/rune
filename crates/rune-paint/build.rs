@@ -1,15 +1,18 @@
 //! Extracts canonical shader constants and ABI parameters from Rune's WGSL sources into
 //! `$OUT_DIR/shader_consts.rs`.
 //!
-//! Inside the workspace the canonical WGSL files live in `../rune-render/src/shaders/*.wgsl`. When
-//! packaged for publication (`scripts/publish-crates.sh`), those six files are staged under
-//! `shaders/*.wgsl` so the unpacked crate builds without reaching outside its manifest root.
-//! Each file's `\r\n` is read as `\n` so Windows CRLF checkouts match LF checkouts.
+//! `rune-paint` owns crate-local copies of the six WGSL files under `shaders/*.wgsl` so vendored
+//! (including versioned vendor folders such as Flatpak builds) and packaged builds never reach
+//! outside the crate root. Inside the Rune workspace, `build/sources.rs` also verifies byte parity
+//! against `crates/rune-render/src/shaders/*.wgsl`. Each file's `\r\n` is read as `\n` so Windows
+//! CRLF checkouts match LF checkouts.
 
 use std::path::Path;
 
 #[path = "build/consts.rs"]
 mod consts;
+#[path = "build/sources.rs"]
+mod sources;
 
 use consts::{WgslSources, parse_shader_consts};
 
@@ -18,34 +21,24 @@ const FS_ENTRY: &str = "@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {";
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/consts.rs");
-    // Prefer crate-local staged shaders (published .crate archive); otherwise read the workspace's
-    // single source of truth in crates/rune-render/src/shaders/.
-    let shader_dir = if Path::new("shaders/clip.wgsl").is_file() {
-        "shaders"
-    } else {
-        "../rune-render/src/shaders"
-    };
-    let read = |name: &str| {
-        let path = format!("{shader_dir}/{name}");
+    println!("cargo::rerun-if-changed=build/sources.rs");
+
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let loaded = sources::load_shaders(Path::new(&manifest_dir))
+        .unwrap_or_else(|e| panic!("{e}"));
+    for path in &loaded.rerun_paths {
         println!("cargo::rerun-if-changed={path}");
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        text.replace("\r\n", "\n")
-    };
-    let clip_wgsl = read("clip.wgsl");
-    let shader_wgsl = read("shader.wgsl");
-    let outline_wgsl = read("outline.wgsl");
-    let layer_blur_wgsl = read("layer_blur.wgsl");
-    let backdrop_blur_wgsl = read("backdrop_blur.wgsl");
-    let backdrop_composite_wgsl = read("backdrop_composite.wgsl");
+    }
 
     let generated = parse_shader_consts(&WgslSources {
-        dir: shader_dir,
-        clip: &clip_wgsl,
-        shader: &shader_wgsl,
-        outline: &outline_wgsl,
-        layer_blur: &layer_blur_wgsl,
-        backdrop_blur: &backdrop_blur_wgsl,
-        backdrop_composite: &backdrop_composite_wgsl,
+        dir: "shaders",
+        clip: &loaded.clip,
+        shader: &loaded.shader,
+        outline: &loaded.outline,
+        layer_blur: &loaded.layer_blur,
+        backdrop_blur: &loaded.backdrop_blur,
+        backdrop_composite: &loaded.backdrop_composite,
     });
 
     let out = Path::new(&std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).to_owned();

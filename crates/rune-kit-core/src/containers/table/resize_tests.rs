@@ -82,7 +82,9 @@ fn drag_handle<S: 'static>(rt: &mut Runtime<S>, label: &str, dx: f32) {
     }
     rt.pointer_up(x + dx, y);
     rt.frame(0.0);
-    rt.frame(0.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
 }
 
 fn double_click_handle<S: 'static>(rt: &mut Runtime<S>, label: &str) {
@@ -279,7 +281,10 @@ fn double_click_resets_both_adjacent_columns_and_preserves_other_custom_widths()
     let status0 = header(&rt, "status").rect[2];
 
     // Customize a non-adjacent column pair first, then drag Path|Status.
-    rt.update(|s, _| s.table.set_column_width("method", 110.0));
+    rt.update(|s, tx| {
+        s.table.set_column_width("method", 110.0);
+        tx.instant();
+    });
     rt.frame(0.0);
     rt.frame(0.0);
 
@@ -296,7 +301,10 @@ fn double_click_resets_both_adjacent_columns_and_preserves_other_custom_widths()
     assert_eq!(rt.state.table.column_width("method"), Some(110.0), "unrelated custom width preserved");
 
     // Restoring Method too puts Path and Status right back at their original layout.
-    rt.update(|s, _| s.table.reset_column_width("method"));
+    rt.update(|s, tx| {
+        s.table.reset_column_width("method");
+        tx.instant();
+    });
     rt.frame(0.0);
     rt.frame(0.0);
     assert_close(header(&rt, "path").rect[2], path0, "path restored to flex share");
@@ -307,13 +315,14 @@ fn double_click_resets_both_adjacent_columns_and_preserves_other_custom_widths()
 fn cancelling_paired_resize_with_escape_restores_both_columns() {
     for preset in [(None, None), (Some(320.0), Some(110.0))] {
         let mut rt = network_runtime();
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             if let Some(w) = preset.0 {
                 s.table.set_column_width("path", w);
             }
             if let Some(w) = preset.1 {
                 s.table.set_column_width("status", w);
             }
+            tx.instant();
         });
         rt.frame(0.0);
         rt.frame(0.0);
@@ -355,7 +364,10 @@ fn trailing_divider_and_hidden_columns_behave_cleanly() {
 
     // 2. Hiding Status makes Type the adjacent visible column right of Path: dragging Path's
     //    divider trades width with Type while leaving hidden Status untouched.
-    rt.update(|s, _| s.table.hide_column("status"));
+    rt.update(|s, tx| {
+        s.table.hide_column("status");
+        tx.instant();
+    });
     rt.frame(0.0);
     rt.frame(0.0);
     let host_w = header(&rt, "host").rect[2];

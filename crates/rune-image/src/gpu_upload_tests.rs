@@ -182,23 +182,42 @@ fn large_decoded_image_builds_sub_mips_off_ui_thread() {
 
 #[test]
 fn standalone_threshold_routes_large_stills_to_standalone_pages_and_small_to_shelf() {
+    assert_eq!(STANDALONE_IMAGE_THRESHOLD, 512);
     let cache = ImageCache::new(Arc::new(|| {}));
     let small = cache.rgba(64, 64, [10, 20, 30, 255].repeat(64 * 64));
+    let retina_card = cache.rgba(320, 320, [30, 120, 200, 255].repeat(320 * 320));
+    let edge_tile = cache.rgba(512, 256, [60, 160, 90, 255].repeat(512 * 256));
     let large_w = STANDALONE_IMAGE_THRESHOLD + 64;
     let large = cache.rgba(large_w, 128, [220, 40, 60, 255].repeat(large_w as usize * 128));
     assert_eq!(small.wait(), Ok([64, 64]));
+    assert_eq!(retina_card.wait(), Ok([320, 320]));
+    assert_eq!(edge_tile.wait(), Ok([512, 256]));
     assert_eq!(large.wait(), Ok([large_w, 128]));
 
     let mut atlas = ImageAtlas::default();
     let p_small = atlas.place(small.pixels(), [64.0, 64.0]).unwrap();
+    let p_retina = atlas.place(retina_card.pixels(), [320.0, 320.0]).unwrap();
+    let p_edge = atlas.place(edge_tile.pixels(), [512.0, 256.0]).unwrap();
     let p_large = atlas.place(large.pixels(), [large_w as f32, 128.0]).unwrap();
     assert!(
         atlas.pages[p_small.page].standalone_meta().is_none(),
-        "small <=256 image stays on shared shelf page"
+        "small <=512 image stays on shared shelf page"
+    );
+    assert!(
+        atlas.pages[p_retina.page].standalone_meta().is_none(),
+        "Retina 320x320 card packs into shared shelf page"
+    );
+    assert!(
+        atlas.pages[p_edge.page].standalone_meta().is_none(),
+        "512x256 tile at STANDALONE_IMAGE_THRESHOLD packs into shared shelf page"
+    );
+    assert_eq!(
+        p_small.page, p_retina.page,
+        "Retina 320x320 card batches on the same shared shelf page"
     );
     assert!(
         atlas.pages[p_large.page].standalone_meta().is_some(),
-        "large >256 image gets dedicated standalone page"
+        "large >512 image gets dedicated standalone page"
     );
     assert_eq!(p_large.rect, [0, 0, large_w, 128]);
     assert_ne!(p_small.page, p_large.page);
@@ -214,18 +233,22 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
     const DEV_KEY: u64 = 0x7000_0002;
     let (uploader, rx) = MockUploader::register(DEV_KEY);
     let cache = ImageCache::new(Arc::new(|| {}));
+    let w = STANDALONE_IMAGE_THRESHOLD + 88;
+    let h = 200;
     let png = {
         let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, 300, 200);
+        let mut enc = png::Encoder::new(&mut out, w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&[50, 180, 90, 255].repeat(300 * 200)).unwrap();
-        drop(w);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[50, 180, 90, 255].repeat(w as usize * h as usize))
+            .unwrap();
+        drop(writer);
         out
     };
     let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
-    assert_eq!(img.wait(), Ok([300, 200]));
+    assert_eq!(img.wait(), Ok([w, h]));
     assert!(img.decoded_bytes() > 0);
 
     let mut atlas = ImageAtlas::default();
@@ -233,11 +256,11 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
     atlas.set_gpu_device_key(Some(DEV_KEY));
 
     // Before worker finishes, place() queues upload and returns None (never stalls UI thread).
-    assert!(atlas.place(img.pixels(), [300.0, 200.0]).is_none());
+    assert!(atlas.place(img.pixels(), [w as f32, h as f32]).is_none());
     rx.recv_timeout(Duration::from_secs(2))
         .expect("place() must enqueue off-thread GPU upload");
     // Repeat place() while the upload is already in flight must not enqueue a duplicate job.
-    assert!(atlas.place(img.pixels(), [300.0, 200.0]).is_none());
+    assert!(atlas.place(img.pixels(), [w as f32, h as f32]).is_none());
 
     let payloads = uploader.take_payloads();
     assert_eq!(payloads.len(), 1);
@@ -251,9 +274,9 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
 
     // Next frame places immediately as a pre-uploaded standalone page.
     let placed = atlas
-        .place(img.pixels(), [300.0, 200.0])
+        .place(img.pixels(), [w as f32, h as f32])
         .expect("resident standalone image places immediately");
-    assert_eq!(placed.rect, [0, 0, 300, 200]);
+    assert_eq!(placed.rect, [0, 0, w, h]);
     assert!(atlas.page_gpu_handle(placed.page, DEV_KEY).is_some());
 }
 
@@ -266,9 +289,16 @@ fn rgba_into_without_image_state_falls_back_to_sync_placement() {
         wake_tx.send(()).ok();
     }));
 
+    let w = STANDALONE_IMAGE_THRESHOLD + 88;
+    let h = 200;
     let target = Pixels::new();
-    cache.rgba_into(&target, 300, 200, [140, 80, 210, 255].repeat(300 * 200));
-    while target.size() != (300, 200) {
+    cache.rgba_into(
+        &target,
+        w,
+        h,
+        [140, 80, 210, 255].repeat(w as usize * h as usize),
+    );
+    while target.size() != (w, h) {
         wake_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("rgba_into must finish decoding");
@@ -281,9 +311,9 @@ fn rgba_into_without_image_state_falls_back_to_sync_placement() {
     // Off-thread enqueue returns false (no owning Image state), so place() must fall back cleanly
     // to synchronous standalone placement instead of returning None and drawing blank.
     let placed = atlas
-        .place(&target, [300.0, 200.0])
+        .place(&target, [w as f32, h as f32])
         .expect("rgba_into standalone pixels must fall back to sync placement");
-    assert_eq!(placed.rect, [0, 0, 300, 200]);
+    assert_eq!(placed.rect, [0, 0, w, h]);
     assert!(atlas.pages[placed.page].standalone_meta().is_some());
     assert!(atlas.take_standalone_upload(placed.page).is_some());
 }

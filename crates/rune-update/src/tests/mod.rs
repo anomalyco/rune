@@ -6,6 +6,8 @@ pub(crate) mod rng;
 
 mod handoff_machine_torture;
 mod machine_torture;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+mod plist_version_key_tests;
 #[cfg(feature = "in-app")]
 mod schedule_torture;
 
@@ -84,3 +86,6 @@ mod delta_torture;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod packaging_torture;
+
+#[cfg(all(windows, feature = "in-app"))]
+mod windows_recovery_torture;

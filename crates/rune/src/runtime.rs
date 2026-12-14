@@ -76,6 +76,7 @@ pub(crate) mod elements;
 pub(crate) mod event_log;
 mod font_families;
 mod frame;
+pub(crate) mod hooks;
 #[cfg(feature = "hot")]
 mod hot_state;
 mod init;
@@ -83,9 +84,11 @@ mod input;
 pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use input::field_menu::EditAction;
 pub use input::LargeContentItem;
+#[cfg(target_os = "windows")]
+pub(crate) use input::paste::MAX_PENDING_PASTES;
 pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
@@ -106,6 +109,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -160,7 +164,7 @@ pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
 #[cfg(target_os = "windows")]
-pub(crate) use input::titlebar::{DragHit, drag_hit_at};
+pub(crate) use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};
@@ -194,7 +198,6 @@ use paint::{
 };
 use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
 use paint::helpers::*;
-use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
@@ -270,7 +273,7 @@ pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
-pub use input::focus::access_keys::keyboard_cues_visible;
+pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
@@ -281,7 +284,7 @@ pub use pick::{Pick, Picked};
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-pub(crate) use types::{AnimSource, Node};
+pub(crate) use types::{AnimSource, Node, NodeKey};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};
@@ -596,6 +599,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
         self.hooks.playground = Some(Box::new(live));
         self.tree.attach_playground();

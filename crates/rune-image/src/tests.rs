@@ -138,7 +138,7 @@ fn png_jpeg_and_icns_decode_and_malformed_containers_fail() {
         let mut encoded = std::io::Cursor::new(Vec::new());
         source.write_to(&mut encoded, format).unwrap();
         let bytes = encoded.into_inner();
-        assert_eq!(browser_decodes(&bytes), format == image::ImageFormat::Jpeg, "web decodes JPEG in the browser, PNG itself");
+        assert_eq!(browser_decodes(&bytes), cfg!(feature = "web-browser") && format == image::ImageFormat::Jpeg, "web decodes JPEG in the browser, PNG itself");
         let d = decode(&bytes).unwrap();
         assert_eq!((d.mips[0].width, d.mips[0].height), (8, 4));
         assert_eq!((d.mips.last().unwrap().width, d.mips.last().unwrap().height), (1, 1));
@@ -974,7 +974,7 @@ fn to_rgba_roundtrips_every_supported_format() {
     }
 
     // 6. AVIF still (under avif feature)
-    #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
         let bytes = std::fs::read(&path).unwrap();

@@ -1,0 +1,26 @@
+[package]
+name = "rune-engine-dylib"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Opt-in native desktop dev dylib bundling Rune's stable lower-layer engine crates (GPU, text, layout, paint, presentation) to accelerate cdylib hot-reload links."
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+procwatch = { path = "../procwatch" }
+rune-core = { path = "../rune-core" }
+rune-edit = { path = "../rune-edit" }
+rune-gpu = { path = "../rune-gpu" }
+rune-image = { path = "../rune-image" }
+rune-motion = { path = "../rune-motion" }
+rune-paint = { path = "../rune-paint" }
+rune-present = { path = "../rune-present" }
+rune-render = { path = "../rune-render" }
+rune-spell = { path = "../rune-spell" }
+rune-staging = { path = "../rune-staging" }
+rune-taffy = { path = "../rune-taffy" }
+rune-text = { path = "../rune-text" }
+rune-transfer = { path = "../rune-transfer" }

@@ -21,6 +21,7 @@ impl CompactMeasureEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ColdFinalOutput {
     pub(super) overflow_lt: Point<f32>,
+    pub(super) overflow_br: Size<f32>,
     pub(super) baseline_last: Option<f32>,
     pub(super) top_margin: CollapsibleMarginSet,
     pub(super) bottom_margin: CollapsibleMarginSet,

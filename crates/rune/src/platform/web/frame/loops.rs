@@ -139,12 +139,13 @@ impl Running {
 
     /// Visible `Rest` idle-trim deadline in seconds since `rt.wall_start` across the primary app
     /// and all visible in-canvas secondary windows (suppressed while rAF is actively `Armed`,
-    /// 1-second quantized when `Idle`).
+    /// exact when settled idle, 1-second quantized when unpaced and active).
     pub(in crate::platform::web) fn rest_wake_deadline_s(&self, now: Instant) -> Option<f64> {
         let wall_start = self.app.rt().wall_start?;
         let paced = self.raf_wake.is_armed();
-        let primary = self.rest.wake_deadline(paced, now);
-        let in_canvas = self.in_canvas.manager.rest_wake_deadline(paced, now);
+        let idle = !paced && self.frame_cap.deadline(now).is_none();
+        let primary = self.rest.wake_deadline(paced, idle, now);
+        let in_canvas = self.in_canvas.manager.rest_wake_deadline(paced, idle, now);
         let earliest = match (primary, in_canvas) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

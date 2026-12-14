@@ -498,7 +498,7 @@ fn action_scope_defaults_focus_local_and_filters_scoped_matching_and_rebind() {
     assert_eq!(rebound[0].predicate(), Some(&KeyPredicate::new("Workspace")));
 
     // A later explicit unbind still suppresses a WindowFallback binding.
-    let unbound_km = km.unbind("ctrl+.");
+    let unbound_km = km.unbind_when("ctrl+.", "Workspace");
     let dot = ctrl('.');
     let m = unbound_km.match_strokes_scoped(
         &[stroke(&dot)],

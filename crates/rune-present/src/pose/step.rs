@@ -273,6 +273,13 @@ fn validate_pose_input(
     if input.viewport != armed.viewport || scale.to_bits() != armed.dpi_scale.to_bits() {
         return Err(PoseRejectReason::ViewportOrDpiChanged);
     }
+    let expected_target_px = [
+        (armed.viewport.w * armed.dpi_scale).round().max(0.0) as u32,
+        (armed.viewport.h * armed.dpi_scale).round().max(0.0) as u32,
+    ];
+    if input.target_size_px == [0, 0] || input.target_size_px != expected_target_px {
+        return Err(PoseRejectReason::ViewportOrDpiChanged);
+    }
     if input.atlas_epoch != armed.atlas_epoch || input.binding_epoch != armed.binding_epoch {
         return Err(PoseRejectReason::AtlasOrBindingChanged);
     }

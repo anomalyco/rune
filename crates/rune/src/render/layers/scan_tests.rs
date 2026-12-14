@@ -500,7 +500,8 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
     );
     drop(enc_held);
 
-    // Once held encoders drop and a fresh frame submits cleanly, pipelined reuse recovers.
+    // Once held encoders drop and a fresh frame prepares and submits cleanly, pipelined reuse recovers.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.88, [0.1, 0.8, 0.2, 1.0]), (w, h));
     let mut enc_ok = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_ok, &target.view, [0.0; 4]);
     renderer.submit(&gpu.queue, enc_ok);

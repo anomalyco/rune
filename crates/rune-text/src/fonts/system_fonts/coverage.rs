@@ -2,6 +2,8 @@
 
 mod load;
 
+use std::rc::Rc;
+
 use parley::fontique::{
     Attributes, Blob, CharmapIndex, Collection, FamilyId, QueryFamily, QueryStatus,
 };
@@ -51,15 +53,15 @@ pub(super) fn push_named_ids<'a>(
 /// Families are queried through `fontique::Query` one at a time, only when earlier families do
 /// not map the requested character, matching Parley's own face selection and charmap rules.
 pub(super) struct FamilyCoverage {
-    ids: Vec<FamilyId>,
+    ids: Rc<[FamilyId]>,
     resolved: usize,
     faces: Vec<(Blob<u8>, CharmapIndex)>,
     attributes: Attributes,
 }
 
 impl FamilyCoverage {
-    pub(super) fn from_ids(ids: Vec<FamilyId>, attributes: Attributes) -> Self {
-        Self { ids, resolved: 0, faces: Vec::new(), attributes }
+    pub(super) fn from_ids(ids: impl Into<Rc<[FamilyId]>>, attributes: Attributes) -> Self {
+        Self { ids: ids.into(), resolved: 0, faces: Vec::new(), attributes }
     }
 
     pub(super) fn from_names<'a>(
@@ -187,9 +189,51 @@ impl TextSystem {
 
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when
     /// `mono_span` is true): primary families, optional `mono_scripts`, non-emoji
-    /// `symbol_families`, and already-loaded `math`.
-    pub(super) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
-        self.active_family_ids_inner(family, mono_span, true)
+    /// `symbol_families`, and already-loaded `math`. Cached in `family_stacks` for O(1) hits.
+    pub(crate) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
+        self.sync_family_stacks();
+        if mono_span {
+            if let Some(cached) = self.family_stacks.mono_ids() {
+                return cached;
+            }
+            let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, true, true));
+            self.family_stacks.set_mono_ids(Rc::clone(&ids));
+            return ids;
+        }
+        match family {
+            rune_core::tok::Family::Sans => {
+                if let Some(cached) = self.family_stacks.sans_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_sans_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::Mono => {
+                if let Some(cached) = self.family_stacks.mono_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_mono_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::SystemMono => {
+                if let Some(cached) = self.family_stacks.system_mono_ids() {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_system_mono_ids(Rc::clone(&ids));
+                ids
+            }
+            rune_core::tok::Family::Named(list) => {
+                if let Some(cached) = self.family_stacks.named_ids(list) {
+                    return cached;
+                }
+                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
+                self.family_stacks.set_named_ids(list, Rc::clone(&ids));
+                ids
+            }
+        }
     }
 
     fn active_family_ids_inner(
@@ -199,6 +243,7 @@ impl TextSystem {
         include_symbols: bool,
     ) -> Vec<FamilyId> {
         let mut ids = Vec::new();
+        let lazy_pua = self.active_lazy_pua_families();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
         let collection = &mut self.font_cx.collection;
@@ -206,6 +251,7 @@ impl TextSystem {
         let push_tail = |collection: &mut Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
             push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
+            push_named_ids(collection, aliases, lazy_pua.iter().map(String::as_str), ids);
             if include_symbols {
                 let symbols = non_emoji(&self.symbol_families, self.emoji);
                 push_named_ids(collection, aliases, symbols, ids);
@@ -231,17 +277,18 @@ impl TextSystem {
     }
 
     /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
-    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Vec<FamilyId> {
+    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Rc<[FamilyId]> {
         match family {
             crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
             crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
             crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
             crate::SpanFamily::Named(list) => {
+                let sans_ids = self.active_family_ids(rune_core::tok::Family::Sans, false);
                 let system = self.system_mono.as_deref().unwrap_or_default();
                 let mut ids = Vec::new();
                 push_family_ids(&mut self.font_cx.collection, &self.family_aliases, named_list(list, system), &mut ids);
-                ids.extend(self.active_family_ids(rune_core::tok::Family::Sans, false));
-                ids
+                ids.extend_from_slice(&sans_ids);
+                Rc::from(ids)
             }
         }
     }
@@ -254,18 +301,15 @@ impl TextSystem {
     all(test, not(target_arch = "wasm32")),
 ))]
 pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
+    use icu_properties::{CodePointMapData, props::Script as UScript};
+    let script_map = CodePointMapData::<UScript>::new();
     let mut scripts: Vec<[u8; 4]> = Vec::new();
     for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
+        let script = script_map.get(ch);
         if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
             continue;
         }
-        let Some(tag) = names.get_locale_script(script) else {
-            continue;
-        };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+        let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
             continue;
         };
         if !scripts.contains(&bytes) {
@@ -294,3 +338,7 @@ pub(super) fn canonical_script_cache_key(
     );
     (script, key.locale())
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "coverage_tests.rs"]
+mod tests;
