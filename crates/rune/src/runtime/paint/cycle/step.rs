@@ -177,9 +177,9 @@ impl RuntimeCore {
         // Checked on the virtual clock (headless), the step is due where the frame will be.
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
-        let drawn_loops = self.active_drawn_loops();
         let keep = &self.paint.keep.cycles;
         let loops = keep.slots.len() + keep.rotations.len() + keep.slides.iter().map(super::super::slide::Slide::loop_count).sum::<usize>();
+        let drawn_loops = keep.drawn_loops.len();
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_loops = drawn_loops > 0 || !keep.dot_cycles.is_empty();
@@ -351,6 +351,19 @@ impl RuntimeCore {
         self.sync_loop_step_upload_prefix(patched, None);
         if non_quiet_slots {
             if !self.animating {
+                if !opacity_plan.track_updates.is_empty() || !opacity_plan.live_updates.is_empty() {
+                    let slots = &self.paint.keep.cycles.track_slots;
+                    // Updated opacity slots already invalidated their `PaintRec` keep chain in
+                    // `apply_single_opacity_slot`, so drop only their IDs from `keep.moved` to
+                    // allow `record_idle_paint_stamp` to restore `idle_stamp` when nothing else moved.
+                    self.paint.keep.moved.retain(|id| {
+                        !opacity_plan
+                            .track_updates
+                            .iter()
+                            .chain(&opacity_plan.live_updates)
+                            .any(|&(idx, _)| slots[idx].node_id == *id)
+                    });
+                }
                 self.record_idle_paint_stamp(false, false, false);
             } else {
                 self.paint.fast.clear_idle_stamp();
@@ -369,13 +382,7 @@ impl RuntimeCore {
     fn loop_refusal(&self) -> &'static str {
         let c = &self.paint.keep.cycles;
         if let Some(why) = c.missed { return why; }
-        let store = self.scene.store();
         for &i in &c.drawn_loops {
-            if !self.tree.nodes.get(i).is_some_and(|n| {
-                self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
-            }) {
-                continue;
-            }
             if c.slots.iter().any(|s| s.node == i)
                 || c.rotations.iter().any(|s| s.node == i)
                 || c.slides.iter().any(|s| s.owns_node(i))
@@ -472,25 +479,6 @@ impl RuntimeCore {
             turns.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
         }
         Ok(turns)
-    }
-
-    /// Count of drawn loops from the last paint pass that are still running (excluding finished
-    /// finite `El::loop_times` tracks and `reduced_motion` held-still loops).
-    #[inline]
-    pub(super) fn active_drawn_loops(&self) -> usize {
-        let store = self.scene.store();
-        self.paint
-            .keep
-            .cycles
-            .drawn_loops
-            .iter()
-            .filter(|&&i| {
-                self.tree.nodes.get(i).is_some_and(|n| {
-                    self.motion
-                        .loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
-                })
-            })
-            .count()
     }
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, preserving
@@ -610,12 +598,36 @@ impl RuntimeCore {
         next_wake
     }
 
-    /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
+    /// Re-arms `loop_wake` to the earlier of any quantized GPU `DotCycle` boundary, any stepped
+    /// ambient loop wake, and `icon_wake`.
     pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
-        if let Some(dt) = self.ambient.map(|a| self.paint.keep.cycles.ambient_period.unwrap_or_else(|| f64::from(a))) {
-            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        let c = &self.paint.keep.cycles;
+        let has_other_loops = !c.slots.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        for s in &c.dot_cycles {
+            if !s.spec.held(self.reduced_motion)
+                && s.spec.has_animated_dots()
+                && let Some(dt) = s.spec.frame_interval()
+            {
+                let hz = f64::from(s.spec.effective_fps());
+                let next_clock = if self.clock >= 0.0 {
+                    (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
+                } else {
+                    self.clock + dt
+                };
+                let wait = (next_clock - self.clock).max(1e-9);
+                self.motion
+                    .arm_loop_wake(next_clock, self.t + wait * f64::from(self.time_scale));
+            }
+        }
+        if (has_other_loops || c.dot_cycles.is_empty())
+            && let Some(dt) = self
+                .ambient
+                .map(|a| c.ambient_period.unwrap_or_else(|| f64::from(a)))
+        {
+            self.motion
+                .arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);

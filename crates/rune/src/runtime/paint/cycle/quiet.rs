@@ -53,8 +53,11 @@ impl RuntimeCore {
         let store = self.scene.store();
         keep.drawn_loops.iter().any(|&i| {
             self.tree.nodes.get(i).is_some_and(|n| {
-                self.motion
-                    .loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
+                let node_t = store.node_time(n.id);
+                self.motion.loop_runs(n.id, node_t, self.reduced_motion)
+                    || self.motion.loop_track(n.id).is_some_and(|tr| {
+                        !tr.held(self.reduced_motion) && tr.pending_start(node_t).is_some()
+                    })
             })
         })
     }
@@ -209,7 +212,7 @@ impl RuntimeCore {
                 .iter()
                 .map(super::super::slide::Slide::loop_count)
                 .sum::<usize>();
-        let drawn_loops = self.active_drawn_loops();
+        let drawn_loops = keep.drawn_loops.len();
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_running_loops = loops > 0 || has_dot_cycles;

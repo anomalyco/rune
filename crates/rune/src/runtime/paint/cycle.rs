@@ -273,22 +273,20 @@ impl SavedInst {
     }
 
     #[inline]
+    fn apply(&self, q: &mut Instance, a: f32) { let _ = self.apply_changed(q, a); }
+
+    #[inline]
     fn apply_changed(&self, q: &mut Instance, a: f32) -> bool {
         let Some(kind) = crate::render::Kind::from_f32(self.kind) else { return false };
         let f = kind.opacity_fields();
         let mut changed = false;
-        if f.fill {
-            let next = self.fill.map(|c| c * a);
-            if q.fill.map(f32::to_bits) != next.map(f32::to_bits) { q.fill = next; changed = true; }
-        }
-        if f.border {
-            let next = self.border.map(|c| c * a);
-            if q.border.map(f32::to_bits) != next.map(f32::to_bits) { q.border = next; changed = true; }
-        }
-        if f.uv {
-            let next = self.uv.map(|c| c * a);
-            if q.uv.map(f32::to_bits) != next.map(f32::to_bits) { q.uv = next; changed = true; }
-        }
+        let mut set4 = |dst: &mut [f32; 4], src: [f32; 4]| {
+            let next = src.map(|c| c * a);
+            if dst.map(f32::to_bits) != next.map(f32::to_bits) { *dst = next; changed = true; }
+        };
+        if f.fill { set4(&mut q.fill, self.fill); }
+        if f.border { set4(&mut q.border, self.border); }
+        if f.uv { set4(&mut q.uv, self.uv); }
         if f.params_w {
             let next = if self.scale_params_w { self.params_w * a } else { self.params_w };
             if q.params[3].to_bits() != next.to_bits() { q.params[3] = next; changed = true; }
@@ -299,9 +297,7 @@ impl SavedInst {
 
 impl Slot {
     #[inline]
-    fn apply(&self, v: f32, instances: &mut [Instance]) {
-        let _ = self.apply_changed(v, instances);
-    }
+    fn apply(&self, v: f32, instances: &mut [Instance]) { let _ = self.apply_changed(v, instances); }
 
     #[inline]
     fn apply_changed(&self, v: f32, instances: &mut [Instance]) -> bool {
@@ -309,10 +305,8 @@ impl Slot {
         match &self.kind {
             SlotKind::Rect { at, ink, ink_opaque, .. } => {
                 let q = &mut instances[*at];
-                let base = if ink[3] * a < 1.0 { ink } else { ink_opaque };
-                let fill = base.map(|c| c * a);
-                let changed = q.fill.map(f32::to_bits) != fill.map(f32::to_bits)
-                    || q.params[3].to_bits() != a.to_bits();
+                let fill = (if ink[3] * a < 1.0 { ink } else { ink_opaque }).map(|c| c * a);
+                let changed = q.fill.map(f32::to_bits) != fill.map(f32::to_bits) || q.params[3].to_bits() != a.to_bits();
                 if changed { q.fill = fill; q.params[3] = a; }
                 changed
             }
@@ -323,13 +317,7 @@ impl Slot {
                 if changed { *dst = next; }
                 changed
             }
-            SlotKind::Instances(items) => {
-                let mut changed = false;
-                for item in items {
-                    changed |= item.apply_changed(&mut instances[item.at], a);
-                }
-                changed
-            }
+            SlotKind::Instances(items) => items.iter().fold(false, |c, it| c | it.apply_changed(&mut instances[it.at], a)),
         }
     }
 
