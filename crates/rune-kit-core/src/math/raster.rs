@@ -85,7 +85,8 @@ fn font_index(name: &str) -> Option<usize> {
 }
 
 pub(super) fn load_font_store_from_deflate(deflated: &[u8]) -> Option<FontStore> {
-    let mut pack = miniz_oxide::inflate::decompress_to_vec_with_limit(deflated, MAX_FONT_PACK_BYTES).ok()?;
+    let mut pack = Vec::new();
+    rune_core::deflate::inflate_raw_stream(deflated, 0, &mut pack, MAX_FONT_PACK_BYTES).ok()?;
     if pack.len() < 8 || &pack[..4] != b"KF01" {
         return None;
     }

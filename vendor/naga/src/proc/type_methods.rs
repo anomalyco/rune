@@ -644,16 +644,16 @@ macro_rules! define_int_float_limits {
 // i16 range [-32768, 32767] fits exactly in f16 (max 65504), f32, and f64.
 // u16 range [0, 65535] fits exactly in f32 and f64. For f16, max exactly
 // representable is 65504 (f16::MAX).
-define_int_float_limits!(i16, half::f16, half::f16::MIN, half::f16::MAX);
-define_int_float_limits!(u16, half::f16, half::f16::ZERO, half::f16::MAX);
+define_int_float_limits!(i16, crate::f16::f16, crate::f16::f16::MIN, crate::f16::f16::MAX);
+define_int_float_limits!(u16, crate::f16::f16, crate::f16::f16::ZERO, crate::f16::f16::MAX);
 define_int_float_limits!(i16, f32, -32768.0f32, 32767.0f32);
 define_int_float_limits!(u16, f32, 0.0f32, 65535.0f32);
 define_int_float_limits!(i16, f64, -32768.0f64, 32767.0f64);
 define_int_float_limits!(u16, f64, 0.0f64, 65535.0f64);
-define_int_float_limits!(i32, half::f16, half::f16::MIN, half::f16::MAX);
-define_int_float_limits!(u32, half::f16, half::f16::ZERO, half::f16::MAX);
-define_int_float_limits!(i64, half::f16, half::f16::MIN, half::f16::MAX);
-define_int_float_limits!(u64, half::f16, half::f16::ZERO, half::f16::MAX);
+define_int_float_limits!(i32, crate::f16::f16, crate::f16::f16::MIN, crate::f16::f16::MAX);
+define_int_float_limits!(u32, crate::f16::f16, crate::f16::f16::ZERO, crate::f16::f16::MAX);
+define_int_float_limits!(i64, crate::f16::f16, crate::f16::f16::MIN, crate::f16::f16::MAX);
+define_int_float_limits!(u64, crate::f16::f16, crate::f16::f16::ZERO, crate::f16::f16::MAX);
 define_int_float_limits!(i32, f32, -2147483648.0f32, 2147483520.0f32);
 define_int_float_limits!(u32, f32, 0.0f32, 4294967040.0f32);
 define_int_float_limits!(

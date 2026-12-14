@@ -640,7 +640,27 @@ mod crate_local_assets {
 
         for (i, rel) in native_files.iter().enumerate() {
             let on_disk = fs::read(local_assets.join(rel)).expect("read local native Inter font");
+            let packed_on_disk = fs::read(local_assets.join(format!("{rel}.deflate")))
+                .expect("read local pre-packed Inter deflate stream");
             let packed = super::super::PACKED_NATIVE_INTER[i];
+            assert_eq!(
+                packed,
+                packed_on_disk.as_slice(),
+                "PACKED_NATIVE_INTER[{i}] must match assets/{rel}.deflate byte-for-byte",
+            );
+            let mut direct = Vec::new();
+            let consumed = rune_core::deflate::inflate_raw_stream(packed, 0, &mut direct, 1_048_576)
+                .expect("pre-packed Inter deflate stream must inflate cleanly");
+            assert_eq!(
+                consumed,
+                packed.len(),
+                "pre-packed Inter deflate stream for {rel} must have no trailing bytes",
+            );
+            assert_eq!(
+                direct,
+                on_disk,
+                "directly inflated {rel}.deflate must match raw {rel} byte-for-byte",
+            );
             raw_total += on_disk.len();
             packed_total += packed.len();
 

@@ -12,7 +12,7 @@ use alloc::{
 use core::iter;
 
 use arrayvec::ArrayVec;
-use half::f16;
+use crate::f16::f16;
 use num_traits::{real::Real, FromPrimitive, One, ToPrimitive, Zero};
 
 use crate::{

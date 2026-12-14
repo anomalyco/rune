@@ -68,11 +68,8 @@ pub(super) struct Sandbox {
 
 impl Sandbox {
     pub(super) fn new() -> Option<Self> {
-        let wasm = miniz_oxide::inflate::decompress_to_vec_with_limit(
-            RATEX_WASM_DEFLATE,
-            MAX_WASM_INFLATE_BYTES,
-        )
-        .ok()?;
+        let mut wasm = Vec::new();
+        rune_core::deflate::inflate_raw_stream(RATEX_WASM_DEFLATE, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).ok()?;
         let module_bytes = wasm.len();
         let mut cfg = Config::default();
         cfg.consume_fuel(true);

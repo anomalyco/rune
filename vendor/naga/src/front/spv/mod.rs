@@ -39,7 +39,7 @@ pub use error::Error;
 use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
 use core::{convert::TryInto, mem, num::NonZeroU32};
 
-use half::f16;
+use crate::f16::f16;
 use petgraph::graphmap::GraphMap;
 
 use super::atomic_upgrade::Upgrades;

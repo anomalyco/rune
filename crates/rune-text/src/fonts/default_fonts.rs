@@ -1,5 +1,5 @@
 //! The fonts text falls back to when the app registers none, with the `embedded-fonts` feature:
-//! Inter on native (DEFLATE-packed at build time and inflated lazily per face), Inter and IBM
+//! Inter on native (pre-packed as raw DEFLATE streams and inflated lazily per face), Inter and IBM
 //! Plex Mono on web. An app that registers its own fonts (`AppSpec::fonts`) builds without the
 //! feature and carries none of these bytes — or, even with the feature enabled, pays zero
 //! decompression and zero heap RAM when custom fonts are supplied.
@@ -41,16 +41,16 @@ const DEFAULT_FONTS_CAPACITY: usize = 4;
 #[cfg(not(any(test, feature = "embedded-fonts")))]
 const DEFAULT_FONTS_CAPACITY: usize = 0;
 
-/// Raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces (Regular,
-/// Medium, SemiBold), produced by `build.rs` into `$OUT_DIR`.
+/// Pre-packed raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces
+/// (Regular, Medium, SemiBold).
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
     feature = "embedded-fonts",
 ))]
 pub(crate) const PACKED_NATIVE_INTER: [&[u8]; 3] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Regular.ttf.deflate")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-Medium.ttf.deflate")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/Inter-SemiBold.ttf.deflate")),
+    include_bytes!("../../assets/Inter-Regular.ttf.deflate"),
+    include_bytes!("../../assets/Inter-Medium.ttf.deflate"),
+    include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
 ];
 
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
@@ -105,8 +105,11 @@ static NATIVE_INTER_BYTES: [OnceLock<Arc<[u8]>>; 3] =
 ))]
 pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
     NATIVE_INTER_BYTES[index].get_or_init(|| {
-        let raw = miniz_oxide::inflate::decompress_to_vec(PACKED_NATIVE_INTER[index])
+        let packed = PACKED_NATIVE_INTER[index];
+        let mut raw = Vec::with_capacity(packed.len().saturating_mul(2));
+        let consumed = rune_core::deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
             .expect("bundled Inter font deflate payload must be valid");
+        debug_assert_eq!(consumed, packed.len());
         Arc::from(raw)
     })
 }
