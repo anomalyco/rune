@@ -103,29 +103,13 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether any mounted element shader binds a `Live` uniform or auxiliary `Pixels` texture
-    /// (`s.has_live() || s.has_textures()`), or any painted `ElementShaderDraw` is unaccounted for
-    /// by a mounted non-hidden static shader node, matching `cache_layer.rs` so dynamic or
-    /// synthetic shaders fail closed on idle-build skipping while mounted static non-clock shaders
-    /// remain eligible.
+    /// Whether any painted `ElementShaderDraw` is dynamic (clock, `Live` uniform, or auxiliary
+    /// `Pixels` texture) or lacks a verified owning mounted static `El::shader` node, so dynamic
+    /// or synthetic/orphan shaders fail closed on idle-build skipping while mounted static
+    /// non-clock shaders remain eligible.
+    #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
-        let drawn = self.paint.element_shaders().len();
-        if drawn == 0 {
-            return false;
-        }
-        let mut mounted_static = 0usize;
-        for n in &self.tree.nodes {
-            let Some(shader) = n.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else {
-                continue;
-            };
-            if shader.has_live() || shader.has_textures() {
-                return true;
-            }
-            if !n.hidden() {
-                mounted_static += 1;
-            }
-        }
-        mounted_static != drawn
+        self.has_dynamic_or_unowned_element_shader()
     }
 
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and

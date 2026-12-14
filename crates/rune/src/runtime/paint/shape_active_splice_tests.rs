@@ -699,3 +699,58 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         assert_eq!(flrt.core().paint.fast.active_shape_splices, splices_before);
     }
 }
+
+#[test]
+fn clipped_static_shader_allows_idle_skip_while_orphan_draw_fails_closed() {
+    const WGSL: &str = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }";
+
+    fn dual_view(show_visible: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().key("root").size(160.0, 60.0).fill(BG).child(
+            el().key("zero-shader")
+                .size(0.0, 0.0)
+                .fill(BAR_B)
+                .shader(crate::ElementShader::new(crate::ShaderSpec::new(WGSL))),
+        );
+        if *show_visible {
+            root = root.child(
+                el().key("vis-shader")
+                    .size(80.0, 24.0)
+                    .fill(BAR_A)
+                    .shader(crate::ElementShader::new(crate::ShaderSpec::new(WGSL))),
+            );
+        }
+        root
+    }
+
+    // Two mounted static shaders where one is zero-size still allow idle skip for the visible one.
+    let mut rt = Runtime::new(true, dual_view, (160.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().element_shaders().len(), 1);
+    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    let b0 = rt.core().tree.build_gen;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.build_gen, b0, "owned visible static shader must skip full build");
+    assert_eq!(rt.core().paint.fast.idle_build_skips, 1);
+
+    // One zero-size static shader + one orphan synthetic draw (matching count 1 == 1) must fail closed.
+    let mut orphan_rt = Runtime::new(false, dual_view, (160.0, 60.0), Env::new(true, 1.0));
+    orphan_rt.frame(0.0);
+    assert!(orphan_rt.core().element_shaders().is_empty());
+    assert!(orphan_rt.core().paint.fast.idle_stamp.is_some());
+    let tail_idx = (orphan_rt.core().instances.len() - 1) as u32;
+    let fake_shader = crate::render::ElementShaderDraw::new(
+        tail_idx,
+        crate::ShaderSpec::new(WGSL),
+        [10.0, 10.0],
+        [0.0, 0.0, 10.0, 10.0],
+        1.0,
+        0.0,
+        [[0.0; 4]; 16],
+        0,
+    );
+    orphan_rt.core_mut().paint.push_element_shader_for_test(fake_shader);
+    let b1 = orphan_rt.core().tree.build_gen;
+    orphan_rt.frame(1.0 / 60.0);
+    assert_eq!(orphan_rt.core().tree.build_gen, b1 + 1, "orphan shader draw must fail closed");
+    assert_eq!(orphan_rt.core().paint.fast.idle_build_skips, 0);
+}
