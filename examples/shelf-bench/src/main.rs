@@ -157,11 +157,13 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
                 ScrollStep::Done => {}
             }
         }
-        ProbeState::StaticRepaint(phase) if phase.begin() => {
-            s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
-            tx.live_only();
-            tx.after_presented(on_static_presented);
-            tx.wake_after(Duration::ZERO);
+        ProbeState::StaticRepaint(phase) => {
+            if phase.begin() {
+                s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
+                tx.live_only();
+                tx.after_presented(on_static_presented);
+                tx.wake_after(Duration::ZERO);
+            }
         }
         _ => {}
     }
