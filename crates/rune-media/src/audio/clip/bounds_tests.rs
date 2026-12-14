@@ -448,12 +448,12 @@ fn gain_envelope_ramping_and_rollback_determinism() {
     let clip = AudioClip::from_pcm_f32(48_000, 2, vec![1.0; 600 * 2]).unwrap();
     let mut cur = PlaybackCursor::with_gain(600, 48_000, 48_000, 1.0, false);
 
-    // 5 ms de-click ramp at 48 kHz = 240 frames starting at stream frame 10.
-    cur.set_volume(0.0, 10, DEFAULT_DECLICK_RAMP, 48_000, false);
-
     let mut pre = [0.0f32; 10 * 2];
     assert_eq!(cur.render(&clip, &mut pre, render_info(0, 48_000, 2)), (10, false));
     assert!(pre.iter().all(|&s| s == 1.0));
+
+    // 5 ms de-click ramp at 48 kHz = 240 frames anchored at stream frame 10 by the next render.
+    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
 
     let mut ramp = [0.0f32; 250 * 2];
     assert_eq!(cur.render(&clip, &mut ramp, render_info(10, 48_000, 2)), (250, false));
@@ -476,17 +476,108 @@ fn gain_envelope_ramping_and_rollback_determinism() {
     assert!(replay[..4 * 2].iter().all(|&s| s == 1.0));
     assert_eq!(&replay[4 * 2..], &ramp[..10 * 2]);
 
-    // Duration::ZERO snaps immediately.
-    cur.set_volume(0.4, 260, Duration::ZERO, 48_000, false);
+    // Duration::ZERO snaps immediately on the next render quantum.
+    cur.queue_volume(0.4, Duration::ZERO, false, 260);
     let mut snapped = [0.0f32; 4];
     assert_eq!(cur.render(&clip, &mut snapped, render_info(260, 48_000, 2)), (2, false));
     assert!(snapped.iter().all(|&s| (s - 0.4).abs() < 1e-6));
 
-    // Resetting stream frame to 0 (flush/seek) snaps an in-flight ramp to target rather than
-    // reverting to `from_gain` at stream frame 0.
-    cur.set_volume(0.8, 1_000, DEFAULT_DECLICK_RAMP, 48_000, false);
+    // Resetting stream frame to 0 (flush/seek) snaps to target rather than reverting to `from_gain`.
+    cur.queue_volume(0.8, DEFAULT_DECLICK_RAMP, false, 260);
     cur.reset_to(0, 48_000, false);
     let mut post_reset = [0.0f32; 4];
     assert_eq!(cur.render(&clip, &mut post_reset, render_info(0, 48_000, 2)), (2, false));
     assert!(post_reset.iter().all(|&s| (s - 0.8).abs() < 1e-6));
+}
+
+#[test]
+fn gain_envelope_preserves_unheard_history_across_retarget_and_rollback() {
+    let clip = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 600]).unwrap();
+    let mut cur = PlaybackCursor::with_gain(600, 48_000, 48_000, 1.0, false);
+
+    // Start 1.0 -> 0.0 fade over 240 frames at stream frame 0, render 0..120.
+    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
+    let mut first_half = [0.0f32; 120];
+    assert_eq!(cur.render(&clip, &mut first_half, render_info(0, 48_000, 1)), (120, false));
+    assert!((first_half[60] - (1.0 - 61.0 / 240.0)).abs() < 1e-5);
+    assert!((first_half[119] - 0.5).abs() < 1e-6);
+
+    // Retarget to 0.8 at stream frame 120 while heard=0 (keeping seg0 unheard history intact).
+    cur.queue_volume(0.8, DEFAULT_DECLICK_RAMP, false, 0);
+    let mut second_half = [0.0f32; 60];
+    assert_eq!(cur.render(&clip, &mut second_half, render_info(120, 48_000, 1)), (60, false));
+    assert!((second_half[0] - (0.5 + 0.3 / 240.0)).abs() < 1e-5);
+
+    // Roll back to stream frame 60: must replay ~0.746 from the earlier fade, then cross into 0.5->0.8!
+    let mut replay = [0.0f32; 80];
+    assert_eq!(cur.render(&clip, &mut replay, render_info(60, 48_000, 1)), (80, false));
+    assert_eq!(&replay[..60], &first_half[60..120]);
+    assert_eq!(&replay[60..80], &second_half[..20]);
+}
+
+#[test]
+fn rational_resampling_44100_to_48000_emits_exact_160_frames_without_slip() {
+    let clip = ramp_mono(147, 44_100);
+    let mut cur = PlaybackCursor::new(147, 44_100, 48_000);
+
+    let mut out = [0.0f32; 200];
+    let (n, eof) = cur.render(&clip, &mut out, render_info(0, 48_000, 1));
+    assert_eq!((n, eof), (160, false));
+    assert_eq!(cur.render(&clip, &mut out, render_info(160, 48_000, 1)), (0, true));
+    assert_eq!(cur.frame_position(159), 146);
+    assert_eq!(cur.frame_position(160), 147);
+
+    // Zero loop/position slip after 10,000 exact loops (1,600,000 output frames).
+    cur.rebase_looping(true, 0, 0);
+    assert_eq!(cur.frame_position(160 * 10_000), 0);
+    assert_eq!(cur.loop_count(160 * 10_000), 10_000);
+
+    // 0.5x on the same 147-frame 44.1 -> 48 kHz clip emits exact 320 frames.
+    let mut half = PlaybackCursor::new(147, 44_100, 48_000);
+    half.rebase_rate(0.5, 0, 0);
+    let mut out_half = [0.0f32; 400];
+    assert_eq!(half.render(&clip, &mut out_half, render_info(0, 48_000, 1)), (320, false));
+    assert_eq!(half.render(&clip, &mut out_half, render_info(320, 48_000, 1)), (0, true));
+}
+
+#[test]
+fn draining_rate_change_rebases_active_gain_fade_without_snapping() {
+    let clip = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 200]).unwrap();
+    let mut cur = PlaybackCursor::with_gain(200, 48_000, 48_000, 1.0, false);
+
+    // Active 240-frame fade 1.0 -> 0.0 starting at stream frame 0.
+    cur.queue_volume(0.0, DEFAULT_DECLICK_RAMP, false, 0);
+    let mut initial = [0.0f32; 120];
+    assert_eq!(cur.render(&clip, &mut initial, render_info(0, 48_000, 1)), (120, false));
+
+    // Restart from heard=60 during Draining: stream frame 0 must continue the fade from frame 60.
+    assert!(cur.reset_for_rate_while_draining(2.0, 60, 48_000));
+    let mut restarted = [0.0f32; 10];
+    assert_eq!(cur.render(&clip, &mut restarted, render_info(0, 48_000, 1)), (10, false));
+    for (i, &s) in restarted.iter().enumerate() {
+        let expected = 1.0 - ((61 + i) as f32) / 240.0;
+        assert!((s - expected).abs() < 1e-5, "frame {i}: got {s}, expected {expected}");
+    }
+}
+
+#[test]
+fn rapid_live_rate_changes_never_evict_unheard_segments() {
+    let clip = ramp_mono(500, 48_000);
+    let mut cur = PlaybackCursor::new(500, 48_000, 48_000);
+
+    // Apply 12 live rate changes while heard=0 (exceeding the old fixed 8-segment capacity).
+    for i in 1..=12u64 {
+        cur.rebase_rate(1.0 + (i as f32) * 0.25, i * 10, 0);
+    }
+
+    // Earliest unheard segment (stream_start=0, rate=1.0) is still preserved for rollback/position.
+    assert_eq!(cur.frame_position(5), 5);
+    let mut early = [0.0f32; 4];
+    assert_eq!(cur.render(&clip, &mut early, render_info(5, 48_000, 1)), (4, false));
+    assert_eq!(early, [5.0, 6.0, 7.0, 8.0]);
+
+    // Pruning behind heard=100 preserves exact position at 100 and later.
+    let pos_at_100 = cur.frame_position(100);
+    cur.rebase_rate(2.0, 130, 100);
+    assert_eq!(cur.frame_position(100), pos_at_100);
 }

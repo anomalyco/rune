@@ -1,4 +1,4 @@
-//! Zero-allocation, stream-frame-indexed linear gain ramping for
+//! Zero-allocation steady-state, stream-frame-indexed linear gain ramping for
 //! [`AudioClipPlayer`](super::AudioClipPlayer).
 
 use std::time::Duration;
@@ -8,146 +8,16 @@ use std::time::Duration;
 /// [`AudioClipPlayer::set_muted`](super::AudioClipPlayer::set_muted) transitions while playing.
 pub(super) const DEFAULT_DECLICK_RAMP: Duration = Duration::from_millis(5);
 
-/// Deterministic per-sample linear gain envelope indexed by monotonic output stream frame.
-///
-/// Because gain is a pure function of the output stream frame `f`, partial OS writes, recoverable
-/// underrun retries, and `pause()` rollbacks to `heard_frames()` replay the exact same ramp with
-/// zero drift and zero heap allocations.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct GainEnvelope {
-    volume: f32,
-    muted: bool,
+struct GainSegment {
+    start_frame: u64,
     from_gain: f32,
     to_gain: f32,
-    start_frame: u64,
     ramp_frames: u64,
 }
 
-impl GainEnvelope {
-    /// Creates a settled gain envelope at the initial `(volume, muted)` state.
-    pub(super) fn new(volume: f32, muted: bool) -> Self {
-        let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
-        let gain = if muted { 0.0 } else { volume };
-        Self {
-            volume,
-            muted,
-            from_gain: gain,
-            to_gain: gain,
-            start_frame: 0,
-            ramp_frames: 0,
-        }
-    }
-
-    pub(super) fn volume(&self) -> f32 {
-        self.volume
-    }
-
-    pub(super) fn muted(&self) -> bool {
-        self.muted
-    }
-
-    fn effective_target(&self) -> f32 {
-        if self.muted { 0.0 } else { self.volume }
-    }
-
-    /// Snaps the envelope immediately to its effective target gain (used when flushing / resetting
-    /// the output stream frame index back to `0`).
-    pub(super) fn snap_to_target(&mut self) {
-        let target = self.effective_target();
-        self.from_gain = target;
-        self.to_gain = target;
-        self.start_frame = 0;
-        self.ramp_frames = 0;
-    }
-
-    /// Updates linear volume gain in `0.0..=1.0`, ignoring non-finite values.
-    ///
-    /// When `immediate` is `true` or `duration` is zero, snaps to the new gain immediately.
-    /// While muted, records the new volume for the next unmute without disturbing any active mute
-    /// fade.
-    pub(super) fn set_volume(
-        &mut self,
-        volume: f32,
-        anchor: u64,
-        duration: Duration,
-        sample_rate: u32,
-        immediate: bool,
-    ) {
-        if !volume.is_finite() {
-            return;
-        }
-        self.volume = volume.clamp(0.0, 1.0);
-        if self.muted {
-            return;
-        }
-        self.retarget(self.volume, anchor, duration, sample_rate, immediate);
-    }
-
-    /// Updates mute state, ramping linearly to `0.0` or `self.volume` unless `immediate` is `true`
-    /// or `duration` is zero.
-    pub(super) fn set_muted(
-        &mut self,
-        muted: bool,
-        anchor: u64,
-        duration: Duration,
-        sample_rate: u32,
-        immediate: bool,
-    ) {
-        if self.muted == muted {
-            return;
-        }
-        self.muted = muted;
-        let target = self.effective_target();
-        self.retarget(target, anchor, duration, sample_rate, immediate);
-    }
-
-    fn retarget(
-        &mut self,
-        target: f32,
-        anchor: u64,
-        duration: Duration,
-        sample_rate: u32,
-        immediate: bool,
-    ) {
-        let ramp_frames = if immediate {
-            0
-        } else {
-            duration_to_frames(duration, sample_rate)
-        };
-        if ramp_frames == 0 {
-            self.from_gain = target;
-            self.to_gain = target;
-            self.start_frame = 0;
-            self.ramp_frames = 0;
-            return;
-        }
-        let current = self.gain_before(anchor);
-        if current == target {
-            self.from_gain = target;
-            self.to_gain = target;
-            self.start_frame = 0;
-            self.ramp_frames = 0;
-            return;
-        }
-        self.from_gain = current;
-        self.to_gain = target;
-        self.start_frame = anchor;
-        self.ramp_frames = ramp_frames;
-    }
-
-    fn gain_before(&self, anchor: u64) -> f32 {
-        if self.ramp_frames == 0 || self.from_gain == self.to_gain {
-            return self.to_gain;
-        }
-        if anchor <= self.start_frame {
-            self.from_gain
-        } else {
-            self.gain_at(anchor - 1)
-        }
-    }
-
-    /// Evaluates the linear gain multiplier at monotonic output stream frame `stream_frame`.
-    pub(super) fn gain_at(&self, stream_frame: u64) -> f32 {
+impl GainSegment {
+    fn gain_at(self, stream_frame: u64) -> f32 {
         if self.ramp_frames == 0 || self.from_gain == self.to_gain {
             return self.to_gain;
         }
@@ -164,21 +34,7 @@ impl GainEnvelope {
         (from + (to - from) * t) as f32
     }
 
-    /// Applies the gain envelope in place to `frames` interleaved output frames starting at
-    /// `stream_start`. Skips scaling at unity (`1.0`) and bulk-zeroes at silence (`0.0`).
-    pub(super) fn apply_frames(
-        &self,
-        dst: &mut [f32],
-        stream_start: u64,
-        frames: usize,
-        channels: usize,
-    ) {
-        if frames == 0 || channels == 0 {
-            return;
-        }
-        let sample_count = frames * channels;
-        let slice = &mut dst[..sample_count];
-
+    fn apply_run(self, slice: &mut [f32], stream_start: u64, frames: usize, channels: usize) {
         let ramp_end = self.start_frame.saturating_add(self.ramp_frames);
         let stream_end = stream_start.saturating_add(frames as u64);
         let constant_gain = if self.ramp_frames == 0 || self.from_gain == self.to_gain {
@@ -215,6 +71,306 @@ impl GainEnvelope {
                     *s *= gain;
                 }
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingGain {
+    duration: Duration,
+    immediate: bool,
+}
+
+/// Deterministic per-sample linear gain envelope indexed by monotonic output stream frame.
+///
+/// Retains unheard gain segments strictly ahead of `heard_frames()` so pause/underrun rollbacks
+/// across rapid live retargets replay the exact historical envelope, and queues live transitions
+/// so they anchor at the exact `stream_start` of the next render quantum without racing in-flight
+/// OS writes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GainEnvelope {
+    volume: f32,
+    muted: bool,
+    segments: Vec<GainSegment>,
+    pending: Option<PendingGain>,
+}
+
+impl GainEnvelope {
+    /// Creates a settled gain envelope at the initial `(volume, muted)` state.
+    pub(super) fn new(volume: f32, muted: bool) -> Self {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+        let gain = if muted { 0.0 } else { volume };
+        Self {
+            volume,
+            muted,
+            segments: vec![GainSegment {
+                start_frame: 0,
+                from_gain: gain,
+                to_gain: gain,
+                ramp_frames: 0,
+            }],
+            pending: None,
+        }
+    }
+
+    pub(super) fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub(super) fn muted(&self) -> bool {
+        self.muted
+    }
+
+    fn effective_target(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    /// Prunes historical segments strictly behind `heard`, always keeping the segment covering
+    /// `heard` and all later unheard segments.
+    pub(super) fn prune_before(&mut self, heard: u64) {
+        let mut keep_from = 0usize;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.start_frame <= heard {
+                keep_from = i;
+            } else {
+                break;
+            }
+        }
+        if keep_from > 0 {
+            self.segments.drain(..keep_from);
+        }
+    }
+
+    /// Snaps the envelope immediately to its effective target gain (used when flushing / resetting
+    /// the output stream frame index back to `0` on `stop`, `seek_frame`, or restart from `Ended`).
+    pub(super) fn snap_to_target(&mut self) {
+        let target = self.effective_target();
+        self.pending = None;
+        self.segments.clear();
+        self.segments.push(GainSegment {
+            start_frame: 0,
+            from_gain: target,
+            to_gain: target,
+            ramp_frames: 0,
+        });
+    }
+
+    /// Rebases the gain timeline so `old_stream_frame` maps to stream frame `0` (used when a live
+    /// rate change during `Draining` flushes unheard device audio and restarts from the heard
+    /// frame), preserving any active or queued fade seamlessly without clicking.
+    pub(super) fn rebase_to_zero_from(&mut self, old_stream_frame: u64, sample_rate: u32) {
+        if let Some(pending) = self.pending.take() {
+            let target = self.effective_target();
+            self.retarget_at(
+                target,
+                old_stream_frame,
+                pending.duration,
+                sample_rate,
+                pending.immediate,
+            );
+        }
+        let idx = self.segment_index_for(old_stream_frame);
+        let seg = self.segments[idx];
+        let shifted_first = if seg.ramp_frames == 0 || seg.from_gain == seg.to_gain {
+            GainSegment {
+                start_frame: 0,
+                from_gain: seg.to_gain,
+                to_gain: seg.to_gain,
+                ramp_frames: 0,
+            }
+        } else if old_stream_frame <= seg.start_frame {
+            GainSegment {
+                start_frame: seg.start_frame - old_stream_frame,
+                from_gain: seg.from_gain,
+                to_gain: seg.to_gain,
+                ramp_frames: seg.ramp_frames,
+            }
+        } else {
+            let elapsed = old_stream_frame - seg.start_frame;
+            if elapsed >= seg.ramp_frames {
+                GainSegment {
+                    start_frame: 0,
+                    from_gain: seg.to_gain,
+                    to_gain: seg.to_gain,
+                    ramp_frames: 0,
+                }
+            } else {
+                GainSegment {
+                    start_frame: 0,
+                    from_gain: seg.gain_at(old_stream_frame - 1),
+                    to_gain: seg.to_gain,
+                    ramp_frames: seg.ramp_frames - elapsed,
+                }
+            }
+        };
+
+        if idx > 0 {
+            self.segments.drain(..idx);
+        }
+        self.segments[0] = shifted_first;
+        for later in &mut self.segments[1..] {
+            later.start_frame = later.start_frame.saturating_sub(old_stream_frame);
+        }
+    }
+
+    /// Queues a linear volume change in `0.0..=1.0` to anchor at the next render quantum's
+    /// `stream_start` (ignoring non-finite values). Pre-reserves segment capacity on the caller
+    /// thread so the render callback performs zero heap allocations.
+    pub(super) fn queue_volume(
+        &mut self,
+        volume: f32,
+        duration: Duration,
+        immediate: bool,
+        heard: u64,
+    ) {
+        if !volume.is_finite() {
+            return;
+        }
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.muted {
+            return;
+        }
+        self.prune_before(heard);
+        self.segments.reserve(1);
+        self.pending = Some(PendingGain { duration, immediate });
+    }
+
+    /// Queues a mute/unmute transition to anchor at the next render quantum's `stream_start`.
+    pub(super) fn queue_muted(
+        &mut self,
+        muted: bool,
+        duration: Duration,
+        immediate: bool,
+        heard: u64,
+    ) {
+        if self.muted == muted {
+            return;
+        }
+        self.muted = muted;
+        self.prune_before(heard);
+        self.segments.reserve(1);
+        self.pending = Some(PendingGain { duration, immediate });
+    }
+
+    /// Commits any queued volume/mute transition at the exact `stream_start` of the current render
+    /// quantum.
+    pub(super) fn apply_pending(&mut self, stream_start: u64, sample_rate: u32) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let target = self.effective_target();
+        self.retarget_at(target, stream_start, pending.duration, sample_rate, pending.immediate);
+    }
+
+    fn retarget_at(
+        &mut self,
+        target: f32,
+        anchor: u64,
+        duration: Duration,
+        sample_rate: u32,
+        immediate: bool,
+    ) {
+        let idx = self.segment_index_for(anchor);
+        self.segments.truncate(idx + 1);
+
+        let ramp_frames = if immediate {
+            0
+        } else {
+            duration_to_frames(duration, sample_rate)
+        };
+        let next = if ramp_frames == 0 {
+            GainSegment {
+                start_frame: anchor,
+                from_gain: target,
+                to_gain: target,
+                ramp_frames: 0,
+            }
+        } else {
+            let current = self.gain_before(anchor);
+            if current == target {
+                GainSegment {
+                    start_frame: anchor,
+                    from_gain: target,
+                    to_gain: target,
+                    ramp_frames: 0,
+                }
+            } else {
+                GainSegment {
+                    start_frame: anchor,
+                    from_gain: current,
+                    to_gain: target,
+                    ramp_frames,
+                }
+            }
+        };
+
+        if let Some(last) = self.segments.last_mut()
+            && last.start_frame == anchor
+        {
+            *last = next;
+        } else {
+            self.segments.push(next);
+        }
+    }
+
+    fn segment_index_for(&self, stream_frame: u64) -> usize {
+        let mut idx = 0usize;
+        for (i, seg) in self.segments.iter().enumerate().skip(1) {
+            if seg.start_frame <= stream_frame {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        idx
+    }
+
+    fn gain_before(&self, anchor: u64) -> f32 {
+        if anchor == 0 {
+            self.segments[0].from_gain
+        } else {
+            self.gain_at(anchor - 1)
+        }
+    }
+
+    fn gain_at(&self, stream_frame: u64) -> f32 {
+        let idx = self.segment_index_for(stream_frame);
+        self.segments[idx].gain_at(stream_frame)
+    }
+
+    /// Applies the gain envelope in place to `frames` interleaved output frames starting at
+    /// `stream_start`, crossing any historical segment boundaries cleanly on rollback.
+    pub(super) fn apply_frames(
+        &self,
+        dst: &mut [f32],
+        stream_start: u64,
+        frames: usize,
+        channels: usize,
+    ) {
+        if frames == 0 || channels == 0 {
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < frames {
+            let cur_stream = stream_start.saturating_add(offset as u64);
+            let idx = self.segment_index_for(cur_stream);
+            let seg = self.segments[idx];
+            let seg_limit = if idx + 1 < self.segments.len() {
+                self.segments[idx + 1]
+                    .start_frame
+                    .saturating_sub(cur_stream)
+                    .min(usize::MAX as u64) as usize
+            } else {
+                frames - offset
+            };
+            let run = (frames - offset).min(seg_limit);
+            if run == 0 {
+                break;
+            }
+            let start = offset * channels;
+            let end = (offset + run) * channels;
+            seg.apply_run(&mut dst[start..end], cur_stream, run, channels);
+            offset += run;
         }
     }
 }

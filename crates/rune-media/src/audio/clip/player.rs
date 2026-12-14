@@ -370,7 +370,7 @@ impl AudioClipPlayer {
             return;
         }
         let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-        cur.rebase_rate(clamped, pos.accepted_frames(), pos.heard_frames());
+        cur.queue_rate(clamped, pos.heard_frames());
     }
 
     /// Current playback speed multiplier (`1.0` by default, clamped to `0.01..=64.0`).
@@ -388,34 +388,29 @@ impl AudioClipPlayer {
             return;
         }
         let playing = self.output.is_playing();
-        let pos = self.output.position();
-        let out_rate = self.output.sample_rate();
-        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
-        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_volume(
+        let heard = self.output.heard_frames();
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).queue_volume(
             volume,
-            anchor,
             DEFAULT_DECLICK_RAMP,
-            out_rate,
             !playing,
+            heard,
         );
     }
 
-    /// Sets post-render linear volume gain in `0.0..=1.0`, ramping linearly over `duration`.
-    /// Non-finite values are ignored; [`Duration::ZERO`] snaps immediately.
+    /// Sets post-render linear volume gain in `0.0..=1.0`, ramping linearly over `duration`
+    /// while playing. Non-finite values are ignored; [`Duration::ZERO`] or calling while paused
+    /// or ended snaps immediately so pre-[`play`](Self::play) setup has no unintended fade.
     pub fn set_volume_ramped(&self, volume: f32, duration: Duration) {
         if !volume.is_finite() {
             return;
         }
         let playing = self.output.is_playing();
-        let pos = self.output.position();
-        let out_rate = self.output.sample_rate();
-        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
-        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_volume(
+        let heard = self.output.heard_frames();
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).queue_volume(
             volume,
-            anchor,
             duration,
-            out_rate,
-            false,
+            !playing,
+            heard,
         );
     }
 
@@ -430,15 +425,12 @@ impl AudioClipPlayer {
     /// or ended, the mute state snaps immediately.
     pub fn set_muted(&self, muted: bool) {
         let playing = self.output.is_playing();
-        let pos = self.output.position();
-        let out_rate = self.output.sample_rate();
-        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
-        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_muted(
+        let heard = self.output.heard_frames();
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).queue_muted(
             muted,
-            anchor,
             DEFAULT_DECLICK_RAMP,
-            out_rate,
             !playing,
+            heard,
         );
     }
 

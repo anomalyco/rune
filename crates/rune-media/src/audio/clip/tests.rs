@@ -564,8 +564,8 @@ mod native {
         assert_eq!(player.output().volume(), 1.0);
         assert!(!player.output().muted());
 
-        // Pre-play set_volume snaps immediately (no unintended fade on play).
-        player.set_volume(0.5);
+        // Pre-play set_volume_ramped (and set_volume) snap immediately while paused (no fade).
+        player.set_volume_ramped(0.5, Duration::from_millis(20));
         assert_eq!(player.volume(), 0.5);
         player.set_looping(true);
         player.play();
@@ -664,5 +664,82 @@ mod native {
         player.play();
         wait_until("replayed 1600..1640", || player.position().accepted_frames() == 1_640);
         assert_eq!(mock.captured_f32(), &pre_pause[20..60]);
+    }
+
+    #[test]
+    fn in_flight_write_across_set_rate_and_set_volume_never_skips_samples_or_ramps() {
+        // 1) In-flight write accepting 240 frames across live set_rate(2.0) must NOT skip frames
+        // 240..480 (next render quantum starts seamlessly at source frame 240).
+        let samples: Vec<f32> = (0..600).map(|i| (i as f32) / 1_000.0).collect();
+        let clip = AudioClip::from_pcm_f32(48_000, 1, samples).unwrap();
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        mock.set_block_write(true);
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        player.play();
+
+        // Wait until worker has rendered frames 0..240 at 1.0x and entered write() (accepted == 0).
+        mock.wait_for("rate test in-flight write", |s| s.in_write);
+        assert_eq!(player.position().accepted_frames(), 0);
+        player.set_rate(2.0);
+        assert_eq!(player.rate(), 2.0);
+        mock.push(Script::Accept(240));
+        mock.push(Script::Accept(10));
+        mock.set_block_write(false);
+
+        wait_until("250 accepted across live set_rate", || {
+            player.position().accepted_frames() == 250
+        });
+        let cap = mock.captured_f32();
+        assert_eq!(cap.len(), 250);
+        for i in 0..240 {
+            let exp = (i as f32) / 1_000.0;
+            assert!((cap[i] - exp).abs() < 1e-6, "pre-change frame {i}: {} != {exp}", cap[i]);
+        }
+        for i in 0..10 {
+            let exp = ((240 + i * 2) as f32) / 1_000.0;
+            assert!(
+                (cap[240 + i] - exp).abs() < 1e-6,
+                "post-change frame {}: {} != {exp}",
+                240 + i,
+                cap[240 + i]
+            );
+        }
+
+        // 2) In-flight write accepting 240 frames across live set_volume(0.0) must NOT skip the
+        // 5 ms (240-frame) de-click ramp (full ramp runs on frames 240..480).
+        let dc = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 1_000]).unwrap();
+        let (mock2, sink2) = MockHandle::new(4);
+        mock2.set_block_write(true);
+
+        let spec2 = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player2 = AudioClipPlayer::from_device(dc, spec2, sink2, clock.clock_fn()).unwrap();
+        player2.set_looping(true);
+        player2.play();
+
+        mock2.wait_for("gain test in-flight write", |s| s.in_write);
+        assert_eq!(player2.position().accepted_frames(), 0);
+        player2.set_volume(0.0);
+        mock2.push(Script::Accept(240));
+        mock2.accept_total(260, 130);
+        mock2.set_block_write(false);
+
+        wait_until("500 accepted across live set_volume", || {
+            player2.position().accepted_frames() == 500
+        });
+        let cap2 = mock2.captured_f32();
+        assert_eq!(cap2.len(), 500);
+        assert!(cap2[..240].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert!(cap2[240] > 0.99, "ramp skipped on in-flight write: cap2[240]={}", cap2[240]);
+        let mut prev = 1.0f32;
+        for (i, &s) in cap2[240..480].iter().enumerate() {
+            assert!(s <= prev, "in-flight ramp rose at {i}: {s} > {prev}");
+            assert!(prev - s <= 1.0 / 240.0 + 1e-5, "step too large at {i}: {}", prev - s);
+            prev = s;
+        }
+        assert_eq!(cap2[479], 0.0);
+        assert!(cap2[480..].iter().all(|&s| s == 0.0));
     }
 }

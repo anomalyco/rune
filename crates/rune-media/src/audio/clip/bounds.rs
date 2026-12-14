@@ -7,28 +7,40 @@ use crate::audio::AudioRenderInfo;
 use std::ops::Range;
 use std::time::Duration;
 
-/// Fixed-capacity history of live playback segments so pause/underrun rollbacks that cross a
-/// recent live `set_looping` / `set_loop_range` / `set_playable_range` / `set_rate` rebase
-/// remain continuous with zero heap allocations.
-const MAX_SEGMENTS: usize = 8;
-
 /// Minimum supported playback speed multiplier (matching [`Player::set_rate`](crate::Player::set_rate)).
 pub(super) const MIN_RATE: f32 = 0.01;
 /// Maximum supported playback speed multiplier (matching [`Player::set_rate`](crate::Player::set_rate)).
 pub(super) const MAX_RATE: f32 = 64.0;
-/// Unity `Q32.32` fixed-point source step (`1.0` source frame per output frame).
-const ONE_Q32: u64 = 1u64 << 32;
-/// Reciprocal of `2^32` converting a `Q32.32` fractional part to `[0.0, 1.0)`.
-const INV_Q32: f64 = 1.0 / (ONE_Q32 as f64);
 
-fn compute_step_q32(clip_rate: u32, out_sample_rate: u32, rate: f32) -> u64 {
-    let out_rate = out_sample_rate.max(1);
-    if clip_rate == out_rate && rate == 1.0 {
-        return ONE_Q32;
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
     }
-    let ratio = (f64::from(clip_rate) * f64::from(rate)) / f64::from(out_rate);
-    let scaled = (ratio * (ONE_Q32 as f64)).round();
-    (scaled as u64).max(1)
+    a.max(1)
+}
+
+/// Converts any finite playback speed in `MIN_RATE..=MAX_RATE` to an exact reduced integer
+/// rational `(num, den)`. Every IEEE-754 `f32` in `0.01..=64.0` has binary exponent `>= -7`,
+/// so `rate * 2^30` is an exact integer (<= 37 bits).
+fn rate_to_rational(rate: f32) -> (u64, u64) {
+    let clamped = rate.clamp(MIN_RATE, MAX_RATE);
+    let scaled = (f64::from(clamped) * ((1u64 << 30) as f64)).round() as u64;
+    let shift = scaled.trailing_zeros().min(30);
+    ((scaled >> shift).max(1), 1u64 << (30 - shift))
+}
+
+/// Computes the exact reduced rational `(step_num, step_den)` source frames per output frame for
+/// `(clip_rate / out_sample_rate) * rate` with zero rounding error (e.g. `44_100 / 48_000` at
+/// `1.0x` reduces cleanly to `147 / 160`).
+fn compute_step_rational(clip_rate: u32, out_sample_rate: u32, rate: f32) -> (u64, u64) {
+    let out_rate = u64::from(out_sample_rate.max(1));
+    let (r_num, r_den) = rate_to_rational(rate);
+    let num = u64::from(clip_rate) * r_num;
+    let den = out_rate * r_den;
+    let g = gcd_u64(num, den);
+    ((num / g).max(1), (den / g).max(1))
 }
 
 /// Frame-accurate playable window and optional loop sub-range for an [`AudioClip`], measured in
@@ -176,7 +188,8 @@ struct Segment {
     clip_frac_q32: u32,
     out_sample_rate: u32,
     rate: f32,
-    step_q32: u64,
+    step_num: u64,
+    step_den: u64,
     bounds: ResolvedBounds,
     looping: bool,
     base_loops: u64,
@@ -210,34 +223,80 @@ impl Segment {
         }
     }
 
-    /// Evaluates `(src_step, frac_q32)` from `self.clip_start` (including initial
-    /// `self.clip_frac_q32`) at output `stream_frame >= self.stream_start` in `u128` `Q32.32`
-    /// fixed-point arithmetic.
-    fn src_pos_q32(self, stream_frame: u64) -> (u64, u32) {
+    /// Evaluates exact rational `(src_step, frac_q32, frac_f32)` from `self.clip_start` (including
+    /// any initial `self.clip_frac_q32`) at output `stream_frame >= self.stream_start`.
+    fn src_pos(self, stream_frame: u64) -> (u64, u32, f32) {
         let delta = stream_frame.saturating_sub(self.stream_start);
-        if self.step_q32 == ONE_Q32 && self.clip_frac_q32 == 0 {
-            return (delta, 0);
+        if self.step_num == 1 && self.step_den == 1 && self.clip_frac_q32 == 0 {
+            return (delta, 0, 0.0);
         }
-        let total_q32 = u128::from(self.clip_frac_q32)
-            .saturating_add(u128::from(delta).saturating_mul(u128::from(self.step_q32)));
-        let whole = (total_q32 >> 32).min(u128::from(u64::MAX)) as u64;
-        (whole, total_q32 as u32)
+        let num = u128::from(delta).saturating_mul(u128::from(self.step_num));
+        let den = u128::from(self.step_den);
+        let whole_step = num / den;
+        let rem = num % den;
+        if self.clip_frac_q32 == 0 {
+            let whole = whole_step.min(u128::from(u64::MAX)) as u64;
+            let frac_q32 = ((rem << 32) / den) as u32;
+            let frac = (rem as f64 / den as f64) as f32;
+            (whole, frac_q32, frac)
+        } else {
+            let common_den = den << 32;
+            let frac_sum = (rem << 32) + u128::from(self.clip_frac_q32) * den;
+            let (whole_u128, frac_rem) = if frac_sum >= common_den {
+                (whole_step.saturating_add(1), frac_sum - common_den)
+            } else {
+                (whole_step, frac_sum)
+            };
+            let whole = whole_u128.min(u128::from(u64::MAX)) as u64;
+            let frac_q32 = (frac_rem / den) as u32;
+            let frac = (frac_rem as f64 / common_den as f64) as f32;
+            (whole, frac_q32, frac)
+        }
+    }
+
+    /// Evaluates the anchor `(clip_pos, clip_frac_q32, base_loops)` at `stream_frame`.
+    fn anchor_at(self, stream_frame: u64) -> (u64, u32, u64) {
+        let (src_step, frac_q32, _) = self.src_pos(stream_frame);
+        match self.map_src_step(src_step) {
+            Some((frame, loops)) => (frame, frac_q32, loops),
+            None => (self.bounds.playable_end, 0, self.base_loops),
+        }
     }
 
     /// Maps an output `stream_frame >= self.stream_start` to `Some((clip_frame, total_loops))`.
     fn map_stream_frame(self, stream_frame: u64) -> Option<(u64, u64)> {
-        let (src_step, _) = self.src_pos_q32(stream_frame);
+        let (src_step, _, _) = self.src_pos(stream_frame);
         self.map_src_step(src_step)
     }
 }
 
-/// Pure, zero-allocation playback cursor shared between [`AudioClipPlayer`](super::AudioClipPlayer)
-/// and its pull-mode render callback.
+fn fold_pos_for_bounds(
+    mut clip_pos: u64,
+    mut clip_frac_q32: u32,
+    old_bounds: ResolvedBounds,
+    new_bounds: ResolvedBounds,
+    looping: bool,
+) -> (u64, u32) {
+    let was_before_old_loop_end = clip_pos < old_bounds.loop_end;
+    if clip_pos < new_bounds.playable_start || clip_pos >= new_bounds.playable_end {
+        clip_pos = new_bounds.playable_start;
+        clip_frac_q32 = 0;
+    } else if looping && was_before_old_loop_end && clip_pos >= new_bounds.loop_end {
+        // Active loop was tightened below the playhead: fold immediately into the new loop
+        // body so a looping track does not unexpectedly fall through into the outro and stop.
+        clip_pos = new_bounds.loop_start;
+        clip_frac_q32 = 0;
+    }
+    (clip_pos, clip_frac_q32)
+}
+
+/// Pure, steady-state zero-allocation playback cursor shared between
+/// [`AudioClipPlayer`](super::AudioClipPlayer) and its pull-mode render callback.
 pub(crate) struct PlaybackCursor {
     clip_rate: u32,
     configured: AudioLoopBounds,
-    segments: [Segment; MAX_SEGMENTS],
-    seg_len: usize,
+    segments: Vec<Segment>,
+    pending_rate: Option<f32>,
     gain: GainEnvelope,
     /// Set before calling `AudioOutput::flush()` on seek/stop/restart so any concurrent pre-flush
     /// callback carrying a stale `info.frame_index() > 0` returns `0` without triggering EOF.
@@ -257,13 +316,15 @@ impl PlaybackCursor {
         volume: f32,
         muted: bool,
     ) -> Self {
+        let (step_num, step_den) = compute_step_rational(clip_rate, out_sample_rate, 1.0);
         let initial = Segment {
             stream_start: 0,
             clip_start: 0,
             clip_frac_q32: 0,
             out_sample_rate,
             rate: 1.0,
-            step_q32: compute_step_q32(clip_rate, out_sample_rate, 1.0),
+            step_num,
+            step_den,
             bounds: ResolvedBounds::full(total_frames),
             looping: false,
             base_loops: 0,
@@ -271,15 +332,15 @@ impl PlaybackCursor {
         Self {
             clip_rate,
             configured: AudioLoopBounds::new(),
-            segments: [initial; MAX_SEGMENTS],
-            seg_len: 1,
+            segments: vec![initial],
+            pending_rate: None,
             gain: GainEnvelope::new(volume, muted),
             awaiting_flush: false,
         }
     }
 
     fn latest(&self) -> Segment {
-        self.segments[self.seg_len - 1]
+        *self.segments.last().expect("PlaybackCursor always holds at least one segment")
     }
 
     pub(crate) fn looping(&self) -> bool {
@@ -287,7 +348,7 @@ impl PlaybackCursor {
     }
 
     pub(crate) fn rate(&self) -> f32 {
-        self.latest().rate
+        self.pending_rate.unwrap_or_else(|| self.latest().rate)
     }
 
     pub(crate) fn volume(&self) -> f32 {
@@ -298,26 +359,32 @@ impl PlaybackCursor {
         self.gain.muted()
     }
 
-    pub(crate) fn set_volume(
+    pub(crate) fn queue_volume(
         &mut self,
         volume: f32,
-        anchor: u64,
         duration: Duration,
-        sample_rate: u32,
         immediate: bool,
+        heard: u64,
     ) {
-        self.gain.set_volume(volume, anchor, duration, sample_rate, immediate);
+        self.gain.queue_volume(volume, duration, immediate, heard);
     }
 
-    pub(crate) fn set_muted(
+    pub(crate) fn queue_muted(
         &mut self,
         muted: bool,
-        anchor: u64,
         duration: Duration,
-        sample_rate: u32,
         immediate: bool,
+        heard: u64,
     ) {
-        self.gain.set_muted(muted, anchor, duration, sample_rate, immediate);
+        self.gain.queue_muted(muted, duration, immediate, heard);
+    }
+
+    /// Queues a live playback speed change so `render()` anchors it at the exact post-acceptance
+    /// `stream_start` of the next render quantum without racing in-flight OS writes.
+    pub(crate) fn queue_rate(&mut self, rate: f32, heard: u64) {
+        self.prune_before(heard);
+        self.segments.reserve(1);
+        self.pending_rate = Some(rate);
     }
 
     pub(crate) fn bounds(&self) -> AudioLoopBounds {
@@ -330,22 +397,8 @@ impl PlaybackCursor {
 
     /// Resets playback to `clip_frame` starting at stream frame `0` (paired with `flush()`).
     pub(crate) fn reset_to(&mut self, clip_frame: u64, out_sample_rate: u32, awaiting_flush: bool) {
-        let cur = self.latest();
-        let clamped = clip_frame.clamp(cur.bounds.playable_start, cur.bounds.playable_end);
-        self.segments[0] = Segment {
-            stream_start: 0,
-            clip_start: clamped,
-            clip_frac_q32: 0,
-            out_sample_rate,
-            rate: cur.rate,
-            step_q32: compute_step_q32(self.clip_rate, out_sample_rate, cur.rate),
-            bounds: cur.bounds,
-            looping: cur.looping,
-            base_loops: 0,
-        };
-        self.seg_len = 1;
-        self.awaiting_flush = awaiting_flush;
-        self.gain.snap_to_target();
+        let looping = self.latest().looping;
+        self.reset_with_looping(clip_frame, looping, 0, out_sample_rate, awaiting_flush);
     }
 
     /// Resets playback to `clip_frame` with an explicit `looping` flag (used when re-enabling
@@ -358,52 +411,61 @@ impl PlaybackCursor {
         out_sample_rate: u32,
         awaiting_flush: bool,
     ) {
-        let cur = self.latest();
-        let clamped = clip_frame.clamp(cur.bounds.playable_start, cur.bounds.playable_end);
-        self.segments[0] = Segment {
+        let bounds = self.latest().bounds;
+        let rate = self.rate();
+        self.pending_rate = None;
+        let clamped = clip_frame.clamp(bounds.playable_start, bounds.playable_end);
+        let (step_num, step_den) = compute_step_rational(self.clip_rate, out_sample_rate, rate);
+        self.segments.clear();
+        self.segments.push(Segment {
             stream_start: 0,
             clip_start: clamped,
             clip_frac_q32: 0,
             out_sample_rate,
-            rate: cur.rate,
-            step_q32: compute_step_q32(self.clip_rate, out_sample_rate, cur.rate),
-            bounds: cur.bounds,
+            rate,
+            step_num,
+            step_den,
+            bounds,
             looping,
             base_loops,
-        };
-        self.seg_len = 1;
+        });
         self.awaiting_flush = awaiting_flush;
         self.gain.snap_to_target();
     }
 
     /// Applies a new playback speed while the output is `Draining`. If unheard clip frames remain
-    /// at `heard`, resets to the exact heard frame and sub-frame phase (returning `true` so the
-    /// caller flushes and restarts playback); otherwise records the new rate without restarting.
+    /// at `heard`, resets to the exact heard frame and sub-frame phase and rebases any active gain
+    /// ramp cleanly (returning `true` so the caller flushes and restarts playback); otherwise
+    /// records the new rate without restarting.
     pub(crate) fn reset_for_rate_while_draining(
         &mut self,
         rate: f32,
         heard: u64,
         out_sample_rate: u32,
     ) -> bool {
+        self.pending_rate = None;
         let stream_frame = if self.awaiting_flush { 0 } else { heard };
         let seg = self.segments[self.segment_index_for(stream_frame)];
-        let (src_step, frac_q32) = seg.src_pos_q32(stream_frame);
+        let (src_step, frac_q32, _) = seg.src_pos(stream_frame);
         if let Some((clip_pos, base_loops)) = seg.map_src_step(src_step) {
             let cur = self.latest();
-            self.segments[0] = Segment {
+            let (step_num, step_den) =
+                compute_step_rational(self.clip_rate, out_sample_rate, rate);
+            self.segments.clear();
+            self.segments.push(Segment {
                 stream_start: 0,
                 clip_start: clip_pos,
                 clip_frac_q32: frac_q32,
                 out_sample_rate,
                 rate,
-                step_q32: compute_step_q32(self.clip_rate, out_sample_rate, rate),
+                step_num,
+                step_den,
                 bounds: cur.bounds,
                 looping: cur.looping,
                 base_loops,
-            };
-            self.seg_len = 1;
+            });
             self.awaiting_flush = true;
-            self.gain.snap_to_target();
+            self.gain.rebase_to_zero_from(stream_frame, out_sample_rate);
             true
         } else {
             let cur = self.latest();
@@ -415,28 +477,55 @@ impl PlaybackCursor {
     /// Updates playback speed seamlessly at stream frame `accepted` while preserving sub-frame
     /// `clip_frac_q32` so live rate changes produce zero phase jump or dropped samples.
     pub(crate) fn rebase_rate(&mut self, rate: f32, accepted: u64, heard: u64) {
+        self.pending_rate = None;
         let latest = self.latest();
         if latest.rate == rate {
             return;
         }
         let anchor = accepted.max(latest.stream_start);
-        let (src_step, frac_q32) = latest.src_pos_q32(anchor);
-        let (clip_pos, clip_frac_q32, base_loops) = match latest.map_src_step(src_step) {
-            Some((frame, loops)) => (frame, frac_q32, loops),
-            None => (latest.bounds.playable_end, 0, latest.base_loops),
+        let (clip_start, clip_frac_q32, base_loops) = latest.anchor_at(anchor);
+        let (step_num, step_den) =
+            compute_step_rational(self.clip_rate, latest.out_sample_rate, rate);
+        self.push_segment(
+            Segment { stream_start: anchor, clip_start, clip_frac_q32, rate, step_num, step_den, base_loops, ..latest },
+            heard,
+        );
+    }
+
+    fn apply_rate_at(&mut self, rate: f32, stream_start: u64, out_rate: u32) {
+        let latest = self.latest();
+        let idx = self.segment_index_for(stream_start);
+        let old = self.segments[idx];
+        if old.rate == rate && old.out_sample_rate == out_rate && idx + 1 == self.segments.len() {
+            return;
+        }
+        let (raw_pos, raw_frac, base_loops) = old.anchor_at(stream_start);
+        let (clip_start, clip_frac_q32) = if latest.bounds != old.bounds {
+            fold_pos_for_bounds(raw_pos, raw_frac, old.bounds, latest.bounds, latest.looping)
+        } else {
+            (raw_pos, raw_frac)
         };
+        self.segments.truncate(idx + 1);
+        let (step_num, step_den) = compute_step_rational(self.clip_rate, out_rate, rate);
         let next = Segment {
-            stream_start: anchor,
-            clip_start: clip_pos,
+            stream_start,
+            clip_start,
             clip_frac_q32,
-            out_sample_rate: latest.out_sample_rate,
+            out_sample_rate: out_rate,
             rate,
-            step_q32: compute_step_q32(self.clip_rate, latest.out_sample_rate, rate),
+            step_num,
+            step_den,
             bounds: latest.bounds,
             looping: latest.looping,
             base_loops,
         };
-        self.push_segment(next, heard);
+        if let Some(last) = self.segments.last_mut()
+            && last.stream_start == stream_start
+        {
+            *last = next;
+        } else {
+            self.segments.push(next);
+        }
     }
 
     /// Toggles looping seamlessly at stream frame `accepted` without flushing already-queued audio.
@@ -446,23 +535,11 @@ impl PlaybackCursor {
             return;
         }
         let anchor = accepted.max(latest.stream_start);
-        let (src_step, frac_q32) = latest.src_pos_q32(anchor);
-        let (clip_pos, clip_frac_q32, base_loops) = match latest.map_src_step(src_step) {
-            Some((frame, loops)) => (frame, frac_q32, loops),
-            None => (latest.bounds.playable_end, 0, latest.base_loops),
-        };
-        let next = Segment {
-            stream_start: anchor,
-            clip_start: clip_pos,
-            clip_frac_q32,
-            out_sample_rate: latest.out_sample_rate,
-            rate: latest.rate,
-            step_q32: latest.step_q32,
-            bounds: latest.bounds,
-            looping,
-            base_loops,
-        };
-        self.push_segment(next, heard);
+        let (clip_start, clip_frac_q32, base_loops) = latest.anchor_at(anchor);
+        self.push_segment(
+            Segment { stream_start: anchor, clip_start, clip_frac_q32, looping, base_loops, ..latest },
+            heard,
+        );
     }
 
     /// Validates and applies new [`AudioLoopBounds`] seamlessly at stream frame `accepted`.
@@ -476,73 +553,57 @@ impl PlaybackCursor {
         let resolved = bounds.resolve(total_frames)?;
         let latest = self.latest();
         let anchor = accepted.max(latest.stream_start);
-        let (src_step, frac_q32) = latest.src_pos_q32(anchor);
-        let (mut clip_pos, mut clip_frac_q32, base_loops) = match latest.map_src_step(src_step) {
-            Some((frame, loops)) => (frame, frac_q32, loops),
-            None => (latest.bounds.playable_end, 0, latest.base_loops),
-        };
-        let was_before_old_loop_end = clip_pos < latest.bounds.loop_end;
-        if clip_pos < resolved.playable_start || clip_pos >= resolved.playable_end {
-            clip_pos = resolved.playable_start;
-            clip_frac_q32 = 0;
-        } else if latest.looping && was_before_old_loop_end && clip_pos >= resolved.loop_end {
-            // Active loop was tightened below the playhead: fold immediately into the new loop
-            // body so a looping track does not unexpectedly fall through into the outro and stop.
-            clip_pos = resolved.loop_start;
-            clip_frac_q32 = 0;
-        }
+        let (raw_pos, raw_frac, base_loops) = latest.anchor_at(anchor);
+        let (clip_start, clip_frac_q32) =
+            fold_pos_for_bounds(raw_pos, raw_frac, latest.bounds, resolved, latest.looping);
         self.configured = bounds;
-        let next = Segment {
-            stream_start: anchor,
-            clip_start: clip_pos,
-            clip_frac_q32,
-            out_sample_rate: latest.out_sample_rate,
-            rate: latest.rate,
-            step_q32: latest.step_q32,
-            bounds: resolved,
-            looping: latest.looping,
-            base_loops,
-        };
-        self.push_segment(next, heard);
+        self.push_segment(
+            Segment {
+                stream_start: anchor,
+                clip_start,
+                clip_frac_q32,
+                bounds: resolved,
+                base_loops,
+                ..latest
+            },
+            heard,
+        );
         Ok(())
     }
 
-    fn push_segment(&mut self, next: Segment, heard: u64) {
+    fn prune_before(&mut self, heard: u64) {
         // Keep the latest segment whose `stream_start <= heard` so rollbacks back to `heard` stay
-        // valid, dropping anything strictly older.
+        // valid, dropping anything strictly older without ever evicting unheard segments.
         let mut keep_from = 0usize;
-        for i in 0..self.seg_len {
-            if self.segments[i].stream_start <= heard {
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.stream_start <= heard {
                 keep_from = i;
+            } else {
+                break;
             }
         }
         if keep_from > 0 {
-            let remaining = self.seg_len - keep_from;
-            for i in 0..remaining {
-                self.segments[i] = self.segments[keep_from + i];
-            }
-            self.seg_len = remaining;
+            self.segments.drain(..keep_from);
         }
+        self.gain.prune_before(heard);
+    }
+
+    fn push_segment(&mut self, next: Segment, heard: u64) {
+        self.prune_before(heard);
         // Overwrite the tail in place if it starts at the exact same stream frame.
-        if self.segments[self.seg_len - 1].stream_start == next.stream_start {
-            self.segments[self.seg_len - 1] = next;
+        if let Some(last) = self.segments.last_mut()
+            && last.stream_start == next.stream_start
+        {
+            *last = next;
             return;
         }
-        if self.seg_len == MAX_SEGMENTS {
-            for i in 1..MAX_SEGMENTS {
-                self.segments[i - 1] = self.segments[i];
-            }
-            self.segments[MAX_SEGMENTS - 1] = next;
-        } else {
-            self.segments[self.seg_len] = next;
-            self.seg_len += 1;
-        }
+        self.segments.push(next);
     }
 
     fn segment_index_for(&self, stream_frame: u64) -> usize {
         let mut idx = 0usize;
-        for i in 1..self.seg_len {
-            if self.segments[i].stream_start <= stream_frame {
+        for (i, seg) in self.segments.iter().enumerate().skip(1) {
+            if seg.stream_start <= stream_frame {
                 idx = i;
             } else {
                 break;
@@ -596,30 +657,34 @@ impl PlaybackCursor {
             }
         }
 
+        // Commit any queued live rate or gain transitions at the exact post-acceptance
+        // `stream_start` so in-flight OS writes never skip samples or gain ramps.
+        let out_rate = info.sample_rate().max(1);
+        if let Some(rate) = self.pending_rate.take() {
+            self.apply_rate_at(rate, stream_start, out_rate);
+        }
+        self.gain.apply_pending(stream_start, out_rate);
+
         // If a default-device handoff changed the negotiated output sample rate, rebase cleanly at
         // the rolled-back `stream_start` frame so playback continues from the exact clip frame.
-        let out_rate = info.sample_rate().max(1);
         let cur_idx = self.segment_index_for(stream_start);
         if self.segments[cur_idx].out_sample_rate != out_rate {
-            let old = self.segments[cur_idx];
-            let (src_step, frac_q32) = old.src_pos_q32(stream_start);
-            let (clip_pos, clip_frac_q32, base_loops) = match old.map_src_step(src_step) {
-                Some((frame, loops)) => (frame, frac_q32, loops),
-                None => (old.bounds.playable_end, 0, old.base_loops),
-            };
+            let (clip_start, clip_frac_q32, base_loops) =
+                self.segments[cur_idx].anchor_at(stream_start);
             let latest = self.latest();
-            self.segments[0] = Segment {
+            let (step_num, step_den) =
+                compute_step_rational(self.clip_rate, out_rate, latest.rate);
+            self.segments.clear();
+            self.segments.push(Segment {
                 stream_start,
-                clip_start: clip_pos,
+                clip_start,
                 clip_frac_q32,
                 out_sample_rate: out_rate,
-                rate: latest.rate,
-                step_q32: compute_step_q32(self.clip_rate, out_rate, latest.rate),
-                bounds: latest.bounds,
-                looping: latest.looping,
+                step_num,
+                step_den,
                 base_loops,
-            };
-            self.seg_len = 1;
+                ..latest
+            });
         }
 
         let clip_ch = usize::from(clip.channels());
@@ -630,7 +695,7 @@ impl PlaybackCursor {
             let cur_stream = stream_start.saturating_add(written as u64);
             let idx = self.segment_index_for(cur_stream);
             let seg = self.segments[idx];
-            let seg_limit = if idx + 1 < self.seg_len {
+            let seg_limit = if idx + 1 < self.segments.len() {
                 self.segments[idx + 1]
                     .stream_start
                     .saturating_sub(cur_stream)
@@ -643,7 +708,7 @@ impl PlaybackCursor {
                 break;
             }
 
-            if seg.step_q32 == ONE_Q32 && seg.clip_frac_q32 == 0 {
+            if seg.step_num == 1 && seg.step_den == 1 && seg.clip_frac_q32 == 0 {
                 let src_step = cur_stream.saturating_sub(seg.stream_start);
                 let Some((clip_frame, _)) = seg.map_src_step(src_step) else {
                     break;
@@ -672,17 +737,16 @@ impl PlaybackCursor {
                 }
                 written += avail;
             } else {
-                let (src_step, frac_q32) = seg.src_pos_q32(cur_stream);
+                let (src_step, _, frac) = seg.src_pos(cur_stream);
                 let Some((frame_a, _)) = seg.map_src_step(src_step) else {
                     break;
                 };
                 let dst_off = written * out_ch;
                 let a_off = (frame_a as usize) * clip_ch;
                 let a_slice = &samples[a_off..a_off + clip_ch];
-                if frac_q32 != 0
+                if frac > 0.0
                     && let Some((fb, _)) = seg.map_src_step(src_step.saturating_add(1))
                 {
-                    let frac = (f64::from(frac_q32) * INV_Q32) as f32;
                     let b_off = (fb as usize) * clip_ch;
                     let b_slice = &samples[b_off..b_off + clip_ch];
                     let mut interp = [0.0f32; 8];
