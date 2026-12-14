@@ -11,7 +11,7 @@ use super::*;
 pub(in crate::runtime) struct SurfacePaintCtx<'a> {
     pub(in crate::runtime) surfaces: &'a mut Vec<crate::native_surface::SurfaceDraw>,
     pub(in crate::runtime) paint: &'a mut paint_state::PaintState,
-    pub(in crate::runtime) motion: &'a mut tracks::MotionState,
+    pub(in crate::runtime) motion: &'a mut crate::runtime::tracks::MotionState,
     pub(in crate::runtime) waker: &'a Arc<crate::live::Wake>,
     pub(in crate::runtime) clock: f64,
     pub(in crate::runtime) time_scale: f32,
