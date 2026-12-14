@@ -133,6 +133,39 @@ impl RuntimeCore {
         Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
     }
 
+    /// Computes constant-mask caret anchor metadata `(line_index, byte_offset, anchor_x)` for a
+    /// hidden secure field so single-line hidden passwords never leak secret length through
+    /// `PaintCommand::Caret`'s `byte_offset` or `anchor_x`.
+    pub(super) fn hidden_secure_caret_anchor(
+        &mut self,
+        i: usize,
+        x0: f32,
+        x1: f32,
+        s: f32,
+        inv_s: f32,
+        tk: f32,
+    ) -> Option<(Option<usize>, Option<usize>, Option<f32>)> {
+        let m = self.build_masked_snapshot_layout(i, s)?;
+        let spec = self.tree.nodes[i].text()?;
+        let flow = crate::text::TextFlow::Single(&m.layout);
+        let mask_len = m.text.len();
+        let mut origin_x = crate::runtime::commit::text_layout::text_x_flow(
+            spec,
+            x0,
+            x1,
+            crate::runtime::text_width(flow.full_width() * tk),
+            flow,
+            tk,
+        );
+        if let Some((raw_scroll, _)) = self.masked_single_scroll(i, &m, x0, x1, s, tk) {
+            origin_x -= raw_scroll * tk;
+        }
+        let anchor_x =
+            (origin_x + flow.caret(mask_len, parley::Affinity::Downstream, 0.0).x0 as f32 * tk)
+                * inv_s;
+        Some((Some(0), Some(mask_len), Some(anchor_x)))
+    }
+
     /// Computes horizontal truncation clip strictly from `masked` (never inspecting revealed width).
     pub(super) fn masked_trunc_clip(
         &self,

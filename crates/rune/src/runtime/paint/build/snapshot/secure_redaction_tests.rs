@@ -837,6 +837,50 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     assert_eq!(caret_meta(&sub_long), sub_meta);
     assert_eq!(snapshot_to_json(&sub_short), snapshot_to_json(&sub_long));
 
+    // 5. Hidden single-line secure inputs (not revealed) also emit bit-identical constant-mask
+    //    caret anchor metadata across short ("a") vs long ("hunter2-very-long-secret") secrets
+    //    without leaking password length through byte_offset or anchor_x.
+    fn hidden_view(s: &SingleState, _: &mut Cx<SingleState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(280.0, 60.0).child(
+            text_input(&s.field, style)
+                .key("pw")
+                .single_line()
+                .secure()
+                .size(240.0, 32.0)
+                .on_edit(|st: &mut SingleState| &mut st.field),
+        )
+    }
+    let make_hidden = |secret: &str, pos: usize| {
+        let mut field = TextEdit::new(secret).secure();
+        field.focused = true;
+        field.set_selection(pos, pos);
+        let mut rt = Runtime::with_text(
+            SingleState { field },
+            hidden_view,
+            (280.0, 60.0),
+            Env::new(true, 1.0),
+            inter_ts(),
+        );
+        rt.window_focus(true);
+        rt
+    };
+    let mut rt_hid_short = make_hidden("a", 1);
+    let mut rt_hid_long = make_hidden("hunter2-very-long-secret", 15);
+    let hid_short = rt_hid_short.frame_snapshot(0.0).snapshot;
+    let hid_long = rt_hid_long.frame_snapshot(0.0).snapshot;
+    assert_zero_leak(&hid_long, &[], &["hunter2", "secret"]);
+    // Non-vacuous: the hidden single-line displays genuinely have different bullet counts (1 vs 24).
+    assert_eq!(runs_for(&hid_short, "pw")[0].display.as_ref(), "•");
+    assert_ne!(runs_for(&hid_short, "pw")[0].display, runs_for(&hid_long, "pw")[0].display);
+    let hid_meta = caret_meta(&hid_short);
+    assert_eq!(hid_meta.0, Some(0));
+    assert_eq!(hid_meta.1, Some(MULTILINE_SECURE_MASK.len()));
+    assert!(hid_meta.2.is_some());
+    assert_eq!(caret_meta(&hid_long), hid_meta);
+    assert_eq!(rt_hid_short.core().text.cached_layout_count(), 0);
+    assert_eq!(rt_hid_long.core().text.cached_layout_count(), 0);
+
     rt_mw.update(|s, _| s.field.set_selection(0, 3));
     rt_mn.update(|s, _| s.field.set_selection(0, 1));
     let ms_w = rt_mw.frame_snapshot(1.0 / 60.0).snapshot;

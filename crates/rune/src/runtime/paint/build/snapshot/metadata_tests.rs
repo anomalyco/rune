@@ -817,8 +817,11 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
     });
     let snap_geom_up = rt.frame_snapshot(0.0).snapshot;
     let geom_up = collect_carets(&snap_geom_up);
+    assert_eq!(geom_up.len(), 1);
     assert_eq!(geom_up[0].3, Some(0));
     assert_eq!(geom_up[0].4, Some(3));
+    assert!((geom_up[0].5.expect("geom upstream anchor_x") - (geom_el.rect[0] + 60.0)).abs() < 1e-3);
+    assert!((geom_up[0].2[0] - (geom_el.rect[0] + 56.0)).abs() < 1e-3);
 
     rt.update(|s, _| {
         s.geom.set_selection(3, 3);
@@ -826,8 +829,49 @@ fn carets_report_anchor_metadata_for_wrap_affinity_wide_style_multi_drop_geometr
     });
     let snap_geom_down = rt.frame_snapshot(0.0).snapshot;
     let geom_down = collect_carets(&snap_geom_down);
+    assert_eq!(geom_down.len(), 1);
     assert_eq!(geom_down[0].3, Some(1));
     assert_eq!(geom_down[0].4, Some(3));
+    assert!((geom_down[0].5.expect("geom downstream anchor_x") - geom_el.rect[0]).abs() < 1e-3);
+    assert!((geom_down[0].2[0] - geom_el.rect[0]).abs() < 1e-3);
+
+    // Secondary multi-caret on El::text_geometry uses geometry (20 pt step), not shaped flow.
+    rt.update(|s, _| {
+        s.geom.set_selection(4, 4);
+        s.geom.affinity = Affinity::Downstream;
+        assert!(s.geom.add_caret(1));
+    });
+    let snap_geom_multi = rt.frame_snapshot(0.0).snapshot;
+    let geom_multi = collect_carets(&snap_geom_multi);
+    assert_eq!(geom_multi.len(), 2);
+    assert_eq!(geom_multi[1].1, CaretKind::Secondary);
+    assert_eq!(geom_multi[1].3, Some(0));
+    assert_eq!(geom_multi[1].4, Some(1));
+    assert!((geom_multi[1].5.expect("geom secondary anchor_x") - (geom_el.rect[0] + 20.0)).abs() < 1e-3);
+    assert!((geom_multi[1].2[0] - (geom_el.rect[0] + 16.0)).abs() < 1e-3);
+
+    // Drag-and-drop insertion caret on El::text_geometry honors geometry + Upstream/Downstream.
+    rt.update(|s, _| {
+        s.geom.clear_extra_carets();
+        s.geom.focused = false;
+    });
+    let _ = rt.frame_snapshot(0.0);
+    rt.core_mut().edit.text_drag.set_external_caret(Some(
+        crate::runtime::selection::drag::DropCaret {
+            path: geom_el.path.clone(),
+            byte: 3,
+            side: Affinity::Upstream,
+        },
+    ));
+    let snap_geom_drop = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    let geom_drop = collect_carets(&snap_geom_drop);
+    assert_eq!(geom_drop.len(), 1);
+    assert_eq!(geom_drop[0].1, CaretKind::Primary);
+    assert_eq!(geom_drop[0].3, Some(0));
+    assert_eq!(geom_drop[0].4, Some(3));
+    assert!((geom_drop[0].5.expect("geom drop anchor_x") - (geom_el.rect[0] + 60.0)).abs() < 1e-3);
+    assert!((geom_drop[0].2[0] - (geom_el.rect[0] + 56.0)).abs() < 1e-3);
+    rt.core_mut().edit.text_drag.set_external_caret(None);
 
     // 6. Read-only selectable caret-browsing cursor emits matching line_index/byte_offset/anchor_x.
     rt.update(|s, _| s.geom.focused = false);

@@ -41,6 +41,35 @@ fn flow_snapshot_caret(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn geometry_snapshot_caret(
+    g: &[crate::el::TextGeometryLine],
+    content: &str,
+    drawn_byte: usize,
+    affinity: parley::Affinity,
+    fallback_rect: Option<[f32; 4]>,
+    style: Option<crate::CaretStyle>,
+    r: [f32; 4],
+    tk: f32,
+    s: f32,
+    inv_s: f32,
+) -> Option<SnapshotCaret> {
+    let resolved = crate::el::TextGeometryLine::caret_with_affinity(g, content, drawn_byte, affinity);
+    let rect = match resolved {
+        Some((_, c)) => crate::runtime::paint::helpers::geometry_caret_pixel_rect(r, c, tk, s, style),
+        None => fallback_rect?,
+    };
+    Some(SnapshotCaret {
+        rect,
+        line_index: resolved
+            .map(|(li, _)| li)
+            .or_else(|| crate::el::TextGeometryLine::visual_line(g, content, drawn_byte, affinity).map(|(li, _)| li)),
+        byte_offset: Some(drawn_byte),
+        anchor_x: resolved.map(|(_, c)| (r[0] + c[0] * tk * s) * inv_s),
+    })
+}
+
 /// Trims `rect_pt`'s vertical extent against recent same-scope `PaintCommand::Fill` selection or
 /// highlight rects with matching `role` and `color` on a different visual line (mirroring
 /// `selectable::clamp_vertical_overlap` for `Runtime::frame_snapshot`).
@@ -186,7 +215,7 @@ impl RuntimeCore {
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
         let Some(inp_check) = self.tree.nodes[i].input.as_ref() else { return };
-        let is_secure = self.tree.node_is_secure(i);
+        let is_secure = self.tree.node_is_secure(i) || inp_check.edit.is_secure();
         let empty_for_pl = inp_check.edit.text.is_empty()
             && inp_check.edit.preedit().is_none()
             && !inp_check.placeholder.is_empty();
@@ -364,6 +393,26 @@ impl RuntimeCore {
             }
         }
 
+        let hidden_secure_anchor = if masked.is_none()
+            && is_secure
+            && !departing
+            && ((self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.edit.focused)
+                && input_caret.is_some())
+                || self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some())
+        {
+            self.hidden_secure_caret_anchor(i, x0, x1, s, inv_s, tk)
+        } else {
+            None
+        };
+        let apply_hidden_secure = |mut caret: SnapshotCaret| -> SnapshotCaret {
+            if let Some((line_index, byte_offset, anchor_x)) = hidden_secure_anchor {
+                caret.line_index = line_index;
+                caret.byte_offset = byte_offset;
+                caret.anchor_x = anchor_x;
+            }
+            caret
+        };
+
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let e = &inp.edit;
@@ -438,18 +487,12 @@ impl RuntimeCore {
             }
             if (a == b || e.is_composing()) && let Some(rect) = input_caret {
                 let drawn_byte = crate::runtime::caret_index(e, content).min(content.len());
-                carets.primary = Some(if let Some(g) = inp.geometry.as_deref() {
-                    SnapshotCaret {
-                        rect,
-                        line_index: crate::el::TextGeometryLine::visual_line(g, content, drawn_byte, e.affinity)
-                            .map(|(li, _)| li),
-                        byte_offset: Some(drawn_byte),
-                        anchor_x: crate::el::TextGeometryLine::caret(g, content, drawn_byte)
-                            .map(|c| (r[0] + c[0] * tk * s) * inv_s),
-                    }
+                let primary = if let Some(g) = inp.geometry.as_deref() {
+                    geometry_snapshot_caret(g, content, drawn_byte, e.affinity, Some(rect), inp.caret_style, r, tk, s, inv_s)
                 } else {
-                    flow_snapshot_caret(flow, rect, drawn_byte, e.affinity, origin[0], tk, inv_s)
-                });
+                    Some(flow_snapshot_caret(flow, rect, drawn_byte, e.affinity, origin[0], tk, inv_s))
+                };
+                carets.primary = primary.map(apply_hidden_secure);
             }
             if e.has_extra_carets() && e.preedit().is_none() {
                 for (sa, sf, aff) in e.secondary_carets() {
@@ -463,10 +506,17 @@ impl RuntimeCore {
                         }
                     } else if input_caret.is_some() {
                         let drawn_byte = e.display_index(sf).min(content.len());
-                        let rect = Self::caret_rect_for_flow(
-                            flow, spec, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
-                        );
-                        carets.secondary.push(flow_snapshot_caret(flow, rect, drawn_byte, aff, origin[0], tk, inv_s));
+                        let secondary = if let Some(g) = inp.geometry.as_deref() {
+                            geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
+                        } else {
+                            let rect = Self::caret_rect_for_flow(
+                                flow, spec, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
+                            );
+                            Some(flow_snapshot_caret(flow, rect, drawn_byte, aff, origin[0], tk, inv_s))
+                        };
+                        if let Some(caret) = secondary {
+                            carets.secondary.push(apply_hidden_secure(caret));
+                        }
                     }
                 }
             }
@@ -502,11 +552,19 @@ impl RuntimeCore {
         if !departing
             && let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
         {
-            let drawn_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
-            let rect = Self::caret_rect_for_flow(
-                flow, spec, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
-            );
-            carets.primary = Some(flow_snapshot_caret(flow, rect, drawn_byte, side, origin[0], tk, inv_s));
+            let content = spec.display_str(Some(inp));
+            let drawn_byte = e.display_index(byte).min(content.len());
+            let drop_caret = if let Some(g) = inp.geometry.as_deref() {
+                geometry_snapshot_caret(g, content, drawn_byte, side, None, inp.caret_style, r, tk, s, inv_s)
+            } else {
+                let rect = Self::caret_rect_for_flow(
+                    flow, spec, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                );
+                Some(flow_snapshot_caret(flow, rect, drawn_byte, side, origin[0], tk, inv_s))
+            };
+            if let Some(caret) = drop_caret {
+                carets.primary = Some(apply_hidden_secure(caret));
+            }
         }
 
         // Spellcheck markers (emit flat underline rect with `role: "spelling"`).
