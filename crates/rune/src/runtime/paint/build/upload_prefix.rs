@@ -463,8 +463,7 @@ impl RuntimeCore {
             let (mut span_count, mut proof_compared) = (0u8, 0u64);
             if let Some(hold) = hold_proof {
                 proof_compared = hold.proof_compared_instances;
-                if hold.span_count > 0
-                    && cur_len >= MIN_UPLOAD_PREFIX_INSTANCES
+                if cur_len >= MIN_UPLOAD_PREFIX_INSTANCES
                     && base.2 >= MIN_UPLOAD_PREFIX_INSTANCES
                     && self.cert_frame_preconditions()
                 {
@@ -479,6 +478,13 @@ impl RuntimeCore {
                     }
                     if span_count > 0 {
                         prefix_has_layers |= hold.prefix_has_layers;
+                    }
+                    if hold.suffix_len > suffix_len {
+                        spans::salvage_hold_suffix_spans(
+                            hold, pre_len, cur_len, prefix_len, suffix_len,
+                            (dirty_min, dirty_max_end), any_delta,
+                            &mut clean_spans, &mut span_count, &mut prefix_has_layers,
+                        );
                     }
                 }
             }

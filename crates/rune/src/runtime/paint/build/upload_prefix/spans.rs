@@ -182,6 +182,57 @@ pub(super) fn merge_clean_span(
     }
 }
 
+/// Salvages clean interior spans from a promoted `Hold` proof's certified trailing suffix when the
+/// follow-up splice shrinks or invalidates `suffix_len` (e.g. a variable-arity trailing shape
+/// splice where `[hold_suffix_start..dirty_min)` remains untouched at identical offsets).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn salvage_hold_suffix_spans(
+    hold: crate::render::upload::prefix::UploadPrefixProof,
+    pre_len: usize,
+    cur_len: usize,
+    prefix_len: usize,
+    suffix_len: usize,
+    dirty: (usize, usize),
+    any_delta: bool,
+    clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS],
+    span_count: &mut u8,
+    prefix_has_layers: &mut bool,
+) {
+    if hold.suffix_len <= suffix_len || pre_len != hold.base_len {
+        return;
+    }
+    let (dirty_min, dirty_max_end) = dirty;
+    let hold_suffix_start = hold.base_len.saturating_sub(hold.suffix_len);
+    let shared_cap = cur_len
+        .min(hold.base_len)
+        .min(cur_len.saturating_sub(suffix_len));
+    let mut try_push = |start: usize, end: usize| {
+        if end.saturating_sub(start) < MIN_CLEAN_SPAN_INSTANCES || end > u32::MAX as usize {
+            return;
+        }
+        let cand = UploadCleanSpan::new(start as u32, end as u32);
+        let count = (*span_count as usize).min(MAX_INTERIOR_CLEAN_SPANS);
+        if clean_spans[..count]
+            .iter()
+            .any(|sp| cand.start < sp.end && sp.start < cand.end)
+        {
+            return;
+        }
+        merge_clean_span(
+            clean_spans,
+            span_count,
+            cand,
+            hold.prefix_has_layers,
+            prefix_has_layers,
+        );
+    };
+    try_push(hold_suffix_start.max(prefix_len), dirty_min.min(shared_cap));
+    if !any_delta {
+        let post_start = dirty_max_end.max(hold_suffix_start).max(prefix_len);
+        try_push(post_start, shared_cap);
+    }
+}
+
 impl RuntimeCore {
     /// Collects exact sorted, disjoint `[start, end)` exclusion intervals for every custom layer
     /// draw (widened to its enclosing `SELF_LAYER` scope), failing closed on capacity overflow or

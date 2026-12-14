@@ -127,6 +127,8 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
+    /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
+    pub(in crate::runtime::paint) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
@@ -495,7 +497,6 @@ impl RuntimeCore {
             && self.quiet_splice_frame_preconditions()
             && !self.paint.fast.had_painted_loop
             && !self.paint.animated_icons_shown()
-            && self.paint.host_dot_cycles().is_empty()
     }
 
     /// Frame preconditions for `try_splice_dirty_versioned_shapes` on a quiet fallback draw
@@ -773,5 +774,7 @@ pub(in crate::runtime::paint) struct LoopShapePlan {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dot_cycle_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_tests;

@@ -351,9 +351,10 @@ fn hold_promotion_splice_preserves_disjoint_interior_clean_spans() {
     rt.core_mut()
         .note_upload_prefix_submitted(paint0, Some(proof0), prev0.len());
 
-    // Early LiveText change stops leading prefix (< 64) while 80-instance clean block certifies as
-    // an interior clean span during the Hold build; promoting the trailing shape_with_rev leaf
-    // (including variable-arity +1 shift) must preserve that disjoint interior clean span.
+    // 1. Same-arity early LiveText ("h0" -> "h1") stops leading prefix (< 64) while `mid-clean`
+    //    and held `tail-chart` certify as a trailing suffix (`suffix_len >= 80`) during Hold;
+    //    promoting `tail-chart` with a variable-arity +1 shift invalidates `suffix_len` and must
+    //    salvage `mid-clean` into `promoted.span_count >= 1`.
     rt.state.head.set("h1");
     extra.set(true);
     rev.set(1);
@@ -370,7 +371,11 @@ fn hold_promotion_splice_preserves_disjoint_interior_clean_spans() {
         .upload_prefix_proof(false)
         .expect("hold frame proof");
     assert!(hold_proof.prefix_len < 64);
-    assert!(hold_proof.span_count >= 1);
+    assert!(
+        hold_proof.suffix_len >= 80,
+        "same-arity Hold frame must certify trailing mid-clean + tail-chart as suffix (got {})",
+        hold_proof.suffix_len
+    );
 
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(rt.core().last_repaint_spliced());
@@ -381,13 +386,121 @@ fn hold_promotion_splice_preserves_disjoint_interior_clean_spans() {
     assert_eq!(promoted.base_stream_gen, proof0.next_stream_gen);
     assert!(
         promoted.span_count >= 1,
-        "promoted Hold splice must preserve disjoint clean_spans (got span_count=0)"
+        "promoted Hold splice must salvage disjoint clean_spans from Hold suffix (got span_count=0)"
     );
     assert!(promoted.total_clean_instances() >= 64);
     for &sp in promoted.clean_spans() {
         assert!(same(
             &rt.instances[sp.start as usize..sp.end as usize],
             &prev0[sp.start as usize..sp.end as usize],
+        ));
+    }
+
+    // 2. Variable-arity trailing LiveText ("t0" -> "t12") alongside same-arity early LiveText
+    //    ("h0" -> "h1") changes instance length during Hold so `suffix_len == 0` and Hold
+    //    directly certifies `mid-clean` as an interior clean span (`hold_proof.span_count >= 1`),
+    //    which variable-arity `tail-chart` promotion preserves disjointly.
+    struct DirectSpanHoldScene {
+        head: LiveText,
+        tail: LiveText,
+        rev: Rc<Cell<u64>>,
+        extra: Rc<Cell<bool>>,
+    }
+    fn direct_view(s: &DirectSpanHoldScene, _: &mut Cx<DirectSpanHoldScene>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let extra = Rc::clone(&s.extra);
+        let font = TextStyle::new(11.0, 400.0);
+        col()
+            .key("root")
+            .size(320.0, 640.0)
+            .fill(rgb(0.08, 0.09, 0.12))
+            .child(
+                text("h0")
+                    .key("early-dirty")
+                    .size(160.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.head),
+            )
+            .child(clean_block("mid-clean", 80))
+            .child(
+                el().key("tail-chart")
+                    .size(160.0, 24.0)
+                    .shape_with_rev(Rc::clone(&s.rev), move |[_w, h], _, sh| {
+                        let sh = sh
+                            .rect([0.0, 0.0, 16.0 + rev.get() as f32 * 4.0, h], rgb(0.9, 0.4, 0.2))
+                            .rect([64.0, 0.0, 12.0, h], rgb(0.2, 0.7, 0.9));
+                        if extra.get() {
+                            sh.rect([100.0, 0.0, 10.0, h], rgb(0.5, 0.8, 0.3))
+                        } else {
+                            sh
+                        }
+                    }),
+            )
+            .child(
+                text("t0")
+                    .key("tail-dirty")
+                    .size(160.0, 18.0)
+                    .font(font)
+                    .color(Color::WHITE)
+                    .live_text(&s.tail),
+            )
+    }
+    let rev2 = Rc::new(Cell::new(0u64));
+    let extra2 = Rc::new(Cell::new(false));
+    let mut rt2 = Runtime::new(
+        DirectSpanHoldScene {
+            head: LiveText::new("h0"),
+            tail: LiveText::new("t0"),
+            rev: Rc::clone(&rev2),
+            extra: Rc::clone(&extra2),
+        },
+        direct_view,
+        (320.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt2.set_paint_keep_strict(true);
+    rt2.set_paint_keep_copies(true);
+    rt2.frame(0.0);
+    let prev2 = rt2.instances.clone();
+    let paint2 = rt2.core().paint_count();
+    let proof2 = rt2.core().upload_prefix_proof(false).expect("frame-0 proof");
+    rt2.core_mut()
+        .note_upload_prefix_submitted(paint2, Some(proof2), prev2.len());
+
+    rt2.state.head.set("h1");
+    rt2.state.tail.set("t12");
+    extra2.set(true);
+    rev2.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt2,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(1.0 / 60.0);
+        },
+    );
+    let hold_proof2 = rt2
+        .core()
+        .upload_prefix_proof(false)
+        .expect("direct-span hold proof");
+    assert!(hold_proof2.prefix_len < 64);
+    assert_eq!(hold_proof2.suffix_len, 0);
+    assert!(hold_proof2.span_count >= 1);
+
+    assert!(rt2.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt2.core().last_repaint_spliced());
+    let promoted2 = rt2
+        .core()
+        .upload_prefix_proof(false)
+        .expect("direct-span promoted proof");
+    assert_eq!(promoted2.base_stream_gen, proof2.next_stream_gen);
+    assert!(promoted2.span_count >= 1);
+    assert!(promoted2.total_clean_instances() >= 64);
+    for &sp in promoted2.clean_spans() {
+        assert!(same(
+            &rt2.instances[sp.start as usize..sp.end as usize],
+            &prev2[sp.start as usize..sp.end as usize],
         ));
     }
 }

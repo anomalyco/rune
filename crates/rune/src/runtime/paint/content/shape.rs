@@ -437,6 +437,12 @@ impl RuntimeCore {
                 ok = false; break;
             }
             shape_patch::apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
+            let host_dots = self.paint.host_dot_cycles();
+            if shape_patch::slice_overlaps_host_dot_cycles(&self.instances[abs_start..abs_end], host_dots)
+                || shape_patch::slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+            {
+                ok = false; break;
+            }
             patches.push(ActivePatch {
                 node_idx: i,
                 node_id: n.id,
