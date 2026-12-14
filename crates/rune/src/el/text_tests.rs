@@ -215,6 +215,9 @@ fn single_line_input_enables_flex_shrink_and_zero_min_width_without_clobbering_o
     assert_eq!(shrink_after.style.flex_shrink(), 2.5);
     assert_eq!(shrink_after.style.min_size().width, length(0.0));
 
+    assert_eq!(text_input(&edit, style).shrink_by(0.0).single_line().style.flex_shrink(), 1.0);
+    assert_eq!(text_input(&edit, style).single_line().shrink_by(0.0).style.flex_shrink(), 0.0);
+
     let static_txt = text("static").single_line();
     assert_eq!(static_txt.style.flex_shrink(), 0.0);
     assert!(static_txt.style.min_size().width.is_auto());

@@ -440,9 +440,10 @@ impl El {
     /// Keep a text field to one line: long text scrolls sideways under the caret instead of
     /// wrapping. Fields are multi-line by default.
     ///
-    /// On a [`text_input`], sets `flex-shrink: 1` (when still `0`) and lowers an automatic
-    /// `min-width` to `0` so the field shrinks to fit a flex row and scrolls sideways instead of
-    /// overflowing its parent, while preserving any explicit [`El::min_w`], [`El::shrink_by`],
+    /// On a [`text_input`], sets `flex-shrink: 1` when currently `0` (preserving any positive
+    /// shrink factor; call `.shrink_by(0.0)` after `.single_line()` to disable shrinking) and
+    /// lowers an automatic `min-width` to `0` so the field shrinks to fit a flex row and scrolls
+    /// sideways instead of overflowing its parent, while preserving any explicit [`El::min_w`]
     /// and `min-height`. Has no effect on non-input elements.
     pub fn single_line(mut self) -> Self {
         let mut dropped = Vec::new();

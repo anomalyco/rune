@@ -981,7 +981,7 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
 - `El::shortcut_hint(self, keys: impl Into<String>) -> Self` — The keyboard shortcut that does what this control does, as the platform writes it (`"Ctrl+S"`, `"⌘S"`), for assistive technology to read. [crates/rune/src/el/a11y/actions.rs:8]
 - `El::shrink(self) -> Self` — Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0`, preserving any explicit `El::min_w` regardless of call order and leaving `min-height` untouched (nested… [crates/rune/src/el/layout/place.rs:156]
 - `El::shrink_by(self, factor: f32) -> Self` — Sets `flex-shrink` to `factor`, so siblings give up space at different rates when a flex container narrows. [crates/rune/src/el/layout/place.rs:187]
-- `El::single_line(self) -> Self` — Keep a text field to one line: long text scrolls sideways under the caret instead of wrapping. [crates/rune/src/el/text/wrap.rs:447]
+- `El::single_line(self) -> Self` — Keep a text field to one line: long text scrolls sideways under the caret instead of wrapping. [crates/rune/src/el/text/wrap.rs:448]
 - `El::size(self, w: f32, h: f32) -> Self` [crates/rune/src/el/layout.rs:258]
 - `El::skew_xy(self, ax: f32, ay: f32) -> Self` — Skew (shear) this element and its entire subtree by `(ax, ay)` radians about its `origin`, matching CSS `skew(ax, ay)`: `(x, y) -> (x + tan(ax) * y, tan(ay) * x + y)` relative… [crates/rune/src/el/visuals/motion.rs:69]
 - `El::slant(self, radians: f32) -> Self` — Lean this element's own box horizontally by `radians` inside its layout rect: a positive angle moves the top edge to the right (like CSS `skewX(-radians)`), shortening each… [crates/rune/src/el/visuals/motion.rs:322]
