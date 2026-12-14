@@ -260,3 +260,92 @@ fn certified_preedit_display_matches_full_fx_hash_and_exact_box_capacity_across_
         }
     }
 }
+
+#[test]
+fn fx_hash_pair_from_prefix_matches_independent_full_hashes() {
+    use crate::secure::{fx_hash_aligned_prefix, fx_hash_bytes, fx_hash_pair_from_prefix};
+
+    for prefix_len in [0usize, 8, 16, 64] {
+        let prefix: Vec<u8> = (0..prefix_len)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xfe) as u8 | 1)
+            .collect();
+        let prefix_hash = fx_hash_aligned_prefix(&prefix);
+
+        for tail_a_len in 0..=41usize {
+            let mut full_a = Vec::with_capacity(prefix_len + tail_a_len);
+            full_a.extend_from_slice(&prefix);
+            full_a.extend(
+                (0..tail_a_len)
+                    .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xfe) as u8 | 1),
+            );
+            let expected_a = fx_hash_bytes(&full_a);
+
+            for tail_b_len in 0..=41usize {
+                let mut full_b = Vec::with_capacity(prefix_len + tail_b_len);
+                full_b.extend_from_slice(&prefix);
+                full_b.extend(
+                    (0..tail_b_len)
+                        .map(|i| ((i.wrapping_mul(97).wrapping_add(13)) & 0xfe) as u8 | 1),
+                );
+                let expected_b = fx_hash_bytes(&full_b);
+
+                let (got_a, got_b) = fx_hash_pair_from_prefix(
+                    prefix_hash,
+                    &full_a[prefix_len..],
+                    full_a.len(),
+                    &full_b[prefix_len..],
+                    full_b.len(),
+                );
+                assert_eq!(
+                    (got_a, got_b),
+                    (expected_a, expected_b),
+                    "mismatch for prefix_len={prefix_len}, tail_a_len={tail_a_len}, tail_b_len={tail_b_len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn certified_preedit_display_interleaved_matches_full_hashes_across_transitions() {
+    let check_transitions = |base: &str, a: usize, b: usize| {
+        let mut edit = TextEdit::new(base);
+        edit.set_selection(a, b);
+        for pre in ["n", "に", "日本語"] {
+            let _ = edit.ime(&Ime::Preedit(pre.into(), Some((0, pre.len())), Vec::new()));
+            let cert = edit
+                .certified_preedit_display()
+                .expect("active preedit on plain field must certify");
+            let expected_text = format!("{}{}{}", &base[..a], pre, &base[b..]);
+            assert_eq!(cert.text.as_ref(), expected_text.as_str());
+            assert_eq!(cert.base_hash, TextEdit::hash_bytes(base.as_bytes()));
+            assert_eq!(cert.display_hash, TextEdit::hash_bytes(expected_text.as_bytes()));
+            assert_eq!(edit.certified_text_hash(), Some(cert.base_hash));
+            assert_eq!(
+                (cert.at, cert.removed, cert.inserted),
+                (a as u32, (b - a) as u32, pre.len() as u32)
+            );
+        }
+    };
+
+    check_transitions("", 0, 0);
+
+    let ascii = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for offset in 0..=17 {
+        check_transitions(ascii, offset, offset);
+    }
+    let mid = ascii.len() / 2;
+    check_transitions(ascii, mid, mid);
+    check_transitions(ascii, ascii.len(), ascii.len());
+    check_transitions(ascii, 5, 19);
+    check_transitions(ascii, 0, ascii.len());
+
+    let rich = "head😀\r\n日本語line\r\ntailé!";
+    let crlf_pos = rich.find("\r\n").unwrap();
+    let jp_pos = rich.find('日').unwrap();
+    check_transitions(rich, 0, 0);
+    check_transitions(rich, crlf_pos, crlf_pos);
+    check_transitions(rich, jp_pos, jp_pos);
+    check_transitions(rich, crlf_pos, jp_pos + '日'.len_utf8());
+    check_transitions(rich, rich.len(), rich.len());
+}
