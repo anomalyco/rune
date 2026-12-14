@@ -94,17 +94,17 @@ fn growth_card_only_snaps_vertical_reflow_inside_a_growth_stack() {
     // one): `apply_growth_stacks` creates no `GrowTrack`, so vertical reflow must still spring.
     for nested in [false, true] {
         let mut abs = Runtime::new(
-            false,
-            move |tall: &bool, _: &mut Cx<bool>| {
-                let c = card(if *tall { 120.0 } else { 40.0 });
-                let child = if nested { col().key("overlay").absolute(0.0, 0.0).child(c) } else { c.absolute(0.0, 0.0) };
+            (false, nested),
+            |s: &(bool, bool), _: &mut Cx<(bool, bool)>| {
+                let c = card(if s.0 { 120.0 } else { 40.0 });
+                let child = if s.1 { col().key("overlay").absolute(0.0, 0.0).child(c) } else { c.absolute(0.0, 0.0) };
                 col().w_full().h_full().growth(GrowthSpec::default()).child(child)
             },
             (300.0, 300.0),
             Env::new(true, 1.0),
         );
         abs.frame(0.0);
-        abs.update(|tall, _| *tall = true);
+        abs.update(|s, _| s.0 = true);
         abs.frame(1.0 / 60.0);
         let h = abs.presented("card").expect("out-of-flow card").0[3];
         assert!(h > 40.5 && h < 100.0, "out-of-flow growth_card (nested={nested}) should spring vertically instead of snapping (h={h})");
