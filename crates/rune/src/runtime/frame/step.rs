@@ -20,6 +20,7 @@ impl RuntimeCore {
     ) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
+        self.frame.frame_seq = self.frame.frame_seq.wrapping_add(1);
         self.commit.panic.clear_caught_in_frame();
         self.interaction_frame_begins();
         let mut live_woke = self.take_live_wake();
@@ -114,8 +115,8 @@ impl RuntimeCore {
                 self.catch_up_motion(catch_up);
             }
             self.step_keyboard_inset(catch_up + dt);
-            if check_t.is_some() {
-                self.motion.note_loop_clock_step(self.clock, self.t);
+            if let Some(target_t) = check_t {
+                self.motion.keep_loops_on_checked_clock(self.clock, target_t, self.time_scale, dt);
             } else {
                 self.motion
                     .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);

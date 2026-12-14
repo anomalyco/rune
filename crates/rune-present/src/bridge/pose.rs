@@ -574,6 +574,9 @@ impl PresentBridge {
         if !self.wants_lazy_pose_arm() {
             self.pose_arm_yield = PoseArmYield::Healthy;
         }
+        if self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS {
+            self.last_arm_attempted_rev = 0;
+        }
         if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
             let _ = self.mark_discarded(plan.encoded_frame_id);
             self.retire_gpu_frame(plan.encoded_frame_id);
