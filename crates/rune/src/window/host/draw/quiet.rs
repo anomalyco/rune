@@ -190,13 +190,14 @@ pub(super) fn quiet_tick_eligible(
     host_ready: bool,
     renderer_srgb: bool,
 ) -> bool {
+    let virtual_fill_sole = rt.virtual_fill_sole_pending();
     host_ready
         && frame_decision != crate::window::surface::FrameDecision::PoseOnly
         && !rt.has_active_scroll_coast()
         && !rt.paint.has_compositor_markers()
         && rt.live_visible()
         && !rt.has_pending_input()
-        && !rt.stale()
+        && (!rt.stale() || virtual_fill_sole)
         && !rt.live_pending()
         && !rt.has_pending_frame_captures()
         && !rt.has_pending_subtree_captures()
@@ -347,7 +348,10 @@ impl WindowFrame<'_> {
                         && !frame_moving
                         && ((self.from_display_tick && self.may_skip_native_present(l))
                             || (!renderer.async_pipelines_pending()
-                                && self.desktop_quiet_redraw(l)))
+                                && self.desktop_quiet_redraw(l))
+                            || (self.host.app.rt().virtual_fill_sole_pending()
+                                && self.may_skip_native_present(l)
+                                && !self.host.in_unsolicited_os_paint()))
                         && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
                             && crate::window::is_wide_color_config(&l.config)),
                     renderer.srgb_blend(),
@@ -927,6 +931,70 @@ mod tests {
         assert!(
             !desktop_quiet_redraw_eligible(false, true, true, true, false),
             "macOS/mobile display-link path is handled separately"
+        );
+    }
+
+    #[test]
+    fn virtual_fill_offscreen_batch_matches_presented_visible_digest_without_drawable() {
+        use std::borrow::Cow;
+        use crate::window::surface::{FrameDecision, Presented, PresentedSurface};
+        use crate::{Color, Env, GrowthSpec, Runtime, ScrollSpec, VirtualFill, col, el};
+
+        let keys: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
+        let mut rt = Runtime::new(
+            keys,
+            |keys: &Vec<String>, _| {
+                let list = col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_fill(VirtualFill::Budgeted)
+                    .virtual_rows(
+                        keys.len(),
+                        58.0,
+                        |k: &Vec<String>, i| Cow::Borrowed(k[i].as_str()),
+                        |_: &Vec<String>, _| el().w_full().h(58.0).fill(Color::WHITE),
+                    );
+                col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list)
+            },
+            (640.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_live_visible(true);
+        assert!(rt.frame(1.0 / 60.0), "Frame 1 schedules follow-up VIRTUAL_FILL");
+        let srgb = rt.core().srgb_blend();
+        assert!(quiet_tick_eligible(rt.core(), FrameDecision::Full, true, srgb));
+
+        let cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width: 640,
+            height: 320,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+        };
+        let surf = PresentedSurface { swap: 1, has_alpha: false, corners: 0.0 };
+        let mut presented = None;
+        Presented::settle_with_policy(&mut presented, rt.core(), &cfg, surf, true, None, true, false, true);
+        let len_f1 = rt.core().instances.len();
+
+        // Frame 2 mounts clipped off-screen overscan rows with uniform estimated height:
+        // total instances grow, while visible instances stay byte-identical -> no drawable needed!
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().instances.len() > len_f1, "virtual_fill batch must mount offscreen rows");
+        assert!(
+            presented.as_ref().unwrap().unchanged_tick_surface(rt.core(), &cfg, surf),
+            "purely off-screen virtual_fill batch must settle unchanged without nextDrawable()",
+        );
+
+        // Scrolling changes visible rows -> must immediately report changed and draw.
+        rt.wheel(100.0, 100.0, -60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !presented.as_ref().unwrap().unchanged_tick_surface(rt.core(), &cfg, surf),
+            "visible scroll change must fail unchanged check and acquire drawable",
         );
     }
 }

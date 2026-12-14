@@ -325,3 +325,94 @@ fn window_spec_on_rest_propagates_dirty_return() {
     assert!(win.rt().stale());
     assert_eq!(win.rt.with_state_ref(|s| (s.rests, s.label)), (1, "replaced"));
 }
+
+#[test]
+fn visible_give_back_runs_on_rest_before_rt_rest_so_dropped_pixels_free_same_turn() {
+    use crate::Pixels;
+    use std::cell::RefCell;
+
+    struct TileState {
+        cached: RefCell<Option<Pixels>>,
+    }
+    let px = Pixels::from_rgba(256, 256, [12, 34, 56, 255].repeat(256 * 256));
+    let init_px = px.clone();
+    let spec = AppSpec::new(
+        "PreRestDrop",
+        (320.0, 240.0),
+        move || TileState { cached: RefCell::new(Some(init_px.clone())) },
+        |_, _| el().size(320.0, 240.0),
+    );
+    let app = App::new(spec).on_rest(|s: &mut TileState, _| {
+        s.cached.borrow_mut().take();
+        false
+    });
+    let mut win = TypedWindowApp::from_app(app, noop_waker());
+    render_until_settled(&mut win);
+    // Place tile into atlas, end frame (so it is Settled { on_screen: true }), then drop our local clone.
+    let placed = win.rt_mut().images.place(&px, [256.0, 256.0]).unwrap();
+    win.rt_mut().images.end_frame();
+    drop(px);
+    assert_eq!(win.rt().images.pages.len(), 1);
+    assert_eq!(placed.page, 0);
+
+    // Visible give_back_app invokes on_rest BEFORE rt.rest(): dropping the last Pixels handle inside
+    // on_rest makes strong_count == 0 during the same rest turn, freeing page 0 immediately.
+    assert!(!give_back_app(&mut win, false, false));
+    assert!(
+        win.rt().images.pages.is_empty(),
+        "Pixels dropped inside on_rest must free its atlas page on the same give_back_app turn",
+    );
+}
+
+#[test]
+fn rest_cross_page_compaction_remaps_instance_page_index_and_uv() {
+    use crate::Pixels;
+    use crate::render::{IMAGE_ATLAS_SIZE, KIND_IMAGE};
+
+    let p0_keep = Pixels::from_rgba(512, 512, [10, 20, 30, 255].repeat(512 * 512));
+    let p0_drop: Vec<Pixels> = (0..3).map(|i| Pixels::from_rgba(512, 512, [i as u8, 1, 2, 255].repeat(512 * 512))).collect();
+    let p1_drop: Vec<Pixels> = (0..4).map(|i| Pixels::from_rgba(512, 512, [i as u8, 3, 4, 255].repeat(512 * 512))).collect();
+    let p2_keep = Pixels::from_rgba(512, 512, [220, 110, 40, 255].repeat(512 * 512));
+
+    let spec = AppSpec::new("CrossPageRemap", (600.0, 600.0), || (), |_, _| el().size(600.0, 600.0));
+    let mut win = TypedWindowApp::from_app(App::new(spec), noop_waker());
+    render_until_settled(&mut win);
+    let rt = win.rt_mut();
+    assert_eq!(rt.images.place(&p0_keep, [512.0; 2]).unwrap().page, 0);
+    for p in &p0_drop { rt.images.place(p, [512.0; 2]).unwrap(); }
+    for p in &p1_drop { rt.images.place(p, [512.0; 2]).unwrap(); }
+    let p2_orig = rt.images.place(&p2_keep, [512.0; 2]).unwrap();
+    assert_eq!(p2_orig.page, 2);
+    rt.images.end_frame();
+
+    let p0_now = rt.images.place(&p0_keep, [512.0; 2]).unwrap();
+    let p2_now = rt.images.place(&p2_keep, [512.0; 2]).unwrap();
+    assert_eq!((p0_now.page, p2_now.page), (0, 2));
+    rt.images.end_frame();
+    // Synthesize visible KIND_IMAGE instances sampling p0_keep and p2_keep on page 2.
+    let make_img_inst = |page: usize, rect: [u32; 4], x: f32| crate::render::Instance {
+        rect: [x, 0.0, 64.0, 64.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32],
+        clip: [0.0, 0.0, 600.0, 600.0],
+        fade: [0; 4],
+    };
+    rt.instances.push(make_img_inst(0, p0_now.rect, 0.0));
+    rt.instances.push(make_img_inst(2, p2_now.rect, 80.0));
+    let p2_idx = rt.instances.len() - 1;
+
+    rt.rest();
+    assert_eq!(rt.images.pages.len(), 1, "page 2 must compact onto page 0 and truncate");
+    let moved_inst = rt.instances[p2_idx];
+    let expected = rt.images.place(&p2_keep, [512.0; 2]).unwrap();
+    assert_eq!(expected.page, 0);
+    assert_eq!(moved_inst.params[0], 0.0, "KIND_IMAGE page index must remap 2 -> 0");
+    assert_eq!(moved_inst.uv[0], expected.rect[0] as f32, "remapped u0 must match relocated slot");
+    assert_eq!(moved_inst.uv[1], expected.rect[1] as f32, "remapped v0 must match relocated slot");
+    let rgba = rt.images.read_page_rgba(0);
+    let off = expected.rect[1] as usize * IMAGE_ATLAS_SIZE as usize * 4 + expected.rect[0] as usize * 4;
+    assert_eq!(&rgba[off..off + 4], &[220, 110, 40, 255]);
+}

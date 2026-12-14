@@ -471,6 +471,7 @@ impl RuntimeCore {
         if unseen_budgeted {
             self.images.rest_unseen();
         } else {
+            self.classify_settled_image_visibility();
             let moved = self.images.rest_with_moves();
             if !moved.is_empty() {
                 self.remap_compacted_image_uvs(&moved);
@@ -491,10 +492,80 @@ impl RuntimeCore {
         }
     }
 
-    /// Updates already-built `KIND_IMAGE` instance UVs in place — across both `self.instances` and
-    /// any saved retained-layer presenter streams — when [`ImageAtlas::rest_with_moves`] compacts
-    /// shelf pages to a smaller height, so wake/expose redraws and retained-layer recompositions
-    /// before the next `build()` sample the relocated atlas texels cleanly.
+    /// Whether incremental off-screen `virtual_fill` hydration is the sole pending frame work.
+    #[inline]
+    pub(crate) fn virtual_fill_sole_pending(&self) -> bool {
+        let fill_due = self.commit.virtual_fill.resuming(self.clock)
+            || self.commit.virtual_fill.is_active()
+            || self.commit.virtual_items.fill_resuming(self.clock);
+        fill_due
+            && !self.has_active_scroll_coast()
+            && !self.wheel_gesture_active()
+            && (self.anim_sources().is_empty() || self.anim_sources() == AnimSource::VIRTUAL_FILL)
+    }
+
+    /// Fast post-`on_rest` image atlas sweep used after unseen `GiveBackAll` (`all == true`).
+    pub(crate) fn sweep_images_after_on_rest(&mut self, unseen_budgeted: bool) {
+        if self.images.pages.is_empty() { return; }
+        if unseen_budgeted {
+            self.images.rest_unseen();
+        } else {
+            self.classify_settled_image_visibility();
+            let moved = self.images.rest_with_moves();
+            if !moved.is_empty() {
+                self.remap_compacted_image_uvs(&moved);
+                self.paint.keep.cycles.bump_paint();
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
+        }
+    }
+
+    /// Classifies settled `ImageAtlas` slots as `on_screen: true/false` from `self.instances` so
+    /// clipped off-screen overscan reloadable `RgbaGpuOnly` slots evict cleanly at rest.
+    fn classify_settled_image_visibility(&mut self) {
+        let vp_w = (self.viewport.0 * self.env.scale).ceil() as i32;
+        let vp_h = (self.viewport.1 * self.env.scale).ceil() as i32;
+        if self.instances.is_empty() || vp_w <= 0 || vp_h <= 0 || self.images.pages.is_empty()
+            || !self.element_shaders().is_empty()
+        {
+            return;
+        }
+        let mut visible_quads: Vec<(usize, [f32; 2])> = Vec::new();
+        let mut layer_vis: Vec<bool> = Vec::new();
+        for inst in &self.instances {
+            match inst.kind() {
+                Some(crate::render::Kind::Layer) => {
+                    let b = inst.layer_bounds();
+                    let overlaps = b[2] > b[0] && b[3] > b[1] && b[2] > 0.0 && b[3] > 0.0
+                        && b[0] < vp_w as f32 && b[1] < vp_h as f32;
+                    layer_vis.push(layer_vis.last().copied().unwrap_or(true) && overlaps);
+                }
+                Some(crate::render::Kind::LayerEnd) => { layer_vis.pop(); }
+                Some(crate::render::Kind::Image) => {
+                    let is_vis = layer_vis.last().copied().unwrap_or_else(|| inst.pixel_bounds(vp_w, vp_h) != [0; 4]);
+                    let page_f = inst.params[0];
+                    if is_vis && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
+                        && inst.uv[0].is_finite() && inst.uv[1].is_finite()
+                        && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
+                    {
+                        visible_quads.push((page_f as usize, [inst.uv[0], inst.uv[1]]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.images.mark_settled_visibility(|page, [sx, sy, sw, sh]| {
+            visible_quads.iter().any(|&(p, [u0, v0])| {
+                p == page && u0 >= sx as f32 && u0 < (sx + sw) as f32 && v0 >= sy as f32 && v0 < (sy + sh) as f32
+            })
+        });
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs and atlas page indices in place — across
+    /// both `self.instances` and any saved retained-layer presenter streams — when
+    /// [`ImageAtlas::rest_with_moves`] compacts shelf pages within or across pages, so wake/expose
+    /// redraws and retained-layer recompositions before the next `build()` sample cleanly.
     fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         remap_image_uvs_slice(&mut self.instances, moved);
         if let Some(bridge) = self.paint.present.as_deref_mut() {
@@ -502,7 +573,7 @@ impl RuntimeCore {
                 |instances| {
                     instances
                         .iter()
-                        .any(|inst| relocated_image_uv_delta(inst, moved).is_some())
+                        .any(|inst| relocated_image_uv_target(inst, moved).is_some())
                 },
                 |instances| remap_image_uvs_slice(instances, moved),
             );
@@ -663,10 +734,10 @@ impl RuntimeCore {
     }
 }
 
-fn relocated_image_uv_delta(
+fn relocated_image_uv_target(
     inst: &Instance,
     moved: &[crate::pixels::RelocatedSlot],
-) -> Option<[f32; 2]> {
+) -> Option<(usize, [f32; 2])> {
     if inst.params[1] != KIND_IMAGE {
         return None;
     }
@@ -680,7 +751,7 @@ fn relocated_image_uv_delta(
         return None;
     }
     for mv in moved {
-        if mv.page != page {
+        if mv.old_page != page {
             continue;
         }
         let [ox, oy, ow, oh] = mv.old;
@@ -690,7 +761,7 @@ fn relocated_image_uv_delta(
             && v0 >= oy as f32
             && v0 < (oy + oh) as f32
         {
-            return Some([nx as f32 - ox as f32, ny as f32 - oy as f32]);
+            return Some((mv.new_page, [nx as f32 - ox as f32, ny as f32 - oy as f32]));
         }
     }
     None
@@ -702,7 +773,8 @@ fn remap_image_uvs_slice(
 ) -> bool {
     let mut changed = false;
     for inst in instances {
-        if let Some([dx, dy]) = relocated_image_uv_delta(inst, moved) {
+        if let Some((new_page, [dx, dy])) = relocated_image_uv_target(inst, moved) {
+            inst.params[0] = new_page as f32;
             inst.uv[0] += dx;
             inst.uv[1] += dy;
             changed = true;

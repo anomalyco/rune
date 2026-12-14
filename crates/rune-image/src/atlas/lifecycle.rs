@@ -5,9 +5,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{
-    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_PAGE_START_ROWS,
-    ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
+    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_ATLAS_SIZE,
+    IMAGE_PAGE_START_ROWS, ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
 };
+use crate::pixels::{FrameData, Pixels};
+use crate::slots::SlotExposure;
 
 impl ImageAtlas {
     /// Forgets dropped images everywhere, unshown live slots on pages `0..IMAGE_ATLAS_MAX_PAGES`
@@ -33,7 +35,7 @@ impl ImageAtlas {
         self.touched_slots.clear();
         let Self { pages, slots, shown_slots, .. } = self;
         slots.retain(pages, |&key, s, pages| {
-            let keep = s.touched
+            let keep = s.exposure.is_touched()
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
@@ -41,9 +43,7 @@ impl ImageAtlas {
                         pages[s.page].touched
                     });
             if keep {
-                let shown = std::mem::take(&mut s.touched);
-                s.shown = shown;
-                if shown {
+                if s.exposure.finish_frame() {
                     shown_slots.push(key);
                 }
             } else {
@@ -106,9 +106,46 @@ impl ImageAtlas {
         live
     }
 
+    /// Places `pixels` for off-screen overscan (`SlotExposure::OffscreenTouched` unless already
+    /// drawn on-screen in this frame), staying warm across active frames while allowing idle rest
+    /// to evict reloadable `RgbaGpuOnly` off-screen slots.
+    #[doc(hidden)]
+    pub fn place_offscreen(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<super::Placed> {
+        let key_guess = (pixels.id, 0);
+        let was_visible = self
+            .slots
+            .get(&key_guess)
+            .is_some_and(|s| s.exposure == SlotExposure::VisibleTouched);
+        let placed = self.place(pixels, drawn)?;
+        if !was_visible {
+            for (&(id, _), slot) in self.slots.iter_mut() {
+                if id == pixels.id
+                    && slot.page == placed.page
+                    && [slot.x, slot.y, slot.w, slot.h] == placed.rect
+                    && slot.exposure == SlotExposure::VisibleTouched
+                {
+                    slot.exposure = SlotExposure::OffscreenTouched;
+                }
+            }
+        }
+        Some(placed)
+    }
+
+    /// Refines `Settled { on_screen }` on every settled slot using `on_screen(page, rect)` before
+    /// idle rest eviction runs, so clipped off-screen overscan slots become `Settled { on_screen: false }`.
+    #[doc(hidden)]
+    pub fn mark_settled_visibility(&mut self, mut on_screen: impl FnMut(usize, [u32; 4]) -> bool) {
+        for slot in self.slots.values_mut() {
+            if slot.exposure.is_shown() {
+                let visible = on_screen(slot.page, [slot.x, slot.y, slot.w, slot.h]);
+                slot.exposure.set_settled_on_screen(visible);
+            }
+        }
+    }
+
     /// A window at rest (`window::rest`): forgets the images no element showed in the last
-    /// frame (or whose handles were dropped), the first page's included, compacts sparse shelf
-    /// pages when doing so reduces their power-of-two row height, shrinks shelf pages to their
+    /// frame (or whose handles were dropped), evicts off-screen overscan reloadable `RgbaGpuOnly`
+    /// slots, compacts sparse shelf pages within and across pages, shrinks shelf pages to their
     /// remaining rows, and frees the CPU copy of every page left empty.
     pub fn rest(&mut self) {
         self.rest_with_moves();
@@ -127,10 +164,22 @@ impl ImageAtlas {
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
-            let keep = s.shown && s.live.strong_count() > 0;
+            let (keep, notify_reload) = match s.exposure {
+                SlotExposure::Settled { on_screen: true } => (s.live.strong_count() > 0, true),
+                SlotExposure::Settled { on_screen: false } => match s.live.upgrade() {
+                    None => (false, false),
+                    Some(inner) if inner.has_reload_callback() => (false, false),
+                    Some(_) => (true, false),
+                },
+                SlotExposure::Cold | SlotExposure::OffscreenTouched | SlotExposure::VisibleTouched => {
+                    (false, true)
+                }
+            };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
-                Self::collect_gpu_only_reload(s, &mut reloads);
+                if notify_reload {
+                    Self::collect_gpu_only_reload(s, &mut reloads);
+                }
             }
             keep
         });
@@ -138,10 +187,11 @@ impl ImageAtlas {
         let moved = self.compact_shelf_pages_at_rest(&mut reloads);
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
-        }
-        if !moved.is_empty() {
             for m in &moved {
-                self.mark_page_dirty(m.page);
+                self.mark_page_dirty(m.new_page);
+                if m.old_page != m.new_page {
+                    self.mark_page_dirty(m.old_page);
+                }
             }
         }
         for i in 0..self.pages.len() {
@@ -188,7 +238,9 @@ impl ImageAtlas {
             }
         }
         if candidates.is_empty() {
-            return Vec::new();
+            let mut moved = Vec::new();
+            self.compact_shelf_pages_cross_page(&mut moved, reloads);
+            return moved;
         }
         let mut stats: Vec<(u64, u32)> = vec![(0, 0); self.pages.len()];
         let mut is_cand = vec![false; self.pages.len()];
@@ -227,7 +279,143 @@ impl ImageAtlas {
                 self.compact_shelf_page_bands(page_idx, &mut moved, reloads);
             }
         }
+        self.compact_shelf_pages_cross_page(&mut moved, reloads);
         moved
+    }
+
+    /// Downward cross-page bin-pack: moves every surviving slot off higher shelf pages `hi`
+    /// (`len-1..=1`) into free shelf space on lower compatible pages `0..hi` whenever all live
+    /// slots on `hi` fit, emptying trailing `4 MiB` pages for immediate truncation/GPU release.
+    fn compact_shelf_pages_cross_page(
+        &mut self,
+        moved: &mut Vec<RelocatedSlot>,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+    ) {
+        for hi in (1..self.pages.len()).rev() {
+            if !self.pages[hi].is_active() || !self.pages[hi].is_shelf() || self.pages[hi].live_slots == 0 {
+                continue;
+            }
+            let (hi_w, hi_cpu) = (self.pages[hi].width, !self.pages[hi].data().is_empty());
+            if hi_w == 0 { continue; }
+            let mut hi_slots: Vec<(crate::slots::SlotKey, [u32; 4])> = self
+                .slots.iter().filter(|(_, s)| s.page == hi)
+                .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h])).collect();
+            if hi_slots.is_empty() { continue; }
+            hi_slots.sort_unstable_by_key(|&(k, [x, y, w, h])| (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, k));
+            let mut plan = Vec::with_capacity(hi_slots.len());
+            let mut all_fit = true;
+            for &(key, old @ [_, _, w, h]) in &hi_slots {
+                let placed = (0..hi).find_map(|dst| {
+                    let p = &mut self.pages[dst];
+                    (p.is_active() && p.is_shelf() && p.width == hi_w && (!p.data().is_empty()) == hi_cpu)
+                        .then(|| p.shelves.alloc_shelf(w, h).map(|(nx, ny)| (dst, [nx, ny, w, h])))
+                        .flatten()
+                });
+                if let Some((dst, new_rect)) = placed { plan.push((key, old, dst, new_rect)); }
+                else { all_fit = false; break; }
+            }
+            if !all_fit {
+                for &(_, _, dst, [nx, ny, w, _]) in plan.iter().rev() { self.pages[dst].shelves.free(true, nx, ny, w); }
+                continue;
+            }
+            let mut grew_dst = Vec::new();
+            let hi_shown = self.pages[hi].shown;
+            for &(_, _, dst, _) in &plan {
+                let p = &mut self.pages[dst];
+                if p.shelves.used_rows() > p.height {
+                    p.height = p.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
+                    if !p.data().is_empty() {
+                        let new_len = p.width as usize * p.height as usize * 4;
+                        p.data_mut().resize(new_len, 0);
+                    }
+                    (p.full_upload, p.resized, p.gpu_uploaded, p.dirty_overflow) = (true, false, false, false);
+                    p.reset_deferred_gpu_only_uploaded();
+                    p.dirty = Some((0, p.height));
+                    p.dirty_rects.clear();
+                    p.bump_content_gen();
+                    if !grew_dst.contains(&dst) { grew_dst.push(dst); }
+                }
+                p.shown |= hi_shown;
+            }
+            for (key, old @ [ox, oy, w, h], dst, new @ [nx, ny, _, _]) in plan {
+                if hi_cpu {
+                    let (lo_slice, hi_slice) = self.pages.split_at_mut(hi);
+                    let (dst_page, src_page) = (&mut lo_slice[dst], &hi_slice[0]);
+                    let (stride, copy_bytes) = (hi_w as usize * 4, w as usize * 4);
+                    let (src_data, dst_data) = (src_page.data(), dst_page.data_mut());
+                    for line in 0..h as usize {
+                        let s_off = (oy as usize + line) * stride + ox as usize * 4;
+                        let d_off = (ny as usize + line) * stride + nx as usize * 4;
+                        if s_off + copy_bytes <= src_data.len() && d_off + copy_bytes <= dst_data.len() {
+                            dst_data[d_off..d_off + copy_bytes].copy_from_slice(&src_data[s_off..s_off + copy_bytes]);
+                        }
+                    }
+                    dst_page.record_dirty_rect(new, new);
+                    dst_page.mark_dirty_rows(ny, ny + h);
+                } else {
+                    let (mut moved_p, mut keep_p) = (Vec::new(), Vec::new());
+                    for mut p in self.pages[hi].pending.drain(..) {
+                        if p.same_slot(ox, oy, w) {
+                            p.x = p.x.saturating_sub(ox).saturating_add(nx);
+                            p.y = p.y.saturating_sub(oy).saturating_add(ny);
+                            (p.slot_x, p.slot_y) = (nx, ny);
+                            moved_p.push(p);
+                        } else { keep_p.push(p); }
+                    }
+                    self.pages[hi].pending = keep_p;
+                    let has_full = moved_p.iter().any(|p| !p.data.is_patch());
+                    for p in moved_p {
+                        let (py0, py1) = (p.y, p.y.saturating_add(p.h));
+                        self.pages[dst].queue_pending(p);
+                        self.pages[dst].mark_dirty_rows(py0, py1);
+                    }
+                    if !grew_dst.contains(&dst) && !has_full {
+                        let mut queued = false;
+                        if let Some(slot) = self.slots.get_mut(&key) && let Some(inner) = slot.live.upgrade() {
+                            if inner.is_gpu_only_released() {
+                                slot.generation = 0;
+                                reloads.push(inner);
+                                self.pages[dst].mark_dirty_rows(ny, ny + h);
+                                queued = true;
+                            } else if slot.frame == 0 {
+                                let data = inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
+                                if matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::RgbaGpuOnly { bytes: Some(_), .. }) {
+                                    self.pages[dst].queue_pending(crate::shelf::PendingWrite {
+                                        x: nx, y: ny, w, h, slot_x: nx, slot_y: ny, slot_w: w, slot_h: h,
+                                        level: key.1, frame: 0, disjoint: false, data: crate::shelf::PendingData::Frame(data),
+                                    });
+                                    self.pages[dst].mark_dirty_rows(ny, ny + h);
+                                    queued = true;
+                                }
+                            }
+                        }
+                        if !queued {
+                            self.pages[dst].full_upload = true;
+                            self.pages[dst].dirty = Some((0, self.pages[dst].height));
+                            self.pages[dst].bump_content_gen();
+                        }
+                    }
+                }
+                let (mut moved_d, mut keep_d) = (Vec::new(), Vec::new());
+                for mut e in self.pages[hi].deferred_gpu_only_releases.drain(..) {
+                    if (e.x, e.y, e.w, e.h) == (ox, oy, w, h) { (e.x, e.y, e.uploaded) = (nx, ny, false); moved_d.push(e); }
+                    else { keep_d.push(e); }
+                }
+                self.pages[hi].deferred_gpu_only_releases = keep_d;
+                self.pages[dst].deferred_gpu_only_releases.extend(moved_d);
+                self.slots.move_slot(&mut self.pages, &key, dst, nx, ny);
+                if let Some(slot) = self.slots.get_mut(&key) && dst < IMAGE_ATLAS_MAX_PAGES { slot.relocate = false; }
+                self.pages[hi].free_rect(ox, oy, w);
+                if let Some(pos) = moved.iter().position(|m| m.new_page == hi && m.new == old) {
+                    (moved[pos].new_page, moved[pos].new) = (dst, new);
+                    if moved[pos].old_page == dst && moved[pos].old == new { moved.swap_remove(pos); }
+                } else {
+                    moved.push(RelocatedSlot { old_page: hi, new_page: dst, old, new });
+                }
+            }
+            if !hi_cpu { for dst in grew_dst { self.collect_page_gpu_only_reloads(dst, true, reloads); } }
+            self.budget_indices_dirty = true;
+        }
     }
 
     fn compact_shelf_page_bands(
@@ -253,7 +441,8 @@ impl ImageAtlas {
                     slot.relocate = false;
                 }
                 moved.push(RelocatedSlot {
-                    page: page_idx,
+                    old_page: page_idx,
+                    new_page: page_idx,
                     old,
                     new: [slot.x, new_y, slot.w, slot.h],
                 });
@@ -311,7 +500,7 @@ impl ImageAtlas {
                 }
             }
             if old != new {
-                moved.push(RelocatedSlot { page: page_idx, old, new });
+                moved.push(RelocatedSlot { old_page: page_idx, new_page: page_idx, old, new });
             }
         }
         if self.pages[page_idx].data().is_empty() {
@@ -339,7 +528,7 @@ impl ImageAtlas {
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
-            let keep = s.shown || s.touched;
+            let keep = s.exposure.is_active();
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
@@ -447,7 +636,7 @@ impl ImageAtlas {
         };
         if !over(self.slots.len(), bytes, active) { return; }
         let mut evictable: Vec<((u64, usize), u64)> = self.slots.iter()
-            .filter(|(_, s)| !s.shown)
+            .filter(|(_, s)| !s.exposure.is_shown())
             .map(|(&k, s)| (k, s.last_frame))
             .collect();
         evictable.sort_unstable_by_key(|&(k, last)| (last, k));

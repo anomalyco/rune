@@ -630,7 +630,7 @@ fn rest_compacts_crossfade_later_shelf_and_shrinks_page_preserving_pixels() {
         let moved = atlas.rest_with_moves();
         assert_eq!(
             moved,
-            vec![RelocatedSlot { page: 0, old: [0, 360, 640, 360], new: [0, 0, 640, 360] }],
+            vec![RelocatedSlot { old_page: 0, new_page: 0, old: [0, 360, 640, 360], new: [0, 0, 640, 360] }],
             "{backing:?}: rest must slide shelf 1 to y = 0",
         );
         assert_eq!(atlas.layout_gen(), gen_before + 1);
@@ -690,7 +690,7 @@ fn rest_repacks_fragmented_shelves_and_skips_when_height_cannot_shrink() {
     band_atlas.place(&new_bg, [640.0, 360.0]).unwrap();
     band_atlas.end_frame();
     let moved = band_atlas.rest_with_moves();
-    assert_eq!(moved, vec![RelocatedSlot { page: 0, old: [0, 392, 640, 360], new: [0, 32, 640, 360] }]);
+    assert_eq!(moved, vec![RelocatedSlot { old_page: 0, new_page: 0, old: [0, 392, 640, 360], new: [0, 32, 640, 360] }]);
     assert_eq!(band_atlas.pages[0].height, 512);
     assert_eq!(band_atlas.place(&icon, [32.0, 32.0]).unwrap(), p_icon);
 
@@ -894,4 +894,70 @@ fn budgeted_unmanaged_multipage_grace_keeps_page1_live_and_releases_on_rest() {
         "budgeted rest() must immediately evict unshown unmanaged page-1 slot",
     );
     assert_eq!(atlas.pages.len(), 1);
+}
+
+#[test]
+fn slot_exposure_evicts_offscreen_reloadable_at_rest_and_keeps_non_reloadable() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut atlas = ImageAtlas::default();
+    let on_screen = Pixels::from_rgba_gpu_only(64, 64, [10, 20, 30, 255].repeat(64 * 64));
+    let off_reload = Pixels::from_rgba_gpu_only(64, 64, [40, 50, 60, 255].repeat(64 * 64));
+    let off_plain = make_px(64, 64, [70, 80, 90, 255]);
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let r_cb = Arc::clone(&reloads);
+    off_reload.on_reload(move |_| { r_cb.fetch_add(1, Ordering::SeqCst); });
+
+    atlas.place(&on_screen, [64.0; 2]).unwrap();
+    atlas.place_offscreen(&off_reload, [64.0; 2]).unwrap();
+    atlas.place_offscreen(&off_plain, [64.0; 2]).unwrap();
+    atlas.end_frame();
+    // Active frames keep both off-screen overscan and on-screen slots warm.
+    assert!(atlas.has_slot(&on_screen, 0) && atlas.has_slot(&off_reload, 0) && atlas.has_slot(&off_plain, 0));
+
+    // At rest: off-screen reloadable RgbaGpuOnly evicts cleanly (no eager reload storm),
+    // while on-screen and non-reloadable user Pixels stay resident.
+    atlas.rest();
+    assert!(atlas.has_slot(&on_screen, 0), "on-screen slot must remain resident");
+    assert!(!atlas.has_slot(&off_reload, 0), "off-screen reloadable RgbaGpuOnly must evict at rest");
+    assert!(atlas.has_slot(&off_plain, 0), "non-reloadable user Pixels must never evict at rest");
+    assert_eq!(reloads.load(Ordering::SeqCst), 0, "off-screen rest eviction must not trigger eager reload");
+}
+
+#[test]
+fn cross_page_rest_compaction_moves_page2_onto_page0_and_truncates_trailing_pages() {
+    for backing in [Backing::Cpu, Backing::Gpu] {
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(backing);
+        // Fill pages 0, 1, and 2 with 512x512 tiles (4 tiles per 1024x1024 page).
+        let p0_keep = make_px(512, 512, [11, 22, 33, 255]);
+        let p0_drop: Vec<Pixels> = (0..3).map(|i| make_px(512, 512, [i as u8, 1, 2, 255])).collect();
+        let p1_drop: Vec<Pixels> = (0..4).map(|i| make_px(512, 512, [i as u8, 3, 4, 255])).collect();
+        let p2_keep = make_px(512, 512, [200, 100, 50, 255]);
+
+        assert_eq!(atlas.place(&p0_keep, [512.0; 2]).unwrap().page, 0);
+        for p in &p0_drop { assert_eq!(atlas.place(p, [512.0; 2]).unwrap().page, 0); }
+        for p in &p1_drop { assert_eq!(atlas.place(p, [512.0; 2]).unwrap().page, 1); }
+        let p2_orig = atlas.place(&p2_keep, [512.0; 2]).unwrap();
+        assert_eq!(p2_orig.page, 2);
+        atlas.end_frame();
+        assert_eq!(atlas.pages.len(), 3);
+
+        // Next frame draws only p0_keep and p2_keep, then rests.
+        atlas.place(&p0_keep, [512.0; 2]).unwrap();
+        atlas.place(&p2_keep, [512.0; 2]).unwrap();
+        atlas.end_frame();
+
+        let moved = atlas.rest_with_moves();
+        assert_eq!(atlas.pages.len(), 1, "{backing:?}: pages 1 & 2 must empty and truncate");
+        let mv = moved.iter().find(|m| m.old_page == 2 && m.new_page == 0)
+            .expect("page 2 survivor must relocate onto page 0");
+        assert_eq!(mv.old, p2_orig.rect);
+        let p2_now = atlas.place(&p2_keep, [512.0; 2]).unwrap();
+        assert_eq!((p2_now.page, p2_now.rect), (0, mv.new));
+        let rgba = atlas.read_page_rgba(0);
+        let off = p2_now.rect[1] as usize * IMAGE_ATLAS_SIZE as usize * 4 + p2_now.rect[0] as usize * 4;
+        assert_eq!(&rgba[off..off + 4], &[200, 100, 50, 255], "{backing:?}: relocated texels intact");
+    }
 }

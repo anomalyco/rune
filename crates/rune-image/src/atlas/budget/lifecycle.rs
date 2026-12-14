@@ -71,15 +71,15 @@ impl ImageAtlas {
         let prev_shown_slots = std::mem::take(&mut self.shown_slots);
         for key in prev_shown_slots {
             if let Some(slot) = self.slots.get_mut(&key) {
-                slot.shown = false;
+                slot.exposure.clear_shown();
             }
         }
         let touched_slots = std::mem::take(&mut self.touched_slots);
         for key in touched_slots {
             if let Some(slot) = self.slots.get_mut(&key)
-                && std::mem::take(&mut slot.touched)
+                && slot.exposure.is_touched()
             {
-                slot.shown = true;
+                slot.exposure.finish_frame();
                 self.shown_slots.push(key);
             }
         }
@@ -155,7 +155,7 @@ impl ImageAtlas {
             let should_remove = self
                 .slots
                 .get(&key)
-                .is_some_and(|s| !s.touched && s.generation == generation);
+                .is_some_and(|s| !s.exposure.is_touched() && s.generation == generation);
             if should_remove && let Some(s) = self.remove_indexed_slot(&key) {
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);
@@ -170,7 +170,7 @@ impl ImageAtlas {
         if let Some(levels) = self.head_slots_by_source.get(&source_id).cloned() {
             for lv in levels {
                 let key = (source_id, lv);
-                if self.slots.get(&key).is_some_and(|s| !s.touched)
+                if self.slots.get(&key).is_some_and(|s| !s.exposure.is_touched())
                     && let Some(s) = self.remove_indexed_slot(&key)
                 {
                     let page = &mut self.pages[s.page];
@@ -184,7 +184,7 @@ impl ImageAtlas {
         if let Some(levels) = self.tail_slots_by_source.get(&source_id).cloned() {
             for lv in levels {
                 let key = (source_id, lv);
-                if self.slots.get(&key).is_some_and(|s| !s.touched)
+                if self.slots.get(&key).is_some_and(|s| !s.exposure.is_touched())
                     && let Some(s) = self.remove_indexed_slot(&key)
                 {
                     let page = &mut self.pages[s.page];
@@ -217,7 +217,7 @@ impl ImageAtlas {
                 to_remove.push(key);
                 continue;
             }
-            let keep = s.touched
+            let keep = s.exposure.is_touched()
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
@@ -250,13 +250,13 @@ impl ImageAtlas {
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
             let keep = if page.is_standalone_image() {
-                s.touched
+                s.exposure.is_touched()
                     || (s.live.strong_count() > 0
                         && residency::is_head_tracked(scope, source_id, s.generation))
             } else if page.is_tail_page() {
-                s.touched || s.live.strong_count() > 0
+                s.exposure.is_touched() || s.live.strong_count() > 0
             } else {
-                s.touched
+                s.exposure.is_touched()
                     || (s.live.strong_count() > 0
                         && if s.page < IMAGE_ATLAS_MAX_PAGES {
                             frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
@@ -275,7 +275,7 @@ impl ImageAtlas {
         self.enforce_unmanaged_bounds(&mut maybe_empty, &mut reloads);
         self.retain_starts();
         for slot in self.slots.values_mut() {
-            slot.shown = std::mem::take(&mut slot.touched);
+            let _ = slot.exposure.finish_frame();
         }
         let deferred = self.deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
@@ -347,7 +347,7 @@ impl ImageAtlas {
             .iter()
             .filter_map(|&k| {
                 let s = self.slots.get(&k)?;
-                (!s.touched).then_some((k, s.last_frame))
+                (!s.exposure.is_touched()).then_some((k, s.last_frame))
             })
             .collect();
         evictable.sort_unstable_by_key(|&(k, last)| (last, k));
@@ -417,14 +417,13 @@ impl ImageAtlas {
         slots.retain(pages, |&(source_id, _), s, pages| {
             let page = &pages[s.page];
             let keep = if page.is_standalone_image() {
-                s.shown
-                    || s.touched
+                s.exposure.is_active()
                     || (s.live.strong_count() > 0
                         && residency::is_head_tracked(scope, source_id, s.generation))
             } else if page.is_tail_page() {
-                s.shown || s.touched || s.live.strong_count() > 0
+                s.exposure.is_active() || s.live.strong_count() > 0
             } else {
-                s.shown || s.touched
+                s.exposure.is_active()
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
@@ -549,12 +548,22 @@ impl ImageAtlas {
                 s.live.strong_count() > 0 && residency::is_head_tracked(scope, source_id, s.generation)
             } else if page.is_tail_page() {
                 s.live.strong_count() > 0
+            } else if drop_all_unmanaged {
+                false
             } else {
-                !drop_all_unmanaged && s.shown && s.live.strong_count() > 0
+                match s.exposure {
+                    crate::slots::SlotExposure::Settled { on_screen: true } => s.live.strong_count() > 0,
+                    crate::slots::SlotExposure::Settled { on_screen: false } => {
+                        s.live.upgrade().is_some_and(|inner| !inner.has_reload_callback())
+                    }
+                    _ => false,
+                }
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
-                Self::collect_gpu_only_reload(s, &mut reloads);
+                if !matches!(s.exposure, crate::slots::SlotExposure::Settled { on_screen: false }) {
+                    Self::collect_gpu_only_reload(s, &mut reloads);
+                }
             }
             keep
         });
@@ -567,7 +576,10 @@ impl ImageAtlas {
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
             for m in &moved {
-                self.mark_page_dirty(m.page);
+                self.mark_page_dirty(m.new_page);
+                if m.old_page != m.new_page {
+                    self.mark_page_dirty(m.old_page);
+                }
             }
         }
         for i in 0..self.pages.len() {

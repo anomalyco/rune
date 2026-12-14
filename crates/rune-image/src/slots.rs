@@ -8,6 +8,97 @@ use crate::shelf::ImagePage;
 
 pub(crate) type SlotKey = (u64, usize);
 
+/// Explicit visibility and frame-residency lifecycle for one [`crate::ImageAtlas`] slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SlotExposure {
+    /// Not drawn in the current or last completed frame.
+    #[default]
+    Cold,
+    /// Placed or held during the current frame solely for clipped/off-screen overscan.
+    OffscreenTouched,
+    /// Placed or held during the current frame for at least one viewport-visible quad.
+    VisibleTouched,
+    /// Settled at `end_frame()`: records whether the last completed frame drew it on-screen.
+    Settled { on_screen: bool },
+}
+
+impl SlotExposure {
+    #[inline]
+    pub(crate) const fn from_touched(touched: bool) -> Self {
+        if touched { Self::VisibleTouched } else { Self::Cold }
+    }
+
+    #[inline]
+    pub(crate) const fn is_touched(self) -> bool {
+        matches!(self, Self::OffscreenTouched | Self::VisibleTouched)
+    }
+
+    #[inline]
+    pub(crate) const fn is_shown(self) -> bool {
+        matches!(self, Self::Settled { .. })
+    }
+
+    #[inline]
+    pub(crate) const fn is_active(self) -> bool {
+        !matches!(self, Self::Cold)
+    }
+
+    /// Marks this slot drawn in the current frame; `on_screen: true` upgrades an earlier
+    /// `OffscreenTouched` draw in the same frame. Returns whether it was already touched.
+    #[inline]
+    pub(crate) fn touch(&mut self, on_screen: bool) -> bool {
+        let was = self.is_touched();
+        *self = match (*self, on_screen) {
+            (Self::VisibleTouched, _) | (_, true) => Self::VisibleTouched,
+            _ => Self::OffscreenTouched,
+        };
+        was
+    }
+
+    /// Completes the current frame: touched slots settle with their visibility, untouched slots go `Cold`.
+    #[inline]
+    pub(crate) fn finish_frame(&mut self) -> bool {
+        match *self {
+            Self::VisibleTouched => {
+                *self = Self::Settled { on_screen: true };
+                true
+            }
+            Self::OffscreenTouched => {
+                *self = Self::Settled { on_screen: false };
+                true
+            }
+            Self::Cold | Self::Settled { .. } => {
+                *self = Self::Cold;
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_shown(&mut self) {
+        if matches!(*self, Self::Settled { .. }) {
+            *self = Self::Cold;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_settled_on_screen(&mut self, on_screen: bool) {
+        if matches!(*self, Self::Settled { .. }) {
+            *self = Self::Settled { on_screen };
+        }
+    }
+}
+
+impl FrameInner {
+    /// Whether this frame holds reloadable `RgbaGpuOnly` pixels with an `on_reload` callback
+    /// registered, allowing idle rest to evict clipped off-screen overscan slots cleanly.
+    pub(crate) fn has_reload_callback(&self) -> bool {
+        let frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(frame.data, crate::pixels::FrameData::RgbaGpuOnly { .. })
+            && frame.on_reload.is_some()
+    }
+}
+
 pub(crate) struct Slot {
     pub(crate) page: usize,
     pub(crate) x: u32,
@@ -24,10 +115,8 @@ pub(crate) struct Slot {
     /// Weak reference to the `Pixels` backing storage; once dropped and not drawn this frame,
     /// the slot can never be drawn again and is reclaimed immediately.
     pub(crate) live: std::sync::Weak<FrameInner>,
-    /// Drawn in the last completed frame.
-    pub(crate) shown: bool,
-    /// Drawn in this frame so far.
-    pub(crate) touched: bool,
+    /// Explicit frame-residency and viewport-visibility state.
+    pub(crate) exposure: SlotExposure,
     /// `ImageAtlas::frame` when this slot was last drawn, for LRU eviction under bound pressure.
     pub(crate) last_frame: u64,
     /// Set on slots left on overflow pages above `IMAGE_ATLAS_MAX_PAGES` so their next draw
@@ -109,6 +198,29 @@ impl Slots {
         Some(slot)
     }
 
+    /// Relocates `key` to `(new_page, new_x, new_y)` while keeping `ImagePage::live_slots` exact.
+    pub(crate) fn move_slot(
+        &mut self,
+        pages: &mut [ImagePage],
+        key: &SlotKey,
+        new_page: usize,
+        new_x: u32,
+        new_y: u32,
+    ) -> bool {
+        self.probes.tick();
+        let Some(slot) = self.map.get_mut(key) else {
+            return false;
+        };
+        if slot.page != new_page {
+            pages[slot.page].live_slots -= 1;
+            pages[new_page].live_slots += 1;
+            slot.page = new_page;
+        }
+        slot.x = new_x;
+        slot.y = new_y;
+        true
+    }
+
     /// Keeps the slots `keep` returns true for; `keep` may free a dropped slot's rect on `pages`.
     pub(crate) fn retain(
         &mut self,
@@ -161,7 +273,7 @@ impl Slots {
         let mut pinned = vec![0u64; limit];
         let mut stale = false;
         for s in self.values().filter(|s| s.page < limit) {
-            if s.touched || s.shown {
+            if s.exposure.is_active() {
                 pinned[s.page] += s.area();
             } else if pages[s.page].is_shelf() {
                 stale = true;
