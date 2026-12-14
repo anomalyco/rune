@@ -137,15 +137,15 @@ fn assert_no_row_hover(rt: &Runtime<TouchHoverState>, allow_kbd_btn: bool, label
         "{label}: link_hover present"
     );
     assert!(
-        rt.hover_snapshot().is_none(),
+        rt.core().hover_snapshot().is_none(),
         "{label}: hover_snapshot must be None"
     );
     assert!(
-        rt.hovered_alone().is_none(),
+        rt.core().hovered_alone().is_none(),
         "{label}: hovered_alone must be None"
     );
     assert!(
-        rt.shared_hovered().is_empty(),
+        rt.core().shared_hovered().is_empty(),
         "{label}: shared_hovered must be empty"
     );
     if !allow_kbd_btn {
@@ -363,7 +363,7 @@ fn mouse_to_touch_to_mouse_recovery_and_keyboard_focus_parity() {
     assert_eq!(rt.scene.store().target(r2, P_HOVER), Some(1.0));
     assert_eq!(rt.scene.store().target(r2, P_HOVER_SCALE), Some(1.04));
     assert_eq!(rt.state.hover_changes, [(2, true)]);
-    assert!(rt.hover_snapshot().is_some());
+    assert!(rt.core().hover_snapshot().is_some());
 
     // 2. Touch pan + fling immediately leaves row 2 once and suppresses all row hover.
     rt.touch(1, TouchPhase::Started, 45.0, 230.0, 0.20);
@@ -424,7 +424,7 @@ fn mouse_to_touch_to_mouse_recovery_and_keyboard_focus_parity() {
     assert!(rt.pointer.hovers());
     assert_eq!(rt.scene.store().target(landed, P_HOVER), Some(1.0));
     assert_eq!(rt.scene.store().target(landed, P_HOVER_SCALE), Some(1.04));
-    assert!(rt.hover_snapshot().is_some());
+    assert!(rt.core().hover_snapshot().is_some());
     assert_eq!(
         rt.state.hover_changes,
         [(2, true), (2, false), (expected, true)],
@@ -455,7 +455,7 @@ fn release_without_click_drops_held_press_and_clears_pointer_pos() {
         !hold_effects.into_iter().any(|e| matches!(e, TouchEffect::CommitHold { .. })),
         "secondary=false hold emits no CommitHold"
     );
-    assert!(rt.touch_in_menu());
+    assert!(rt.core().touch_in_menu());
     assert!(rt.pointer.pressing(), "Press::Held remains active until ReleaseWithoutClick");
     assert!(rt.pointer.captured_path().is_some());
 
