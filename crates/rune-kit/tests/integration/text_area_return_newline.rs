@@ -313,7 +313,7 @@ fn text_area_and_text_input_expose_enter_key_hint() {
     fn hint_view(s: &HintApp, _: &mut Cx<HintApp>) -> El {
         let _ = s.tick;
         let k = Kit::neutral(true);
-        let input_memo = rune::memo("query_memo", 0u64, || {
+        let input_memo = rune::memo("query_memo", &s.input, || {
             let mut ti = TextInput::new(&s.input)
                 .label("Query")
                 .on_edit(|s: &mut HintApp| &mut s.input)
@@ -323,7 +323,7 @@ fn text_area_and_text_input_expose_enter_key_hint() {
             }
             ti.build(&k).key("query")
         });
-        let area_memo = rune::memo("reply_memo", 0u64, || {
+        let area_memo = rune::memo("reply_memo", &s.area, || {
             let mut ta = TextArea::new(&s.area)
                 .label("Reply")
                 .on_edit(|s: &mut HintApp| &mut s.area)
