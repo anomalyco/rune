@@ -25,16 +25,16 @@ include!("uber/dxbc_hash.rs");
 include!("uber/dxbc_pinned_hash.rs");
 
 #[cfg(target_os = "windows")]
-pub const VERTEX: &[u8] = include_bytes!("../shaders/dxbc/uber.vs.dxbc");
+pub const VERTEX: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[0];
 #[cfg(target_os = "windows")]
-pub const FRAGMENT: &[u8] = include_bytes!("../shaders/dxbc/uber.fs.dxbc");
+pub const FRAGMENT: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[1];
 /// The subpixel variant's stages (render/variant.rs `dual_wgsl`), whose fragment blends by a
 /// second output. FXC takes about a minute for it, so a window drawing subpixel text froze that
 /// long compiling it.
 #[cfg(target_os = "windows")]
-pub const VERTEX_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.vs-dual.dxbc");
+pub const VERTEX_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[2];
 #[cfg(target_os = "windows")]
-pub const FRAGMENT_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.fs-dual.dxbc");
+pub const FRAGMENT_DUAL: &[u8] = super::uber_wgsl::UBER_DXBC_BYTES[3];
 /// The fragment stage pinned to one kind each (render/variant.rs `DXBC_PINNED`), beside the shared
 /// vertex stage: rects, shadows, Windfoil glyphs, triangles, outline-free atlas glyphs, images,
 /// and isolated layer composites.
@@ -352,6 +352,11 @@ pub const ABI_MATCHES: bool = super::variant::windfoil_abi_hash() == UBER_DXBC_A
 // A build whose layout isn't the bytecode's warns, as build.rs does for the WGSL.
 #[cfg(target_os = "windows")]
 const _: () = Layout::<ABI_MATCHES>::check();
+#[cfg(all(target_os = "windows", rune_require_precompiled_shaders))]
+const _: () = assert!(
+    ABI_MATCHES,
+    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 uber shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+);
 
 #[cfg(target_os = "windows")]
 struct Layout<const MATCHES: bool>;
@@ -531,6 +536,7 @@ pub(super) fn load_modules<T>(
     if device.adapter_info().backend != wgpu::Backend::Dx12
         || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
         || !enabled()
+        || blobs.iter().any(|&(blob, _)| blob.is_empty())
     {
         return None;
     }
