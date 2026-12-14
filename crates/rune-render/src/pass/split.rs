@@ -98,13 +98,7 @@ pub(super) const MAX_THREAD_DEDUP_KEYS: usize = 64;
 
 #[cold]
 #[inline(never)]
-fn should_emit_missing_copy_diagnostic(fingerprint: u64) -> bool {
-    should_emit_missing_copy_diagnostic_at(fingerprint, rune_core::diagnostic::listener_epoch())
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn should_emit_missing_copy_diagnostic_at(fingerprint: u64, epoch: u64) -> bool {
+pub(crate) fn should_emit_diagnostic_for_epoch(fingerprint: u64, epoch: u64) -> bool {
     use std::cell::RefCell;
 
     thread_local! {
@@ -158,7 +152,8 @@ pub(crate) fn report_missing_backdrop_copy_usage(
         hasher.finish()
     };
     let emit_console = claim_missing_copy_console_warning(fingerprint);
-    let emit_diag = should_emit_missing_copy_diagnostic(fingerprint);
+    let emit_diag =
+        should_emit_diagnostic_for_epoch(fingerprint, rune_core::diagnostic::listener_epoch());
     if !emit_console && !emit_diag {
         return;
     }

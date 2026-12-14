@@ -293,6 +293,11 @@ fn gpu_draw_with_backdrop_load_disarms_retained_damage_instead_of_clobbering_loa
             }
         }
         assert!(!renderer.armed(), "{label}: must disarm pending partial damage");
+        assert_eq!(
+            renderer.damage_drawn(),
+            Err("not armed"),
+            "{label}: disarming must skip the retained partial-damage draw path",
+        );
         if timer_armed {
             assert!(
                 renderer.active_gpu_post_pass_end_writes().is_some(),
@@ -309,12 +314,6 @@ fn gpu_draw_with_backdrop_load_disarms_retained_damage_instead_of_clobbering_loa
                 pixel_at(&px, size.0, 8, 8),
                 [0, 0, 255, 255],
                 "{label}: pre-existing blue pixels outside badge must survive instead of being clobbered by retained red",
-            );
-        } else {
-            assert_ne!(
-                pixel_at(&px, size.0, 8, 8),
-                [255, 0, 0, 255],
-                "{label}: retained red buffer must not clobber target under LoadOp::DontCare",
             );
         }
         assert_eq!(
