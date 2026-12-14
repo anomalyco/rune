@@ -281,7 +281,7 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
         col().key("root").w_full().h_full().child(body)
     }
 
-    let measure_list = |large_capture: bool| -> (usize, usize) {
+    let measure_list = |large_capture: bool| -> (usize, u64) {
         let mut rt = Runtime::new(
             ClosureTab { active: 0, large_capture },
             list_view,
