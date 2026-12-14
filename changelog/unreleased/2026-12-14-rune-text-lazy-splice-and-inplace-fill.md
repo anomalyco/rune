@@ -1,0 +1,1 @@
+- **`rune-text` & `rune` runtime:** Preserve offscreen deferred paragraphs during edits to visible shaped lines via bounded piece-backed `LazyContent`, splice single-owner interactive editor `Vec<Paragraph>` buffers in place, and update `fill_paragraphs_in_place` with O(1)-amortized outward cursors and incremental placement.

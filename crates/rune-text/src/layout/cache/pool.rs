@@ -190,6 +190,25 @@ impl Cache<Rc<Layout<Ink>>> {
         LayoutPool::take_owned_cap(&mut self.recycle, rc)
     }
 
+    /// Forgets `layout_ids` and recycles a single-owner `Keep::Owned` paragraph `Layout<Ink>`
+    /// (such as a superseded paragraph during an in-place splice) into the bounded `LayoutPool`.
+    #[inline]
+    pub(crate) fn recycle_owned_layout(
+        &mut self,
+        rc: Rc<Layout<Ink>>,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+    ) {
+        if Rc::strong_count(&rc) != 1 {
+            return;
+        }
+        let retained = LayoutPool::take_owned_cap(&mut self.recycle, &rc);
+        layout_ids.forget(&rc);
+        let cost = layout_heap_bytes(&rc).max(retained);
+        if LayoutPool::push_rc_deferred(&mut self.recycle, rc, cost) {
+            self.sync_recycled_gauge();
+        }
+    }
+
     #[inline]
     pub(super) fn sync_recycled_gauge(&mut self) {
         if let Some(pool) = self.recycle.as_mut() {

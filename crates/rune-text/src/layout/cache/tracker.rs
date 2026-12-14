@@ -752,3 +752,37 @@ impl<T: CacheValue> Cache<T> {
         self.sync_gauge();
     }
 }
+
+impl Cache<Rc<ParagraphLayout>> {
+    /// Removes `k` when the caller holds the sole remaining reference outside the cache and is
+    /// about to mutate or unwrap the `ParagraphLayout` in place. Releases `LayoutTracker`
+    /// accounting without creating a `DetachedWeak::Paragraph` (keeping `Rc::weak_count == 0`
+    /// so `Rc::get_mut` succeeds) and without detaching single-owner inner `Layout<Ink>`s.
+    #[inline]
+    pub(crate) fn remove_for_inplace(&mut self, k: &u64) -> Option<Entry<Rc<ParagraphLayout>>> {
+        let prev = self.map.remove(k)?;
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
+        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
+        self.bytes -= prev.cost as u64;
+        self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
+        self.sync_gauge();
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| {
+                let pl = &prev.value;
+                tr.release_ptr(Rc::as_ptr(pl).addr(), || None);
+                for p in &pl.paragraphs {
+                    if p.is_shaped() {
+                        tr.release_ptr(Rc::as_ptr(&p.layout).addr(), || {
+                            (Rc::strong_count(&p.layout) > 1)
+                                .then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
+                        });
+                    }
+                }
+            });
+        }
+        Some(prev)
+    }
+}

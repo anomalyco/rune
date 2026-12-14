@@ -27,13 +27,19 @@ pub(super) fn hash_layout_spans(layout_spans: &[Span], a: usize, b: usize, isola
     }
 }
 
+/// Key of a waiting run whose text slice is `words` covering document bytes `a..b`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_key_words(words: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
+    let mut h = hash::KeyHasher::default();
+    (words, style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
+    h.finish()
+}
+
 /// Key of a waiting run covering `a..b` of `content` with `lines` lines.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_key(content: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
-    let mut h = hash::KeyHasher::default();
-    (&content[a..b], style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
-    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
-    h.finish()
+    run_key_words(&content[a..b], a, b, style_key, flow, lines, layout_spans, disjoint)
 }
 
 /// Start byte of the line after one ending at `end` (`\r\n` or `\n`).
@@ -413,13 +419,11 @@ impl Keyed {
         }
     }
 
-    pub(super) fn refresh_metrics(&mut self, paragraphs: &[Paragraph], height: f32, has_widgets: bool) {
-        let (w, fw) = Top2Width::scan_paragraphs(paragraphs);
-        self.width_top2 = w;
-        self.full_width_top2 = fw;
-        self.exact_int_y = !has_widgets
-            && height < 16_777_216.0
-            && paragraphs.iter().all(|p| p.is_shaped() && p.height.fract() == 0.0);
+    #[inline]
+    pub(super) fn set_metrics(&mut self, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool) {
+        self.width_top2 = width_top2;
+        self.full_width_top2 = full_width_top2;
+        self.exact_int_y = exact_int_y;
     }
 }
 
@@ -456,7 +460,7 @@ pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
     content: &str,
     hint: Option<EditHint>,
-    lazy_rebreak_content: Option<&str>,
+    lazy_rebreak_content: Option<&lazy::LazyContent>,
     incoming_shape_key: Option<u64>,
     layout_spans: &[Span],
     layout_disjoint: bool,
@@ -518,7 +522,7 @@ pub(super) fn reuse_bounds(
         && lazy_old.len() == old_len
         && old_len == new_len
         && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
-        && lazy_old.as_bytes() == new_bytes
+        && lazy_old.eq_str(content)
     {
         (old_len, old_len)
     } else {

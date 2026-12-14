@@ -765,7 +765,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             input.redacted = true;
             input.by_paragraph = false;
         }
-        match text.layout_text(&input, is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
+        match text.layout_text_owned(&input, is_input, scale, wrap, line_alignment(spec), n.take_text_layout()) {
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());
