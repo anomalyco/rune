@@ -286,6 +286,7 @@ impl RuntimeCore {
             mut hit_origin,
             primitive_start,
             surface_start,
+            own_round,
             layer_round,
             ..
         } = self.open_node_layers(layers::NodeLayers {
@@ -316,7 +317,7 @@ impl RuntimeCore {
         } else {
             None
         };
-        let (faded_slot, text_start) = if painted {
+        let (faded_slot, text_start, border_inset) = if painted {
             self.paint_node_box(primitives::NodePaint {
                 i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
@@ -343,7 +344,7 @@ impl RuntimeCore {
                 glyph_count: &mut pass.glyph_count,
             })
         } else {
-            (None, None)
+            (None, None, [0.0; 4])
         };
 
         let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
@@ -394,6 +395,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), mark);
         }
 
+        border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
         let n = &self.tree.nodes[i];
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));

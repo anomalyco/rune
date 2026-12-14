@@ -555,7 +555,7 @@ impl RuntimeCore {
             }
             let layers::LayerScope {
                 o, skip_paint, in_cache, open_cache, blur_hole, effect_emitted, glyphs_clear,
-                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, layer_round,
+                hit_clip, hit_fade, hit_origin, primitive_start, surface_start, own_round, layer_round,
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
@@ -600,7 +600,7 @@ impl RuntimeCore {
                 let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
                 self.note_marquee_for_build_cold(i, s, &pinh, &pcold, mq_ok, [clip, fade, fade_origin]);
             }
-            let (faded_slot, text_start) = if painted {
+            let (faded_slot, text_start, border_inset) = if painted {
                 let leaf_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
                 self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
@@ -620,14 +620,14 @@ impl RuntimeCore {
                     video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
                 })
             } else {
-                (None, None)
+                (None, None, [0.0; 4])
             };
             self.finish_node_paint(finish::NodeFinish {
                 i, n_nodes, s, p: &p, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, parent_cold, parent_clip_id, first_instance,
-                primitive_start, surface_start, faded_slot, text_start, glyphs_clear, r, r_exact,
+                primitive_start, surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact,
                 r_paint_exact, rect_pt, screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled,
                 can_snap, gliding, pos_gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
-                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded, layer_round,
+                off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded, own_round, layer_round,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
                 group, hover_owner, group_hidden, pressed, press_to, press_k: if screen_text { 1.0 } else { press_k }, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to,
