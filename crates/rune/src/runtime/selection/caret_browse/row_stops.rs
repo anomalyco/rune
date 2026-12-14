@@ -260,15 +260,15 @@ impl RuntimeCore {
         use crate::runtime::input::focus::FocusKeyOutcome;
         let Some(host) = self.live(host_path) else { return FocusKeyOutcome::Handled };
         let clamped = ctx.clamp_scope_path.is_some();
-        let clamp_scope = ctx.clamp_scope_path.as_deref().and_then(|p| self.live(p));
-        let outer_allowed = |outer: usize| {
+        let clamp_scope = ctx.clamp_scope_path.as_deref().and_then(|p| self.clamp_scope_node(p));
+        let host_allowed = |cand: usize| {
             (!clamped
                 || clamp_scope.is_some_and(|s| {
-                    outer != s && crate::runtime::input::focus::path_inside(&self.tree.nodes, outer, s)
+                    cand != s && crate::runtime::input::focus::path_inside(&self.tree.nodes, cand, s)
                 }))
                 && ctx.layer_scope_path.as_deref().is_none_or(|lp| {
                     self.live(lp)
-                        .is_some_and(|l| crate::runtime::input::focus::path_inside(&self.tree.nodes, outer, l))
+                        .is_some_and(|l| crate::runtime::input::focus::path_inside(&self.tree.nodes, cand, l))
                 })
         };
         // If nested inside an outer `caret_row_stops` host that stays within the active scope/layer,
@@ -276,7 +276,7 @@ impl RuntimeCore {
         if let Some(outer) = self.tree.nodes[host]
             .parent()
             .and_then(|p| self.caret_row_stops_host_of(p))
-            .filter(|&o| outer_allowed(o))
+            .filter(|&o| host_allowed(o))
         {
             return self.step_from_inner_control(app, outer, host, back, ctx, tx);
         }
@@ -313,7 +313,17 @@ impl RuntimeCore {
         match picked {
             Some(next) => {
                 if let Some(other) = self.caret_row_stops_host_of(next) {
-                    self.enter_caret_row_stops_host(app, other, back, ctx, tx);
+                    if host_allowed(other) {
+                        self.enter_caret_row_stops_host(app, other, back, ctx, tx);
+                    } else if clamped {
+                        // Do not re-enter an enclosing caret host outside the clamped scope; focus
+                        // the sibling control directly if it is a distinct focusable node, else clamp.
+                        if next != other {
+                            self.focus_row_control(app, next, back, ctx.ring, tx);
+                        }
+                    } else {
+                        self.focus_row_control(app, next, back, ctx.ring, tx);
+                    }
                 } else {
                     self.focus_row_control(app, next, back, ctx.ring, tx);
                 }
@@ -436,7 +446,7 @@ impl RuntimeCore {
             return FocusKeyOutcome::Ignored;
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref()
-            && self.live(sp).is_none_or(|scope| {
+            && self.clamp_scope_node(sp).is_none_or(|scope| {
                 host == scope || !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, scope)
             })
         {

@@ -171,7 +171,7 @@ impl RuntimeCore {
         };
         let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
-        let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.live(p));
+        let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.clamp_scope_node(p));
         let group_member_in_view = |g: usize| {
             let end = (g + 1..nodes.len())
                 .find(|&m| nodes[m].parent() < Some(g))

@@ -832,3 +832,117 @@ fn stepping_onto_text_input_without_focus_callback_updates_rendered_view_same_co
         "view reading TextEdit::focused must reflect blurred state in the same frame without on_focus_change"
     );
 }
+
+#[test]
+fn disabling_focused_control_in_scoped_modal_same_commit_stays_inside_modal() {
+    struct State {
+        disable_m1: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("scope")
+            .size(360.0, 240.0)
+            .child(ctrl("outside-before", "button"))
+            .child(
+                col()
+                    .key("host")
+                    .size(220.0, 140.0)
+                    .child(ctrl("host-bg", "button"))
+                    .child(
+                        col()
+                            .key("drawer")
+                            .role("dialog")
+                            .size(180.0, 100.0)
+                            .modal(false, |_: &mut State| {})
+                            .modal_scope("host")
+                            .child(ctrl("m1", "button").disabled(s.disable_m1))
+                            .child(ctrl("m2", "button")),
+                    ),
+            )
+            .child(ctrl("outside-after", "button"))
+    }
+
+    let mut rt = Runtime::new(State { disable_m1: false }, view, (360.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m1"));
+
+    // Disabling m1 in the same commit as focus_next_in("scope") must stay trapped inside the
+    // scoped modal and single-step to m2 (never escape to outside-before or outside-after).
+    rt.update(|s, tx| {
+        s.disable_m1 = true;
+        tx.focus_next_in("scope", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("m2"),
+        "same-commit disable inside a scoped modal must step to m2 inside that modal"
+    );
+
+    // Stepping forward at the end of the scoped modal must clamp on m2 (no escape outside).
+    rt.update(|_, tx| tx.focus_next_in("scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m2"));
+}
+
+#[test]
+fn entering_caret_host_from_or_to_text_input_updates_rendered_view_same_commit() {
+    struct Form {
+        field: TextEdit,
+    }
+    fn style() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(20.0)
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let status = if s.field.focused { "field-focused" } else { "field-idle" };
+        col()
+            .key("scope")
+            .size(320.0, 200.0)
+            .child(
+                text_input(&s.field, style())
+                    .key("field")
+                    .size(180.0, 28.0)
+                    .on_edit(|f: &mut Form| &mut f.field),
+            )
+            .child(
+                col()
+                    .key("doc")
+                    .size(280.0, 60.0)
+                    .focusable(true)
+                    .selection_group(true)
+                    .caret_browsing(true)
+                    .caret_row_stops(true)
+                    .child(
+                        row()
+                            .key("r0")
+                            .size(280.0, 28.0)
+                            .child(text("Row zero").key("t0").font(style()).color(Color::WHITE).selectable(true)),
+                    ),
+            )
+            .child(el().key(status).size(80.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(
+        Form { field: TextEdit::new("hi") },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("field", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("field-focused")));
+
+    // Stepping from the text_input into the caret_row_stops host must blur `field.focused` and
+    // re-render `field-idle` in the same frame even without any `on_focus_change` handler.
+    rt.update(|_, tx| tx.focus_next_in("scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("doc"));
+    assert!(!rt.state.field.focused);
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("field-idle")),
+        "entering a caret host from a text_input must update TextEdit::focused views in the same frame"
+    );
+}

@@ -488,6 +488,18 @@ impl RuntimeCore {
         true
     }
 
+    /// Resolves a `TabFilterCtx::clamp_scope_path` to its live, non-hidden, non-exiting node
+    /// index regardless of modal blocking (so an enclosing scope still contains an open modal's
+    /// stops while a sibling/unrelated scope behind the modal retains none of them).
+    pub(in crate::runtime) fn clamp_scope_node(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.tree.nodes[i].hidden()
+                && !self.tree.nodes[i].inert()
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+        })
+    }
+
     /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
     pub(in crate::runtime) fn filtered_tab_order(
         &self,
@@ -505,7 +517,7 @@ impl RuntimeCore {
             order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref() {
-            if let Some(scope) = self.live(sp) {
+            if let Some(scope) = self.clamp_scope_node(sp) {
                 order.retain(|&i| i != scope && path_inside(&self.tree.nodes, i, scope));
             } else {
                 order.clear();

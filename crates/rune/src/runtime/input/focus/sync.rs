@@ -454,7 +454,11 @@ impl RuntimeCore {
                         .filter(|&l| self.focus_inside_layer(l))
                         .map(|l| self.tree.nodes[l].path.to_string())
                 });
-                (scope, backward, ring, lost_from, lost_layer)
+                let lost_modal = lost_from.as_ref().and_then(|_| {
+                    self.focused_modal_layer()
+                        .map(|m| self.tree.nodes[m].path.to_string())
+                });
+                (scope, backward, ring, lost_from, lost_layer, lost_modal)
             })
         } else {
             None
