@@ -522,11 +522,6 @@ impl ElKey {
     }
 
     #[inline]
-    pub(crate) fn into_rc(self) -> Option<Rc<str>> {
-        self.text
-    }
-
-    #[inline]
     pub(crate) fn clone_rc(&self) -> Option<Rc<str>> {
         self.text.clone()
     }

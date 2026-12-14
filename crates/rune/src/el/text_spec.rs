@@ -429,6 +429,66 @@ impl TextSpec {
             && !self.cold.text_columns.is_active()
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
+
+    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
+    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    #[inline]
+    pub(crate) fn reset_for_pool(&mut self) {
+        let Self {
+            content,
+            spans,
+            style_ref,
+            cold,
+            shape_key,
+            color,
+            shape_scale,
+            reveal,
+            max_lines,
+            flags,
+            align,
+            wrap,
+            truncate,
+            truncate_fade,
+            justify,
+            selectable,
+            redacted,
+            exact_lines,
+            by_line,
+            reveal_unit,
+        } = self;
+        *content = TextStr::EMPTY;
+        *spans = SharedSpans::EMPTY;
+        *style_ref = StyleRef::NONE;
+        *cold = Cold::NONE;
+        *shape_key = 0;
+        *color = Color::WHITE;
+        *shape_scale = 0;
+        *reveal = -1.0;
+        *max_lines = 0;
+        *flags = TextFlags::default();
+        *align = Align::Start;
+        *wrap = false;
+        *truncate = false;
+        *truncate_fade = false;
+        *justify = false;
+        *selectable = false;
+        *redacted = false;
+        *exact_lines = true;
+        *by_line = false;
+        *reveal_unit = RevealUnit::Word;
+    }
+}
+
+impl crate::cold::SharedPool for TextSpec {
+    #[inline]
+    fn alloc_shared_rc(value: Self) -> std::rc::Rc<Self> {
+        crate::el::pool::alloc_text_spec_rc(value)
+    }
+
+    #[inline]
+    fn recycle_shared_rc(rc: &mut std::rc::Rc<Self>) {
+        crate::el::pool::recycle_text_spec_rc(rc);
+    }
 }
 
 impl std::fmt::Debug for TextSpec {

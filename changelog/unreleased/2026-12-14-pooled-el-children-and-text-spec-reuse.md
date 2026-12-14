@@ -1,0 +1,1 @@
+- `rune`: added a bounded thread-local `ElPool` (`rune.el.pool`) recycling size-classed `Vec<El>` child buffers, uniquely-owned `SharedBox<TextSpec>`, and uniquely-owned `Cold<Handlers>` across `El` builds, `flatten_owned`, and `Drop` with full `register_thread_rest_hook` / `register_thread_trim_hook` draining.
