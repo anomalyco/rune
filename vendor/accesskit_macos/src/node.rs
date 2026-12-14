@@ -15,8 +15,9 @@ use accesskit::{
     TextSelection, Toggled,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
+use hashbrown::HashMap;
 use objc2::{
-    AnyThread, DefinedClass, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject, Sel},
     sel,
@@ -936,6 +937,8 @@ struct CustomActionTargetIvars {
     context: Weak<Context>,
     node_id: FullNodeId,
     action_id: i32,
+    #[cfg(test)]
+    owner_thread: std::thread::ThreadId,
 }
 
 define_class!(
@@ -947,6 +950,11 @@ define_class!(
     impl CustomActionTarget {
         #[unsafe(method(performCustomAction))]
         fn perform_custom_action(&self) -> bool {
+            // Rune (vendor/accesskit_macos.patch): never touch non-Send Rc/Weak/RefCell ivars
+            // if AppKit dispatches this Objective-C selector off the main thread.
+            if !self.on_main_thread() {
+                return false;
+            }
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let ivars = self.ivars();
                 let Some(context) = ivars.context.upgrade() else {
@@ -985,8 +993,23 @@ impl CustomActionTarget {
             context,
             node_id,
             action_id,
+            #[cfg(test)]
+            owner_thread: std::thread::current().id(),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    #[inline]
+    fn on_main_thread(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            MainThreadMarker::new().is_some()
+        }
+        #[cfg(test)]
+        {
+            MainThreadMarker::new().is_some()
+                || std::thread::current().id() == self.ivars().owner_thread
+        }
     }
 }
 
@@ -994,7 +1017,9 @@ impl CustomActionTarget {
 pub(crate) struct PlatformNodeIvars {
     context: Weak<Context>,
     node_id: FullNodeId,
-    custom_action_targets: RefCell<Vec<Retained<NSObject>>>,
+    custom_action_targets: RefCell<HashMap<i32, Retained<NSObject>>>,
+    #[cfg(test)]
+    owner_thread: std::thread::ThreadId,
 }
 
 define_class!(
@@ -1179,7 +1204,10 @@ define_class!(
         }
 
         #[unsafe(method(setAccessibilityValue:))]
-        fn set_value(&self, value: &NSObject) {
+        fn set_value(&self, value: Option<&AnyObject>) {
+            let Some(value) = value else {
+                return;
+            };
             if let Some(string) = value.downcast_ref::<NSString>() {
                 self.resolve_with_context(|node, tree, context| {
                     if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
@@ -1989,29 +2017,29 @@ define_class!(
                     }
                     return None;
                 }
-                let mut targets = Vec::with_capacity(custom_actions.len());
                 let mut actions = Vec::with_capacity(custom_actions.len());
+                let Ok(mut stored) = self.ivars().custom_action_targets.try_borrow_mut() else {
+                    return None;
+                };
+                stored.retain(|id, _| custom_actions.iter().any(|ca| ca.id == *id));
                 for ca in custom_actions {
-                    let target = CustomActionTarget::new(
-                        self.ivars().context.clone(),
-                        self.ivars().node_id,
-                        ca.id,
-                    );
-                    let target_obj = Retained::into_super(target);
+                    let target_obj = stored.entry(ca.id).or_insert_with(|| {
+                        Retained::into_super(CustomActionTarget::new(
+                            self.ivars().context.clone(),
+                            self.ivars().node_id,
+                            ca.id,
+                        ))
+                    });
                     let name = NSString::from_str(&ca.description);
                     let action = unsafe {
                         NSAccessibilityCustomAction::initWithName_target_selector(
                             NSAccessibilityCustomAction::alloc(),
                             &name,
-                            ProtocolObject::from_ref(&*target_obj),
+                            ProtocolObject::from_ref(&**target_obj),
                             sel!(performCustomAction),
                         )
                     };
-                    targets.push(target_obj);
                     actions.push(action);
-                }
-                if let Ok(mut stored) = self.ivars().custom_action_targets.try_borrow_mut() {
-                    *stored = targets;
                 }
                 Some(NSArray::from_retained_slice(&actions))
             })
@@ -2207,16 +2235,36 @@ impl PlatformNode {
         let this = Self::alloc().set_ivars(PlatformNodeIvars {
             context,
             node_id,
-            custom_action_targets: RefCell::new(Vec::new()),
+            custom_action_targets: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            owner_thread: std::thread::current().id(),
         });
 
         unsafe { msg_send![super(this), init] }
+    }
+
+    #[inline]
+    fn on_main_thread(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            MainThreadMarker::new().is_some()
+        }
+        #[cfg(test)]
+        {
+            MainThreadMarker::new().is_some()
+                || std::thread::current().id() == self.ivars().owner_thread
+        }
     }
 
     fn resolve_with_context<F, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
     {
+        // Rune (vendor/accesskit_macos.patch): never touch non-Send Rc/Weak/RefCell ivars
+        // if AppKit queries a PlatformNode selector off the main thread.
+        if !self.on_main_thread() {
+            return None;
+        }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.ivars().context.upgrade()?;
             // Rune (vendor/accesskit_macos.patch): record external PlatformNode selector activity.
@@ -2253,7 +2301,7 @@ mod tests {
     use super::*;
     use crate::context::ActionHandlerWrapper;
     use accesskit::{ActionHandler, Node, NodeId, TreeId, TreeInfo, TreeUpdate};
-    use objc2::{ClassType, MainThreadMarker, msg_send, rc::Weak, runtime::Bool};
+    use objc2::{ClassType, msg_send, rc::Weak, runtime::Bool};
 
     struct RecordingActions(Rc<RefCell<Vec<ActionRequest>>>);
 

@@ -3250,10 +3250,10 @@ index 0000000..8d2e642
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..d01fedf 100644
+index 7be2e59..c9d87e0 100644
 --- a/src/node.rs
 +++ b/src/node.rs
-@@ -11,27 +11,560 @@
+@@ -11,27 +11,561 @@
  #![allow(non_upper_case_globals)]
  
  use accesskit::{
@@ -3262,12 +3262,13 @@ index 7be2e59..d01fedf 100644
 +    TextSelection, Toggled,
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
++use hashbrown::HashMap;
  use objc2::{
 -    ClassType, DeclaredClass, declare_class, msg_send_id,
 -    mutability::InteriorMutable,
 -    rc::Id,
 -    runtime::{AnyObject, Sel},
-+    AnyThread, DefinedClass, define_class, msg_send,
++    AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
 +    rc::Retained,
 +    runtime::{AnyObject, ProtocolObject, Sel},
      sel,
@@ -3736,8 +3737,7 @@ index 7be2e59..d01fedf 100644
 +    }
 +    unsafe { NSAttributedString::new_with_attributes(&ns_text, &attrs) }
 +}
- 
--use crate::{context::Context, filters::filter, util::*};
++
 +/// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
 +fn long_ns_range(text: Text, a: usize, b: usize, key: u64) -> NSRange {
 +    let (start, len) = text.utf16_span_with(a, b, key);
@@ -3751,7 +3751,8 @@ index 7be2e59..d01fedf 100644
 +        text.from_utf16_with(range.location.saturating_add(range.length), key),
 +    )
 +}
-+
+ 
+-use crate::{context::Context, filters::filter, util::*};
 +/// Rune: the character at `index` (UTF-16) in a long field's value.
 +fn long_char(text: Text, index: usize, key: u64) -> NSRange {
 +    let at = text.from_utf16_with(index, key);
@@ -3824,7 +3825,7 @@ index 7be2e59..d01fedf 100644
  
  fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
      let role = node.role();
-@@ -114,7 +647,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -114,7 +648,11 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Document => NSAccessibilityGroupRole,
              Role::EmbeddedObject => NSAccessibilityGroupRole,
              Role::Emphasis => NSAccessibilityGroupRole,
@@ -3837,7 +3838,7 @@ index 7be2e59..d01fedf 100644
              Role::FigureCaption => NSAccessibilityGroupRole,
              Role::Figure => NSAccessibilityGroupRole,
              Role::Footer => NSAccessibilityGroupRole,
-@@ -122,7 +659,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -122,7 +660,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Grid => NSAccessibilityTableRole,
              Role::Group => NSAccessibilityGroupRole,
              Role::Header => NSAccessibilityGroupRole,
@@ -3849,7 +3850,7 @@ index 7be2e59..d01fedf 100644
              Role::Iframe => NSAccessibilityGroupRole,
              Role::IframePresentational => NSAccessibilityGroupRole,
              Role::ImeCandidate => NSAccessibilityUnknownRole,
-@@ -150,7 +690,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -150,7 +691,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Ruby => NSAccessibilityGroupRole,
              Role::RubyAnnotation => NSAccessibilityUnknownRole,
              Role::ScrollBar => NSAccessibilityScrollBarRole,
@@ -3861,7 +3862,7 @@ index 7be2e59..d01fedf 100644
              Role::Search => NSAccessibilityGroupRole,
              Role::Section => NSAccessibilityGroupRole,
              Role::SectionFooter => NSAccessibilityGroupRole,
-@@ -355,6 +898,12 @@ impl NodeWrapper<'_> {
+@@ -355,6 +899,12 @@ impl NodeWrapper<'_> {
                  return Some(Value::String(label));
              }
          }
@@ -3874,7 +3875,7 @@ index 7be2e59..d01fedf 100644
          if let Some(value) = self.0.value() {
              return Some(Value::String(value));
          }
-@@ -381,84 +930,133 @@ impl NodeWrapper<'_> {
+@@ -381,84 +931,157 @@ impl NodeWrapper<'_> {
      }
  }
  
@@ -3889,8 +3890,10 @@ index 7be2e59..d01fedf 100644
 +    context: Weak<Context>,
 +    node_id: FullNodeId,
 +    action_id: i32,
- }
- 
++    #[cfg(test)]
++    owner_thread: std::thread::ThreadId,
++}
++
 +define_class!(
 +    #[unsafe(super(NSObject))]
 +    #[name = "AccessKitCustomActionTarget"]
@@ -3900,6 +3903,11 @@ index 7be2e59..d01fedf 100644
 +    impl CustomActionTarget {
 +        #[unsafe(method(performCustomAction))]
 +        fn perform_custom_action(&self) -> bool {
++            // Rune (vendor/accesskit_macos.patch): never touch non-Send Rc/Weak/RefCell ivars
++            // if AppKit dispatches this Objective-C selector off the main thread.
++            if !self.on_main_thread() {
++                return false;
++            }
 +            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                let ivars = self.ivars();
 +                let Some(context) = ivars.context.upgrade() else {
@@ -3938,16 +3946,33 @@ index 7be2e59..d01fedf 100644
 +            context,
 +            node_id,
 +            action_id,
++            #[cfg(test)]
++            owner_thread: std::thread::current().id(),
 +        });
 +        unsafe { msg_send![super(this), init] }
 +    }
-+}
 +
++    #[inline]
++    fn on_main_thread(&self) -> bool {
++        #[cfg(not(test))]
++        {
++            MainThreadMarker::new().is_some()
++        }
++        #[cfg(test)]
++        {
++            MainThreadMarker::new().is_some()
++                || std::thread::current().id() == self.ivars().owner_thread
++        }
++    }
+ }
+ 
 +#[derive(Debug)]
  pub(crate) struct PlatformNodeIvars {
      context: Weak<Context>,
      node_id: FullNodeId,
-+    custom_action_targets: RefCell<Vec<Retained<NSObject>>>,
++    custom_action_targets: RefCell<HashMap<i32, Retained<NSObject>>>,
++    #[cfg(test)]
++    owner_thread: std::thread::ThreadId,
  }
  
 -declare_class!(
@@ -4042,7 +4067,7 @@ index 7be2e59..d01fedf 100644
              self.resolve_with_context(|node, _, context| {
                  let wrapper = NodeWrapper(node);
                  if !wrapper.is_container_with_selectable_children() {
-@@ -468,13 +1066,13 @@ declare_class!(
+@@ -468,13 +1091,13 @@ declare_class!(
                      .items(filter)
                      .filter(|item| item.is_selected() == Some(true))
                      .map(|child| context.get_or_create_platform_node(child.id()))
@@ -4059,7 +4084,7 @@ index 7be2e59..d01fedf 100644
          fn frame(&self) -> NSRect {
              self.resolve_with_context(|node, _, context| {
                  let view = match context.view.load() {
-@@ -487,7 +1085,7 @@ declare_class!(
+@@ -487,7 +1110,7 @@ declare_class!(
                  node.bounding_box().map_or_else(
                      || {
                          if node.is_root() {
@@ -4068,7 +4093,7 @@ index 7be2e59..d01fedf 100644
                          } else {
                              NSRect::ZERO
                          }
-@@ -498,41 +1096,44 @@ declare_class!(
+@@ -498,41 +1121,44 @@ declare_class!(
              .unwrap_or(NSRect::ZERO)
          }
  
@@ -4125,7 +4150,7 @@ index 7be2e59..d01fedf 100644
              self.resolve(|node| {
                  let wrapper = NodeWrapper(node);
                  wrapper.title().map(|title| NSString::from_str(&title))
-@@ -540,8 +1141,8 @@ declare_class!(
+@@ -540,8 +1166,8 @@ declare_class!(
              .flatten()
          }
  
@@ -4136,7 +4161,7 @@ index 7be2e59..d01fedf 100644
              self.resolve(|node| {
                  let wrapper = NodeWrapper(node);
                  wrapper.description().map(|description| NSString::from_str(&description))
-@@ -549,8 +1150,8 @@ declare_class!(
+@@ -549,8 +1175,8 @@ declare_class!(
              .flatten()
          }
  
@@ -4147,7 +4172,7 @@ index 7be2e59..d01fedf 100644
              self.resolve(|node| {
                  let wrapper = NodeWrapper(node);
                  wrapper.placeholder().map(NSString::from_str)
-@@ -558,28 +1159,28 @@ declare_class!(
+@@ -558,28 +1184,31 @@ declare_class!(
              .flatten()
          }
  
@@ -4176,14 +4201,18 @@ index 7be2e59..d01fedf 100644
          }
  
 -        #[method(setAccessibilityValue:)]
-+        #[unsafe(method(setAccessibilityValue:))]
-         fn set_value(&self, value: &NSObject) {
+-        fn set_value(&self, value: &NSObject) {
 -            if let Some(string) = downcast_ref::<NSString>(value) {
++        #[unsafe(method(setAccessibilityValue:))]
++        fn set_value(&self, value: Option<&AnyObject>) {
++            let Some(value) = value else {
++                return;
++            };
 +            if let Some(string) = value.downcast_ref::<NSString>() {
                  self.resolve_with_context(|node, tree, context| {
                      if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
                          context.do_action(ActionRequest {
-@@ -590,7 +1191,7 @@ declare_class!(
+@@ -590,7 +1219,7 @@ declare_class!(
                          });
                      }
                  });
@@ -4192,7 +4221,7 @@ index 7be2e59..d01fedf 100644
                  self.resolve_with_context(|node, tree, context| {
                      if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
                          context.do_action(ActionRequest {
-@@ -604,34 +1205,34 @@ declare_class!(
+@@ -604,34 +1233,34 @@ declare_class!(
              }
          }
  
@@ -4235,7 +4264,7 @@ index 7be2e59..d01fedf 100644
          fn orientation(&self) -> NSAccessibilityOrientation {
              self.resolve(|node| {
                  match node.orientation() {
-@@ -643,24 +1244,24 @@ declare_class!(
+@@ -643,24 +1272,24 @@ declare_class!(
              .unwrap_or(NSAccessibilityOrientation::Unknown)
          }
  
@@ -4264,7 +4293,7 @@ index 7be2e59..d01fedf 100644
          fn set_focused(&self, focused: bool) {
              self.resolve_with_context(|node, tree, context| {
                  if focused {
-@@ -690,7 +1291,7 @@ declare_class!(
+@@ -690,7 +1319,7 @@ declare_class!(
              });
          }
  
@@ -4273,7 +4302,7 @@ index 7be2e59..d01fedf 100644
          fn press(&self) -> bool {
              self.resolve_with_context(|node, tree, context| {
                  let clickable = node.is_clickable(&filter);
-@@ -709,7 +1310,7 @@ declare_class!(
+@@ -709,7 +1338,7 @@ declare_class!(
              .unwrap_or(false)
          }
  
@@ -4282,7 +4311,7 @@ index 7be2e59..d01fedf 100644
          fn increment(&self) -> bool {
              self.resolve_with_context(|node, tree, context| {
                  let supports_increment = node.supports_increment(&filter);
-@@ -728,7 +1329,7 @@ declare_class!(
+@@ -728,7 +1357,7 @@ declare_class!(
              .unwrap_or(false)
          }
  
@@ -4291,7 +4320,7 @@ index 7be2e59..d01fedf 100644
          fn decrement(&self) -> bool {
              self.resolve_with_context(|node, tree, context| {
                  let supports_decrement = node.supports_decrement(&filter);
-@@ -747,14 +1348,18 @@ declare_class!(
+@@ -747,14 +1376,18 @@ declare_class!(
              .unwrap_or(false)
          }
  
@@ -4312,7 +4341,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      node.document_range().end().to_global_utf16_index() as _
                  } else {
-@@ -764,9 +1369,12 @@ declare_class!(
+@@ -764,9 +1397,12 @@ declare_class!(
              .unwrap_or(0)
          }
  
@@ -4327,7 +4356,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          let text = range.text();
-@@ -778,9 +1386,13 @@ declare_class!(
+@@ -778,9 +1414,13 @@ declare_class!(
              .flatten()
          }
  
@@ -4342,7 +4371,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          return to_ns_range(&range);
-@@ -791,9 +1403,13 @@ declare_class!(
+@@ -791,9 +1431,13 @@ declare_class!(
              .unwrap_or_else(|| NSRange::new(0, 0))
          }
  
@@ -4357,7 +4386,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(pos) = node.text_selection_focus() {
                          return pos.to_line_index() as _;
-@@ -804,9 +1420,14 @@ declare_class!(
+@@ -804,9 +1448,14 @@ declare_class!(
              .unwrap_or(0)
          }
  
@@ -4373,7 +4402,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() && line_index >= 0 {
                      if let Some(range) = node.line_range_from_index(line_index as _) {
                          return to_ns_range(&range);
-@@ -817,7 +1438,7 @@ declare_class!(
+@@ -817,7 +1466,7 @@ declare_class!(
              .unwrap_or_else(|| NSRange::new(0, 0))
          }
  
@@ -4382,7 +4411,7 @@ index 7be2e59..d01fedf 100644
          fn range_for_position(&self, point: NSPoint) -> NSRange {
              self.resolve_with_context(|node, _, context| {
                  let view = match context.view.load() {
-@@ -827,6 +1448,12 @@ declare_class!(
+@@ -827,6 +1476,12 @@ declare_class!(
                      }
                  };
  
@@ -4395,7 +4424,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      let point = from_ns_point(&view, node, point);
                      let pos = node.text_position_at_point(point);
-@@ -837,9 +1464,14 @@ declare_class!(
+@@ -837,9 +1492,14 @@ declare_class!(
              .unwrap_or_else(|| NSRange::new(0, 0))
          }
  
@@ -4412,7 +4441,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let text = range.text();
-@@ -851,105 +1483,51 @@ declare_class!(
+@@ -851,105 +1511,51 @@ declare_class!(
              .flatten()
          }
  
@@ -4557,7 +4586,7 @@ index 7be2e59..d01fedf 100644
                      }
                  }
                  None
-@@ -957,7 +1535,7 @@ declare_class!(
+@@ -957,7 +1563,7 @@ declare_class!(
              .flatten()
          }
  
@@ -4566,7 +4595,7 @@ index 7be2e59..d01fedf 100644
          fn frame_for_range(&self, range: NSRange) -> NSRect {
              self.resolve_with_context(|node, _, context| {
                  let view = match context.view.load() {
-@@ -967,6 +1545,15 @@ declare_class!(
+@@ -967,6 +1573,15 @@ declare_class!(
                      }
                  };
  
@@ -4582,7 +4611,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -982,9 +1569,13 @@ declare_class!(
+@@ -982,9 +1597,13 @@ declare_class!(
              .unwrap_or(NSRect::ZERO)
          }
  
@@ -4597,7 +4626,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -995,9 +1586,13 @@ declare_class!(
+@@ -995,9 +1614,13 @@ declare_class!(
              .unwrap_or(0)
          }
  
@@ -4612,7 +4641,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1008,9 +1603,15 @@ declare_class!(
+@@ -1008,9 +1631,15 @@ declare_class!(
              .unwrap_or_else(|| NSRange::new(0, 0))
          }
  
@@ -4629,7 +4658,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1018,9 +1619,43 @@ declare_class!(
+@@ -1018,9 +1647,43 @@ declare_class!(
                          } else {
                              pos.backward_to_format_start()
                          };
@@ -4676,7 +4705,7 @@ index 7be2e59..d01fedf 100644
                      }
                  }
                  NSRange::new(0, 0)
-@@ -1028,9 +1663,22 @@ declare_class!(
+@@ -1028,9 +1691,22 @@ declare_class!(
              .unwrap_or_else(|| NSRange::new(0, 0))
          }
  
@@ -4700,7 +4729,7 @@ index 7be2e59..d01fedf 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1046,13 +1694,13 @@ declare_class!(
+@@ -1046,13 +1722,13 @@ declare_class!(
              });
          }
  
@@ -4716,7 +4745,7 @@ index 7be2e59..d01fedf 100644
          fn is_selected(&self) -> bool {
              self.resolve(|node| {
                  let wrapper = NodeWrapper(node);
-@@ -1063,7 +1711,7 @@ declare_class!(
+@@ -1063,7 +1739,7 @@ declare_class!(
              .unwrap_or(false)
          }
  
@@ -4725,7 +4754,7 @@ index 7be2e59..d01fedf 100644
          fn set_selected(&self, selected: bool) {
              self.resolve_with_context(|node, tree, context| {
                  let wrapper = NodeWrapper(node);
-@@ -1087,8 +1735,8 @@ declare_class!(
+@@ -1087,8 +1763,8 @@ declare_class!(
              });
          }
  
@@ -4736,7 +4765,7 @@ index 7be2e59..d01fedf 100644
              self.resolve(|node| {
                  if attr == ns_string!("AXBrailleLabel") && node.has_braille_label() {
                      return Some(NSString::from_str(node.braille_label().unwrap()))
-@@ -1096,6 +1744,8 @@ declare_class!(
+@@ -1096,6 +1772,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -4745,7 +4774,7 @@ index 7be2e59..d01fedf 100644
                  }
  
                  None
-@@ -1103,40 +1753,161 @@ declare_class!(
+@@ -1103,40 +1781,161 @@ declare_class!(
              .flatten()
          }
  
@@ -4866,17 +4895,13 @@ index 7be2e59..d01fedf 100644
 -                    .items(filter)
 +                let platform_nodes = container_rows(node)
 +                    .into_iter()
-                     .map(|child| context.get_or_create_platform_node(child.id()))
--                    .collect::<Vec<Id<PlatformNode>>>();
--                Some(NSArray::from_vec(platform_nodes))
++                    .map(|child| context.get_or_create_platform_node(child.id()))
 +                    .collect::<Vec<Retained<PlatformNode>>>();
 +                Some(NSArray::from_retained_slice(&platform_nodes))
-             })
-             .flatten()
-         }
- 
--        #[method_id(accessibilitySelectedRows)]
--        fn selected_rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
++            })
++            .flatten()
++        }
++
 +        // Rune (vendor/accesskit_macos.patch): visible rows (`AXVisibleRows`) for outlines,
 +        // tables, grids, treegrids and listboxes, filtered by visibility and any clipping bounds.
 +        #[unsafe(method_id(accessibilityVisibleRows))]
@@ -4889,13 +4914,17 @@ index 7be2e59..d01fedf 100644
 +                let platform_nodes = container_rows(node)
 +                    .into_iter()
 +                    .filter(|row| is_row_visible(row, clip))
-+                    .map(|child| context.get_or_create_platform_node(child.id()))
+                     .map(|child| context.get_or_create_platform_node(child.id()))
+-                    .collect::<Vec<Id<PlatformNode>>>();
+-                Some(NSArray::from_vec(platform_nodes))
 +                    .collect::<Vec<Retained<PlatformNode>>>();
 +                Some(NSArray::from_retained_slice(&platform_nodes))
-+            })
-+            .flatten()
-+        }
-+
+             })
+             .flatten()
+         }
+ 
+-        #[method_id(accessibilitySelectedRows)]
+-        fn selected_rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
 +        #[unsafe(method_id(accessibilitySelectedRows))]
 +        fn selected_rows(&self) -> Option<Retained<NSArray<PlatformNode>>> {
              self.resolve_with_context(|node, _, context| {
@@ -4922,7 +4951,7 @@ index 7be2e59..d01fedf 100644
          fn pick(&self) -> bool {
              self.resolve_with_context(|node, tree, context| {
                  let wrapper = NodeWrapper(node);
-@@ -1158,10 +1929,10 @@ declare_class!(
+@@ -1158,10 +1957,10 @@ declare_class!(
              .unwrap_or(false)
          }
  
@@ -4936,7 +4965,7 @@ index 7be2e59..d01fedf 100644
                      .controls()
                      .filter(|controlled| filter(controlled) == FilterResult::Include)
                      .map(|controlled| context.get_or_create_platform_node(controlled.id()))
-@@ -1169,14 +1940,14 @@ declare_class!(
+@@ -1169,14 +1968,14 @@ declare_class!(
                  if platform_nodes.is_empty() {
                      None
                  } else {
@@ -4954,7 +4983,7 @@ index 7be2e59..d01fedf 100644
              self.resolve_with_context(|node, _, context| {
                  if node.role() != Role::TabList {
                      return None;
-@@ -1185,13 +1956,13 @@ declare_class!(
+@@ -1185,13 +1984,13 @@ declare_class!(
                      .filtered_children(filter)
                      .filter(|child| child.role() == Role::Tab)
                      .map(|tab| context.get_or_create_platform_node(tab.id()))
@@ -4971,7 +5000,7 @@ index 7be2e59..d01fedf 100644
          fn is_modal(&self) -> bool {
              self.resolve(|node| node.is_modal())
                  .unwrap_or(false)
-@@ -1204,18 +1975,66 @@ declare_class!(
+@@ -1204,18 +2003,66 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -4991,29 +5020,29 @@ index 7be2e59..d01fedf 100644
 +                    }
 +                    return None;
 +                }
-+                let mut targets = Vec::with_capacity(custom_actions.len());
 +                let mut actions = Vec::with_capacity(custom_actions.len());
++                let Ok(mut stored) = self.ivars().custom_action_targets.try_borrow_mut() else {
++                    return None;
++                };
++                stored.retain(|id, _| custom_actions.iter().any(|ca| ca.id == *id));
 +                for ca in custom_actions {
-+                    let target = CustomActionTarget::new(
-+                        self.ivars().context.clone(),
-+                        self.ivars().node_id,
-+                        ca.id,
-+                    );
-+                    let target_obj = Retained::into_super(target);
++                    let target_obj = stored.entry(ca.id).or_insert_with(|| {
++                        Retained::into_super(CustomActionTarget::new(
++                            self.ivars().context.clone(),
++                            self.ivars().node_id,
++                            ca.id,
++                        ))
++                    });
 +                    let name = NSString::from_str(&ca.description);
 +                    let action = unsafe {
 +                        NSAccessibilityCustomAction::initWithName_target_selector(
 +                            NSAccessibilityCustomAction::alloc(),
 +                            &name,
-+                            ProtocolObject::from_ref(&*target_obj),
++                            ProtocolObject::from_ref(&**target_obj),
 +                            sel!(performCustomAction),
 +                        )
 +                    };
-+                    targets.push(target_obj);
 +                    actions.push(action);
-+                }
-+                if let Ok(mut stored) = self.ivars().custom_action_targets.try_borrow_mut() {
-+                    *stored = targets;
 +                }
 +                Some(NSArray::from_retained_slice(&actions))
 +            })
@@ -5042,7 +5071,7 @@ index 7be2e59..d01fedf 100644
          fn perform_action(&self, action: &NSString) {
              self.resolve_with_context(|node, tree, context| {
                  if action == ns_string!(SCROLL_TO_VISIBLE_ACTION) {
-@@ -1227,11 +2046,26 @@ declare_class!(
+@@ -1227,11 +2074,26 @@ declare_class!(
                              data: None,
                          });
                      }
@@ -5070,7 +5099,7 @@ index 7be2e59..d01fedf 100644
          fn is_selector_allowed(&self, selector: Sel) -> bool {
              self.resolve(|node| {
                  if selector == sel!(setAccessibilityFocused:) {
-@@ -1260,7 +2094,7 @@ declare_class!(
+@@ -1260,7 +2122,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -5079,7 +5108,7 @@ index 7be2e59..d01fedf 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1269,11 +2103,30 @@ declare_class!(
+@@ -1269,11 +2131,30 @@ declare_class!(
                      let wrapper = NodeWrapper(node);
                      return wrapper.is_item_like();
                  }
@@ -5114,7 +5143,7 @@ index 7be2e59..d01fedf 100644
                  }
                  if selector == sel!(setAccessibilitySelected:)
                      || selector == sel!(accessibilityPerformPick)
-@@ -1293,10 +2146,29 @@ declare_class!(
+@@ -1293,10 +2174,29 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -5144,22 +5173,36 @@ index 7be2e59..d01fedf 100644
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1331,21 +2203,31 @@ declare_class!(
+@@ -1331,21 +2231,51 @@ declare_class!(
  );
  
  impl PlatformNode {
 -    pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
 -        let this = Self::alloc().set_ivars(PlatformNodeIvars { context, node_id });
--
--        unsafe { msg_send_id![super(this), init] }
 +    pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Retained<Self> {
 +        let this = Self::alloc().set_ivars(PlatformNodeIvars {
 +            context,
 +            node_id,
-+            custom_action_targets: RefCell::new(Vec::new()),
++            custom_action_targets: RefCell::new(HashMap::new()),
++            #[cfg(test)]
++            owner_thread: std::thread::current().id(),
 +        });
 +
 +        unsafe { msg_send![super(this), init] }
++    }
+ 
+-        unsafe { msg_send_id![super(this), init] }
++    #[inline]
++    fn on_main_thread(&self) -> bool {
++        #[cfg(not(test))]
++        {
++            MainThreadMarker::new().is_some()
++        }
++        #[cfg(test)]
++        {
++            MainThreadMarker::new().is_some()
++                || std::thread::current().id() == self.ivars().owner_thread
++        }
      }
  
      fn resolve_with_context<F, T>(&self, f: F) -> Option<T>
@@ -5171,6 +5214,11 @@ index 7be2e59..d01fedf 100644
 -        let state = tree.state();
 -        let node = state.node_by_id(self.ivars().node_id)?;
 -        Some(f(&node, &tree, &context))
++        // Rune (vendor/accesskit_macos.patch): never touch non-Send Rc/Weak/RefCell ivars
++        // if AppKit queries a PlatformNode selector off the main thread.
++        if !self.on_main_thread() {
++            return None;
++        }
 +        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +            let context = self.ivars().context.upgrade()?;
 +            // Rune (vendor/accesskit_macos.patch): record external PlatformNode selector activity.
@@ -5185,7 +5233,7 @@ index 7be2e59..d01fedf 100644
      }
  
      fn resolve<F, T>(&self, f: F) -> Option<T>
-@@ -1355,13 +2237,1342 @@ impl PlatformNode {
+@@ -1355,13 +2285,1342 @@ impl PlatformNode {
          self.resolve_with_context(|node, _, _| f(node))
      }
  
@@ -5208,7 +5256,7 @@ index 7be2e59..d01fedf 100644
 +    use super::*;
 +    use crate::context::ActionHandlerWrapper;
 +    use accesskit::{ActionHandler, Node, NodeId, TreeId, TreeInfo, TreeUpdate};
-+    use objc2::{ClassType, MainThreadMarker, msg_send, rc::Weak, runtime::Bool};
++    use objc2::{ClassType, msg_send, rc::Weak, runtime::Bool};
 +
 +    struct RecordingActions(Rc<RefCell<Vec<ActionRequest>>>);
 +
