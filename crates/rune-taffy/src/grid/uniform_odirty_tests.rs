@@ -119,24 +119,36 @@ fn assert_grid_matches_cold(
     room: Size<AvailableSpace>,
     label: &str,
 ) {
+    let mut cold = LayoutStore::new();
+    let (cold_r, cold_k) = sync_flat_grid(&mut cold, grid_style.clone(), kids, true, room);
     let mut base = BaselineLayoutStore::new();
     let styles: Vec<CompactStyle> = kids.iter().map(|(_, s)| s.clone()).collect();
     let (br, bk) = layout_baseline_flat(&mut base, grid_style, &styles, room);
     assert_box_bit_eq(
         comp.box_layout(cr),
+        cold.box_layout(cold_r),
+        &format!("{label}-cold-root"),
+    );
+    assert_box_bit_eq(
+        comp.box_layout(cr),
         base.box_layout(br),
-        &format!("{label}-root"),
+        &format!("{label}-base-root"),
     );
     assert_eq!(
         comp.first_baseline(cr).map(f32::to_bits),
-        base.first_baseline(br).map(f32::to_bits),
+        cold.first_baseline(cold_r).map(f32::to_bits),
         "{label}-baseline"
     );
     for i in 0..ck.len() {
         assert_box_bit_eq(
             comp.box_layout(ck[i]),
+            cold.box_layout(cold_k[i]),
+            &format!("{label}-cold-cell-{i}"),
+        );
+        assert_box_bit_eq(
+            comp.box_layout(ck[i]),
             base.box_layout(bk[i]),
-            &format!("{label}-cell-{i}"),
+            &format!("{label}-base-cell-{i}"),
         );
     }
 }
