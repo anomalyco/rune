@@ -6,7 +6,6 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
 
 use crate::CliError;
 use crate::config::ResolvedDevConfig;
@@ -19,7 +18,10 @@ use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
 use crate::glob;
 use crate::guard::{self, GuardOutcome};
-use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
+use crate::watch::{
+    FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, Snapshot, WatchWait,
+    diff_snapshots, scan_sources,
+};
 
 struct Joined<'a, T>(&'a [T], &'static str);
 
@@ -35,7 +37,6 @@ impl<T: fmt::Display> fmt::Display for Joined<'_, T> {
     }
 }
 
-const POLL_INTERVAL: Duration = Duration::from_millis(120);
 const HOT_PROFILE_NAME: &str = "rune-hot";
 
 const RUNE_HOT_PROFILE_CONFIG: &[&str] = &[
@@ -442,6 +443,9 @@ where
         ensure_workspace_lockfile(&cfg.meta.manifest_path, &cfg.meta.workspace_root)?;
 
         let layout = discover_layout(&cfg.meta.manifest_path)?;
+        // Register watcher BEFORE capturing baseline so edits during startup are never lost.
+        let (rec_roots, top_roots) = layout.watch_roots();
+        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let sources = layout.source_entries();
         let mut baseline = scan_sources(&mut cache, &sources).map_err(|err| {
             CliError::new(format!("failed to scan project files: {err}"))
@@ -487,6 +491,7 @@ where
         })?;
 
         let mut last_syntax_notice: Option<String> = None;
+        let mut retry_scan = false;
 
         loop {
             if let Some(status) = child
@@ -510,11 +515,17 @@ where
                 ));
             }
 
-            thread::sleep(POLL_INTERVAL);
+            if retry_scan {
+                thread::sleep(SETTLE_WINDOW);
+                retry_scan = false;
+            } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
+                continue;
+            }
 
             let current_sources = layout.source_entries();
             let Ok(current) = scan_sources(&mut cache, &current_sources) else {
-                // An editor is mid-save; retry on the next tick.
+                // An editor is mid-save; retry after a short settle window.
+                retry_scan = true;
                 continue;
             };
 

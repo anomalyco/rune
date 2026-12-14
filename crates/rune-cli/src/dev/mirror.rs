@@ -65,6 +65,28 @@ impl ProjectLayout {
         }
         map.into_iter().collect()
     }
+
+    /// Returns `(recursive_dirs, non_recursive_dirs)` covering every source file in this layout
+    /// for OS event-driven file watching without watching unrelated workspace siblings.
+    pub(crate) fn watch_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut recursive = Vec::with_capacity(self.package_dirs.len());
+        for pkg in &self.package_dirs {
+            let dir = if pkg.is_empty() {
+                self.base.clone()
+            } else {
+                join_posix(&self.base, pkg)
+            };
+            if !recursive.contains(&dir) {
+                recursive.push(dir);
+            }
+        }
+        let non_recursive = if self.top_files.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.base.clone()]
+        };
+        (recursive, non_recursive)
+    }
 }
 
 /// Discovers the app crate, every transitive local path dependency, and their workspace roots.

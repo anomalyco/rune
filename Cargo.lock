@@ -4758,6 +4758,7 @@ dependencies = [
  "blake3",
  "libc",
  "miniz_oxide 0.9.1",
+ "notify",
  "quote",
  "rune-preview",
  "serde_json",

@@ -8,6 +8,23 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod library;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod slot;
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use library::{
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
+    HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
+    latest_staged_cdylib, parse_shadow_generation, shadow_filename, shadow_filename_for,
+    take_staged_cdylib,
+};
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use slot::{
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, ReloadOutcome,
+};
+
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
 use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
@@ -190,13 +207,17 @@ fn hub() -> &'static Hub {
     let hub = HUB.get_or_init(|| { fresh = true; Hub::default() });
     if fresh {
         subsecond::register_handler(Arc::new(|| hub.patched()));
-        connect();
+        connect(hub);
     }
     hub
 }
 
 #[allow(unsafe_code)]
-fn connect() {
+fn connect(hub: &'static Hub) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if library::connect_cdylib_listener(hub) {
+        return;
+    }
     // dioxus-devtools reads the same variables and connects silently, or not at all.
     let var = rune_core::env::var;
     let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))

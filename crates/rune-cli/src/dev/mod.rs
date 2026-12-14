@@ -1,5 +1,7 @@
-//! Cross-platform `rune dev` orchestration: guarded hot patching and watch-and-restart fallback.
+//! Cross-platform `rune dev` orchestration: opt-in native `cdylib` hot reload, guarded `dx`
+//! patching, and watch-and-restart fallback.
 
+pub mod cdylib;
 pub mod fingerprint;
 pub mod hot;
 pub mod mirror;
@@ -16,6 +18,9 @@ use crate::dx::{self, DxStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedMode {
+    Cdylib {
+        lib_name: String,
+    },
     Hot {
         dx_path: PathBuf,
         windows_opt_in_notice: bool,
@@ -25,15 +30,33 @@ pub enum SelectedMode {
     },
 }
 
-/// Decides whether `rune dev` runs guarded `dx` hot patching or watch-and-restart `cargo run`.
-pub fn select_mode(
+/// Decides whether `rune dev` runs opt-in native `cdylib` hot reload, guarded `dx` hot patching,
+/// or watch-and-restart `cargo run`.
+///
+/// - `DevMode::Cdylib` (`--cdylib` / `--mode cdylib`) selects [`SelectedMode::Cdylib`] whenever
+///   the package declares `[lib] crate-type = ["cdylib"]`.
+/// - `DevMode::Auto` selects [`SelectedMode::Cdylib`] ONLY when the package explicitly opts in
+///   via `[package.metadata.rune] hot = "cdylib"` AND declares a `cdylib` target (preserving
+///   100% compatibility for dual-target `cdylib` crates such as `examples/kit-gallery`).
+/// - Otherwise `Auto`, `Hot`, and `Restart` preserve existing behavior across platforms.
+pub fn select_mode_with_cdylib(
     requested: DevMode,
     is_windows: bool,
     has_hot_feature: bool,
+    cdylib_lib: Option<&str>,
+    cdylib_opted_in: bool,
     dx_status: &DxStatus,
 ) -> Result<SelectedMode, CliError> {
     match requested {
         DevMode::Restart => Ok(SelectedMode::Restart { reason: None }),
+        DevMode::Cdylib => match cdylib_lib {
+            Some(lib_name) => Ok(SelectedMode::Cdylib {
+                lib_name: lib_name.to_string(),
+            }),
+            None => Err(CliError::new(
+                "native cdylib hot reload requires a `[lib]` target with `crate-type = [\"cdylib\"]` in Cargo.toml (or run `rune dev --mode restart`)",
+            )),
+        },
         DevMode::Hot => {
             if !has_hot_feature {
                 return Err(CliError::new(
@@ -60,17 +83,22 @@ pub fn select_mode(
             }
         }
         DevMode::Auto => {
+            if cdylib_opted_in && let Some(lib_name) = cdylib_lib {
+                return Ok(SelectedMode::Cdylib {
+                    lib_name: lib_name.to_string(),
+                });
+            }
             if is_windows {
                 return Ok(SelectedMode::Restart {
                     reason: Some(
-                        "running in watch-and-restart mode on Windows (stock upstream dx 0.7.10 has known Windows patching bugs; pass --mode hot or set mode = \"hot\" in rune.toml with a patched/newer dx via RUNE_DX or RUNE_DX_UNPINNED=1 to opt in)".to_string(),
+                        "running in watch-and-restart mode on Windows (pass --cdylib or set `[package.metadata.rune] hot = \"cdylib\"` for opt-in native cdylib hot reload without dx, or pass --mode hot with a patched/newer dx via RUNE_DX / RUNE_DX_UNPINNED=1)".to_string(),
                     ),
                 });
             }
             if !has_hot_feature {
                 return Ok(SelectedMode::Restart {
                     reason: Some(
-                        "no `hot` feature in Cargo.toml; running in watch-and-restart mode (add `hot = [\"rune/hot\"]` under [features] to enable live fn-body patching)".to_string(),
+                        "no `hot` feature in Cargo.toml; running in watch-and-restart mode (pass --cdylib for opt-in native cdylib hot reload, or add `hot = [\"rune/hot\"]` under [features] for live fn-body patching)".to_string(),
                     ),
                 });
             }
@@ -90,7 +118,7 @@ pub fn select_mode(
                 }),
                 DxStatus::Missing => Ok(SelectedMode::Restart {
                     reason: Some(format!(
-                        "dioxus-cli {} not found; running in watch-and-restart mode (for live fn-body patching: {})",
+                        "dioxus-cli {} not found; running in watch-and-restart mode (pass --cdylib for opt-in native cdylib hot reload without dx, or for dx fn-body patching: {})",
                         crate::REQUIRED_DX_VERSION,
                         DxStatus::install_hint()
                     )),
@@ -100,12 +128,31 @@ pub fn select_mode(
     }
 }
 
+/// Decides whether `rune dev` runs guarded `dx` hot patching or watch-and-restart `cargo run`
+/// for crates without `cdylib` hot-reload opt-in.
+pub fn select_mode(
+    requested: DevMode,
+    is_windows: bool,
+    has_hot_feature: bool,
+    dx_status: &DxStatus,
+) -> Result<SelectedMode, CliError> {
+    select_mode_with_cdylib(requested, is_windows, has_hot_feature, None, false, dx_status)
+}
+
 /// Hot mode hands the app's arguments to `dx`, which can't carry every one (see
 /// [`hot::dx_unsplittable_arg`]). For one it can't, an explicit `--mode hot` stops with why, and
 /// auto mode runs watch-and-restart, which passes arguments to `cargo run` as given.
-fn fit_app_args(selected: SelectedMode, requested: DevMode, app_args: &[String]) -> Result<SelectedMode, CliError> {
-    let SelectedMode::Hot { .. } = selected else { return Ok(selected) };
-    let Some(arg) = hot::dx_unsplittable_arg(app_args) else { return Ok(selected) };
+fn fit_app_args(
+    selected: SelectedMode,
+    requested: DevMode,
+    app_args: &[String],
+) -> Result<SelectedMode, CliError> {
+    let SelectedMode::Hot { .. } = selected else {
+        return Ok(selected);
+    };
+    let Some(arg) = hot::dx_unsplittable_arg(app_args) else {
+        return Ok(selected);
+    };
     let mut why = format!(
         "dx {} splits app arguments on whitespace, so {arg:?} can't reach the app as given",
         crate::REQUIRED_DX_VERSION
@@ -128,14 +175,31 @@ fn cwd_err(err: std::io::Error) -> CliError {
 pub fn run(args: &DevArgs) -> Result<(), CliError> {
     let cwd = std::env::current_dir().map_err(cwd_err)?;
     let cfg: ResolvedDevConfig = resolve_dev_config(args, &cwd)?;
-    let dx_status = if cfg.mode == DevMode::Restart {
-        DxStatus::Missing
-    } else {
+    let cdylib_target = cdylib::detect_cdylib_target(&cfg.meta.manifest_path, &cfg.package);
+    let cdylib_opted_in = cdylib::has_cdylib_opt_in(&cfg.meta.manifest_path, &cfg.package);
+    let needs_dx = match cfg.mode {
+        DevMode::Restart | DevMode::Cdylib => false,
+        DevMode::Auto => !(cdylib_opted_in && cdylib_target.is_some()),
+        DevMode::Hot => true,
+    };
+    let dx_status = if needs_dx {
         dx::detect()
+    } else {
+        DxStatus::Missing
     };
 
-    let selected = select_mode(cfg.mode, cfg!(windows), cfg.meta.has_hot_feature, &dx_status)?;
+    let selected = select_mode_with_cdylib(
+        cfg.mode,
+        cfg!(windows),
+        cfg.meta.has_hot_feature,
+        cdylib_target.as_deref(),
+        cdylib_opted_in,
+        &dx_status,
+    )?;
     match fit_app_args(selected, cfg.mode, &cfg.app_args)? {
+        SelectedMode::Cdylib { lib_name } => {
+            cdylib::run_cdylib_with_reloader(cfg, &lib_name, || resolve_dev_config(args, &cwd))
+        }
         SelectedMode::Hot {
             dx_path,
             windows_opt_in_notice,
