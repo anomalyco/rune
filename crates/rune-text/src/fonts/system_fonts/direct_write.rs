@@ -38,10 +38,9 @@ fn make() -> Option<DirectWrite> {
             .cast::<IDWriteFactory6>()
             .ok()
             .and_then(|f6| {
-                // SAFETY: `f6` is a live `IDWriteFactory6` queried from the shared factory on this
-                // thread; the returned typographic collection stays on this thread only.
-                unsafe { f6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC) }
-                    .ok()
+                // `f6` is a live `IDWriteFactory6` queried from the shared factory on this thread;
+                // the returned typographic collection stays on this thread only.
+                f6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()
             })
             .and_then(|c2| c2.cast::<IDWriteFontCollection1>().ok());
         Some(DirectWrite {
