@@ -3,16 +3,19 @@
 //! macOS `libmalloc` / `xzone_malloc` keeps freed pages in per-zone magazines that stay charged to
 //! `ri_phys_footprint` until memory pressure or an explicit `malloc_zone_pressure_relief(NULL, 0)`
 //! scavenges them. Running it once off the UI thread on Rune's shared task pool — coalesced via a
-//! single-flight `AtomicBool` + [`TrimState`] and throttled by [`TRIM_MIN_GAP`] (30 s) — returns
-//! dirty magazines to the OS at true idle rest without contending on zone locks during active
-//! frames.
+//! single-flight `AtomicBool` + RAII unwind guard, unified [`TrimState`] cooldown ([`TRIM_MIN_GAP`]
+//! = 30 s), and process-wide quiet-window check — returns dirty magazines to the OS at true idle
+//! rest without contending on zone locks during active frames.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use super::{PostCompileTrim, TrimEffect, TrimEvent, TrimState, step, trim_enabled};
+use super::{
+    MACOS_QUIET_MIN_GAP, PostCompileTrim, TrimEffect, TrimEvent, TrimState, quiet_window_elapsed,
+    step, trim_enabled,
+};
 
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
@@ -20,6 +23,7 @@ unsafe extern "C" {
 
 struct Coordinator {
     state: Mutex<TrimState>,
+    last_active: Mutex<Option<crate::time::Instant>>,
     done: Condvar,
 }
 
@@ -32,8 +36,44 @@ static LAST_RELIEF_NANOS: AtomicU64 = AtomicU64::new(0);
 fn coord() -> &'static Coordinator {
     COORD.get_or_init(|| Coordinator {
         state: Mutex::new(TrimState::default()),
+        last_active: Mutex::new(None),
         done: Condvar::new(),
     })
+}
+
+/// RAII unwind-safe guard ensuring `TrimState::Running -> Idle`, `IN_FLIGHT = false`,
+/// `POST_COMPILE` completion, and `Condvar::notify_all()` always run even if spawning fails or
+/// the background task panics.
+struct InFlightGuard {
+    post_compile: bool,
+    completed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let c = coord();
+        {
+            let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+        if self.post_compile {
+            POST_COMPILE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(self.completed);
+        }
+        c.done.notify_all();
+    }
+}
+
+/// Records active-frame rendering on any window so an overlay hide or single-window focus change
+/// skips process-wide `malloc_zone_pressure_relief(NULL, 0)` while another window is animating.
+#[allow(dead_code)]
+pub(super) fn note_active_frame(now: crate::time::Instant) {
+    let c = coord();
+    let mut g = c.last_active.lock().unwrap_or_else(PoisonError::into_inner);
+    *g = Some(now);
 }
 
 #[inline]
@@ -49,46 +89,24 @@ fn run_pressure_relief() {
     RELIEF_CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(super) fn maybe_trim_heap_post_compile() {
-    if !trim_enabled()
-        || !POST_COMPILE
+fn spawn_relief(task_name: &'static str, post_compile: bool, enforce_quiet: bool) {
+    if !trim_enabled() {
+        return;
+    }
+    let c = coord();
+    let now = crate::time::now();
+    if enforce_quiet {
+        let last_active = *c.last_active.lock().unwrap_or_else(PoisonError::into_inner);
+        if !quiet_window_elapsed(now, last_active, MACOS_QUIET_MIN_GAP) {
+            return;
+        }
+    }
+    if post_compile
+        && !POST_COMPILE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .try_start()
     {
-        return;
-    }
-    if IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        POST_COMPILE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish(false);
-        return;
-    }
-    let spawned = rune_core::task::spawn("malloc-relief-startup", || {
-        if trim_enabled() {
-            run_pressure_relief();
-        }
-        IN_FLIGHT.store(false, Ordering::Release);
-        POST_COMPILE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish(true);
-    });
-    if spawned.is_err() {
-        IN_FLIGHT.store(false, Ordering::Release);
-        POST_COMPILE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish(false);
-    }
-}
-
-pub(super) fn maybe_trim_heap() {
-    if !trim_enabled() {
         return;
     }
     // Single-flight fast path: skip lock acquisition if a relief pass is already running.
@@ -96,35 +114,50 @@ pub(super) fn maybe_trim_heap() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        if post_compile {
+            POST_COMPILE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(false);
+        }
         return;
     }
-    let c = coord();
     let should_spawn = {
         let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-        step(&mut g, TrimEvent::Rested { now: crate::time::now() })
+        let ok = step(&mut g, TrimEvent::Rested { now })
             .into_iter()
-            .any(|e| matches!(e, TrimEffect::Trim))
+            .any(|e| matches!(e, TrimEffect::Trim));
+        if !ok {
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+        ok
     };
     if !should_spawn {
-        IN_FLIGHT.store(false, Ordering::Release);
+        if post_compile {
+            POST_COMPILE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(false);
+        }
         return;
     }
-    let spawned = rune_core::task::spawn("malloc-relief", || {
-        run_pressure_relief();
-        let c = coord();
-        {
-            let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
+    // Move RAII guard into worker closure: both spawn failure and worker unwind drop it cleanly.
+    let mut guard = InFlightGuard { post_compile, completed: false };
+    let _ = rune_core::task::spawn(task_name, move || {
+        if trim_enabled() {
+            run_pressure_relief();
         }
-        IN_FLIGHT.store(false, Ordering::Release);
-        c.done.notify_all();
+        guard.completed = true;
+        drop(guard);
     });
-    if spawned.is_err() {
-        let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
-        IN_FLIGHT.store(false, Ordering::Release);
-        c.done.notify_all();
-    }
+}
+
+pub(super) fn maybe_trim_heap_post_compile() {
+    spawn_relief("malloc-relief-startup", true, false);
+}
+
+pub(super) fn maybe_trim_heap() {
+    spawn_relief("malloc-relief", false, true);
 }
 
 pub(super) fn wait_idle() {
@@ -145,8 +178,11 @@ pub(super) fn last_relief_duration() -> Duration {
 
 pub(super) fn reset_cooldown_for_test() {
     let c = coord();
-    let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*g, TrimState::Idle { .. }) {
-        *g = TrimState::Idle { last_done: None };
+    {
+        let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*g, TrimState::Idle { .. }) {
+            *g = TrimState::Idle { last_done: None };
+        }
     }
+    *c.last_active.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }

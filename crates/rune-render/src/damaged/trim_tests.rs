@@ -375,7 +375,7 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn promote_damage_and_layer_pools_invalidate_empty_purged_textures() {
+fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_idle_device() {
     use rune_gpu::PurgeableState;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
@@ -387,32 +387,27 @@ fn promote_damage_and_layer_pools_invalidate_empty_purged_textures() {
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = crate::Renderer::new(&device, format);
-    // Prime a cached layer and park it into layers.retained + a spare target into layers.spare.
-    let cached = [
-        Instance::begin_layer(
-            [0.0, 0.0, 64.0, 64.0],
-            NO_CLIP,
-            LayerSpec { cache: Some((42, 1)), ..Default::default() },
-        ),
-        rect_inst(0.0, 0.0, 64.0, 64.0, 1.0),
-        Instance::end_layer(),
-    ];
+    // Real cached-layer instance encoding (matching `crates/rune/src/render/layers/scan_tests.rs`).
+    let mut cached_begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+    cached_begin.params[3] = 1.0;
+    cached_begin.radii = crate::pack_u64_f32(42);
+    cached_begin.uv = crate::pack_u64_f32(1);
+    let cached = [cached_begin, rect_inst(0.0, 0.0, 64.0, 64.0, 1.0), Instance::end_layer()];
     let plain = [rect_inst(0.0, 0.0, 64.0, 64.0, 1.0)];
     renderer.prepare_layers(&device, &queue, &cached, (128, 128));
     renderer.prepare_layers(&device, &queue, &plain, (128, 128));
-    let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
+    assert!(!renderer.layers.retained.is_empty());
 
-    renderer.mark_idle_layer_pools_volatile();
-    // Resident promotion keeps parked retained targets intact.
-    assert_eq!(renderer.promote_idle_layer_pools_with(&mut resident, |_| Some(PurgeableState::Volatile)), 0);
-    assert!(resident.contains_key(&42));
-    // Purged (Empty) promotion drops the purged layer target and evicts its resident cache entry.
-    let purged = renderer.promote_idle_layer_pools_with(&mut resident, |_| Some(PurgeableState::Empty));
-    assert!(purged >= 1, "Empty promotion must discard purged retained/spare layer textures");
-    assert!(!resident.contains_key(&42), "purged cached layer must be removed from resident map");
+    // `give_back(false)` drains retained & spare pools completely (no unpromoted volatile leftovers).
+    let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
+    let images = rune_image::pixels::ImageAtlas::new();
+    renderer.give_back(false, &mut resident, &images);
     assert!(renderer.layers.retained.is_empty());
     assert!(renderer.layers.spare.is_empty());
+    assert!(!resident.contains_key(&42));
 
-    // Retained damage: Empty promotion resets retained state cleanly to Cold.
+    // Detached renderer has no confirmed-idle device lease, so `mark_damage_retained_volatile`
+    // fails closed (`false`) rather than risking mid-flight Metal purgeability mutation.
+    assert!(!renderer.mark_damage_retained_volatile());
     assert!(!renderer.promote_damage_retained_with(|_| Some(PurgeableState::Empty)));
 }

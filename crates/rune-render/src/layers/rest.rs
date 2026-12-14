@@ -438,7 +438,6 @@ impl Renderer {
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
-        self.mark_idle_layer_pools_volatile();
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache {
                 resident.remove(&node);

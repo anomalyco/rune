@@ -6,7 +6,7 @@
 //! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `8 MiB` stay `Cold` and draw
 //! whole directly into the AFBC drawable; on mobile Vulkan/GLES TBDR (`<= 32 MiB`), `> 8 MiB`
 //! viewports gate on `8` small-area frames, while `Behind` drops after `16` whole frames and
-//! marks idle/behind retained textures `Volatile` on Metal (invalidating to `Cold` if purged).
+//! GPU-idle retained textures may be marked `Volatile` on Metal (invalidating to `Cold` if purged).
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -370,7 +370,12 @@ impl RetainedState {
             if let Some((r, _)) = self.as_allocated_mut()
                 && purge::promote_non_volatile(r) == PromoteResult::Purged
             {
+                let unfocused = self.unfocused_since();
                 let retired = self.release();
+                if let Some(since) = unfocused {
+                    *self = Self::ColdUnfocused { since };
+                    return (RetainedEffect::None, retired);
+                }
                 *self = if gated {
                     Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
                 } else {
@@ -591,13 +596,11 @@ impl RetainedState {
                     Self::ColdUnfocused { .. }
                     | Self::PrimingUnfocused { .. }
                     | Self::PrimedUnfocused { .. } => {}
-                    Self::Behind { retained, unfocused_since, .. }
-                    | Self::Current { retained, unfocused_since, .. } => {
+                    Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
                         let since = *unfocused_since.get_or_insert(t);
                         if t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER {
                             return (RetainedEffect::None, self.release_preserving_focus());
                         }
-                        purge::mark_volatile(retained);
                     }
                 }
             }
@@ -607,9 +610,6 @@ impl RetainedState {
             RetainedEvent::ActiveTrim => {
                 if self.active_trim_due(now()) {
                     return (RetainedEffect::None, self.release_preserving_focus());
-                }
-                if let Self::Behind { retained, .. } = self {
-                    purge::mark_volatile(retained);
                 }
             }
             RetainedEvent::BeginDraw => self.mark_behind(now),
@@ -664,7 +664,6 @@ impl RetainedState {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
                 retained.hazards.clear();
-                purge::mark_volatile(retained);
                 *frames_since_partial = frames_since_partial.saturating_add(1);
             }
         }

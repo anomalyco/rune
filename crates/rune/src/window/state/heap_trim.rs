@@ -29,6 +29,23 @@ use crate::time::Instant;
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 pub(crate) const TRIM_MIN_GAP: Duration = Duration::from_secs(30);
 
+/// Minimum process-wide quiet period without active window rendering before macOS runs
+/// `malloc_zone_pressure_relief(NULL, 0)` (aligned with [`super::rest::REST_AFTER`]).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) const MACOS_QUIET_MIN_GAP: Duration = super::rest::REST_AFTER;
+
+/// Whether enough quiet time has elapsed since `last_active` (the most recent active frame on any
+/// window) to run process-wide heap pressure relief without contending on zone locks.
+#[cfg(any(test, target_os = "macos"))]
+#[inline]
+pub(super) fn quiet_window_elapsed(
+    now: Instant,
+    last_active: Option<Instant>,
+    min_gap: Duration,
+) -> bool {
+    last_active.is_none_or(|t| now.saturating_duration_since(t) >= min_gap)
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 mod glibc;
@@ -201,6 +218,14 @@ pub(crate) fn trim_enabled() -> bool {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn maybe_trim_heap() {
     glibc::maybe_trim_heap();
+}
+
+/// Notes active-frame rendering at `now` so process-wide macOS pressure relief waits for
+/// all windows to go quiet before running.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub(crate) fn note_active_frame_at(now: Instant) {
+    macos::note_active_frame(now);
 }
 
 /// Triggers guarded background `malloc_zone_pressure_relief(NULL, 0)` on macOS at idle rest.

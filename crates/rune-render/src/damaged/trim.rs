@@ -423,9 +423,28 @@ impl Renderer {
     }
 
     /// Marks any allocated retained partial-damage texture `Volatile` on Apple Metal backends
-    /// (allowing the OS to reclaim its backing pages while idle/behind without freeing the handle).
+    /// **only** after a non-blocking zero-timeout device poll confirms the GPU queue is completely
+    /// idle (zero in-flight command buffers referencing the texture). Returns `true` if marked.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn mark_damage_retained_volatile(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_idle = self.live_device_for_trim().is_some_and(|device| {
+            matches!(
+                rune_gpu::health::poll(
+                    &device,
+                    wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::ZERO),
+                    },
+                ),
+                Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+            )
+        });
+        #[cfg(target_arch = "wasm32")]
+        let gpu_idle = false;
+        if !gpu_idle {
+            return false;
+        }
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = d.retained.as_allocated() {
             super::retained::purge::mark_volatile(r);
@@ -455,7 +474,6 @@ impl Renderer {
 
     /// Releases stale damage and resets the copy ring after `16` non-partial draws,
     /// `2 s` behind or current without a partial draw, or `2 s` of window unfocus.
-    /// Any surviving `Behind` retained texture is marked `Volatile` on Apple Metal.
     /// Blit/clear pipelines stay warm.
     pub fn trim_damage_active(&mut self) -> bool {
         self.trim_damage_active_at(rune_core::time::now())

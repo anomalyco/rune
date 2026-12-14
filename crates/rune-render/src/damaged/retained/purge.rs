@@ -1,10 +1,11 @@
 //! Metal purgeable-state helpers for retained partial-damage textures (`MTLPurgeableState`).
 //!
-//! Marks idle or `Behind` retained textures `Volatile` so macOS/iOS can reclaim their backing
+//! Marks confirmed GPU-idle retained textures `Volatile` so macOS/iOS can reclaim their backing
 //! pages under memory pressure without evicting the `wgpu::Texture` handle, and promotes them
-//! back to `NonVolatile` before reuse. When promotion reports `PurgeableState::Empty`, the OS
-//! discarded the texture's pixels, so callers drop the texture and reset to `RetainedState::Cold`
-//! rather than sampling undefined data.
+//! back to `NonVolatile` before reuse or encoding. Never mark a texture `Volatile` while a prior
+//! command buffer referencing it may still be in flight. When promotion reports
+//! `PurgeableState::Empty`, the OS discarded the texture's pixels, so callers drop the texture and
+//! reset to `RetainedState::Cold` (preserving unfocused state) rather than sampling undefined data.
 
 #![forbid(unsafe_code)]
 
