@@ -195,23 +195,25 @@ fn default_modal_blocks_hover_while_modal_false_reaches_siblings_and_respects_in
     settle(&mut rt);
     assert!(!rt.state.sibling_hovered, "explicit modal(true) must block underlying hover");
 
-    // 2. Switching to `modal(false)` lets pointer hover reach underlying siblings.
+    // 2. Switching to `modal(false)` lets pointer hover reach underlying siblings immediately.
     rt.update(|s, _| {
         s.modal = Some(false);
         s.inert_sibling = true;
     });
     settle(&mut rt);
+    assert!(rt.state.sibling_hovered, "modal(false) unblocks stationary pointer hover immediately");
+    assert_eq!(rt.state.sibling_hover_events, [true]);
     rt.pointer_move(580.0, 360.0);
     settle(&mut rt);
     rt.pointer_move(sx, sy);
     settle(&mut rt);
     assert!(rt.state.sibling_hovered, "modal(false) must let hover reach underlying sibling");
-    assert_eq!(rt.state.sibling_hover_events, [true]);
+    assert_eq!(rt.state.sibling_hover_events, [true, false, true]);
 
     rt.pointer_move(580.0, 360.0);
     settle(&mut rt);
     assert!(!rt.state.sibling_hovered);
-    assert_eq!(rt.state.sibling_hover_events, [true, false]);
+    assert_eq!(rt.state.sibling_hover_events, [true, false, true, false]);
 
     // 3. Underlying siblings inside an `El::inert` subtree remain unhoverable.
     let (ix, iy) = rt.find("inert-btn").unwrap();

@@ -145,6 +145,7 @@ pub(crate) fn build_ghost_el(
         .a11y_hidden()
         .focusable(false)
         .hover_passes_below()
+        .wheel_passes_below()
         .child(content);
     let drag_count = snapshot.dragging_ids().len();
     if drag_count > 1 {
@@ -172,6 +173,7 @@ pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
         .a11y_hidden()
         .focusable(false)
         .hover_passes_below()
+        .wheel_passes_below()
         .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
 }
 

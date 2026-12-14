@@ -411,6 +411,40 @@ impl Gpu {
         Self::wgpu_instance_on(backends, false)
     }
 
+    /// Cached adapter device type (avoids per-frame `adapter.get_info()` String clones).
+    #[cfg_attr(
+        not(any(test, all(target_os = "windows", feature = "windows-system-material"))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn device_type(&self) -> wgpu::DeviceType {
+        self.cached_meta().device_type
+    }
+
+    /// Cached 2D texture dimension limit (avoids per-frame `device.limits()` struct copies).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn max_texture_dimension_2d(&self) -> u32 {
+        self.cached_meta().max_texture_dim_2d
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    fn cached_meta(&self) -> CachedGpuMeta {
+        let key = self.device_key.as_u64();
+        GPU_META_CACHE.with(|cache| {
+            if let Some(meta) = cache.borrow().get(key) {
+                return meta;
+            }
+            let meta = CachedGpuMeta {
+                device_type: self.adapter.get_info().device_type,
+                max_texture_dim_2d: self.device.limits().max_texture_dimension_2d,
+            };
+            cache.borrow_mut().insert(key, meta);
+            meta
+        })
+    }
+
     /// An unlimited wgpu instance with every installed Vulkan driver and GL fallback loaded.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn wgpu_instance_unlimited() -> wgpu::Instance {
@@ -552,6 +586,54 @@ impl Gpu {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedGpuMeta {
+    device_type: wgpu::DeviceType,
+    max_texture_dim_2d: u32,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct GpuMetaCache {
+    slots: [Option<(u64, CachedGpuMeta)>; 4],
+    next_evict: usize,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl GpuMetaCache {
+    const fn new() -> Self {
+        Self { slots: [None; 4], next_evict: 0 }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<CachedGpuMeta> {
+        for slot in &self.slots {
+            if let Some((k, meta)) = *slot
+                && k == key
+            {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, meta: CachedGpuMeta) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.is_none() || matches!(s, Some((k, _)) if *k == key)) {
+            *slot = Some((key, meta));
+            return;
+        }
+        let idx = self.next_evict % self.slots.len();
+        self.next_evict = self.next_evict.wrapping_add(1);
+        self.slots[idx] = Some((key, meta));
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+thread_local! {
+    static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
+        const { std::cell::RefCell::new(GpuMetaCache::new()) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn emit_device_fallbacks(pending: Vec<(rune_core::diagnostic::DiagnosticCode, String)>) {
     use rune_core::diagnostic::{DiagnosticSeverity::Degraded, DiagnosticSubsystem::Gpu};
@@ -570,3 +652,27 @@ mod power_tests;
 #[cfg(test)]
 #[path = "device_gl_tests.rs"]
 mod gl_tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::{CachedGpuMeta, GpuMetaCache};
+
+    #[test]
+    fn gpu_meta_cache_handles_zero_key_updates_and_bounded_eviction() {
+        let mut cache = GpuMetaCache::new();
+        let m0 = CachedGpuMeta { device_type: wgpu::DeviceType::DiscreteGpu, max_texture_dim_2d: 16_384 };
+        let m1 = CachedGpuMeta { device_type: wgpu::DeviceType::IntegratedGpu, max_texture_dim_2d: 8_192 };
+        assert_eq!(cache.get(0), None);
+        cache.insert(0, m0);
+        assert_eq!(cache.get(0), Some(m0), "DeviceKey(0) must cache cleanly");
+        cache.insert(1, m1);
+        cache.insert(2, m0);
+        cache.insert(3, m1);
+        assert_eq!(cache.get(0), Some(m0));
+        assert_eq!(cache.get(3), Some(m1));
+        let m4 = CachedGpuMeta { device_type: wgpu::DeviceType::Cpu, max_texture_dim_2d: 4_096 };
+        cache.insert(4, m4);
+        assert_eq!(cache.get(4), Some(m4));
+        assert_eq!(cache.get(0), None, "round-robin eviction replaces oldest slot");
+    }
+}

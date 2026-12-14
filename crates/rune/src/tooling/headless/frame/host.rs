@@ -446,6 +446,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         let _submit = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Submit);
                         g.renderer.submit(&g.gpu.queue, prepared.encoder)
                     };
+                    if let Some((_, ui)) = g.overlay.as_ref() {
+                        ui.note_first_frame_submitted();
+                    }
                     g.in_flight.push(submission);
                 }
                 self.encoded_stamp = s.reports.stamp();

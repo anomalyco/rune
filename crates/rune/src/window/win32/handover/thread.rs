@@ -279,7 +279,11 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
     let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, None, FRAME_LATENCY, wgpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
     let result = match made {
-        PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
+        PrepareOutcome::Ready(mut prepared) => {
+            prepared.renderer.core.start_pinned(&prepared.gpu.device);
+            prepared.renderer.wait_pinned();
+            Ok(())
+        }
         PrepareOutcome::SoftwareDeferred => Ok(()),
         PrepareOutcome::Failed(error) => Err(error),
     };

@@ -14,7 +14,8 @@ pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
 
-/// Pixel count ceiling (`256 × 256`, 256 KiB mip 0) for lazy sub-mip generation. Larger images
+/// Pixel count ceiling (`512 × 512`, 1 MiB mip 0) for lazy sub-mip generation. Keeping
+/// `<= 512 × 512` thumbnails lazy skips eager CPU sub-mip allocation while larger images
 /// (including `1280 × 720` photo tiles) build their full mip pyramid eagerly on the decode worker
 /// so painting and placement never build sub-mips on the UI thread (#6107).
 pub(crate) const LAZY_MIP_MAX_PIXELS: u64 =

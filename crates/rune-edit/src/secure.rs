@@ -8,25 +8,132 @@ use super::*;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Fast, zero-allocation 64-bit FxHash over raw UTF-8 bytes for content fingerprinting.
+#[inline]
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K);
+    }
+    h
+}
+
+/// Stable per-[`TextEdit`] model identity decoupled from `Arc<History>` so detached
+/// [`TextEdit::view_snapshot`] values preserve focus routing (`same_model` / `weak_history` /
+/// `matches_history`) without sharing or bumping strong/weak counts on the mutable undo stack.
+#[derive(Clone)]
+pub(super) struct ModelIdentity {
+    id: u64,
+    anchor: Arc<History>,
+}
+
+impl Default for ModelIdentity {
+    fn default() -> Self {
+        static NEXT_MODEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { id, anchor: Arc::default() }
+    }
+}
+
+impl PartialEq for ModelIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl ModelIdentity {
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(super) fn same_model(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    #[inline]
+    pub(super) fn weak_anchor(&self) -> std::sync::Weak<History> {
+        Arc::downgrade(&self.anchor)
+    }
+
+    #[inline]
+    pub(super) fn matches_anchor(&self, weak: &std::sync::Weak<History>) -> bool {
+        weak.ptr_eq(&Arc::downgrade(&self.anchor))
+    }
+}
+
+/// Byte-level splice coordinates and pre/post content hashes of the most recent single-range text
+/// edit on a [`TextEdit`], allowing downstream paragraph layout caches to verify document identity
+/// and locate the dirty range in O(1) without keeping a duplicate copy of the document string.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastEdit {
+    pub prev_rev: u64,
+    pub new_rev: u64,
+    pub prev_hash: u64,
+    pub new_hash: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
 /// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
 /// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
 #[derive(Clone, Copy, Default)]
-pub(super) struct EditRevision(u64);
+pub(super) struct EditRevision {
+    rev: u64,
+    last_edit: Option<LastEdit>,
+}
 
 impl EditRevision {
     #[inline]
     pub(super) fn get(self) -> u64 {
-        self.0
+        self.rev
+    }
+
+    #[inline]
+    pub(super) fn last_edit(self) -> Option<LastEdit> {
+        self.last_edit
     }
 
     #[inline]
     pub(super) fn bump(&mut self) {
-        self.0 = self.0.saturating_add(1);
+        self.rev = self.rev.saturating_add(1);
+        self.last_edit = None;
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+    ) {
+        let prev_rev = self.rev;
+        let new_rev = prev_rev.saturating_add(1);
+        self.rev = new_rev;
+        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
+            }
+            _ => None,
+        };
     }
 
     #[inline]
     pub(super) fn reset(&mut self) {
-        self.0 = 0;
+        self.rev = 0;
+        self.last_edit = None;
     }
 }
 
@@ -61,6 +168,35 @@ pub enum Masking {
 }
 
 impl TextEdit {
+    /// Monotonic revision counter bumped whenever the field's text bytes or secure/revealed
+    /// masking change.
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_rev.get()
+    }
+
+    /// Byte-level splice coordinates of the most recent single-range text edit, when available.
+    #[doc(hidden)]
+    #[inline]
+    pub fn last_edit(&self) -> Option<LastEdit> {
+        self.content_rev.last_edit()
+    }
+
+    /// Stable per-model identifier preserved across `clone()` and `view_snapshot()`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.identity.id()
+    }
+
+    /// Zero-allocation `(byte_len, fx_hash)` fingerprint of `self.text` for exact text-change
+    /// detection without cloning or wiping the buffer.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_fingerprint(&self) -> (usize, u64) {
+        (self.text.len(), fx_hash_bytes(self.text.as_bytes()))
+    }
+
     #[doc(hidden)]
     pub fn masking(&self) -> Masking {
         match (self.secure, self.revealed) {
@@ -88,7 +224,7 @@ impl TextEdit {
         }
         self.secure = secure;
         if secure {
-            self.history = Arc::default();
+            self.history = history::empty_history();
             if self.group.is_open() {
                 self.group = Group::Unrecorded;
             }

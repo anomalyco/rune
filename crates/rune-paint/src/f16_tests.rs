@@ -1,9 +1,86 @@
-use super::{
-    STOP_FADE_BIAS, f16_bits_to_f32_scalar, f32_to_f16_bits_scalar, pack_fade, unpack_fade,
+use crate::{STOP_FADE_BIAS, f16_bits_to_f32, f32_to_f16_bits, pack_fade, unpack_fade};
+
+const _: () = {
+    assert!(f32_to_f16_bits(0.0) == 0x0000);
+    assert!(f32_to_f16_bits(-0.0) == 0x8000);
+    assert!(f32_to_f16_bits(1.0) == 0x3c00);
+    assert!(f32_to_f16_bits(-1.0) == 0xbc00);
+    assert!(f32_to_f16_bits(65504.0) == 0x7bff);
+    assert!(f32_to_f16_bits(f32::INFINITY) == 0x7c00);
+    assert!(f32_to_f16_bits(f32::NEG_INFINITY) == 0xfc00);
+    assert!(f16_bits_to_f32(0x0000).to_bits() == 0x0000_0000);
+    assert!(f16_bits_to_f32(0x8000).to_bits() == 0x8000_0000);
+    assert!(f16_bits_to_f32(0x3c00).to_bits() == 1.0f32.to_bits());
+    assert!(f16_bits_to_f32(0x0001).to_bits() == 0x3380_0000);
+    assert!(f16_bits_to_f32(0x7bff).to_bits() == 65504.0f32.to_bits());
+    assert!(f16_bits_to_f32(0x7c00).to_bits() == f32::INFINITY.to_bits());
+    assert!(f16_bits_to_f32(0xfc00).to_bits() == f32::NEG_INFINITY.to_bits());
 };
 
+/// Independent exact IEEE-754 binary16 decoder using `f64` arithmetic.
+fn f16_exact_value_f64(h: u16) -> f64 {
+    let neg = (h & 0x8000) != 0;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    let mag = if exp == 0 {
+        if mant == 0 {
+            0.0
+        } else {
+            f64::from(mant) * 2.0f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if mant == 0 { f64::INFINITY } else { f64::NAN }
+    } else {
+        (1.0 + f64::from(mant) / 1024.0) * 2.0f64.powi(exp - 15)
+    };
+    if neg { -mag } else { mag }
+}
+
+/// Independent exact IEEE-754 binary32 -> binary16 encoder via binary search over the exact
+/// sorted finite binary16 table in `f64` (round-to-nearest, ties-to-even).
+fn f32_to_f16_oracle(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    if x.is_nan() {
+        return sign | 0x7e00 | (((bits & 0x007f_ffff) >> 13) as u16);
+    }
+    let ax = f64::from(x.abs());
+    if ax.is_infinite() || ax >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    // Positive finite binary16 magnitudes `0x0000..=0x7bff` are strictly increasing.
+    let mut lo = 0u16;
+    let mut hi = 0x7bffu16;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if f16_exact_value_f64(mid) < ax {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    // `lo` is the smallest f16 >= ax; compare distance to `lo - 1` vs `lo`.
+    if lo == 0 {
+        return sign;
+    }
+    let upper = f16_exact_value_f64(lo);
+    let lower = f16_exact_value_f64(lo - 1);
+    let dl = ax - lower;
+    let du = upper - ax;
+    let chosen = if dl < du {
+        lo - 1
+    } else if du < dl {
+        lo
+    } else if ((lo - 1) & 1) == 0 {
+        lo - 1
+    } else {
+        lo
+    };
+    sign | chosen
+}
+
 #[test]
-fn f32_to_f16_scalar_exact_special_and_boundary_values() {
+fn f32_to_f16_exact_special_and_boundary_values() {
     let cases: &[(u32, u16, &str)] = &[
         (0x0000_0000, 0x0000, "+0.0"),
         (0x8000_0000, 0x8000, "-0.0"),
@@ -48,7 +125,7 @@ fn f32_to_f16_scalar_exact_special_and_boundary_values() {
     ];
     for &(in_bits, want, label) in cases {
         let x = f32::from_bits(in_bits);
-        assert_eq!(f32_to_f16_bits_scalar(x), want, "{label} (f32 0x{in_bits:08x})");
+        assert_eq!(f32_to_f16_bits(x), want, "{label} (f32 0x{in_bits:08x})");
     }
 
     // Quiet and signaling NaNs (including payloads strictly in dropped low 13 bits).
@@ -56,7 +133,7 @@ fn f32_to_f16_scalar_exact_special_and_boundary_values() {
         0x7fc0_0000u32, 0xffc0_0000, 0x7fff_ffff, 0xffff_ffff,
         0x7f80_0001, 0xff80_0001, 0x7f80_1fff, 0xff80_1fff,
     ] {
-        let got = f32_to_f16_bits_scalar(f32::from_bits(nan_bits));
+        let got = f32_to_f16_bits(f32::from_bits(nan_bits));
         let want_sign = ((nan_bits >> 16) & 0x8000) as u16;
         assert_eq!(got & 0x8000, want_sign, "NaN sign lost for 0x{nan_bits:08x}: 0x{got:04x}");
         assert_eq!(got & 0x7c00, 0x7c00, "NaN exponent wrong for 0x{nan_bits:08x}: 0x{got:04x}");
@@ -66,38 +143,62 @@ fn f32_to_f16_scalar_exact_special_and_boundary_values() {
 }
 
 #[test]
-fn f16_scalar_roundtrips_all_65536_patterns() {
+fn f16_roundtrips_and_matches_exact_value_for_all_65536_patterns() {
     for h in 0..=u16::MAX {
-        let f = f16_bits_to_f32_scalar(h);
-        let back = f32_to_f16_bits_scalar(f);
+        let f = f16_bits_to_f32(h);
+        let back = f32_to_f16_bits(f);
         let is_nan = (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0;
         if is_nan {
             assert!(f.is_nan(), "f16 NaN 0x{h:04x} produced non-NaN f32");
             assert_eq!(f.to_bits() & 0x8000_0000, u32::from(h & 0x8000) << 16);
+            assert_ne!(f.to_bits() & 0x0040_0000, 0, "f16 NaN 0x{h:04x} not quieted in f32");
             assert_eq!(back & 0x7c00, 0x7c00);
             assert_ne!(back & 0x03ff, 0);
             assert_eq!(back & 0x8000, h & 0x8000);
         } else {
-            assert_eq!(back, h, "round-trip mismatch for f16 0x{h:04x} via f32 0x{:08x}", f.to_bits());
+            let want = f16_exact_value_f64(h) as f32;
+            assert_eq!(
+                f.to_bits(),
+                want.to_bits(),
+                "f16->f32 exact value mismatch for 0x{h:04x}"
+            );
+            assert_eq!(
+                back, h,
+                "round-trip mismatch for f16 0x{h:04x} via f32 0x{:08x}",
+                f.to_bits()
+            );
         }
     }
 }
 
-#[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
 #[test]
-fn f16_scalar_matches_half_across_dense_sweep() {
-    // Exhaustive f16 -> f32 parity across all 65,536 inputs.
-    for h in 0..=u16::MAX {
-        let got = f16_bits_to_f32_scalar(h);
-        let want = half::f16::from_bits(h).to_f32();
-        if want.is_nan() {
-            assert!(got.is_nan(), "expected NaN for f16 0x{h:04x}");
-            assert_eq!(got.to_bits() & 0x8000_0000, u32::from(h & 0x8000) << 16);
-        } else {
-            assert_eq!(got.to_bits(), want.to_bits(), "f16->f32 mismatch for 0x{h:04x}");
+fn f32_to_f16_ties_to_even_across_all_adjacent_finite_pairs() {
+    // Every midpoint between adjacent finite f16 values is exactly representable in f32.
+    for sign in [0x0000u16, 0x8000u16] {
+        for mag in 0x0000u16..0x7bffu16 {
+            let lo = sign | mag;
+            let hi = sign | (mag + 1);
+            let f_lo = f16_bits_to_f32(lo);
+            let f_hi = f16_bits_to_f32(hi);
+            let mid = (0.5 * (f64::from(f_lo) + f64::from(f_hi))) as f32;
+            let want_tie = if (mag & 1) == 0 { lo } else { hi };
+            assert_eq!(
+                f32_to_f16_bits(mid),
+                want_tie,
+                "midpoint tie mismatch between 0x{lo:04x} and 0x{hi:04x} (mid=0x{:08x})",
+                mid.to_bits()
+            );
+            // 1 f32 ULP closer to zero rounds to `lo`; 1 f32 ULP farther rounds to `hi`.
+            let nearer_zero = f32::from_bits(mid.to_bits() - 1);
+            let farther = f32::from_bits(mid.to_bits() + 1);
+            assert_eq!(f32_to_f16_bits(nearer_zero), lo, "below midpoint for 0x{lo:04x}");
+            assert_eq!(f32_to_f16_bits(farther), hi, "above midpoint for 0x{hi:04x}");
         }
     }
+}
 
+#[test]
+fn f32_to_f16_matches_exact_oracle_across_dense_sweep() {
     // Dense critical mantissa patterns across every (sign, exponent) pair.
     let mut mants = vec![
         0u32, 1, 2, 0x007f_ffff, 0x007f_fffe, 0x007f_f000, 0x007f_efff, 0x007f_e000, 0x007f_dfff,
@@ -118,10 +219,11 @@ fn f16_scalar_matches_half_across_dense_sweep() {
     mants.dedup();
 
     let check = |x: f32| {
-        let got = f32_to_f16_bits_scalar(x);
-        let want = half::f16::from_f32(x).to_bits();
+        let got = f32_to_f16_bits(x);
+        let want = f32_to_f16_oracle(x);
         if x.is_nan() {
-            assert!(half::f16::from_bits(got).is_nan(), "expected NaN for 0x{:08x}", x.to_bits());
+            assert_eq!(got & 0x7c00, 0x7c00, "expected NaN for 0x{:08x}", x.to_bits());
+            assert_ne!(got & 0x03ff, 0, "expected NaN payload for 0x{:08x}", x.to_bits());
             assert_eq!(got & 0x8000, ((x.to_bits() >> 16) & 0x8000) as u16);
         } else {
             assert_eq!(got, want, "f32->f16 mismatch for {x:?} (0x{:08x})", x.to_bits());

@@ -7,7 +7,6 @@ description = "Resolved 128-byte device-pixel paint ABI, WGSL-derived shader con
 
 [dependencies]
 bytemuck = { workspace = true }
-half = { workspace = true }
 rune-core = { workspace = true }
 rune-motion = { workspace = true }
 

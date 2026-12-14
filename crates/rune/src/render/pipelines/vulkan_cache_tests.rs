@@ -916,3 +916,60 @@ fn set_pipeline_cache_parked_gpu_invalidation_respects_platform_and_env_override
         );
     }
 }
+
+#[test]
+fn macos_metal_cache_dir_filename_and_mtl_prefix_storage_round_trip() {
+    use super::{
+        MACOS_CACHE_APP_DIR, MACOS_CACHE_SUBDIR, METAL_FILE_PREFIX, metal_cache_file_path_in_dir,
+        metal_cache_filename, resolve_macos_cache_dir, sync_cache_payload_with_prefix,
+        write_cache_file_atomic_in_dir_with_prefix,
+    };
+
+    let base = std::env::temp_dir();
+    let home = base.join("sample-macos-home");
+    let home_str = home.to_str().expect("utf8 home path");
+    let expected = home
+        .join("Library")
+        .join("Caches")
+        .join(MACOS_CACHE_APP_DIR)
+        .join(MACOS_CACHE_SUBDIR);
+    assert_eq!(resolve_macos_cache_dir(Some(home_str)), Some(expected.clone()));
+    assert_eq!(resolve_macos_cache_dir(None), None);
+    assert_eq!(resolve_macos_cache_dir(Some("")), None);
+    assert_eq!(resolve_macos_cache_dir(Some("relative/home")), None);
+    let bad = format!("{home_str}\0tail");
+    assert_eq!(resolve_macos_cache_dir(Some(&bad)), None);
+
+    let key = compute_cache_key(&sample_key_input());
+    let name = metal_cache_filename(&key);
+    assert!(name.starts_with(METAL_FILE_PREFIX), "expected mtl- prefix, got {name}");
+    assert!(name.ends_with(".bin"), "expected .bin suffix, got {name}");
+    assert_eq!(name.len(), METAL_FILE_PREFIX.len() + 16 + 4);
+    assert_eq!(metal_cache_file_path_in_dir(&expected, &key), expected.join(&name));
+
+    let dir = TempDir::new("mtl-prefix");
+    let payload = b"RUNEMPC1sample-metal-binary-archive-bytes";
+    let written = write_cache_file_atomic_in_dir_with_prefix(
+        dir.path(),
+        METAL_FILE_PREFIX,
+        &key,
+        payload,
+        PrunePolicy::Shared { max_bins: 2 },
+    )
+    .expect("atomic mtl cache write");
+    assert_eq!(written, metal_cache_file_path_in_dir(dir.path(), &key));
+    let (loaded, hash) = read_cache_file(&written, &key).expect("read back mtl cache");
+    assert_eq!(loaded, payload);
+    let coord = SaveCoordinator::new(Some(hash));
+    assert_eq!(
+        sync_cache_payload_with_prefix(
+            dir.path(),
+            METAL_FILE_PREFIX,
+            &key,
+            payload,
+            PrunePolicy::Shared { max_bins: 2 },
+            &coord,
+        ),
+        super::SyncOutcome::Persisted { hash, wrote_disk: false },
+    );
+}

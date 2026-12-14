@@ -582,7 +582,7 @@ impl Renderer {
             };
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let host_lost = self.is_host_lost_or_terminal_failed();
+        let defer_bg = self.is_host_lost_or_terminal_failed() || !self.first_frame_submitted();
         enum InactiveStep {
             Stay,
             Event(CompactLifecycleEvent),
@@ -648,7 +648,7 @@ impl Renderer {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        if host_lost {
+                        if defer_bg {
                             scratch.clear();
                             Some(InactiveStep::Stay)
                         } else {
@@ -719,7 +719,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra) {
                 cg.clear_plan_preserving_skipped();
-                let deferred_event = if host_lost {
+                let deferred_event = if defer_bg {
                     Some(CompactLifecycleEvent::ResetToInactive)
                 } else {
                     let extra_formats = collect_extra_formats(self.format, &self.extra, None);
@@ -757,7 +757,7 @@ impl Renderer {
                     );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if !host_lost {
+                if !defer_bg {
                     cg.clear_plan_preserving_skipped();
                     let extra_formats = collect_extra_formats(self.format, &self.extra, None);
                     let deferred_event = match spawn_compact_glyph_build(

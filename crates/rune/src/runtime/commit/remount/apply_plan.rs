@@ -123,7 +123,7 @@ impl Measurement<'_> {
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
-                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                    || boundary::node_has_blocking_pixel_aspect(n, Some(self.layout.style(n.taffy)))
                 {
                     can_skip_solve = false;
                     break;
@@ -326,6 +326,7 @@ impl Measurement<'_> {
         boundary_env: RemountBoundaryEnv,
         mut plans: Vec<Plan>,
         skipped: &SkippedVirtuals,
+        allow_retry_preserve: bool,
     ) -> RemountOutcome {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
@@ -344,7 +345,7 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for key in &plan.next_mounted {
-                        if plan.mounted_items.contains_key(key) {
+                        if emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -475,7 +476,7 @@ impl Measurement<'_> {
                     Plan::Items(plan) => {
                         let enclosing = self.retained.enclosing_id(&plan.path);
                         for (pos, key) in plan.next_mounted.iter().enumerate() {
-                            if !plan.mounted_items.contains_key(key) {
+                            if !emit::can_reuse_item(self.nodes, self.layout, plan, key) {
                                 let p_before = crate::el::portal::portal_gen();
                                 let t_before = crate::el::portal::overlay_target_gen();
                                 let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
@@ -700,7 +701,9 @@ impl Measurement<'_> {
         old_to_new.clear();
         self.memo.remount_old_to_new = old_to_new;
         if self.measure_virtuals(&nodes, false, None) {
-            if let Some((b_idx, _)) = solved_boundary {
+            if !allow_retry_preserve
+                && let Some((b_idx, _)) = solved_boundary
+            {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);

@@ -29,7 +29,6 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
     cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
@@ -207,6 +206,17 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let prewarm = config.prewarm;
     if prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
+    }
+    // Warm the shared default font collection in parallel with `EventLoop::build()` so the first
+    // window's `TextSystem::for_window` hits an already-initialized `SharedDefaultFonts::global()`.
+    if config.opens_at_launch {
+        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
+        FONT_PREWARM.call_once(|| {
+            std::thread::Builder::new()
+                .name("rune-font-prewarm".into())
+                .spawn(rune_text::fonts::face_weights::warm_default_fonts)
+                .ok();
+        });
     }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();

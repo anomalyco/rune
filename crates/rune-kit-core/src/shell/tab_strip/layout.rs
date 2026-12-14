@@ -731,7 +731,7 @@ impl<'a> TabStripCore<'a> {
         // The incoming tab's place: an empty slot its own length, which the tabs after it make
         // room for on the reorder spring and the tab takes when it's let go.
         if let Some((slot, pitch)) = st.drag.gap() {
-            let place = el().key([st.list_key.as_str(), "-incoming"].concat()).a11y_hidden();
+            let place = el().key([st.list_key.as_str(), "-incoming"].concat()).transition(Transition::none()).a11y_hidden();
             let place = if vertical { place.w_full().h(pitch) } else { place.w((pitch - gap).max(0.0)).h(st.row_height) };
             let child = at_child.get(slot).copied().flatten().unwrap_or(tabs.len());
             tabs.insert(child, place);
@@ -769,7 +769,7 @@ impl<'a> TabStripCore<'a> {
             let scroll = auto_scroll::watch(scroll, &st.auto);
             let scroll = if self.chevrons { ScrollOverflow::new(st.scroll_key.clone(), scroll).fill(st.base).build(k).h(st.row_height).shrink().min_w(0.0) } else { scroll };
             // It grows into the space it's given, so its width is what the tabs may share.
-            row().key(self.key).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel)
+            row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel)
         };
         bind.bind_root_hover(root)
     }

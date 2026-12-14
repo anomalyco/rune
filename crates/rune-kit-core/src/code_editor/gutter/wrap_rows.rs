@@ -1,10 +1,10 @@
 //! Incremental per-logical-line soft-wrap visual-row counting and bounded caching for
 //! [`super::GutterPlan`].
 //!
-//! Caches compact per-logical-line `(hash, byte_len, visual_rows)` entries per
-//! `(style, exact wrap_width, wrap_anywhere, font_epoch)` configuration and diffs edits via common
-//! prefix/suffix matching so single-line edits re-measure only the `1..=2` changed logical lines
-//! instead of re-shaping the entire document.
+//! Caches compact per-logical-line `(hash, byte_len, visual_rows)` entries (16 bytes/line) paired
+//! with sparse height overrides per `(style, exact wrap_width, wrap_anywhere, font_epoch)`
+//! configuration and diffs edits via common prefix/suffix matching so single-line edits re-measure
+//! only the `1..=2` changed logical lines instead of re-shaping the entire document.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -22,9 +22,36 @@ use crate::syntax::hash_of;
 pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
 /// Maximum distinct documents retained per `(style, width_bits, wrap_anywhere, font_epoch)` bucket.
 const MAX_DOCS_PER_CONFIG: usize = 8;
-/// Above this many changed logical lines (cold load, width resize, large paste/unfold), measure
-/// the contiguous changed slice in one batched `measure_lines_with` call instead of per-line calls.
+/// Above this many changed logical lines, measure the contiguous changed slice in one batched call.
 const BATCH_MEASURE_THRESHOLD: usize = 8;
+const MAX_SCRATCH_CAP: usize = 4096;
+
+#[derive(Default)]
+struct WrapRowsScratch {
+    ranges: Vec<Range<usize>>,
+    keys: Vec<LineKey>,
+    changed: Vec<LineRowMetrics>,
+}
+
+thread_local! {
+    static WRAP_SCRATCH: std::cell::RefCell<WrapRowsScratch> = std::cell::RefCell::new(WrapRowsScratch::default());
+}
+
+fn take_scratch() -> WrapRowsScratch {
+    WRAP_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn return_scratch(mut s: WrapRowsScratch) {
+    s.ranges.clear();
+    s.keys.clear();
+    s.changed.clear();
+    if s.ranges.capacity() > MAX_SCRATCH_CAP { s.ranges = Vec::new(); }
+    if s.keys.capacity() > MAX_SCRATCH_CAP { s.keys = Vec::new(); }
+    if s.changed.capacity() > MAX_SCRATCH_CAP { s.changed = Vec::new(); }
+    WRAP_SCRATCH.try_with(|cell| { if let Ok(mut slot) = cell.try_borrow_mut() { *slot = s; } }).ok();
+}
 
 #[cfg(test)]
 thread_local! {
@@ -86,10 +113,6 @@ impl LineWrapMeta {
 }
 
 /// Shared handle to compact per-line visual row counts and sparse height overrides.
-///
-/// Uniform lines take 16 bytes/line in `lines` and 0 bytes in `height_overrides`; only lines whose
-/// exact unrounded `(line_height, first_subrow_height)` differ from `(visual_rows * default_row_height,
-/// default_row_height)` appear in the sorted `height_overrides` slice.
 #[derive(Clone)]
 pub(in crate::code_editor) struct CachedLineMetrics {
     lines: Rc<[LineWrapMeta]>,
@@ -99,15 +122,19 @@ pub(in crate::code_editor) struct CachedLineMetrics {
 }
 
 impl CachedLineMetrics {
-    #[inline]
-    pub(in crate::code_editor) fn line_count(&self) -> usize {
-        self.lines.len()
+    fn empty_uniform(line_count: usize, line_px: f32) -> Self {
+        Self {
+            lines: std::iter::repeat_n(LineWrapMeta { hash: 0, byte_len: 0, visual_rows: 1 }, line_count).collect(),
+            default_row_height: line_px,
+            height_overrides: Rc::from([]),
+        }
     }
 
     #[inline]
-    pub(in crate::code_editor) fn visual_rows(&self, idx: usize) -> usize {
-        self.lines[idx].visual_rows.max(1) as usize
-    }
+    pub(in crate::code_editor) fn line_count(&self) -> usize { self.lines.len() }
+
+    #[inline]
+    pub(in crate::code_editor) fn visual_rows(&self, idx: usize) -> usize { self.lines[idx].visual_rows.max(1) as usize }
 
     #[inline]
     pub(in crate::code_editor) fn total_rows(&self) -> usize {
@@ -115,25 +142,46 @@ impl CachedLineMetrics {
     }
 
     #[inline]
-    pub(in crate::code_editor) fn default_row_height(&self) -> f32 {
-        self.default_row_height
-    }
+    pub(in crate::code_editor) fn default_row_height(&self) -> f32 { self.default_row_height }
 
     #[inline]
-    pub(in crate::code_editor) fn height_overrides(&self) -> &[(u32, f32, f32)] {
-        &self.height_overrides
-    }
+    pub(in crate::code_editor) fn height_overrides(&self) -> &[(u32, f32, f32)] { &self.height_overrides }
 
     #[inline]
     pub(in crate::code_editor) fn has_inflated(&self, line_px: f32) -> bool {
-        if !line_px.is_finite() || line_px <= 0.0 {
+        line_px.is_finite()
+            && line_px > 0.0
+            && (self.default_row_height > line_px + 0.25
+                || self.height_overrides.iter().any(|&(idx, lh, fh)| {
+                    let r = self.visual_rows(idx as usize) as f32;
+                    lh > r * line_px + 0.25 || fh > line_px + 0.25
+                }))
+    }
+
+    /// True when two line-metric snapshots share identical per-line visual row counts and heights.
+    pub(in crate::code_editor) fn same_layout(&self, other: &Self) -> bool {
+        if self.default_row_height.to_bits() != other.default_row_height.to_bits()
+            || self.lines.len() != other.lines.len()
+        {
             return false;
         }
-        self.default_row_height > line_px + 0.25
-            || self.height_overrides.iter().any(|&(idx, lh, fh)| {
-                let r = self.visual_rows(idx as usize) as f32;
-                lh > r * line_px + 0.25 || fh > line_px + 0.25
-            })
+        let ov_same = Rc::ptr_eq(&self.height_overrides, &other.height_overrides)
+            || (self.height_overrides.len() == other.height_overrides.len()
+                && self.height_overrides.iter().zip(other.height_overrides.iter()).all(|(a, b)| {
+                    a.0 == b.0 && a.1.to_bits() == b.1.to_bits() && a.2.to_bits() == b.2.to_bits()
+                }));
+        ov_same
+            && (Rc::ptr_eq(&self.lines, &other.lines)
+                || self.lines.iter().zip(other.lines.iter()).all(|(a, b)| a.visual_rows == b.visual_rows))
+    }
+
+    #[inline]
+    fn override_at(&self, idx: usize) -> Option<(f32, f32)> {
+        let key = u32::try_from(idx).ok()?;
+        self.height_overrides
+            .binary_search_by_key(&key, |&(i, _, _)| i)
+            .ok()
+            .map(|p| (self.height_overrides[p].1, self.height_overrides[p].2))
     }
 }
 
@@ -177,9 +225,33 @@ pub(super) struct WrapRowsBucket {
     entries: Vec<WrapRowsDoc>,
 }
 
-/// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,
-/// incrementally reusing unchanged prefix/suffix logical lines from the per-runtime cache keyed by
-/// style, exact width, wrap mode, and font epoch.
+#[inline]
+fn layout_options(wrap_width: Option<f32>, wrap_anywhere: bool) -> RichLayoutOptions {
+    let mut opts = RichLayoutOptions::new().direction(Direction::Ltr);
+    if wrap_width.is_some() && wrap_anywhere {
+        opts = opts.wrap_anywhere();
+    }
+    opts
+}
+
+#[inline]
+fn push_override_if_needed(
+    idx: usize,
+    vis: u32,
+    lh: f32,
+    fh: f32,
+    default_h: f32,
+    out: &mut Vec<(u32, f32, f32)>,
+) {
+    let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
+    if ((lh - expected_lh).abs() > 1e-4 || (fh - default_h).abs() > 1e-4)
+        && let Ok(idx_u32) = u32::try_from(idx)
+    {
+        out.push((idx_u32, lh, fh));
+    }
+}
+
+/// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker.
 #[cfg(test)]
 pub(in crate::code_editor) fn visual_rows_per_logical_line(
     display_text: &str,
@@ -189,8 +261,28 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
     wrap_anywhere: bool,
     line_starts: Option<&[usize]>,
 ) -> Rc<[usize]> {
-    let cached = line_metrics_per_logical_line(display_text, line_count, style, Some(wrap_width), wrap_anywhere, line_starts);
+    let cached =
+        line_metrics_per_logical_line(display_text, line_count, style, Some(wrap_width), wrap_anywhere, line_starts);
     cached.lines.iter().map(|m| m.visual_rows.max(1) as usize).collect()
+}
+
+/// Uncached counterpart of [`line_metrics_per_logical_line`] for `.secure()` editors: measures
+/// line metrics directly without reading, writing, or retaining plaintext in caches or scratch.
+pub(super) fn line_metrics_per_logical_line_uncached(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> CachedLineMetrics {
+    let line_starts = line_starts.filter(|s| !s.is_empty());
+    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    if display_text.is_empty() {
+        return CachedLineMetrics::empty_uniform(line_count, style.line_px());
+    }
+    let options = layout_options(wrap_width, wrap_anywhere);
+    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts)
 }
 
 /// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
@@ -207,11 +299,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
     let line_px = style.line_px();
     if display_text.is_empty() {
-        return CachedLineMetrics {
-            lines: std::iter::repeat_n(LineWrapMeta { hash: 0, byte_len: 0, visual_rows: 1 }, line_count).collect(),
-            default_row_height: line_px,
-            height_overrides: Rc::from([]),
-        };
+        return CachedLineMetrics::empty_uniform(line_count, line_px);
     }
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
@@ -236,31 +324,28 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         }
     };
 
-    let mut options = RichLayoutOptions::new().direction(Direction::Ltr);
-    if wrap_anywhere {
-        options = options.wrap_anywhere();
-    }
-    let Some(ranges) = logical_line_ranges(display_text, line_count, line_starts) else {
+    let options = layout_options(wrap_width, wrap_anywhere);
+    let mut scratch = take_scratch();
+    if !logical_line_ranges_into(display_text, line_count, line_starts, &mut scratch.ranges) {
+        return_scratch(scratch);
         return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts);
-    };
-
-    let mut new_keys = Vec::with_capacity(line_count);
-    for r in &ranges {
-        new_keys.push(line_key(&display_text[r.start..r.end]));
     }
 
-    // Pick the cached document under the same `(style, width_bits, wrap_anywhere, font_epoch)` that shares the
-    // most leading + trailing logical lines.
+    scratch.keys.clear();
+    scratch.keys.reserve(line_count.saturating_sub(scratch.keys.capacity()));
+    for r in &scratch.ranges {
+        scratch.keys.push(line_key(&display_text[r.start..r.end]));
+    }
+
     let mut best: Option<(usize, usize, usize)> = None;
     for (idx, cand) in candidates.iter().enumerate() {
         let old = &cand.cached.lines;
-        if old.is_empty() {
+        if old.is_empty()
+            || (!old[0].matches(scratch.keys[0]) && !old[old.len() - 1].matches(scratch.keys[line_count - 1]))
+        {
             continue;
         }
-        if !old[0].matches(new_keys[0]) && !old[old.len() - 1].matches(new_keys[line_count - 1]) {
-            continue;
-        }
-        let (prefix, suffix) = common_prefix_suffix(old, &new_keys);
+        let (prefix, suffix) = common_prefix_suffix(old, &scratch.keys);
         let matched = prefix + suffix;
         if matched > 0 && best.is_none_or(|(_, bp, bs)| matched > bp + bs) {
             best = Some((idx, prefix, suffix));
@@ -281,60 +366,83 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
 
     let lo = prefix;
     let hi = line_count - suffix;
-    let changed = measure_changed_range(display_text, &ranges, lo, hi, style, wrap_width, options);
+    measure_changed_range_into(display_text, &scratch.ranges, lo, hi, style, wrap_width, options, &mut scratch.changed);
 
     let mut default_row_height = if let Some(old) = old_doc {
         old.default_row_height
     } else {
-        modal_row_height(changed.iter().map(|m| m.first_subrow_height), line_px)
+        modal_row_height(scratch.changed.iter().map(|m| m.first_subrow_height), line_px)
     };
+
+    let overrides_unchanged = old_doc.is_some_and(|old| {
+        old.lines.len() == line_count
+            && scratch.changed.iter().enumerate().all(|(offset, &lm)| {
+                let idx = lo + offset;
+                let vis = lm.visual_rows.max(1);
+                if vis != old.lines[idx].visual_rows {
+                    return false;
+                }
+                let expected_lh = (f64::from(vis) * f64::from(default_row_height)) as f32;
+                let need_ov = (lm.line_height - expected_lh).abs() > 1e-4
+                    || (lm.first_subrow_height - default_row_height).abs() > 1e-4;
+                match (old.override_at(idx), need_ov) {
+                    (None, false) => true,
+                    (Some((olh, ofh)), true) => {
+                        olh.to_bits() == lm.line_height.to_bits() && ofh.to_bits() == lm.first_subrow_height.to_bits()
+                    }
+                    _ => false,
+                }
+            })
+    });
 
     let mut new_meta = Vec::with_capacity(line_count);
-    let mut new_overrides: Vec<(u32, f32, f32)> = Vec::new();
-    if let Some(old) = old_doc
-        && prefix > 0
-    {
-        new_meta.extend_from_slice(&old.lines[..prefix]);
-        for &(oi, lh, fh) in old.height_overrides.iter() {
-            if (oi as usize) < prefix {
-                new_overrides.push((oi, lh, fh));
-            } else {
-                break;
-            }
+    let height_overrides: Rc<[(u32, f32, f32)]> = if let Some(old) = old_doc.filter(|_| overrides_unchanged) {
+        if prefix > 0 {
+            new_meta.extend_from_slice(&old.lines[..prefix]);
         }
-    }
-    for (offset, &lm) in changed.iter().enumerate() {
-        let idx = lo + offset;
-        let key = new_keys[idx];
-        let vis = lm.visual_rows.max(1);
-        new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
-        let expected_lh = (f64::from(vis) * f64::from(default_row_height)) as f32;
-        if ((lm.line_height - expected_lh).abs() > 1e-4 || (lm.first_subrow_height - default_row_height).abs() > 1e-4)
-            && let Ok(idx_u32) = u32::try_from(idx)
+        for (offset, &lm) in scratch.changed.iter().enumerate() {
+            let key = scratch.keys[lo + offset];
+            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: lm.visual_rows.max(1) });
+        }
+        if suffix > 0 {
+            new_meta.extend_from_slice(&old.lines[old.lines.len() - suffix..]);
+        }
+        Rc::clone(&old.height_overrides)
+    } else {
+        let mut new_overrides: Vec<(u32, f32, f32)> = Vec::new();
+        if let Some(old) = old_doc
+            && prefix > 0
         {
-            new_overrides.push((idx_u32, lm.line_height, lm.first_subrow_height));
-        }
-    }
-    if let Some(old) = old_doc
-        && suffix > 0
-    {
-        let old_tail_start = old.lines.len() - suffix;
-        new_meta.extend_from_slice(&old.lines[old_tail_start..]);
-        let start_pos = old.height_overrides.partition_point(|&(oi, _, _)| (oi as usize) < old_tail_start);
-        for &(oi, lh, fh) in &old.height_overrides[start_pos..] {
-            let new_idx = hi + (oi as usize - old_tail_start);
-            if let Ok(idx_u32) = u32::try_from(new_idx) {
-                new_overrides.push((idx_u32, lh, fh));
+            new_meta.extend_from_slice(&old.lines[..prefix]);
+            for &(oi, lh, fh) in old.height_overrides.iter() {
+                if (oi as usize) < prefix { new_overrides.push((oi, lh, fh)); } else { break; }
             }
         }
-    }
-
-    rebase_overrides_if_dense(&new_meta, &mut default_row_height, &mut new_overrides, line_px);
-    let cached = CachedLineMetrics {
-        lines: new_meta.into(),
-        default_row_height,
-        height_overrides: new_overrides.into(),
+        for (offset, &lm) in scratch.changed.iter().enumerate() {
+            let idx = lo + offset;
+            let key = scratch.keys[idx];
+            let vis = lm.visual_rows.max(1);
+            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
+            push_override_if_needed(idx, vis, lm.line_height, lm.first_subrow_height, default_row_height, &mut new_overrides);
+        }
+        if let Some(old) = old_doc
+            && suffix > 0
+        {
+            let old_tail_start = old.lines.len() - suffix;
+            new_meta.extend_from_slice(&old.lines[old_tail_start..]);
+            let start_pos = old.height_overrides.partition_point(|&(oi, _, _)| (oi as usize) < old_tail_start);
+            for &(oi, lh, fh) in &old.height_overrides[start_pos..] {
+                if let Ok(idx_u32) = u32::try_from(hi + (oi as usize - old_tail_start)) {
+                    new_overrides.push((idx_u32, lh, fh));
+                }
+            }
+        }
+        rebase_overrides_if_dense(&new_meta, &mut default_row_height, &mut new_overrides, line_px);
+        new_overrides.into()
     };
+    return_scratch(scratch);
+
+    let cached = CachedLineMetrics { lines: new_meta.into(), default_row_height, height_overrides };
     let doc = WrapRowsDoc {
         doc_hash,
         edges,
@@ -343,8 +451,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         line_starts_hash,
         cached: cached.clone(),
     };
-    let doc_bytes = doc.estimated_bytes();
-    if doc_bytes <= WRAP_ROWS_BUDGET {
+    if doc.estimated_bytes() <= WRAP_ROWS_BUDGET {
         let mut guard = caches.borrow_mut();
         let mut entries = guard
             .wrap_rows
@@ -366,8 +473,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         }
         let mut total_bytes: usize = entries.iter().map(WrapRowsDoc::estimated_bytes).sum();
         while total_bytes > WRAP_ROWS_BUDGET && entries.len() > 1 {
-            let dropped = entries.remove(0);
-            total_bytes = total_bytes.saturating_sub(dropped.estimated_bytes());
+            total_bytes = total_bytes.saturating_sub(entries.remove(0).estimated_bytes());
         }
         guard.wrap_rows.insert(config_key, WrapRowsBucket { config, entries }, total_bytes);
         guard.wrap_rows.evict_lru_to(WRAP_ROWS_BUDGET, &config_key);
@@ -421,17 +527,18 @@ fn common_prefix_suffix(old: &[LineWrapMeta], new: &[LineKey]) -> (usize, usize)
     (prefix, suffix)
 }
 
-/// Computes each logical line's byte range inside `display_text` with a single trailing `\n` or
-/// `\r\n` stripped. Returns `None` only if caller-provided `line_starts` land off a UTF-8 char
-/// boundary.
-fn logical_line_ranges(
+/// Populates `ranges` with each logical line's byte range inside `display_text` with a single
+/// trailing `\n` or `\r\n` stripped. Returns `false` if `line_starts` land mid-UTF-8-codepoint.
+fn logical_line_ranges_into(
     display_text: &str,
     line_count: usize,
     line_starts: Option<&[usize]>,
-) -> Option<Vec<Range<usize>>> {
+    ranges: &mut Vec<Range<usize>>,
+) -> bool {
     let bytes = display_text.as_bytes();
     let len = bytes.len();
-    let mut ranges = Vec::with_capacity(line_count);
+    ranges.clear();
+    ranges.reserve(line_count.saturating_sub(ranges.capacity()));
     if let Some(starts) = line_starts {
         let base = starts[0];
         for i in 0..line_count {
@@ -445,11 +552,11 @@ fn logical_line_ranges(
                 }
             }
             if !display_text.is_char_boundary(s) || !display_text.is_char_boundary(e) {
-                return None;
+                return false;
             }
             ranges.push(s..e);
         }
-        return Some(ranges);
+        return true;
     }
 
     let mut start = 0usize;
@@ -459,7 +566,7 @@ fn logical_line_ranges(
             ranges.push(start..end);
             start = idx + 1;
             if ranges.len() == line_count {
-                return Some(ranges);
+                return true;
             }
         }
     }
@@ -469,11 +576,17 @@ fn logical_line_ranges(
     while ranges.len() < line_count {
         ranges.push(len..len);
     }
-    Some(ranges)
+    true
 }
 
-/// Picks the dominant (modal) positive finite row height by `f32::to_bits()` frequency,
-/// falling back to `fallback` when empty.
+fn pick_modal_bits(counts: HashMap<u32, usize>, fallback: f32) -> f32 {
+    let fb = fallback.to_bits();
+    counts
+        .into_iter()
+        .max_by(|&(ba, ca), &(bb, cb)| ca.cmp(&cb).then_with(|| (ba == fb).cmp(&(bb == fb))).then_with(|| bb.cmp(&ba)))
+        .map_or(fallback, |(bits, _)| f32::from_bits(bits))
+}
+
 fn modal_row_height(heights: impl Iterator<Item = f32>, fallback: f32) -> f32 {
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for h in heights {
@@ -481,20 +594,10 @@ fn modal_row_height(heights: impl Iterator<Item = f32>, fallback: f32) -> f32 {
             *counts.entry(h.to_bits()).or_insert(0) += 1;
         }
     }
-    let fallback_bits = fallback.to_bits();
-    counts
-        .into_iter()
-        .max_by(|&(ba, ca), &(bb, cb)| {
-            ca.cmp(&cb)
-                .then_with(|| (ba == fallback_bits).cmp(&(bb == fallback_bits)))
-                .then_with(|| bb.cmp(&ba))
-        })
-        .map_or(fallback, |(bits, _)| f32::from_bits(bits))
+    pick_modal_bits(counts, fallback)
 }
 
-/// When sparse `overrides` grow past half the document (e.g. a file that started with a tall CJK
-/// line and later gained thousands of ASCII lines), switches `default_row_height` to the dominant
-/// row height across all lines and rebases `overrides` cleanly.
+/// Rebases dense sparse overrides (`> lines.len() / 2`) onto the dominant row height across all lines.
 fn rebase_overrides_if_dense(
     lines: &[LineWrapMeta],
     default_row_height: &mut f32,
@@ -515,15 +618,7 @@ fn rebase_overrides_if_dense(
             *counts.entry(fh.to_bits()).or_insert(0) += 1;
         }
     }
-    let fallback_bits = line_px.to_bits();
-    let new_default = counts
-        .into_iter()
-        .max_by(|&(ba, ca), &(bb, cb)| {
-            ca.cmp(&cb)
-                .then_with(|| (ba == fallback_bits).cmp(&(bb == fallback_bits)))
-                .then_with(|| bb.cmp(&ba))
-        })
-        .map_or(line_px, |(bits, _)| f32::from_bits(bits));
+    let new_default = pick_modal_bits(counts, line_px);
     if new_default.to_bits() == old_default.to_bits() {
         return;
     }
@@ -539,12 +634,7 @@ fn rebase_overrides_if_dense(
         } else {
             ((f64::from(vis) * f64::from(old_default)) as f32, old_default)
         };
-        let expected_lh = (f64::from(vis) * f64::from(new_default)) as f32;
-        if ((lh - expected_lh).abs() > 1e-4 || (fh - new_default).abs() > 1e-4)
-            && let Ok(idx_u32) = u32::try_from(idx)
-        {
-            rebased.push((idx_u32, lh, fh));
-        }
+        push_override_if_needed(idx, vis, lh, fh, new_default, &mut rebased);
     }
     if rebased.len() < overrides.len() {
         *default_row_height = new_default;
@@ -584,7 +674,8 @@ fn metrics_from_subrows(subrows: &[f32], line_px: f32) -> LineRowMetrics {
     }
 }
 
-fn measure_changed_range(
+#[allow(clippy::too_many_arguments)]
+fn measure_changed_range_into(
     display_text: &str,
     ranges: &[Range<usize>],
     lo: usize,
@@ -592,18 +683,20 @@ fn measure_changed_range(
     style: TextStyle,
     wrap_width: Option<f32>,
     options: RichLayoutOptions,
-) -> Vec<LineRowMetrics> {
+    out: &mut Vec<LineRowMetrics>,
+) {
+    out.clear();
     let count = hi.saturating_sub(lo);
     if count == 0 {
-        return Vec::new();
+        return;
     }
     let line_px = style.line_px();
     if count > BATCH_MEASURE_THRESHOLD && ranges[lo..hi].windows(2).all(|w| w[0].end < w[1].start) {
         let slice_start = ranges[lo].start;
-        let slice_end = ranges[hi - 1].end;
-        let sub = &display_text[slice_start..slice_end];
+        let sub = &display_text[slice_start..ranges[hi - 1].end];
         if sub.is_empty() {
-            return vec![LineRowMetrics::uniform(1, line_px); count];
+            out.resize(count, LineRowMetrics::uniform(1, line_px));
+            return;
         }
         record_measured_lines(count);
         let lines = rune::text::measure_line_metrics_with(sub, style, wrap_width, options);
@@ -622,10 +715,11 @@ fn measure_changed_range(
             }
             per_line[rel_idx].push(exact_subrow_height(&line, line_px));
         }
-        return per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
+        out.extend(per_line.iter().map(|s| metrics_from_subrows(s, line_px)));
+        return;
     }
 
-    let mut out = Vec::with_capacity(count);
+    out.reserve(count.saturating_sub(out.capacity()));
     let mut subrows = Vec::new();
     for r in &ranges[lo..hi] {
         let slice = &display_text[r.start..r.end];
@@ -639,10 +733,9 @@ fn measure_changed_range(
             out.push(metrics_from_subrows(&subrows, line_px));
         }
     }
-    out
 }
 
-/// Full-document fallback used only when caller-provided `line_starts` land mid-UTF-8-codepoint.
+/// Full-document fallback used when `line_starts` land mid-UTF-8-codepoint or for `.secure()` editors.
 fn full_measure_rows(
     display_text: &str,
     line_count: usize,
@@ -696,12 +789,7 @@ fn full_measure_rows(
     for (idx, &m) in measured.iter().enumerate() {
         let vis = m.visual_rows.max(1);
         meta.push(LineWrapMeta { hash: 0, byte_len: 0, visual_rows: vis });
-        let expected_lh = (f64::from(vis) * f64::from(default_row_height)) as f32;
-        if ((m.line_height - expected_lh).abs() > 1e-4 || (m.first_subrow_height - default_row_height).abs() > 1e-4)
-            && let Ok(idx_u32) = u32::try_from(idx)
-        {
-            overrides.push((idx_u32, m.line_height, m.first_subrow_height));
-        }
+        push_override_if_needed(idx, vis, m.line_height, m.first_subrow_height, default_row_height, &mut overrides);
     }
     CachedLineMetrics { lines: meta.into(), default_row_height, height_overrides: overrides.into() }
 }

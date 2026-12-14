@@ -590,9 +590,9 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert!(mgr.rest_wake_deadline(false, t0).is_some());
     assert!(mgr.rest_wake_deadline(true, t0).is_none());
 
-    // Continuous drawing every 5 s for 35 s fires on_active_trim once at 30 s and never on_rest.
+    // Continuous drawing every 1 s for 35 s fires on_active_trim once at 30 s and never on_rest.
     let mut active_trim_secs = Vec::new();
-    for sec in (5..=35).step_by(5) {
+    for sec in 1..=35 {
         let now = t0 + Duration::from_secs(sec);
         let woke = mgr.step_rest_windows(RestEvent::Woke { now });
         if !woke.actions.is_empty() {

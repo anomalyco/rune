@@ -56,9 +56,9 @@ impl RuntimeCore {
                 self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {
-                self.set_focus(app, Some(path), false);
+                let changed = self.set_focus(app, Some(path), false);
                 one.local_only = true;
-                true
+                changed
             }
             Action::HoverFocus(path) => match path {
                 Some(path) => {

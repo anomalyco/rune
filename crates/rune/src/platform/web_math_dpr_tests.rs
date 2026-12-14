@@ -62,7 +62,7 @@ fn visible_web_rest_trims_at_30s_sustained_and_gives_back_at_10s_idle() {
     assert_eq!(rest.wake_deadline(false, t0), Some(t0 + REST_AFTER));
 
     // Sustained drawing past 30 s emits TrimUnused once without leaving Drawing.
-    for sec in (5..=35).step_by(5) {
+    for sec in 1..=35 {
         let now = t0 + Duration::from_secs(sec);
         let eff = step_rest(&mut rest, RestEvent::Woke { now });
         if sec == SUSTAINED_TRIM_AFTER.as_secs() {

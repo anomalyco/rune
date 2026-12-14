@@ -10,11 +10,9 @@ use rune_core::{Blend, BlendMode, Color};
 mod pack;
 
 pub use pack::{
-    STOP_FADE_BIAS, f16_bits_to_f32, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
-    unpack_fade, unpack_u64_f32,
+    STOP_FADE_BIAS, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii, unpack_fade,
+    unpack_u64_f32,
 };
-#[cfg(test)]
-use pack::{f16_bits_to_f32_scalar, f32_to_f16_bits_scalar};
 
 use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
@@ -677,9 +675,6 @@ pub const fn effect_mark(i: &Instance) -> u32 {
     (i.border[0] as u32 & 0xFFFF) | ((i.border[1] as u32 & 0xFFFF) << 16)
 }
 
-#[cfg(test)]
-#[path = "f16_tests.rs"]
-mod f16_tests;
 #[cfg(test)]
 #[path = "clip_radii_tests.rs"]
 mod clip_radii_tests;

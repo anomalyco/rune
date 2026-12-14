@@ -3916,6 +3916,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "perf-bench"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune",
+ "serde_json",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5073,7 +5082,6 @@ name = "rune-paint"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
- "half",
  "rune-core",
  "rune-motion",
 ]
@@ -5231,6 +5239,7 @@ dependencies = [
 name = "rune-taffy"
 version = "0.0.1"
 dependencies = [
+ "procwatch",
  "stacker",
  "taffy",
 ]
@@ -5686,6 +5695,14 @@ dependencies = [
 name = "shapes"
 version = "0.0.1"
 dependencies = [
+ "rune",
+]
+
+[[package]]
+name = "shelf-bench"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
  "rune",
 ]
 

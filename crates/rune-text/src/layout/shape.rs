@@ -473,11 +473,7 @@ impl TextSystem {
             spec.pretty,
             spec.base(),
         );
-        self.follow_language();
-        self.follow_script_fonts();
-        self.follow_family_features();
-        self.follow_lazy_pua_registration();
-        self.follow_on_demand();
+        self.follow_global_epochs();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret)
             .then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
@@ -524,11 +520,11 @@ impl TextSystem {
             (0, 0)
         };
         let g = self.generation;
-        if cache && let Some(entry) = self.layouts.get_mut(&key) {
-            entry.touch(g);
-            let l = entry.value.clone();
-            // A width change re-breaks the newest layout, not one measured since at another.
-            self.shapes.entry(shape_key).or_insert(key);
+        if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if self.shapes.evict_debt() > 0 {
+                // A width change re-breaks the newest layout, not one measured since at another.
+                self.shapes.entry(shape_key).or_insert(key);
+            }
             return l;
         }
         // Check the cached re-break fast path before allocating or borrowing scratch when the
@@ -620,7 +616,7 @@ impl TextSystem {
     ) -> Option<Rc<Layout<Ink>>> {
         enum Source {
             Intrinsic,
-            Moved(u32, bool, usize),
+            Moved(u32, bool, usize, bool),
             Shared(bool),
         }
         let (mut l, source) = if let Some(&prev) = self.shapes.get(&shape_key) {
@@ -667,7 +663,8 @@ impl TextSystem {
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
                 let min_cost = old.cost as usize;
-                (old.value, Source::Moved(pass, promoted, min_cost))
+                let repeat_probe = max_width.is_none() && old.used != g;
+                (old.value, Source::Moved(pass, promoted, min_cost, repeat_probe))
             } else {
                 let prev_entry = self.layouts.get(&prev)?;
                 let promoted = prev_entry.is_promoted() || prev_entry.used != g;
@@ -717,7 +714,7 @@ impl TextSystem {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
-            Source::Moved(pass, promoted, min_cost) => Entry::rebroken(
+            Source::Moved(pass, promoted, min_cost, repeat_probe) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -727,6 +724,7 @@ impl TextSystem {
                 pass,
                 promoted,
                 min_cost,
+                repeat_probe,
             ),
             Source::Shared(promoted) => Entry::rebroken(
                 l.clone(),
@@ -738,9 +736,11 @@ impl TextSystem {
                 0,
                 promoted,
                 0,
+                max_width.is_none(),
             ),
         };
         self.layouts.insert(key, entry);
+        self.layouts.prime_l1(key, g, &l);
         if max_width.is_some() || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }

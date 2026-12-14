@@ -82,6 +82,8 @@ members = [
     "examples/motion-bento/chaos",
     "examples/site-scenes",
     "examples/psychoscript-panel",
+    "examples/perf-bench",
+    "examples/shelf-bench",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
 # Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
@@ -298,7 +300,7 @@ opt-level = 0
 
 [profile.release]
 codegen-units = 16
-incremental = true
+strip = "symbols"
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
@@ -313,19 +315,21 @@ opt-level = "z"
 [profile.release.package.wasmparser]
 opt-level = "z"
 
-# Benchmarks and perf numbers. Same codegen as release, without incremental, which can move
-# frame timings. The runtime bench scripts refuse binaries built with any other profile.
+# Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
+# pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.
 [profile.perf]
 inherits = "release"
 opt-level = 3
 codegen-units = 16
 lto = false
 debug = false
+strip = "none"
 incremental = false
 
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction
-# counts across revisions.
+# counts across revisions (Gungraun/Callgrind needs symbols).
 [profile.bench]
+strip = "none"
 incremental = false
 
 [profile.rune-hot]

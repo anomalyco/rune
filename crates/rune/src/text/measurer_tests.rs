@@ -312,7 +312,7 @@ fn custom_measurer_text_edit_click_drag_keys_scroll_placeholder_and_preedit() {
     rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single.focus, 10);
-    let caret = rt.core().edit.caret_rect().expect("focused single-line caret rect");
+    let caret = rt.core().focused_index().and_then(|i| rt.core().caret_rect(&rt.core().tree.nodes, i)).expect("focused single-line caret rect");
     assert!(caret[0] <= sr[0] + 51.0, "single_line_scroll must keep caret inside 50pt box, got {caret:?}");
     assert!(caret[0] >= sr[0] + 40.0, "caret should sit near right edge of 50pt box, got {caret:?}");
     assert_eq!(rt.text.shaped, 0);
@@ -401,7 +401,7 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     rt_c.pointer_up(gr[0] + 45.0, gr[1] + 15.0);
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.state.app_drawn.focus, 1);
-    let caret = rt_c.core().edit.caret_rect().expect("focused text_geometry caret rect");
+    let caret = rt_c.core().focused_index().and_then(|i| rt_c.core().caret_rect(&rt_c.core().tree.nodes, i)).expect("focused text_geometry caret rect");
     assert!((caret[0] - (gr[0] + 50.0)).abs() <= 2.0, "expected 50pt caret from text_geometry, got {caret:?}");
 }
 

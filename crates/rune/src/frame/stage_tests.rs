@@ -368,14 +368,20 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
     assert!(!encoded.is_empty());
     let stages = stages.borrow();
     assert!(stages.iter().any(|e| e.stage() == FrameStage::TextWarm && e.seq().is_none()));
+    assert!(encoded.iter().any(|&(seq, _)| seq == 2), "expected captured snap frame seq=2: {encoded:?}");
     for &(seq, outcome) in encoded.iter() {
         assert_eq!(outcome, FrameOutcome::Drawn);
         let frame_events: Vec<_> = stages.iter().filter(|e| e.seq() == Some(seq)).cloned().collect();
         assert_balanced(&frame_events, Some(seq));
-        for required in [FrameStage::Redraw, FrameStage::Runtime, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit] {
+        let required: &[FrameStage] = if seq < 2 {
+            &[FrameStage::Redraw, FrameStage::Runtime]
+        } else {
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
+        };
+        for &stage in required {
             assert!(
-                frame_events.iter().any(|e| e.stage() == required && e.boundary() == StageBoundary::Begin),
-                "headless frame {seq} missing {required:?}: {frame_events:?}"
+                frame_events.iter().any(|e| e.stage() == stage && e.boundary() == StageBoundary::Begin),
+                "headless frame {seq} missing {stage:?}: {frame_events:?}"
             );
         }
     }

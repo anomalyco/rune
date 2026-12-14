@@ -1,0 +1,247 @@
+//! Identity 64-bit hasher for pre-avalanched [`super::super::hash::KeyHasher`] keys and a
+//! 64-slot direct-mapped L1 hit table backed by [`std::rc::Weak`] so warm lookups stay L1-resident
+//! without altering `Rc::strong_count` (preserving SLRU pinning, in-place re-break, and recycling).
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::rc::{Rc, Weak};
+
+use crate::{Ink, Layout};
+
+/// Identity hasher for 64-bit keys already produced by [`crate::layout::hash::KeyHasher`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NoHash64Hasher(u64);
+
+impl Hasher for NoHash64Hasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        debug_assert!(false, "NoHash64Hasher expects u64 keys");
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (b as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+/// Zero-overhead [`BuildHasher`] for pre-mixed 64-bit layout cache keys.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NoHash64;
+
+impl BuildHasher for NoHash64 {
+    type Hasher = NoHash64Hasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        NoHash64Hasher(0)
+    }
+}
+
+/// `HashMap<u64, V>` keyed by pre-mixed 64-bit layout/shape hashes with identity hashing.
+pub(crate) type KeyMap<V> = HashMap<u64, V, NoHash64>;
+
+/// Number of direct-mapped L1 hit slots (power of two; `64 * 24 B = 1,536 B`, L1-resident).
+pub(crate) const L1_SLOTS: usize = 64;
+const L1_MASK: usize = L1_SLOTS - 1;
+
+struct L1Slot {
+    key: u64,
+    used_gen: u32,
+    epoch: u32,
+    weak: Weak<Layout<Ink>>,
+}
+
+impl L1Slot {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            key: 0,
+            used_gen: 0,
+            epoch: 0,
+            weak: Weak::new(),
+        }
+    }
+}
+
+/// 64-slot direct-mapped L1 warm-hit table for `Cache<Rc<Layout<Ink>>>`.
+///
+/// Stores `Weak<Layout<Ink>>` rather than `Rc` so cached layouts keep `Rc::strong_count == 1`
+/// when unmounted, preserving in-place re-break, SLRU eviction, and `LayoutPool` recycling.
+pub(crate) struct L1Cache {
+    epoch: u32,
+    slots: [L1Slot; L1_SLOTS],
+}
+
+impl L1Cache {
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self {
+            epoch: 1,
+            slots: std::array::from_fn(|_| L1Slot::empty()),
+        })
+    }
+
+    /// Returns a cloned `Rc<Layout<Ink>>` on an exact `(key, used_gen, epoch)` match in O(1).
+    /// Only matches hits within the same commit generation `g` so cross-commit hits still run
+    /// `Entry::touch(g)` for SLRU promotion.
+    #[inline(always)]
+    pub(crate) fn get(&self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+        let slot = &self.slots[(key as usize) & L1_MASK];
+        if slot.key == key && slot.used_gen == g && slot.epoch == self.epoch {
+            return slot.weak.upgrade();
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn put(&mut self, key: u64, g: u32, rc: &Rc<Layout<Ink>>) {
+        let slot = &mut self.slots[(key as usize) & L1_MASK];
+        slot.key = key;
+        slot.used_gen = g;
+        slot.epoch = self.epoch;
+        slot.weak = Rc::downgrade(rc);
+    }
+
+    /// Drops the single L1 slot matching `key` immediately so `Rc::make_mut` / `Rc::try_unwrap`
+    /// observes `weak_count == 0`.
+    #[inline]
+    pub(crate) fn evict_slot(&mut self, key: u64) {
+        let slot = &mut self.slots[(key as usize) & L1_MASK];
+        if slot.key == key && slot.epoch == self.epoch {
+            slot.epoch = 0;
+            slot.weak = Weak::new();
+        }
+    }
+
+    /// Invalidates every L1 slot and drops all held `Weak` handles.
+    #[inline]
+    pub(crate) fn invalidate_all(&mut self) {
+        for slot in &mut self.slots {
+            if slot.epoch != 0 {
+                slot.epoch = 0;
+                slot.weak = Weak::new();
+            }
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+    }
+}
+/// `shape_key -> layout_key` index for width-only re-breaks, attributing its hashbrown bucket
+/// capacity to `rune.text.caches` (`CACHES_GAUGE`).
+#[derive(Default)]
+pub(crate) struct ShapeIndex {
+    pub(super) map: KeyMap<u64>,
+    lease: super::CacheLease,
+    pub(super) evict_debt: usize,
+}
+
+pub(crate) struct ShapeEntry<'a> {
+    index: &'a mut ShapeIndex,
+    key: u64,
+}
+
+impl ShapeEntry<'_> {
+    #[inline]
+    pub(crate) fn or_insert(self, default: u64) {
+        let prev_cap = self.index.map.capacity();
+        self.index.map.entry(self.key).or_insert(default);
+        if self.index.map.capacity() != prev_cap {
+            self.index.sync_gauge();
+        }
+    }
+}
+
+impl ShapeIndex {
+    #[inline]
+    pub(crate) fn map_bytes(&self) -> usize {
+        super::hashbrown_map_bytes(self.map.capacity(), std::mem::size_of::<(u64, u64)>())
+    }
+
+    #[inline]
+    pub(crate) fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.map_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
+    #[inline]
+    pub(crate) fn entry(&mut self, key: u64) -> ShapeEntry<'_> {
+        ShapeEntry { index: self, key }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: u64, v: u64) -> Option<u64> {
+        let prev_cap = self.map.capacity();
+        let prev = self.map.insert(k, v);
+        if self.map.capacity() != prev_cap {
+            self.sync_gauge();
+        }
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &u64) -> Option<u64> {
+        let removed = self.map.remove(k);
+        if removed.is_some() {
+            self.evict_debt = self.evict_debt.saturating_add(1);
+        }
+        removed
+    }
+
+    #[inline]
+    pub(super) fn note_evicted(&mut self, shape: u64, key: u64) {
+        if self.map.get(&shape) == Some(&key) {
+            self.map.remove(&shape);
+        }
+        self.evict_debt = self.evict_debt.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn evict_debt(&self) -> usize {
+        self.evict_debt
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.evict_debt = 0;
+        self.sync_gauge();
+    }
+
+    #[inline]
+    pub(crate) fn shrink_to_floor(&mut self, floor: usize) {
+        let cap = self.map.len().saturating_mul(2).max(floor);
+        if self.map.capacity() > cap {
+            self.map.shrink_to(cap);
+            self.sync_gauge();
+        }
+    }
+}
+
+impl std::ops::Deref for ShapeIndex {
+    type Target = KeyMap<u64>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+#[cfg(test)]
+#[path = "fast_tests.rs"]
+mod fast_tests;

@@ -378,6 +378,7 @@ fn memoized_triggers_close_open_submenu_on_hover_and_keyboard_switch() {
     assert_eq!(rt.state.open.as_deref(), Some("file"));
     let builds_before_sub = memo_builds.get();
     press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("file-share"));
     press_key(&mut rt, Key::Right);
     assert!(rt.state.share_open);
@@ -403,6 +404,7 @@ fn memoized_triggers_close_open_submenu_on_hover_and_keyboard_switch() {
 
     // Keyboard stepping out of an open submenu also closes it cleanly.
     let builds_before_kbd_sub = memo_builds.get();
+    press_key(&mut rt, Key::Down);
     press_key(&mut rt, Key::Down);
     press_key(&mut rt, Key::Right);
     assert!(rt.state.share_open);
@@ -434,6 +436,7 @@ fn memoized_triggers_close_open_submenu_on_hover_and_keyboard_switch() {
     click_key(&mut nb, "file-trigger");
     let builds = nb_builds.get();
     press_key(&mut nb, Key::Down);
+    press_key(&mut nb, Key::Down);
     press_key(&mut nb, Key::Right);
     assert!(nb.state.share_open);
     assert_eq!(nb_builds.get(), builds);
@@ -446,6 +449,7 @@ fn memoized_triggers_close_open_submenu_on_hover_and_keyboard_switch() {
     // Reopen File -> Share without rebuilding memoized triggers, then dismiss via lone Alt tap.
     click_key(&mut nb, "file-trigger");
     let builds = nb_builds.get();
+    press_key(&mut nb, Key::Down);
     press_key(&mut nb, Key::Down);
     press_key(&mut nb, Key::Right);
     assert!(nb.state.share_open);
@@ -779,6 +783,7 @@ fn memoized_triggers_stay_synced_past_64_live_menubars() {
 
     // Open File -> Share via the overlay while the memoized triggers stay untouched, then hover
     // Edit on the memoized trigger: the primary bar must still share state with its overlay.
+    press_key(&mut rt, Key::Down);
     press_key(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("many-file-share"));
     press_key(&mut rt, Key::Right);

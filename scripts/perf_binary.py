@@ -1,4 +1,4 @@
-"""Benchmarks time `--profile perf` binaries only. Release builds are incremental, which can move timings."""
+"""Benchmarks time `--profile perf` binaries only. Release builds strip symbols and are not pinned to the perf profile."""
 import os
 from pathlib import Path
 import sys
@@ -17,7 +17,7 @@ def perf_binary(path):
         sys.exit(f'refusing to benchmark {path}: not a --profile perf build.\n'
                  'Build with `cargo build --profile perf -p <package>` and pass target/perf/<binary> '
                  '(target/perf/examples/<example> for examples; a saved copy must keep the '
-                 'target/perf/ layout). Release builds are incremental, so their timings are not comparable.')
+                 'target/perf/ layout). Release builds strip symbols and use a different profile, so their results are not comparable.')
     if not path.is_file():
         sys.exit(f'missing perf binary {path}: build it with `cargo build --profile perf`.')
     return path

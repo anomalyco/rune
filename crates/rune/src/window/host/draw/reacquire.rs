@@ -3,14 +3,10 @@
 
 use super::*;
 
-/// Explicit state for Windows GPU post-present IME deferral within a single frame.
 #[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DeferredIme {
-    #[default]
-    None,
-    Pending,
-}
+mod ime;
+#[cfg(target_os = "windows")]
+pub(super) use ime::DeferredIme;
 
 impl WindowFrame<'_> {
     pub(super) fn post_step_check_inner(&mut self, info: &mut StepInfo) -> PostStepCheck {
@@ -62,7 +58,7 @@ impl WindowFrame<'_> {
                 .host
                 .gpu
                 .as_ref()
-                .map(|(gpu, _)| gpu.adapter.get_info().device_type);
+                .map(|(gpu, _)| gpu.device_type());
             let transparent = self.host.options.transparent;
             let window_backdrop = self.host.app.rt().window_backdrop();
             let found = !self.host.app.rt().paint.windows_material_draws().is_empty();
@@ -104,7 +100,7 @@ impl WindowFrame<'_> {
             let has_under = crate::window::win32::alpha::draws_need_under_alpha(
                 self.host.app.rt().native_views(),
             );
-            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
+            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
             let transparent = self.host.options.transparent;
             let now = self.state.now.unwrap_or_else(crate::time::now);
             if let Some(l) = self.host.win.as_mut() {
@@ -152,7 +148,9 @@ impl WindowFrame<'_> {
         ))]
         if self.host.prepare_wayland_material_blur() {
             self.state.ran_loop_step = false;
-            self.state.looped = None;
+            if let Some(buf) = self.state.looped.take() {
+                super::quiet::recycle_loop_patched_scratch(buf);
+            }
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -229,7 +227,7 @@ impl WindowFrame<'_> {
                     if let Some(l) = self.host.win.as_mut() {
                         #[cfg(feature = "media")]
                         {
-                            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
+                            let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.vendor());
                             let base = crate::window::win32::handover::hold_premultiplied(
                                 self.host.options.transparent,
                                 vendor,
@@ -748,28 +746,5 @@ impl WindowFrame<'_> {
             .as_ref()
             .is_some_and(|l| l.native.metal_alpha.tracks_presented())
             && self.frame_needs_metal_alpha();
-    }
-
-    /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has
-    /// released the DX12 `SurfaceTexture` and exited `FrameStage::Redraw`, discarding it on
-    /// terminal or active GPU device loss.
-    #[cfg(target_os = "windows")]
-    pub(super) fn flush_deferred_win32_ime(&mut self) {
-        if self.state.win32_ime != DeferredIme::Pending {
-            return;
-        }
-        self.state.win32_ime = DeferredIme::None;
-        if self.host.poll_gpu_loss() || self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
-        {
-            return;
-        }
-        if let Some(l) = self.host.win.as_ref() {
-            crate::input::host_events::sync_ime(
-                &l.window,
-                self.host.app.rt_mut(),
-                &mut self.host.ime,
-                l.window.has_focus(),
-            );
-        }
     }
 }

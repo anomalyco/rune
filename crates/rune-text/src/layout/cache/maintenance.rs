@@ -297,6 +297,9 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
+        if matches!(mode, TrimMode::IdleRest | TrimMode::ColdTrim) {
+            self.layouts.clear_l1();
+        }
         shrink_cache(&mut self.layouts, 64);
         shrink_cache(&mut self.paragraphs, 32);
         shrink_cache(&mut self.elisions, 32);

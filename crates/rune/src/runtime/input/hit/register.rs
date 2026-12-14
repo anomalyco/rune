@@ -52,8 +52,21 @@ impl RuntimeCore {
                 ];
                 let rect = if n.parent().is_some() { cr } else { rect_pt };
                 let node_id = n.id;
-                if modal_ok && !self.push_link_hits(i, rect_pt, rect) {
-                    self.hit.push_hit(node_id, rect);
+                if modal_ok {
+                    if !self.push_link_hits(i, rect_pt, rect) {
+                        self.hit.push_hit(node_id, rect);
+                    }
+                    let hits_after = self.hit.hits_len();
+                    if hits_after > hits_before {
+                        let meta = self.bake_hit_entry_meta(i);
+                        self.hit.record_packed_hits(
+                            hits_before,
+                            hits_after,
+                            self.tree.nodes_gen(),
+                            self.commit.commit_gen(),
+                            meta,
+                        );
+                    }
                 }
                 if takes_overlay && rect[2] > rect[0] && rect[3] > rect[1] {
                     let screen_rect = self.hit_screen_rect(node_id, rect);

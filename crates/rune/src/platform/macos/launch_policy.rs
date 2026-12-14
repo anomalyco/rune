@@ -59,15 +59,15 @@ pub(crate) fn should_parallel_launch_for(
 /// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`) synchronously before
 /// `NSApplication.shared`.
 ///
-/// Runs for every bundled `.app` launch that takes foreground activation even when
-/// [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS on the
-/// main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
+/// Runs for every activating non-accessory launch (both bundled `.app` and unbundled binaries)
+/// even when [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS
+/// on the main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
 /// startup, GPU prewarm, and early `NSApplication.shared` off Apple Silicon efficiency cores
 /// (`TASK_DEFAULT_APPLICATION`). `launch::settle` demotes the role back 1 second later if the
 /// app stayed inactive (`open -g`, `open -j`, or focus taken elsewhere).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) const fn should_promote_foreground(is_bundled: bool, takes_activation: bool) -> bool {
-    is_bundled && takes_activation
+pub(crate) const fn should_promote_foreground(_is_bundled: bool, takes_activation: bool) -> bool {
+    takes_activation
 }
 
 /// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside

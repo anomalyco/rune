@@ -55,26 +55,28 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod coordinator;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub mod runtime;
 pub mod storage;
 
 pub use coordinator::SaveCoordinator;
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
 pub use coordinator::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, FinishSpawnAction,
     FinishStep, ReleaseDecision, step_cache_handle,
 };
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub use runtime::{
     AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult,
 };
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub use storage::{PrunePolicy, SyncOutcome, read_cache_file, sync_cache_payload};
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+pub use storage::{
+    PrunePolicy, SyncOutcome, read_cache_file, sync_cache_payload, sync_cache_payload_with_prefix,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use storage::{
     CacheRejectReason, decode_cache, encode_cache, is_expired_orphan_tmp,
-    write_cache_file_atomic_in_dir,
+    write_cache_file_atomic_in_dir, write_cache_file_atomic_in_dir_with_prefix,
 };
 
 /// PCI vendor ID for NVIDIA GPUs.
@@ -96,6 +98,24 @@ pub const LINUX_CACHE_SUBDIR: &str = "pipeline-cache";
 /// apps or hybrid iGPU/dGPU adapters coexist without evicting each other.
 #[cfg(any(target_os = "linux", any(test, feature = "test-hooks")))]
 pub const LINUX_MAX_CACHE_FILES: usize = 8;
+
+/// App directory segment under `~/Library/Caches` on macOS.
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub const MACOS_CACHE_APP_DIR: &str = "rune";
+
+/// Subdirectory under `~/Library/Caches/rune` on macOS.
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub const MACOS_CACHE_SUBDIR: &str = "pipeline-cache";
+
+/// Maximum `mtl-*.bin` cache files retained in macOS's shared cache directory.
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub const MACOS_MAX_CACHE_FILES: usize = 8;
+
+/// Filename prefix for persisted Vulkan pipeline cache files (`vk-<16 hex>.bin`).
+pub const VULKAN_FILE_PREFIX: &str = "vk-";
+
+/// Filename prefix for persisted macOS Metal binary archive cache files (`mtl-<16 hex>.bin`).
+pub const METAL_FILE_PREFIX: &str = "mtl-";
 
 /// Minimum age before a foreign-PID `vk-*.tmp` file in a shared cache directory is considered
 /// orphaned and pruned (avoids racing a concurrent Rune process mid-write).
@@ -181,16 +201,38 @@ pub fn key_hex_prefix(key: &[u8; 32]) -> String {
     out
 }
 
+/// Deterministic ASCII filename for `key` with `prefix` (`<prefix><16 hex chars>.bin`).
+pub fn cache_filename_with_prefix(prefix: &str, key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(prefix.len() + 16 + 4);
+    write!(out, "{prefix}{}.bin", KeyHexPrefix(key)).ok();
+    out
+}
+
 /// Deterministic ASCII filename for `key` (`vk-<16 hex chars>.bin`).
 pub fn cache_filename(key: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(23);
-    write!(out, "vk-{}.bin", KeyHexPrefix(key)).ok();
-    out
+    cache_filename_with_prefix(VULKAN_FILE_PREFIX, key)
+}
+
+/// Deterministic ASCII filename for a macOS Metal binary archive (`mtl-<16 hex chars>.bin`).
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub fn metal_cache_filename(key: &[u8; 32]) -> String {
+    cache_filename_with_prefix(METAL_FILE_PREFIX, key)
+}
+
+/// Full cache file path directly inside `cache_dir` using `prefix`.
+pub fn cache_file_path_in_dir_with_prefix(cache_dir: &Path, prefix: &str, key: &[u8; 32]) -> PathBuf {
+    cache_dir.join(cache_filename_with_prefix(prefix, key))
 }
 
 /// Full cache file path directly inside `cache_dir`.
 pub fn cache_file_path_in_dir(cache_dir: &Path, key: &[u8; 32]) -> PathBuf {
-    cache_dir.join(cache_filename(key))
+    cache_file_path_in_dir_with_prefix(cache_dir, VULKAN_FILE_PREFIX, key)
+}
+
+/// Full macOS Metal binary archive path directly inside `cache_dir` (`mtl-<16 hex>.bin`).
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub fn metal_cache_file_path_in_dir(cache_dir: &Path, key: &[u8; 32]) -> PathBuf {
+    cache_file_path_in_dir_with_prefix(cache_dir, METAL_FILE_PREFIX, key)
 }
 
 /// Validates an environment- or JNI-supplied directory path string before using it.
@@ -223,6 +265,16 @@ pub fn resolve_linux_cache_dir(
     }
     home.and_then(validate_cache_dir).map(|mut h| {
         h.extend([".cache", LINUX_CACHE_APP_DIR, LINUX_CACHE_SUBDIR]);
+        h
+    })
+}
+
+/// Resolves the macOS Metal pipeline cache directory (`$HOME/Library/Caches/rune/pipeline-cache`)
+/// when `HOME` is non-empty, absolute, and free of embedded NUL bytes; otherwise `None`.
+#[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
+pub fn resolve_macos_cache_dir(home: Option<&str>) -> Option<PathBuf> {
+    home.and_then(validate_cache_dir).map(|mut h| {
+        h.extend(["Library", "Caches", MACOS_CACHE_APP_DIR, MACOS_CACHE_SUBDIR]);
         h
     })
 }
@@ -328,9 +380,10 @@ pub fn should_open_disk_cache(
     }
 }
 
-/// Hashes an executable path's raw OS bytes into a fixed-length hex app identity for Linux's
-/// shared cache directory so distinct Rune apps do not overwrite each other's cache files.
-#[cfg(any(target_os = "linux", any(test, feature = "test-hooks")))]
+/// Hashes an executable path's raw OS bytes into a fixed-length hex app identity for shared
+/// cache directories (Linux and macOS) so distinct Rune apps do not overwrite each other's cache
+/// files.
+#[cfg(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
 pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     (!bytes.is_empty()).then(|| blake3::hash(bytes).to_hex().as_str().to_owned())

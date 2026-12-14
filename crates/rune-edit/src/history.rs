@@ -284,6 +284,11 @@ impl Change {
     }
 }
 
+pub(super) fn empty_history() -> Arc<History> {
+    static EMPTY: OnceLock<Arc<History>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(History::default())))
+}
+
 fn empty_wiped() -> Arc<Wiped> {
     static EMPTY: OnceLock<Arc<Wiped>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Wiped(String::new()))))

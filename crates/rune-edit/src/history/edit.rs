@@ -8,7 +8,7 @@ impl TextEdit {
     /// Drop the undo and redo stacks, keeping text, marks, blocks, soft breaks and the selection
     /// (after loading a sent message back into a composer to edit it, say).
     pub fn clear_history(&mut self) {
-        self.history = Arc::default();
+        self.history = history::empty_history();
         if self.group.is_open() {
             self.sync_invariants();
             self.group = self.group_from_here();
@@ -55,8 +55,12 @@ impl TextEdit {
 
     /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
     fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
-        self.text.replace_range(at..at + len, with);
-        self.content_rev.bump();
+        if &self.text[at..at + len] != with {
+            let prev_hash = secure::fx_hash_bytes(self.text.as_bytes());
+            self.text.replace_range(at..at + len, with);
+            let new_hash = secure::fx_hash_bytes(self.text.as_bytes());
+            self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len());
+        }
         self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
         self.anchor = meta.anchor;
         self.focus = meta.focus;

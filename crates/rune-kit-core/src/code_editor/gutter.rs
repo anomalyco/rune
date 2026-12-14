@@ -470,22 +470,22 @@ pub(super) fn build_gutter(
     editor_select: Option<EditorGutterSelect>,
     disabled: bool,
 ) -> El {
-    let aligned_lines = std::mem::take(&mut plan.aligned_lines);
+    let has_aligned = !plan.aligned_lines.is_empty();
     let gutter_text = std::mem::take(&mut plan.gutter_text);
     let mut numbers = text(gutter_text)
         .key("gutter-numbers")
         .dir(Direction::Ltr)
         .font(style)
         .align(Align::End)
-        .color(if aligned_lines.is_empty() { k.c.text_faint } else { Color::TRANSPARENT })
+        .color(if has_aligned { Color::TRANSPARENT } else { k.c.text_faint })
         .w_full()
         .by_line();
-    if !aligned_lines.is_empty() && plan.total_height > 0.0 {
+    if has_aligned && plan.total_height > 0.0 {
         numbers = numbers.h(plan.total_height);
     } else if plan.total_height > 0.0 {
         numbers = numbers.min_h(plan.total_height);
     }
-    if aligned_lines.is_empty() && active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
+    if !has_aligned && active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
         numbers =
             numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);
     }
@@ -535,8 +535,9 @@ pub(super) fn build_gutter(
     }
 
     gutter = gutter.child(numbers);
-    if !aligned_lines.is_empty() {
-        for line_el in plan::build_aligned_gutter_lines(k, &aligned_lines, style, pad_l, pad_r, pad_y, active_bg.is_some()) {
+    if has_aligned {
+        let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
+        for line_el in plan::build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, active_vis) {
             gutter = gutter.child(line_el);
         }
     }

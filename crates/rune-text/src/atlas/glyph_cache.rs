@@ -50,6 +50,8 @@ const MOUNTED_COLD_FRAMES: u64 = 180;
 const ACTIVE_SOFT_BYTES: usize = 512 << 10;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
+/// Number of recycled `Entry` buffers kept in `GlyphCache::spare_ring` for superseded paragraphs.
+const SPARE_RING_LEN: usize = 4;
 
 const UNKNOWN: u8 = 0;
 const PLACED: u8 = 1;
@@ -192,6 +194,11 @@ pub struct GlyphCache {
     /// into. A streamed text's new layout replaces its last each commit, and its lines come
     /// into view over the frames after, so they flatten into room it already has.
     spare: Option<Entry>,
+    /// 4-slot spare ring fed when `ParagraphLayout` supersedes a paragraph's `Rc<Layout<Ink>>`
+    /// (or `forget` drops one) so subsequent flattens reuse `inks`/`lines`/`faces`/`glyphs`
+    /// with zero allocations.
+    spare_ring: [Option<Entry>; SPARE_RING_LEN],
+    spare_ring_head: u8,
     /// Lines flattened out of Parley, a running count.
     #[doc(hidden)]
     pub flattened: u64,
@@ -386,7 +393,13 @@ impl GlyphCache {
     pub(crate) fn retained_bytes(&self) -> usize {
         let slack = self.entries.capacity().saturating_sub(self.entries.len())
             * size_of::<(Key, Entry)>();
-        let spare = self.spare.as_ref().map_or(0, Entry::size);
+        let spare = self.spare.as_ref().map_or(0, Entry::size)
+            + self
+                .spare_ring
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .map(Entry::size)
+                .sum::<usize>();
         self.bytes.saturating_add(slack).saturating_add(spare)
     }
 
@@ -398,6 +411,24 @@ impl GlyphCache {
     #[cfg(test)]
     pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
 
+    /// Immediately retires cached glyph entries for a superseded paragraph layout into the 4-slot
+    /// spare ring so the replacement paragraph flattens into existing buffers with zero allocs.
+    pub(crate) fn retire_superseded(&mut self, layout: &Rc<Layout<Ink>>) {
+        if Rc::weak_count(layout) == 0 || self.entries.is_empty() {
+            return;
+        }
+        let at = Rc::as_ptr(layout).addr();
+        let mut removed = 0usize;
+        for (_, e) in self.entries.extract_if(|k, _| k.layout == at) {
+            removed = removed.saturating_add(e.size());
+            push_spare(&mut self.spare_ring, &mut self.spare_ring_head, e);
+        }
+        if removed > 0 {
+            self.bytes = self.bytes.saturating_sub(removed);
+            self.sync_gauge();
+        }
+    }
+
     /// Drops `layout`'s entries, so a layout re-broken in place stays at its address
     /// (`Rc::make_mut` moves a value that weak references still point to).
     pub(crate) fn forget(&mut self, layout: &Rc<Layout<Ink>>) {
@@ -405,17 +436,23 @@ impl GlyphCache {
             return;
         }
         let at = Rc::as_ptr(layout).addr();
+        let mut removed = 0usize;
         for (_, e) in self.entries.extract_if(|k, _| k.layout == at) {
-            retire(&mut self.spare, e);
+            removed = removed.saturating_add(e.size());
+            push_spare(&mut self.spare_ring, &mut self.spare_ring_head, e);
         }
-        self.bytes = self.entries.values().map(Entry::size).sum();
-        self.sync_gauge();
+        if removed > 0 {
+            self.bytes = self.bytes.saturating_sub(removed);
+            self.sync_gauge();
+        }
     }
 
     /// Drops every entry, for layouts shaped in fonts that no longer apply.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.spare = None;
+        self.spare_ring = Default::default();
+        self.spare_ring_head = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -424,6 +461,8 @@ impl GlyphCache {
     pub(crate) fn release(&mut self) {
         self.entries = Default::default();
         self.spare = None;
+        self.spare_ring = Default::default();
+        self.spare_ring_head = 0;
         self.bytes = 0;
         self.sync_gauge();
     }
@@ -436,6 +475,37 @@ impl GlyphCache {
 
     #[doc(hidden)]
     pub fn bytes(&self) -> usize { self.bytes }
+}
+
+/// Retires `e` into the 4-slot spare ring (clearing its weak layout handle) when within
+/// `ENTRY_BYTES`.
+fn push_spare(spare_ring: &mut [Option<Entry>; SPARE_RING_LEN], head: &mut u8, mut e: Entry) {
+    if e.glyphs.capacity() * size_of::<Glyph>() > ENTRY_BYTES {
+        return;
+    }
+    e.layout = Weak::new();
+    if let Some(slot) = spare_ring.iter_mut().find(|s| s.is_none()) {
+        *slot = Some(e);
+        return;
+    }
+    let idx = (*head as usize) % SPARE_RING_LEN;
+    spare_ring[idx] = Some(e);
+    *head = ((idx + 1) % SPARE_RING_LEN) as u8;
+}
+
+/// Takes a recycled `Entry` buffer, preferring `spare` (seeded by `begin_frame`) and then
+/// the roomiest slot in the 4-slot `spare_ring`.
+fn take_spare(spare: &mut Option<Entry>, spare_ring: &mut [Option<Entry>; SPARE_RING_LEN]) -> Option<Entry> {
+    if let Some(e) = spare.take() {
+        return Some(e);
+    }
+    let best = spare_ring
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().map(|e| (i, e.glyphs.capacity())))
+        .max_by_key(|&(_, cap)| cap)
+        .map(|(i, _)| i)?;
+    spare_ring[best].take()
 }
 
 /// Keeps the roomiest of the entries that went this frame, up to one paragraph's share, and
@@ -455,3 +525,87 @@ mod tests;
 #[cfg(test)]
 #[path = "glyph_cache_trim_tests.rs"]
 mod trim_tests;
+#[cfg(test)]
+mod spare_ring_tests {
+    use super::*;
+
+    #[test]
+    fn glyph_cache_four_slot_spare_ring_recycles_superseded_buffers() {
+        let mut ts = TextSystem::default();
+        ts.set_glyph_inks(Color::WHITE, &[]);
+        let style = TextStyle::new(14.0, 400.0);
+        let all = f32::NEG_INFINITY..f32::INFINITY;
+        let mut out = Vec::new();
+
+        // Populate 4 distinct painted layouts in GlyphCache.
+        let olds: Vec<Rc<Layout<Ink>>> = (0..4)
+            .map(|i| {
+                let s = format!("Superseded paragraph {i} with enough glyphs to reserve capacity.");
+                let l = Rc::new((*ts.layout_rich(&s, &[], style, 2.0, None)).clone());
+                out.clear();
+                ts.glyphs_in_band_cached(&l, [0.0, 0.0], 1.0, false, all.clone(), &mut out);
+                l
+            })
+            .collect();
+        assert_eq!(ts.glyph_cache.len(), 4);
+
+        let min_cap = ts
+            .glyph_cache
+            .entries
+            .values()
+            .map(|e| e.glyphs.capacity())
+            .min()
+            .unwrap();
+        assert!(min_cap > 0);
+
+        // Retire all 4 superseded layouts into the 4-slot spare ring.
+        for l in &olds {
+            ts.glyph_cache.retire_superseded(l);
+        }
+        assert_eq!(ts.glyph_cache.len(), 0);
+        assert_eq!(
+            ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(),
+            SPARE_RING_LEN,
+            "all 4 spare ring slots should be populated",
+        );
+        assert!(ts.glyph_cache.retained_bytes() > 0, "retained_bytes accounts for spare_ring");
+
+        // Paint 4 new shorter layouts: each pops from spare_ring and reuses the existing Vec capacity.
+        let news: Vec<Rc<Layout<Ink>>> = (0..4)
+            .map(|i| {
+                let s = format!("New {i}");
+                let l = Rc::new((*ts.layout_rich(&s, &[], style, 2.0, None)).clone());
+                out.clear();
+                ts.glyphs_in_band_cached(&l, [0.0, 0.0], 1.0, false, all.clone(), &mut out);
+                l
+            })
+            .collect();
+        assert_eq!(ts.glyph_cache.len(), 4);
+        assert_eq!(
+            ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(),
+            0,
+            "all 4 spare ring slots should be consumed",
+        );
+        for e in ts.glyph_cache.entries.values() {
+            assert!(
+                e.glyphs.capacity() >= min_cap,
+                "reused entry capacity {} must be >= retired capacity {min_cap}",
+                e.glyphs.capacity(),
+            );
+        }
+
+        // Retiring 5 entries wraps cleanly inside 4 slots and clear() empties the ring.
+        for l in &news {
+            ts.glyph_cache.retire_superseded(l);
+        }
+        let fifth = Rc::new((*ts.layout_rich("Fifth layout wrapping ring", &[], style, 2.0, None)).clone());
+        out.clear();
+        ts.glyphs_in_band_cached(&fifth, [0.0, 0.0], 1.0, false, all, &mut out);
+        ts.glyph_cache.retire_superseded(&fifth);
+        assert_eq!(ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(), SPARE_RING_LEN);
+        ts.glyph_cache.clear();
+        assert_eq!(ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(), 0);
+        ts.glyph_cache.release();
+        assert_eq!(ts.glyph_cache.retained_bytes(), 0);
+    }
+}
