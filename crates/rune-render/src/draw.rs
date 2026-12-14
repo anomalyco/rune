@@ -611,14 +611,7 @@ impl Renderer {
     /// renderer's descriptor-commit registry so independent `wgpu::Instance`s never share keys.
     #[inline]
     pub fn track_command_encoder(&self, encoder: wgpu::CommandEncoder) -> TrackedEncoder {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            TrackedEncoder::from_encoder_for(encoder, self.layers.descriptor_commit.tracked_table())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            TrackedEncoder::from_encoder(encoder)
-        }
+        TrackedEncoder::from_encoder_for(encoder, self.layers.descriptor_commit.tracked_table())
     }
 
     /// Submits a [`TrackedEncoder`] created via [`Self::create_command_encoder`] or

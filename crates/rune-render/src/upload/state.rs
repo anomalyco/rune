@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -54,6 +54,8 @@ pub struct Uploads {
     pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
+    /// Live drawn encoders not yet submitted or dropped, used to rotate GPU instance/glyph buffers.
+    pub outstanding_encoders: std::sync::Arc<AtomicUsize>,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
     /// false once the list's length or an instance's batch-relevant fields change.
     pub batched: bool,
@@ -152,6 +154,7 @@ impl Default for Uploads {
             buffer_gen: 1,
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
+            outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
             batched: false,
             has_layers: false,
             first_layer: None,

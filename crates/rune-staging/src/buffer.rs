@@ -197,6 +197,19 @@ impl GrowBuffer {
         false
     }
 
+    /// Like [`Self::ensure`], but when `force_recreate` is `true` unconditionally allocates a
+    /// fresh [`wgpu::Buffer`] (at least the current or grown capacity) so any held unsubmitted
+    /// encoders retain sole ownership of the prior buffer.
+    #[inline]
+    pub fn ensure_or_recreate(&mut self, device: &wgpu::Device, count: usize, force_recreate: bool) -> bool {
+        if force_recreate {
+            let new_cap = self.capacity.max(next_growth_capacity(self.capacity, count, self.stride));
+            self.reallocate(device, new_cap);
+            return true;
+        }
+        self.ensure(device, count)
+    }
+
     #[cold]
     fn grow(&mut self, device: &wgpu::Device, count: usize) {
         let new_cap = next_growth_capacity(self.capacity, count, self.stride);

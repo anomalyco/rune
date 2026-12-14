@@ -706,9 +706,11 @@ impl Renderer {
         let Some((device, queue)) = handles else {
             return;
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas fill") });
-        self.flush_uploads(&mut encoder);
-        queue.submit([encoder.finish()]);
+        let mut encoder = self.track_command_encoder(
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas fill") }),
+        );
+        self.flush_uploads(encoder.encoder_mut());
+        encoder.submit_on(&queue);
     }
 }
 

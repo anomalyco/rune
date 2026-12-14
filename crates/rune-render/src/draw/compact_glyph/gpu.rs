@@ -112,6 +112,7 @@ pub struct CompactGlyphGpu {
     pub(super) style_bgl: wgpu::BindGroupLayout,
     style_block_stride: u64,
     style_capacity_blocks: u32,
+    force_recreate: bool,
     pub(super) pipeline_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
     /// Optional SIMD32 unfaded gray-glyph pipeline (`glyph_compact_unfaded.wgsl`) for `pipeline_format`.
@@ -215,6 +216,7 @@ impl CompactGlyphGpu {
             style_bgl,
             style_block_stride,
             style_capacity_blocks,
+            force_recreate: false,
             pipeline_format,
             pipeline,
             unfaded_pipeline,
@@ -290,14 +292,17 @@ impl CompactGlyphGpu {
             return (0, 0);
         }
 
-        if self.vertex_buffer.ensure(device, self.plan.glyphs.len()) {
+        let force_recreate = std::mem::take(&mut self.force_recreate);
+        if self.vertex_buffer.ensure_or_recreate(device, self.plan.glyphs.len(), force_recreate) {
             self.apply_sync(CompactSyncEvent::BuffersRecreated);
         }
         let needed_blocks = self.plan.style_blocks.max(1);
-        if needed_blocks > self.style_capacity_blocks {
-            self.style_capacity_blocks = needed_blocks
-                .checked_next_power_of_two()
-                .unwrap_or(needed_blocks);
+        if force_recreate || needed_blocks > self.style_capacity_blocks {
+            if needed_blocks > self.style_capacity_blocks {
+                self.style_capacity_blocks = needed_blocks
+                    .checked_next_power_of_two()
+                    .unwrap_or(needed_blocks);
+            }
             let (sb, bg) = Self::style_buffer_and_bind(
                 device,
                 &self.style_bgl,
@@ -384,6 +389,14 @@ impl CompactGlyphGpu {
     pub fn forget(&mut self) {
         self.apply_sync(CompactSyncEvent::Forgotten);
         self.sync_gauge();
+    }
+
+    /// Marks the compact vertex and style GPU buffers for mandatory reallocation on the next
+    /// non-empty upload so held unsubmitted encoders retain sole ownership of the prior buffers.
+    #[inline]
+    pub fn mark_force_recreate(&mut self) {
+        self.force_recreate = true;
+        self.forget();
     }
 
     /// Logical GPU buffer residency: `(vb_alloc, vb_used, sb_alloc, sb_used)`.
