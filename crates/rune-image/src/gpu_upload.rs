@@ -23,9 +23,9 @@ pub(crate) use dispatch::{
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use dispatch::{defer_pre_device_tail, defer_rejected_tail, run_publish_tail_job};
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, not(feature = "test-hooks"))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(test, feature = "test-hooks"))))]
 pub(crate) use dispatch::has_any_live_uploader;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(test), feature = "test-hooks"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "test-hooks")))]
 pub(crate) use dispatch::has_any_live_uploader_for_epoch;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dispatch::set_allowed_gpu_uploaders_for_test;

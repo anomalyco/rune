@@ -337,7 +337,7 @@ impl State {
         #[cfg(test)]
         {
             gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
-                && gpu_upload::has_any_live_uploader()
+                && gpu_upload::has_any_live_uploader_for_epoch(self.test_gpu_epoch)
         }
         #[cfg(all(not(test), feature = "test-hooks"))]
         {

@@ -219,13 +219,9 @@ pub(crate) fn has_any_live_uploader_for_epoch(epoch: u64) -> bool {
 }
 
 /// Returns `true` when at least one live off-thread GPU uploader is registered.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, not(feature = "test-hooks"))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(test, feature = "test-hooks"))))]
 pub(crate) fn has_any_live_uploader() -> bool {
-    #[cfg(any(test, feature = "test-hooks"))]
-    let epoch = current_epoch();
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let epoch = 0;
-    has_any_live_uploader_for_epoch(epoch)
+    has_any_live_uploader_for_epoch(0)
 }
 
 /// Parks `state` in `PENDING_PRE_DEVICE_TAILS` without immediately flushing (used when every
@@ -245,12 +241,12 @@ fn park_pending_tail_no_flush(state: Weak<State>) {
 /// update, or budget clear can never leave `state` stranded without a wake-up.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
-    let epoch = state.upgrade().map_or(0, |s| state_epoch(&s));
     park_pending_tail_no_flush(state.clone());
-    let budget_still_on = state
-        .upgrade()
-        .map_or(crate::residency::gpu_budget_active(), |s| s.gpu_budget_active());
-    if !budget_still_on || has_any_live_uploader_for_epoch(epoch) {
+    let should_flush = state.upgrade().map_or(
+        !crate::residency::gpu_budget_active(),
+        |s| !s.gpu_budget_active() || s.has_any_live_uploader(),
+    );
+    if should_flush {
         flush_pending_pre_device_tails();
     }
 }
