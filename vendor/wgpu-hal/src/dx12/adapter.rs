@@ -4,13 +4,8 @@ use std::thread;
 
 use parking_lot::Mutex;
 use windows::{
-    core::Interface as _,
+    core::{Interface as _, GUID},
     Win32::{
-        Devices::DeviceAndDriverInstallation::{
-            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-            SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO,
-            SPDRP_ADDRESS, SPDRP_BUSNUMBER, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
-        },
         Foundation::{GetLastError, ERROR_NO_MORE_ITEMS},
         Graphics::{Direct3D, Direct3D12, Dxgi},
         UI::WindowsAndMessaging,
@@ -1405,16 +1400,67 @@ impl crate::Adapter for super::Adapter {
     }
 }
 
+const DIGCF_PRESENT: u32 = 0x0000_0002;
+const GUID_DEVCLASS_DISPLAY: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+const SPDRP_HARDWAREID: u32 = 1;
+const SPDRP_BUSNUMBER: u32 = 21;
+const SPDRP_ADDRESS: u32 = 28;
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct SpDevinfoData {
+    cb_size: u32,
+    class_guid: GUID,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SpDevinfoData>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<SpDevinfoData>() == 28);
+
+#[link(name = "setupapi")]
+unsafe extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const GUID,
+        enumerator: *const u16,
+        hwnd_parent: *mut core::ffi::c_void,
+        flags: u32,
+    ) -> isize;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+    fn SetupDiEnumDeviceInfo(
+        device_info_set: isize,
+        member_index: u32,
+        device_info_data: *mut SpDevinfoData,
+    ) -> i32;
+    fn SetupDiGetDeviceRegistryPropertyW(
+        device_info_set: isize,
+        device_info_data: *const SpDevinfoData,
+        property: u32,
+        property_reg_data_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: u32,
+        required_size: *mut u32,
+    ) -> i32;
+}
+
 fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
     // SAFETY: SetupDiGetClassDevsW is called with valid parameters
     let device_info_set = unsafe {
-        match SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), None, None, DIGCF_PRESENT) {
-            Ok(set) => set,
-            Err(_) => return String::new(),
-        }
+        SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_DISPLAY,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
     };
+    if device_info_set == 0 || device_info_set == -1 {
+        return String::new();
+    }
 
-    struct DeviceInfoSetGuard(HDEVINFO);
+    struct DeviceInfoSetGuard(isize);
     impl Drop for DeviceInfoSetGuard {
         fn drop(&mut self) {
             // SAFETY: device_info_set is a valid HDEVINFO and is only dropped once via this guard
@@ -1427,16 +1473,15 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
 
     let mut device_index = 0u32;
     loop {
-        let mut device_info_data = SP_DEVINFO_DATA {
-            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+        let mut device_info_data = SpDevinfoData {
+            cb_size: size_of::<SpDevinfoData>() as u32,
             ..Default::default()
         };
 
         // SAFETY: device_info_set is a valid HDEVINFO, device_index starts at 0 and
         // device_info_data is properly initialized above
         unsafe {
-            if SetupDiEnumDeviceInfo(device_info_set, device_index, &mut device_info_data).is_err()
-            {
+            if SetupDiEnumDeviceInfo(device_info_set, device_index, &mut device_info_data) == 0 {
                 if GetLastError() == ERROR_NO_MORE_ITEMS {
                     break;
                 }
@@ -1452,9 +1497,10 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_HARDWAREID,
-                None,
-                None,
-                Some(&mut hardware_id_size),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut hardware_id_size,
             );
         }
 
@@ -1470,11 +1516,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_HARDWAREID,
-                None,
-                Some(&mut hardware_id_buffer),
-                Some(&mut hardware_id_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                hardware_id_buffer.as_mut_ptr(),
+                hardware_id_size,
+                &mut hardware_id_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;
@@ -1506,11 +1552,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_BUSNUMBER,
-                None,
-                Some(&mut bus_buffer),
-                Some(&mut data_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                bus_buffer.as_mut_ptr(),
+                bus_buffer.len() as u32,
+                &mut data_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;
@@ -1526,11 +1572,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_ADDRESS,
-                None,
-                Some(&mut addr_buffer),
-                Some(&mut addr_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                addr_buffer.as_mut_ptr(),
+                addr_buffer.len() as u32,
+                &mut addr_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;
