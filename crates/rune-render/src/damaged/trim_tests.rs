@@ -372,3 +372,47 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
     let _ = d.clear_retained();
     assert_eq!(d.filtered_patched.capacity(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn promote_damage_and_layer_pools_invalidate_empty_purged_textures() {
+    use rune_gpu::PurgeableState;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = crate::Renderer::new(&device, format);
+    // Prime a cached layer and park it into layers.retained + a spare target into layers.spare.
+    let cached = [
+        Instance::begin_layer(
+            [0.0, 0.0, 64.0, 64.0],
+            NO_CLIP,
+            LayerSpec { cache: Some((42, 1)), ..Default::default() },
+        ),
+        rect_inst(0.0, 0.0, 64.0, 64.0, 1.0),
+        Instance::end_layer(),
+    ];
+    let plain = [rect_inst(0.0, 0.0, 64.0, 64.0, 1.0)];
+    renderer.prepare_layers(&device, &queue, &cached, (128, 128));
+    renderer.prepare_layers(&device, &queue, &plain, (128, 128));
+    let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
+
+    renderer.mark_idle_layer_pools_volatile();
+    // Resident promotion keeps parked retained targets intact.
+    assert_eq!(renderer.promote_idle_layer_pools_with(&mut resident, |_| Some(PurgeableState::Volatile)), 0);
+    assert!(resident.contains_key(&42));
+    // Purged (Empty) promotion drops the purged layer target and evicts its resident cache entry.
+    let purged = renderer.promote_idle_layer_pools_with(&mut resident, |_| Some(PurgeableState::Empty));
+    assert!(purged >= 1, "Empty promotion must discard purged retained/spare layer textures");
+    assert!(!resident.contains_key(&42), "purged cached layer must be removed from resident map");
+    assert!(renderer.layers.retained.is_empty());
+    assert!(renderer.layers.spare.is_empty());
+
+    // Retained damage: Empty promotion resets retained state cleanly to Cold.
+    assert!(!renderer.promote_damage_retained_with(|_| Some(PurgeableState::Empty)));
+}

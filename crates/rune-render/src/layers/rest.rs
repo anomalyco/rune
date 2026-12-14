@@ -1,6 +1,7 @@
 //! Layer pool memory reporting, rest/trim reclamation, backdrop sizing, and cache stats.
 
 mod hazards;
+mod purge;
 mod residency;
 mod spare;
 
@@ -437,6 +438,7 @@ impl Renderer {
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
+        self.mark_idle_layer_pools_volatile();
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache {
                 resident.remove(&node);
@@ -621,6 +623,7 @@ impl Renderer {
         if let Some(device) = self.live_device_for_trim() {
             rune_gpu::metal::drop_builtin_shader_library(&device);
         }
+        self.trim_metal_spares_at_rest();
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
@@ -712,6 +715,7 @@ impl Renderer {
         self.reap_lcd_workers();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_compact_glyph_workers();
+        self.trim_metal_spares_at_rest();
         self.sync_layers_and_staging_gauges();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
