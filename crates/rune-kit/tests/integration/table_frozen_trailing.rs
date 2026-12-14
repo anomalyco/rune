@@ -479,3 +479,107 @@ fn resize_hide_auto_row_height_rtl_and_accessibility_index_parity() {
         assert_eq!(cell["columnIndex"], idx);
     }
 }
+
+#[test]
+fn rtl_virtual_columns_with_leading_and_trailing_frozen_mounts_visible_cells_at_all_offsets() {
+    struct RtlVirtApp {
+        table: TableState,
+        views: Rc<StdCell<usize>>,
+    }
+
+    fn view(s: &RtlVirtApp, _: &mut Cx<RtlVirtApp>) -> El {
+        s.views.set(s.views.get() + 1);
+        let k = Kit::neutral(true);
+        let mut t = Table::new(
+            |s: &RtlVirtApp| &s.table,
+            |s: &mut RtlVirtApp| &mut s.table,
+            |_: &RtlVirtApp| 10,
+            |_: &RtlVirtApp, i| Cow::Owned(format!("r{i}")),
+        )
+        .name("RtlVirt")
+        .scroll_wide(true)
+        .virtual_columns(true)
+        .frozen_columns(1)
+        .frozen_trailing_columns(2);
+        for c in 0..40 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(COL_W));
+        }
+        let tbl = t.cell(|_: &RtlVirtApp, i, col| Cell::text(format!("{i}:{col}"))).build(s, &k);
+        col().size(600.0, 260.0).dir(Direction::Rtl).child(tbl.h(260.0))
+    }
+
+    let views = Rc::new(StdCell::new(0));
+    let mut rt = Runtime::new(
+        RtlVirtApp { table: TableState::new().key("rtl-virt"), views: Rc::clone(&views) },
+        view,
+        (600.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt, 10);
+
+    let assert_col_at = |rt: &Runtime<RtlVirtApp>, col_id: &str, want_x: f32, opaque: bool, label: &str| {
+        let h = header(rt, col_id);
+        assert!((h.rect[0] - want_x).abs() < 0.5, "{label} header {col_id}: got {:?}, want x={want_x}", h.rect);
+        if opaque {
+            assert!(h.fill.a >= 0.99, "{label} header {col_id} opaque fill");
+        }
+        let cells = cells_for(rt, col_id);
+        assert!(!cells.is_empty(), "{label} body cells for {col_id} must be mounted");
+        for cell in &cells {
+            assert!((cell.rect[0] - want_x).abs() < 0.5, "{label} cell {col_id}: got {:?}, want x={want_x}", cell.rect);
+            if opaque {
+                assert!(cell.fill.a >= 0.99, "{label} cell {col_id} opaque fill");
+            }
+        }
+    };
+
+    // 1. RTL start (offset = 0, total = 4000, viewport = 600): c0 right, c1..c3 visible middle, c38..c39 left.
+    assert!(headers(&rt).len() <= 20, "RTL start bounded headers: {}", headers(&rt).len());
+    assert_col_at(&rt, "c0", 500.0, true, "rtl start");
+    assert_col_at(&rt, "c1", 400.0, false, "rtl start");
+    assert_col_at(&rt, "c2", 300.0, false, "rtl start");
+    assert_col_at(&rt, "c3", 200.0, false, "rtl start");
+    assert_col_at(&rt, "c38", 100.0, true, "rtl start");
+    assert_col_at(&rt, "c39", 0.0, true, "rtl start");
+    assert!(!headers(&rt).iter().any(|h| h.key.as_deref() == Some("c35")), "offscreen end col c35 unmounted at RTL start");
+    assert_eq!(rt.presented_pose(&header(&rt, "c38").path).expect("rtl start c38 pose").shadows()[0].x, 1.0);
+    assert!(rt.live_only_warnings().is_empty(), "warnings: {:?}", rt.live_only_warnings());
+
+    // 2. RTL intermediate (offset = 1500): c16..c18 visible middle at 400/300/200, c0/c38/c39 pinned.
+    rt.update(|_, tx| tx.scroll_to_x("rtl-virt/viewport", 1500.0));
+    settle(&mut rt, 10);
+    assert!(headers(&rt).len() <= 20, "RTL mid bounded headers: {}", headers(&rt).len());
+    assert_col_at(&rt, "c0", 500.0, true, "rtl mid");
+    assert_col_at(&rt, "c16", 400.0, false, "rtl mid");
+    assert_col_at(&rt, "c17", 300.0, false, "rtl mid");
+    assert_col_at(&rt, "c18", 200.0, false, "rtl mid");
+    assert_col_at(&rt, "c38", 100.0, true, "rtl mid");
+    assert_col_at(&rt, "c39", 0.0, true, "rtl mid");
+    assert!(!headers(&rt).iter().any(|h| h.key.as_deref() == Some("c2")), "offscreen start col c2 unmounted at RTL mid");
+    assert!(!headers(&rt).iter().any(|h| h.key.as_deref() == Some("c35")), "offscreen end col c35 unmounted at RTL mid");
+
+    // Small within-band RTL wheel scroll (+40 pt moves content right -> logical offset 1540) triggers 0 rebuilds.
+    rt.wheel_xy(300.0, 130.0, 40.0, 0.0);
+    settle(&mut rt, 60);
+    assert!(rt.live_only_warnings().is_empty(), "warnings: {:?}", rt.live_only_warnings());
+    rt.check_live_only(false);
+    let views_before = views.get();
+    rt.wheel_xy(300.0, 130.0, 40.0, 0.0);
+    settle(&mut rt, 60);
+    assert_eq!(views.get(), views_before, "within-band RTL scroll triggers 0 view rebuilds");
+
+    // 3. RTL maximum (offset = 3400): c35..c37 visible middle at 400/300/200, c38/c39 at rest (no stuck shadow).
+    rt.update(|_, tx| tx.scroll_to_x("rtl-virt/viewport", 3400.0));
+    settle(&mut rt, 10);
+    assert!(headers(&rt).len() <= 20, "RTL max bounded headers: {}", headers(&rt).len());
+    assert_col_at(&rt, "c0", 500.0, true, "rtl max");
+    assert_col_at(&rt, "c35", 400.0, false, "rtl max");
+    assert_col_at(&rt, "c36", 300.0, false, "rtl max");
+    assert_col_at(&rt, "c37", 200.0, false, "rtl max");
+    assert_col_at(&rt, "c38", 100.0, true, "rtl max");
+    assert_col_at(&rt, "c39", 0.0, true, "rtl max");
+    assert!(!headers(&rt).iter().any(|h| h.key.as_deref() == Some("c2")), "offscreen start col c2 unmounted at RTL max");
+    assert!(!headers(&rt).iter().any(|h| h.key.as_deref() == Some("c17")), "offscreen mid col c17 unmounted at RTL max");
+    assert!(rt.presented_pose(&header(&rt, "c38").path).expect("rtl max c38 pose").shadows().is_empty());
+    assert!(rt.live_only_warnings().is_empty(), "warnings: {:?}", rt.live_only_warnings());
+}

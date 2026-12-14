@@ -49,9 +49,9 @@ pub(super) struct ColumnWindow {
     /// Viewport width in window points (updated from `viewport`'s `on_layout_tx`).
     /// Never read by `Table::build`.
     viewport_w: f32,
-    /// Live `(offset_x, max_x)` from `viewport`'s `on_scroll_offset`, updated without view
+    /// Live `(offset_x, max_x, rtl)` from `viewport`'s `on_scroll_offset`, updated without view
     /// rebuilds and never read by `Table::build`.
-    live_x: Rc<Cell<(f32, f32)>>,
+    live_x: Rc<Cell<(f32, f32, bool)>>,
     /// Committed horizontal scroll offset the current column window was built around.
     /// Only updated when `scroll_x` leaves the active [`BandParams`] (which triggers a commit).
     anchor_x: f32,
@@ -66,7 +66,7 @@ impl ColumnWindow {
         self.viewport_w = w;
     }
 
-    pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32)>> {
+    pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32, bool)>> {
         Rc::clone(&self.live_x)
     }
 
@@ -88,7 +88,7 @@ impl ColumnWindow {
         {
             return false;
         }
-        let (cur_x, live_max) = self.live_x.get();
+        let (cur_x, live_max, rtl) = self.live_x.get();
         let max_x = if live_max > 0.0 { live_max } else { (total_width - self.viewport_w).max(0.0) };
         if max_x <= 0.5 {
             return false;
@@ -102,7 +102,7 @@ impl ColumnWindow {
         } else {
             (cur_x - HORIZONTAL_KEY_STEP).max(0.0)
         };
-        self.live_x.set((next, max_x));
+        self.live_x.set((next, max_x, rtl));
         tx.scroll_to_x(viewport_path, next);
         tx.live_only();
         true
@@ -143,11 +143,11 @@ impl ColumnWindow {
     }
 
     /// Observes `content`'s laid-out `x` coordinate inside `viewport`. Calls `tx.live_only()`
-    /// while `scroll_x` stays inside `band`; otherwise updates `anchor_x` and commits instantly
-    /// so the column window re-centres around the new scroll position.
+    /// while logical `scroll_x` stays inside `band`; otherwise updates `anchor_x` and commits
+    /// instantly so the column window re-centres around the new logical scroll position.
     pub(super) fn observe_content_x(&mut self, content_x: f32, band: BandParams, tx: &mut Tx) {
-        let max_scroll = (band.total - band.effective_w).max(0.0);
-        let scroll_x = (self.viewport_x - content_x).clamp(0.0, max_scroll);
+        let (_, _, rtl) = self.live_x.get();
+        let scroll_x = logical_scroll_x(self.viewport_x, self.viewport_w, content_x, band, rtl);
         if band.contains(scroll_x) {
             tx.live_only();
         } else {
@@ -155,6 +155,18 @@ impl ColumnWindow {
             tx.instant();
         }
     }
+}
+
+/// Maps `content`'s physical laid-out `content_x` to the logical horizontal scroll offset in
+/// `[0.0, max_scroll]`. In LTR, `content` starts flush with `viewport_x` (`0.0` at start,
+/// `max_scroll` at end); in RTL, `content` starts flush with the viewport's right edge so its
+/// physical left edge sits at `viewport_x - max_scroll` at logical start (`0.0`) and reaches
+/// `viewport_x` at logical end (`max_scroll`).
+fn logical_scroll_x(viewport_x: f32, viewport_w: f32, content_x: f32, band: BandParams, rtl: bool) -> f32 {
+    let view_w = if viewport_w > 0.0 { viewport_w } else { band.effective_w };
+    let max_scroll = (band.total - view_w).max(0.0);
+    let raw = (viewport_x - content_x).clamp(0.0, max_scroll);
+    if rtl { (max_scroll - raw).clamp(0.0, max_scroll) } else { raw }
 }
 
 /// Safe horizontal scroll band for the currently mounted column window.
@@ -646,5 +658,31 @@ mod tests {
         assert!(narrow_band.contains(4910.0), "narrow viewport keeps -90 pt hysteresis");
         assert!(!narrow_band.contains(5300.0));
         assert!(!narrow_band.contains(4700.0));
+    }
+
+    #[test]
+    fn rtl_logical_scroll_x_normalizes_start_mid_and_max_for_band_and_compute() {
+        let (cols, sizes) = fixed_cols(40, 100.0);
+        let plan = ColumnPlan::compute(&cols, &sizes, true, true, (1, 2), 600.0, 0.0, &[]);
+        let band = plan.band.expect("windowed plan has band");
+        // Total 4000 pt, viewport 600 pt at viewport_x = 24 pt -> max_scroll = 3400 pt.
+        // RTL start: content_x = 24 - 3400 = -3376 -> logical 0.0 (stays in start band).
+        assert_eq!(logical_scroll_x(24.0, 600.0, -3376.0, band, true), 0.0);
+        assert!(band.contains(logical_scroll_x(24.0, 600.0, -3376.0, band, true)));
+        // RTL intermediate (+1500 right): content_x = -1876 -> logical 1500.0.
+        assert_eq!(logical_scroll_x(24.0, 600.0, -1876.0, band, true), 1500.0);
+        assert!(!band.contains(logical_scroll_x(24.0, 600.0, -1876.0, band, true)));
+        // RTL max (+3400 right): content_x = 24 -> logical 3400.0.
+        assert_eq!(logical_scroll_x(24.0, 600.0, 24.0, band, true), 3400.0);
+        // Frame-0 stale INITIAL_VIEW_W band still normalizes using actual viewport_w = 600.
+        let frame0_band = ColumnPlan::compute(&cols, &sizes, true, true, (1, 2), 0.0, 0.0, &[])
+            .band
+            .expect("frame0 band");
+        assert_eq!(logical_scroll_x(0.0, 600.0, -3400.0, frame0_band, true), 0.0);
+        assert_eq!(logical_scroll_x(0.0, 600.0, -1900.0, frame0_band, true), 1500.0);
+        // LTR remains identical to raw physical left-edge distance.
+        assert_eq!(logical_scroll_x(24.0, 600.0, 24.0, band, false), 0.0);
+        assert_eq!(logical_scroll_x(24.0, 600.0, -1476.0, band, false), 1500.0);
+        assert_eq!(logical_scroll_x(24.0, 600.0, -3376.0, band, false), 3400.0);
     }
 }

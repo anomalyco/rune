@@ -416,7 +416,9 @@ impl TableCore {
                         .min_h(0.0)
                         .scroll(ScrollSpec { stick_bottom })
                         .scroll_xy()
-                        .on_scroll_offset(move |pos| live_x.set((pos.offset[0], pos.max[0]))),
+                        .on_scroll_offset(move |pos| {
+                            live_x.set((pos.offset[0], pos.max[0], pos.direction == rune::Direction::Rtl));
+                        }),
                     style.header_height,
                     style.row_height,
                 )
