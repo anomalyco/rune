@@ -21,18 +21,26 @@ mod linux_sources;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod ring;
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux"
+)))]
 mod unsupported;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux"
+)))]
 use unsupported as platform;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 use windows as platform;
 
 use crate::audio::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
@@ -113,7 +121,14 @@ impl SharedInput {
         self.stopped.load(Ordering::Acquire)
     }
 
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "macos",
+            target_os = "linux"
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn set_resolved_device_id(&self, id: Option<String>) {
         if id.is_some() {
             *lock(&self.device_id) = id;

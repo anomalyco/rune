@@ -1,6 +1,6 @@
 //! Batch execution state, timestamp planning, and bounded worker queue for video thumbnails.
 
-#[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
+#[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))), test))]
 use super::{Handle, Thumbnails};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::TestOpener;
@@ -17,16 +17,16 @@ use std::sync::{Arc, OnceLock};
 const PHASE_QUEUED: u8 = 0;
 pub(super) const PHASE_DONE: u8 = 2;
 const CANCELLED: &str = "cancelled";
-#[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
+#[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))), test))]
 const UNSUPPORTED: &str = "video thumbnails aren't supported on this platform yet";
 
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), all(test, not(target_arch = "wasm32")))), allow(dead_code))]
 struct DecodeStep {
     at: f64,
     slots: Vec<usize>,
 }
 
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), all(test, not(target_arch = "wasm32")))), allow(dead_code))]
 pub(super) struct BatchState {
     source: MediaSource,
     headers: Vec<(String, String)>,
@@ -80,7 +80,7 @@ impl BatchState {
         state
     }
 
-    #[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")), test))]
+    #[cfg(any(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))), test))]
     pub(super) fn start_unsupported(req: ThumbnailRequest) -> Thumbnails {
         let frames = make_frames(&req.times);
         let state = Self::new(
@@ -156,12 +156,12 @@ fn make_frames(times: &[f64]) -> Vec<Thumbnail> {
         .collect()
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), all(test, not(target_arch = "wasm32"))))]
 mod worker {
     #[cfg(test)]
     use super::super::TestOpener;
     use super::super::{DecodedFrame, Handle, ThumbnailPrecision, ThumbnailRequest, Thumbnails};
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
     use super::UNSUPPORTED;
     use super::{BatchState, CANCELLED, DecodeStep, PHASE_DONE, PHASE_QUEUED, make_frames};
     use crate::lock::lock;
@@ -313,12 +313,12 @@ mod worker {
                 crate::video::macos::open_thumbnails(&self.source, &self.headers, self.max_size, self.precision),
                 |d, at, max, prec| d.decode(at, max, prec),
             );
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "windows-media"))]
             self.open_and_drive(
                 crate::video::windows::still::open_thumbnails(&self.source, &self.headers),
                 |d, at, max, prec| d.decode(at, max, prec),
             );
-            #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+            #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"))))]
             self.fail_remaining(UNSUPPORTED);
         }
     }
