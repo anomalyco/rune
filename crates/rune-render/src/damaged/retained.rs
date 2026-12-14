@@ -4,9 +4,9 @@
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
 //! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `24 MiB` stay `Cold` and draw
-//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate `> 1 px` partial
-//! updates on `8` small-area frames, admit 2-frame priming for `1 px` synthetic-present empty-damage
-//! blits, release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
+//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate non-scroll partial
+//! updates (including `1 px` synthetic-present empty-damage frames) on `8` small-area frames,
+//! release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -363,9 +363,8 @@ impl RetainedState {
         synthetic_present: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let synthetic_empty = policy == RetainedDamagePolicy::AppleTbdr && synthetic_present;
-        let gated = !scroll_blit && !synthetic_empty && policy.gates_small_area_for(spec.size, spec.format);
-        let eligible = !gated || spec.is_small_area(armed_pixels);
+        let gated = !scroll_blit && policy.gates_small_area_for(spec.size, spec.format);
+        let eligible = !gated || synthetic_present || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());
         }

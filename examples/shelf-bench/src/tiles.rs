@@ -270,6 +270,19 @@ impl Catalog {
         }
     }
 
+    /// Drops cached offscreen/unshown tile handles that still retain un-uploaded CPU RGBA bytes,
+    /// keeping GPU-uploaded visible tiles warm (`with_rgba().is_none()`).
+    pub fn prune_unshown_tiles(&mut self) -> usize {
+        let mut pruned = 0usize;
+        for cell in &mut self.tiles {
+            if cell.get().is_some_and(|px| px.with_rgba(|_, _, _| ()).is_some()) {
+                let _ = cell.take();
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
     /// Returns the pre-computed `"u-{id}"` row key for uniform grid items with zero allocation.
     #[inline]
     pub fn uniform_key(&self, id: usize) -> &str {
@@ -586,5 +599,38 @@ mod tests {
         assert!(arch.iter().all(|&i| catalog.items[i].tag_index == 0));
         let single = catalog.filter_indices("#0001", None);
         assert_eq!(single, vec![0]);
+    }
+
+    #[test]
+    fn prune_unshown_tiles_drops_unuploaded_cpu_buffers_and_keeps_visible_tiles_warm() {
+        let mut catalog = Catalog::build();
+        let visible = catalog.tile(0).clone();
+        let visible_sig = visible.signature();
+        let (tw, th) = visible.size();
+        let _offscreen = catalog.tile(1);
+        assert_eq!(catalog.materialized_tile_count(), 2);
+
+        // Upload tile 0 into a real Runtime ImageAtlas and release its CPU RGBA bytes.
+        let mut rt = rune::runtime::Runtime::new(
+            (visible.clone(), tw as f32, th as f32),
+            |(p, w, h), _| rune::el().size(*w, *h).pixels_fit(p, rune::SurfaceFit::Fill),
+            (tw as f32, th as f32),
+            rune::Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        {
+            let paint = rt.paint_buffers_mut();
+            let mut dirty = Vec::new();
+            paint.images.take_dirty_pages(&mut dirty);
+            for page in dirty {
+                paint.images.drain_page_uploads(page, false, |_, _, _, _, _| {});
+            }
+            paint.images.release_cpu_pages();
+        }
+        assert!(visible.with_rgba(|_, _, _| ()).is_none());
+
+        assert_eq!(catalog.prune_unshown_tiles(), 1);
+        assert_eq!(catalog.materialized_tile_count(), 1);
+        assert_eq!(catalog.tile(0).signature(), visible_sig);
     }
 }

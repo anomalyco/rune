@@ -313,6 +313,11 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn on_rest(s: &mut AppState, _tx: &mut Tx) -> bool {
+    s.catalog.prune_unshown_tiles();
+    false
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         if ev.key == Key::Escape && !s.search.text.is_empty() {
@@ -527,7 +532,7 @@ fn main() {
         ],
         ..AppSpec::without_init("Shelf Bench", (WINDOW_W, WINDOW_H), view)
     };
-    let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
+    let mut app = App::new(spec).color_scheme(ColorScheme::Dark).on_rest(on_rest);
     app = if cfg.probe.is_benchmark() {
         app.cpu_first(CpuFirst::Off).args(Vec::new())
     } else {
