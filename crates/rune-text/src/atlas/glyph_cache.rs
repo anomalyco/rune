@@ -518,6 +518,28 @@ fn retire(spare: &mut Option<Entry>, mut e: Entry) {
     }
 }
 
+/// Retires an evicted entry into `spare` (keeping the roomiest) and spills displaced or additional
+/// entries into the 4-slot `spare_ring` within `ENTRY_BYTES`, clearing each weak layout handle.
+fn retire_with_ring(
+    spare: &mut Option<Entry>,
+    spare_ring: &mut [Option<Entry>; SPARE_RING_LEN],
+    head: &mut u8,
+    mut e: Entry,
+) {
+    let room = |e: &Entry| e.glyphs.capacity();
+    if room(&e) * size_of::<Glyph>() > ENTRY_BYTES {
+        return;
+    }
+    e.layout = Weak::new();
+    if spare.as_ref().is_none_or(|s| room(s) < room(&e)) {
+        if let Some(prev) = spare.replace(e) {
+            push_spare(spare_ring, head, prev);
+        }
+    } else {
+        push_spare(spare_ring, head, e);
+    }
+}
+
 #[cfg(test)]
 #[path = "glyph_cache_tests.rs"]
 mod tests;

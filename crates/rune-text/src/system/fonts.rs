@@ -215,6 +215,7 @@ impl TextSystem {
             layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),
             layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
             layouts: Cache::with_tracker(layout_tracker.clone()),
+            grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             shapes: Default::default(),
             superseded: Default::default(),
             elisions: Cache::with_tracker(layout_tracker.clone()),
@@ -486,6 +487,7 @@ impl TextSystem {
             .layouts
             .heap_bytes()
             .saturating_add(self.layouts.recycled_bytes())
+            .saturating_add(self.grid_layouts.heap_bytes())
             .saturating_add(self.paragraphs.heap_bytes())
             .saturating_add(self.elisions.heap_bytes())
             .saturating_add(self.runs.heap_bytes())

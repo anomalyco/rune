@@ -273,6 +273,7 @@ impl TextSystem {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.has_unresolved_fallback = false;
         self.layouts.clear();
+        self.grid_layouts.clear();
         self.shapes.clear();
         self.superseded.clear();
         self.elisions.clear();

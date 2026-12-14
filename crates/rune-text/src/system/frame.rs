@@ -116,6 +116,7 @@ impl TextSystem {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.has_unresolved_fallback = false;
         self.layouts = Default::default();
+        self.grid_layouts.clear_and_shrink();
         self.shapes = Default::default();
         self.superseded = Default::default();
         self.elisions = Default::default();

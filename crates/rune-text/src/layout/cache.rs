@@ -1,10 +1,12 @@
 //! The shaped-layout caches' eviction: what stale text stays shaped between commits.
 
 mod fast;
+mod grid;
 mod maintenance;
 mod pool;
 mod tracker;
 pub(crate) use fast::{KeyMap, L1Cache, ShapeIndex};
+pub(crate) use grid::GridLayoutCache;
 use pool::LayoutPool;
 pub(crate) use tracker::{CacheValue, LayoutTracker, layout_heap_bytes};
 
