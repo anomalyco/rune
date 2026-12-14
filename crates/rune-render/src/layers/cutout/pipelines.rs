@@ -103,7 +103,7 @@ fn make_uniform_slab(
 
 /// Lazily compiled per-format pipelines and dynamic-offset uniform slab for inline leaf cutouts.
 pub struct InlineCutoutPipelines {
-    uber_key: cache::UberKey,
+    uber_key: Option<cache::UberKey>,
     layout: wgpu::PipelineLayout,
     cutout_layout: wgpu::BindGroupLayout,
     shader: Option<crate::dxbc::Shaders>,
@@ -125,10 +125,14 @@ impl InlineCutoutPipelines {
         self.uniforms.size()
     }
 
-    pub fn new(
+    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+        Self::new_with_key(device, bind_layout, None)
+    }
+
+    pub fn new_with_key(
         device: &wgpu::Device,
         bind_layout: &wgpu::BindGroupLayout,
-        uber_key: cache::UberKey,
+        uber_key: Option<cache::UberKey>,
     ) -> Self {
         let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inline cutout bind layout"),
@@ -198,7 +202,7 @@ impl InlineCutoutPipelines {
         let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
-                cache::UberKey::Windfoil { precompiled: true }
+                Some(cache::UberKey::Windfoil { precompiled: true })
             ) {
             crate::dxbc::cutout(device, &wgsl)
         } else {

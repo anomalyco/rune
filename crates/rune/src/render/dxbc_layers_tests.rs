@@ -140,10 +140,10 @@ fn drop_shadow_cutout_motion_blur_dxbc_loads_and_builds_pipelines() {
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let r = crate::render::Renderer::new(&gpu.device, format);
 
-    let mut ds = crate::render::layers::drop_shadow::DropShadowPipelines::new(
+    let mut ds = crate::render::layers::drop_shadow::DropShadowPipelines::new_with_key(
         &gpu.device,
         &r.bind_layout,
-        r.uber_key,
+        Some(r.uber_key),
     );
     ds.ensure_blur_pipeline(&gpu.device);
     ds.ensure_composite(&gpu.device, format, crate::render::BlendMode::Normal);
@@ -155,10 +155,10 @@ fn drop_shadow_cutout_motion_blur_dxbc_loads_and_builds_pipelines() {
     ds.drop_shader_modules();
     assert_eq!(ds.has_shader_modules(), (false, false));
 
-    let mut cutout = crate::render::layers::cutout::InlineCutoutPipelines::new(
+    let mut cutout = crate::render::layers::cutout::InlineCutoutPipelines::new_with_key(
         &gpu.device,
         &r.bind_layout,
-        r.uber_key,
+        Some(r.uber_key),
     );
     cutout.ensure(&gpu.device, format);
     assert!(
@@ -168,10 +168,10 @@ fn drop_shadow_cutout_motion_blur_dxbc_loads_and_builds_pipelines() {
     cutout.drop_shader_module();
     assert!(!cutout.has_shader_module());
 
-    let mut mb = crate::render::layers::motion_blur::MotionBlurPipelines::new(
+    let mut mb = crate::render::layers::motion_blur::MotionBlurPipelines::new_with_key(
         &gpu.device,
         &r.bind_layout,
-        r.uber_key,
+        Some(r.uber_key),
     );
     mb.ensure(&gpu.device, format, crate::render::BlendMode::Normal);
     assert!(

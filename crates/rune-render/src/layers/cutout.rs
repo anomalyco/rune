@@ -236,7 +236,7 @@ impl Renderer {
         let cache = self
             .layers
             .cutout
-            .get_or_insert_with(|| InlineCutoutPipelines::new(device, &self.bind_layout, self.uber_key));
+            .get_or_insert_with(|| InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key)));
         cache.ensure(device, main_fmt);
         cache.ensure(device, layer_fmt);
         for fmt in self

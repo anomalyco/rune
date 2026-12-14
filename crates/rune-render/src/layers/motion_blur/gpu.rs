@@ -110,10 +110,14 @@ impl MotionBlurPipelines {
         self.uniforms.size()
     }
 
-    pub fn new(
+    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+        Self::new_with_key(device, bind_layout, None)
+    }
+
+    pub fn new_with_key(
         device: &wgpu::Device,
         bind_layout: &wgpu::BindGroupLayout,
-        uber_key: cache::UberKey,
+        uber_key: Option<cache::UberKey>,
     ) -> Self {
         let mb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("motion blur bind layout"),
@@ -172,7 +176,7 @@ impl MotionBlurPipelines {
         let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
-                cache::UberKey::Windfoil { precompiled: true }
+                Some(cache::UberKey::Windfoil { precompiled: true })
             ) {
             crate::dxbc::motion_blur(device, &wgsl)
         } else {
@@ -351,7 +355,7 @@ impl Renderer {
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
         let cache = self.layers.motion_blur.get_or_insert_with(|| {
-            MotionBlurPipelines::new(device, &self.bind_layout, self.uber_key)
+            MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key))
         });
         for &mode in &modes[..len] {
             cache.ensure(device, main_fmt, mode);

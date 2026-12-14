@@ -250,7 +250,7 @@ fn make_uniform_buffer(
 
 /// Lazy GPU pipelines and shared dynamic uniform slabs for drop shadows.
 pub struct DropShadowPipelines {
-    uber_key: cache::UberKey,
+    uber_key: Option<cache::UberKey>,
     blur_bind_layout: wgpu::BindGroupLayout,
     blur_pipeline_layout: wgpu::PipelineLayout,
     blur_shader: Option<crate::dxbc::Shaders>,
@@ -284,10 +284,14 @@ pub struct DropShadowPipelines {
 }
 
 impl DropShadowPipelines {
-    pub fn new(
+    pub fn new(device: &wgpu::Device, base_bind_layout: &wgpu::BindGroupLayout) -> Self {
+        Self::new_with_key(device, base_bind_layout, None)
+    }
+
+    pub fn new_with_key(
         device: &wgpu::Device,
         base_bind_layout: &wgpu::BindGroupLayout,
-        uber_key: cache::UberKey,
+        uber_key: Option<cache::UberKey>,
     ) -> Self {
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -490,7 +494,7 @@ impl DropShadowPipelines {
         let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
-                cache::UberKey::Windfoil { precompiled: true }
+                Some(cache::UberKey::Windfoil { precompiled: true })
             ) {
             crate::dxbc::drop_shadow_composite(device, &wgsl)
         } else {

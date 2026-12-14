@@ -349,7 +349,7 @@ const _: () = {
 /// Lazily compiled per-`(format, blend)` composite pipelines and dynamic-offset uniform slab for
 /// shutter motion-blurred layers.
 pub struct MotionBlurPipelines {
-    uber_key: crate::pipelines::cache::UberKey,
+    uber_key: Option<crate::pipelines::cache::UberKey>,
     layout: wgpu::PipelineLayout,
     mb_layout: wgpu::BindGroupLayout,
     shader: Option<crate::dxbc::Shaders>,
