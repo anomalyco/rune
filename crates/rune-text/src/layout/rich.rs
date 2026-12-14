@@ -701,7 +701,8 @@ impl TextSystem {
             false,
             false,
         );
-        self.grid_layouts.insert(key, spec.content.len(), l.clone());
+        let min_cost = self.layouts.take_owned_cap(&l);
+        self.grid_layouts.insert(key, spec.content.len(), min_cost, l.clone());
         l
     }
 }

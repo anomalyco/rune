@@ -477,10 +477,10 @@ impl GlyphCache {
     pub fn bytes(&self) -> usize { self.bytes }
 }
 
-/// Retires `e` into the 4-slot spare ring (clearing its weak layout handle) when within
-/// `ENTRY_BYTES`.
+/// Retires `e` into the 4-slot spare ring (clearing its weak layout handle) when its complete
+/// retained heap size fits within `ENTRY_BYTES`.
 fn push_spare(spare_ring: &mut [Option<Entry>; SPARE_RING_LEN], head: &mut u8, mut e: Entry) {
-    if e.glyphs.capacity() * size_of::<Glyph>() > ENTRY_BYTES {
+    if e.size() > ENTRY_BYTES {
         return;
     }
     e.layout = Weak::new();
@@ -519,19 +519,19 @@ fn retire(spare: &mut Option<Entry>, mut e: Entry) {
 }
 
 /// Retires an evicted entry into `spare` (keeping the roomiest) and spills displaced or additional
-/// entries into the 4-slot `spare_ring` within `ENTRY_BYTES`, clearing each weak layout handle.
+/// entries into the 4-slot `spare_ring` when its complete retained heap size fits within
+/// `ENTRY_BYTES`, clearing each weak layout handle.
 fn retire_with_ring(
     spare: &mut Option<Entry>,
     spare_ring: &mut [Option<Entry>; SPARE_RING_LEN],
     head: &mut u8,
     mut e: Entry,
 ) {
-    let room = |e: &Entry| e.glyphs.capacity();
-    if room(&e) * size_of::<Glyph>() > ENTRY_BYTES {
+    if e.size() > ENTRY_BYTES {
         return;
     }
     e.layout = Weak::new();
-    if spare.as_ref().is_none_or(|s| room(s) < room(&e)) {
+    if spare.as_ref().is_none_or(|s| s.glyphs.capacity() < e.glyphs.capacity()) {
         if let Some(prev) = spare.replace(e) {
             push_spare(spare_ring, head, prev);
         }

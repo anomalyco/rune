@@ -328,6 +328,8 @@ pub(crate) struct FamilyStackCache {
     alias_len: usize,
     shaped_epoch: u64,
     font_files_len: usize,
+    collection_families: usize,
+    full_faces_count: usize,
     emoji_key: Option<&'static str>,
     lazy_pua_key: (usize, u64),
     sans: Option<Rc<[FontFamilyName<'static>]>>,
@@ -402,6 +404,8 @@ impl FamilyStackCache {
         self.math_key = Vec::new();
         self.mono_scripts_key = Vec::new();
         self.font_files_len = 0;
+        self.collection_families = 0;
+        self.full_faces_count = 0;
         self.emoji_key = None;
         self.lazy_pua_key = (0, 0);
         self.sans = None;
@@ -475,6 +479,8 @@ impl FamilyStackCache {
         alias_len: usize,
         shaped_epoch: u64,
         font_files_len: usize,
+        collection_families: usize,
+        full_faces_count: usize,
         emoji: Option<&'static str>,
         lazy_pua_key: (usize, u64),
     ) {
@@ -482,6 +488,8 @@ impl FamilyStackCache {
             && self.alias_len == alias_len
             && self.shaped_epoch == shaped_epoch
             && self.font_files_len == font_files_len
+            && self.collection_families == collection_families
+            && self.full_faces_count == full_faces_count
             && self.emoji_key == emoji
             && self.lazy_pua_key == lazy_pua_key
             && self.sans_key == sans
@@ -509,6 +517,8 @@ impl FamilyStackCache {
         self.alias_len = alias_len;
         self.shaped_epoch = shaped_epoch;
         self.font_files_len = font_files_len;
+        self.collection_families = collection_families;
+        self.full_faces_count = full_faces_count;
         self.emoji_key = emoji;
         self.lazy_pua_key = lazy_pua_key;
         self.sans = None;
@@ -565,6 +575,12 @@ fn build_with_symbols(
 
 impl TextSystem {
     pub(crate) fn sync_family_stacks(&mut self) {
+        let collection_families = self.font_cx.collection.family_ids().count();
+        let full_faces_count = if self.isolated {
+            self.faces_taken
+        } else {
+            crate::fonts::full_faces::count()
+        };
         let math = self.math.as_deref().unwrap_or(&[]);
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
@@ -588,6 +604,8 @@ impl TextSystem {
             self.family_aliases.len(),
             self.shaped_epoch,
             self.font_files.len(),
+            collection_families,
+            full_faces_count,
             self.emoji,
             lazy_pua_key,
         );

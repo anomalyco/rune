@@ -80,9 +80,16 @@ impl GridLayoutCache {
         Some(Rc::clone(&entry.value))
     }
 
-    pub(crate) fn insert(&mut self, key: u64, text_len: usize, layout: Rc<Layout<Ink>>) {
+    pub(crate) fn insert(
+        &mut self,
+        key: u64,
+        text_len: usize,
+        min_cost: usize,
+        layout: Rc<Layout<Ink>>,
+    ) {
         let now = self.tick();
-        self.inner.insert(key, Entry::new(layout, now, text_len, 0));
+        self.inner
+            .insert(key, Entry::new(layout, now, text_len, 0).with_min_cost(min_cost));
         if self.inner.len() > GRID_MAX_ENTRIES || self.inner.heap_bytes() > GRID_MAX_BYTES {
             self.evict_lru_to(GRID_MAX_BYTES * 3 / 4, GRID_MAX_ENTRIES * 3 / 4, false);
         }
@@ -159,12 +166,6 @@ impl GridLayoutCache {
 
     pub(crate) fn clear(&mut self) {
         self.inner.clear();
-        self.clock = 0;
-    }
-
-    pub(crate) fn clear_and_shrink(&mut self) {
-        self.inner.clear();
-        self.inner.shrink_to(0);
         self.clock = 0;
     }
 

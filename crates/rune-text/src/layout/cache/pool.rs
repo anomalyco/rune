@@ -186,6 +186,11 @@ impl Cache<Rc<Layout<Ink>>> {
     }
 
     #[inline]
+    pub(crate) fn take_owned_cap(&mut self, rc: &Rc<Layout<Ink>>) -> usize {
+        LayoutPool::take_owned_cap(&mut self.recycle, rc)
+    }
+
+    #[inline]
     pub(super) fn sync_recycled_gauge(&mut self) {
         if let Some(pool) = self.recycle.as_mut() {
             pool.sync_gauge();

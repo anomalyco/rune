@@ -155,7 +155,7 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
     // Entry cap eviction (tiny synthetic layouts so entry count trips before byte cap).
     let mut entry_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     for k in 0..(GRID_MAX_ENTRIES as u64 + 32) {
-        entry_cache.insert(k, 0, Rc::new(Layout::default()));
+        entry_cache.insert(k, 0, 0, Rc::new(Layout::default()));
         assert!(entry_cache.len() <= GRID_MAX_ENTRIES);
     }
     assert!(entry_cache.len() <= GRID_MAX_ENTRIES * 3 / 4 + 32);
@@ -163,19 +163,29 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
     // Byte cap eviction (synthetic large text_len trips byte cap before entry cap).
     let mut byte_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     for k in 0..80u64 {
-        byte_cache.insert(k, 2_000, Rc::new(Layout::default()));
+        byte_cache.insert(k, 2_000, 0, Rc::new(Layout::default()));
         assert!(byte_cache.heap_bytes() <= GRID_MAX_BYTES);
     }
     assert!(byte_cache.len() < 80);
+
+    // Retained-capacity floor (`min_cost`) is charged before enforcing GRID_MAX_BYTES.
+    let mut floor_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
+    let recycled_floor = 128 << 10;
+    for k in 0..32u64 {
+        floor_cache.insert(k, 0, recycled_floor, Rc::new(Layout::default()));
+        assert!(floor_cache.heap_bytes() <= GRID_MAX_BYTES);
+    }
+    assert!(floor_cache.len() < 32);
+    assert!(floor_cache.heap_bytes() >= recycled_floor);
 
     // Clock wrap rebases cleanly without losing LRU order.
     let mut wrap_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     let a = Rc::new(Layout::default());
     let b = Rc::new(Layout::default());
     let c = Rc::new(Layout::default());
-    wrap_cache.insert(1, 0, Rc::clone(&a));
-    wrap_cache.insert(2, 0, Rc::clone(&b));
-    wrap_cache.insert(3, 0, Rc::clone(&c));
+    wrap_cache.insert(1, 0, 0, Rc::clone(&a));
+    wrap_cache.insert(2, 0, 0, Rc::clone(&b));
+    wrap_cache.insert(3, 0, 0, Rc::clone(&c));
     wrap_cache.set_clock_for_test(u32::MAX - 1);
     assert!(Rc::ptr_eq(&wrap_cache.get(1).expect("hit 1"), &a));
     assert!(Rc::ptr_eq(&wrap_cache.get(2).expect("hit 2 after rebase"), &b));
@@ -308,9 +318,18 @@ fn family_named_stack_and_active_family_ids_cache_with_caches_gauge() {
     }
 
     // Named caches stay bounded at 32 entries.
-    let extra_names: Vec<String> = (0..40).map(|i| format!("TestNamedFamily{i}")).collect();
-    for name in &extra_names {
-        let _ = ts.active_family_ids(Family::Named(name.as_str()), false);
+    const TEST_FAMILIES: [&str; 40] = [
+        "TestNamed00", "TestNamed01", "TestNamed02", "TestNamed03", "TestNamed04",
+        "TestNamed05", "TestNamed06", "TestNamed07", "TestNamed08", "TestNamed09",
+        "TestNamed10", "TestNamed11", "TestNamed12", "TestNamed13", "TestNamed14",
+        "TestNamed15", "TestNamed16", "TestNamed17", "TestNamed18", "TestNamed19",
+        "TestNamed20", "TestNamed21", "TestNamed22", "TestNamed23", "TestNamed24",
+        "TestNamed25", "TestNamed26", "TestNamed27", "TestNamed28", "TestNamed29",
+        "TestNamed30", "TestNamed31", "TestNamed32", "TestNamed33", "TestNamed34",
+        "TestNamed35", "TestNamed36", "TestNamed37", "TestNamed38", "TestNamed39",
+    ];
+    for &name in &TEST_FAMILIES {
+        let _ = ts.active_family_ids(Family::Named(name), false);
         assert!(ts.family_stacks.named_ids_len() <= 32);
     }
 
