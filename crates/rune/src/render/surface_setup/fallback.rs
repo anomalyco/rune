@@ -710,7 +710,7 @@ fn recover_initial_surface_with_fallback<I, S, G>(
         }
     }
 
-    if can_switch_gl(&instance) {
+    if allow_fallback && can_switch_gl(&instance) {
         let probe = probe_gl();
         let eligible = if allow_software_gl { probe.has_any } else { probe.has_hardware };
         if eligible && let Ok(gl_surface) = make_surface(&probe.instance) {

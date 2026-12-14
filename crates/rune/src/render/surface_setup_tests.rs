@@ -571,26 +571,58 @@ fn initial_surface_setup_fallback_state_matrix() {
     .expect("failed widening must fall through to lazy GL");
     assert_eq!((inst, surf.tag, widen_calls), (FakeInst::Gl, "gl-after-widen", 1));
 
-    // 4c. Direct-driver widening is skipped under Policy::Pinned and under !allow_fallback.
-    for (allow_fallback, policy) in [(true, Policy::Pinned), (false, Policy::Automatic)] {
-        let mut widen_calls = 0usize;
-        let err = create_initial_surface_with_fallback(
-            FakeInst::DirectVulkan,
-            allow_fallback,
-            policy,
-            false,
-            &mut |_| Err::<TrackedSurface, _>("direct failed".into()),
-            |i| matches!(i, FakeInst::DirectVulkan),
-            |_| {
-                widen_calls += 1;
-                FakeInst::UnlimitedVulkan
-            },
-            |_| false,
-            || unreachable!("GL disabled"),
-            |_, _| unreachable!(),
-        )
-        .err()
-        .expect("widening skipped without GL must return first_err");
-        assert_eq!((widen_calls, err.kind, err.message.as_str()), (0, Failure::SurfaceCreate, "direct failed"));
-    }
+    // 4c. Policy::Pinned skips direct-driver widening, and !allow_fallback skips both widening and lazy GL.
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let err = create_initial_surface_with_fallback::<_, _, ()>(
+        FakeInst::DirectVulkan,
+        true,
+        Policy::Pinned,
+        false,
+        &mut |_| Err::<TrackedSurface, _>("pinned direct failed".into()),
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| false,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .err()
+    .expect("Policy::Pinned must skip widening and return first_err when GL is disabled");
+    assert_eq!(
+        (widen_calls, gl_probes, err.kind, err.message.as_str()),
+        (0, 0, Failure::SurfaceCreate, "pinned direct failed")
+    );
+
+    let mut widen_calls = 0usize;
+    let mut gl_probes = 0usize;
+    let err = create_initial_surface_with_fallback::<_, _, ()>(
+        FakeInst::DirectVulkan,
+        false,
+        Policy::Automatic,
+        true,
+        &mut |_| Err::<TrackedSurface, _>("terminal direct failed".into()),
+        |i| matches!(i, FakeInst::DirectVulkan),
+        |_| {
+            widen_calls += 1;
+            FakeInst::UnlimitedVulkan
+        },
+        |_| true,
+        || {
+            gl_probes += 1;
+            GlProbe { instance: FakeInst::Gl, state: (), has_any: true, has_hardware: true }
+        },
+        |_, _| true,
+    )
+    .err()
+    .expect("!allow_fallback must skip both widening and lazy GL fallback");
+    assert_eq!(
+        (widen_calls, gl_probes, err.kind, err.message.as_str()),
+        (0, 0, Failure::SurfaceCreate, "terminal direct failed")
+    );
 }

@@ -352,9 +352,7 @@ impl Gpu {
             }
             if can_switch_gl && retryable(first_err.kind) {
                 let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
-                if let Ok(ok) = Self::for_surface_setup_software_on(gl, wanted, make_surface, setup) {
-                    return Ok(ok);
-                }
+                return Self::for_surface_setup_software_on(gl, wanted, make_surface, setup);
             }
             Err(first_err)
         }
