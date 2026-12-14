@@ -680,11 +680,20 @@ impl Measurement<'_> {
             return false;
         };
         let ins = self.tables.node_inset(&nodes[i]);
-        debug_assert_eq!(
-            nodes[i].local.w.to_bits(),
-            taffy.box_layout(nodes[i].taffy).w.to_bits()
-        );
-        let w = (nodes[i].local.w - ins[0] - ins[2]).max(0.0);
+        let detached_inline = nodes[i].local.w == 0.0
+            || nodes[i]
+                .parent()
+                .is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement));
+        let raw_w = if detached_inline {
+            taffy.box_layout(nodes[i].taffy).w
+        } else {
+            debug_assert_eq!(
+                nodes[i].local.w.to_bits(),
+                taffy.box_layout(nodes[i].taffy).w.to_bits()
+            );
+            nodes[i].local.w
+        };
+        let w = (raw_w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = nodes[i].text_epoch();
         let epoch_stale = prev_text_epoch != text.text_epoch();
         let mut epoch_bumped = false;

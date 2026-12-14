@@ -600,6 +600,7 @@ fn try_draw_empty_damage_blit_core(
     let kept_texture = kept.texture.clone_handle();
     let blit_bind = can_blit.then(|| kept.blit_bind.as_ref().expect("checked").clone());
     let blit_pipeline = can_blit.then(|| d.blit.as_ref().expect("checked").pipeline.clone());
+    d.copy_ring.reset();
     d.armed.clear();
     d.loop_armed = false;
     let policy = d.policy;
