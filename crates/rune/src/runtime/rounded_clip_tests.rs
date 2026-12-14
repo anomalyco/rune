@@ -219,7 +219,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
             uv: [0.0; 4], clip: [8.0, 8.0, 56.0, 40.0],
             fade: pack_fade([1.0, 2.0, 3.0, 4.0], [8.0, 8.0, 56.0, 40.0], [8.0, 8.0, 56.0, 40.0]) };
         match kind {
-            2 => { instance.params[0] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
+            2 => { instance.params[0] = 0.0; instance.params[2] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
             3 => { instance.uv = [4.0, 6.0, 0.0, 0.0]; instance.params[0] = 12.0; }
             4 => instance.uv = [0.8, 0.2, 0.3, 1.0],
             5 => { instance.radii = [4.0, 24.0, 60.0, 24.0]; instance.params[0] = 24.0; instance.params[2] = 1.0; }
@@ -631,7 +631,7 @@ fn radius_plus_same_radius_clip_rounded_matches_single_aa() {
     // CPU subtree capture: radius + clip_rounded (`b`) matches radius-only (`a`) and clip-only (`c`)
     // everywhere, with single-AA corner coverage (not squared).
     let corner_alpha = |rgba: &[u8], x: usize, y: usize| rgba[(y * 100 + x) * 4 + 3];
-    assert!(corner_alpha(&captures[1], 9, 2) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 9, 2));
+    assert!(corner_alpha(&captures[1], 6, 5) >= 140, "expected single-AA edge alpha, got {}", corner_alpha(&captures[1], 6, 5));
     for (idx, (&a, (&b, &c))) in captures[0].iter().zip(captures[1].iter().zip(&captures[2])).enumerate() {
         assert!(b.abs_diff(a) <= 1, "capture b vs a byte {idx}: {b} vs {a}");
         assert!(b.abs_diff(c) <= 1, "capture b vs c byte {idx}: {b} vs {c}");
