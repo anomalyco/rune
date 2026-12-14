@@ -175,6 +175,25 @@ impl RuntimeCore {
             return;
         }
         let skip_root = cap.fixed_viewport_box || self.tree.nodes[cap.node_index].scroll.is_some();
+        // `self.paint.drawn[j]` is recorded at the unsnapped `st.drawn`/`st.drawn_x` scroll pose,
+        // while `base_scroll_offset` (and pose projections) use the pixel-snapped baked pose;
+        // rebase captured rects into `base_scroll_offset` coordinates to avoid fractional-DPI bias.
+        let drawn_scroll_offset = if let Some(st) = self.scroll.scrolls.get(&cap.root_node) {
+            let raw_y = match st.drawn {
+                crate::runtime::PixelHold::Unseen => st.offset as f32,
+                _ => st.drawn.y() as f32,
+            };
+            let raw_x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
+                st.drawn_x
+            } else {
+                st.x.offset as f32
+            };
+            Vec2::new(raw_x, raw_y)
+        } else {
+            base_scroll_offset
+        };
+        let align_x = drawn_scroll_offset.x - base_scroll_offset.x;
+        let align_y = drawn_scroll_offset.y - base_scroll_offset.y;
         let mut entries: Vec<([f32; 4], crate::Live<[f32; 4]>)> = Vec::new();
         for &j in &lists.drawn_rect {
             let in_posed = if j == cap.node_index {
@@ -199,7 +218,15 @@ impl RuntimeCore {
                 continue;
             };
             if !live.source.has_active_subscribers() {
-                entries.push((base_rect, live.clone()));
+                entries.push((
+                    [
+                        base_rect[0] + align_x,
+                        base_rect[1] + align_y,
+                        base_rect[2],
+                        base_rect[3],
+                    ],
+                    live.clone(),
+                ));
             }
         }
         if !entries.is_empty() {

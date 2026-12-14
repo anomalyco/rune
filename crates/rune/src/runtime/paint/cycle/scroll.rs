@@ -649,19 +649,15 @@ impl RuntimeCore {
     }
 
     pub(super) fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>) {
-        let (base_clips_len, base_cold_len, base_sticky_len) = {
-            let cyc = &self.paint.keep.cycles;
-            (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len)
-        };
+        let cyc = &self.paint.keep.cycles;
+        let (base_clips_len, base_cold_len, base_sticky_len) =
+            (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len);
         for step in steps {
             let (node, node_id, end, inst, hits, wheel, overlay, help, drop_r, vp_clip, vp_pclip, flags, s, need_inval, base, base_clip_ids, base_cold_ids) = {
                 let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
                 sl.applied_drawn = [step.next_drawn_x, step.next_drawn_y];
                 sl.applied_snap = step.target_snap;
-                if let Some((_, _, ref mut rect)) = sl.check_inst {
-                    rect[0] += step.step_x;
-                    rect[1] += step.step_y;
-                }
+                if let Some((_, _, ref mut r)) = sl.check_inst { r[0] += step.step_x; r[1] += step.step_y; }
                 let inval = !sl.invalidated_keep;
                 sl.invalidated_keep = true;
                 (sl.node, sl.node_id, sl.end, sl.inst.clone(), sl.hits.clone(), sl.wheel.clone(),
@@ -678,6 +674,10 @@ impl RuntimeCore {
                 if step.moved_hand { st.moved(); }
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }
+            }
+            if step.moved_hand && self.tracks_hand_scroll_hover() {
+                self.note_hand_scroll_frame(node_id, self.clock);
+                let due = self.earliest_retained_scroll_hold_due(self.clock); self.wake_for_scroll_hold(due);
             }
             self.paint.pixel_snap.advance_rigid_raw(node_id, step.next_raw);
             let (has_inner, has_layer, has_round, has_hover) =
@@ -791,9 +791,7 @@ impl RuntimeCore {
                 }
             }
             let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
-            sl.painted_base = base;
-            sl.base_clip_ids = base_clip_ids;
-            sl.base_cold_ids = base_cold_ids;
+            (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids) = (base, base_clip_ids, base_cold_ids);
             if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
         }
     }

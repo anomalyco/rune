@@ -510,6 +510,11 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
         let Some(&cid) = input.path_ids.get(stack_path) else {
             return;
         };
+        if committed_node_in(input.nodes, input.node_index, cid, stack_path)
+            .is_some_and(|ci| input.nodes[ci].instant_changes())
+        {
+            return;
+        }
         let Some(stack) = motion.stacks.get(&cid) else {
             return;
         };

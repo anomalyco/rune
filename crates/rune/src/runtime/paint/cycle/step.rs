@@ -216,6 +216,7 @@ impl RuntimeCore {
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
+            else if self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || (!self.animating && self.loop_wake_due(d, wall))) { "scroll hold wake" }
             else if self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall))) { "caret blink due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { waiting.unwrap_or_default() };
@@ -553,6 +554,7 @@ impl RuntimeCore {
 
     /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
     pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
+        let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
         if let Some(dt) = self.ambient.map(|a| self.paint.keep.cycles.ambient_period.unwrap_or_else(|| f64::from(a))) {
             self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
@@ -564,6 +566,7 @@ impl RuntimeCore {
         if let Some((_, blink_due)) = self.edit.caret_blink.due() {
             self.wake_for_caret_blink(blink_due);
         }
+        self.motion.set_scroll_hold_wake(prev_scroll_hold);
     }
 
     /// Samples each cycle at the clock into its slot.

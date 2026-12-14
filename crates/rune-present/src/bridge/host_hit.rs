@@ -35,6 +35,45 @@ macro_rules! dispatch_exec {
 mod feedback;
 mod teardown;
 
+/// Compact 128-bit + length fingerprint of the saved non-retained base stream and splice slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BaseStreamFingerprint {
+    hash_a: u64,
+    hash_b: u64,
+    inst_len: usize,
+    marks_len: Option<usize>,
+    overlay_len: usize,
+    surface_len: usize,
+    shader_len: usize,
+    mask_len: usize,
+    contents_len: usize,
+}
+
+#[inline]
+fn mix_u64(hash_a: &mut u64, hash_b: &mut u64, v: u64) {
+    *hash_a ^= v;
+    *hash_a = hash_a.wrapping_mul(0x1000_0000_01b3);
+    *hash_b = hash_b
+        .rotate_left(13)
+        .wrapping_add(v.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ (*hash_a >> 17);
+}
+
+#[inline]
+fn mix_bytes(hash_a: &mut u64, hash_b: &mut u64, bytes: &[u8]) {
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        mix_u64(hash_a, hash_b, w);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        mix_u64(hash_a, hash_b, u64::from_le_bytes(tail));
+    }
+}
+
 impl PresentBridge {
     /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
     pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
@@ -73,6 +112,53 @@ impl PresentBridge {
         }
     }
 
+    pub(super) fn compute_base_fingerprint(&self) -> BaseStreamFingerprint {
+        let (mut ha, mut hb) = (0xcbf2_9ce4_8422_2325_u64, 0x517c_c1b7_2722_0a95_u64);
+        mix_bytes(&mut ha, &mut hb, bytemuck::cast_slice::<Instance, u8>(&self.base_instances));
+        mix_u64(&mut ha, &mut hb, 0x1111_1111_1111_1111);
+        if let Some(marks) = self.base_marks.as_deref() {
+            for &m in marks {
+                mix_u64(&mut ha, &mut hb, u64::from(m));
+            }
+        }
+        mix_u64(&mut ha, &mut hb, 0x2222_2222_2222_2222);
+        for r in &self.base_overlay_hits {
+            let lo = u64::from(r[0].to_bits()) | (u64::from(r[1].to_bits()) << 32);
+            let hi = u64::from(r[2].to_bits()) | (u64::from(r[3].to_bits()) << 32);
+            mix_u64(&mut ha, &mut hb, lo);
+            mix_u64(&mut ha, &mut hb, hi);
+        }
+        mix_u64(&mut ha, &mut hb, 0x3333_3333_3333_3333);
+        for &v in &self.base_surface_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x4444_4444_4444_4444);
+        for &v in &self.base_shader_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x5555_5555_5555_5555);
+        for &v in &self.base_mask_offsets {
+            mix_u64(&mut ha, &mut hb, u64::from(v));
+        }
+        mix_u64(&mut ha, &mut hb, 0x6666_6666_6666_6666);
+        for c in &self.contents {
+            mix_u64(&mut ha, &mut hb, c.layer_id.0);
+            mix_u64(&mut ha, &mut hb, c.z_slot as u64);
+            mix_u64(&mut ha, &mut hb, c.content_hash);
+        }
+        BaseStreamFingerprint {
+            hash_a: ha,
+            hash_b: hb,
+            inst_len: self.base_instances.len(),
+            marks_len: self.base_marks.as_ref().map(Vec::len),
+            overlay_len: self.base_overlay_hits.len(),
+            surface_len: self.base_surface_offsets.len(),
+            shader_len: self.base_shader_offsets.len(),
+            mask_len: self.base_mask_offsets.len(),
+            contents_len: self.contents.len(),
+        }
+    }
+
     /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
     /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]
@@ -87,6 +173,11 @@ impl PresentBridge {
         shader_offsets: impl Iterator<Item = u32>,
         mask_offsets: impl Iterator<Item = u32>,
     ) {
+        let prev_fp = if self.has_base_stream {
+            Some(self.compute_base_fingerprint())
+        } else {
+            self.prev_base_fingerprint.take()
+        };
         core::mem::swap(&mut self.base_instances, instances);
         core::mem::swap(&mut self.base_overlay_hits, overlay_hits);
         self.has_base_stream = true;
@@ -103,9 +194,13 @@ impl PresentBridge {
         self.base_mask_offsets.clear();
         self.base_mask_offsets.extend(mask_offsets);
 
+        let cur_fp = self.compute_base_fingerprint();
+        let base_unchanged = !self.last_commit_had_ops && prev_fp == Some(cur_fp);
         self.composite_and_splice(frame, instances, marks, overlay_hits, track_marks);
-        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
-        self.note_rearm_commit_advanced();
+        if !base_unchanged {
+            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
+            self.note_rearm_commit_advanced();
+        }
         self.update_gauge();
     }
 

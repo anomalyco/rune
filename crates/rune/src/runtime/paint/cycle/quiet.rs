@@ -110,6 +110,10 @@ impl RuntimeCore {
             || self.time_scale <= 0.0
             || self.paint.has_busy_retained_layers()
             || self
+                .motion
+                .scroll_hold_wake()
+                .is_some_and(|(due, _)| self.clock >= due)
+            || self
                 .edit
                 .caret_blink
                 .due()

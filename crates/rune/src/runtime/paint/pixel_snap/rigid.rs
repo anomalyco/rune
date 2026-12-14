@@ -59,7 +59,7 @@ enum RigidPhase {
 enum FastSnapInput {
     Disabled,
     Driver { enter: bool, stay: bool, is_momentum: bool },
-    Direct { enter_px_s: f64, exit_px_s: f64, time_scale: f32 },
+    Direct { enter_px_s: f64, exit_px_s: f64, time_scale: f32, can_sample: bool },
 }
 
 /// Per-axis smoothed direct trackpad/wheel pan velocity state stored inline on [`RigidTrack`].
@@ -530,15 +530,19 @@ impl Glides {
     pub(in crate::runtime) fn rest_rigid(&mut self, id: NodeId, raw: [f32; 2]) {
         let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
         let frame = self.frame;
+        let mut snapped_y = false;
         self.rigid_tracks
             .entry(id)
             .and_modify(|tr| {
+                snapped_y = tr.snapped_y_frame == Some(frame)
+                    || tr.snapped[1]
+                    || (raw[1] - tr.last_raw[1]).abs() > RIGID_EPS;
                 tr.last_raw = raw;
                 tr.corr = rest_corr;
                 tr.phase = [RigidPhase::Rest; 2];
                 tr.seen = frame;
                 tr.snapped = [false; 2];
-                tr.snapped_y_frame = None;
+                tr.snapped_y_frame = snapped_y.then_some(frame);
                 tr.fast_snap = [FastSnap::Off; 2];
                 tr.fast_snap_prev = [FastSnap::Off; 2];
                 tr.fast_snap_prev_moving = [false; 2];
@@ -547,6 +551,9 @@ impl Glides {
                 tr.last_raw_prev = raw;
             })
             .or_insert_with(|| RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame));
+        if snapped_y {
+            self.snapped_y_this_frame = true;
+        }
     }
 
     /// Keeps `id`'s recorded raw rigid position synced across `loop_step` fast-path scroll ticks
@@ -654,14 +661,14 @@ impl Glides {
         id: NodeId,
         raw: [f32; 2],
         driver_axes: [Option<(bool, bool, bool)>; 2],
-        direct_axes: [Option<(f64, f64, f32)>; 2],
+        direct_axes: [Option<(f64, f64, f32, bool)>; 2],
     ) -> [bool; 2] {
         let (frame, t) = (self.frame, self.t);
         let inputs: [FastSnapInput; 2] = core::array::from_fn(|a| {
             if let Some((enter, stay, is_momentum)) = driver_axes[a] {
                 FastSnapInput::Driver { enter, stay, is_momentum }
-            } else if let Some((enter_px_s, exit_px_s, time_scale)) = direct_axes[a] {
-                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale }
+            } else if let Some((enter_px_s, exit_px_s, time_scale, can_sample)) = direct_axes[a] {
+                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale, can_sample }
             } else {
                 FastSnapInput::Disabled
             }
@@ -692,7 +699,7 @@ impl Glides {
                 FastSnapInput::Driver { enter, stay, is_momentum } => {
                     next[a] = prev[a].step(prev_moving[a], enter, stay, is_momentum);
                 }
-                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale } => {
+                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale, can_sample } => {
                     if !time_scale.is_finite() || time_scale <= 0.0 {
                         next[a] = prev[a].step(prev_moving[a], false, false, false);
                         continue;
@@ -700,7 +707,7 @@ impl Glides {
                     let delta = (raw[a] - prev_raw[a]).abs();
                     let elapsed_anim = if prev_direct.last_t[a].is_finite() { t - prev_direct.last_t[a] } else { f64::INFINITY };
                     let elapsed_real = elapsed_anim / f64::from(time_scale);
-                    let (enter, stay) = if delta > RIGID_EPS {
+                    let (enter, stay) = if can_sample && delta > RIGID_EPS {
                         if elapsed_real > 1e-6 && elapsed_real <= DIRECT_PAN_IDLE_TIMEOUT {
                             let inst_px_s = (f64::from(delta) / elapsed_real) as f32;
                             let vel = if prev_direct.samples[a] == 0 { inst_px_s } else { prev_direct.vel_px[a] * 0.5 + inst_px_s * 0.5 };

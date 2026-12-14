@@ -461,11 +461,10 @@ impl RuntimeCore {
                         note_spacer(&mut tracker, [span_x0, start_y, span_x1, mounted_y]);
                     }
                     if cur.end < rows && v.after_f64 > 0.0 {
-                        let missing_after = (v.after_f64 - f64::from(v.gap_pt())).max(0.0);
-                        let mounted_end_y = ly + d[3]
-                            - v.pad_bottom
-                            - (missing_after - v.tail_omitted).max(0.0) as f32;
-                        let end_y = (ly + d[3] + v.tail_omitted.max(0.0) as f32)
+                        let mounted_end_y = ly
+                            + v.pad_top
+                            + (v.prefix(cur.end.min(rows)) - v.layout_origin).max(0.0) as f32;
+                        let end_y = (ly + (v.extent() - v.layout_origin).max(0.0) as f32)
                             .max(tracker.proven_interval.max_y);
                         note_spacer(&mut tracker, [span_x0, mounted_end_y, span_x1, end_y]);
                     }

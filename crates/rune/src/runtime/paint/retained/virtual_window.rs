@@ -210,11 +210,19 @@ impl RuntimeCore {
             return Err(());
         };
         let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let live_held = if st.pinned() || st.laid().is_some() {
+            st.held
+        } else if let Some(p) = self.scene.presented(viewport_id) {
+            self.bottom_offset(viewport_idx, p.rect.edges()[3])
+                .is_some_and(|b| (eval_y - b).abs() < 0.5)
+        } else {
+            st.held
+        };
         if st.pinned()
             || (sc.stick_bottom
                 && (st.slack.moving()
                     || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
-            || st.held
+            || live_held
             || st.slack.height() != 0.0
             || st.laid().is_some()
             || st.glide().is_some()

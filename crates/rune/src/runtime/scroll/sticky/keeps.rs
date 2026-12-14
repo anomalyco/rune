@@ -52,10 +52,10 @@ pub(in crate::runtime) struct Hold {
     /// `follow_keeps` consumes that step so subsequent stationary compensations still record
     /// `SnapPhase::AnchorShift`.
     pub just_finished_give: bool,
-    /// Set for the single frame where a shutting fold lands (`GrowTrack::moving()` flips
-    /// `true -> false`) before `scroll_pose` and `follow_keeps` consume its final bottom-clamped
-    /// step; cleared immediately after `follow_keeps` consumes that pass.
-    pub just_finished_shut: bool,
+    /// Countdown (2 -> 1 -> 0) set when a shutting fold lands (`GrowTrack::moving()` flips
+    /// `true -> false`), covering the landing frame plus at most 1 post-landing frame for a
+    /// `-1/64 pt` snapped residual before unconditionally dropping to `0`.
+    pub just_finished_shut_frames: u8,
 }
 
 /// One `Tx::scroll_into_view` or `Tx::scroll_center` request that follows its target while the
@@ -113,7 +113,7 @@ impl RuntimeCore {
             path: self.tree.nodes[h].path.to_string(),
             inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
             just_finished_give: false,
-            just_finished_shut: false,
+            just_finished_shut_frames: 0,
         });
         Keep {
             path: self.tree.nodes[i].path.to_string(),
@@ -259,21 +259,22 @@ impl RuntimeCore {
             if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
             let delta = keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s) - k.was;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
-            let hold_clamped = k.hold.as_ref().is_some_and(|h| {
-                if h.just_finished_shut {
-                    delta.abs() <= 1.0 / 32.0
-                        || (delta < 0.0
+            let hold_clamped = delta < 0.0
+                && k.hold.as_ref().is_some_and(|h| {
+                    if h.just_finished_shut_frames >= 2 {
+                        delta.abs() <= 1.0 / 32.0
+                            || self.live_index(&h.path).is_some_and(|hi| {
+                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
+                            })
+                    } else if h.just_finished_shut_frames == 1 {
+                        delta.abs() <= 1.0 / 32.0
+                    } else {
+                        self.fold_header_shut(&h.path)
                             && self.live_index(&h.path).is_some_and(|hi| {
                                 keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
-                            }))
-                } else {
-                    delta < 0.0
-                        && self.fold_header_shut(&h.path)
-                        && self.live_index(&h.path).is_some_and(|hi| {
-                            keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
-                        })
-                }
-            });
+                            })
+                    }
+                });
             if delta.abs() < 1.0 / 64.0 {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
@@ -318,8 +319,8 @@ impl RuntimeCore {
         }
         // Clear one-shot final give_way marker once this pass has consumed it so subsequent
         // stationary anchor shifts while another animation holds the keep stay anchored.
-        // `just_finished_shut` stays set across same-frame `follow_keeps` retries and is cleared
-        // by `clear_finished_shut_holds()` once the compensation loop exits.
+        // `just_finished_shut_frames` stays unchanged across same-frame `follow_keeps` retries and
+        // is decremented once per frame by `clear_finished_shut_holds()` once the loop exits.
         for k in self.scroll.requests.keeps_mut() {
             if let Some(h) = &mut k.hold {
                 h.just_finished_give = false;
@@ -405,13 +406,13 @@ impl RuntimeCore {
         moved
     }
 
-    /// Clears one-shot `Hold::just_finished_shut` markers once the frame's `follow_keeps`
-    /// compensation loop finishes.
+    /// Decrements `Hold::just_finished_shut_frames` once per frame after the `follow_keeps`
+    /// compensation loop finishes, bounding post-landing suppression to at most 1 frame.
     #[inline]
     pub(in crate::runtime) fn clear_finished_shut_holds(&mut self) {
         for k in self.scroll.requests.keeps_mut() {
             if let Some(h) = &mut k.hold {
-                h.just_finished_shut = false;
+                h.just_finished_shut_frames = h.just_finished_shut_frames.saturating_sub(1);
             }
         }
     }

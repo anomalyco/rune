@@ -289,6 +289,7 @@ impl RuntimeCore {
                 // wheel, and fling frame produces an exact integer `(dx, dy)` for `ScrollBlit`
                 // and stable `inh_base` for `PaintKeep`.
                 self.paint.pixel_snap.rest_rigid(id, raw);
+                scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
                 for a in 0..2 {
                     if !pcold.rigid_gliding[a] {
                         next_cold.rigid_corr[a] = 0.0;
@@ -338,20 +339,32 @@ impl RuntimeCore {
                         FAST_WHEEL_SNAP_EXIT_PX_PER_SEC,
                         self.time_scale,
                     ));
-                let touch_y = self
-                    .pointer
-                    .touch_scroll()
-                    .is_some_and(|ts| ts.id() == id && !ts.horizontal());
-                let touch_x = self
-                    .pointer
-                    .touch_scroll()
-                    .is_some_and(|ts| ts.id() == id && ts.horizontal());
+                let touch_scroll = self.pointer.touch_scroll();
+                let touch_x = touch_scroll.is_some_and(|ts| ts.id() == id && ts.horizontal());
+                let touch_blocks_x = touch_scroll.is_some_and(|ts| {
+                    ts.id() == id
+                        && ts.horizontal()
+                        && !matches!(
+                            ts,
+                            crate::runtime::scroll::touch::TouchScroll::Coasting { touch_origin: false, .. }
+                                if (0.0..=st.x.max).contains(&st.x.offset)
+                        )
+                });
+                let touch_blocks_y = touch_scroll.is_some_and(|ts| {
+                    ts.id() == id
+                        && !ts.horizontal()
+                        && !matches!(
+                            ts,
+                            crate::runtime::scroll::touch::TouchScroll::Coasting { touch_origin: false, .. }
+                                if (0.0..=st.max).contains(&st.offset)
+                        )
+                });
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-                let x_can_fast = n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0];
+                let x_can_fast = n.scroll_axes.x() && !touch_blocks_x && !pcold.rigid_gliding[0];
                 let y_can_fast = n.scroll.is_some()
                     && !hold_corr_y
-                    && !touch_y
+                    && !touch_blocks_y
                     && st.slack.height() == 0.0
                     && !pcold.rigid_gliding[1];
                 let fast_x_driver = x_can_fast
@@ -363,13 +376,12 @@ impl RuntimeCore {
                 let fast_x_direct = (x_can_fast
                     && matches!(st.x.motion, XMotion::Rest)
                     && fast_x_driver.is_none())
-                    .then_some(direct_thresholds)
+                    .then_some(direct_thresholds.map(|(e, x, ts)| (e, x, ts, true)))
                     .flatten();
                 let fast_y_direct = (y_can_fast
-                    && !reflow_only_y
                     && matches!(st.mode, scroll_mode::ScrollMode::Rest(_))
                     && fast_y_driver.is_none())
-                    .then_some(direct_thresholds)
+                    .then_some(direct_thresholds.map(|(e, x, ts)| (e, x, ts, !reflow_only_y)))
                     .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
                 let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(

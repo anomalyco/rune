@@ -46,13 +46,13 @@ fn list_is_rebased<S: 'static>(rt: &Runtime<S>, list_key: &str) -> bool {
         .is_some_and(|(_, v)| v.is_rebased())
 }
 
-fn list_window_start<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
+fn list_window_range<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
     let suffix = format!("/{list_key}");
     rt.commit
         .virtuals
         .iter()
         .find(|(path, _)| path.as_str() == list_key || path.ends_with(&suffix))
-        .map_or(0, |(_, v)| v.range.start)
+        .map_or(0..0, |(_, v)| v.range.clone())
 }
 
 #[test]
@@ -558,7 +558,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
         settle(&mut fresh);
         rt.paint.keep.force_copy = true;
 
-        let mut prev_start = list_window_start(&rt, "rows");
+        let mut prev_range = list_window_range(&rt, "rows");
         let mut prev_origin = list_scene_origin(&rt, "rows");
         let mut copied_window_moves = 0usize;
         let mut saw_sec0_stuck = false;
@@ -607,20 +607,25 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
                 saw_sec1_stuck = true;
             }
 
-            let now_start = list_window_start(&rt, "rows");
+            let now_range = list_window_range(&rt, "rows");
             let now_origin = list_scene_origin(&rt, "rows");
             if now_origin != prev_origin {
                 saw_origin_step = true;
-            } else if now_start != prev_start {
+            } else if now_range.start != prev_range.start {
                 copied_window_moves += 1;
+                let new_row_nodes: usize = now_range
+                    .clone()
+                    .filter(|r| !prev_range.contains(r))
+                    .map(|r| if r % 100 == 0 { 2 } else { 4 })
+                    .sum();
+                let surviving_nodes = rt.stats.layout_nodes.saturating_sub(new_row_nodes);
                 assert!(
-                    rt.paint.keep.last_kept * 2 >= rt.stats.layout_nodes,
-                    "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({prev_start} -> {now_start}), got {} of {}",
-                    rt.paint.keep.last_kept,
-                    rt.stats.layout_nodes
+                    rt.paint.keep.last_kept * 2 >= surviving_nodes && rt.paint.keep.last_kept >= 30,
+                    "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({:?} -> {:?}), got {} of {surviving_nodes} surviving ({} total)",
+                    prev_range, now_range, rt.paint.keep.last_kept, rt.stats.layout_nodes
                 );
             }
-            prev_start = now_start;
+            prev_range = now_range;
             prev_origin = now_origin;
         }
         assert!(saw_sec0_stuck, "scale={scale}: expected section 0 header to stick");

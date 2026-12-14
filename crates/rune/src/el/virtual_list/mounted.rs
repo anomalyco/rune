@@ -211,14 +211,15 @@ impl VirtualList {
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
                 let burst = uncovered || low_buffer;
                 let cap = if burst || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
-                if cap >= overscan_vp {
+                let picked = if cap >= overscan_vp {
                     scroll_fill = false;
                     (full_start, full_end)
                 } else {
                     scroll_fill = burst;
                     let budget_px = vp * f64::from(cap);
                     self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
-                }
+                };
+                self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)

@@ -62,7 +62,7 @@ impl RuntimeCore {
         for keep in self.scroll.requests.keeps() {
             if let Some(hold) = &keep.hold
                 && (hold.just_finished_give
-                    || hold.just_finished_shut
+                    || hold.just_finished_shut_frames > 0
                     || self.fold_header_giving(&hold.path)
                     || self.fold_header_shut(&hold.path))
             {

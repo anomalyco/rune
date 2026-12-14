@@ -10,12 +10,15 @@ fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCo
     }
     let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
     if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
-        parent_cold
-    } else {
-        let next_idx = inh_cold.len() as u32 + 1;
-        inh_cold.push(val);
-        next_idx
+        return parent_cold;
     }
+    let start = inh_cold.len().saturating_sub(8);
+    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == val) {
+        return (start + off) as u32 + 1;
+    }
+    let next_idx = inh_cold.len() as u32 + 1;
+    inh_cold.push(val);
+    next_idx
 }
 
 #[inline(always)]

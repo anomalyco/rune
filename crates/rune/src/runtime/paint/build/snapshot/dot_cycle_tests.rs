@@ -239,6 +239,7 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
             .expect("gone tree node")
             .id;
         rt.core_mut().scene.unmount(gone_id);
+        let _ = rt.core_mut().scene.frame();
         assert!(rt.core().scene.presented(gone_id).is_none());
 
         let f_remap = rt.frame_snapshot(0.05);
@@ -396,13 +397,16 @@ fn dot_cycle_reduced_motion_held_vs_essential() {
 fn dot_cycle_rtl_opacity_filters_continuous_corners_and_native_recovery() {
     // 1. RTL mirroring: dot at x=2, size=4 inside view=16 mirrors to x = 16 - 2 - 4 = 10.
     fn rtl_view(_: &(), _: &mut Cx<()>) -> El {
-        el().size(16.0, 16.0).dir(Direction::Rtl).dot_cycle(DotCycle {
-            view: 16.0,
-            color: Color::WHITE,
-            fps: 30.0,
-            dots: SINGLE_ANIM_DOT,
-            essential: false,
-        })
+        col()
+            .size(80.0, 80.0)
+            .items_start()
+            .child(el().size(16.0, 16.0).dir(Direction::Rtl).dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: 30.0,
+                dots: SINGLE_ANIM_DOT,
+                essential: false,
+            }))
     }
     let mut rt_rtl = Runtime::new((), rtl_view, (80.0, 80.0), Env::new(true, 1.0));
     let rtl_snap = rt_rtl.frame_snapshot(0.0).snapshot;

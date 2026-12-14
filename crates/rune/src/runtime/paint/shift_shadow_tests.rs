@@ -572,6 +572,8 @@ fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu
         let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, scale)));
         for r in &mut rts {
             r.set_system_reduced_motion(false);
+            r.set_font_smoothing(crate::FontSmoothing::Windfoil);
+            r.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
             r.set_wheel_glide(true);
             r.set_wheel_curve(WheelCurve::FastStart);
             r.frame(0.0);

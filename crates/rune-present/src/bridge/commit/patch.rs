@@ -248,6 +248,7 @@ impl PresentBridge {
         live_ids.clear();
         self.capture_pool.scratch_live_ids = live_ids;
 
+        self.last_commit_had_ops = ops_added;
         if !ops_added {
             return self.sample_or_latest(now_s);
         }

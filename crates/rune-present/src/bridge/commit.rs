@@ -272,6 +272,7 @@ impl PresentBridge {
         dpi_scale: f32,
         now_s: f64,
     ) -> Option<Arc<PresentedFrame>> {
+        self.last_commit_had_ops = true;
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(eligible.len());
         let mut old_committed = core::mem::take(&mut self.committed);
@@ -351,6 +352,7 @@ impl PresentBridge {
     }
 
     fn rebuild_snapshot_from_live(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        self.last_commit_had_ops = true;
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(self.contents.len());
         for content in &self.contents {

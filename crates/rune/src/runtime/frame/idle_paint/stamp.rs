@@ -214,7 +214,7 @@ impl RuntimeCore {
                 hold.path.hash(&mut h);
                 h.write_u32(hold.inset.to_bits());
                 hold.just_finished_give.hash(&mut h);
-                hold.just_finished_shut.hash(&mut h);
+                hold.just_finished_shut_frames.hash(&mut h);
             } else {
                 h.write_u8(0);
             }

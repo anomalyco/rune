@@ -802,7 +802,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
                             path: p4,
                             inset: 0.0,
                             just_finished_give: false,
-                            just_finished_shut: false,
+                            just_finished_shut_frames: 0,
                         }),
                         fallbacks: Vec::new(),
                         explicit: false,

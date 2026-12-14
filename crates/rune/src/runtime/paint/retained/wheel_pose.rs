@@ -627,7 +627,7 @@ impl RuntimeCore {
         self.wake_for_scroll_hold(earliest_hold_due);
     }
 
-    pub(super) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
+    pub(in crate::runtime::paint) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
