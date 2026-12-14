@@ -12,11 +12,20 @@ fn is_zero_dim(raw: CompactLength) -> bool {
     matches!(raw.tag(), CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG) && raw.value() <= 0.0
 }
 
-/// True when `el`'s static or live-bound size along `vertical` is collapsed to `<= 0.0`.
+/// True when a Taffy min-size is a definite strictly positive length (`> 0`).
+#[inline]
+fn is_positive_length(raw: CompactLength) -> bool {
+    raw.tag() == CompactLength::LENGTH_TAG && raw.value() > 0.0
+}
+
+/// True when `el`'s static or live-bound size along `vertical` is collapsed to `<= 0.0`,
+/// following CSS/Taffy precedence: `min` overrides `max`, `max` clamps base/live size, and a
+/// zero `WidthFrac`/`HeightFrac` post-layout paint scale collapses the presented box.
 fn axis_collapsed(el: &El, vertical: bool) -> bool {
-    let (dim, max_dim, live_prop, frac_prop) = if vertical {
+    let (dim, min_dim, max_dim, live_prop, frac_prop) = if vertical {
         (
             el.style.size().height.into_raw(),
+            el.style.min_size().height.into_raw(),
             el.style.max_size().height.into_raw(),
             crate::live::Property::Height,
             crate::live::Property::HeightFrac,
@@ -24,6 +33,7 @@ fn axis_collapsed(el: &El, vertical: bool) -> bool {
     } else {
         (
             el.style.size().width.into_raw(),
+            el.style.min_size().width.into_raw(),
             el.style.max_size().width.into_raw(),
             crate::live::Property::Width,
             crate::live::Property::WidthFrac,
@@ -35,13 +45,19 @@ fn axis_collapsed(el: &El, vertical: bool) -> bool {
             return true;
         }
         if b.property == live_prop {
-            live_dim = b.peek_f32();
+            live_dim = b.peek_f32().and_then(crate::runtime::commit::live_size::sanitize_live_size);
         }
+    }
+    if is_positive_length(min_dim) {
+        return false;
+    }
+    if is_zero_dim(max_dim) {
+        return true;
     }
     if let Some(v) = live_dim {
         return v <= 0.0;
     }
-    is_zero_dim(dim) || is_zero_dim(max_dim)
+    is_zero_dim(dim)
 }
 
 /// True when `el` is hidden as a subtree (matching mounted `is_text_hidden` for ancestors):
