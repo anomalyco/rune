@@ -1317,12 +1317,34 @@ new_files.sort()
 new_set = set(new_files)
 next_manifest.write_text("".join(f"{rel}\n" for rel in new_files), encoding="utf-8", newline="\n")
 
+prev_entries = set()
 to_prune = []
 if prev_manifest.is_file():
     for raw in prev_manifest.read_text(encoding="utf-8").splitlines():
         rel = raw.rstrip("\r")
-        if is_allowed_manifest_path(rel) and rel not in new_set:
-            to_prune.append(rel)
+        if is_allowed_manifest_path(rel):
+            prev_entries.add(rel)
+            if rel not in new_set:
+                to_prune.append(rel)
+
+if "loader.js" in new_set and "loader.js" not in prev_entries:
+    existing_loader = out_dir / "loader.js"
+    if existing_loader.exists() or existing_loader.is_symlink():
+        is_rune_loader = False
+        if existing_loader.is_file() and not existing_loader.is_symlink():
+            try:
+                existing_text = existing_loader.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                existing_text = ""
+            is_rune_loader = (
+                "export async function bootRune(" in existing_text
+                or "Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`" in existing_text
+            )
+        if not is_rune_loader:
+            sys.exit(
+                f"refusing to overwrite existing custom {existing_loader}: "
+                "not tracked in .rune-web-build-manifest and missing Rune web-loader marker"
+            )
 
 for rel in new_files:
     src = next_dir / rel

@@ -1219,18 +1219,43 @@ fi
         const manifest1 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
         assert.deepEqual(manifest1, ['app.js', 'app_bg.wasm']);
 
-        // Build 2 (--dual-gpu with snippets and .d.ts): records dual-GPU outputs in manifest.
+        // --dual-gpu into a directory containing an untracked custom user loader.js must fail closed
+        // and leave the custom loader.js and existing $out completely untouched.
         writeFileSync(emitExtraFlag, '1');
-        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], { cwd: ws.dir, env: ws.env });
-        assert.ok(existsSync(join(ws.out, 'app-webgl.js')));
-        assert.ok(existsSync(join(ws.out, 'app-webgl.d.ts')));
-        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm')));
-        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm.d.ts')));
-        assert.ok(existsSync(join(ws.out, 'loader.js')));
-        assert.ok(existsSync(join(ws.out, 'snippets')));
-        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            }),
+            /refusing to overwrite existing custom .*loader\.js/,
+        );
+        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), '// user-owned loader\n');
+        assert.equal(existsSync(join(ws.out, 'app-webgl.js')), false);
+        assert.equal(existsSync(join(ws.out, 'snippets')), false);
 
-        const manifest2 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        // Separate clean --out directory for --dual-gpu -> single-GPU transition pruning
+        // (seeded with a legacy pre-manifest Rune loader.js to confirm seamless upgrade too).
+        const dualOut = join(ws.dir, 'dual-out');
+        mkdirSync(join(dualOut, 'math'), { recursive: true });
+        writeFileSync(join(dualOut, 'loader.js'), '// legacy Rune loader\nexport async function bootRune(options = {}) {}\n');
+        writeFileSync(join(dualOut, 'math', 'custom.txt'), 'user-owned math\n');
+        writeFileSync(join(dualOut, 'index.html'), customHtml);
+        writeFileSync(join(dualOut, 'favicon.ico'), 'ico-bytes');
+        writeFileSync(join(dualOut, '_headers'), '/*\n  Cache-Control: public\n');
+
+        // Build 2 (--dual-gpu with snippets and .d.ts): upgrades Rune loader.js and records all dual-GPU files in manifest.
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', dualOut], { cwd: ws.dir, env: ws.env });
+        assert.ok(existsSync(join(dualOut, 'app-webgl.js')));
+        assert.ok(existsSync(join(dualOut, 'app-webgl.d.ts')));
+        assert.ok(existsSync(join(dualOut, 'app-webgl_bg.wasm')));
+        assert.ok(existsSync(join(dualOut, 'app-webgl_bg.wasm.d.ts')));
+        assert.ok(existsSync(join(dualOut, 'loader.js')));
+        assert.ok(readFileSync(join(dualOut, 'loader.js'), 'utf8').includes('const BUILD_VERSIONS = {'));
+        assert.ok(existsSync(join(dualOut, 'snippets')));
+        assert.equal(readFileSync(join(dualOut, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
+
+        const manifest2 = readFileSync(join(dualOut, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
         assert.ok(
             manifest2.some((line) => /^snippets\/rune-[0-9a-f]{16}\/inline0\.js$/.test(line)),
             `manifest must track exact snippet file paths, got: ${manifest2.join(', ')}`,
@@ -1239,13 +1264,13 @@ fi
 
         // Defense in depth: even if non-allowlisted or traversal entries appeared in the manifest, never prune them.
         writeFileSync(
-            join(ws.out, '.rune-web-build-manifest'),
-            `${readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8')}index.html\nfavicon.ico\n../outside\n/abs.js\nmath/../favicon.ico\n`,
+            join(dualOut, '.rune-web-build-manifest'),
+            `${readFileSync(join(dualOut, '.rune-web-build-manifest'), 'utf8')}index.html\nfavicon.ico\n../outside\n/abs.js\nmath/../favicon.ico\n`,
         );
 
         // Build 3 (single-GPU without snippets or .d.ts): prunes manifest-tracked Rune files and now-empty snippet dirs only.
         rmSync(emitExtraFlag);
-        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        execFileSync('bash', [SCRIPT, 'demo', '--out', dualOut], { cwd: ws.dir, env: ws.env });
 
         for (const pruned of [
             'app.d.ts',
@@ -1257,16 +1282,16 @@ fi
             'loader.js',
             'snippets',
         ]) {
-            assert.equal(existsSync(join(ws.out, pruned)), false, `expected stale managed artifact ${pruned} to be pruned`);
+            assert.equal(existsSync(join(dualOut, pruned)), false, `expected stale managed artifact ${pruned} to be pruned`);
         }
 
         // Current build outputs, untracked user math/, and custom user files remain untouched.
-        assert.ok(existsSync(join(ws.out, 'app.js')));
-        assert.ok(existsSync(join(ws.out, 'app_bg.wasm')));
-        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
-        assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
-        assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
-        assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
+        assert.ok(existsSync(join(dualOut, 'app.js')));
+        assert.ok(existsSync(join(dualOut, 'app_bg.wasm')));
+        assert.equal(readFileSync(join(dualOut, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
+        assert.equal(readFileSync(join(dualOut, 'index.html'), 'utf8'), customHtml);
+        assert.equal(readFileSync(join(dualOut, 'favicon.ico'), 'utf8'), 'ico-bytes');
+        assert.equal(readFileSync(join(dualOut, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
