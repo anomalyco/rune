@@ -4,6 +4,7 @@
 //! document coordinates and the mirror carries the page's scroll, selection and anchors.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::Value;
 
 use super::*;
@@ -300,6 +301,7 @@ impl A11yItem {
             live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     fn to_json(&self) -> Value {
         Value::Object(patch::item_json_fields(self, self.parent))
     }
@@ -436,6 +438,7 @@ fn finite_range(n: &Node) -> Option<[f64; 3]> {
 
 pub(crate) fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl RuntimeCore {
     /// Collect semantic DOM items for the current laid-out scene.
     pub fn a11y_json(&self) -> String {

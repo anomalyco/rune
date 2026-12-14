@@ -294,7 +294,7 @@ pub(crate) struct Requests {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 impl Requests {
     pub(super) fn has_pending(&self) -> bool {
         self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()

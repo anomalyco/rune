@@ -118,7 +118,7 @@ impl Args {
         }
     }
 
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn apply_accessibility_preferences_with(&self, fallback: &Args, rt: &mut RuntimeCore) {
         self.prefer.merge(fallback.prefer).apply_to(rt);
         if let Some(scale) = self.text_scale.or(fallback.text_scale) {
@@ -126,15 +126,15 @@ impl Args {
         }
     }
 
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
 
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
 
     /// Whether `--inspect-socket` runs against an offscreen GPU headless host rather than a live
     /// OS window.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn headless_inspect_socket(&self) -> bool {
         self.inspect_socket.is_some() && self.headless()
     }

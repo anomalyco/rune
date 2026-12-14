@@ -26,7 +26,7 @@ pub(super) fn native_methods() -> [JNINativeMethod; 1] {
     )]
 }
 
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 mod active {
     use std::cell::RefCell;
 
@@ -159,29 +159,29 @@ mod active {
 }
 
 pub(super) fn set_explicit_endpoint(endpoint: Option<String>) {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     active::set_explicit_endpoint(endpoint);
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = endpoint;
     }
 }
 
 pub(super) fn maybe_bind_host(host: &mut Host) {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     active::maybe_bind_host(host);
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = host;
     }
 }
 
 pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     {
         active::pump_host(env, host)
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = env;
         _ = host.stack.receive_frame_captures();
@@ -190,18 +190,18 @@ pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
 }
 
 pub(super) fn shutdown_host(host: &mut Host) {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     active::shutdown_host(host);
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = host;
     }
 }
 
 pub(super) fn destroy_host(host: &mut Host) {
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     active::destroy_host(host);
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         _ = host;
     }
@@ -213,9 +213,9 @@ unsafe extern "system" fn native_configure_inspect_socket(
     endpoint: jstring,
 ) {
     jni_guard((), || {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         active::configure_from_jni(env, this, endpoint);
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             _ = (env, this, endpoint);
         }

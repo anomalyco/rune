@@ -190,7 +190,7 @@ pub(crate) fn dispatch_inspect_one_event(
 
 /// `event {idx}: {what}: {e}` for an `--inspect-socket` event that failed, outlined so each
 /// closure-generic dispatcher copy doesn't carry its own formatting code.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 #[cold]
 #[inline(never)]
 pub(crate) fn inspect_event_err(idx: usize, what: &str, e: &dyn std::fmt::Display) -> String {
@@ -198,7 +198,7 @@ pub(crate) fn inspect_event_err(idx: usize, what: &str, e: &dyn std::fmt::Displa
 }
 
 /// Outcome of dispatching an `--inspect-socket` `input` batch across one or more windows.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct InspectInputOutcome {
     pub(crate) dispatched: usize,
@@ -209,7 +209,7 @@ pub(crate) struct InspectInputOutcome {
 
 /// Multi-window view used by [`dispatch_inspect_window_batch`] so live native hosts and unit tests
 /// share cross-window `Kind::SelectWindow`, `AppDrag`, and [`SyntheticDragOut`] dispatch.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) trait InspectWindowSet {
     fn find_window(&self, key: &str) -> Option<usize>;
     fn window_key(&self, idx: usize) -> &str;
@@ -230,7 +230,7 @@ pub(crate) fn cancel_batch_app_drag(prior: Option<crate::app_drag::AppDragId>) {
 /// Dispatches an `--inspect-socket` `input` event sequence across live windows, supporting
 /// mid-gesture `Kind::SelectWindow` switches while preserving cross-window `AppDrag` and
 /// [`SyntheticDragOut`] state.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
     windows: &mut W,
     initial_idx: usize,

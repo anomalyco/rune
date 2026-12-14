@@ -11,7 +11,7 @@ compile_error!(
 );
 
 mod app;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
 mod devtools;
 mod flight;
@@ -56,24 +56,24 @@ pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod motion_gate;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[doc(hidden)]
 pub use devtools::motion_gate;
 pub mod native_view;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod playground;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::playground;
 pub mod popup;
 pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub mod rewind;
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::rewind;
 pub mod runtime;
 pub mod share;
@@ -367,9 +367,9 @@ pub use platform::web;
 /// only this process's threads.
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub use playground::{Play, Playground, Stage, Step, Story};
-#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub(crate) use devtools::playground::Playground;
 pub use popup::{
     CommitOrigin, DismissPhase, FrameRetryState, PopupAction, PopupActionSender, PopupAnchorEdge,

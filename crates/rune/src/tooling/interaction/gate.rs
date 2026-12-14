@@ -26,14 +26,14 @@ thread_local! {
 }
 
 /// Keeps a scoped headless `try_run*` from latching the process-wide timing gate `STATE`.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessGateGuard {
     #[cfg(not(target_arch = "wasm32"))]
     prev: bool,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl HeadlessGateGuard {
     pub(crate) fn enter() -> Self {
         #[cfg(not(target_arch = "wasm32"))]

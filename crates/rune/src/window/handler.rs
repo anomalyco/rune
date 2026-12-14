@@ -321,7 +321,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevState(_) => return,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 WakeEvent::InspectSocket => {
                     if let Some(inspect) = this.inspect.as_mut() {
                         inspect.drain_requests(&mut this.hosts, event_loop, crate::time::now());

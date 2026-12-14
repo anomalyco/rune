@@ -314,7 +314,7 @@ static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
 
 /// Scopes headless runtime and headless audio flags to the current thread, restoring both on drop
 /// (including during unwind) without latching the process-wide atomics.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessRuntimeGuard {
     prev_runtime: Option<bool>,
@@ -323,7 +323,7 @@ pub(crate) struct HeadlessRuntimeGuard {
     prev_audio: Option<bool>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 impl HeadlessRuntimeGuard {
     pub(crate) fn enter() -> Self {
         let prev_runtime = SCOPED_HEADLESS_RUNTIME.with(|slot| slot.replace(Some(true)));

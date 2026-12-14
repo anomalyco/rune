@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 mod path_guard;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod worker;
 
@@ -25,10 +25,10 @@ pub(crate) use path_guard::{
 #[cfg(all(test, unix, not(target_arch = "wasm32")))]
 pub(crate) use path_guard::check_output_target_with_roots_for_test;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(unused_imports))]
+#[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(unused_imports))]
 pub(crate) use path_guard::{check_output_target_for, write_guarded_file};
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_imports))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(unused_imports))]
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 pub(crate) use worker::LiveRecorder;
 

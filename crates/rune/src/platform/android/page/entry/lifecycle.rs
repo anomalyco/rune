@@ -734,7 +734,7 @@ impl<S: 'static> TypedPage<S> {
         }
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.notify_ready_after_draw();
         }
@@ -756,7 +756,7 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     pub(in super::super) fn inspect_with_driver_inner(
         &mut self,
         env: StackEnv,
