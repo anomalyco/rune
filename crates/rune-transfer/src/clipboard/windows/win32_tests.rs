@@ -29,9 +29,9 @@ fn is_restorable_hglobal_format(fmt: u32, has_unicode_text: bool, has_dibv5: boo
     }
 }
 
-fn snapshot_clipboard() -> Vec<(u32, Zeroizing<Vec<u8>>)> {
+fn snapshot_clipboard() -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>, String> {
     let Some(_guard) = OpenClipboard::acquire() else {
-        return Vec::new();
+        return Err("OpenClipboard failed while snapshotting clipboard".into());
     };
     let mut formats = Vec::new();
     let mut fmt = 0u32;
@@ -48,7 +48,7 @@ fn snapshot_clipboard() -> Vec<(u32, Zeroizing<Vec<u8>>)> {
     let has_unicode_text = formats.contains(&CF_UNICODETEXT);
     let has_dibv5 = formats.contains(&CF_DIBV5);
     let mut saved = Vec::new();
-    for fmt in formats {
+    for &fmt in &formats {
         if !is_restorable_hglobal_format(fmt, has_unicode_text, has_dibv5) {
             continue;
         }
@@ -57,43 +57,55 @@ fn snapshot_clipboard() -> Vec<(u32, Zeroizing<Vec<u8>>)> {
         } else {
             MAX_FORMAT_BYTES
         };
-        if let Some(bytes) = read_format_bytes(fmt, max_bytes) {
-            saved.push((fmt, Zeroizing::new(bytes)));
-        }
+        let Some(bytes) = read_format_bytes(fmt, max_bytes) else {
+            return Err(format!(
+                "failed to snapshot restorable clipboard format {fmt:#x} before test mutation"
+            ));
+        };
+        saved.push((fmt, Zeroizing::new(bytes)));
     }
-    saved
+    if !formats.is_empty() && saved.is_empty() {
+        return Err("clipboard contains only non-restorable formats".into());
+    }
+    Ok(saved)
 }
 
 struct ClipboardRestore {
     _lock: MutexGuard<'static, ()>,
-    previous_formats: Vec<(u32, Zeroizing<Vec<u8>>)>,
+    captured: Option<Vec<(u32, Zeroizing<Vec<u8>>)>>,
 }
 
 impl ClipboardRestore {
     fn lock() -> Self {
         let lock = rune_core::sync::lock_unpoisoned(&WIN32_CLIPBOARD_LOCK);
-        let previous_formats = snapshot_clipboard();
-        Self {
+        let mut guard = Self {
             _lock: lock,
-            previous_formats,
-        }
+            captured: None,
+        };
+        let snapshot = snapshot_clipboard()
+            .expect("failed to snapshot existing Win32 clipboard before test mutation");
+        guard.captured = Some(snapshot);
+        guard
     }
 }
 
 impl Drop for ClipboardRestore {
     fn drop(&mut self) {
-        if self.previous_formats.is_empty() {
+        let Some(previous_formats) = &self.captured else {
+            return;
+        };
+        if previous_formats.is_empty() {
             clear().ok();
             return;
         }
         let mut handles = Handles::new();
-        for (fmt, bytes) in &self.previous_formats {
+        for (fmt, bytes) in previous_formats {
             if handles.push(*fmt, bytes.as_slice()).is_err() {
                 clear().ok();
                 return;
             }
         }
-        commit_handles(handles, false, "restore clipboard failed").ok();
+        commit_handles(handles, true, "restore clipboard failed").ok();
     }
 }
 
@@ -245,7 +257,8 @@ fn contended_acquire_destroys_temp_hwnd_and_parked_writer_never_deadlocks_overwr
         assert_eq!(IsWindow(holder_hwnd), 0);
     }
 
-    const BOUND: Duration = Duration::from_secs(2);
+    const OVERWRITE_BOUND: Duration = Duration::from_secs(2);
+    const WORKER_SAFETY_NET: Duration = Duration::from_secs(10);
     let sync = Arc::new((Mutex::new(ParkedWorkerState::default()), Condvar::new()));
     let worker_sync = Arc::clone(&sync);
 
@@ -258,17 +271,18 @@ fn contended_acquire_destroys_temp_hwnd_and_parked_writer_never_deadlocks_overwr
         cv.notify_all();
         // Stay parked without a Win32 message loop while another thread overwrites and clears.
         let (st, _) = cv
-            .wait_timeout_while(st, BOUND, |s| !s.release)
+            .wait_timeout_while(st, WORKER_SAFETY_NET, |s| !s.release)
             .unwrap_or_else(|e| e.into_inner());
+        let released_explicitly = st.release;
         drop(st);
-        write_res
+        (write_res, released_explicitly)
     });
 
     let written = {
         let (lock, cv) = &*sync;
         let st = rune_core::sync::lock_unpoisoned(lock);
         let (st, _) = cv
-            .wait_timeout_while(st, BOUND, |s| !s.written && !s.exited)
+            .wait_timeout_while(st, OVERWRITE_BOUND, |s| !s.written && !s.exited)
             .unwrap_or_else(|e| e.into_inner());
         st.written
     };
@@ -296,7 +310,7 @@ fn contended_acquire_destroys_temp_hwnd_and_parked_writer_never_deadlocks_overwr
         .ok();
     });
 
-    let outcome = rx.recv_timeout(BOUND);
+    let outcome = rx.recv_timeout(OVERWRITE_BOUND);
     {
         let (lock, cv) = &*sync;
         rune_core::sync::lock_unpoisoned(lock).release = true;
@@ -309,10 +323,14 @@ fn contended_acquire_destroys_temp_hwnd_and_parked_writer_never_deadlocks_overwr
              (possible WM_DESTROYCLIPBOARD deadlock)",
         );
     overwriter.join().expect("overwriter thread should exit cleanly");
-    let worker_write_res = parked_worker
+    let (worker_write_res, released_explicitly) = parked_worker
         .join()
         .expect("parked worker thread should exit cleanly");
 
+    assert!(
+        released_explicitly,
+        "parked writer timed out before explicit release — possible deadlock"
+    );
     assert_eq!(worker_write_res, Ok(()));
     assert_eq!(seen_worker.as_deref().map(String::as_str), Some("from-parked-worker"));
     assert_eq!(overwrite_res, Ok(()));
