@@ -470,6 +470,7 @@ fn recover_wakes_reentrant_guard_drop_does_not_deadlock() {
 
 #[test]
 fn recover_wake_fires_once_on_async_destroy_and_sees_gpu_handle_lost() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Gpu::test_adapter_available() {
         return;
     }
@@ -509,6 +510,7 @@ fn recover_wake_fires_once_on_async_destroy_and_sees_gpu_handle_lost() {
 
 #[test]
 fn recover_wake_survives_restore_device_callbacks() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Gpu::test_adapter_available() {
         return;
     }
@@ -612,6 +614,7 @@ fn recover_wake_shared_gpu_with_sibling_terminal_latch_and_independent_unregiste
 
 #[test]
 fn recover_wake_fires_once_across_mark_lost_notify_removed_and_destroy() {
+    let _diag_lock = super::DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Gpu::test_adapter_available() {
         return;
     }
