@@ -185,6 +185,7 @@ impl GridRow {
     /// Vector strokes and fills over the text, in the row's points (box drawing, curly and
     /// double underlines, strikethrough).
     pub fn shape(mut self, shape: Shape) -> GridRow {
+        crate::runtime::hooks::register_vector();
         self.over = (!shape.is_empty()).then_some(shape);
         self
     }

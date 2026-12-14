@@ -141,6 +141,7 @@ impl El {
     /// the element to the upright dimensions (swapped for quarter turns) to avoid bars or cropping.
     #[cfg(feature = "media")]
     pub fn native_surface(mut self, surface: &crate::NativeSurface, fit: crate::SurfaceFit) -> Self {
+        crate::runtime::hooks::register_video();
         self.vis.cold_mut().surface = Some((surface.clone(), fit));
         self
     }

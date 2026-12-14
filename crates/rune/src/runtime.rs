@@ -76,6 +76,7 @@ pub(crate) mod elements;
 pub(crate) mod event_log;
 mod font_families;
 mod frame;
+pub(crate) mod hooks;
 #[cfg(feature = "hot")]
 mod hot_state;
 mod init;
@@ -194,7 +195,6 @@ use paint::{
 };
 use paint::cache_layer::{ActiveCache, AnotherFrame, NodeCache, RasterPass, RasterPhase, ScaleSettle};
 use paint::helpers::*;
-use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollKeyAnchor, ScrollRequest};

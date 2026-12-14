@@ -263,7 +263,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
     #[cfg(feature = "web-video")]
-    crate::video::enable_playback();
+    crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -301,7 +301,7 @@ fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
 fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
     #[cfg(feature = "web-video")]
-    crate::video::enable_playback();
+    crate::runtime::hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();

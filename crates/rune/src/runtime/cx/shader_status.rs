@@ -106,6 +106,7 @@ impl CxCore {
     /// any enclosing `memo` / `region` scope.
     #[inline]
     pub(crate) fn shader_status(&self, spec: &crate::ShaderSpec) -> crate::ShaderStatus {
+        crate::runtime::hooks::register_shader();
         let hash = spec.content_hash();
         let status = self.shader_statuses.get(hash);
         note_shader_read(&mut self.shader_status_reads.borrow_mut(), hash);
@@ -168,6 +169,7 @@ impl RuntimeCore {
     /// ([`ShaderStatus::Pending`](crate::ShaderStatus::Pending) when unseen or compiling).
     #[inline]
     pub(crate) fn shader_status(&self, spec: &crate::ShaderSpec) -> crate::ShaderStatus {
+        crate::runtime::hooks::register_shader();
         self.host.shader_statuses.get(spec.content_hash())
     }
 
@@ -181,6 +183,7 @@ impl RuntimeCore {
     /// notifying the live waker when the status changed for a shader queried by the last committed
     /// view (or a reused `memo` / `region`).
     pub fn set_shader_status(&mut self, spec: &crate::ShaderSpec, status: crate::ShaderStatus) {
+        crate::runtime::hooks::register_shader();
         let hash = spec.content_hash();
         let changed = self.sync_shader_statuses_from(|_, report| report(hash, status));
         if changed {

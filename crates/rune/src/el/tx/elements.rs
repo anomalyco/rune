@@ -186,6 +186,7 @@ impl Tx {
     }
 
     fn prewarm_shader_inner(&mut self, spec: crate::ShaderSpec) {
+        crate::runtime::hooks::register_shader();
         self.cold_mut().prewarm_shaders.push(spec);
     }
 
@@ -193,6 +194,7 @@ impl Tx {
     /// compilation on this window's or overlay's GPU renderer, like [`Self::prewarm_shader`].
     /// Ignored on `wasm32`.
     pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
+        crate::runtime::hooks::register_shader();
         self.cold_mut().prewarm_shaders.extend(specs);
     }
 

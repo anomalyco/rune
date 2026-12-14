@@ -35,7 +35,7 @@ impl RuntimeCore {
             if !self.paint.fast.had_any_surface && self.surfaces.is_empty() {
                 return false;
             }
-            self.surfaces.iter().any(|s| s.surface.video().is_some())
+            crate::runtime::hooks::has_pull_video(&self.surfaces)
         }
         #[cfg(not(feature = "media"))]
         {

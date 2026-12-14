@@ -2,9 +2,12 @@
 
 pub(in crate::runtime) mod clip;
 pub(in crate::runtime::paint) mod icon;
+pub(in crate::runtime) mod shader;
 mod shape;
 pub(in crate::runtime) mod shape_patch;
 mod text;
+#[cfg(feature = "media")]
+pub(in crate::runtime) mod video;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
 pub(in crate::runtime::paint) use text::TextLeaf;

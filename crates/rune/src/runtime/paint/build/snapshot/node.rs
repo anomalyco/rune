@@ -188,25 +188,15 @@ impl RuntimeCore {
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
             #[cfg(feature = "media")]
-            if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
-                let drawn_px = primitives::drawn_pixel_size(w, h);
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
-                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
-                    let wait = pulled
-                        .due
-                        .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
-                    match wait {
-                        Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
-                            let wake = self.clock + wait;
-                            self.paint.keep.cycles.other_deadline();
-                            self.motion.arm_loop_wake(wake, now + wait * self.time_scale as f64);
-                        }
-                        _ => self.paint.videos_active |= pulled.active,
-                    }
-                    *video_signature =
-                        crate::video::fold(*video_signature, pulled.generation, surface.key());
-                }
-                self.paint.snapshot_warn("native_surface", key_arc.as_deref());
+            if self.tree.nodes[i].vis.has_surface() {
+                crate::runtime::hooks::snapshot_surface_leaf(
+                    self,
+                    i,
+                    (w, h, now),
+                    key_arc.as_deref(),
+                    video_clock,
+                    video_signature,
+                );
             }
             #[cfg(not(feature = "media"))]
             let _ = (now, video_clock, video_signature);
