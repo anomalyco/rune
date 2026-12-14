@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index af3df80..f2db9c6 100644
+index af3df80..bcdcead 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -11,6 +11,13 @@ index af3df80..f2db9c6 100644
  version = "0.35.2"
  authors = ["The AccessKit contributors"]
  build = false
+@@ -66,6 +66,5 @@ features = [
+     "Win32_System_Ole",
+     "Win32_System_Variant",
+     "Win32_UI_Accessibility",
+-    "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_UI_WindowsAndMessaging",
+ ]
 diff --git a/src/adapter.rs b/src/adapter.rs
 index 38044d3..ac11c2f 100644
 --- a/src/adapter.rs

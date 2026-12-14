@@ -600,6 +600,7 @@ fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
     assert_eq!(&*ready_log.borrow(), &["main".to_owned(), "child".to_owned()]);
 }
 
+#[cfg(feature = "keys-overlay")]
 #[test]
 fn feed_keycap_overlay_routes_keys_chords_physical_presses_and_clicks() {
     use crate::input::keycaps::{Corner, Overlay};
