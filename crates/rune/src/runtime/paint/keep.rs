@@ -290,6 +290,62 @@ impl PaintKeep {
         self.vp.map(f32::to_bits) != self.prev_vp.map(f32::to_bits)
     }
 
+    /// Bitmask of viewport edges whose effective intersection with `(clip, paint_clip)` changed
+    /// between `prev_vp` and `vp`. Edges where both clips already lie inside both viewports clear
+    /// their bit so fixed-clip subtrees reuse across distant viewport resizes; fails closed when
+    /// either viewport or clip is empty or non-finite.
+    #[inline]
+    pub(super) fn effective_vp_changed_edges(&self, clip: [f32; 4], paint_clip: [f32; 4]) -> u8 {
+        let (prev_vp, cur_vp) = (self.prev_vp, self.vp);
+        let raw = reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
+        if raw == 0
+            || !(prev_vp[2] > prev_vp[0]
+                && prev_vp[3] > prev_vp[1]
+                && cur_vp[2] > cur_vp[0]
+                && cur_vp[3] > cur_vp[1]
+                && clip[2] > clip[0]
+                && clip[3] > clip[1]
+                && paint_clip[2] > paint_clip[0]
+                && paint_clip[3] > paint_clip[1])
+        {
+            return raw;
+        }
+        let mut eff = 0u8;
+        if (raw & (1 << 0)) != 0
+            && !(clip[0] >= prev_vp[0]
+                && clip[0] >= cur_vp[0]
+                && paint_clip[0] >= prev_vp[0]
+                && paint_clip[0] >= cur_vp[0])
+        {
+            eff |= 1 << 0;
+        }
+        if (raw & (1 << 1)) != 0
+            && !(clip[1] >= prev_vp[1]
+                && clip[1] >= cur_vp[1]
+                && paint_clip[1] >= prev_vp[1]
+                && paint_clip[1] >= cur_vp[1])
+        {
+            eff |= 1 << 1;
+        }
+        if (raw & (1 << 2)) != 0
+            && !(clip[2] <= prev_vp[2]
+                && clip[2] <= cur_vp[2]
+                && paint_clip[2] <= prev_vp[2]
+                && paint_clip[2] <= cur_vp[2])
+        {
+            eff |= 1 << 2;
+        }
+        if (raw & (1 << 3)) != 0
+            && !(clip[3] <= prev_vp[3]
+                && clip[3] <= cur_vp[3]
+                && paint_clip[3] <= prev_vp[3]
+                && paint_clip[3] <= cur_vp[3])
+        {
+            eff |= 1 << 3;
+        }
+        eff
+    }
+
     /// Returns `true` when `node_idx`'s subtree is not recorded as shift-safe (`SHIFT_VIS` cleared
     /// or `PaintKeep` recording inactive), so retained fallback must fail closed instead of
     /// translating previously emitted instances.

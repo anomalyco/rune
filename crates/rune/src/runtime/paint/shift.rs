@@ -719,7 +719,15 @@ pub(super) fn vp_change_unshifted_ok(
     let k = &rt.paint.keep;
     let (r, sr) = (k.prev[o], k.prev_shift[o]);
     let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
-    let vp_edges = super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
+    let prev_h = k.inh[o];
+    let vp_edges = if pcold.snap_layer == 0 && prev_h.turn == 0 && !prev_h.in_cache() {
+        k.effective_vp_changed_edges(pinh_clip, vis_clip)
+    } else {
+        super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp)
+    };
+    if vp_edges == 0 {
+        return true;
+    }
     if (sr.flags & ANY_SEEN) == 0 {
         return offscreen_still_hidden(rt, i, r, sr, vis_clip, cur_vp, vp_edges, false, 0.0, 0.0);
     }

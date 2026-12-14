@@ -14,6 +14,8 @@ mod present;
 mod promote;
 mod query;
 
+use std::collections::VecDeque;
+
 use super::*;
 
 /// High bit tagging a lazy resting slot index inside [`Scene::index`] and [`RestingNode::parent`].
@@ -170,6 +172,15 @@ pub(super) struct RestingStore {
     /// O(1) generation-stamped active-slot marks for cascading active parents during mixed BFS.
     pub(super) cascaded_active_marks: Vec<u32>,
     pub(super) cascaded_active_gen: u32,
+    /// Reusable BFS queue for `present_pending_resting` and `present_mixed_*`.
+    pub(super) bfs_queue: VecDeque<present::RestingBfsItem>,
+    /// Reusable maximal pending-root buffer for `collect_maximal_pending_roots`.
+    pub(super) pending_roots: Vec<u32>,
+    /// Reusable `(depth, active_parent, resting_child)` seeds for `seed_marked_resting_bfs`.
+    pub(super) active_seeds: Vec<(u32, u32, u32)>,
+    /// Reusable `(depth, active_slot, had_pending)` queue for promoted resting children during
+    /// mixed active/resting BFS presentation.
+    pub(super) promoted_active: VecDeque<(u32, usize, bool)>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -188,6 +199,10 @@ impl RestingStore {
             pending_frames: FxMap::default(),
             cascaded_active_marks: Vec::new(),
             cascaded_active_gen: 0,
+            bfs_queue: VecDeque::new(),
+            pending_roots: Vec::new(),
+            active_seeds: Vec::new(),
+            promoted_active: VecDeque::new(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -269,6 +284,26 @@ impl RestingStore {
         }
     }
 
+    /// Releases transient BFS and cascade scratch buffers back to zero capacity on compact/rest.
+    pub(super) fn trim_scratch(&mut self) {
+        if self.cascaded_active_marks.capacity() > 0 {
+            self.cascaded_active_marks = Vec::new();
+            self.cascaded_active_gen = 0;
+        }
+        if self.bfs_queue.capacity() > 0 {
+            self.bfs_queue = VecDeque::new();
+        }
+        if self.pending_roots.capacity() > 0 {
+            self.pending_roots = Vec::new();
+        }
+        if self.active_seeds.capacity() > 0 {
+            self.active_seeds = Vec::new();
+        }
+        if self.promoted_active.capacity() > 0 {
+            self.promoted_active = VecDeque::new();
+        }
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
         self.nodes
             .capacity()
@@ -288,6 +323,22 @@ impl RestingStore {
                 self.cascaded_active_marks
                     .capacity()
                     .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                self.bfs_queue
+                    .capacity()
+                    .saturating_mul(size_of::<present::RestingBfsItem>()),
+            )
+            .saturating_add(self.pending_roots.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.active_seeds
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, u32, u32)>()),
+            )
+            .saturating_add(
+                self.promoted_active
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, usize, bool)>()),
             )
     }
 }
@@ -738,52 +789,6 @@ impl Scene {
         }
     }
 
-    /// Emits every previously-presented resting node in parent-before-child order into
-    /// `self.out` (`changed`) and `self.paint_changed` when `pixel_scale` changes, matching eager
-    /// `Scene::mark_all_dirty()` without promoting resting nodes to active storage.
-    pub(super) fn emit_resting_on_scale_change(&mut self) {
-        if self.resting.live_len() == 0 {
-            return;
-        }
-        // BFS traversal matching `Scene::rebuild_order` so parents always precede children and
-        // sibling order matches an eagerly materialized tree.
-        let mut queue = Vec::with_capacity(self.resting.live_len());
-        let mut r = self.resting.root_head;
-        while r != NONE {
-            queue.push(r);
-            r = self.resting.nodes[r as usize].next_sibling;
-        }
-        if !self.resting.active_children.is_empty() {
-            for &slot in &self.order {
-                if let Some(&(first, _)) = self.resting.active_children.get(&slot) {
-                    let mut ch = first;
-                    while ch != NONE {
-                        queue.push(ch);
-                        ch = self.resting.nodes[ch as usize].next_sibling;
-                    }
-                }
-            }
-        }
-        let mut k = 0usize;
-        while k < queue.len() {
-            let rs = queue[k];
-            k += 1;
-            let rn = self.resting.nodes[rs as usize];
-            let mut ch = rn.first_child;
-            while ch != NONE {
-                queue.push(ch);
-                ch = self.resting.nodes[ch as usize].next_sibling;
-            }
-            if !self.resting.is_presented(&rn) {
-                continue;
-            }
-            self.resting.nodes[rs as usize].set_ancestor_presented(rn.parent != NONE);
-            if let Some(p) = self.presented_resting(rs as usize) {
-                self.paint_changed.push(p.node);
-                self.out.push(p);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
