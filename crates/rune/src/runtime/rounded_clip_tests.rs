@@ -219,8 +219,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
             uv: [0.0; 4], clip: [8.0, 8.0, 56.0, 40.0],
             fade: pack_fade([1.0, 2.0, 3.0, 4.0], [8.0, 8.0, 56.0, 40.0], [8.0, 8.0, 56.0, 40.0]) };
         match kind {
-            1 => { instance.params[2] = 0.0; instance.radii[3] = 0.0; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
-            2 => { instance.params[0] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
+            2 => { instance.params[0] = 0.0; instance.params[2] = 0.0; instance.radii = [0.0; 4]; instance.uv = [0.0, 0.0, 64.0, 48.0]; }
             3 => { instance.uv = [4.0, 6.0, 0.0, 0.0]; instance.params[0] = 12.0; }
             4 => instance.uv = [0.8, 0.2, 0.3, 1.0],
             5 => { instance.radii = [4.0, 24.0, 60.0, 24.0]; instance.params[0] = 24.0; instance.params[2] = 1.0; }
