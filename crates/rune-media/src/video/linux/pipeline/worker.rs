@@ -5,6 +5,7 @@ use super::super::super::{Kind, Meta, Shared};
 use super::super::abi::{GstApi, GstState, GstStateChange};
 use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
+use super::super::lifecycle::{PrerollPullOutcome, pull_preroll_with_downgrade};
 use super::super::state::{
     FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
     check_first_frame_hold, decide_worker_drive, is_start_seek, normalize_duration_ns,
@@ -208,14 +209,60 @@ impl WorkerRun {
                     }
                 }
                 let mut preroll_frame = None;
-                let preroll_sample = if self.kind == Kind::Video {
-                    pipe.appsink.as_ref().and_then(|sink| sink.appsink_try_pull_preroll(0))
-                } else {
-                    None
-                };
-                if let Some(sample) = preroll_sample {
-                    match sample.unpack_frame(&pipe.import_formats, &pipe.dmabuf_lifecycle) {
-                        Ok(SampleUnpack::Frame { frame, caps, pts }) => {
+                if self.kind == Kind::Video {
+                    let reneg_pos_ns = pipe
+                        .playbin
+                        .query_position_ns()
+                        .unwrap_or_else(|| secs_to_gst_ns(self.parked_position));
+                    struct PrerollCtx<'a> {
+                        run: &'a mut WorkerRun,
+                        pipe: &'a mut GstPipeline,
+                        reneg_pos_ns: i64,
+                    }
+                    let outcome = {
+                        let mut pctx = PrerollCtx { run: self, pipe, reneg_pos_ns };
+                        pull_preroll_with_downgrade(
+                        &mut pctx,
+                        |c, downgraded| {
+                            let timeout = if downgraded { POLL_NS } else { 0 };
+                            c.pipe.appsink.as_ref().and_then(|s| s.appsink_try_pull_preroll(timeout))
+                        },
+                        |c, sample| {
+                            match sample.unpack_frame(&c.pipe.import_formats, &c.pipe.dmabuf_lifecycle)? {
+                                SampleUnpack::Frame { frame, caps, pts } => {
+                                    Ok(Some((frame, caps, pts)))
+                                }
+                                SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
+                            }
+                        },
+                        |c| {
+                            c.pipe.downgrade_dmabuf();
+                            c.run.dmabuf_disabled = true;
+                            if !c.run.applied_playing {
+                                let _reseek = c.pipe.playbin.seek(
+                                    f64::from(c.run.applied_rate),
+                                    c.reneg_pos_ns,
+                                    true,
+                                );
+                            }
+                        },
+                        |c, downgraded| {
+                            if !downgraded {
+                                return None;
+                            }
+                            while let Some(bus_ev) = c.pipe.bus.pop() {
+                                match bus_ev {
+                                    BusEvent::Error(err) => return Some(Err(err)),
+                                    BusEvent::Eos => return Some(Ok(())),
+                                    _ => {}
+                                }
+                            }
+                            None
+                        },
+                    )
+                    };
+                    match outcome {
+                        PrerollPullOutcome::Ready((frame, caps, pts)) => {
                             self.video_caps = Some(caps);
                             let p = pts.unwrap_or_else(|| {
                                 pipe.playbin
@@ -224,11 +271,13 @@ impl WorkerRun {
                             });
                             preroll_frame = Some((frame, sanitize_time(p)));
                         }
-                        Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
-                            pipe.downgrade_dmabuf();
-                            self.dmabuf_disabled = true;
+                        PrerollPullOutcome::AwaitingRenegotiation => {
+                            // Do NOT mark ready or clear seeking until the renegotiated
+                            // system-memory replacement frame arrives.
+                            return;
                         }
-                        Err(err) => {
+                        PrerollPullOutcome::Empty => {}
+                        PrerollPullOutcome::Error(err) => {
                             lock(&ch.state).error = Some(err);
                             self.fatal = true;
                             wake_owner(weak, self.kind);
@@ -692,6 +741,14 @@ pub(super) fn run_worker(
                     Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
                         p.downgrade_dmabuf();
                         run.dmabuf_disabled = true;
+                        if !run.applied_playing && run.seeking {
+                            let pos_ns = p
+                                .playbin
+                                .query_position_ns()
+                                .unwrap_or_else(|| secs_to_gst_ns(run.parked_position));
+                            let _reseek =
+                                p.playbin.seek(f64::from(run.applied_rate), pos_ns, true);
+                        }
                     }
                     Err(err) => {
                         lock(&ch.state).error = Some(err);

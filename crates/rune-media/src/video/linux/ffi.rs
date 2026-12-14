@@ -21,7 +21,8 @@ use super::caps::{
     classify_dmabuf_fallback, default_plane_layouts, parse_colorimetry, parse_drm_format_caps,
     parse_framerate, unpack_video_frame,
 };
-use super::state::{DecodedFrame, DmabufLifecycle, format_gst_error, gst_ns_to_secs};
+use super::lifecycle::DmabufLifecycle;
+use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;

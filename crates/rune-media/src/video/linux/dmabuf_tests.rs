@@ -12,10 +12,11 @@ use super::gpu::{
     RANK_PREFERRED_SECONDARY, RenderGpuInfo, prefers_custom_decoder_order, score_decoder_factory,
     sort_decoder_factory_indices,
 };
-use super::state::{
-    DecodedFrame, DmabufLifecycle, LinuxMediaHost, QUARANTINE_DOWNGRADE_CAP, ReadCompletionKind,
-    ResolvedSource, classify_read_result, run_linux_turn,
+use super::lifecycle::{
+    DmabufLifecycle, PrerollPullOutcome, ReadCompletionKind, classify_read_result,
+    pull_preroll_with_downgrade,
 };
+use super::state::{DecodedFrame, LinuxMediaHost, ResolvedSource, run_linux_turn};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 use std::time::Duration;
 
@@ -556,30 +557,32 @@ fn dmabuf_lifecycle_quarantines_incomplete_gpu_reads_and_downgrades_on_import_er
     assert_eq!(lc.quarantined_len(), 0);
     assert!(!lc.is_downgrade_requested());
 
-    // 2. Timed-out / abandoned GPU reads quarantine the sample instead of returning it to a live
-    //    decoder pool, and trigger dmabuf downgrade once QUARANTINE_DOWNGRADE_CAP is reached.
-    for i in 0..QUARANTINE_DOWNGRADE_CAP {
+    // 2. The VERY FIRST timed-out / abandoned GPU read immediately requests downgrade to
+    //    system-memory caps AND quarantines EVERY incomplete sample without ever dropping or
+    //    evicting any while the pipeline is still live.
+    const INCOMPLETE_SAMPLES: usize = 20;
+    for i in 0..INCOMPLETE_SAMPLES {
         lc.handle_read_result(
             DropCounter(Arc::clone(&drops)),
             &Err("wait for the dmabuf copy: timed out".into()),
         );
+        assert!(lc.is_downgrade_requested(), "first incomplete read must request downgrade");
         assert_eq!(drops.load(Ordering::SeqCst), 1, "quarantined sample {i} must stay alive");
         assert_eq!(lc.quarantined_len(), i + 1);
-        assert_eq!(lc.is_downgrade_requested(), i + 1 >= QUARANTINE_DOWNGRADE_CAP);
     }
 
     // 3. Stopping the pipeline (`GST_STATE_NULL`) releases all quarantined samples cleanly, and any
     //    late timeout callback arriving afterward releases immediately.
     lc.mark_pipeline_stopped();
     assert_eq!(lc.quarantined_len(), 0);
-    assert_eq!(drops.load(Ordering::SeqCst), 1 + QUARANTINE_DOWNGRADE_CAP);
+    assert_eq!(drops.load(Ordering::SeqCst), 1 + INCOMPLETE_SAMPLES);
 
     lc.handle_read_result(
         DropCounter(Arc::clone(&drops)),
         &Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()),
     );
     assert_eq!(lc.quarantined_len(), 0);
-    assert_eq!(drops.load(Ordering::SeqCst), 2 + QUARANTINE_DOWNGRADE_CAP);
+    assert_eq!(drops.load(Ordering::SeqCst), 2 + INCOMPLETE_SAMPLES);
 
     // 4. Deferred Vulkan import failure before GPU submit triggers immediate downgrade and drops
     //    the sample immediately.
@@ -595,13 +598,84 @@ fn dmabuf_lifecycle_quarantines_incomplete_gpu_reads_and_downgrades_on_import_er
 }
 
 #[test]
-fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fallback_and_stability() {
-    let apply = |names: &[&str], gpu: Option<&RenderGpuInfo>| -> Option<Vec<&str>> {
-        let opts: Vec<Option<&str>> = names.iter().copied().map(Some).collect();
-        sort_decoder_factory_indices(&opts, gpu)
-            .map(|order| order.into_iter().map(|i| names[i]).collect())
-    };
+fn preroll_retries_after_dmabuf_downgrade_and_yields_replacement_frame_before_ready() {
+    use std::collections::VecDeque;
 
+    struct FakePreroll {
+        queue: VecDeque<Option<&'static str>>,
+        downgrades: usize,
+        saw_downgraded_pull: bool,
+    }
+
+    // 1. First preroll sample triggers dmabuf downgrade, retry pulls the replacement CPU frame
+    //    and yields Ready(replacement) instead of marking ready with no frame.
+    let mut state = FakePreroll {
+        queue: VecDeque::from([Some("tiled-dmabuf"), Some("cpu-replacement")]),
+        downgrades: 0,
+        saw_downgraded_pull: false,
+    };
+    let res = pull_preroll_with_downgrade(
+        &mut state,
+        |s, downgraded| {
+            if downgraded {
+                s.saw_downgraded_pull = true;
+            }
+            s.queue.pop_front().flatten()
+        },
+        |_s, sample| {
+            if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) }
+        },
+        |s| s.downgrades += 1,
+        |_s, _downgraded| None,
+    );
+    assert_eq!(res, PrerollPullOutcome::Ready("cpu-replacement"));
+    assert_eq!(state.downgrades, 1);
+    assert!(state.saw_downgraded_pull);
+
+    // 2. If renegotiation hasn't produced the replacement frame yet, returns AwaitingRenegotiation
+    //    so the worker keeps ready == false / seeking == true instead of landing on a blank frame.
+    let mut pending = FakePreroll {
+        queue: VecDeque::from([Some("tiled-dmabuf"), None]),
+        downgrades: 0,
+        saw_downgraded_pull: false,
+    };
+    let res2 = pull_preroll_with_downgrade(
+        &mut pending,
+        |s, _| s.queue.pop_front().flatten(),
+        |_s, sample| {
+            if sample == "tiled-dmabuf" { Ok(None) } else { Ok(Some(sample)) }
+        },
+        |s| s.downgrades += 1,
+        |_s, _downgraded| None,
+    );
+    assert_eq!(res2, PrerollPullOutcome::AwaitingRenegotiation);
+    assert_eq!(pending.downgrades, 1);
+
+    // 3. Fatal bus error during renegotiation retry aborts cleanly.
+    let mut failing = FakePreroll {
+        queue: VecDeque::from([Some("tiled-dmabuf"), Some("never-read")]),
+        downgrades: 0,
+        saw_downgraded_pull: false,
+    };
+    let res3 = pull_preroll_with_downgrade(
+        &mut failing,
+        |s, _| s.queue.pop_front().flatten(),
+        |_s, _| Ok::<Option<&'static str>, String>(None),
+        |s| s.downgrades += 1,
+        |_s, downgraded| downgraded.then(|| Err("pipeline renegotiation failed".into())),
+    );
+    assert_eq!(res3, PrerollPullOutcome::Error("pipeline renegotiation failed".into()));
+    assert_eq!(failing.downgrades, 1);
+}
+
+fn apply_decoder_sort<'a>(names: &[&'a str], gpu: Option<&RenderGpuInfo>) -> Option<Vec<&'a str>> {
+    let opts: Vec<Option<&str>> = names.iter().copied().map(Some).collect();
+    sort_decoder_factory_indices(&opts, gpu)
+        .map(|order| order.into_iter().map(|i| names[i]).collect())
+}
+
+#[test]
+fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fallback_and_stability() {
     // 1. Hybrid NVIDIA dGPU (renderD129): matching nv*dec > matching varenderD129* > software >
     //    mismatched Intel iGPU va*dec, preserving relative order among equal-score factories.
     let nvidia = RenderGpuInfo {
@@ -610,7 +684,7 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
     };
     assert!(prefers_custom_decoder_order(Some(&nvidia)));
     assert_eq!(
-        apply(
+        apply_decoder_sort(
             &[
                 "vah264dec",
                 "avdec_h264",
@@ -632,10 +706,10 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
     );
 
     // Already optimally ordered list returns None (zero-allocation no-op in autoplug-sort).
-    assert_eq!(apply(&["nvh264dec", "avdec_h264", "vah264dec"], Some(&nvidia)), None);
+    assert_eq!(apply_decoder_sort(&["nvh264dec", "avdec_h264", "vah264dec"], Some(&nvidia)), None);
 
     // Non-video / audio-only candidate list returns None (untouched).
-    assert_eq!(apply(&["opusdec", "avdec_opus"], Some(&nvidia)), None);
+    assert_eq!(apply_decoder_sort(&["opusdec", "avdec_opus"], Some(&nvidia)), None);
 
     // 2. Hybrid Intel iGPU (renderD128): va*dec > vaapi* > software > nvh264dec / varenderD129*.
     let intel = RenderGpuInfo {
@@ -643,7 +717,10 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
         render_node: Some("/dev/dri/renderD128".into()),
     };
     assert_eq!(
-        apply(&["nvh264dec", "varenderD129h264dec", "avdec_h264", "vaapih264dec", "vah264dec"], Some(&intel)),
+        apply_decoder_sort(
+            &["nvh264dec", "varenderD129h264dec", "avdec_h264", "vaapih264dec", "vah264dec"],
+            Some(&intel),
+        ),
         Some(vec!["vah264dec", "vaapih264dec", "avdec_h264", "nvh264dec", "varenderD129h264dec"])
     );
 
@@ -653,7 +730,10 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
         render_node: Some("/dev/dri/renderD129".into()),
     };
     assert_eq!(
-        apply(&["vaav1dec", "nvav1dec", "dav1ddec", "varenderD129av1dec"], Some(&amd)),
+        apply_decoder_sort(
+            &["vaav1dec", "nvav1dec", "dav1ddec", "varenderD129av1dec"],
+            Some(&amd),
+        ),
         Some(vec!["varenderD129av1dec", "dav1ddec", "vaav1dec", "nvav1dec"])
     );
 
@@ -661,6 +741,6 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
     let sw = RenderGpuInfo { vendor_id: 0x10005, render_node: None };
     assert!(!prefers_custom_decoder_order(None));
     assert!(!prefers_custom_decoder_order(Some(&sw)));
-    assert_eq!(apply(&["vah264dec", "nvh264dec", "avdec_h264"], None), None);
-    assert_eq!(apply(&["vah264dec", "nvh264dec", "avdec_h264"], Some(&sw)), None);
+    assert_eq!(apply_decoder_sort(&["vah264dec", "nvh264dec", "avdec_h264"], None), None);
+    assert_eq!(apply_decoder_sort(&["vah264dec", "nvh264dec", "avdec_h264"], Some(&sw)), None);
 }

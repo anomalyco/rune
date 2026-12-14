@@ -38,6 +38,7 @@ mod dmabuf_tests;
 #[cfg(target_os = "linux")]
 mod ffi;
 mod gpu;
+mod lifecycle;
 #[cfg(target_os = "linux")]
 mod pipeline;
 mod state;
