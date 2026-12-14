@@ -718,15 +718,16 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
     assert_eq!(ts.paragraphs.tracked_active_bytes(), 0);
     assert_eq!(ts.paragraphs.detached_bytes(), 0);
 
-    // Partially shared two-revision detached reinsertion (matching pool_tests two-revision sharing):
-    // evicting rev 1 while rev 2 stays active detaches container + unique edited line (2 entries);
-    // reinserting rev 1 across a fallback arrival must restore BOTH back from detached -> active.
+    // Partially shared two-revision detached reinsertion via a new `with_span_proof` outer shell:
+    // evicting rev 1 (overlapping paint-only spans) while rev 2 stays active detaches container +
+    // unique line (2 entries); promoting rev 1 with disjoint spans creates a new outer shell
+    // sharing `Rc<Vec<Paragraph>>` and must reclaim both detached entries without double-counting.
     let rev1_doc: String = (0..12)
         .map(|i| format!("Shared revision line {i:02}: clean wrapping prose"))
         .collect::<Vec<_>>()
         .join("\n");
     let rev2_doc = rev1_doc.replacen("line 00", "line XX", 1);
-    let rev1_tl = ts.layout_text(&editor_input(&rev1_doc, &[], style), true, 1.0, max_w, Alignment::Start, None);
+    let rev1_tl = ts.layout_text(&editor_input(&rev1_doc, &overlap_spans, style), true, 1.0, max_w, Alignment::Start, None);
     let rev1_shape = rev1_tl.content_key().expect("rev1 shape");
     let rev2_tl = ts.layout_text(&editor_input(&rev2_doc, &[], style), true, 1.0, max_w, Alignment::Start, Some(&rev1_tl));
     let active_both = ts.paragraphs.tracked_active_bytes();
@@ -736,18 +737,25 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
     assert_eq!(ts.paragraphs.detached_count(), 2, "evicting shared rev1 must detach container + unique line");
     assert!(ts.paragraphs.detached_bytes() > 0);
     ts.invalidate_for_system_fallback();
-    let rev1_reinserted = ts.layout_text_owned(
+    let rev1_shell = ts.layout_text(
         &editor_input(&rev1_doc, &[], style),
         true,
         1.0,
         max_w,
         Alignment::Start,
-        Some(rev1_tl),
+        Some(&rev1_tl),
     );
-    assert_eq!(ts.paragraphs.detached_count(), 0, "reinserting partially shared rev1 must clear detached entries");
+    assert!(
+        Rc::ptr_eq(&as_paragraphs(&rev1_shell).paragraphs, &as_paragraphs(&rev1_tl).paragraphs)
+            && !Rc::ptr_eq(as_paragraphs(&rev1_shell), as_paragraphs(&rev1_tl)),
+        "shared detached proof promotion must wrap same Rc<Vec<Paragraph>> in a new outer shell"
+    );
+    assert!(!as_paragraphs(&rev1_tl).disjoint_spans && as_paragraphs(&rev1_shell).disjoint_spans);
+    assert_eq!(ts.paragraphs.detached_count(), 0, "new shell must reclaim detached inner Rc<Vec<Paragraph>> + unique line");
     assert_eq!(ts.paragraphs.detached_bytes(), 0, "unique shaped line must move back from detached to active");
-    assert_eq!(ts.paragraphs.tracked_active_bytes(), active_both, "deduplicated active gauge bytes must restore exactly");
-    drop(rev1_reinserted);
+    assert_eq!(ts.paragraphs.tracked_active_bytes(), active_both, "deduplicated active gauge bytes must restore with zero double-counting");
+    drop(rev1_shell);
+    drop(rev1_tl);
     drop(rev2_tl);
 
     // Tier 2 partial refresh with superseded `.notdef` layout recycling.
