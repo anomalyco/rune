@@ -94,11 +94,12 @@ impl RuntimeCore {
                 }
             });
             if certified.is_none() {
-                retry_entries.push((layer_id, base_scroll, half_span));
+                let memo_key = self.scroll_chrome_memo_key(vp_idx);
+                retry_entries.push((layer_id, base_scroll, half_span, memo_key));
             }
         }
         if !retry_entries.is_empty() {
-            for &(id, base_scroll, half_span) in &retry_entries {
+            for &(id, base_scroll, half_span, memo_key) in &retry_entries {
                 self.record_close_ineligible_memo(
                     id,
                     base_scroll,
@@ -106,9 +107,10 @@ impl RuntimeCore {
                     LayerTraits::SUPPORTED_2D,
                     FallbackReason::StickyOverlap,
                 );
+                self.record_chrome_memo_key(id, memo_key);
             }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
-                for (id, _, _) in retry_entries {
+                for (id, _, _, _) in retry_entries {
                     if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
                         bridge
                             .fallback_fresh_ids
@@ -374,9 +376,14 @@ impl RuntimeCore {
         ) = self.precheck_scroll_chrome_open(vp_idx, driver)?;
         let hit_start = content.hit_slot.min(self.hit.hits.len());
         let press_idx = if let Some(hsi) = hover_strip_idx
-            && self.hit.hits[hit_start..]
+            && (self.hit.hits[hit_start..]
                 .iter()
                 .any(|&(id, _)| id == self.tree.nodes[hsi].id)
+                || (snap.overlay
+                    && self
+                        .scene
+                        .store()
+                        .is_animating(self.tree.nodes[hsi].id, rune_motion::prop::OPACITY)))
         {
             hsi
         } else {

@@ -19,14 +19,6 @@ use crate::runtime::scroll::touch::TouchScroll;
 /// against B-tree sum reassociation without rejecting the current resting offset.
 const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
 
-/// Packs the scrollport and virtual-list node epochs into `VirtualWindowCertificate::nodes_gen` so
-/// `verify_armed_virtual_window_live` scopes liveness strictly to the scrollport subtree instead of
-/// disarming on unrelated sibling UI commits.
-#[inline]
-fn scrollport_subtree_epoch(vp_epoch: u32, list_epoch: u32) -> u64 {
-    (u64::from(vp_epoch) << 32) | u64::from(list_epoch)
-}
-
 /// Returns `true` when `h` on a non-viewport descendant attaches any layout, visibility,
 /// intersection, caret, visually-subscribed `drawn_rect_into`, or scroll observer other than
 /// `El::on_visible_rows`.
@@ -566,15 +558,12 @@ impl RuntimeCore {
         let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-        let subtree_epoch = scrollport_subtree_epoch(
-            self.tree.nodes[cap.node_index].epoch,
-            self.tree.nodes[list_idx].epoch,
-        );
+        let subtree_digest = self.scrollport_subtree_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
             commit_gen: self.commit.commit_gen(),
-            nodes_gen: subtree_epoch,
+            nodes_gen: subtree_digest,
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
@@ -670,7 +659,7 @@ impl RuntimeCore {
         };
         let vp_node = &self.tree.nodes[vi];
         let list_node = &self.tree.nodes[list_idx];
-        let live_subtree_epoch = scrollport_subtree_epoch(vp_node.epoch, list_node.epoch);
+        let live_digest = self.scrollport_subtree_digest(vi, list_idx);
         let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
         let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
         let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
@@ -681,7 +670,7 @@ impl RuntimeCore {
         });
         if vp_node.id != cert.owner_node
             || list_node.id != cert.list_node
-            || live_subtree_epoch != cert.nodes_gen
+            || live_digest != cert.nodes_gen
             || (target_w - armed.base_bounds.w).abs() > 0.5
             || (target_h - armed.base_bounds.h).abs() > 0.5
             || !drawn_ok
@@ -753,4 +742,5 @@ impl RuntimeCore {
         }
         Ok(())
     }
+
 }

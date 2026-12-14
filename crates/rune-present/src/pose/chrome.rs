@@ -35,6 +35,9 @@ pub struct PoseChromeQuad {
     pub slot: u32,
     /// Authoritative 128-byte device-pixel `Kind::Rect` instance for this frame.
     pub instance: Instance,
+    /// Original unscaled premultiplied RGBA base fill at `opacity == 1.0` (from `blend::flat_base`),
+    /// applied directly via `base_fill * opacity` so opacity updates stay bit-exact with normal paint.
+    pub base_fill: [f32; 4],
 }
 
 impl PartialEq for PoseChromeQuad {
@@ -42,6 +45,7 @@ impl PartialEq for PoseChromeQuad {
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
             && bytemuck::bytes_of(&self.instance) == bytemuck::bytes_of(&other.instance)
+            && bytemuck::bytes_of(&self.base_fill) == bytemuck::bytes_of(&other.base_fill)
     }
 }
 
@@ -51,55 +55,90 @@ impl Default for PoseChromeQuad {
         Self {
             slot: 0,
             instance: Instance::zeroed(),
+            base_fill: [0.0; 4],
         }
     }
 }
 
 impl PoseChromeQuad {
-    /// Returns a copy of this chrome quad with its premultiplied `fill`, `border`, and
-    /// `params[3]` scaled from its template opacity (`instance.params[3]`) to `opacity`.
+    /// Constructs a [`PoseChromeQuad`] carrying its authoritative unscaled `base_fill`.
+    #[inline]
+    pub const fn from_base_fill(slot: u32, instance: Instance, base_fill: [f32; 4]) -> Self {
+        Self {
+            slot,
+            instance,
+            base_fill,
+        }
+    }
+
+    /// Returns a copy of this chrome quad with its premultiplied `fill` and `params[3]` computed
+    /// directly from `self.base_fill` at `opacity` (zero division ULP drift).
     #[inline]
     pub fn with_opacity(mut self, opacity: f32) -> Option<Self> {
-        self.instance = scale_thumb_instance_opacity(self.instance, opacity)?;
+        self.instance = scale_thumb_instance_opacity(self.instance, self.base_fill, opacity)?;
         Some(self)
     }
 
-    /// Scales this chrome quad's premultiplied `fill`, `border`, and `params[3]` in place to
-    /// `opacity`, returning `true` when the instance is valid and updated.
+    /// Updates this chrome quad's premultiplied `fill` and `params[3]` in place from
+    /// `self.base_fill` at `opacity`, returning `true` when valid and updated.
     #[inline]
     pub fn set_opacity(&mut self, opacity: f32) -> bool {
-        let Some(updated) = scale_thumb_instance_opacity(self.instance, opacity) else {
+        let Some(updated) = scale_thumb_instance_opacity(self.instance, self.base_fill, opacity)
+        else {
             return false;
         };
         self.instance = updated;
         true
     }
+
+    /// Sets `self.base_fill` and updates premultiplied `fill` and `params[3]` in place to
+    /// `opacity` using the exact normal-paint multiplication formula (zero division ULP drift).
+    #[inline]
+    pub fn set_opacity_with_base(&mut self, base_fill: [f32; 4], opacity: f32) -> bool {
+        let Some(updated) = scale_thumb_instance_opacity(self.instance, base_fill, opacity) else {
+            return false;
+        };
+        self.base_fill = base_fill;
+        self.instance = updated;
+        true
+    }
 }
 
-/// Scales a plain `Kind::Rect` thumb template instance's premultiplied `fill`, `border`, and
-/// `params[3]` from its arm-time opacity (`template.params[3]`) to `opacity` (`0.0..=1.0`).
+/// Applies `opacity` (`0.0..=1.0`) directly onto a plain `Kind::Rect` thumb instance from its
+/// unscaled premultiplied `base_fill` (matching normal paint + `Instance::scale_opacity` bit-for-bit,
+/// without ever dividing by arm-time opacity).
 #[inline]
-fn scale_thumb_instance_opacity(template: Instance, opacity: f32) -> Option<Instance> {
-    if template.kind() != Some(Kind::Rect) || template.fade != [0; 4] || !opacity.is_finite() {
-        return None;
-    }
-    let base_opacity = template.params[3];
-    if !base_opacity.is_finite() || base_opacity <= 0.001 || base_opacity > 1.0 + 1e-5 {
+fn scale_thumb_instance_opacity(
+    template: Instance,
+    base_fill: [f32; 4],
+    opacity: f32,
+) -> Option<Instance> {
+    if template.kind() != Some(Kind::Rect)
+        || template.fade != [0; 4]
+        || !opacity.is_finite()
+        || !base_fill.iter().all(|v| v.is_finite())
+    {
         return None;
     }
     let target = opacity.clamp(0.0, 1.0);
-    if (target - base_opacity).abs() <= 1e-6 {
-        return Some(template);
-    }
     let mut inst = template;
     if target <= 0.001 {
         inst.fill = [0.0; 4];
         inst.border = [0.0; 4];
         inst.params[3] = 0.0;
+    } else if target == 1.0 {
+        if base_fill[3] <= 0.0 {
+            return None;
+        }
+        inst.fill = base_fill;
+        inst.border = [0.0; 4];
+        inst.params[3] = 1.0;
     } else {
-        let inv_base = 1.0 / base_opacity;
-        inst.fill = inst.fill.map(|v| (v * inv_base) * target);
-        inst.border = inst.border.map(|v| (v * inv_base) * target);
+        if base_fill[3] <= 0.0 {
+            return None;
+        }
+        inst.fill = base_fill.map(|v| v * target);
+        inst.border = [0.0; 4];
         inst.params[3] = target;
     }
     Some(inst)
@@ -398,29 +437,30 @@ impl ArmedScrollChrome {
         })
     }
 
-    /// Evaluates canonical native vertical scrollbar geometry and applies premultiplied `opacity`
-    /// to the emitted thumb `Instance` (scaling `fill`, `border`, and `params[3]` from arm-time
-    /// template opacity).
+    /// Evaluates canonical native vertical scrollbar geometry and applies `opacity` directly from
+    /// unscaled premultiplied `base_fill` (zero division ULP drift).
     pub fn evaluate_with_opacity(
         &self,
         logical_scroll_y: f32,
+        base_fill: [f32; 4],
         opacity: f32,
     ) -> Option<EvaluatedScrollChrome> {
         let mut eval = self.evaluate(logical_scroll_y)?;
         if let Some(inst) = eval.thumb_instance {
-            eval.thumb_instance = Some(scale_thumb_instance_opacity(inst, opacity)?);
+            eval.thumb_instance = Some(scale_thumb_instance_opacity(inst, base_fill, opacity)?);
         }
         Some(eval)
     }
 
-    /// Like [`Self::build_pose_quads`], scaling the emitted thumb quad's premultiplied `fill` and
-    /// `params[3]` to `opacity`.
+    /// Like [`Self::build_pose_quads`], applying `opacity` directly from unscaled premultiplied
+    /// `base_fill` onto the emitted thumb quad.
     pub fn build_pose_quads_with_opacity(
         &self,
         prefix_end: u32,
         retained_len: u32,
         total_instances: u32,
         sample_scroll_y: f32,
+        base_fill: [f32; 4],
         opacity: f32,
     ) -> Result<
         (
@@ -433,7 +473,7 @@ impl ArmedScrollChrome {
         let (mut quads, count, mut eval) =
             self.build_pose_quads(prefix_end, retained_len, total_instances, sample_scroll_y)?;
         if count > 0 {
-            if !quads[0].set_opacity(opacity) {
+            if !quads[0].set_opacity_with_base(base_fill, opacity) {
                 return Err(PoseRejectReason::UnsupportedSubtree);
             }
             eval.thumb_instance = Some(quads[0].instance);
@@ -470,9 +510,15 @@ impl ArmedScrollChrome {
             if gpu_slot >= total_instances || (gpu_slot >= prefix_end && gpu_slot < retained_end) {
                 return Err(PoseRejectReason::UnsupportedSubtree);
             }
+            let base_fill = if instance.params[3] == 1.0 {
+                instance.fill
+            } else {
+                [0.0; 4]
+            };
             quads[0] = PoseChromeQuad {
                 slot: gpu_slot,
                 instance,
+                base_fill,
             };
             1u8
         } else {
@@ -602,36 +648,35 @@ mod tests {
     }
 
     #[test]
-    fn pose_chrome_quad_scales_premultiplied_fill_and_params_w_from_mid_fade_template() {
-        let base_fill = [0.6, 0.7, 0.8, 0.8];
-        let mid_inst = sample_rect_inst(base_fill, 0.25);
-        let quad = PoseChromeQuad {
-            slot: 12,
-            instance: mid_inst,
-        };
+    fn pose_chrome_quad_scales_premultiplied_fill_bit_exact_without_division_ulp_drift() {
+        // Alpha 0.9 armed at 0.3 and restored to 1.0: dividing rounded `0.9 * 0.3` by `0.3` drifts
+        // by 1 ULP (`0.900000036` vs `0.900000000`), whereas multiplying stored `base_fill` is
+        // bit-exact with normal paint + `Instance::scale_opacity`.
+        let base_fill = [0.62 * 0.9, 0.72 * 0.9, 0.86 * 0.9, 0.9];
+        let armed_at_03 = sample_rect_inst(base_fill, 0.3);
+        let quad = PoseChromeQuad::from_base_fill(12, armed_at_03, base_fill);
 
-        // Identity opacity returns bit-exact template.
-        let same = quad.with_opacity(0.25).expect("identity opacity");
-        assert_eq!(same, quad);
+        // Arm opacity 0.3 matches direct `Instance::scale_opacity(0.3)` bit-for-bit.
+        let mut expected_03 = sample_rect_inst(base_fill, 1.0);
+        expected_03.scale_opacity(0.3);
+        let at_03 = quad.with_opacity(0.3).expect("at 0.3");
+        assert_eq!(bytemuck::bytes_of(&at_03.instance), bytemuck::bytes_of(&expected_03));
 
-        // Scaling up from mid-fade 0.25 -> 0.75 matches direct 0.75 premul fill.
-        let scaled = quad.with_opacity(0.75).expect("scale up to 0.75");
-        assert_eq!(scaled.instance.rect, mid_inst.rect);
-        assert!((scaled.instance.params[3] - 0.75).abs() < 1e-6);
+        // Mid-fade 0.65 matches direct `Instance::scale_opacity(0.65)` bit-for-bit.
+        let mut expected_65 = sample_rect_inst(base_fill, 1.0);
+        expected_65.scale_opacity(0.65);
+        let at_65 = quad.with_opacity(0.65).expect("at 0.65");
+        assert_eq!(bytemuck::bytes_of(&at_65.instance), bytemuck::bytes_of(&expected_65));
+
+        // Restoring from 0.3 to 1.0 recovers `base_fill` BIT-EXACT (zero ULP drift on alpha 0.9!).
+        let restored = quad.with_opacity(1.0).expect("restored to 1.0");
+        assert_eq!(restored.instance.params[3].to_bits(), 1.0f32.to_bits());
         for k in 0..4 {
-            assert!(
-                (scaled.instance.fill[k] - base_fill[k] * 0.75).abs() < 1e-5,
-                "channel {k}: got {}, expected {}",
-                scaled.instance.fill[k],
-                base_fill[k] * 0.75
+            assert_eq!(
+                restored.instance.fill[k].to_bits(),
+                base_fill[k].to_bits(),
+                "channel {k} must match base_fill bit-for-bit without division drift"
             );
-        }
-
-        // Scaling to full opacity 1.0 recovers full premul fill.
-        let full = quad.with_opacity(1.0).expect("scale to 1.0");
-        assert!((full.instance.params[3] - 1.0).abs() < 1e-6);
-        for k in 0..4 {
-            assert!((full.instance.fill[k] - base_fill[k]).abs() < 1e-5);
         }
 
         // Opacity at or below paint cutoff zeroes premul fill and params[3].
@@ -639,12 +684,9 @@ mod tests {
         assert_eq!(hidden.instance.fill, [0.0; 4]);
         assert_eq!(hidden.instance.params[3], 0.0);
 
-        // Non-finite opacity or invalid template fails closed.
+        // Non-finite opacity or missing `base_fill` fails closed.
         assert!(quad.with_opacity(f32::NAN).is_none());
-        let bad = PoseChromeQuad {
-            slot: 12,
-            instance: sample_rect_inst(base_fill, 0.0),
-        };
-        assert!(bad.with_opacity(0.5).is_none());
+        let no_base = PoseChromeQuad::from_base_fill(12, armed_at_03, [0.0; 4]);
+        assert!(no_base.with_opacity(0.5).is_none());
     }
 }

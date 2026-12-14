@@ -7,8 +7,8 @@ use super::PresentBridge;
 use crate::geom::PresentRect;
 use crate::pose::{
     ArmedPoseLayer, POSE_MAX_ARMED_LAYERS, PoseFastPathEffect, PoseFastPathEvent,
-    PoseFastPathState, PoseFrameInput, PosePlan, PoseRejectReason, PoseSubmit, PoseTelemetry,
-    step_pose_fast_path,
+    PoseFastPathState, PoseFrameInput, PoseNoArmedReason, PosePlan, PoseRejectReason, PoseSubmit,
+    PoseTelemetry, step_pose_fast_path,
 };
 use crate::types::{FrameId, sanitize_scale};
 use crate::virtual_window::POSE_MAX_REARM_COMMITS;
@@ -247,6 +247,15 @@ impl PresentBridge {
         self.pose_telemetry.record_rejected(reason);
     }
 
+    /// Atomically records a `PoseRejectReason::NoArmedLayer` rejection together with its exact
+    /// granular [`PoseNoArmedReason`] sub-reason so rejection totals and sub-reasons never diverge.
+    #[inline]
+    pub fn record_pose_no_armed_rejection(&mut self, subreason: PoseNoArmedReason) {
+        self.pose_telemetry
+            .record_rejected(PoseRejectReason::NoArmedLayer);
+        self.pose_telemetry.record_no_armed_subreason(subreason);
+    }
+
     /// Marks whether a pose-eligible wheel delta arrived since the last frame.
     #[inline]
     pub fn set_pending_pose_wheel(&mut self, pending: bool) {
@@ -291,6 +300,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if matches!(self.pose_state, PoseFastPathState::Armed(_)) {
+            self.pose_telemetry.record_arm_committed();
             self.pose_arm_yield = PoseArmYield::ArmedUnproven {
                 prior_zero_yield_arms: prior,
                 transient_wake_exempt_used: exempt_used,
@@ -324,11 +334,21 @@ impl PresentBridge {
             } else {
                 PoseRejectReason::MultipleRetainedLayers
             };
+            let sub = if !self.has_base_stream {
+                PoseNoArmedReason::NoDirectSurface
+            } else {
+                PoseNoArmedReason::NotCaptured
+            };
             self.invalidate_pose(reason, None, Vec2::ZERO);
+            if reason == PoseRejectReason::NoArmedLayer {
+                self.pose_telemetry.record_no_armed_subreason(sub);
+            }
             return Err(reason);
         }
         let Some(frame) = self.sample_or_latest(now_s) else {
             self.invalidate_pose(PoseRejectReason::NoArmedLayer, None, Vec2::ZERO);
+            self.pose_telemetry
+                .record_no_armed_subreason(PoseNoArmedReason::NotYetCommitted);
             return Err(PoseRejectReason::NoArmedLayer);
         };
         if frame.layers.len() != POSE_MAX_ARMED_LAYERS {
@@ -374,6 +394,13 @@ impl PresentBridge {
                 Ok(plan)
             }
             PoseFastPathEffect::RequestFullCommit { reason, .. } => {
+                if reason == PoseRejectReason::NoArmedLayer {
+                    let sub = match self.pose_state {
+                        PoseFastPathState::Reconcile { .. } => PoseNoArmedReason::Reconciling,
+                        _ => PoseNoArmedReason::NotYetCommitted,
+                    };
+                    self.pose_telemetry.record_no_armed_subreason(sub);
+                }
                 if was_armed_or_pending {
                     self.note_zero_yield_arm_disarmed();
                 }

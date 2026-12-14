@@ -36,16 +36,9 @@ impl RuntimeCore {
         moved: bool,
     ) -> Result<(Vec2, Vec2), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
-            if self.node_declares_retained_layer(viewport_id) {
-                self.record_pose_no_armed_subreason(rune_present::PoseNoArmedReason::NotCaptured);
-            }
             return Err(PoseRejectReason::NoArmedLayer);
         };
         if !bridge.has_active_layers() {
-            if self.node_declares_retained_layer(viewport_id) {
-                let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
-                self.record_pose_no_armed_subreason(sub);
-            }
             return Err(PoseRejectReason::NoArmedLayer);
         }
         let scroll_f64 = self
@@ -66,14 +59,16 @@ impl RuntimeCore {
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
             let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
+            if can_lazy_arm {
+                self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
                     bridge.request_lazy_pose_arm();
                 }
-                bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+                bridge.record_pose_no_armed_rejection(sub);
             }
-            self.record_pose_no_armed_subreason(sub);
             return Err(PoseRejectReason::NoArmedLayer);
         };
 
@@ -413,6 +408,9 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
+        if self.armed_chrome_hit_target_missing() {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
         let chrome_fade = self.only_armed_chrome_opacity_tracks_active();
         let allowed = self.pose_frame_allowed_anim_sources(now_clock)
             | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 };
@@ -515,7 +513,8 @@ impl RuntimeCore {
             Err(_) => (None, None),
         };
         let res = res.map(|mut plan| {
-            self.step_pose_chrome_opacity(prev_clock, wheel_step.is_some(), explicit_dt_s, &mut plan, &mut bridge);
+            let ev = applied_chrome.as_ref().map(|(_, _, e, _)| e);
+            self.step_pose_chrome_opacity(prev_clock, wheel_step.is_some(), explicit_dt_s, ev, &mut plan, &mut bridge);
             plan
         });
         self.paint.present = Some(bridge);
@@ -572,13 +571,10 @@ impl RuntimeCore {
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
     pub(crate) fn present_pose_telemetry(&self) -> PoseTelemetry {
-        let mut tel = self
-            .paint
+        self.paint
             .present
             .as_deref()
-            .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry());
-        self.merge_pose_extra_telemetry(&mut tel);
-        tel
+            .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry())
     }
 
     #[inline]

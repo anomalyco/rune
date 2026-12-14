@@ -128,13 +128,15 @@ impl RuntimeCore {
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
     fn close_ineligible_memo(
-        &self,
+        &mut self,
         id: RetainedLayerId,
         baked_offset: Vec2,
+        node_index: usize,
     ) -> Option<(LayerTraits, FallbackReason)> {
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
-        self.paint
+        let hit = self
+            .paint
             .keep
             .retained
             .close_ineligible
@@ -147,7 +149,19 @@ impl RuntimeCore {
                     && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
                     && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
             })
-            .map(|m| (m.traits, m.reason))
+            .map(|m| (m.traits, m.reason))?;
+        if let Some(saved_key) = self.chrome_memo_key_for(id)
+            && saved_key != self.scroll_chrome_memo_key(node_index)
+        {
+            for slot in &mut self.paint.keep.retained.close_ineligible {
+                if slot.is_some_and(|e| e.id == id) {
+                    *slot = None;
+                }
+            }
+            self.clear_chrome_memo_key(id);
+            return None;
+        }
+        Some(hit)
     }
 
     /// Memoizes a close-time structural/inner-layer fallback for `id` bounded to
@@ -239,7 +253,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
-        let close_memo = self.close_ineligible_memo(spec.id, baked_offset);
+        let close_memo = self.close_ineligible_memo(spec.id, baked_offset, node_index);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -679,38 +693,62 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn pose_extra_telemetry_slot(
-        &self,
-    ) -> std::rc::Rc<std::cell::RefCell<RuntimePoseExtraTelemetry>> {
+    fn retained_hints_slot(&self) -> std::rc::Rc<std::cell::RefCell<std::cell::Cell<RuntimeRetainedHints>>> {
         let _scope = self.host.companion.scope(self.commit.commit_gen());
-        crate::runtime_slot(RuntimePoseExtraTelemetry::default, None)
+        crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None)
     }
 
-    /// Records a committed GPU pose arm on this runtime's supplemental telemetry slot.
     #[inline]
-    pub(crate) fn record_pose_arm_committed(&self) {
-        self.pose_extra_telemetry_slot()
-            .borrow_mut()
-            .0
-            .record_arm_committed();
+    pub(super) fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        h.lazy_arm_viewport = viewport;
+        slot.borrow().set(h);
     }
 
-    /// Records a granular `PoseNoArmedReason` sub-reason on this runtime's supplemental telemetry slot.
     #[inline]
-    pub(super) fn record_pose_no_armed_subreason(&self, reason: rune_present::PoseNoArmedReason) {
-        self.pose_extra_telemetry_slot()
-            .borrow_mut()
-            .0
-            .record_no_armed_subreason(reason);
-    }
-
-    /// Merges supplemental runtime arm-commit and `NoArmedLayer` sub-reason counters into `tel`.
-    #[inline]
-    pub(super) fn merge_pose_extra_telemetry(&self, tel: &mut crate::present::PoseTelemetry) {
-        if self.paint.present.is_some() || self.tree.has_retained_layer {
-            let slot = self.pose_extra_telemetry_slot();
-            tel.merge_subcounters(&slot.borrow().0);
+    pub(in crate::runtime) fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
+        if self.paint.present.is_none() {
+            return None;
         }
+        self.retained_hints_slot().borrow().get().lazy_arm_viewport
+    }
+
+    pub(super) fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_some_and(|(i, _)| i == id)) {
+            *s = Some((id, key));
+        } else if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_none()) {
+            *s = Some((id, key));
+        } else {
+            h.chrome_memo_keys.rotate_left(1);
+            h.chrome_memo_keys[3] = Some((id, key));
+        }
+        slot.borrow().set(h);
+    }
+
+    #[inline]
+    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
+        self.retained_hints_slot()
+            .borrow()
+            .get()
+            .chrome_memo_keys
+            .into_iter()
+            .flatten()
+            .find_map(|(i, k)| (i == id).then_some(k))
+    }
+
+    #[inline]
+    fn clear_chrome_memo_key(&self, id: RetainedLayerId) {
+        let slot = self.retained_hints_slot();
+        let mut h = slot.borrow().get();
+        for s in &mut h.chrome_memo_keys {
+            if s.is_some_and(|(i, _)| i == id) {
+                *s = None;
+            }
+        }
+        slot.borrow().set(h);
     }
 
     /// Classifies why `viewport_id` currently has no armed GPU pose layer.
@@ -747,22 +785,10 @@ impl RuntimeCore {
         }
         PoseNoArmedReason::Other
     }
-
-    /// Classifies and records a `NoArmedLayer` sub-reason at the frame-gate rejection boundary.
-    pub(super) fn record_gate_no_armed_subreason(&self) {
-        use crate::present::PoseFastPathState;
-        use rune_present::PoseNoArmedReason;
-        let sub = match self.paint.present.as_deref() {
-            None => PoseNoArmedReason::NotCaptured,
-            Some(b) if matches!(b.pose_state(), PoseFastPathState::Reconcile { .. }) => {
-                PoseNoArmedReason::Reconciling
-            }
-            Some(b) if b.contents.is_empty() => PoseNoArmedReason::NotCaptured,
-            Some(_) => PoseNoArmedReason::NotYetCommitted,
-        };
-        self.record_pose_no_armed_subreason(sub);
-    }
 }
 
-#[derive(Default)]
-struct RuntimePoseExtraTelemetry(crate::present::PoseTelemetry);
+#[derive(Clone, Copy, Default)]
+struct RuntimeRetainedHints {
+    lazy_arm_viewport: Option<rune_motion::NodeId>,
+    chrome_memo_keys: [Option<(RetainedLayerId, u64)>; 4],
+}

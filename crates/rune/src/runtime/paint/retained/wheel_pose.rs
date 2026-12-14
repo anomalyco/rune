@@ -99,14 +99,16 @@ impl RuntimeCore {
                     &bridge.contents[0],
                 ));
             let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
+            if can_lazy_arm {
+                self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
                     bridge.request_lazy_pose_arm();
                 }
-                bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+                bridge.record_pose_no_armed_rejection(sub);
             }
-            self.record_pose_no_armed_subreason(sub);
             return false;
         };
 
@@ -188,16 +190,15 @@ impl RuntimeCore {
             return;
         }
         let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
-        if bridge.armed_pose_layer().is_some() || !bridge.contents.is_empty() {
+        if self.paint.present.as_deref().is_none_or(|b| b.armed_pose_layer().is_some() || !b.contents.is_empty()) {
             return;
         }
-        bridge.record_pose_wheel_frame();
-        bridge.request_lazy_pose_arm();
-        bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
-        self.record_pose_no_armed_subreason(sub);
+        self.note_lazy_pose_arm_viewport(Some(viewport_id));
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            bridge.request_lazy_pose_arm();
+            bridge.record_pose_no_armed_rejection(sub);
+        }
     }
 
     fn viewport_allows_passthrough_pose_prearm(
@@ -708,7 +709,7 @@ impl RuntimeCore {
             crate::present::PoseFastPathState::Armed(_)
         );
         let active_wheel_gesture = active_runtime_glide || wheel_only || can_take_pose;
-        let record_no_armed = match classify_pose_gate_rejection(PoseGateRejectInput {
+        match classify_pose_gate_rejection(PoseGateRejectInput {
             reason,
             was_armed,
             active_wheel_gesture,
@@ -721,20 +722,25 @@ impl RuntimeCore {
                     let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
                 }
                 bridge.request_same_gesture_rearm();
-                false
             }
             PoseGateRejectAction::Disarm => {
                 bridge.clear_lazy_pose_arm();
                 let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-                false
             }
             PoseGateRejectAction::RecordOnly { rearm } => {
                 if rearm { bridge.request_same_gesture_rearm(); }
-                bridge.record_pose_rejection(reason);
-                reason == PoseRejectReason::NoArmedLayer
+                if reason == PoseRejectReason::NoArmedLayer {
+                    let sub = match bridge.pose_state() {
+                        crate::present::PoseFastPathState::Reconcile { .. } => rune_present::PoseNoArmedReason::Reconciling,
+                        _ if bridge.contents.is_empty() => rune_present::PoseNoArmedReason::NotCaptured,
+                        _ => rune_present::PoseNoArmedReason::NotYetCommitted,
+                    };
+                    bridge.record_pose_no_armed_rejection(sub);
+                } else {
+                    bridge.record_pose_rejection(reason);
+                }
             }
-        };
-        if record_no_armed { self.record_gate_no_armed_subreason(); }
+        }
     }
 }
 
