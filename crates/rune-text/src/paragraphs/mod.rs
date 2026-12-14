@@ -36,6 +36,8 @@ mod nowrap_tests;
 mod piece_tests;
 #[cfg(test)]
 mod rebreak_waiting_tests;
+#[cfg(test)]
+mod reflow_keys_tests;
 mod splice;
 #[cfg(test)]
 mod splice_tests;
