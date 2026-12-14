@@ -127,8 +127,8 @@ impl ApplicationDelegate {
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
         let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
-        if !is_bundled {
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+            return;
         }
         if self.ivars().default_menu {
             menu::initialize(&app);
@@ -494,17 +494,40 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 ///
 /// If this becomes too bothersome to maintain, it can probably be removed
 /// without too much damage.
+#[inline]
+fn should_activate_window_on_launch(
+    visible: bool,
+    can_become_key: bool,
+    wants_initial_activation: bool,
+) -> bool {
+    visible && can_become_key && wants_initial_activation
+}
+
 fn window_activation_hack(app: &NSApplication) {
     // TODO: Proper ordering of the windows
     app.windows().into_iter().for_each(|window| {
-        // Call `makeKeyAndOrderFront` if it was called on the window in `WinitWindow::new`
-        // This way we preserve the user's desired initial visibility status
-        // TODO: Also filter on the type/"level" of the window, and maybe other things?
-        if window.isVisible() {
+        // Call `makeKeyAndOrderFront` only if the window is visible, can become key, and did not
+        // opt out of initial focus (`WindowAttributes::with_active(false)`), so non-activating
+        // panels and windows opened inactive via `orderFront:` stay inactive.
+        let wants_initial_activation = window.delegate().is_none_or(|delegate| {
+            if delegate.isKindOfClass(super::window_delegate::WindowDelegate::class()) {
+                // SAFETY: Just checked that `delegate` is an instance of `WindowDelegate`.
+                let delegate: Retained<super::window_delegate::WindowDelegate> =
+                    unsafe { Retained::cast_unchecked(delegate) };
+                delegate.wants_initial_activation()
+            } else {
+                true
+            }
+        });
+        if should_activate_window_on_launch(
+            window.isVisible(),
+            window.canBecomeKeyWindow(),
+            wants_initial_activation,
+        ) {
             tracing::trace!("Activating visible window");
             window.makeKeyAndOrderFront(None);
         } else {
-            tracing::trace!("Skipping activating invisible window");
+            tracing::trace!("Skipping activating invisible or inactive window");
         }
     })
 }
@@ -523,5 +546,14 @@ mod tests {
         }));
         assert!(device_events_allowed(DeviceEvents::WhenFocused, || true));
         assert!(!device_events_allowed(DeviceEvents::WhenFocused, || false));
+    }
+
+    #[test]
+    fn window_activation_hack_respects_visibility_key_capability_and_active_intent() {
+        assert!(should_activate_window_on_launch(true, true, true));
+        assert!(!should_activate_window_on_launch(false, true, true));
+        assert!(!should_activate_window_on_launch(true, false, true));
+        assert!(!should_activate_window_on_launch(true, true, false));
+        assert!(!should_activate_window_on_launch(false, false, false));
     }
 }

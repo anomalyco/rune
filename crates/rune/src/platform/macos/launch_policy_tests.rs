@@ -160,17 +160,13 @@ fn vendored_winit_macos_will_finish_launching_supports_unbundled_and_patch_is_sy
         .expect("did_finish_launching in vendor/winit macOS app_state.rs");
     let will_body = &app_state[will_start..did_start];
 
+    let promote_guard =
+        "if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {";
     assert!(
-        will_body.contains("if !is_bundled {"),
-        "will_finish_launching must handle unbundled binaries",
+        will_body.contains(promote_guard),
+        "will_finish_launching must check setActivationPolicy(Regular) return value and fall back to did_finish_launching on failure",
     );
-    assert!(
-        will_body.contains("app.setActivationPolicy(NSApplicationActivationPolicy::Regular);"),
-        "will_finish_launching must promote unbundled binaries to Regular before dispatching init",
-    );
-    let policy_pos = will_body
-        .find("app.setActivationPolicy(NSApplicationActivationPolicy::Regular);")
-        .unwrap();
+    let policy_pos = will_body.find(promote_guard).unwrap();
     let dispatch_pos = will_body.find("self.dispatch_init_events();").unwrap();
     assert!(
         policy_pos < dispatch_pos,
@@ -190,6 +186,11 @@ fn vendored_winit_macos_will_finish_launching_supports_unbundled_and_patch_is_sy
         did_body.contains("if !self.ivars().init_dispatched.get() {"),
         "did_finish_launching must guard against re-dispatching init events",
     );
+    assert!(
+        app_state.contains("delegate.wants_initial_activation()")
+            && app_state.contains("window.canBecomeKeyWindow()"),
+        "window_activation_hack must preserve per-window focus intent and key-window capability",
+    );
 
     let patch = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -197,13 +198,14 @@ fn vendored_winit_macos_will_finish_launching_supports_unbundled_and_patch_is_sy
     ))
     .expect("read vendor/winit.patch");
     for needle in [
-        "+        if !is_bundled {",
-        "+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);",
+        "+        if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {",
         "+        } else if !self.ivars().init_dispatched.get() {",
+        "+                delegate.wants_initial_activation()",
+        "+    pub(super) fn wants_initial_activation(&self) -> bool {",
     ] {
         assert!(
             patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves unbundled early init",
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves unbundled early init and focus intent",
         );
     }
 }

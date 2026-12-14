@@ -6551,7 +6551,7 @@ index 4fb95db..b455749 100644
      }
  }
 diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
-index dd2ccd1..fb5de8e 100644
+index dd2ccd1..113e37d 100644
 --- a/src/platform_impl/macos/app_state.rs
 +++ b/src/platform_impl/macos/app_state.rs
 @@ -4,18 +4,18 @@ use std::rc::Weak;
@@ -6683,8 +6683,8 @@ index dd2ccd1..fb5de8e 100644
 +        let mtm = MainThreadMarker::from(self);
 +        let app = NSApplication::sharedApplication(mtm);
 +        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
-+        if !is_bundled {
-+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
++        if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
++            return;
 +        }
 +        if self.ivars().default_menu {
 +            menu::initialize(&app);
@@ -6794,7 +6794,49 @@ index dd2ccd1..fb5de8e 100644
  #[derive(Debug)]
  pub(crate) struct HandlePendingUserEvents;
  
-@@ -444,3 +508,20 @@ fn window_activation_hack(app: &NSApplication) {
+@@ -430,17 +494,66 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+ ///
+ /// If this becomes too bothersome to maintain, it can probably be removed
+ /// without too much damage.
++#[inline]
++fn should_activate_window_on_launch(
++    visible: bool,
++    can_become_key: bool,
++    wants_initial_activation: bool,
++) -> bool {
++    visible && can_become_key && wants_initial_activation
++}
++
+ fn window_activation_hack(app: &NSApplication) {
+     // TODO: Proper ordering of the windows
+     app.windows().into_iter().for_each(|window| {
+-        // Call `makeKeyAndOrderFront` if it was called on the window in `WinitWindow::new`
+-        // This way we preserve the user's desired initial visibility status
+-        // TODO: Also filter on the type/"level" of the window, and maybe other things?
+-        if window.isVisible() {
++        // Call `makeKeyAndOrderFront` only if the window is visible, can become key, and did not
++        // opt out of initial focus (`WindowAttributes::with_active(false)`), so non-activating
++        // panels and windows opened inactive via `orderFront:` stay inactive.
++        let wants_initial_activation = window.delegate().is_none_or(|delegate| {
++            if delegate.isKindOfClass(super::window_delegate::WindowDelegate::class()) {
++                // SAFETY: Just checked that `delegate` is an instance of `WindowDelegate`.
++                let delegate: Retained<super::window_delegate::WindowDelegate> =
++                    unsafe { Retained::cast_unchecked(delegate) };
++                delegate.wants_initial_activation()
++            } else {
++                true
++            }
++        });
++        if should_activate_window_on_launch(
++            window.isVisible(),
++            window.canBecomeKeyWindow(),
++            wants_initial_activation,
++        ) {
+             tracing::trace!("Activating visible window");
+             window.makeKeyAndOrderFront(None);
+         } else {
+-            tracing::trace!("Skipping activating invisible window");
++            tracing::trace!("Skipping activating invisible or inactive window");
          }
      })
  }
@@ -6813,6 +6855,15 @@ index dd2ccd1..fb5de8e 100644
 +        }));
 +        assert!(device_events_allowed(DeviceEvents::WhenFocused, || true));
 +        assert!(!device_events_allowed(DeviceEvents::WhenFocused, || false));
++    }
++
++    #[test]
++    fn window_activation_hack_respects_visibility_key_capability_and_active_intent() {
++        assert!(should_activate_window_on_launch(true, true, true));
++        assert!(!should_activate_window_on_launch(false, true, true));
++        assert!(!should_activate_window_on_launch(true, false, true));
++        assert!(!should_activate_window_on_launch(true, true, false));
++        assert!(!should_activate_window_on_launch(false, false, false));
 +    }
 +}
 diff --git a/src/platform_impl/macos/cursor.rs b/src/platform_impl/macos/cursor.rs
@@ -10504,7 +10555,7 @@ index 04da8b2..b485347 100644
              trace_scope!("canBecomeKeyWindow");
              true
 diff --git a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
-index e293505..70ebda8 100644
+index e293505..459b061 100644
 --- a/src/platform_impl/macos/window_delegate.rs
 +++ b/src/platform_impl/macos/window_delegate.rs
 @@ -5,22 +5,29 @@ use std::ffi::c_void;
@@ -10551,7 +10602,7 @@ index e293505..70ebda8 100644
  use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
  use super::observer::RunLoop;
  use super::view::WinitView;
-@@ -119,38 +127,36 @@ pub(crate) struct State {
+@@ -119,38 +127,39 @@ pub(crate) struct State {
      // or windowWillExitFullScreen and windowDidExitFullScreen.
      // We must not toggle fullscreen when this is true.
      in_fullscreen_transition: Cell<bool>,
@@ -10562,6 +10613,9 @@ index e293505..70ebda8 100644
      is_simple_fullscreen: Cell<bool>,
      saved_style: Cell<Option<NSWindowStyleMask>>,
      is_borderless_game: Cell<bool>,
++    /// Whether this window requested initial focus (`WindowAttributes::active` or a later
++    /// `set_visible(true)` / `focus_window()` call) before `applicationDidFinishLaunching:`.
++    initial_active: Cell<bool>,
  }
  
 -declare_class!(
@@ -10603,7 +10657,7 @@ index e293505..70ebda8 100644
              // `setDelegate:` retains the previous value and then autoreleases it
              autoreleasepool(|_| {
                  // Since El Capitan, we need to be careful that delegate methods can't
-@@ -160,36 +166,36 @@ declare_class!(
+@@ -160,36 +169,36 @@ declare_class!(
              self.queue_event(WindowEvent::Destroyed);
          }
  
@@ -10650,7 +10704,7 @@ index e293505..70ebda8 100644
              trace_scope!("windowDidChangeBackingProperties:");
              let scale_factor = self.scale_factor();
              if scale_factor == self.ivars().previous_scale_factor.get() {
-@@ -204,16 +210,16 @@ declare_class!(
+@@ -204,16 +213,16 @@ declare_class!(
              });
          }
  
@@ -10671,7 +10725,7 @@ index e293505..70ebda8 100644
              trace_scope!("windowDidResignKey:");
              // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
              // NSWindowDelegate will receive a didResignKey event despite no event
-@@ -228,8 +234,8 @@ declare_class!(
+@@ -228,8 +237,8 @@ declare_class!(
          }
  
          /// Invoked when before enter fullscreen
@@ -10682,7 +10736,7 @@ index e293505..70ebda8 100644
              trace_scope!("windowWillEnterFullScreen:");
  
              self.ivars().maximized.set(self.is_zoomed());
-@@ -251,20 +257,24 @@ declare_class!(
+@@ -251,20 +260,24 @@ declare_class!(
                  },
              }
              self.ivars().in_fullscreen_transition.set(true);
@@ -10711,7 +10765,7 @@ index e293505..70ebda8 100644
              proposed_options: NSApplicationPresentationOptions,
          ) -> NSApplicationPresentationOptions {
              trace_scope!("window:willUseFullScreenPresentationOptions:");
-@@ -279,32 +289,44 @@ declare_class!(
+@@ -279,32 +292,44 @@ declare_class!(
              let mut options = proposed_options;
              let fullscreen = self.ivars().fullscreen.borrow();
              if let Some(Fullscreen::Exclusive(_)) = &*fullscreen {
@@ -10763,7 +10817,7 @@ index e293505..70ebda8 100644
              if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                  self.set_fullscreen(target_fullscreen);
              }
-@@ -326,11 +348,18 @@ declare_class!(
+@@ -326,11 +351,18 @@ declare_class!(
          /// due to being in the midst of handling some other animation or user gesture.
          /// This method indicates that there was an error, and you should clean up any
          /// work you may have done to prepare to enter full-screen mode.
@@ -10784,7 +10838,7 @@ index e293505..70ebda8 100644
              if self.ivars().initial_fullscreen.get() {
                  unsafe {
                      self.window().performSelector_withObject_afterDelay(
-@@ -344,16 +373,34 @@ declare_class!(
+@@ -344,16 +376,34 @@ declare_class!(
              }
          }
  
@@ -10823,7 +10877,7 @@ index e293505..70ebda8 100644
              trace_scope!("windowDidChangeScreen:");
              let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
              if is_simple_fullscreen {
-@@ -366,73 +413,80 @@ declare_class!(
+@@ -366,73 +416,80 @@ declare_class!(
  
      unsafe impl NSDraggingDestination for WindowDelegate {
          /// Invoked when the dragged image enters destination bounds or frame
@@ -10938,7 +10992,7 @@ index e293505..70ebda8 100644
          fn observe_value(
              &self,
              key_path: Option<&NSString>,
-@@ -445,28 +499,23 @@ declare_class!(
+@@ -445,28 +502,23 @@ declare_class!(
              // in the future we might want to observe other key paths.
              if key_path == Some(ns_string!("effectiveAppearance")) {
                  let change = change.expect("requested a change dictionary in `addObserver`, but none was provided");
@@ -10975,7 +11029,7 @@ index e293505..70ebda8 100644
                  // Check that the theme changed in Winit's terms (the theme might have changed on
                  // other parameters, such as level of contrast, but the event should not be emitted
                  // in those cases).
-@@ -567,11 +616,11 @@ fn new_window(
+@@ -567,11 +619,11 @@ fn new_window(
          }
  
          let window: Option<Retained<WinitWindow>> = unsafe {
@@ -10990,7 +11044,7 @@ index e293505..70ebda8 100644
                  defer: false,
              ]
          };
-@@ -591,22 +640,22 @@ fn new_window(
+@@ -591,22 +643,22 @@ fn new_window(
          }
  
          if attrs.content_protected {
@@ -11018,7 +11072,7 @@ index e293505..70ebda8 100644
              ] {
                  if let Some(button) = window.standardWindowButton(*titlebar_button) {
                      button.setHidden(true);
-@@ -618,7 +667,7 @@ fn new_window(
+@@ -618,7 +670,7 @@ fn new_window(
          }
  
          if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE) {
@@ -11027,7 +11081,7 @@ index e293505..70ebda8 100644
                  button.setEnabled(false);
              }
          }
-@@ -659,14 +708,12 @@ fn new_window(
+@@ -659,14 +711,12 @@ fn new_window(
          if attrs.transparent {
              window.setOpaque(false);
              // See `set_transparent` for details on why we do this.
@@ -11045,7 +11099,7 @@ index e293505..70ebda8 100644
  
          Some(window)
      })
-@@ -696,7 +743,7 @@ impl WindowDelegate {
+@@ -696,7 +746,7 @@ impl WindowDelegate {
                  // place in `winit` where we allow making a window a child window is
                  // right here, just after it's been created.
                  unsafe {
@@ -11054,7 +11108,7 @@ index e293505..70ebda8 100644
                  };
              },
              Some(raw) => panic!("invalid raw window handle {raw:?} on macOS"),
-@@ -714,7 +761,7 @@ impl WindowDelegate {
+@@ -714,7 +764,7 @@ impl WindowDelegate {
          let scale_factor = window.backingScaleFactor() as _;
  
          if let Some(appearance) = theme_to_appearance(attrs.preferred_theme) {
@@ -11063,7 +11117,7 @@ index e293505..70ebda8 100644
          }
  
          let delegate = mtm.alloc().set_ivars(State {
-@@ -731,12 +778,13 @@ impl WindowDelegate {
+@@ -731,12 +781,14 @@ impl WindowDelegate {
              fullscreen: RefCell::new(None),
              target_fullscreen: RefCell::new(None),
              in_fullscreen_transition: Cell::new(false),
@@ -11072,13 +11126,14 @@ index e293505..70ebda8 100644
              is_simple_fullscreen: Cell::new(false),
              saved_style: Cell::new(None),
              is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
++            initial_active: Cell::new(attrs.active),
          });
 -        let delegate: Retained<WindowDelegate> = unsafe { msg_send_id![super(delegate), init] };
 +        let delegate: Retained<WindowDelegate> = unsafe { msg_send![super(delegate), init] };
  
          if scale_factor != 1.0 {
              let delegate = delegate.clone();
-@@ -753,8 +801,8 @@ impl WindowDelegate {
+@@ -753,8 +805,8 @@ impl WindowDelegate {
              window.addObserver_forKeyPath_options_context(
                  &delegate,
                  ns_string!("effectiveAppearance"),
@@ -11089,7 +11144,7 @@ index e293505..70ebda8 100644
                  ptr::null_mut(),
              )
          };
-@@ -778,6 +826,15 @@ impl WindowDelegate {
+@@ -778,6 +830,15 @@ impl WindowDelegate {
          // obscure the real focused events on the startup.
          delegate.queue_event(WindowEvent::Focused(false));
  
@@ -11105,7 +11160,7 @@ index e293505..70ebda8 100644
          // Set fullscreen mode after we setup everything
          delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
  
-@@ -793,7 +850,7 @@ impl WindowDelegate {
+@@ -793,7 +854,7 @@ impl WindowDelegate {
              }
          }
  
@@ -11114,7 +11169,7 @@ index e293505..70ebda8 100644
              delegate.set_maximized(attrs.maximized);
          }
  
-@@ -803,7 +860,7 @@ impl WindowDelegate {
+@@ -803,7 +864,7 @@ impl WindowDelegate {
      #[track_caller]
      pub(super) fn view(&self) -> Retained<WinitView> {
          // SAFETY: The view inside WinitWindow is always `WinitView`
@@ -11123,7 +11178,7 @@ index e293505..70ebda8 100644
      }
  
      #[track_caller]
-@@ -879,9 +936,9 @@ impl WindowDelegate {
+@@ -879,9 +940,9 @@ impl WindowDelegate {
          // the background color. As such, to allow the window to be transparent, we must also set
          // the background color to one with an empty alpha channel.
          let color = if transparent {
@@ -11135,7 +11190,7 @@ index e293505..70ebda8 100644
          };
  
          self.window().setBackgroundColor(Some(&color));
-@@ -891,7 +948,7 @@ impl WindowDelegate {
+@@ -891,7 +952,7 @@ impl WindowDelegate {
          // NOTE: in general we want to specify the blur radius, but the choice of 80
          // should be a reasonable default.
          let radius = if blur { 80 } else { 0 };
@@ -11144,7 +11199,7 @@ index e293505..70ebda8 100644
          unsafe {
              ffi::CGSSetWindowBackgroundBlurRadius(
                  ffi::CGSMainConnectionID(),
-@@ -901,10 +958,54 @@ impl WindowDelegate {
+@@ -901,10 +962,59 @@ impl WindowDelegate {
          }
      }
  
@@ -11173,6 +11228,10 @@ index e293505..70ebda8 100644
 +        }
 +    }
 +
++    pub(super) fn wants_initial_activation(&self) -> bool {
++        self.ivars().initial_active.get()
++    }
++
 +    pub fn cancel_pending_hide(&self) {
 +        let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
 +        self.apply_fullscreen_hide_action(action);
@@ -11183,6 +11242,7 @@ index e293505..70ebda8 100644
 -            true => self.window().makeKeyAndOrderFront(None),
 -            false => self.window().orderOut(None),
 +            true => {
++                self.ivars().initial_active.set(true);
 +                self.cancel_pending_hide();
 +                self.window().makeKeyAndOrderFront(None);
 +            },
@@ -11201,7 +11261,7 @@ index e293505..70ebda8 100644
          }
      }
  
-@@ -937,7 +1038,7 @@ impl WindowDelegate {
+@@ -937,7 +1047,7 @@ impl WindowDelegate {
              NSPoint::new(position.x, position.y),
              self.window().frame().size,
          ));
@@ -11210,7 +11270,7 @@ index e293505..70ebda8 100644
      }
  
      #[inline]
-@@ -968,7 +1069,7 @@ impl WindowDelegate {
+@@ -968,7 +1078,7 @@ impl WindowDelegate {
          let min_size = dimensions.to_logical::<CGFloat>(self.scale_factor());
  
          let min_size = NSSize::new(min_size.width, min_size.height);
@@ -11219,7 +11279,7 @@ index e293505..70ebda8 100644
  
          // If necessary, resize the window to match constraint
          let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-@@ -990,7 +1091,7 @@ impl WindowDelegate {
+@@ -990,7 +1100,7 @@ impl WindowDelegate {
          let max_size = dimensions.to_logical::<CGFloat>(scale_factor);
  
          let max_size = NSSize::new(max_size.width, max_size.height);
@@ -11228,7 +11288,7 @@ index e293505..70ebda8 100644
  
          // If necessary, resize the window to match constraint
          let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-@@ -1077,7 +1178,7 @@ impl WindowDelegate {
+@@ -1077,7 +1187,7 @@ impl WindowDelegate {
          // We edit the button directly instead of using `NSResizableWindowMask`,
          // since that mask also affect the resizability of the window (which is
          // controllable by other means in `winit`).
@@ -11237,7 +11297,7 @@ index e293505..70ebda8 100644
          {
              button.setEnabled(buttons.contains(WindowButtons::MAXIMIZE));
          }
-@@ -1091,7 +1192,7 @@ impl WindowDelegate {
+@@ -1091,7 +1201,7 @@ impl WindowDelegate {
          }
          if self
              .window()
@@ -11246,7 +11306,7 @@ index e293505..70ebda8 100644
              .map(|b| b.isEnabled())
              .unwrap_or(true)
          {
-@@ -1130,8 +1231,12 @@ impl WindowDelegate {
+@@ -1130,8 +1240,12 @@ impl WindowDelegate {
          };
  
          // TODO: Do this for real https://stackoverflow.com/a/40922095/5435443
@@ -11261,7 +11321,7 @@ index e293505..70ebda8 100644
      }
  
      #[inline]
-@@ -1158,10 +1263,14 @@ impl WindowDelegate {
+@@ -1158,10 +1272,14 @@ impl WindowDelegate {
              x: logical_cursor_position.x + window_position.x,
              y: logical_cursor_position.y + window_position.y,
          };
@@ -11280,7 +11340,7 @@ index e293505..70ebda8 100644
  
          Ok(())
      }
-@@ -1243,7 +1352,7 @@ impl WindowDelegate {
+@@ -1243,7 +1361,7 @@ impl WindowDelegate {
          if minimized {
              self.window().miniaturize(Some(self));
          } else {
@@ -11289,7 +11349,7 @@ index e293505..70ebda8 100644
          }
      }
  
-@@ -1336,7 +1445,7 @@ impl WindowDelegate {
+@@ -1336,7 +1454,7 @@ impl WindowDelegate {
  
              let old_screen = self.window().screen().unwrap();
              if old_screen != new_screen {
@@ -11298,7 +11358,7 @@ index e293505..70ebda8 100644
              }
          }
  
-@@ -1355,7 +1464,7 @@ impl WindowDelegate {
+@@ -1355,7 +1473,7 @@ impl WindowDelegate {
  
              let display_id = video_mode.monitor().native_identifier();
  
@@ -11307,7 +11367,7 @@ index e293505..70ebda8 100644
  
              if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
                  self.ivars().save_presentation_opts.replace(Some(app.presentationOptions()));
-@@ -1364,46 +1473,46 @@ impl WindowDelegate {
+@@ -1364,46 +1482,46 @@ impl WindowDelegate {
              unsafe {
                  // Fade to black (and wait for the fade to complete) to hide the
                  // flicker from capturing the display and switching display mode
@@ -11371,7 +11431,7 @@ index e293505..70ebda8 100644
                  }
              }
          }
-@@ -1414,7 +1523,7 @@ impl WindowDelegate {
+@@ -1414,7 +1532,7 @@ impl WindowDelegate {
              // Window level must be restored from `CGShieldingWindowLevel()
              // + 1` back to normal in order for `toggleFullScreen` to do
              // anything
@@ -11380,7 +11440,7 @@ index e293505..70ebda8 100644
              window.toggleFullScreen(None);
          }
  
-@@ -1435,8 +1544,8 @@ impl WindowDelegate {
+@@ -1435,8 +1553,8 @@ impl WindowDelegate {
                  // `window:willUseFullScreenPresentationOptions` because for some reason
                  // the menu bar remains interactable despite being hidden.
                  if self.is_borderless_game() && matches!(fullscreen, Fullscreen::Borderless(_)) {
@@ -11391,7 +11451,7 @@ index e293505..70ebda8 100644
                      app.setPresentationOptions(presentation_options);
                  }
  
-@@ -1462,19 +1571,19 @@ impl WindowDelegate {
+@@ -1462,19 +1580,19 @@ impl WindowDelegate {
                  self.ivars().save_presentation_opts.set(Some(app.presentationOptions()));
  
                  let presentation_options =
@@ -11418,7 +11478,7 @@ index e293505..70ebda8 100644
                  );
                  app.setPresentationOptions(presentation_options);
  
-@@ -1482,7 +1591,7 @@ impl WindowDelegate {
+@@ -1482,7 +1600,7 @@ impl WindowDelegate {
  
                  // Restore the normal window level following the Borderless fullscreen
                  // `CGShieldingWindowLevel() + 1` hack.
@@ -11427,7 +11487,7 @@ index e293505..70ebda8 100644
              },
              _ => {},
          };
-@@ -1530,9 +1639,9 @@ impl WindowDelegate {
+@@ -1530,9 +1648,9 @@ impl WindowDelegate {
      #[inline]
      pub fn set_window_level(&self, level: WindowLevel) {
          let level = match level {
@@ -11440,7 +11500,15 @@ index e293505..70ebda8 100644
          };
          self.window().setLevel(level);
      }
-@@ -1586,8 +1695,8 @@ impl WindowDelegate {
+@@ -1576,6 +1694,7 @@ impl WindowDelegate {
+         let is_visible = self.window().isVisible();
+ 
+         if !is_minimized && is_visible {
++            self.ivars().initial_active.set(true);
+             #[allow(deprecated)]
+             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+             self.window().makeKeyAndOrderFront(None);
+@@ -1586,8 +1705,8 @@ impl WindowDelegate {
      pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
          let mtm = MainThreadMarker::from(self);
          let ns_request_type = request_type.map(|ty| match ty {
@@ -11451,7 +11519,7 @@ index e293505..70ebda8 100644
          });
          if let Some(ty) = ns_request_type {
              NSApplication::sharedApplication(mtm).requestUserAttention(ty);
-@@ -1673,7 +1782,7 @@ impl WindowDelegate {
+@@ -1673,7 +1792,7 @@ impl WindowDelegate {
      }
  
      pub fn theme(&self) -> Option<Theme> {
@@ -11460,7 +11528,7 @@ index e293505..70ebda8 100644
              .map(|appearance| appearance_to_theme(&appearance))
              .or_else(|| {
                  let mtm = MainThreadMarker::from(self);
-@@ -1688,15 +1797,15 @@ impl WindowDelegate {
+@@ -1688,15 +1807,15 @@ impl WindowDelegate {
      }
  
      pub fn set_theme(&self, theme: Option<Theme>) {
@@ -11479,7 +11547,7 @@ index e293505..70ebda8 100644
          })
      }
  
-@@ -1712,10 +1821,8 @@ impl WindowDelegate {
+@@ -1712,10 +1831,8 @@ impl WindowDelegate {
  fn restore_and_release_display(monitor: &MonitorHandle) {
      let available_monitors = monitor::available_monitors();
      if available_monitors.contains(monitor) {
@@ -11492,7 +11560,7 @@ index e293505..70ebda8 100644
      } else {
          warn!(
              monitor = monitor.name(),
-@@ -1760,11 +1867,11 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1760,11 +1877,11 @@ impl WindowExtMacOS for WindowDelegate {
  
              // Simulate pre-Lion fullscreen by hiding the dock and menu bar
              let presentation_options = if self.is_borderless_game() {
@@ -11508,7 +11576,7 @@ index e293505..70ebda8 100644
              };
              app.setPresentationOptions(presentation_options);
  
-@@ -1825,15 +1932,15 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1825,15 +1942,15 @@ impl WindowExtMacOS for WindowDelegate {
  
      #[inline]
      fn select_previous_tab(&self) {
@@ -11527,7 +11595,7 @@ index e293505..70ebda8 100644
                  }
              }
          }
-@@ -1841,7 +1948,7 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1841,7 +1958,7 @@ impl WindowExtMacOS for WindowDelegate {
  
      #[inline]
      fn num_tabs(&self) -> usize {
@@ -11536,7 +11604,7 @@ index e293505..70ebda8 100644
      }
  
      fn is_document_edited(&self) -> bool {
-@@ -1867,6 +1974,11 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1867,6 +1984,11 @@ impl WindowExtMacOS for WindowDelegate {
      fn is_borderless_game(&self) -> bool {
          self.ivars().is_borderless_game.get()
      }
@@ -11548,7 +11616,7 @@ index e293505..70ebda8 100644
  }
  
  const DEFAULT_STANDARD_FRAME: NSRect =
-@@ -1878,9 +1990,9 @@ fn dark_appearance_name() -> &'static NSString {
+@@ -1878,9 +2000,9 @@ fn dark_appearance_name() -> &'static NSString {
  }
  
  pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
@@ -11561,7 +11629,7 @@ index e293505..70ebda8 100644
      ]));
      if let Some(best_match) = best_match {
          if *best_match == *dark_appearance_name() {
-@@ -1897,7 +2009,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
+@@ -1897,7 +2019,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
  
  fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
      let appearance = match theme? {

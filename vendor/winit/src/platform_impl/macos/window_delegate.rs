@@ -134,6 +134,9 @@ pub(crate) struct State {
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
     is_borderless_game: Cell<bool>,
+    /// Whether this window requested initial focus (`WindowAttributes::active` or a later
+    /// `set_visible(true)` / `focus_window()` call) before `applicationDidFinishLaunching:`.
+    initial_active: Cell<bool>,
 }
 
 define_class!(
@@ -783,6 +786,7 @@ impl WindowDelegate {
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
             is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
+            initial_active: Cell::new(attrs.active),
         });
         let delegate: Retained<WindowDelegate> = unsafe { msg_send![super(delegate), init] };
 
@@ -983,6 +987,10 @@ impl WindowDelegate {
         }
     }
 
+    pub(super) fn wants_initial_activation(&self) -> bool {
+        self.ivars().initial_active.get()
+    }
+
     pub fn cancel_pending_hide(&self) {
         let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
         self.apply_fullscreen_hide_action(action);
@@ -991,6 +999,7 @@ impl WindowDelegate {
     pub fn set_visible(&self, visible: bool) {
         match visible {
             true => {
+                self.ivars().initial_active.set(true);
                 self.cancel_pending_hide();
                 self.window().makeKeyAndOrderFront(None);
             },
@@ -1685,6 +1694,7 @@ impl WindowDelegate {
         let is_visible = self.window().isVisible();
 
         if !is_minimized && is_visible {
+            self.ivars().initial_active.set(true);
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             self.window().makeKeyAndOrderFront(None);

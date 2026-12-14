@@ -3,6 +3,8 @@
 
 #[cfg(any(target_os = "macos", test))]
 use std::fs::{self, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
+use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::io::{self, Write};
 #[cfg(any(target_os = "macos", test))]
@@ -166,8 +168,12 @@ fn backend_device_props(_adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
 
 #[allow(unsafe_code)]
 fn create_wgpu_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
-    // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`; `data` passed
-    // regular-file/`O_NOFOLLOW`/magic/key/BLAKE3 checks and `fallback: true` recovers on rejection.
+    // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`. On Vulkan
+    // `data` passed `RUNEVPC1` regular-file/`O_NOFOLLOW`/magic/key/length/BLAKE3 checks; on macOS
+    // the 80-byte `RUNEMPF1` sidecar passed those checks while the `.metalar` target passed O(1)
+    // `symlink_metadata`/`O_NOFOLLOW | O_NONBLOCK`/`fstat` regular-file + exact-length + 4-byte
+    // `MTLB`/`MTLA` header checks and `MTLBinaryArchive` validates full binary integrity on open.
+    // `fallback: true` recovers cleanly to an empty cache on any driver/archive rejection.
     unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some(platform_cache_label()), data, fallback: true })
     }
@@ -242,16 +248,16 @@ fn parse_metal_direct_sidecar(payload: &[u8]) -> Option<(&[u8; 32], u64)> {
 }
 
 /// Validates a persisted `.metalar` file in O(1) (`symlink_metadata`, `O_NOFOLLOW | O_NONBLOCK`
-/// open, and `fstat` regular-file + exact-length check) without synchronously reading or
-/// BLAKE3-hashing the archive payload.
+/// open, `fstat` regular-file + exact-length check, and a 4-byte `MTLB`/`MTLA` header magic read)
+/// without synchronously reading or BLAKE3-hashing the rest of the archive payload.
 ///
-/// `MTLBinaryArchive` validates binary integrity when opening the URL, and `fallback: true`
+/// `MTLBinaryArchive` validates full binary integrity when opening the URL, and `fallback: true`
 /// recovers cleanly to an empty archive if on-disk bytes were corrupted.
 #[cfg(any(target_os = "macos", test))]
 fn verify_direct_metalar(path: &Path, metal_key: &[u8; 32], expected_len: u64) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     if metal_key.iter().all(|&b| b == 0)
-        || expected_len == 0
+        || expected_len < 4
         || expected_len > super::MAX_CACHE_BYTES as u64
     {
         return false;
@@ -262,7 +268,7 @@ fn verify_direct_metalar(path: &Path, metal_key: &[u8; 32], expected_len: u64) -
     if !link_meta.file_type().is_file() {
         return false;
     }
-    let Ok(file) = OpenOptions::new()
+    let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
@@ -272,7 +278,11 @@ fn verify_direct_metalar(path: &Path, metal_key: &[u8; 32], expected_len: u64) -
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    meta.file_type().is_file() && meta.len() == expected_len
+    if !meta.file_type().is_file() || meta.len() != expected_len {
+        return false;
+    }
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).is_ok() && matches!(&header, b"MTLB" | b"MTLA")
 }
 
 #[cfg(target_os = "macos")]
