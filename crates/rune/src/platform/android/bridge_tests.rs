@@ -83,38 +83,73 @@ fn thread_name_encodes_supplementary_emoji_as_cesu8_surrogate_pairs() {
     assert!(!three.iter().any(|&b| b >= 0xF0));
 }
 
-#[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 mod jni_attach_tests {
     use std::cell::UnsafeCell;
     use std::ffi::{CStr, c_void};
     use std::ptr;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-    use jni_sys::{
-        JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIInvokeInterface_, JavaVM, JavaVMAttachArgs,
-        jint,
+    use rune_core::android_jni::{
+        JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JniAttachArgs, JniInvokeOps,
+        STATE_TLS_TEARING_DOWN, set_tls_state_for_test, with_attached_env,
     };
 
-    use super::super::bridge::attach::{set_tls_state_for_test, with_jni_env};
+    const JNI_ERR: i32 = -1;
+
+    /// C-ABI mirror of `jni_sys::JNIInvokeInterface_` so vtable attachment, daemon fallback,
+    /// thread-exit detachment, and shared teardown guards run on every desktop test target.
+    #[repr(C)]
+    #[allow(dead_code, non_snake_case)]
+    struct MockJniInvokeInterface {
+        reserved0: *mut c_void,
+        reserved1: *mut c_void,
+        reserved2: *mut c_void,
+        DestroyJavaVM: Option<unsafe extern "system" fn(vm: *mut MockJavaVm) -> i32>,
+        AttachCurrentThread: Option<
+            unsafe extern "system" fn(
+                vm: *mut MockJavaVm,
+                penv: *mut *mut c_void,
+                args: *mut c_void,
+            ) -> i32,
+        >,
+        DetachCurrentThread: Option<unsafe extern "system" fn(vm: *mut MockJavaVm) -> i32>,
+        GetEnv: Option<
+            unsafe extern "system" fn(
+                vm: *mut MockJavaVm,
+                penv: *mut *mut c_void,
+                version: i32,
+            ) -> i32,
+        >,
+        AttachCurrentThreadAsDaemon: Option<
+            unsafe extern "system" fn(
+                vm: *mut MockJavaVm,
+                penv: *mut *mut c_void,
+                args: *mut c_void,
+            ) -> i32,
+        >,
+    }
+
+    type MockJavaVm = *const MockJniInvokeInterface;
 
     #[repr(C)]
-    struct SyncVtable(JNIInvokeInterface_);
-    // SAFETY: mock vtable contains immutable function pointers for process-lifetime tests.
+    struct SyncVtable(MockJniInvokeInterface);
+    // SAFETY: mock vtable stores immutable function pointers for process-lifetime tests.
     unsafe impl Sync for SyncVtable {}
 
     #[repr(C)]
-    struct StaticVm(UnsafeCell<JavaVM>);
-    // SAFETY: `StaticVm` stores a read-only pointer to `MOCK_VTABLE` for process-lifetime tests.
+    struct StaticVm(UnsafeCell<MockJavaVm>);
+    // SAFETY: `StaticVm` stores an immutable pointer to `MOCK_VTABLE` for process-lifetime tests.
     unsafe impl Sync for StaticVm {}
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     static ATTACHED: AtomicBool = AtomicBool::new(false);
+    static DAEMON_ATTACH_RC: AtomicI32 = AtomicI32::new(JNI_OK);
     static ATTACH_DAEMON_CALLS: AtomicUsize = AtomicUsize::new(0);
     static ATTACH_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DETACH_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_ARGS: Mutex<Option<(jint, Option<String>, bool)>> = Mutex::new(None);
+    static LAST_ARGS: Mutex<Option<(i32, Option<String>, bool)>> = Mutex::new(None);
     static FAKE_ENV_SENTINEL: usize = 0x1234;
 
     fn fake_env_ptr() -> *mut c_void {
@@ -125,12 +160,12 @@ mod jni_attach_tests {
         if args.is_null() {
             return;
         }
-        // SAFETY: `with_jni_env` passes a valid `JavaVMAttachArgs` pointer for the call duration.
-        let a = unsafe { &*args.cast::<JavaVMAttachArgs>() };
+        // SAFETY: `with_attached_env` passes a live `JniAttachArgs` pointer for the call duration.
+        let a = unsafe { &*args.cast::<JniAttachArgs>() };
         let name = if a.name.is_null() {
             None
         } else {
-            // SAFETY: `with_jni_env` passes a NUL-terminated Modified UTF-8 string.
+            // SAFETY: `with_attached_env` passes a NUL-terminated Modified UTF-8 C string.
             let cstr = unsafe { CStr::from_ptr(a.name.cast_const()) };
             Some(cstr.to_string_lossy().into_owned())
         };
@@ -138,13 +173,13 @@ mod jni_attach_tests {
     }
 
     unsafe extern "system" fn mock_get_env(
-        _vm: *mut JavaVM,
+        _vm: *mut MockJavaVm,
         penv: *mut *mut c_void,
-        version: jint,
-    ) -> jint {
+        version: i32,
+    ) -> i32 {
         assert_eq!(version, JNI_VERSION_1_6);
         if ATTACHED.load(Ordering::SeqCst) {
-            // SAFETY: `penv` is a valid out-pointer from `with_jni_env`.
+            // SAFETY: `penv` is a valid out-pointer from `with_attached_env`.
             unsafe { *penv = fake_env_ptr() };
             JNI_OK
         } else {
@@ -153,42 +188,46 @@ mod jni_attach_tests {
     }
 
     unsafe extern "system" fn mock_attach_daemon(
-        _vm: *mut JavaVM,
+        _vm: *mut MockJavaVm,
         penv: *mut *mut c_void,
         args: *mut c_void,
-    ) -> jint {
-        // SAFETY: `args` and `penv` are valid pointers from `with_jni_env`.
+    ) -> i32 {
+        ATTACH_DAEMON_CALLS.fetch_add(1, Ordering::SeqCst);
+        let rc = DAEMON_ATTACH_RC.load(Ordering::SeqCst);
+        if rc != JNI_OK {
+            return rc;
+        }
+        // SAFETY: `args` and `penv` are valid pointers from `with_attached_env`.
         unsafe {
             record_args(args);
             *penv = fake_env_ptr();
         }
-        ATTACH_DAEMON_CALLS.fetch_add(1, Ordering::SeqCst);
         ATTACHED.store(true, Ordering::SeqCst);
         JNI_OK
     }
 
     unsafe extern "system" fn mock_attach(
-        _vm: *mut JavaVM,
+        _vm: *mut MockJavaVm,
         penv: *mut *mut c_void,
         args: *mut c_void,
-    ) -> jint {
-        // SAFETY: `args` and `penv` are valid pointers from `with_jni_env`.
+    ) -> i32 {
+        ATTACH_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: `args` and `penv` are valid pointers from `with_attached_env`.
         unsafe {
             record_args(args);
             *penv = fake_env_ptr();
         }
-        ATTACH_CALLS.fetch_add(1, Ordering::SeqCst);
         ATTACHED.store(true, Ordering::SeqCst);
         JNI_OK
     }
 
-    unsafe extern "system" fn mock_detach(_vm: *mut JavaVM) -> jint {
+    unsafe extern "system" fn mock_detach(_vm: *mut MockJavaVm) -> i32 {
         DETACH_CALLS.fetch_add(1, Ordering::SeqCst);
         ATTACHED.store(false, Ordering::SeqCst);
         JNI_OK
     }
 
-    static MOCK_VTABLE: SyncVtable = SyncVtable(JNIInvokeInterface_ {
+    static MOCK_VTABLE: SyncVtable = SyncVtable(MockJniInvokeInterface {
         reserved0: ptr::null_mut(),
         reserved1: ptr::null_mut(),
         reserved2: ptr::null_mut(),
@@ -201,8 +240,127 @@ mod jni_attach_tests {
 
     static MOCK_VM: StaticVm = StaticVm(UnsafeCell::new(ptr::addr_of!(MOCK_VTABLE.0)));
 
-    fn reset_mock(attached: bool) {
+    #[derive(Clone, Copy)]
+    struct PrimaryMockOps;
+
+    #[derive(Clone, Copy)]
+    struct SecondaryCrateMockOps;
+
+    unsafe fn invoke_get_env(vm: *mut c_void, penv: *mut *mut c_void, version: i32) -> Option<i32> {
+        let vm = vm.cast::<MockJavaVm>();
+        // SAFETY: `vm` points to `MOCK_VM` whose vtable is `'static`.
+        unsafe {
+            let vtable = (*vm).as_ref()?;
+            Some((vtable.GetEnv?)(vm, penv, version))
+        }
+    }
+
+    unsafe fn invoke_attach_daemon(
+        vm: *mut c_void,
+        penv: *mut *mut c_void,
+        args: &JniAttachArgs,
+    ) -> Option<i32> {
+        let vm = vm.cast::<MockJavaVm>();
+        let mut raw_args = *args;
+        // SAFETY: `vm` points to `MOCK_VM` and `raw_args` stays live across the call.
+        unsafe {
+            let vtable = (*vm).as_ref()?;
+            Some((vtable.AttachCurrentThreadAsDaemon?)(
+                vm,
+                penv,
+                ptr::from_mut(&mut raw_args).cast::<c_void>(),
+            ))
+        }
+    }
+
+    unsafe fn invoke_attach(
+        vm: *mut c_void,
+        penv: *mut *mut c_void,
+        args: &JniAttachArgs,
+    ) -> Option<i32> {
+        let vm = vm.cast::<MockJavaVm>();
+        let mut raw_args = *args;
+        // SAFETY: `vm` points to `MOCK_VM` and `raw_args` stays live across the call.
+        unsafe {
+            let vtable = (*vm).as_ref()?;
+            Some((vtable.AttachCurrentThread?)(
+                vm,
+                penv,
+                ptr::from_mut(&mut raw_args).cast::<c_void>(),
+            ))
+        }
+    }
+
+    unsafe fn invoke_detach(vm: *mut c_void) {
+        let vm = vm.cast::<MockJavaVm>();
+        // SAFETY: `vm` points to `MOCK_VM` whose vtable is `'static`.
+        unsafe {
+            if let Some(detach) = (*vm).as_ref().and_then(|v| v.DetachCurrentThread) {
+                let _ = detach(vm);
+            }
+        }
+    }
+
+    // SAFETY: delegates to `'static` `MOCK_VTABLE` following JNI 1.6 contracts.
+    unsafe impl JniInvokeOps for PrimaryMockOps {
+        unsafe fn get_env(vm: *mut c_void, penv: *mut *mut c_void, version: i32) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::get_env` contract.
+            unsafe { invoke_get_env(vm, penv, version) }
+        }
+        unsafe fn attach_daemon(
+            vm: *mut c_void,
+            penv: *mut *mut c_void,
+            args: &JniAttachArgs,
+        ) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::attach_daemon` contract.
+            unsafe { invoke_attach_daemon(vm, penv, args) }
+        }
+        unsafe fn attach(
+            vm: *mut c_void,
+            penv: *mut *mut c_void,
+            args: &JniAttachArgs,
+        ) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::attach` contract.
+            unsafe { invoke_attach(vm, penv, args) }
+        }
+        unsafe fn detach(vm: *mut c_void) {
+            // SAFETY: caller upholds `JniInvokeOps::detach` contract.
+            unsafe { invoke_detach(vm) }
+        }
+    }
+
+    // SAFETY: second distinct `JniInvokeOps` type simulating `rune-notify` sharing `rune-core`'s
+    // single TLS state and teardown guard with `rune`.
+    unsafe impl JniInvokeOps for SecondaryCrateMockOps {
+        unsafe fn get_env(vm: *mut c_void, penv: *mut *mut c_void, version: i32) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::get_env` contract.
+            unsafe { invoke_get_env(vm, penv, version) }
+        }
+        unsafe fn attach_daemon(
+            vm: *mut c_void,
+            penv: *mut *mut c_void,
+            args: &JniAttachArgs,
+        ) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::attach_daemon` contract.
+            unsafe { invoke_attach_daemon(vm, penv, args) }
+        }
+        unsafe fn attach(
+            vm: *mut c_void,
+            penv: *mut *mut c_void,
+            args: &JniAttachArgs,
+        ) -> Option<i32> {
+            // SAFETY: caller upholds `JniInvokeOps::attach` contract.
+            unsafe { invoke_attach(vm, penv, args) }
+        }
+        unsafe fn detach(vm: *mut c_void) {
+            // SAFETY: caller upholds `JniInvokeOps::detach` contract.
+            unsafe { invoke_detach(vm) }
+        }
+    }
+
+    fn reset_mock(attached: bool, daemon_rc: i32) {
         ATTACHED.store(attached, Ordering::SeqCst);
+        DAEMON_ATTACH_RC.store(daemon_rc, Ordering::SeqCst);
         ATTACH_DAEMON_CALLS.store(0, Ordering::SeqCst);
         ATTACH_CALLS.store(0, Ordering::SeqCst);
         DETACH_CALLS.store(0, Ordering::SeqCst);
@@ -210,17 +368,19 @@ mod jni_attach_tests {
     }
 
     #[test]
-    fn mock_vm_already_attached_daemon_cache_and_teardown_fallback() {
+    fn mock_vm_already_attached_daemon_cache_fallback_and_shared_teardown() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // 1. Already attached (`JNI_OK`): no attach, no TLS registration, no detach on thread exit.
-        reset_mock(true);
+        reset_mock(true, JNI_OK);
         std::thread::Builder::new()
             .name("rune-attached".into())
             .spawn(|| {
-                let vm = MOCK_VM.0.get();
-                let env = with_jni_env(vm, |e| e).expect("already-attached call must succeed");
-                assert_eq!(env.cast::<c_void>(), fake_env_ptr());
+                let vm = MOCK_VM.0.get().cast::<c_void>();
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                let env = unsafe { with_attached_env::<PrimaryMockOps, _>(vm, |e| e) }
+                    .expect("already-attached call must succeed");
+                assert_eq!(env, fake_env_ptr());
             })
             .unwrap()
             .join()
@@ -230,17 +390,23 @@ mod jni_attach_tests {
         assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
 
         // 2. Detached (`JNI_EDETACHED`): daemon-attaches once with thread name, stays cached
-        // across repeated calls, then detaches once via `pthread_key_create` destructor on exit.
-        reset_mock(false);
+        // across repeated calls from both crates, then detaches once on thread exit.
+        reset_mock(false, JNI_OK);
         std::thread::Builder::new()
             .name("rune-worker".into())
             .spawn(|| {
-                let vm = MOCK_VM.0.get();
-                assert!(with_jni_env(vm, |e| e).is_some());
+                let vm = MOCK_VM.0.get().cast::<c_void>();
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                assert!(unsafe { with_attached_env::<PrimaryMockOps, _>(vm, |e| e) }.is_some());
                 assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 0);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
-                assert!(with_jni_env(vm, |e| e).is_some());
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                assert!(
+                    unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) }.is_some()
+                );
                 assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 0);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
             })
             .unwrap()
@@ -252,15 +418,47 @@ mod jni_attach_tests {
         );
         assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 1);
 
-        // 3. TLS teardown (`state == 2`): attaches with thread name and synchronously detaches
-        // via `DetachGuard` without re-registering in `pthread_setspecific`.
-        reset_mock(false);
+        // 3. `AttachCurrentThreadAsDaemon` failure (`JNI_ERR`): falls back cleanly to
+        // `AttachCurrentThread` with `JniAttachArgs`, caches across calls, detaches once on exit.
+        reset_mock(false, JNI_ERR);
+        std::thread::Builder::new()
+            .name("rune-fallback".into())
+            .spawn(|| {
+                let vm = MOCK_VM.0.get().cast::<c_void>();
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                let env = unsafe { with_attached_env::<PrimaryMockOps, _>(vm, |e| e) }
+                    .expect("fallback attach must succeed");
+                assert_eq!(env, fake_env_ptr());
+                assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                assert!(unsafe { with_attached_env::<PrimaryMockOps, _>(vm, |e| e) }.is_some());
+                assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(ATTACH_CALLS.load(Ordering::SeqCst), 1);
+                assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            *LAST_ARGS.lock().unwrap(),
+            Some((JNI_VERSION_1_6, Some("rune-fallback".into()), true))
+        );
+        assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 1);
+
+        // 4. Shared TLS teardown (`state == 2`): a late call from the secondary crate observes
+        // teardown, attaches with thread name, and synchronously detaches without re-caching.
+        reset_mock(false, JNI_OK);
         std::thread::Builder::new()
             .name("rune-teardown".into())
             .spawn(|| {
-                let vm = MOCK_VM.0.get();
-                set_tls_state_for_test(2);
-                assert!(with_jni_env(vm, |e| e).is_some());
+                let vm = MOCK_VM.0.get().cast::<c_void>();
+                set_tls_state_for_test(STATE_TLS_TEARING_DOWN);
+                // SAFETY: `MOCK_VM` lives for the entire process.
+                assert!(
+                    unsafe { with_attached_env::<SecondaryCrateMockOps, _>(vm, |e| e) }.is_some()
+                );
                 assert_eq!(ATTACH_DAEMON_CALLS.load(Ordering::SeqCst), 1);
                 assert_eq!(DETACH_CALLS.load(Ordering::SeqCst), 1);
             })

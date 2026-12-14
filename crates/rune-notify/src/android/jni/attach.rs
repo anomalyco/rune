@@ -1,56 +1,12 @@
-//! Thread-local daemon JNI attachment with preserved Rust OS thread names.
-//!
-//! Detached Rust threads read their own name via `prctl(PR_GET_NAME)` (available since Android
-//! API 1), attach once via `AttachCurrentThreadAsDaemon` (falling back to `AttachCurrentThread`),
-//! and cache attachment for the thread's lifetime using a `pthread_key_create` destructor that
-//! detaches on thread exit. Already-attached threads (`GetEnv == JNI_OK`) take a single fast
-//! `GetEnv` call and are never registered in TLS or detached; calls during thread teardown or on
-//! TLS key failure fall back to a scoped [`DetachGuard`].
+//! Thread-local daemon JNI attachment for `rune-notify`, backed by [`rune_core::android_jni`] so
+//! `rune` and `rune-notify` share a single `TLS_STATE` and `pthread_key_create` teardown
+//! destructor across the process.
 
-use std::cell::Cell;
-use std::ffi::{c_int, c_ulong, c_void};
+use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
 
-use jni_sys::{
-    JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIEnv, JNIInvokeInterface_, JavaVM, JavaVMAttachArgs,
-};
-
-use crate::android_format::encode_modified_utf8_thread_name;
-
-const PR_GET_NAME: c_int = 16;
-const STATE_UNATTACHED: u8 = 0;
-const STATE_ATTACHED_CACHED: u8 = 1;
-const STATE_TLS_TEARING_DOWN: u8 = 2;
-
-type PthreadKey = c_int;
-
-unsafe extern "C" {
-    fn prctl(option: c_int, ...) -> c_int;
-    fn pthread_key_create(
-        key: *mut PthreadKey,
-        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
-    ) -> c_int;
-    fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> c_int;
-}
-
-static DETACH_KEY: OnceLock<Option<PthreadKey>> = OnceLock::new();
-
-thread_local! {
-    static TLS_STATE: Cell<u8> = const { Cell::new(STATE_UNATTACHED) };
-}
-
-struct DetachGuard(NonNull<JavaVM>);
-
-impl Drop for DetachGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is the live process `JavaVM*` that `with_raw_env` attached on this
-        // thread without TLS caching.
-        unsafe {
-            detach_vm(self.0.as_ptr());
-        }
-    }
-}
+use jni_sys::{JNIEnv, JNIInvokeInterface_, JavaVM, JavaVMAttachArgs};
+use rune_core::android_jni::{JniAttachArgs, JniInvokeOps, with_attached_env};
 
 /// Returns `vm`'s `JNIInvokeInterface_` function table when both `vm` and its table pointer are
 /// non-null.
@@ -66,77 +22,68 @@ unsafe fn vm_table<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface_> {
     unsafe { (*vm).as_ref() }
 }
 
-/// Detaches the current thread from `vm` when `vm` and its `DetachCurrentThread` slot are valid.
-///
-/// # Safety
-/// `vm` must be null or a valid `JavaVM*` attached on the calling thread.
-unsafe fn detach_vm(vm: *mut JavaVM) {
-    // SAFETY: caller guarantees `vm` is a valid `JavaVM*` attached on this thread.
-    unsafe {
-        if let Some(detach) = vm_table(vm).and_then(|t| t.DetachCurrentThread) {
-            let _ = detach(vm);
+#[derive(Clone, Copy)]
+struct NotifyJniOps;
+
+// SAFETY: delegates directly to `vm`'s typed `jni_sys::JNIInvokeInterface_` table while upholding
+// JNI 1.6 pointer and thread-affinity contracts.
+unsafe impl JniInvokeOps for NotifyJniOps {
+    unsafe fn get_env(vm: *mut c_void, penv: *mut *mut c_void, version: i32) -> Option<i32> {
+        let vm = vm.cast::<JavaVM>();
+        // SAFETY: `vm` is valid for the process lifetime and `penv` is a writable out-pointer.
+        unsafe {
+            let get_env = vm_table(vm)?.GetEnv?;
+            Some(get_env(vm, penv, version))
         }
     }
-}
 
-/// POSIX TLS key destructor registered via `pthread_key_create`: marks this thread as tearing
-/// down so late Rust TLS destructors fall back to scoped detachment, then detaches from ART.
-unsafe extern "C" fn detach_thread_on_exit(raw_vm: *mut c_void) {
-    if TLS_STATE.try_with(|state| state.set(STATE_TLS_TEARING_DOWN)).is_err() {}
-    if raw_vm.is_null() {
-        return;
+    unsafe fn attach_daemon(
+        vm: *mut c_void,
+        penv: *mut *mut c_void,
+        args: &JniAttachArgs,
+    ) -> Option<i32> {
+        let vm = vm.cast::<JavaVM>();
+        let mut raw_args = JavaVMAttachArgs {
+            version: args.version,
+            name: args.name,
+            group: args.group.cast(),
+        };
+        // SAFETY: `vm` is valid; `raw_args` lives across the call and `raw_args.name` is null or
+        // a valid NUL-terminated Modified UTF-8 string.
+        unsafe {
+            let attach = vm_table(vm)?.AttachCurrentThreadAsDaemon?;
+            Some(attach(vm, penv, ptr::from_mut(&mut raw_args).cast::<c_void>()))
+        }
     }
-    // SAFETY: `raw_vm` was stored on this thread via `pthread_setspecific` after a successful JNI
-    // attach to the process-lifetime `JavaVM*`.
-    unsafe {
-        detach_vm(raw_vm.cast::<JavaVM>());
-    }
-}
 
-fn detach_key() -> Option<PthreadKey> {
-    *DETACH_KEY.get_or_init(|| {
-        let mut key: PthreadKey = 0;
-        // SAFETY: `key` is valid aligned storage and `detach_thread_on_exit` matches POSIX's
-        // `extern "C" fn(*mut c_void)` destructor ABI.
-        let rc = unsafe { pthread_key_create(&mut key, Some(detach_thread_on_exit)) };
-        if rc == 0 { Some(key) } else { None }
-    })
-}
-
-fn read_current_thread_comm() -> Option<[u8; 16]> {
-    let mut comm = [0u8; 16];
-    // SAFETY: `PR_GET_NAME` writes at most 16 bytes (15 bytes + NUL) into `comm` and is
-    // available on every Android API level (unlike `pthread_getname_np`, which requires API 26).
-    let rc = unsafe {
-        prctl(
-            PR_GET_NAME,
-            comm.as_mut_ptr(),
-            0 as c_ulong,
-            0 as c_ulong,
-            0 as c_ulong,
-        )
-    };
-    if rc == 0 { Some(comm) } else { None }
-}
-
-fn try_cache_attached_thread(vm: *mut JavaVM) -> bool {
-    let can_cache = TLS_STATE
-        .try_with(|state| state.get() != STATE_TLS_TEARING_DOWN)
-        .unwrap_or(false);
-    if !can_cache {
-        return false;
+    unsafe fn attach(
+        vm: *mut c_void,
+        penv: *mut *mut c_void,
+        args: &JniAttachArgs,
+    ) -> Option<i32> {
+        let vm = vm.cast::<JavaVM>();
+        let mut raw_args = JavaVMAttachArgs {
+            version: args.version,
+            name: args.name,
+            group: args.group.cast(),
+        };
+        // SAFETY: `vm` is valid; `raw_args` lives across the call and `raw_args.name` is null or
+        // a valid NUL-terminated Modified UTF-8 string.
+        unsafe {
+            let attach = vm_table(vm)?.AttachCurrentThread?;
+            Some(attach(vm, penv, ptr::from_mut(&mut raw_args).cast::<c_void>()))
+        }
     }
-    let Some(key) = detach_key() else {
-        return false;
-    };
-    // SAFETY: `key` was created by `pthread_key_create` with `detach_thread_on_exit`, and `vm`
-    // is the process-lifetime `JavaVM*` currently attached on this thread.
-    let rc = unsafe { pthread_setspecific(key, vm.cast::<c_void>().cast_const()) };
-    if rc != 0 {
-        return false;
+
+    unsafe fn detach(vm: *mut c_void) {
+        let vm = vm.cast::<JavaVM>();
+        // SAFETY: `vm` is the live process `JavaVM*` currently attached on this thread.
+        unsafe {
+            if let Some(detach) = vm_table(vm).and_then(|t| t.DetachCurrentThread) {
+                let _ = detach(vm);
+            }
+        }
     }
-    if TLS_STATE.try_with(|state| state.set(STATE_ATTACHED_CACHED)).is_err() {}
-    true
 }
 
 /// Runs `f` with a non-null `JNIEnv*` attached to the current thread.
@@ -147,57 +94,11 @@ pub(super) unsafe fn with_raw_env<R>(
     vm: *mut JavaVM,
     f: impl FnOnce(NonNull<JNIEnv>) -> R,
 ) -> Option<R> {
-    let vm_nn = NonNull::new(vm)?;
-    let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is valid for the process lifetime per caller contract; `GetEnv` writes the
-    // calling thread's `JNIEnv*` into `env_ptr`.
-    let (vtable, rc) = unsafe {
-        let vtable = vm_table(vm)?;
-        let rc = (vtable.GetEnv?)(vm, &mut env_ptr, JNI_VERSION_1_6);
-        (vtable, rc)
-    };
-    let _detach = if rc == JNI_EDETACHED {
-        let mut name_buf = [0u8; 32];
-        let name = read_current_thread_comm()
-            .and_then(|comm| encode_modified_utf8_thread_name(&comm, &mut name_buf))
-            .unwrap_or(ptr::null_mut());
-        let mut args = JavaVMAttachArgs {
-            version: JNI_VERSION_1_6,
-            name,
-            group: ptr::null_mut(),
-        };
-        let args_ptr = ptr::from_mut(&mut args).cast::<c_void>();
-        // SAFETY: `vm` is valid; `args` and `name_buf` remain live across the attach call and
-        // `args.name` is null or a NUL-terminated Modified UTF-8 string inside `name_buf`.
-        let attach_rc = unsafe {
-            if let Some(attach_daemon) = vtable.AttachCurrentThreadAsDaemon {
-                let daemon_rc = attach_daemon(vm, &mut env_ptr, args_ptr);
-                if daemon_rc == JNI_OK && !env_ptr.is_null() {
-                    daemon_rc
-                } else if let Some(attach) = vtable.AttachCurrentThread {
-                    env_ptr = ptr::null_mut();
-                    attach(vm, &mut env_ptr, args_ptr)
-                } else {
-                    daemon_rc
-                }
-            } else {
-                let attach = vtable.AttachCurrentThread?;
-                attach(vm, &mut env_ptr, args_ptr)
-            }
-        };
-        if attach_rc != JNI_OK || env_ptr.is_null() {
-            return None;
-        }
-        if try_cache_attached_thread(vm) {
-            None
-        } else {
-            Some(DetachGuard(vm_nn))
-        }
-    } else if rc == JNI_OK {
-        None
-    } else {
-        return None;
-    };
-    let raw = NonNull::new(env_ptr.cast::<JNIEnv>())?;
-    Some(f(raw))
+    // SAFETY: caller upholds `vm`'s process-lifetime contract.
+    unsafe {
+        with_attached_env::<NotifyJniOps, _>(vm.cast::<c_void>(), |env| {
+            NonNull::new(env.cast::<JNIEnv>()).map(f)
+        })
+    }
+    .flatten()
 }

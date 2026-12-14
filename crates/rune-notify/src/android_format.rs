@@ -6,6 +6,7 @@
 //! runtime permission rules, payload roundtrips, and FIFO deduplication are deterministically
 //! verified without an Android device or emulator.
 
+#[cfg(test)]
 use std::ffi::c_char;
 use std::time::Duration;
 
@@ -519,64 +520,15 @@ pub(crate) const fn is_process_foreground(importance: i32) -> bool {
     importance == IMPORTANCE_FOREGROUND
 }
 
-/// Maximum non-NUL bytes the Linux kernel stores in `task_struct::comm` (`TASK_COMM_LEN - 1`).
-const MAX_COMM_BYTES: usize = 15;
-
 /// Encodes a raw 16-byte `prctl(PR_GET_NAME)` buffer into `out` as a NUL-terminated Modified
 /// UTF-8 C string suitable for `JavaVMAttachArgs::name`.
 ///
-/// Strips any incomplete trailing UTF-8 scalar truncated by the kernel at byte 15 and encodes
-/// supplementary scalars (`U+10000..=U+10FFFF`) as 6-byte CESU-8 surrogate pairs so ART CheckJNI
-/// never aborts on 4-byte standard UTF-8 sequences. Returns `None` when empty or invalid.
+/// Delegates to [`rune_core::android_jni::encode_modified_utf8_thread_name`] so `rune` and
+/// `rune-notify` share one canonical encoder.
+#[cfg(test)]
 pub(crate) fn encode_modified_utf8_thread_name(
     raw_comm: &[u8; 16],
     out: &mut [u8; 32],
 ) -> Option<*mut c_char> {
-    let raw_len = raw_comm[..MAX_COMM_BYTES]
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(MAX_COMM_BYTES);
-    let raw = &raw_comm[..raw_len];
-
-    let valid = match std::str::from_utf8(raw) {
-        Ok(s) => s,
-        Err(err) => std::str::from_utf8(&raw[..err.valid_up_to()]).unwrap_or(""),
-    };
-    if valid.is_empty() {
-        return None;
-    }
-
-    let mut pos = 0usize;
-    let mut utf8_buf = [0u8; 4];
-    for ch in valid.chars() {
-        let code = ch as u32;
-        if code <= 0xFFFF {
-            let encoded = ch.encode_utf8(&mut utf8_buf).as_bytes();
-            if pos + encoded.len() >= out.len() {
-                break;
-            }
-            out[pos..pos + encoded.len()].copy_from_slice(encoded);
-            pos += encoded.len();
-        } else {
-            if pos + 6 >= out.len() {
-                break;
-            }
-            let adjusted = code - 0x1_0000;
-            let high = 0xD800 + (adjusted >> 10);
-            let low = 0xDC00 + (adjusted & 0x3FF);
-            out[pos] = 0xE0 | ((high >> 12) as u8);
-            out[pos + 1] = 0x80 | (((high >> 6) & 0x3F) as u8);
-            out[pos + 2] = 0x80 | ((high & 0x3F) as u8);
-            out[pos + 3] = 0xE0 | ((low >> 12) as u8);
-            out[pos + 4] = 0x80 | (((low >> 6) & 0x3F) as u8);
-            out[pos + 5] = 0x80 | ((low & 0x3F) as u8);
-            pos += 6;
-        }
-    }
-
-    if pos == 0 {
-        return None;
-    }
-    out[pos] = 0;
-    Some(out.as_mut_ptr().cast::<c_char>())
+    rune_core::android_jni::encode_modified_utf8_thread_name(raw_comm, out)
 }

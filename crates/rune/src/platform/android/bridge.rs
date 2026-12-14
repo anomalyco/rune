@@ -12,7 +12,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub(super) mod attach;
+mod attach;
+#[cfg(test)]
 pub(super) mod thread_name;
 
 use jni_sys::{
