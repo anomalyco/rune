@@ -402,7 +402,7 @@ pub(in crate::window::host) fn prepare_window_render(
     };
     // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
     // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
-    let ui_prepared = if !compositor_active
+    let (ui_prepared, need_recovery_redraw) = if !compositor_active
         && !pose_arming
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
@@ -413,21 +413,22 @@ pub(in crate::window::host) fn prepare_window_render(
         let before = (
             rt.text.atlas.clock(),
             rt.text.atlas.outlines.generation(),
+            rt.text.atlas.resets(),
             rt.text.atlas.resident_caches.len(),
         );
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
         let invalidated = rt.text.atlas.clock() != before.0
             || rt.text.atlas.outlines.generation() != before.1
-            || rt.text.atlas.resident_caches.len() < before.2;
+            || rt.text.atlas.resets() != before.2
+            || rt.text.atlas.resident_caches.len() < before.3;
         if invalidated {
-            rt.invalidate();
+            rt.invalidate_rendered_text();
         }
-        let has_shadow = !invalidated
-            && renderer
-                .core
-                .held_instances(upload_paint, rt.instances.len())
-                .is_some();
+        let has_shadow = renderer
+            .core
+            .held_instances(upload_paint, rt.instances.len())
+            .is_some();
         if has_shadow {
             let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
             rt.frame.latch_default_ui_prepared(
@@ -442,10 +443,13 @@ pub(in crate::window::host) fn prepare_window_render(
         } else {
             rt.frame.clear_default_ui_prepared();
         }
-        !invalidated
+        (has_shadow || !invalidated, invalidated)
     } else {
-        false
+        (false, false)
     };
+    if need_recovery_redraw && let Some(l) = host.win.as_ref() {
+        l.request_redraw();
+    }
     profile.mark_uploaded();
     RenderPrep::Ready(PreparedWindowFrame {
         frame: drawable,

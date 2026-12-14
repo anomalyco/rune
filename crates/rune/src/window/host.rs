@@ -50,6 +50,9 @@ mod frame_move_tests;
 #[path = "host/park_gpu_tests.rs"]
 mod park_gpu_tests;
 #[cfg(test)]
+#[path = "host/rest_atlas_reclaim_tests.rs"]
+mod rest_atlas_reclaim_tests;
+#[cfg(test)]
 #[path = "host/rest_tests.rs"]
 mod rest_tests;
 

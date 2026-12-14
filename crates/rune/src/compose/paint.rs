@@ -124,18 +124,20 @@ pub(crate) fn draw_default_ui(
         let _upload = StageGuard::enter(FrameStage::Upload);
         renderer.set_fade_stops(rt.fade_stops());
         crate::frame::host_step::sync_effect_slices(renderer, rt);
-        let (clock_before, outlines_before, caches_before) = (
+        let (clock_before, outlines_before, resets_before, caches_before) = (
             rt.text.atlas.clock(),
             rt.text.atlas.outlines.generation(),
+            rt.text.atlas.resets(),
             rt.text.atlas.resident_caches.len(),
         );
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
         if rt.text.atlas.clock() != clock_before
             || rt.text.atlas.outlines.generation() != outlines_before
+            || rt.text.atlas.resets() != resets_before
             || rt.text.atlas.resident_caches.len() < caches_before
         {
-            rt.invalidate();
+            rt.invalidate_rendered_text();
         }
     }
     renderer.draw(encoder, target, clear);
@@ -175,7 +177,11 @@ fn try_consume_staged_pose_ui(
             base_stream_rev,
         } => {
             let fade_stops = rt.fade_stops();
-            let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
+            let (clock_before, outlines_before, resets_before) = (
+                rt.text.atlas.clock(),
+                rt.text.atlas.outlines.generation(),
+                rt.text.atlas.resets(),
+            );
             let armed_draw = {
                 let (paint, atlas) = (&rt.paint, &mut rt.text.atlas);
                 if let Some(bridge) = paint.present.as_deref()
@@ -209,8 +215,11 @@ fn try_consume_staged_pose_ui(
                     None
                 }
             };
-            if rt.text.atlas.clock() != clock_before || rt.text.atlas.outlines.generation() != outlines_before {
-                rt.invalidate();
+            if rt.text.atlas.clock() != clock_before
+                || rt.text.atlas.outlines.generation() != outlines_before
+                || rt.text.atlas.resets() != resets_before
+            {
+                rt.invalidate_rendered_text();
             }
             let Some(armed_draw) = armed_draw else {
                 if let Some(bridge) = rt.paint.present.as_deref_mut() {
@@ -260,9 +269,10 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
-        let (clock_before, outlines_before) = (
+        let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),
+            self.rt.core().text.atlas.resets(),
         );
         let paint = self.rt.paint_buffers_mut();
         self.ui.prepare(
@@ -274,8 +284,9 @@ impl<S: 'static> Frame<'_, S> {
         );
         if self.rt.core().text.atlas.clock() != clock_before
             || self.rt.core().text.atlas.outlines.generation() != outlines_before
+            || self.rt.core().text.atlas.resets() != resets_before
         {
-            self.rt.invalidate();
+            self.rt.core_mut().invalidate_rendered_text();
         }
     }
 
@@ -288,9 +299,10 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
-        let (clock_before, outlines_before) = (
+        let (clock_before, outlines_before, resets_before) = (
             self.rt.core().text.atlas.clock(),
             self.rt.core().text.atlas.outlines.generation(),
+            self.rt.core().text.atlas.resets(),
         );
         let paint = self.rt.paint_buffers_mut();
         let out = self
@@ -298,8 +310,9 @@ impl<S: 'static> Frame<'_, S> {
             .prepare_lists(self.device, self.queue, paint.atlas, lists, self.size);
         if self.rt.core().text.atlas.clock() != clock_before
             || self.rt.core().text.atlas.outlines.generation() != outlines_before
+            || self.rt.core().text.atlas.resets() != resets_before
         {
-            self.rt.invalidate();
+            self.rt.core_mut().invalidate_rendered_text();
         }
         out
     }
