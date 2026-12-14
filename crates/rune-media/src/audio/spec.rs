@@ -325,6 +325,12 @@ pub(crate) trait SinkDevice: Send {
     /// frames confirmed accepted by the OS device.
     fn write(&mut self, pcm: &[u8]) -> Result<usize, SinkError>;
 
+    /// Flushes any sub-buffer PCM frames staged inside the sink into the OS device so short clips
+    /// and trailing stream tails start and drain cleanly.
+    fn flush_pending(&mut self) -> Result<(), SinkError> {
+        Ok(())
+    }
+
     /// Frames already accepted by [`write`](Self::write) that have not yet reached the speakers.
     fn latency_frames(&mut self) -> Result<u64, SinkError>;
 

@@ -474,7 +474,7 @@ impl DriverState {
         let Some(dev) = self.device.as_deref_mut() else {
             return Work::Exit;
         };
-        let lat_res = dev.latency_frames();
+        let lat_res = dev.flush_pending().and_then(|()| dev.latency_frames());
         if let Err(SinkError::Rebind(reason)) = lat_res {
             return self.rebind_device(shared, reason);
         }
