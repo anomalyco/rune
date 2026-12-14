@@ -288,3 +288,93 @@ fn key_hasher_resists_operand_swap_lane_swap_and_zero_trap_collisions() {
         "short-path zero-factor write must not erase prior hasher state"
     );
 }
+
+#[test]
+fn key_hasher_additive_lane_mixer_resists_k1_k2_k3_and_negated_constant_sweeps() {
+    let pack32 = |a: u64, b: u64, c: u64, d: u64| {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&a.to_le_bytes());
+        out[8..16].copy_from_slice(&b.to_le_bytes());
+        out[16..24].copy_from_slice(&c.to_le_bytes());
+        out[24..32].copy_from_slice(&d.to_le_bytes());
+        out
+    };
+    let pack16 = |a: u64, b: u64| {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&a.to_le_bytes());
+        out[8..16].copy_from_slice(&b.to_le_bytes());
+        out
+    };
+
+    for i in 0..64u64 {
+        let bit = 1u64 << i;
+        let w0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(3);
+        let w1 = i.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(5);
+        let w2 = i.wrapping_mul(0x94d0_49bb_1331_11eb).wrapping_add(7);
+        let w3 = i.wrapping_mul(0xa076_1d64_78bd_642f).wrapping_add(11);
+
+        // 32-byte loop and 17..31-byte remainder: w1 in {HASH_K2, -HASH_K2}
+        for w1_trap in [HASH_K2, HASH_K2.wrapping_neg()] {
+            assert_ne!(
+                hash_slice(&pack32(w0, w1_trap, w2, w3)),
+                hash_slice(&pack32(w0 ^ bit, w1_trap, w2, w3)),
+                "32-byte w1 trap ({w1_trap:#x}) masked w0 bit {i}"
+            );
+            let mut r24_a = [0u8; 24];
+            let mut r24_b = [0u8; 24];
+            r24_a[0..8].copy_from_slice(&w0.to_le_bytes());
+            r24_a[8..16].copy_from_slice(&w1_trap.to_le_bytes());
+            r24_a[16..24].copy_from_slice(&w3.to_le_bytes());
+            r24_b[0..8].copy_from_slice(&(w0 ^ bit).to_le_bytes());
+            r24_b[8..16].copy_from_slice(&w1_trap.to_le_bytes());
+            r24_b[16..24].copy_from_slice(&w3.to_le_bytes());
+            assert_ne!(
+                hash_slice(&r24_a),
+                hash_slice(&r24_b),
+                "24-byte w1 trap ({w1_trap:#x}) masked w0 bit {i}"
+            );
+        }
+
+        // 32-byte loop and 17..31-byte remainder: w3 in {HASH_K3, -HASH_K3}
+        for w3_trap in [HASH_K3, HASH_K3.wrapping_neg()] {
+            assert_ne!(
+                hash_slice(&pack32(w0, w1, w2, w3_trap)),
+                hash_slice(&pack32(w0, w1, w2 ^ bit, w3_trap)),
+                "32-byte w3 trap ({w3_trap:#x}) masked w2 bit {i}"
+            );
+            let mut r24_a = [0u8; 24];
+            let mut r24_b = [0u8; 24];
+            r24_a[0..8].copy_from_slice(&w0.to_le_bytes());
+            r24_a[8..16].copy_from_slice(&w2.to_le_bytes());
+            r24_a[16..24].copy_from_slice(&w3_trap.to_le_bytes());
+            r24_b[0..8].copy_from_slice(&w0.to_le_bytes());
+            r24_b[8..16].copy_from_slice(&(w2 ^ bit).to_le_bytes());
+            r24_b[16..24].copy_from_slice(&w3_trap.to_le_bytes());
+            assert_ne!(
+                hash_slice(&r24_a),
+                hash_slice(&r24_b),
+                "24-byte w3 trap ({w3_trap:#x}) masked w2 bit {i}"
+            );
+        }
+
+        // <=16-byte path: b in {HASH_K1, -HASH_K1, 16 - HASH_K1}
+        for b_trap in [HASH_K1, HASH_K1.wrapping_neg(), 16u64.wrapping_sub(HASH_K1)] {
+            assert_ne!(
+                hash_slice(&pack16(w0, b_trap)),
+                hash_slice(&pack16(w0 ^ bit, b_trap)),
+                "16-byte b trap ({b_trap:#x}) masked a bit {i}"
+            );
+            let mut seq_a = KeyHasher::default();
+            seq_a.write(&w0.to_le_bytes());
+            seq_a.write(&pack16(w2, b_trap));
+            let mut seq_b = KeyHasher::default();
+            seq_b.write(&(w0 ^ bit).to_le_bytes());
+            seq_b.write(&pack16(w2, b_trap));
+            assert_ne!(
+                seq_a.finish(),
+                seq_b.finish(),
+                "16-byte sequential b trap ({b_trap:#x}) erased prior state bit {i}"
+            );
+        }
+    }
+}

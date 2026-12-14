@@ -76,8 +76,9 @@ impl Hasher for KeyHasher {
                 (0, 0)
             };
             let s = self.0;
-            self.0 = folded_mul(s ^ a ^ HASH_K0, b ^ HASH_K1 ^ (len as u64))
-                ^ s.rotate_left(27).wrapping_add(a ^ b.rotate_left(13));
+            self.0 = folded_mul(s ^ a ^ HASH_K0, b.wrapping_add(HASH_K1) ^ (len as u64))
+                ^ s.rotate_left(27)
+                    .wrapping_add(a.wrapping_add(b.rotate_left(13)));
             return;
         }
         let mut s0 = self.0 ^ HASH_K0;
@@ -88,10 +89,12 @@ impl Hasher for KeyHasher {
             let w1 = read_u64_le(chunk, 8);
             let w2 = read_u64_le(chunk, 16);
             let w3 = read_u64_le(chunk, 24);
-            s0 = folded_mul(w0 ^ s0, w1 ^ HASH_K2)
-                ^ s0.rotate_left(27).wrapping_add(w0 ^ w1.rotate_left(13));
-            s1 = folded_mul(w2 ^ s1, w3 ^ HASH_K3)
-                ^ s1.rotate_left(31).wrapping_add(w2 ^ w3.rotate_left(17));
+            s0 = folded_mul(w0 ^ s0, w1.wrapping_add(HASH_K2))
+                ^ s0.rotate_left(27)
+                    .wrapping_add(w0.wrapping_add(w1.rotate_left(13)));
+            s1 = folded_mul(w2 ^ s1, w3.wrapping_add(HASH_K3))
+                ^ s1.rotate_left(31)
+                    .wrapping_add(w2.wrapping_add(w3.rotate_left(17)));
         }
         let rem = chunks.remainder();
         let rlen = rem.len();
@@ -100,10 +103,12 @@ impl Hasher for KeyHasher {
             let w1 = read_u64_le(rem, 8);
             let w2 = read_u64_le(rem, rlen - 16);
             let w3 = read_u64_le(rem, rlen - 8);
-            s0 = folded_mul(w0 ^ s0, w1 ^ HASH_K2)
-                ^ s0.rotate_left(27).wrapping_add(w0 ^ w1.rotate_left(13));
-            s1 = folded_mul(w2 ^ s1, w3 ^ HASH_K3)
-                ^ s1.rotate_left(31).wrapping_add(w2 ^ w3.rotate_left(17));
+            s0 = folded_mul(w0 ^ s0, w1.wrapping_add(HASH_K2))
+                ^ s0.rotate_left(27)
+                    .wrapping_add(w0.wrapping_add(w1.rotate_left(13)));
+            s1 = folded_mul(w2 ^ s1, w3.wrapping_add(HASH_K3))
+                ^ s1.rotate_left(31)
+                    .wrapping_add(w2.wrapping_add(w3.rotate_left(17)));
         } else if rlen > 0 {
             let tail = &bytes[len - 16..];
             let t0 = read_u64_le(tail, 0);
