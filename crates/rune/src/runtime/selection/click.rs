@@ -6,6 +6,7 @@
 //! `extend`.
 use std::collections::VecDeque;
 
+pub(in crate::runtime) use super::field_lines::{geometry_word_hit, hit_input_geometry, resolve_input_hit};
 use super::selectable::Unit;
 use super::*;
 
@@ -447,14 +448,11 @@ impl RuntimeCore {
     /// Whether dragging from `from` to `to` in text field `i` selects a non-empty range.
     pub(in crate::runtime) fn input_drag_selects(&self, i: usize, from: (f32, f32), to: (f32, f32)) -> bool {
         if from == to { return false; }
-        let n = &self.tree.nodes[i];
-        let Some(inp) = n.input.as_deref() else { return false };
-        let g = inp.geometry.as_deref();
-        let hit_at = |(x, y): (f32, f32)| super::field_lines::resolve_input_hit(
-            &inp.edit, g.zip(self.input_geometry_point(i, x, y)),
-            n.text_layout().zip(self.input_text_point(i, x, y)), self.env.scale, inp.single_line,
-        );
-        let (Some(ha), Some(hb)) = (hit_at(from), hit_at(to)) else { return false };
+        let Some(inp) = self.tree.nodes[i].input.as_deref() else { return false };
+        let (Some(ha), Some(hb)) = (
+            self.input_hit_at(i, &inp.edit, from.0, from.1, inp.single_line),
+            self.input_hit_at(i, &inp.edit, to.0, to.1, inp.single_line),
+        ) else { return false };
         unit_at(&inp.edit, ha, Unit::Char) != unit_at(&inp.edit, hb, Unit::Char)
     }
 
@@ -589,16 +587,17 @@ impl RuntimeCore {
         let (offset, glyph_offset) = if n.is_secure() || !x.is_finite() || !y.is_finite() {
             (None, None)
         } else if let Some(inp) = n.input.as_deref() {
-            let g = inp.geometry.as_deref();
-            let pt = self.input_text_point(i, x, y);
-            if let Some(h) = super::field_lines::resolve_input_hit(
-                &inp.edit, g.zip(self.input_geometry_point(i, x, y)), n.text_layout().zip(pt), self.env.scale, inp.single_line,
-            ) {
-                let glyph = if g.is_some() {
-                    Some(h.caret)
-                } else if let (Some(laid), Some([tx, ty]), Some(spec)) = (n.text_layout(), pt, n.text()) {
-                    super::additive::input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), laid.view(), h, tx, ty, self.env.scale)
-                } else { None };
+            if let Some((lines, [gx, gy])) = inp.geometry.as_deref().zip(self.input_geometry_point(i, x, y))
+                && let Some(h) = super::field_lines::hit_input_geometry(&inp.edit, lines, gx, gy)
+            {
+                (Some(h.caret), super::field_lines::geometry_glyph_offset(&inp.edit, lines, gx, gy))
+            } else if let (Some(laid), Some([tx, ty])) = (n.text_layout(), self.input_text_point(i, x, y)) {
+                let flow = laid.view();
+                let s = self.env.scale;
+                let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
+                let glyph = n
+                    .text()
+                    .and_then(|spec| super::additive::input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
                 (Some(h.caret), glyph)
             } else { (None, None) }
         } else { (None, None) };

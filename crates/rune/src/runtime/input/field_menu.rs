@@ -4,7 +4,6 @@
 //! (`El::on_spellcheck`) and, where there are dictionaries to choose, its Spellcheck Languages
 //! (`El::on_spellcheck_languages`). A field with its own `on_secondary_press` shows that instead.
 //! The items read the app's names for them (`rune::set_labels`) each time the menu opens.
-use super::input_click::hit;
 use super::*;
 use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
@@ -201,6 +200,8 @@ impl RuntimeCore {
         let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
+        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
@@ -215,10 +216,21 @@ impl RuntimeCore {
             e.set_single_line(single);
             let before = (e.anchor, e.focus);
             let mut hit_offset = None;
-            if let (Some([tx, ty]), Some(l)) = (point, layout.as_ref().map(TextLayout::view))
-                && e.preedit().is_none()
-            {
-                let h = hit(e, l, tx, ty, s, single);
+            let geom_hit = e.preedit().is_none().then(|| {
+                geometry
+                    .as_deref()
+                    .zip(geom_point)
+                    .and_then(|(lines, [gx, gy])| {
+                        super::input_click::hit_input_geometry(e, lines, gx, gy)
+                            .map(|h| (h, lines, gx, gy))
+                    })
+            }).flatten();
+            let resolved_hit = geom_hit.map(|(h, ..)| h).or_else(|| {
+                e.preedit().is_none().then(|| {
+                    super::input_click::resolve_input_hit(e, None, layout.as_ref().zip(point), s, single)
+                }).flatten()
+            });
+            if let Some(h) = resolved_hit {
                 let caret = h.caret;
                 hit_offset = Some(caret);
                 let (a, b) = e.range();
@@ -239,7 +251,19 @@ impl RuntimeCore {
                                 .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
                         })
-                        .or_else(|| select_word.then(|| Self::field_word_hit(e, l, h, tx, ty, s, single)).flatten());
+                        .or_else(|| {
+                            select_word
+                                .then(|| {
+                                    if let Some((_, lines, gx, gy)) = geom_hit {
+                                        super::input_click::geometry_word_hit(e, lines, h, gx, gy)
+                                    } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
+                                        Self::field_word_hit(e, l, h, tx, ty, s, single)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .flatten()
+                        });
                     match word {
                         Some((wa, wb)) => e.set_selection(wa, wb),
                         None => {

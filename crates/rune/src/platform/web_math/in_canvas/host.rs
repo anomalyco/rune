@@ -59,6 +59,9 @@ pub(crate) struct InCanvasManager {
     pub(super) pending_hidden_slots: Vec<usize>,
     pub(super) waker: Waker,
     pub(super) live_waker: Waker,
+    /// Shared wall-clock origin passed to every started in-canvas window and overlay so child
+    /// wake deadlines share one consistent timeline with the hosting canvas.
+    pub(super) wall_start: crate::time::Instant,
 }
 
 
@@ -105,7 +108,22 @@ impl InCanvasManager {
             pending_hidden_slots: Vec::new(),
             waker,
             live_waker,
+            wall_start: crate::time::now(),
         }
+    }
+
+    /// Shared wall-clock origin assigned to every started in-canvas window and overlay.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn wall_start(&self) -> crate::time::Instant {
+        self.wall_start
+    }
+
+    /// Updates the shared wall-clock origin for future and already-started in-canvas slots.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_wall_start(&mut self, start: crate::time::Instant) {
+        self.wall_start = start;
+        self.for_each_rt_mut(|rt| rt.wall_start = Some(start));
     }
 
     #[inline]
@@ -306,6 +324,7 @@ impl InCanvasManager {
             self.env(),
             self.waker.clone(),
             self.live_waker.clone(),
+            self.wall_start,
         );
         self.alloc_slot(Slot::Overlay(ov))
     }
@@ -410,10 +429,11 @@ impl InCanvasManager {
         let canvas = self.canvas_size;
         let wake = self.waker.clone();
         let live_wake = self.live_waker.clone();
+        let wall_start = self.wall_start;
         let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
             return false;
         };
-        win.ensure_started(canvas, env, wake, live_wake);
+        win.ensure_started(canvas, env, wake, live_wake, wall_start);
         let was_visible = win.visible();
         win.set_visible_flag(true);
         win.sync_handle_placement(canvas, env.scale);
