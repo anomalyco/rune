@@ -2,30 +2,30 @@
 //!
 //! - When `delta == 0` and the dirty slice matches `mid`, returns the existing `SharedSpans`
 //!   untouched (`0` allocations, `0` writes).
-//! - When `old` is uniquely owned (`Rc::strong_count == 1`) and the span count is unchanged
-//!   (`mid.len() == suf_i - pre`, the common case while typing inside an identifier, string, or
-//!   comment), mutates the `Rc<[ColorSpan]>` / `Rc<[Span]>` directly in place via `Rc::get_mut`
-//!   (`0` allocations, `0` prefix copies, `0` suffix shifts when `delta == 0`).
-//! - When the total span count changes or `old` is still shared with a live frame / snapshot,
-//!   updates a persistent `SpliceBuf` in place and publishes a CoW `Rc` snapshot.
+//! - For unweighted `ColorShared`: when uniquely owned (`Rc::strong_count == 1`) and span count is
+//!   unchanged (`mid.len() == suf_i - pre`), mutates `Rc<[ColorSpan]>` in place via `Rc::get_mut`
+//!   (`0` allocations); otherwise updates a persistent `SpliceBuf` and publishes a CoW `Rc`.
+//! - For weighted `SharedCertifiedVec(Rc<CertifiedSpans>)`: when uniquely owned, splices the inner
+//!   `Vec<Span>` directly in place via `try_splice_certified_in_place` even when adding or removing
+//!   spans (`0` `CertifiedSpans` clones, `0` `Rc` reallocations); when shared, performs a single CoW
+//!   clone and in-place splice.
 
 use std::ops::Range;
 use std::rc::Rc;
 
 use rune::text::CertifiedSpans;
-use rune::{ColorSpan, SharedSpans, Span};
+use rune::{ColorSpan, SharedSpans};
 use rune_highlights::{LineEnding, LineStatus};
 
 use crate::syntax::{Highlight, SyntaxSession, SyntaxTheme};
 
-/// Persistent owned backing buffer for CoW splicing when span count changes or `old` is shared.
+/// Persistent owned `ColorSpan` buffer for CoW splicing when span count changes or `old` is shared.
 /// Cleared on `trim_unused` / `rest` / snapshot swaps so `SYNTAX_GAUGE` stays exact.
 #[derive(Default)]
 pub(super) enum SpliceBuf {
     #[default]
     Empty,
     Color(Vec<ColorSpan>),
-    Weighted(Rc<CertifiedSpans>),
 }
 
 impl SpliceBuf {
@@ -39,7 +39,6 @@ impl SpliceBuf {
         match self {
             Self::Empty => 0,
             Self::Color(v) => v.capacity().saturating_mul(size_of::<ColorSpan>()),
-            Self::Weighted(rc) => rc.capacity().saturating_mul(size_of::<Span>()),
         }
     }
 }
@@ -48,8 +47,8 @@ impl SpliceBuf {
 pub(super) struct SpliceOutcome {
     pub(super) spans: SharedSpans,
     pub(super) end_byte: usize,
-    /// `true` when `old` was mutated in place (`Rc::get_mut`, zero reallocation), so `old` must
-    /// not be rotated into `prev` as an earlier snapshot.
+    /// `true` when `old` was mutated in place (`Rc::get_mut`, zero `Rc` reallocation), so `old`
+    /// must not be rotated into `prev` as an earlier snapshot.
     pub(super) mutated_in_place: bool,
     /// `true` when `SpliceBuf` is synced with `spans`.
     pub(super) keep_buf: bool,
@@ -135,7 +134,7 @@ pub(super) fn collect_range_spans(
         let end_b = decode_session_lines(session, lines, start_byte, include_pending, |hl, off| {
             theme.append_certified_spans(hl, off, &mut out);
         });
-        (SharedSpans::from_certified_shared(out), end_b)
+        (SharedSpans::from_certified_rc(Rc::new(out)), end_b)
     }
 }
 
@@ -255,31 +254,21 @@ pub(super) fn splice_session_lines(
         let eb = decode_session_lines(session, start_line..end_line, start_byte, false, |hl, off| {
             theme.append_certified_spans(hl, off, &mut mid);
         });
-        let (pre, suf_i, unchanged, can_shift_in_place) = {
+        let (pre, suf_i, unchanged) = {
             let old_s = old.as_slice();
             let oe = old_end_for(eb);
             let pre = old_s.partition_point(|s| s.end <= os);
             let suf_i = old_s.partition_point(|s| s.start < oe).max(pre);
             let unchanged = delta == 0 && &old_s[pre..suf_i] == mid.as_slice();
-            let suf = &old_s[suf_i..];
-            let safe = suffix_shift_safe(suf.first().map(|s| s.start), suf.last().map(|s| s.end), delta);
-            (pre, suf_i, unchanged, mid.len() == suf_i - pre && safe)
+            (pre, suf_i, unchanged)
         };
         if unchanged {
-            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false, keep_buf: true };
+            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false, keep_buf: false };
         }
-        // Zero-allocation in-place mutation when uniquely owned and span count is unchanged.
-        if can_shift_in_place
-            && old.try_edit_spans_in_place(|slice| {
-                slice[pre..suf_i].clone_from_slice(mid.as_slice());
-                if delta != 0 {
-                    for sp in &mut slice[suf_i..] {
-                        sp.start = (sp.start as isize + delta) as u32;
-                        sp.end = (sp.end as isize + delta) as u32;
-                    }
-                }
-            })
-        {
+        let mut mid_vec = mid.into_vec();
+        // Zero-clone in-place splice inside `Rc<CertifiedSpans>` when uniquely owned — works for
+        // equal, growing, AND shrinking span counts without reallocating the `Rc`!
+        if old.try_splice_certified_in_place(pre..suf_i, &mut mid_vec, delta) {
             return SpliceOutcome {
                 spans: std::mem::take(old),
                 end_byte: eb,
@@ -287,46 +276,13 @@ pub(super) fn splice_session_lines(
                 keep_buf: false,
             };
         }
-        let old_s = old.as_slice();
-        let mid_vec = mid.into_vec();
-        let mid_len = mid_vec.len();
-        let cert_rc = match buf {
-            SpliceBuf::Weighted(rc) if rc.len() == old_s.len() => rc,
-            _ => {
-                *buf = SpliceBuf::Weighted(Rc::new(CertifiedSpans::from_spans(old_s.to_vec())));
-                let SpliceBuf::Weighted(rc) = buf else { unreachable!() };
-                rc
-            }
+        // CoW path when `old` is shared with a live frame / snapshot: clone once, splice in place.
+        let mut cert = match old.as_certified_rc() {
+            Some(rc) => (**rc).clone(),
+            None => CertifiedSpans::from_spans(old.as_slice().to_vec()),
         };
-        let cert = Rc::make_mut(cert_rc);
-        let mut v = std::mem::take(cert).into_vec();
-        v.splice(pre..suf_i, mid_vec);
-        if delta != 0 {
-            let tail_start = pre + mid_len;
-            let mut write = tail_start;
-            for read in tail_start..v.len() {
-                let st = v[read].start as isize + delta;
-                let en = v[read].end as isize + delta;
-                if let (Ok(s), Ok(e)) = (u32::try_from(st), u32::try_from(en))
-                    && s < e
-                {
-                    if write != read {
-                        v[write] = v[read].clone();
-                    }
-                    v[write].start = s;
-                    v[write].end = e;
-                    write += 1;
-                }
-            }
-            v.truncate(write);
-        }
-        *cert = CertifiedSpans::from_spans(v);
-        // CoW snapshot when span count changed or `old` is shared with a live frame / snapshot.
-        let spans = if cert.is_empty() {
-            SharedSpans::EMPTY
-        } else {
-            SharedSpans::from_certified_shared(cert.clone())
-        };
-        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false, keep_buf: true }
+        cert.splice_in_place(pre..suf_i, mid_vec, delta);
+        let spans = SharedSpans::from_certified_rc(Rc::new(cert));
+        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false, keep_buf: false }
     }
 }

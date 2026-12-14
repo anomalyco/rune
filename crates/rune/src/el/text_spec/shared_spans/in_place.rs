@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::text::{ColorSpan, Span, SpanProof};
+use crate::text::{CertifiedSpans, ColorSpan, Span, SpanProof};
 
 use super::{SealedSpanProof, SharedSpans, spans_already_flat};
 
@@ -38,12 +38,35 @@ impl SharedSpans {
         Self::SharedCertified(rc, sealed)
     }
 
+    /// Wraps an `Rc<CertifiedSpans>` zero-copy while preserving its `SpanProof` (`Empty` when empty).
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_certified_rc(spans: Rc<CertifiedSpans>) -> Self {
+        if spans.is_empty() {
+            Self::Empty
+        } else {
+            let sealed = SealedSpanProof::for_spans(spans.proof(), spans.as_slice());
+            Self::SharedCertifiedVec(spans, sealed)
+        }
+    }
+
+    /// Returns the underlying `Rc<CertifiedSpans>` when backed by `SharedCertifiedVec`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn as_certified_rc(&self) -> Option<&Rc<CertifiedSpans>> {
+        match self {
+            Self::SharedCertifiedVec(rc, _) => Some(rc),
+            _ => None,
+        }
+    }
+
     /// Whether `self` and `other` share the same reference-counted backing slice (or are both empty).
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
             (Self::ColorShared(a, _), Self::ColorShared(b, _)) => Rc::ptr_eq(a, b),
+            (Self::SharedCertifiedVec(a, _), Self::SharedCertifiedVec(b, _)) => Rc::ptr_eq(a, b),
             (
                 Self::Shared(a) | Self::SharedCertified(a, _),
                 Self::Shared(b) | Self::SharedCertified(b, _),
@@ -73,36 +96,25 @@ impl SharedSpans {
         true
     }
 
-    /// Mutates the backing `Rc<[Span]>` slice in place when uniquely owned (`Rc::strong_count == 1`),
-    /// updating its `SpanProof` on return. Returns `true` when mutated in place (zero allocation).
+    /// Splices `range` with `replacement` directly inside the backing `Rc<CertifiedSpans>` when
+    /// uniquely owned (`Rc::strong_count == 1`), shifting downstream spans by `delta` and updating
+    /// `SpanProof` without cloning the collection or reallocating the `Rc`.
     #[doc(hidden)]
-    pub fn try_edit_spans_in_place(&mut self, f: impl FnOnce(&mut [Span])) -> bool {
-        match self {
-            Self::SharedCertified(rc, proof) => {
-                let Some(slice) = Rc::get_mut(rc) else { return false };
-                f(slice);
-                let p = SpanProof::verify(slice);
-                if p != SpanProof::UNCERTIFIED {
-                    *proof = SealedSpanProof::for_spans(p, slice);
-                    return true;
-                }
-                let rc = Rc::clone(rc);
-                *self = Self::Shared(rc);
-                true
-            }
-            Self::Shared(rc) => {
-                let Some(slice) = Rc::get_mut(rc) else { return false };
-                f(slice);
-                let p = SpanProof::verify(slice);
-                if p != SpanProof::UNCERTIFIED {
-                    let sealed = SealedSpanProof::for_spans(p, slice);
-                    let rc = Rc::clone(rc);
-                    *self = Self::SharedCertified(rc, sealed);
-                }
-                true
-            }
-            _ => false,
+    pub fn try_splice_certified_in_place(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: &mut Vec<Span>,
+        delta: isize,
+    ) -> bool {
+        let Self::SharedCertifiedVec(rc, sealed) = self else { return false };
+        let Some(cert) = Rc::get_mut(rc) else { return false };
+        cert.splice_in_place(range, std::mem::take(replacement), delta);
+        if cert.is_empty() {
+            *self = Self::Empty;
+        } else {
+            *sealed = SealedSpanProof::for_spans(cert.proof(), cert.as_slice());
         }
+        true
     }
 
     /// Attaches `self` to a `text`, `rich`, or `text_input` element zero-copy while preserving
@@ -122,6 +134,7 @@ impl SharedSpans {
                     Self::ColorShared(rc, p) => Self::ColorShared(rc, p),
                     Self::SharedCertified(rc, p) if p.0.is_sorted_disjoint() => Self::SharedCertified(rc, p),
                     Self::OwnedCertified(b, p) if p.0.is_sorted_disjoint() => Self::OwnedCertified(b, p),
+                    Self::SharedCertifiedVec(rc, p) if p.0.is_sorted_disjoint() => Self::SharedCertifiedVec(rc, p),
                     Self::Shared(rc) if spans_already_flat(&rc) => Self::Shared(rc),
                     other => Self::from_vec(crate::text::flatten_spans(&other.to_spans_vec())),
                 };

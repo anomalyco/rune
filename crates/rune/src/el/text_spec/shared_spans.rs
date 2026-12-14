@@ -41,6 +41,10 @@ pub enum SharedSpans {
     #[doc(hidden)]
     #[non_exhaustive]
     ColorShared(Rc<[ColorSpan]>, SealedSpanProof),
+    /// Shared, reference-counted [`CertifiedSpans`] supporting zero-clone in-place splicing when unique.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    SharedCertifiedVec(Rc<CertifiedSpans>, SealedSpanProof),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -133,6 +137,7 @@ impl SharedSpans {
             Self::Shared(rc) | Self::SharedCertified(rc, _) => rc.len(),
             Self::Owned(b) | Self::OwnedCertified(b, _) => b.len(),
             Self::ColorShared(rc, _) => rc.len(),
+            Self::SharedCertifiedVec(rc, _) => rc.len(),
         }
     }
 
@@ -287,6 +292,14 @@ impl SharedSpans {
                     0
                 }
             }
+            Self::SharedCertifiedVec(rc, _) => {
+                if Rc::strong_count(rc) == 1 {
+                    std::mem::size_of::<CertifiedSpans>()
+                        .saturating_add(rc.capacity().saturating_mul(std::mem::size_of::<Span>()))
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -298,7 +311,8 @@ impl SharedSpans {
             Self::Shared(_) | Self::Owned(_) => SpanProof::UNCERTIFIED,
             Self::SharedCertified(_, p)
             | Self::OwnedCertified(_, p)
-            | Self::ColorShared(_, p) => p.0,
+            | Self::ColorShared(_, p)
+            | Self::SharedCertifiedVec(_, p) => p.0,
         }
     }
 
@@ -333,6 +347,7 @@ impl SharedSpans {
             Self::Empty | Self::ColorShared(_, _) => &[],
             Self::Shared(rc) | Self::SharedCertified(rc, _) => rc,
             Self::Owned(b) | Self::OwnedCertified(b, _) => b,
+            Self::SharedCertifiedVec(rc, _) => rc.as_slice(),
         }
     }
 
@@ -353,6 +368,7 @@ impl SharedSpans {
                 let owned: Box<[Span]> = rc.iter().copied().map(ColorSpan::to_span).collect();
                 Self::Owned(owned)
             }
+            Self::SharedCertifiedVec(rc, _) => Self::Owned(rc.as_slice().to_vec().into_boxed_slice()),
         };
         *self = next;
         match self {
@@ -361,7 +377,8 @@ impl SharedSpans {
             Self::Shared(rc) => Rc::get_mut(rc).expect("unique SharedSpans Rc"),
             Self::SharedCertified(_, _)
             | Self::OwnedCertified(_, _)
-            | Self::ColorShared(_, _) => unreachable!(),
+            | Self::ColorShared(_, _)
+            | Self::SharedCertifiedVec(_, _) => unreachable!(),
         }
     }
 
@@ -405,6 +422,10 @@ impl SharedSpans {
             Self::Owned(b) | Self::OwnedCertified(b, _) => b.into_vec(),
             Self::Shared(rc) | Self::SharedCertified(rc, _) => rc.to_vec(),
             Self::ColorShared(rc, _) => rc.iter().copied().map(ColorSpan::to_span).collect(),
+            Self::SharedCertifiedVec(rc, _) => match Rc::try_unwrap(rc) {
+                Ok(cert) => cert.into_vec(),
+                Err(rc) => rc.as_slice().to_vec(),
+            },
         }
     }
 
@@ -417,6 +438,9 @@ impl SharedSpans {
             Self::Owned(b) | Self::OwnedCertified(b, _) => b.len(),
             Self::Shared(rc) | Self::SharedCertified(rc, _) => {
                 if Rc::strong_count(rc) == 1 { rc.len() } else { 0 }
+            }
+            Self::SharedCertifiedVec(rc, _) => {
+                if Rc::strong_count(rc) == 1 { rc.capacity() } else { 0 }
             }
         }
     }
@@ -438,6 +462,9 @@ impl SharedSpans {
             }
             Self::ColorShared(rc, _) => {
                 rc.len().saturating_mul(std::mem::size_of::<ColorSpan>()) / Rc::strong_count(rc)
+            }
+            Self::SharedCertifiedVec(rc, _) => {
+                rc.capacity().saturating_mul(std::mem::size_of::<Span>()) / Rc::strong_count(rc)
             }
         }
     }
@@ -469,13 +496,22 @@ impl SharedSpans {
                     0
                 }
             }
+            Self::SharedCertifiedVec(rc, _) => {
+                if Rc::strong_count(rc) == 1 || seen.insert(Rc::as_ptr(rc).addr()) {
+                    rc_hdr
+                        .saturating_add(std::mem::size_of::<CertifiedSpans>())
+                        .saturating_add(rc.capacity().saturating_mul(std::mem::size_of::<Span>()))
+                } else {
+                    0
+                }
+            }
         }
     }
 
     /// Whether these spans are backed by a shared `Rc<[Span]>`.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(_) | Self::SharedCertified(_, _))
+        matches!(self, Self::Shared(_) | Self::SharedCertified(_, _) | Self::SharedCertifiedVec(_, _))
     }
 
     /// Returns the underlying `Rc<[Span]>` when backed by a shared `Rc<[Span]>`.
@@ -503,6 +539,7 @@ impl Clone for SharedSpans {
             Self::SharedCertified(rc, p) => Self::SharedCertified(Rc::clone(rc), *p),
             Self::OwnedCertified(b, p) => Self::OwnedCertified(b.clone(), *p),
             Self::ColorShared(rc, p) => Self::ColorShared(Rc::clone(rc), *p),
+            Self::SharedCertifiedVec(rc, p) => Self::SharedCertifiedVec(Rc::clone(rc), *p),
         }
     }
 }
@@ -530,6 +567,9 @@ impl PartialEq for SharedSpans {
         match (self, other) {
             (Self::ColorShared(a, _), Self::ColorShared(b, _)) => {
                 Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+            }
+            (Self::SharedCertifiedVec(a, _), Self::SharedCertifiedVec(b, _)) => {
+                Rc::ptr_eq(a, b) || a.as_slice() == b.as_slice()
             }
             (Self::ColorShared(c, _), other) => color_eq_spans(c, other.as_slice()),
             (other, Self::ColorShared(c, _)) => color_eq_spans(c, other.as_slice()),

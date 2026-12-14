@@ -518,15 +518,45 @@ fn crlf_widening_edits_and_pending_theme_switch_keep_exact_parity() {
 
         let mut ip_weighted = TextEdit::new("\\section{HelloWorld}\n\\textbf{Body}\n% trailing comment\n");
         let (w0, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 0);
-        let w0_ptr = Rc::as_ptr(w0.as_shared().expect("SharedCertified")) as *const Span as usize;
+        let w0_ptr = Rc::as_ptr(w0.as_certified_rc().expect("SharedCertifiedVec")) as usize;
+        let w0_len = w0.len();
         drop(w0);
         let wpos = ip_weighted.text.find("World").unwrap();
         ip_weighted.set_caret(wpos);
         ip_weighted.insert("X");
         let (w1, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 0);
-        let w1_ptr = Rc::as_ptr(w1.as_shared().expect("SharedCertified")) as *const Span as usize;
-        assert_eq!(w0_ptr, w1_ptr, "unshared equal-span-count weighted Span edit must mutate in place with zero reallocation");
+        let w1_ptr = Rc::as_ptr(w1.as_certified_rc().expect("SharedCertifiedVec")) as usize;
+        assert_eq!(w0_ptr, w1_ptr, "unshared equal-span-count weighted edit must mutate Rc<CertifiedSpans> in place");
         assert_eq!(w1.as_slice(), cold_session_weighted_spans("tex", &ip_weighted.text, &weighted).as_slice());
+
+        // Unshared weighted edit that ADDS and REMOVES spans (changing total span count) must
+        // STILL mutate the same Rc<CertifiedSpans> in place without cloning the collection!
+        drop(w1);
+        let add_pos = ip_weighted.line_range(1).end;
+        ip_weighted.set_caret(add_pos);
+        ip_weighted.insert(" \\emph{added}");
+        let (w2, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 1);
+        let w2_ptr = Rc::as_ptr(w2.as_certified_rc().expect("SharedCertifiedVec")) as usize;
+        assert!(w2.len() > w0_len, "inserting \\emph{{added}} must increase total span count");
+        assert_eq!(w0_ptr, w2_ptr, "unshared span-growing weighted edit must reuse the same Rc<CertifiedSpans>");
+        assert_eq!(w2.as_slice(), cold_session_weighted_spans("tex", &ip_weighted.text, &weighted).as_slice());
+        drop(w2);
+        ip_weighted.set_selection(add_pos, add_pos + " \\emph{added}".len());
+        ip_weighted.insert("");
+        let (w3, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 1);
+        let w3_ptr = Rc::as_ptr(w3.as_certified_rc().expect("SharedCertifiedVec")) as usize;
+        assert_eq!(w3.len(), w0_len, "deleting \\emph{{added}} must restore span count");
+        assert_eq!(w0_ptr, w3_ptr, "unshared span-shrinking weighted edit must reuse the same Rc<CertifiedSpans>");
+        assert_eq!(w3.as_slice(), cold_session_weighted_spans("tex", &ip_weighted.text, &weighted).as_slice());
+
+        // Keep `w3` alive (shared): next weighted edit must CoW without mutating `w3`.
+        let w3_snap = w3.as_slice().to_vec();
+        ip_weighted.set_caret(add_pos);
+        ip_weighted.insert(" \\emph{cow}");
+        let (w4, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 1);
+        assert!(!w4.ptr_eq(&w3), "shared weighted edit must CoW rather than mutating held handle");
+        assert_eq!(w3.as_slice(), w3_snap.as_slice(), "held weighted snapshot must stay immutable");
+        assert_eq!(w4.as_slice(), cold_session_weighted_spans("tex", &ip_weighted.text, &weighted).as_slice());
 
         rest_editor_syntax_cache();
     })
