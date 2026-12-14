@@ -18,7 +18,8 @@ struct DirectWrite {
     /// variable and optical-size families such as `"Segoe UI Variable"` and `"Sitka"`.
     typographic: Option<IDWriteFontCollection1>,
     /// Legacy Weight-Stretch-Style (WSS) collection (`IDWriteFactory3`), kept as fallback for
-    /// pre-1803 Windows 10 and legacy WSS sub-family names such as `"Segoe UI Semilight"`.
+    /// pre-1803 Windows 10 and legacy WSS optical-size sub-family names such as
+    /// `"Segoe UI Variable Display"` and `"Sitka Banner"`.
     wss: IDWriteFontCollection1,
     fallback: IDWriteFontFallback,
 }
@@ -77,8 +78,8 @@ pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
 
 /// Looks up `name` in the typographic collection first (resolving unified multi-axis families such
 /// as `"Segoe UI Variable"` and `"Sitka"`), falling back to the legacy WSS collection when absent
-/// so WSS sub-family names (such as `"Segoe UI Semilight"`, `"Segoe UI Variable Display"`, or
-/// `"Sitka Banner"`) continue resolving.
+/// so WSS sub-family names (such as `"Segoe UI Variable Display"` or `"Sitka Banner"`) continue
+/// resolving.
 unsafe fn find_family(dw: &DirectWrite, name: &HSTRING) -> Option<IDWriteFontFamily1> {
     for collection in [dw.typographic.as_ref(), Some(&dw.wss)].into_iter().flatten() {
         let (mut index, mut exists) = (0u32, BOOL(0));
@@ -490,9 +491,10 @@ mod tests {
     use parley::PositionedLayoutItem;
     use parley::fontique::Language;
     use rune_core::tok::{Family, TextStyle};
+    use windows::core::{BOOL, HSTRING};
 
     use super::{
-        default_face, default_face_path_and_index, fallback_family_files, family_files,
+        DW, default_face, default_face_path_and_index, fallback_family_files, family_files,
         locale_name,
     };
     use crate::TextSystem;
@@ -679,26 +681,48 @@ mod tests {
         }
     }
 
+    fn assert_wss_only_subfamily_falls_back(wss_name: &str, expected_file_fragment: &str) {
+        DW.with(|dw| {
+            let dw = dw.as_ref().expect("DirectWrite must initialize on Windows");
+            if let Some(ref typographic) = dw.typographic {
+                let (mut index, mut exists) = (0u32, BOOL(0));
+                // SAFETY: `typographic` is a live thread-local `IDWriteFontCollection1`;
+                // `FindFamilyName` reads immutable system font metadata only.
+                let ok = unsafe {
+                    typographic.FindFamilyName(&HSTRING::from(wss_name), &mut index, &mut exists)
+                };
+                assert!(
+                    ok.is_err() || !exists.as_bool(),
+                    "expected {wss_name:?} to be absent from the typographic collection"
+                );
+            }
+        });
+
+        let files = family_files(&[wss_name]);
+        assert!(!files.is_empty(), "legacy WSS sub-family {wss_name:?} must resolve files");
+        assert!(
+            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment)),
+            "expected {expected_file_fragment:?} for {wss_name:?} via WSS fallback, got {files:?}"
+        );
+        assert!(
+            default_face(wss_name).is_some(),
+            "default_face({wss_name:?}) must resolve via WSS fallback"
+        );
+        let (path, _) = default_face_path_and_index(wss_name)
+            .unwrap_or_else(|| panic!("default_face_path_and_index({wss_name:?}) must resolve"));
+        assert!(
+            path.to_string_lossy().to_ascii_lowercase().contains(expected_file_fragment),
+            "expected {expected_file_fragment:?} default face for {wss_name:?}, got {path:?}"
+        );
+    }
+
     #[test]
     fn legacy_wss_subfamily_resolves_via_wss_fallback() {
-        if !windows_font_installed("segoeuisl.ttf") {
-            return;
+        if windows_font_installed("SegUIVar.ttf") {
+            assert_wss_only_subfamily_falls_back("Segoe UI Variable Display", "seguivar");
         }
-        let files = family_files(&["Segoe UI Semilight"]);
-        assert!(!files.is_empty(), "legacy WSS sub-family Segoe UI Semilight must resolve files");
-        assert!(
-            files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains("segoeuisl")),
-            "expected segoeuisl.ttf for Segoe UI Semilight via WSS fallback, got {files:?}"
-        );
-        assert!(
-            default_face("Segoe UI Semilight").is_some(),
-            "default_face(\"Segoe UI Semilight\") must resolve via WSS fallback"
-        );
-        let (path, _) = default_face_path_and_index("Segoe UI Semilight")
-            .expect("default_face_path_and_index(\"Segoe UI Semilight\") must resolve");
-        assert!(
-            path.to_string_lossy().to_ascii_lowercase().contains("segoeuisl"),
-            "expected segoeuisl.ttf default face for Segoe UI Semilight, got {path:?}"
-        );
+        if windows_font_installed("SitkaVF.ttf") {
+            assert_wss_only_subfamily_falls_back("Sitka Banner", "sitkavf");
+        }
     }
 }
