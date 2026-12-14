@@ -116,6 +116,23 @@ pub(crate) fn register_boot_fonts(
     family_aliases: &mut FamilyAliases,
     fonts: &[&'static [u8]],
 ) -> (Vec<FamilyId>, bool) {
+    register_boot_fonts_with(
+        collection,
+        family_aliases,
+        fonts,
+        face_weights::declared_snapshot(),
+    )
+}
+
+/// Registers boot-time fonts using a single consistent [`face_weights::FaceWeights`] snapshot so
+/// every face in the store observes the same declared overrides even if [`face_weights::set_face_weights`]
+/// runs concurrently during startup prewarming.
+pub(crate) fn register_boot_fonts_with(
+    collection: &mut Collection,
+    family_aliases: &mut FamilyAliases,
+    fonts: &[&'static [u8]],
+    faces: &[face_weights::FaceWeights],
+) -> (Vec<FamilyId>, bool) {
     let mut registered =
         Vec::with_capacity(if fonts.is_empty() { DEFAULT_FONTS.len() } else { fonts.len() });
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
@@ -123,14 +140,15 @@ pub(crate) fn register_boot_fonts(
         let has_embedded_inter = if fonts.is_empty() {
             for (i, data) in DEFAULT_FONTS.iter().enumerate() {
                 let mut added = if i < EMBEDDED_INTER_COUNT {
-                    face_weights::register_canonical_blob(
+                    face_weights::register_canonical_blob_with(
                         collection,
                         embedded_inter_blob(i).clone(),
                         BUNDLED_INTER_FAMILY,
                         BUNDLED_INTER_WEIGHTS[i],
+                        faces,
                     )
                 } else {
-                    face_weights::register(collection, family_aliases, data)
+                    face_weights::register_with(collection, family_aliases, data, faces)
                 };
                 added.sort_unstable();
                 registered.extend(added);
@@ -138,7 +156,7 @@ pub(crate) fn register_boot_fonts(
             true
         } else {
             for data in fonts {
-                let mut added = face_weights::register(collection, family_aliases, data);
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
                 added.sort_unstable();
                 registered.extend(added);
             }
@@ -154,14 +172,15 @@ pub(crate) fn register_boot_fonts(
                     continue;
                 }
                 if i < EMBEDDED_INTER_COUNT {
-                    face_weights::register_canonical_blob(
+                    face_weights::register_canonical_blob_with(
                         collection,
                         embedded_inter_blob(i).clone(),
                         BUNDLED_INTER_FAMILY,
                         BUNDLED_INTER_WEIGHTS[i],
+                        faces,
                     );
                 } else {
-                    face_weights::register(collection, family_aliases, data);
+                    face_weights::register_with(collection, family_aliases, data, faces);
                 }
             }
             fill[0]
@@ -173,24 +192,25 @@ pub(crate) fn register_boot_fonts(
         if fonts.is_empty() {
             #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "embedded-fonts")))]
             for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
-                let mut added = face_weights::register_canonical_blob(
+                let mut added = face_weights::register_canonical_blob_with(
                     collection,
                     native_inter_blob(i).clone(),
                     BUNDLED_INTER_FAMILY,
                     weight,
+                    faces,
                 );
                 added.sort_unstable();
                 registered.extend(added);
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             for data in DEFAULT_FONTS {
-                let mut added = face_weights::register(collection, family_aliases, data);
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
                 added.sort_unstable();
                 registered.extend(added);
             }
         } else {
             for data in fonts {
-                let mut added = face_weights::register(collection, family_aliases, data);
+                let mut added = face_weights::register_with(collection, family_aliases, data, faces);
                 added.sort_unstable();
                 registered.extend(added);
             }
