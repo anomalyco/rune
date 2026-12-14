@@ -517,8 +517,9 @@ impl CacheValue for Rc<ParagraphLayout> {
         self.set_tracked_bytes(total.min(u32::MAX as u64) as u32);
     }
     fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, _entry_cost: u32) {
+        let addr = Rc::as_ptr(self).addr();
         let full = match self.tracked_bytes() { 0 => paragraph_meta_bytes(self), b => b };
-        tracker.acquire_ptr(Rc::as_ptr(self).addr(), full);
+        tracker.acquire_ptr(addr, tracker.detached_cost(addr).unwrap_or(full));
     }
     fn tracker_release_whole(&self, tracker: &mut LayoutTracker) {
         let pinned = Rc::strong_count(self) > 1;
@@ -654,12 +655,8 @@ impl<T: CacheValue> Cache<T> {
                 for (_, e) in map.extract_if(|k, e| !f(k, e)) {
                     *bytes -= e.cost as u64;
                     *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
-                    if e.used == used_gen {
-                        *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
-                    }
-                    if !e.is_promoted() {
-                        *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
-                    }
+                    if e.used == used_gen { *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64); }
+                    if !e.is_promoted() { *prob_bytes = prob_bytes.saturating_sub(e.cost as u64); }
                     e.release_from_tracker(tr);
                 }
                 tr.prune_detached();
@@ -668,12 +665,8 @@ impl<T: CacheValue> Cache<T> {
             for (_, e) in map.extract_if(|k, e| !f(k, e)) {
                 *bytes -= e.cost as u64;
                 *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
-                if e.used == used_gen {
-                    *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
-                }
-                if !e.is_promoted() {
-                    *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
-                }
+                if e.used == used_gen { *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64); }
+                if !e.is_promoted() { *prob_bytes = prob_bytes.saturating_sub(e.cost as u64); }
             }
         }
         if let Some(l1) = self.l1.as_deref_mut() {
@@ -697,15 +690,8 @@ impl<T: CacheValue> Cache<T> {
         self.prob_bytes = 0;
         if procwatch::gauges_enabled() && self.tracker.0.is_some() {
             let map = &mut self.map;
-            self.tracker.with_mut(|tr| {
-                for (_, e) in map.drain() {
-                    e.release_from_tracker(tr);
-                }
-                tr.prune_detached();
-            });
-        } else {
-            self.map.clear();
-        }
+            self.tracker.with_mut(|tr| { for (_, e) in map.drain() { e.release_from_tracker(tr); } tr.prune_detached(); });
+        } else { self.map.clear(); }
         self.bytes = 0;
         self.direct_bytes = 0;
         self.sync_gauge();
@@ -736,11 +722,7 @@ impl Cache<Rc<ParagraphLayout>> {
         }
         Some(prev)
     }
-    pub(crate) fn insert_promoted_o1(&mut self, k: u64, mut v: Entry<Rc<ParagraphLayout>>) -> Option<Entry<Rc<ParagraphLayout>>> {
-        let (addr, full) = (Rc::as_ptr(&v.value).addr(), v.value.tracked_bytes());
-        if full > 0 && self.tracker.with_or_default(|tr| tr.detached_cost(addr).is_none_or(|c| c == full)) { v = v.with_tracked_whole(); }
-        self.insert(k, v)
-    }
+
     pub(crate) fn replace_value_shared_paragraphs(&mut self, k: &u64, new_value: Rc<ParagraphLayout>) {
         let Some(e) = self.map.get_mut(k) else { return };
         let was_whole = e.is_tracked_whole();

@@ -300,7 +300,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
     assert_eq!(pl1.full_width.to_bits(), cold_pl.full_width.to_bits());
     assert_eq!(pl1.height.to_bits(), cold_pl.height.to_bits());
     assert_eq!(pl1.paragraphs.len(), cold_pl.paragraphs.len());
-    for (i, (a, b)) in pl1.paragraphs.iter().zip(&cold_pl.paragraphs).enumerate() {
+    for (i, (a, b)) in pl1.paragraphs.iter().zip(cold_pl.paragraphs.iter()).enumerate() {
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y mismatch");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac mismatch");
         assert_eq!(a.height.to_bits(), b.height.to_bits(), "para {i} height mismatch");

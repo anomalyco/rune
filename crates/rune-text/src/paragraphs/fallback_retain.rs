@@ -408,7 +408,7 @@ impl TextSystem {
                 c
             });
             let pl_whole = pl_rc.whole;
-            self.paragraphs.insert_promoted_o1(key, Entry::new(pl_rc.clone(), g, cost, pl_whole));
+            self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_tracked_whole());
             return Some(pl_rc);
         }
 

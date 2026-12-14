@@ -102,9 +102,12 @@ impl LayoutPool {
         let Ok(para_layout) = Rc::try_unwrap(para) else {
             return;
         };
+        let Ok(paragraphs) = Rc::try_unwrap(para_layout.paragraphs) else {
+            return;
+        };
         let mut budget = RECYCLE_POOL_MAX_BYTES;
         let mut count = 0usize;
-        for p in para_layout.paragraphs {
+        for p in paragraphs {
             if !p.is_shaped() || Rc::strong_count(&p.layout) != 1 {
                 continue;
             }
@@ -391,8 +394,10 @@ impl Cache<Rc<ParagraphLayout>> {
             layouts.sync_recycled_gauge();
         } else {
             for para in evicted {
-                if let Ok(para_layout) = Rc::try_unwrap(para) {
-                    for p in para_layout.paragraphs {
+                if let Ok(para_layout) = Rc::try_unwrap(para)
+                    && let Ok(paragraphs) = Rc::try_unwrap(para_layout.paragraphs)
+                {
+                    for p in paragraphs {
                         if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
                             let _ = LayoutPool::take_owned_cap(&mut layouts.recycle, &p.layout);
                             layout_ids.forget(&p.layout);
