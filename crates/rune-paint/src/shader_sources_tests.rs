@@ -180,6 +180,22 @@ fn missing_local_shader_names_expected_file_and_folder() {
     assert!(err.contains("shaders"), "unexpected error: {err}");
 }
 
+#[test]
+fn missing_workspace_sibling_shader_fails_parity() {
+    let tmp = TempDir::new("missing-workspace-sibling");
+    let paint_dir = tmp.path().join("rune-paint");
+    let render_dir = tmp.path().join("rune-render/src/shaders");
+    copy_local_shaders(&paint_dir.join("shaders"));
+    copy_local_shaders(&render_dir);
+    fs::remove_file(render_dir.join("backdrop_blur.wgsl"))
+        .expect("remove workspace sibling shader");
+
+    let err = load_shaders(&paint_dir)
+        .expect_err("missing shader in existing ../rune-render/src/shaders must fail parity");
+    assert!(err.contains("backdrop_blur.wgsl"), "unexpected error: {err}");
+    assert!(err.contains("rune-render"), "unexpected error: {err}");
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
     for entry in entries {

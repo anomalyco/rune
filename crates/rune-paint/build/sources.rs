@@ -25,8 +25,9 @@ pub struct LoadedShaders {
 /// Loads all six WGSL shaders from `<manifest_dir>/shaders/` (normalizing CRLF to LF).
 ///
 /// Never falls back to a sibling `rune-render` directory when a crate-local shader is missing.
-/// When built inside the Rune workspace where `../rune-render/src/shaders/<name>` exists, also
-/// verifies byte parity (after LF normalization) and records that path for Cargo rerun tracking.
+/// When built inside the Rune workspace where `../rune-render/src/shaders` exists, requires all
+/// six canonical files to exist and match (after LF normalization), recording each path for Cargo
+/// rerun tracking.
 pub fn load_shaders(manifest_dir: &Path) -> Result<LoadedShaders, String> {
     let local_dir = manifest_dir.join("shaders");
     let workspace_render_dir = manifest_dir.join("../rune-render/src/shaders");
@@ -44,8 +45,8 @@ pub fn load_shaders(manifest_dir: &Path) -> Result<LoadedShaders, String> {
         let local_path = local_dir.join(name);
         let local = read_lf(&local_path, "crate-local")?;
 
-        let workspace_path = workspace_render_dir.join(name);
-        if check_workspace && workspace_path.is_file() {
+        if check_workspace {
+            let workspace_path = workspace_render_dir.join(name);
             rerun_paths.push(format!("../rune-render/src/shaders/{name}"));
             let canonical = read_lf(&workspace_path, "workspace")?;
             if local != canonical {
