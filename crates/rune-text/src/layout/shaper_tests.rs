@@ -502,7 +502,7 @@ fn assert_shaped_bit_identical(expected: &ShapedText, actual: &ShapedText, label
             r.normalized_coords_range.clone(),
             r.bidi_level,
             r.advance.to_bits(),
-            r.font_metrics.clone(),
+            r.font_metrics,
         )
     };
     let cluster_key = |c: &parley_engine::shape::ShapedCluster| {
