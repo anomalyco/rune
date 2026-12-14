@@ -3,11 +3,82 @@
 use super::*;
 
 impl TextQuads {
+    #[inline]
+    pub(super) fn unindex_layout(
+        by_layout: &mut HashMap<(LayoutId, u8), Slot>,
+        slot: Slot,
+        layout: LayoutId,
+    ) {
+        if layout != 0 && by_layout.get(&(layout, slot.phase)).copied() == Some(slot) {
+            by_layout.remove(&(layout, slot.phase));
+        }
+    }
+
+    pub(super) fn stash_spare(
+        pool: &mut Vec<SpareBufs>,
+        pool_bytes: &mut usize,
+        max_bytes: usize,
+        mut bufs: SpareBufs,
+    ) {
+        bufs.instances.clear();
+        bufs.pages.clear();
+        bufs.page_gens.clear();
+        bufs.extra_styles.clear();
+        bufs.extra_uvs.clear();
+        let cap = bufs.cap_bytes();
+        let budget = MAX_SPARE_POOL_BYTES.min(max_bytes);
+        if cap == 0 || cap > MAX_SPARE_ENTRY_BYTES || cap > budget {
+            return;
+        }
+        if pool.len() < MAX_SPARE_SLOTS && pool_bytes.saturating_add(cap) <= budget {
+            *pool_bytes += cap;
+            pool.push(bufs);
+            return;
+        }
+        if let Some((min_idx, min_cap)) = pool
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.cap_bytes()))
+            .min_by_key(|&(_, c)| c)
+            && cap > min_cap
+            && pool_bytes.saturating_sub(min_cap).saturating_add(cap) <= budget
+        {
+            *pool_bytes = pool_bytes.saturating_sub(min_cap).saturating_add(cap);
+            pool[min_idx] = bufs;
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop_spare(&mut self, want_inst: usize) -> SpareBufs {
+        if self.spare_pool.is_empty() {
+            return SpareBufs::default();
+        }
+        let idx = self
+            .spare_pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.instances.capacity() >= want_inst)
+            .min_by_key(|(_, b)| b.instances.capacity())
+            .map(|(i, _)| i)
+            .unwrap_or(self.spare_pool.len() - 1);
+        let bufs = self.spare_pool.swap_remove(idx);
+        self.spare_pool_bytes = self.spare_pool_bytes.saturating_sub(bufs.cap_bytes());
+        bufs
+    }
+
+    #[inline]
+    pub(super) fn clear_spare_pool(&mut self) {
+        self.spare_pool = Vec::new();
+        self.spare_pool_bytes = 0;
+    }
+
     pub(super) fn retain_entries(&mut self, mut keep: impl FnMut(Slot, &Entry) -> bool) {
-        let (bytes, glide_entries) = (&mut self.bytes, &mut self.glide_entries);
+        let (bytes, glide_entries, by_layout) =
+            (&mut self.bytes, &mut self.glide_entries, &mut self.by_layout);
         self.entries.retain(|&slot, e| {
             let k = keep(slot, e);
             if !k {
+                Self::unindex_layout(by_layout, slot, e.layout);
                 *bytes -= e.heap_bytes();
                 if slot.phase != 0 {
                     *glide_entries -= 1;
@@ -42,12 +113,18 @@ impl TextQuads {
             if stamp != keep_stamp
                 && let Some(old) = self.entries.remove(&slot)
             {
+                Self::unindex_layout(&mut self.by_layout, slot, old.layout);
                 self.bytes -= old.heap_bytes();
                 if slot.phase != 0 {
                     self.glide_entries -= 1;
                 }
                 if stash {
-                    Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+                    Self::stash_spare(
+                        &mut self.spare_pool,
+                        &mut self.spare_pool_bytes,
+                        self.max_bytes,
+                        old.into_bufs(),
+                    );
                 }
             }
         }
@@ -61,15 +138,21 @@ impl TextQuads {
         }
         let before = self.entries.len();
         let (frame, bytes, glide_entries) = (self.frame, &mut self.bytes, &mut self.glide_entries);
-        let (spare, max_b) = (&mut self.spare, self.max_bytes);
-        self.entries.retain(|slot, e| {
+        let (spare_pool, spare_bytes, by_layout, max_b) = (
+            &mut self.spare_pool,
+            &mut self.spare_pool_bytes,
+            &mut self.by_layout,
+            self.max_bytes,
+        );
+        self.entries.retain(|&slot, e| {
             let keep = frame - e.used < PRUNE_FRAMES;
             if !keep {
+                Self::unindex_layout(by_layout, slot, e.layout);
                 *bytes -= e.heap_bytes();
                 if slot.phase != 0 {
                     *glide_entries -= 1;
                 }
-                Self::stash_spare(spare, max_b, e.take_bufs());
+                Self::stash_spare(spare_pool, spare_bytes, max_b, e.take_bufs());
             }
             keep
         });
@@ -81,7 +164,8 @@ impl TextQuads {
     /// Drops every cached quad entry, spare buffer, and scratch table, freeing their heap storage.
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
-        self.spare = None;
+        self.by_layout = HashMap::default();
+        self.clear_spare_pool();
         self.style_map_scratch = HashMap::default();
         self.piece_color_scratch = Vec::new();
         self.uncacheable_whole = Vec::new();
@@ -115,7 +199,7 @@ impl TextQuads {
         keep_node: impl Fn(NodeId) -> bool,
         is_seen: impl Fn(NodeId) -> bool,
     ) {
-        self.spare = None;
+        self.clear_spare_pool();
         self.style_map_scratch.clear();
         self.piece_color_scratch.clear();
         if idle {
@@ -187,6 +271,7 @@ impl TextQuads {
         let len = self.entries.len();
         if len == 0 {
             self.entries = HashMap::default();
+            self.by_layout = HashMap::default();
             self.style_map_scratch = HashMap::default();
             self.piece_color_scratch = Vec::new();
             self.uncacheable_whole = Vec::new();
@@ -201,6 +286,11 @@ impl TextQuads {
             if self.entries.capacity() > lim {
                 self.entries.shrink_to(cap);
             }
+            if self.by_layout.is_empty() {
+                self.by_layout = HashMap::default();
+            } else if self.by_layout.capacity() > lim {
+                self.by_layout.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }
@@ -208,7 +298,8 @@ impl TextQuads {
     pub(super) fn evict(&mut self, keep_stamp: u64) {
         if self.max_entries == 0 || self.max_bytes == 0 {
             self.entries.clear();
-            self.spare = None;
+            self.by_layout.clear();
+            self.clear_spare_pool();
             self.style_map_scratch.clear();
             self.piece_color_scratch.clear();
             self.uncacheable_whole.clear();

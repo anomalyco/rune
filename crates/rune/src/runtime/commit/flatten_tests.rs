@@ -527,3 +527,87 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
         "span_features must disable live_text rather than retaining stale byte ranges"
     );
 }
+
+#[test]
+fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+
+    types::NodeColdSlot::clear_extra_pool();
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let t = *tick;
+        col().key("root").size(400.0, 600.0).children((0..1000).map(move |i| {
+            text(format!("row {i} tick {t}")).key(format!("r{i}"))
+        }))
+    }
+
+    let mut rt = Runtime::new(0u32, view, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Second commit populates the pool with the first commit's dropped `Box<NodeExtra>`s.
+    rt.update(|t, tx| {
+        *t = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        types::NodeColdSlot::extra_pool_len() >= 1000,
+        "dropped commit-0 NodeExtra boxes must enter the recycle pool: {}",
+        types::NodeColdSlot::extra_pool_len()
+    );
+
+    // Record every live `NodeExtra` address from commit 1, then run a steady commit 2 and commit 3:
+    // steady rebuilds must allocate 0 new `Box<NodeExtra>`s and reuse pooled addresses.
+    let ptrs_c1: HashSet<usize> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter_map(|n| n.cold.extra().map(|p| std::ptr::from_ref(p).addr()))
+        .collect();
+    assert_eq!(ptrs_c1.len(), 1000);
+
+    types::NodeColdSlot::reset_extra_pool_stats();
+    rt.update(|t, tx| {
+        *t = 2;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    let (hits, misses) = types::NodeColdSlot::extra_pool_stats();
+    assert_eq!(misses, 0, "steady 1,000-text-node rebuild must perform 0 Box<NodeExtra> allocs");
+    assert!(hits >= 1000, "expected >= 1000 recycled NodeExtra hits, got {hits}");
+
+    // Commit 3 reuses commit 1's exact heap boxes (ping-ponged back into the pool at commit 2).
+    types::NodeColdSlot::reset_extra_pool_stats();
+    rt.update(|t, tx| {
+        *t = 3;
+        tx.instant();
+    });
+    rt.frame(3.0 / 60.0);
+    let (hits3, misses3) = types::NodeColdSlot::extra_pool_stats();
+    assert_eq!(misses3, 0, "commit 3 steady rebuild must perform 0 Box<NodeExtra> allocs");
+    assert!(hits3 >= 1000);
+    let reused_from_c1 = rt
+        .tree
+        .nodes
+        .iter()
+        .filter_map(|n| n.cold.extra().map(|p| std::ptr::from_ref(p).addr()))
+        .filter(|addr| ptrs_c1.contains(addr))
+        .count();
+    assert_eq!(reused_from_c1, 1000, "all 1,000 Box<NodeExtra> heap addresses must be recycled");
+
+    rt.sync_arena_gauges();
+    if procwatch::gauges_enabled() {
+        assert_eq!(
+            types::NodeColdSlot::extra_pool_gauge_bytes(),
+            types::NodeColdSlot::extra_pool_bytes(),
+            "extra_pool gauge lease must match retained pool bytes"
+        );
+        assert!(types::NodeColdSlot::extra_pool_gauge_bytes() > 0);
+    }
+
+    // Idle `rest()` drains the recycle pool completely and releases its gauge lease to 0.
+    rt.rest();
+    assert_eq!(types::NodeColdSlot::extra_pool_len(), 0, "rest() must clear extra_pool");
+    assert_eq!(types::NodeColdSlot::extra_pool_bytes(), 0, "rest() must free extra_pool backing Vec");
+    assert_eq!(types::NodeColdSlot::extra_pool_gauge_bytes(), 0, "rest() must zero extra_pool gauge");
+}

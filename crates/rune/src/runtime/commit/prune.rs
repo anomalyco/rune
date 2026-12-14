@@ -33,16 +33,7 @@ impl RuntimeCore {
         self.prune_path_ids_inner(false);
     }
 
-    fn prune_path_ids_inner(&mut self, keep_parked: bool) {
-        let parked_count = if keep_parked {
-            self.commit.memo.parked.parked_id_count()
-        } else {
-            self.commit.memo.parked.mark_path_ids_pruned();
-            0
-        };
-        if self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(parked_count) {
-            return;
-        }
+    fn retain_live_path_ids(&mut self, keep_parked: bool) {
         let Self {
             tree,
             scroll,
@@ -57,6 +48,162 @@ impl RuntimeCore {
                 || motion.stacks.contains_key(id)
                 || motion.grows.contains_key(id)
                 || motion.has_reveal(*id)
+        });
+    }
+
+    fn rebuild_pinned_unmounted_paths(&mut self) {
+        self.tree.pinned_unmounted_paths.clear();
+        let Self {
+            tree,
+            scroll,
+            motion,
+            commit,
+            ..
+        } = self;
+        if scroll.scrolls.is_empty()
+            && motion.stacks.is_empty()
+            && motion.grows.is_empty()
+            && motion.reveals_is_empty()
+        {
+            return;
+        }
+        for (path, id) in &tree.path_ids {
+            if !tree.node_index.contains_key(id)
+                && !commit.memo.parked.contains_node_id(*id)
+                && (scroll.scrolls.contains_key(id)
+                    || motion.stacks.contains_key(id)
+                    || motion.grows.contains_key(id)
+                    || motion.has_reveal(*id))
+                && let Some(rc) = path.as_rc()
+            {
+                tree.pinned_unmounted_paths.push(std::rc::Rc::clone(rc));
+            }
+        }
+    }
+
+    fn prune_path_ids_inner(&mut self, keep_parked: bool) {
+        let parked_count = if keep_parked {
+            self.commit.memo.parked.parked_id_count()
+        } else {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            0
+        };
+        if !keep_parked {
+            types::NodePath::without_retired_tracking(|| {
+                self.tree.pinned_unmounted_paths = Vec::new();
+                types::NodePath::clear_retired();
+                if self.tree.path_ids.len() > self.tree.node_index.len() {
+                    #[cfg(test)]
+                    record_path_prune_full();
+                    self.retain_live_path_ids(false);
+                    if self.tree.path_ids.len() > self.tree.node_index.len() {
+                        self.rebuild_pinned_unmounted_paths();
+                    }
+                }
+            });
+            return;
+        }
+
+        let (candidates, overflowed) = types::NodePath::take_retired();
+        if self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(parked_count) {
+            if self.tree.path_ids.len() <= self.tree.node_index.len() {
+                self.tree.pinned_unmounted_paths.clear();
+            }
+            if !candidates.is_empty() {
+                types::NodePath::requeue_foreign_retired(candidates, &self.tree.path_ids);
+            }
+            return;
+        }
+
+        let total_candidates = candidates
+            .len()
+            .saturating_add(self.tree.pinned_unmounted_paths.len());
+        let use_incremental = !overflowed
+            && total_candidates > 0
+            && total_candidates.saturating_mul(4) < self.tree.path_ids.len();
+
+        if use_incremental {
+            let mut foreign: Vec<std::rc::Rc<str>> = Vec::new();
+            let mut still_pinned = std::mem::take(&mut self.tree.pinned_unmounted_paths);
+            types::NodePath::without_retired_tracking(|| {
+                let Self {
+                    tree,
+                    scroll,
+                    motion,
+                    commit,
+                    ..
+                } = self;
+                let is_non_parked_pin = |id: NodeId| -> bool {
+                    scroll.scrolls.contains_key(&id)
+                        || motion.stacks.contains_key(&id)
+                        || motion.grows.contains_key(&id)
+                        || motion.has_reveal(id)
+                };
+
+                still_pinned.retain(|path| {
+                    let Some(&id) = tree.path_ids.get(path.as_ref()) else {
+                        return false;
+                    };
+                    if tree.node_index.contains_key(&id)
+                        || commit.memo.parked.contains_node_id(id)
+                    {
+                        return false;
+                    }
+                    if is_non_parked_pin(id) {
+                        return true;
+                    }
+                    tree.path_ids.remove(path.as_ref());
+                    false
+                });
+
+                for rc in candidates {
+                    let own_id = tree
+                        .path_ids
+                        .get_key_value(rc.as_ref())
+                        .filter(|(existing, _)| existing.ptr_eq_rc(&rc))
+                        .map(|(_, &id)| id);
+                    if let Some(id) = own_id {
+                        if tree.node_index.contains_key(&id)
+                            || commit.memo.parked.contains_node_id(id)
+                        {
+                            continue;
+                        }
+                        if is_non_parked_pin(id) {
+                            if !still_pinned.iter().any(|p| std::rc::Rc::ptr_eq(p, &rc)) {
+                                still_pinned.push(rc);
+                            }
+                        } else {
+                            tree.path_ids.remove(rc.as_ref());
+                        }
+                    } else if std::rc::Rc::strong_count(&rc) > 1 {
+                        foreign.push(rc);
+                    }
+                }
+                tree.pinned_unmounted_paths = still_pinned;
+            });
+            if !foreign.is_empty() {
+                types::NodePath::push_foreign_retired(foreign);
+            }
+            let max_expected = self
+                .tree
+                .node_index
+                .len()
+                .saturating_add(parked_count)
+                .saturating_add(self.tree.pinned_unmounted_paths.len());
+            if self.tree.path_ids.len() <= max_expected {
+                #[cfg(test)]
+                record_path_prune_incremental();
+                return;
+            }
+        } else if !candidates.is_empty() {
+            types::NodePath::requeue_foreign_retired(candidates, &self.tree.path_ids);
+        }
+
+        types::NodePath::without_retired_tracking(|| {
+            #[cfg(test)]
+            record_path_prune_full();
+            self.retain_live_path_ids(true);
+            self.rebuild_pinned_unmounted_paths();
         });
     }
 
@@ -530,6 +677,38 @@ impl RuntimeCore {
             "incremental portal_roots diverged"
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PATH_PRUNE_INCREMENTAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PATH_PRUNE_FULL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_path_prune_incremental() {
+    PATH_PRUNE_INCREMENTAL.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+#[inline]
+fn record_path_prune_full() {
+    PATH_PRUNE_FULL.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+pub(in crate::runtime) fn path_prune_stats() -> (u64, u64) {
+    (
+        PATH_PRUNE_INCREMENTAL.with(std::cell::Cell::get),
+        PATH_PRUNE_FULL.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::runtime) fn reset_path_prune_stats() {
+    PATH_PRUNE_INCREMENTAL.with(|c| c.set(0));
+    PATH_PRUNE_FULL.with(|c| c.set(0));
 }
 
 #[cfg(test)]

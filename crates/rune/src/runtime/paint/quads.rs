@@ -29,7 +29,9 @@ pub(in crate::runtime) const IDLE_TEXT_QUAD_ENTRIES: usize = 1024;
 pub(in crate::runtime) const IDLE_TEXT_QUAD_BYTES: usize = 512 << 10;
 const PRUNE_FRAMES: u64 = 64;
 const ACTIVE_STALE_PIECE_FRAMES: u64 = 16;
-const MAX_SPARE_BYTES: usize = 32 << 10;
+const MAX_SPARE_SLOTS: usize = 32;
+const MAX_SPARE_ENTRY_BYTES: usize = 32 << 10;
+const MAX_SPARE_POOL_BYTES: usize = 256 << 10;
 /// Hashbrown 64-bucket capacity (`7/8 * 64 = 56`), avoiding no-op `shrink_to` churn.
 const MAX_ACTIVE_STYLE_MAP_CAP: usize = 56;
 const MAX_ACTIVE_COLOR_SCRATCH_CAP: usize = 64;
@@ -191,8 +193,33 @@ impl Entry {
 static TEXT_QUADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.text_quads");
 
 #[inline]
-fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
-    spare.as_ref().map_or(0, SpareBufs::cap_bytes)
+#[allow(clippy::too_many_arguments)]
+fn try_match_entry(
+    e: &Entry,
+    layout: LayoutId,
+    key: u64,
+    origin: [f32; 2],
+    carry: [i8; 2],
+    clip: [f32; 4],
+    tk: f32,
+    raster: f32,
+    current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+    allow_empty: bool,
+) -> Option<[f32; 2]> {
+    if !e.complete || e.layout != layout || e.meta.key != key {
+        return None;
+    }
+    if !allow_empty && e.instances.is_empty() {
+        return None;
+    }
+    if e.pages.len() != e.page_gens.len()
+        || !e.pages.iter().zip(&e.page_gens).all(|(&(page, _), &page_gen)| {
+            page_gen != 0 && current_page_gens.get(usize::from(page)).copied() == Some(page_gen)
+        })
+    {
+        return None;
+    }
+    translation_delta(&e.meta, e.carry, &e.instances, origin, carry, clip, tk, raster)
 }
 
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
@@ -200,7 +227,9 @@ fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
 /// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
-    spare: Option<SpareBufs>,
+    by_layout: HashMap<(LayoutId, u8), Slot>,
+    spare_pool: Vec<SpareBufs>,
+    spare_pool_bytes: usize,
     style_map_scratch: StyleMap,
     piece_color_scratch: Vec<crate::text::ColorSpan>,
     uncacheable_whole: Vec<LayoutId>,
@@ -219,7 +248,9 @@ impl TextQuads {
     pub(super) fn new() -> Self {
         Self {
             entries: HashMap::default(),
-            spare: None,
+            by_layout: HashMap::default(),
+            spare_pool: Vec::new(),
+            spare_pool_bytes: 0,
             style_map_scratch: HashMap::default(),
             piece_color_scratch: Vec::new(),
             uncacheable_whole: Vec::new(),
@@ -285,6 +316,14 @@ impl TextQuads {
     #[inline]
     fn retained_bytes(&self) -> usize {
         let cap_slack = self.entries.capacity().saturating_sub(self.entries.len());
+        let by_layout_bytes = self
+            .by_layout
+            .capacity()
+            .saturating_mul(size_of::<((LayoutId, u8), Slot)>() + 1);
+        let spare_vec_bytes = self
+            .spare_pool
+            .capacity()
+            .saturating_mul(size_of::<SpareBufs>());
         let style_map_bytes = self
             .style_map_scratch
             .capacity()
@@ -299,7 +338,9 @@ impl TextQuads {
             .saturating_mul(size_of::<LayoutId>());
         self.bytes
             + cap_slack * size_of::<(Slot, Entry)>()
-            + spare_bytes(&self.spare)
+            + by_layout_bytes
+            + self.spare_pool_bytes
+            + spare_vec_bytes
             + style_map_bytes
             + color_scratch_bytes
             + uncacheable_bytes
@@ -312,20 +353,9 @@ impl TextQuads {
         }
     }
 
-    fn stash_spare(spare: &mut Option<SpareBufs>, max_bytes: usize, mut bufs: SpareBufs) {
-        bufs.instances.clear();
-        bufs.pages.clear();
-        bufs.page_gens.clear();
-        bufs.extra_styles.clear();
-        bufs.extra_uvs.clear();
-        let cap = bufs.cap_bytes();
-        if cap > 0 && cap <= MAX_SPARE_BYTES && cap <= max_bytes && spare_bytes(spare) < cap {
-            *spare = Some(bufs);
-        }
-    }
-
-    /// Returns cached quads when `(node, piece, glide.phase)` still holds `layout` under `key`,
-    /// every sampled atlas page keeps its recorded generation, and the quads translate
+    /// Returns cached quads when `(node, piece, glide.phase)` — or a secondary `(layout, phase)`
+    /// match for a freshly mounted `NodeId` or shifted piece index — still holds `layout` under
+    /// `key`, every sampled atlas page keeps its recorded generation, and the quads translate
     /// bit-identically to `(origin, glide.carry)`. Leaves superseded entries in place on a miss
     /// so `insert_glided_with_pages` overwrites their buffers without bucket churn.
     #[allow(clippy::too_many_arguments)]
@@ -347,27 +377,51 @@ impl TextQuads {
             return None;
         }
         let slot = Slot::new(node, piece, glide.phase)?;
-        let e = self.entries.get_mut(&slot)?;
-        if !e.complete || e.layout != layout || e.meta.key != key {
-            return None;
-        }
-        if e.pages.len() != e.page_gens.len()
-            || !e.pages.iter().zip(&e.page_gens).all(|(&(page, _), &page_gen)| {
-                page_gen != 0 && current_page_gens.get(usize::from(page)).copied() == Some(page_gen)
-            })
+        let mut matched: Option<(Slot, [f32; 2])> = None;
+        let mut allow_layout_fallback = true;
+        if let Some(e) = self.entries.get(&slot)
+            && e.layout == layout
+            && e.meta.key == key
         {
-            return None;
+            allow_layout_fallback = false;
+            if let Some(delta) = try_match_entry(
+                e,
+                layout,
+                key,
+                origin,
+                glide.carry,
+                clip,
+                tk,
+                raster,
+                current_page_gens,
+                true,
+            ) {
+                matched = Some((slot, delta));
+            }
         }
-        let delta = translation_delta(
-            &e.meta,
-            e.carry,
-            &e.instances,
-            origin,
-            glide.carry,
-            clip,
-            tk,
-            raster,
-        )?;
+        if matched.is_none()
+            && allow_layout_fallback
+            && layout != 0
+            && let Some(&donor) = self.by_layout.get(&(layout, glide.phase))
+            && donor != slot
+            && let Some(e) = self.entries.get(&donor)
+            && let Some(delta) = try_match_entry(
+                e,
+                layout,
+                key,
+                origin,
+                glide.carry,
+                clip,
+                tk,
+                raster,
+                current_page_gens,
+                false,
+            )
+        {
+            matched = Some((donor, delta));
+        }
+        let (hit_slot, delta) = matched?;
+        let e = self.entries.get_mut(&hit_slot)?;
         self.stamp += 1;
         (e.used, e.stamp) = (self.frame, self.stamp);
         Some(CachedQuads {
@@ -384,11 +438,17 @@ impl TextQuads {
     #[inline]
     fn remove_slot(&mut self, slot: Slot) -> bool {
         if let Some(old) = self.entries.remove(&slot) {
+            Self::unindex_layout(&mut self.by_layout, slot, old.layout);
             self.bytes -= old.heap_bytes();
             if slot.phase != 0 {
                 self.glide_entries -= 1;
             }
-            Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+            Self::stash_spare(
+                &mut self.spare_pool,
+                &mut self.spare_pool_bytes,
+                self.max_bytes,
+                old.into_bufs(),
+            );
             true
         } else {
             false
@@ -442,6 +502,7 @@ impl TextQuads {
             return;
         }
         let newest = if let Some(e) = self.entries.get_mut(&slot) {
+            let prev_layout = e.layout;
             self.bytes -= e.heap_bytes();
             let filled = fill_bufs(
                 &mut e.instances,
@@ -456,22 +517,35 @@ impl TextQuads {
             let cost = filled.map_or(usize::MAX, |_| e.heap_bytes());
             let Some(base) = filled.filter(|_| cost <= self.max_bytes) else {
                 if let Some(old) = self.entries.remove(&slot) {
+                    Self::unindex_layout(&mut self.by_layout, slot, old.layout);
                     if slot.phase != 0 {
                         self.glide_entries -= 1;
                     }
-                    Self::stash_spare(&mut self.spare, self.max_bytes, old.into_bufs());
+                    Self::stash_spare(
+                        &mut self.spare_pool,
+                        &mut self.spare_pool_bytes,
+                        self.max_bytes,
+                        old.into_bufs(),
+                    );
                 }
                 self.sync_gauge();
                 return;
             };
+            let non_empty = !e.instances.is_empty();
             self.stamp += 1;
             let s = self.stamp;
             (e.layout, e.meta, e.base_style, e.complete, e.carry, e.used, e.stamp) =
                 (layout, meta, base, complete, glide.carry, self.frame, s);
             self.bytes += cost;
+            if prev_layout != layout || !complete || !non_empty {
+                Self::unindex_layout(&mut self.by_layout, slot, prev_layout);
+            }
+            if layout != 0 && complete && non_empty {
+                self.by_layout.insert((layout, slot.phase), slot);
+            }
             s
         } else {
-            let mut bufs = self.spare.take().unwrap_or_default();
+            let mut bufs = self.pop_spare(src.len());
             let Some(base) = fill_bufs(
                 &mut bufs.instances,
                 &mut bufs.pages,
@@ -481,7 +555,12 @@ impl TextQuads {
                 src,
                 src_pages,
             ) else {
-                Self::stash_spare(&mut self.spare, self.max_bytes, bufs);
+                Self::stash_spare(
+                    &mut self.spare_pool,
+                    &mut self.spare_pool_bytes,
+                    self.max_bytes,
+                    bufs,
+                );
                 self.sync_gauge();
                 return;
             };
@@ -494,10 +573,16 @@ impl TextQuads {
                 bufs.extra_uvs.capacity(),
             );
             if cost > self.max_bytes {
-                Self::stash_spare(&mut self.spare, self.max_bytes, bufs);
+                Self::stash_spare(
+                    &mut self.spare_pool,
+                    &mut self.spare_pool_bytes,
+                    self.max_bytes,
+                    bufs,
+                );
                 self.sync_gauge();
                 return;
             }
+            let non_empty = !bufs.instances.is_empty();
             self.stamp += 1;
             self.bytes += cost;
             if slot.phase != 0 {
@@ -520,6 +605,9 @@ impl TextQuads {
                     stamp: self.stamp,
                 },
             );
+            if layout != 0 && complete && non_empty {
+                self.by_layout.insert((layout, slot.phase), slot);
+            }
             self.stamp
         };
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
@@ -622,11 +710,18 @@ impl TextQuads {
         self.gauge.bytes()
     }
     pub(in crate::runtime) fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
-        (self.max_entries, self.max_bytes, self.spare) = (max_entries, max_bytes, None);
+        (self.max_entries, self.max_bytes) = (max_entries, max_bytes);
+        self.clear_spare_pool();
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(u64::MAX);
         }
         self.sync_gauge();
+    }
+    pub(super) fn spare_pool_len(&self) -> usize {
+        self.spare_pool.len()
+    }
+    pub(super) fn spare_pool_bytes(&self) -> usize {
+        self.spare_pool_bytes
     }
     pub(super) fn instance_ptr_and_cap(
         &self,
@@ -669,3 +764,7 @@ mod fractional_tests;
 #[cfg(test)]
 #[path = "quads/glide_tests.rs"]
 mod glide_tests;
+
+#[cfg(test)]
+#[path = "quads/pool_tests.rs"]
+mod pool_tests;

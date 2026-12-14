@@ -5,6 +5,8 @@ pub(in crate::runtime) use gauges::sync_tracked_slab_gauge;
 
 use super::*;
 
+pub(super) static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
+
 /// Retained node tree, id/key lookup tables and per-commit node capability flags.
 /// Ordered hot-first under `#[repr(C)]` so `nodes`, per-commit capability flags and `node_index`
 /// sit at offset 0 (landing inside `RuntimeCore`'s 128-byte `disp8` window).
@@ -108,6 +110,9 @@ pub(crate) struct TreeState {
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
     /// indices (cold tail keeps hot fields inside `disp8`).
     pub(crate) tables: NodeTables,
+    /// Non-parked unmounted `NodePath` keys still pinned in `path_ids` (by reveals, scrolls,
+    /// stacks, or grows), re-checked in O(pinned) during incremental `path_ids` pruning.
+    pub(in crate::runtime) pinned_unmounted_paths: Vec<Rc<str>>,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
 }
@@ -226,7 +231,6 @@ impl TreeState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
         Self {
             nodes: Vec::new(),
             has_sticky: false,
@@ -286,6 +290,7 @@ impl TreeState {
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
             tables: NodeTables::default(),
+            pinned_unmounted_paths: Vec::new(),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
         }
     }
