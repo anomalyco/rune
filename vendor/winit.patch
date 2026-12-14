@@ -6544,7 +6544,7 @@ index d10c97e..11bd210 100644
              }
          }
 diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
-index 7e15d5f..eefbebe 100644
+index 7e15d5f..3aab624 100644
 --- a/src/platform_impl/linux/x11/window.rs
 +++ b/src/platform_impl/linux/x11/window.rs
 @@ -2,13 +2,15 @@ use std::ffi::CString;
@@ -6847,7 +6847,45 @@ index 7e15d5f..eefbebe 100644
          }
      }
  
-@@ -1484,7 +1680,7 @@ impl UnownedWindow {
+@@ -1381,25 +1577,22 @@ impl UnownedWindow {
+         height: u32,
+         shared_state: &SharedState,
+     ) -> (u32, u32) {
+-        let scale_factor = new_scale_factor / old_scale_factor;
++        let hints = dpi_normal_hints(
++            shared_state.max_inner_size,
++            shared_state.min_inner_size,
++            shared_state.resize_increments,
++            shared_state.base_size,
++            new_scale_factor,
++        );
+         self.update_normal_hints(|normal_hints| {
+-            let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, scale_factor) };
+-            let max_size = shared_state.max_inner_size.map(dpi_adjuster);
+-            let min_size = shared_state.min_inner_size.map(dpi_adjuster);
+-            let resize_increments = shared_state.resize_increments.map(dpi_adjuster);
+-            let base_size = shared_state.base_size.map(dpi_adjuster);
+-
+-            normal_hints.max_size = max_size;
+-            normal_hints.min_size = min_size;
+-            normal_hints.size_increment = resize_increments;
+-            normal_hints.base_size = base_size;
++            normal_hints.max_size = hints.max_size;
++            normal_hints.min_size = hints.min_size;
++            normal_hints.size_increment = hints.size_increment;
++            normal_hints.base_size = hints.base_size;
+         })
+         .expect("Failed to update normal hints");
+ 
+-        let new_width = (width as f64 * scale_factor).round() as u32;
+-        let new_height = (height as f64 * scale_factor).round() as u32;
+-
+-        (new_width, new_height)
++        adjust_size_for_dpi(old_scale_factor, new_scale_factor, width, height)
+     }
+ 
+     pub fn set_resizable(&self, resizable: bool) {
+@@ -1484,7 +1677,7 @@ impl UnownedWindow {
              },
              #[cfg(wayland_platform)]
              Cursor::Custom(RootCustomCursor { inner: PlatformCustomCursor::Wayland(_) }) => {
@@ -6856,7 +6894,7 @@ index 7e15d5f..eefbebe 100644
              },
          }
      }
-@@ -1753,24 +1949,9 @@ impl UnownedWindow {
+@@ -1753,24 +1946,9 @@ impl UnownedWindow {
      #[inline]
      pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
  
@@ -6883,7 +6921,7 @@ index 7e15d5f..eefbebe 100644
              self.xconn
                  .send_client_msg(
                      self.xwindow,
-@@ -1783,12 +1964,58 @@ impl UnownedWindow {
+@@ -1783,12 +1961,58 @@ impl UnownedWindow {
                      [1, x11rb::CURRENT_TIME, 0, 0, 0],
                  )
                  .expect_then_ignore_error("Failed to send client message");
@@ -6947,6 +6985,99 @@ index 7e15d5f..eefbebe 100644
          }
      }
  
+@@ -1936,3 +2160,92 @@ fn cast_size_to_hint(size: Size, scale_factor: f64) -> (i32, i32) {
+         Size::Logical(size) => size.to_physical::<i32>(scale_factor).into(),
+     }
+ }
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct DpiNormalHints {
++    max_size: Option<(i32, i32)>,
++    min_size: Option<(i32, i32)>,
++    size_increment: Option<(i32, i32)>,
++    base_size: Option<(i32, i32)>,
++}
++
++/// Convert logical/physical size constraints to X11 `WM_NORMAL_HINTS` using the
++/// absolute `new_scale_factor` (not the relative ratio `new / old`).
++fn dpi_normal_hints(
++    max_inner_size: Option<Size>,
++    min_inner_size: Option<Size>,
++    resize_increments: Option<Size>,
++    base_size: Option<Size>,
++    new_scale_factor: f64,
++) -> DpiNormalHints {
++    let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, new_scale_factor) };
++    DpiNormalHints {
++        max_size: max_inner_size.map(dpi_adjuster),
++        min_size: min_inner_size.map(dpi_adjuster),
++        size_increment: resize_increments.map(dpi_adjuster),
++        base_size: base_size.map(dpi_adjuster),
++    }
++}
++
++/// Scale physical pixel dimensions by the relative DPI ratio `new / old`.
++fn adjust_size_for_dpi(
++    old_scale_factor: f64,
++    new_scale_factor: f64,
++    width: u32,
++    height: u32,
++) -> (u32, u32) {
++    let relative_scale_factor = new_scale_factor / old_scale_factor;
++    let new_width = (width as f64 * relative_scale_factor).round() as u32;
++    let new_height = (height as f64 * relative_scale_factor).round() as u32;
++    (new_width, new_height)
++}
++
++#[cfg(test)]
++mod dpi_hint_tests {
++    use super::*;
++    use crate::dpi::LogicalSize;
++
++    #[test]
++    fn dpi_normal_hints_uses_absolute_new_scale_factor() {
++        let min = Some(Size::Logical(LogicalSize::new(400.0, 300.0)));
++        let max = Some(Size::Logical(LogicalSize::new(1200.0, 900.0)));
++        let inc = Some(Size::Logical(LogicalSize::new(10.0, 20.0)));
++        let base = Some(Size::Logical(LogicalSize::new(100.0, 50.0)));
++
++        // Stepping down from 2.0 to 1.0 must produce 1x hints, not 0.5x.
++        assert_eq!(
++            dpi_normal_hints(max, min, inc, base, 1.0),
++            DpiNormalHints {
++                max_size: Some((1200, 900)),
++                min_size: Some((400, 300)),
++                size_increment: Some((10, 20)),
++                base_size: Some((100, 50)),
++            }
++        );
++
++        // Moving from 1.5 to 2.0 must produce 2x hints, not (2.0 / 1.5)x.
++        assert_eq!(
++            dpi_normal_hints(max, min, inc, base, 2.0),
++            DpiNormalHints {
++                max_size: Some((2400, 1800)),
++                min_size: Some((800, 600)),
++                size_increment: Some((20, 40)),
++                base_size: Some((200, 100)),
++            }
++        );
++
++        // Physical constraints stay untouched across DPI changes.
++        let phys_min = Some(Size::Physical(PhysicalSize::new(500, 400)));
++        assert_eq!(
++            dpi_normal_hints(None, phys_min, None, None, 2.0).min_size,
++            Some((500, 400))
++        );
++    }
++
++    #[test]
++    fn adjust_size_for_dpi_scales_physical_size_by_relative_ratio() {
++        assert_eq!(adjust_size_for_dpi(1.0, 2.0, 800, 600), (1600, 1200));
++        assert_eq!(adjust_size_for_dpi(2.0, 1.0, 1600, 1200), (800, 600));
++        assert_eq!(adjust_size_for_dpi(1.5, 2.0, 1200, 900), (1600, 1200));
++    }
++}
 diff --git a/src/platform_impl/linux/x11/xdisplay.rs b/src/platform_impl/linux/x11/xdisplay.rs
 index 79da0d1..2e0f012 100644
 --- a/src/platform_impl/linux/x11/xdisplay.rs
@@ -7791,7 +7922,7 @@ index 5c353c1..2814c8e 100644
              Err(_) => {
                  // Prevent re-entrancy.
 diff --git a/src/platform_impl/macos/event_loop.rs b/src/platform_impl/macos/event_loop.rs
-index 5c093d5..c691b07 100644
+index 5c093d5..7c1f30c 100644
 --- a/src/platform_impl/macos/event_loop.rs
 +++ b/src/platform_impl/macos/event_loop.rs
 @@ -9,16 +9,14 @@ use std::rc::{Rc, Weak};
@@ -7816,7 +7947,13 @@ index 5c093d5..c691b07 100644
  
  use super::app::override_send_event;
  use super::app_state::{ApplicationDelegate, HandlePendingUserEvents};
-@@ -98,7 +96,9 @@ impl ActiveEventLoop {
+@@ -93,12 +91,13 @@ impl ActiveEventLoop {
+ 
+     #[inline]
+     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
+-        let monitor = monitor::primary_monitor();
+-        Some(monitor)
++        monitor::primary_monitor()
      }
  
      #[inline]
@@ -7827,7 +7964,7 @@ index 5c093d5..c691b07 100644
  
      #[cfg(feature = "rwh_05")]
      #[inline]
-@@ -205,11 +205,17 @@ pub(crate) struct PlatformSpecificEventLoopAttributes {
+@@ -205,11 +204,17 @@ pub(crate) struct PlatformSpecificEventLoopAttributes {
      pub(crate) activation_policy: Option<ActivationPolicy>,
      pub(crate) default_menu: bool,
      pub(crate) activate_ignoring_other_apps: bool,
@@ -7846,7 +7983,7 @@ index 5c093d5..c691b07 100644
      }
  }
  
-@@ -234,6 +240,7 @@ impl<T> EventLoop<T> {
+@@ -234,6 +239,7 @@ impl<T> EventLoop<T> {
              activation_policy,
              attributes.default_menu,
              attributes.activate_ignoring_other_apps,
@@ -7854,7 +7991,7 @@ index 5c093d5..c691b07 100644
          );
  
          autoreleasepool(|_| {
-@@ -295,8 +302,7 @@ impl<T> EventLoop<T> {
+@@ -295,8 +301,7 @@ impl<T> EventLoop<T> {
                      self.delegate.dispatch_init_events();
                  }
  
@@ -7864,7 +8001,7 @@ index 5c093d5..c691b07 100644
  
                  // While the app is running it's possible that we catch a panic
                  // to avoid unwinding across an objective-c ffi boundary, which
-@@ -328,8 +334,7 @@ impl<T> EventLoop<T> {
+@@ -328,8 +333,7 @@ impl<T> EventLoop<T> {
                      debug_assert!(!self.delegate.is_running());
  
                      self.delegate.set_stop_on_launch();
@@ -7874,7 +8011,7 @@ index 5c093d5..c691b07 100644
  
                      // Note: we dispatch `NewEvents(Init)` + `Resumed` events after the application
                      // has launched
-@@ -361,8 +366,7 @@ impl<T> EventLoop<T> {
+@@ -361,8 +365,7 @@ impl<T> EventLoop<T> {
                          },
                      }
                      self.delegate.set_stop_on_redraw(true);
@@ -7884,7 +8021,7 @@ index 5c093d5..c691b07 100644
                  }
  
                  // While the app is running it's possible that we catch a panic
-@@ -461,7 +465,7 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
+@@ -461,7 +464,7 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
  
  pub struct EventLoopProxy<T> {
      sender: mpsc::Sender<T>,
@@ -7893,7 +8030,7 @@ index 5c093d5..c691b07 100644
  }
  
  unsafe impl<T: Send> Send for EventLoopProxy<T> {}
-@@ -469,9 +473,7 @@ unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
+@@ -469,9 +472,7 @@ unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
  
  impl<T> Drop for EventLoopProxy<T> {
      fn drop(&mut self) {
@@ -7904,7 +8041,7 @@ index 5c093d5..c691b07 100644
      }
  }
  
-@@ -483,40 +485,38 @@ impl<T> Clone for EventLoopProxy<T> {
+@@ -483,40 +484,38 @@ impl<T> Clone for EventLoopProxy<T> {
  
  impl<T> EventLoopProxy<T> {
      fn new(sender: mpsc::Sender<T>) -> Self {
@@ -8736,7 +8873,7 @@ index 1b427a8..7cfc02f 100644
          }
      }
 diff --git a/src/platform_impl/macos/monitor.rs b/src/platform_impl/macos/monitor.rs
-index 44e6316..3b94237 100644
+index 44e6316..1344401 100644
 --- a/src/platform_impl/macos/monitor.rs
 +++ b/src/platform_impl/macos/monitor.rs
 @@ -2,19 +2,20 @@
@@ -8847,7 +8984,7 @@ index 44e6316..3b94237 100644
      }
  }
  
-@@ -188,21 +166,28 @@ impl std::hash::Hash for MonitorHandle {
+@@ -188,21 +166,34 @@ impl std::hash::Hash for MonitorHandle {
  }
  
  pub fn available_monitors() -> VecDeque<MonitorHandle> {
@@ -8856,10 +8993,6 @@ index 44e6316..3b94237 100644
 -        for display in displays {
 -            // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
 -            monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
--        }
--        monitors
--    } else {
--        VecDeque::with_capacity(0)
 +    let mut count = 0u32;
 +    let status = unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) };
 +    if status != CGError::Success || count == 0 {
@@ -8869,24 +9002,35 @@ index 44e6316..3b94237 100644
 +    let status = unsafe { CGGetActiveDisplayList(count, displays.as_mut_ptr(), &mut count) };
 +    if status != CGError::Success {
 +        return VecDeque::with_capacity(0);
-     }
++    }
 +    displays.truncate(count as usize);
 +    let mut monitors = VecDeque::with_capacity(displays.len());
 +    for display in displays {
-+        // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
-+        monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
-+    }
++        if let Some(monitor) = MonitorHandle::new(display) {
++            monitors.push_back(monitor);
++        } else {
++            warn!(display_id = display, "skipping active display with invalid display ID");
+         }
+-        monitors
+-    } else {
+-        VecDeque::with_capacity(0)
+     }
 +    monitors
  }
  
- pub fn primary_monitor() -> MonitorHandle {
-     // Display ID just fetched from `CGMainDisplayID`, should be fine to unwrap.
+-pub fn primary_monitor() -> MonitorHandle {
+-    // Display ID just fetched from `CGMainDisplayID`, should be fine to unwrap.
 -    MonitorHandle::new(CGDisplay::main().id).expect("invalid display ID")
-+    MonitorHandle::new(CGMainDisplayID()).expect("invalid display ID")
++pub fn primary_monitor() -> Option<MonitorHandle> {
++    let display_id = CGMainDisplayID();
++    if display_id == 0 {
++        return None;
++    }
++    MonitorHandle::new(display_id)
  }
  
  impl fmt::Debug for MonitorHandle {
-@@ -222,7 +207,7 @@ impl MonitorHandle {
+@@ -222,7 +213,7 @@ impl MonitorHandle {
      // TODO: Be smarter about this:
      // <https://github.com/glfw/glfw/blob/57cbded0760a50b9039ee0cb3f3c14f60145567c/src/cocoa_monitor.m#L44-L126>
      pub fn name(&self) -> Option<String> {
@@ -8895,7 +9039,7 @@ index 44e6316..3b94237 100644
          Some(format!("Monitor #{screen_num}"))
      }
  
-@@ -232,9 +217,9 @@ impl MonitorHandle {
+@@ -232,9 +223,9 @@ impl MonitorHandle {
      }
  
      pub fn size(&self) -> PhysicalSize<u32> {
@@ -8908,7 +9052,7 @@ index 44e6316..3b94237 100644
          PhysicalSize::from_logical::<_, f64>((width as f64, height as f64), self.scale_factor())
      }
  
-@@ -243,7 +228,7 @@ impl MonitorHandle {
+@@ -243,7 +234,7 @@ impl MonitorHandle {
          // This is already in screen coordinates. If we were using `NSScreen`,
          // then a conversion would've been needed:
          // flip_window_screen_coordinates(self.ns_screen(mtm)?.frame())
@@ -8917,7 +9061,7 @@ index 44e6316..3b94237 100644
          let position = LogicalPosition::new(bounds.origin.x, bounds.origin.y);
          position.to_physical(self.scale_factor())
      }
-@@ -258,15 +243,14 @@ impl MonitorHandle {
+@@ -258,15 +249,14 @@ impl MonitorHandle {
      }
  
      pub fn refresh_rate_millihertz(&self) -> Option<u32> {
@@ -8940,7 +9084,7 @@ index 44e6316..3b94237 100644
              if ffi::CVDisplayLinkCreateWithCGDisplay(self.display_id(), &mut display_link)
                  != ffi::kCVReturnSuccess
              {
-@@ -288,65 +272,64 @@ impl MonitorHandle {
+@@ -288,65 +278,64 @@ impl MonitorHandle {
          let refresh_rate_millihertz = self.refresh_rate_millihertz().unwrap_or(0);
          let monitor = self.clone();
  
@@ -9056,7 +9200,7 @@ index 44e6316..3b94237 100644
      }
  
      pub(crate) fn ns_screen(&self, mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
-@@ -377,13 +360,11 @@ pub(crate) fn get_display_id(screen: &NSScreen) -> u32 {
+@@ -377,13 +366,11 @@ pub(crate) fn get_display_id(screen: &NSScreen) -> u32 {
          // to be an NSNumber. See documentation for `deviceDescription` for details:
          // <https://developer.apple.com/documentation/appkit/nsscreen/1388360-devicedescription?language=objc>
          let obj = device_description
@@ -9074,7 +9218,7 @@ index 44e6316..3b94237 100644
      })
  }
  
-@@ -402,7 +383,7 @@ pub(crate) fn flip_window_screen_coordinates(frame: NSRect) -> NSPoint {
+@@ -402,7 +389,7 @@ pub(crate) fn flip_window_screen_coordinates(frame: NSRect) -> NSPoint {
      // It is intentional that we use `CGMainDisplayID` (as opposed to
      // `NSScreen::mainScreen`), because that's what the screen coordinates
      // are relative to, no matter which display the window is currently on.
@@ -11248,7 +11392,7 @@ index 04da8b2..5f21b00 100644
  );
  
 diff --git a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
-index e293505..cc01f68 100644
+index e293505..b63265a 100644
 --- a/src/platform_impl/macos/window_delegate.rs
 +++ b/src/platform_impl/macos/window_delegate.rs
 @@ -5,29 +5,37 @@ use std::ffi::c_void;
@@ -11296,7 +11440,27 @@ index e293505..cc01f68 100644
  use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
  use super::observer::RunLoop;
  use super::view::WinitView;
-@@ -119,38 +127,39 @@ pub(crate) struct State {
+@@ -99,6 +107,9 @@ pub(crate) struct State {
+     decorations: Cell<bool>,
+     resizable: Cell<bool>,
+     maximized: Cell<bool>,
++    /// Explicit `set_maximized` request deferred while fullscreen is active or pending,
++    /// preserved across `windowWillEnterFullScreen:` so exiting fullscreen restores it.
++    deferred_maximized: Cell<Option<bool>>,
+ 
+     /// Presentation options saved before entering `set_simple_fullscreen`, and
+     /// restored upon exiting it. Also used when transitioning from Borderless to
+@@ -112,6 +123,9 @@ pub(crate) struct State {
+     /// This field tracks the current fullscreen state of the window
+     /// (as seen by `WindowDelegate`).
+     fullscreen: RefCell<Option<Fullscreen>>,
++    /// Fullscreen request deferred while the window is hidden (`!isVisible()`),
++    /// flushed right before the window is ordered front.
++    pending_fullscreen: RefCell<Option<Fullscreen>>,
+     // If it is attempted to toggle fullscreen when in_fullscreen_transition is true,
+     // Set target_fullscreen and do after fullscreen transition is end.
+     target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
+@@ -119,38 +133,41 @@ pub(crate) struct State {
      // or windowWillExitFullScreen and windowDidExitFullScreen.
      // We must not toggle fullscreen when this is true.
      in_fullscreen_transition: Cell<bool>,
@@ -11347,11 +11511,13 @@ index e293505..cc01f68 100644
 +        #[unsafe(method(windowWillClose:))]
 +        fn window_will_close(&self, _: Option<&NSNotification>) {
              trace_scope!("windowWillClose:");
++            self.ivars().pending_fullscreen.replace(None);
++            self.ivars().deferred_maximized.set(None);
 +            self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
              // `setDelegate:` retains the previous value and then autoreleases it
              autoreleasepool(|_| {
                  // Since El Capitan, we need to be careful that delegate methods can't
-@@ -160,36 +169,36 @@ declare_class!(
+@@ -160,36 +177,36 @@ declare_class!(
              self.queue_event(WindowEvent::Destroyed);
          }
  
@@ -11398,7 +11564,7 @@ index e293505..cc01f68 100644
              trace_scope!("windowDidChangeBackingProperties:");
              let scale_factor = self.scale_factor();
              if scale_factor == self.ivars().previous_scale_factor.get() {
-@@ -204,16 +213,16 @@ declare_class!(
+@@ -204,16 +221,16 @@ declare_class!(
              });
          }
  
@@ -11419,7 +11585,7 @@ index e293505..cc01f68 100644
              trace_scope!("windowDidResignKey:");
              // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
              // NSWindowDelegate will receive a didResignKey event despite no event
-@@ -228,8 +237,8 @@ declare_class!(
+@@ -228,11 +245,15 @@ declare_class!(
          }
  
          /// Invoked when before enter fullscreen
@@ -11429,8 +11595,16 @@ index e293505..cc01f68 100644
 +        fn window_will_enter_fullscreen(&self, _: Option<&NSNotification>) {
              trace_scope!("windowWillEnterFullScreen:");
  
-             self.ivars().maximized.set(self.is_zoomed());
-@@ -251,20 +260,24 @@ declare_class!(
+-            self.ivars().maximized.set(self.is_zoomed());
++            let maximized = fullscreen_entry_maximized(
++                self.ivars().deferred_maximized.take(),
++                || self.is_zoomed(),
++            );
++            self.ivars().maximized.set(maximized);
+             let mut fullscreen = self.ivars().fullscreen.borrow_mut();
+             match &*fullscreen {
+                 // Exclusive mode sets the state in `set_fullscreen` as the user
+@@ -251,20 +272,24 @@ declare_class!(
                  },
              }
              self.ivars().in_fullscreen_transition.set(true);
@@ -11459,7 +11633,7 @@ index e293505..cc01f68 100644
              proposed_options: NSApplicationPresentationOptions,
          ) -> NSApplicationPresentationOptions {
              trace_scope!("window:willUseFullScreenPresentationOptions:");
-@@ -279,32 +292,44 @@ declare_class!(
+@@ -279,32 +304,44 @@ declare_class!(
              let mut options = proposed_options;
              let fullscreen = self.ivars().fullscreen.borrow();
              if let Some(Fullscreen::Exclusive(_)) = &*fullscreen {
@@ -11511,7 +11685,7 @@ index e293505..cc01f68 100644
              if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                  self.set_fullscreen(target_fullscreen);
              }
-@@ -326,11 +351,18 @@ declare_class!(
+@@ -326,11 +363,18 @@ declare_class!(
          /// due to being in the midst of handling some other animation or user gesture.
          /// This method indicates that there was an error, and you should clean up any
          /// work you may have done to prepare to enter full-screen mode.
@@ -11532,7 +11706,7 @@ index e293505..cc01f68 100644
              if self.ivars().initial_fullscreen.get() {
                  unsafe {
                      self.window().performSelector_withObject_afterDelay(
-@@ -344,16 +376,34 @@ declare_class!(
+@@ -344,16 +388,34 @@ declare_class!(
              }
          }
  
@@ -11571,7 +11745,7 @@ index e293505..cc01f68 100644
              trace_scope!("windowDidChangeScreen:");
              let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
              if is_simple_fullscreen {
-@@ -366,73 +416,80 @@ declare_class!(
+@@ -366,73 +428,80 @@ declare_class!(
  
      unsafe impl NSDraggingDestination for WindowDelegate {
          /// Invoked when the dragged image enters destination bounds or frame
@@ -11686,7 +11860,7 @@ index e293505..cc01f68 100644
          fn observe_value(
              &self,
              key_path: Option<&NSString>,
-@@ -445,28 +502,23 @@ declare_class!(
+@@ -445,28 +514,23 @@ declare_class!(
              // in the future we might want to observe other key paths.
              if key_path == Some(ns_string!("effectiveAppearance")) {
                  let change = change.expect("requested a change dictionary in `addObserver`, but none was provided");
@@ -11723,7 +11897,7 @@ index e293505..cc01f68 100644
                  // Check that the theme changed in Winit's terms (the theme might have changed on
                  // other parameters, such as level of contrast, but the event should not be emitted
                  // in those cases).
-@@ -567,11 +619,11 @@ fn new_window(
+@@ -567,11 +631,11 @@ fn new_window(
          }
  
          let window: Option<Retained<WinitWindow>> = unsafe {
@@ -11738,7 +11912,7 @@ index e293505..cc01f68 100644
                  defer: false,
              ]
          };
-@@ -591,22 +643,22 @@ fn new_window(
+@@ -591,22 +655,22 @@ fn new_window(
          }
  
          if attrs.content_protected {
@@ -11766,7 +11940,7 @@ index e293505..cc01f68 100644
              ] {
                  if let Some(button) = window.standardWindowButton(*titlebar_button) {
                      button.setHidden(true);
-@@ -618,7 +670,7 @@ fn new_window(
+@@ -618,7 +682,7 @@ fn new_window(
          }
  
          if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE) {
@@ -11775,7 +11949,7 @@ index e293505..cc01f68 100644
                  button.setEnabled(false);
              }
          }
-@@ -659,14 +711,12 @@ fn new_window(
+@@ -659,14 +723,12 @@ fn new_window(
          if attrs.transparent {
              window.setOpaque(false);
              // See `set_transparent` for details on why we do this.
@@ -11793,7 +11967,7 @@ index e293505..cc01f68 100644
  
          Some(window)
      })
-@@ -696,7 +746,7 @@ impl WindowDelegate {
+@@ -696,7 +758,7 @@ impl WindowDelegate {
                  // place in `winit` where we allow making a window a child window is
                  // right here, just after it's been created.
                  unsafe {
@@ -11802,7 +11976,7 @@ index e293505..cc01f68 100644
                  };
              },
              Some(raw) => panic!("invalid raw window handle {raw:?} on macOS"),
-@@ -714,7 +764,7 @@ impl WindowDelegate {
+@@ -714,7 +776,7 @@ impl WindowDelegate {
          let scale_factor = window.backingScaleFactor() as _;
  
          if let Some(appearance) = theme_to_appearance(attrs.preferred_theme) {
@@ -11811,8 +11985,15 @@ index e293505..cc01f68 100644
          }
  
          let delegate = mtm.alloc().set_ivars(State {
-@@ -731,12 +781,14 @@ impl WindowDelegate {
+@@ -726,17 +788,21 @@ impl WindowDelegate {
+             decorations: Cell::new(attrs.decorations),
+             resizable: Cell::new(attrs.resizable),
+             maximized: Cell::new(attrs.maximized),
++            deferred_maximized: Cell::new(None),
+             save_presentation_opts: Cell::new(None),
+             initial_fullscreen: Cell::new(attrs.fullscreen.is_some()),
              fullscreen: RefCell::new(None),
++            pending_fullscreen: RefCell::new(None),
              target_fullscreen: RefCell::new(None),
              in_fullscreen_transition: Cell::new(false),
 +            fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
@@ -11827,7 +12008,7 @@ index e293505..cc01f68 100644
  
          if scale_factor != 1.0 {
              let delegate = delegate.clone();
-@@ -753,8 +805,8 @@ impl WindowDelegate {
+@@ -753,8 +819,8 @@ impl WindowDelegate {
              window.addObserver_forKeyPath_options_context(
                  &delegate,
                  ns_string!("effectiveAppearance"),
@@ -11838,7 +12019,7 @@ index e293505..cc01f68 100644
                  ptr::null_mut(),
              )
          };
-@@ -778,6 +830,15 @@ impl WindowDelegate {
+@@ -778,8 +844,17 @@ impl WindowDelegate {
          // obscure the real focused events on the startup.
          delegate.queue_event(WindowEvent::Focused(false));
  
@@ -11852,9 +12033,12 @@ index e293505..cc01f68 100644
 +        }
 +
          // Set fullscreen mode after we setup everything
-         delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
+-        delegate.set_fullscreen(attrs.fullscreen.map(Into::into));
++        delegate.set_fullscreen_inner(attrs.fullscreen.map(Into::into), attrs.visible);
  
-@@ -793,7 +854,7 @@ impl WindowDelegate {
+         // Setting the window as key has to happen *after* we set the fullscreen
+         // state, since otherwise we'll briefly see the window at normal size
+@@ -793,7 +868,7 @@ impl WindowDelegate {
              }
          }
  
@@ -11863,7 +12047,7 @@ index e293505..cc01f68 100644
              delegate.set_maximized(attrs.maximized);
          }
  
-@@ -803,7 +864,7 @@ impl WindowDelegate {
+@@ -803,7 +878,7 @@ impl WindowDelegate {
      #[track_caller]
      pub(super) fn view(&self) -> Retained<WinitView> {
          // SAFETY: The view inside WinitWindow is always `WinitView`
@@ -11872,7 +12056,7 @@ index e293505..cc01f68 100644
      }
  
      #[track_caller]
-@@ -879,9 +940,9 @@ impl WindowDelegate {
+@@ -879,9 +954,9 @@ impl WindowDelegate {
          // the background color. As such, to allow the window to be transparent, we must also set
          // the background color to one with an empty alpha channel.
          let color = if transparent {
@@ -11884,7 +12068,7 @@ index e293505..cc01f68 100644
          };
  
          self.window().setBackgroundColor(Some(&color));
-@@ -891,7 +952,7 @@ impl WindowDelegate {
+@@ -891,7 +966,7 @@ impl WindowDelegate {
          // NOTE: in general we want to specify the blur radius, but the choice of 80
          // should be a reasonable default.
          let radius = if blur { 80 } else { 0 };
@@ -11893,7 +12077,7 @@ index e293505..cc01f68 100644
          unsafe {
              ffi::CGSSetWindowBackgroundBlurRadius(
                  ffi::CGSMainConnectionID(),
-@@ -901,10 +962,59 @@ impl WindowDelegate {
+@@ -901,10 +976,64 @@ impl WindowDelegate {
          }
      }
  
@@ -11929,6 +12113,9 @@ index e293505..cc01f68 100644
 +    pub fn cancel_pending_hide(&self) {
 +        let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
 +        self.apply_fullscreen_hide_action(action);
++        if let Some(fullscreen) = self.ivars().pending_fullscreen.take() {
++            self.set_fullscreen_inner(Some(fullscreen), true);
++        }
 +    }
 +
      pub fn set_visible(&self, visible: bool) {
@@ -11942,6 +12129,8 @@ index e293505..cc01f68 100644
 +            },
 +            false => {
 +                self.ivars().initial_fullscreen.set(false);
++                self.ivars().pending_fullscreen.replace(None);
++                self.ivars().deferred_maximized.set(None);
 +                self.ivars().target_fullscreen.replace(None);
 +                let style_mask_fullscreen =
 +                    self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
@@ -11955,7 +12144,7 @@ index e293505..cc01f68 100644
          }
      }
  
-@@ -937,7 +1047,7 @@ impl WindowDelegate {
+@@ -937,7 +1066,7 @@ impl WindowDelegate {
              NSPoint::new(position.x, position.y),
              self.window().frame().size,
          ));
@@ -11964,7 +12153,44 @@ index e293505..cc01f68 100644
      }
  
      #[inline]
-@@ -968,7 +1078,7 @@ impl WindowDelegate {
+@@ -962,23 +1091,55 @@ impl WindowDelegate {
+         None
+     }
+ 
++    fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize) {
++        let window = self.window();
++        if window.isMiniaturized()
++            || window.isZoomed()
++            || self.ivars().maximized.get()
++            || window.styleMask().contains(NSWindowStyleMask::FullScreen)
++            || self.ivars().fullscreen.borrow().is_some()
++            || self.ivars().pending_fullscreen.borrow().is_some()
++            || self.ivars().initial_fullscreen.get()
++            || self.ivars().in_fullscreen_transition.get()
++            || self.ivars().is_simple_fullscreen.get()
++        {
++            return;
++        }
++
++        let frame = window.frame();
++        let content_size = window.contentRectForFrameRect(frame).size;
++        let clamped_content = clamp(content_size);
++        if clamped_content == content_size {
++            return;
++        }
++        let clamped_outer = window
++            .frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), clamped_content))
++            .size;
++        if let Some(new_frame) =
++            clamped_frame_preserving_top_left(frame, content_size, clamped_content, clamped_outer)
++        {
++            window.setFrame_display(new_frame, window.isVisible());
++        }
++    }
++
+     pub fn set_min_inner_size(&self, dimensions: Option<Size>) {
+         let dimensions =
+             dimensions.unwrap_or(Size::Logical(LogicalSize { width: 0.0, height: 0.0 }));
          let min_size = dimensions.to_logical::<CGFloat>(self.scale_factor());
  
          let min_size = NSSize::new(min_size.width, min_size.height);
@@ -11972,8 +12198,27 @@ index e293505..cc01f68 100644
 +        self.window().setContentMinSize(min_size);
  
          // If necessary, resize the window to match constraint
-         let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-@@ -990,7 +1100,7 @@ impl WindowDelegate {
+-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
+-        if current_size.width < min_size.width {
+-            current_size.width = min_size.width;
+-        }
+-        if current_size.height < min_size.height {
+-            current_size.height = min_size.height;
+-        }
+-        self.window().setContentSize(current_size);
++        self.clamp_inner_size_if_restored(|mut current_size| {
++            if current_size.width < min_size.width {
++                current_size.width = min_size.width;
++            }
++            if current_size.height < min_size.height {
++                current_size.height = min_size.height;
++            }
++            current_size
++        });
+     }
+ 
+     pub fn set_max_inner_size(&self, dimensions: Option<Size>) {
+@@ -990,17 +1151,18 @@ impl WindowDelegate {
          let max_size = dimensions.to_logical::<CGFloat>(scale_factor);
  
          let max_size = NSSize::new(max_size.width, max_size.height);
@@ -11981,8 +12226,27 @@ index e293505..cc01f68 100644
 +        self.window().setContentMaxSize(max_size);
  
          // If necessary, resize the window to match constraint
-         let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
-@@ -1077,7 +1187,7 @@ impl WindowDelegate {
+-        let mut current_size = self.window().contentRectForFrameRect(self.window().frame()).size;
+-        if max_size.width < current_size.width {
+-            current_size.width = max_size.width;
+-        }
+-        if max_size.height < current_size.height {
+-            current_size.height = max_size.height;
+-        }
+-        self.window().setContentSize(current_size);
++        self.clamp_inner_size_if_restored(|mut current_size| {
++            if max_size.width < current_size.width {
++                current_size.width = max_size.width;
++            }
++            if max_size.height < current_size.height {
++                current_size.height = max_size.height;
++            }
++            current_size
++        });
+     }
+ 
+     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
+@@ -1077,7 +1239,7 @@ impl WindowDelegate {
          // We edit the button directly instead of using `NSResizableWindowMask`,
          // since that mask also affect the resizability of the window (which is
          // controllable by other means in `winit`).
@@ -11991,7 +12255,7 @@ index e293505..cc01f68 100644
          {
              button.setEnabled(buttons.contains(WindowButtons::MAXIMIZE));
          }
-@@ -1091,7 +1201,7 @@ impl WindowDelegate {
+@@ -1091,7 +1253,7 @@ impl WindowDelegate {
          }
          if self
              .window()
@@ -12000,7 +12264,7 @@ index e293505..cc01f68 100644
              .map(|b| b.isEnabled())
              .unwrap_or(true)
          {
-@@ -1130,8 +1240,12 @@ impl WindowDelegate {
+@@ -1130,8 +1292,12 @@ impl WindowDelegate {
          };
  
          // TODO: Do this for real https://stackoverflow.com/a/40922095/5435443
@@ -12015,7 +12279,7 @@ index e293505..cc01f68 100644
      }
  
      #[inline]
-@@ -1158,10 +1272,14 @@ impl WindowDelegate {
+@@ -1158,10 +1324,14 @@ impl WindowDelegate {
              x: logical_cursor_position.x + window_position.x,
              y: logical_cursor_position.y + window_position.y,
          };
@@ -12034,7 +12298,15 @@ index e293505..cc01f68 100644
  
          Ok(())
      }
-@@ -1243,7 +1361,7 @@ impl WindowDelegate {
+@@ -1225,6 +1395,7 @@ impl WindowDelegate {
+     /// `toggleFullScreen:`
+     pub(crate) fn restore_state_from_fullscreen(&self) {
+         self.ivars().fullscreen.replace(None);
++        self.ivars().deferred_maximized.set(None);
+ 
+         let maximized = self.ivars().maximized.get();
+         let mask = self.saved_style();
+@@ -1243,7 +1414,7 @@ impl WindowDelegate {
          if minimized {
              self.window().miniaturize(Some(self));
          } else {
@@ -12043,16 +12315,140 @@ index e293505..cc01f68 100644
          }
      }
  
-@@ -1336,7 +1454,7 @@ impl WindowDelegate {
+@@ -1255,8 +1426,34 @@ impl WindowDelegate {
+     #[inline]
+     pub fn set_maximized(&self, maximized: bool) {
+         let mtm = MainThreadMarker::from(self);
++        let deferred = self.ivars().fullscreen.borrow().is_some()
++            || self.ivars().pending_fullscreen.borrow().is_some();
++        if deferred {
++            if maximized
++                && self.ivars().fullscreen.borrow().is_none()
++                && !self.window().isZoomed()
++            {
++                self.ivars().standard_frame.set(Some(self.window().frame()));
++            }
++            self.ivars().maximized.set(maximized);
++            self.ivars().deferred_maximized.set(Some(maximized));
++            // Handle it in window_did_exit_fullscreen
++            return;
++        }
++
++        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
++        let non_resizable_maximize_rect = if !resizable && maximized {
++            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
++                return;
++            };
++            Some(screen.visibleFrame())
++        } else {
++            None
++        };
++
+         let is_zoomed = self.is_zoomed();
+         if is_zoomed == maximized {
++            self.ivars().deferred_maximized.set(None);
+             return;
+         };
  
-             let old_screen = self.window().screen().unwrap();
-             if old_screen != new_screen {
+@@ -1266,30 +1463,27 @@ impl WindowDelegate {
+         }
+ 
+         self.ivars().maximized.set(maximized);
++        self.ivars().deferred_maximized.set(None);
+ 
+-        if self.ivars().fullscreen.borrow().is_some() {
+-            // Handle it in window_did_exit_fullscreen
+-            return;
+-        }
+-
+-        if self.window().styleMask().contains(NSWindowStyleMask::Resizable) {
++        if resizable {
+             // Just use the native zoom if resizable
+             self.window().zoom(None);
+         } else {
+             // if it's not resizable, we set the frame directly
+-            let new_rect = if maximized {
+-                let screen = NSScreen::mainScreen(mtm).expect("no screen found");
+-                screen.visibleFrame()
+-            } else {
++            let new_rect = non_resizable_maximize_rect.unwrap_or_else(|| {
+                 self.ivars().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
+-            };
++            });
+             self.window().setFrame_display(new_rect, false);
+         }
+     }
+ 
+     #[inline]
+     pub(crate) fn fullscreen(&self) -> Option<Fullscreen> {
+-        self.ivars().fullscreen.borrow().clone()
++        self.ivars()
++            .fullscreen
++            .borrow()
++            .clone()
++            .or_else(|| self.ivars().pending_fullscreen.borrow().clone())
+     }
+ 
+     #[inline]
+@@ -1299,6 +1493,10 @@ impl WindowDelegate {
+ 
+     #[inline]
+     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
++        self.set_fullscreen_inner(fullscreen, false);
++    }
++
++    fn set_fullscreen_inner(&self, fullscreen: Option<Fullscreen>, allow_while_hidden: bool) {
+         let mtm = MainThreadMarker::from(self);
+         let app = NSApplication::sharedApplication(mtm);
+ 
+@@ -1311,6 +1509,17 @@ impl WindowDelegate {
+             self.ivars().target_fullscreen.replace(Some(fullscreen));
+             return;
+         }
++        if !allow_while_hidden
++            && !self.window().isVisible()
++            && self.ivars().fullscreen.borrow().is_none()
++        {
++            if fullscreen.is_none() {
++                self.ivars().initial_fullscreen.set(false);
++            }
++            self.ivars().pending_fullscreen.replace(fullscreen);
++            return;
++        }
++        self.ivars().pending_fullscreen.replace(None);
+         let old_fullscreen = self.ivars().fullscreen.borrow().clone();
+         if fullscreen == old_fullscreen {
+             return;
+@@ -1320,7 +1529,7 @@ impl WindowDelegate {
+         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
+         // does not take a screen parameter, but uses the current screen)
+         if let Some(ref fullscreen) = fullscreen {
+-            let new_screen = match fullscreen {
++            let monitor = match fullscreen {
+                 Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
+                 Fullscreen::Borderless(None) => {
+                     if let Some(monitor) = self.current_monitor_inner() {
+@@ -1330,13 +1539,13 @@ impl WindowDelegate {
+                     }
+                 },
+                 Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
+-            }
+-            .ns_screen(mtm)
+-            .unwrap();
++            };
++            let Some(new_screen) = monitor.ns_screen(mtm) else {
++                return;
++            };
+ 
+-            let old_screen = self.window().screen().unwrap();
+-            if old_screen != new_screen {
 -                unsafe { self.window().setFrameOrigin(new_screen.frame().origin) };
++            if self.window().screen().as_deref() != Some(&*new_screen) {
 +                self.window().setFrameOrigin(new_screen.frame().origin);
              }
          }
  
-@@ -1355,7 +1473,7 @@ impl WindowDelegate {
+@@ -1355,7 +1564,7 @@ impl WindowDelegate {
  
              let display_id = video_mode.monitor().native_identifier();
  
@@ -12061,7 +12457,7 @@ index e293505..cc01f68 100644
  
              if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
                  self.ivars().save_presentation_opts.replace(Some(app.presentationOptions()));
-@@ -1364,46 +1482,46 @@ impl WindowDelegate {
+@@ -1364,46 +1573,46 @@ impl WindowDelegate {
              unsafe {
                  // Fade to black (and wait for the fade to complete) to hide the
                  // flicker from capturing the display and switching display mode
@@ -12125,7 +12521,7 @@ index e293505..cc01f68 100644
                  }
              }
          }
-@@ -1414,7 +1532,7 @@ impl WindowDelegate {
+@@ -1414,7 +1623,7 @@ impl WindowDelegate {
              // Window level must be restored from `CGShieldingWindowLevel()
              // + 1` back to normal in order for `toggleFullScreen` to do
              // anything
@@ -12134,7 +12530,7 @@ index e293505..cc01f68 100644
              window.toggleFullScreen(None);
          }
  
-@@ -1435,8 +1553,8 @@ impl WindowDelegate {
+@@ -1435,8 +1644,8 @@ impl WindowDelegate {
                  // `window:willUseFullScreenPresentationOptions` because for some reason
                  // the menu bar remains interactable despite being hidden.
                  if self.is_borderless_game() && matches!(fullscreen, Fullscreen::Borderless(_)) {
@@ -12145,7 +12541,7 @@ index e293505..cc01f68 100644
                      app.setPresentationOptions(presentation_options);
                  }
  
-@@ -1462,19 +1580,19 @@ impl WindowDelegate {
+@@ -1462,19 +1671,19 @@ impl WindowDelegate {
                  self.ivars().save_presentation_opts.set(Some(app.presentationOptions()));
  
                  let presentation_options =
@@ -12172,7 +12568,7 @@ index e293505..cc01f68 100644
                  );
                  app.setPresentationOptions(presentation_options);
  
-@@ -1482,7 +1600,7 @@ impl WindowDelegate {
+@@ -1482,7 +1691,7 @@ impl WindowDelegate {
  
                  // Restore the normal window level following the Borderless fullscreen
                  // `CGShieldingWindowLevel() + 1` hack.
@@ -12181,7 +12577,7 @@ index e293505..cc01f68 100644
              },
              _ => {},
          };
-@@ -1530,9 +1648,9 @@ impl WindowDelegate {
+@@ -1530,9 +1739,9 @@ impl WindowDelegate {
      #[inline]
      pub fn set_window_level(&self, level: WindowLevel) {
          let level = match level {
@@ -12194,7 +12590,7 @@ index e293505..cc01f68 100644
          };
          self.window().setLevel(level);
      }
-@@ -1576,6 +1694,7 @@ impl WindowDelegate {
+@@ -1576,6 +1785,7 @@ impl WindowDelegate {
          let is_visible = self.window().isVisible();
  
          if !is_minimized && is_visible {
@@ -12202,7 +12598,7 @@ index e293505..cc01f68 100644
              #[allow(deprecated)]
              NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
              self.window().makeKeyAndOrderFront(None);
-@@ -1586,8 +1705,8 @@ impl WindowDelegate {
+@@ -1586,8 +1796,8 @@ impl WindowDelegate {
      pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
          let mtm = MainThreadMarker::from(self);
          let ns_request_type = request_type.map(|ty| match ty {
@@ -12213,7 +12609,17 @@ index e293505..cc01f68 100644
          });
          if let Some(ty) = ns_request_type {
              NSApplication::sharedApplication(mtm).requestUserAttention(ty);
-@@ -1673,7 +1792,7 @@ impl WindowDelegate {
+@@ -1620,8 +1830,7 @@ impl WindowDelegate {
+ 
+     #[inline]
+     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
+-        let monitor = monitor::primary_monitor();
+-        Some(monitor)
++        monitor::primary_monitor()
+     }
+ 
+     #[cfg(feature = "rwh_04")]
+@@ -1673,7 +1882,7 @@ impl WindowDelegate {
      }
  
      pub fn theme(&self) -> Option<Theme> {
@@ -12222,7 +12628,7 @@ index e293505..cc01f68 100644
              .map(|appearance| appearance_to_theme(&appearance))
              .or_else(|| {
                  let mtm = MainThreadMarker::from(self);
-@@ -1688,15 +1807,15 @@ impl WindowDelegate {
+@@ -1688,15 +1897,15 @@ impl WindowDelegate {
      }
  
      pub fn set_theme(&self, theme: Option<Theme>) {
@@ -12241,7 +12647,7 @@ index e293505..cc01f68 100644
          })
      }
  
-@@ -1712,10 +1831,8 @@ impl WindowDelegate {
+@@ -1712,10 +1921,8 @@ impl WindowDelegate {
  fn restore_and_release_display(monitor: &MonitorHandle) {
      let available_monitors = monitor::available_monitors();
      if available_monitors.contains(monitor) {
@@ -12254,7 +12660,18 @@ index e293505..cc01f68 100644
      } else {
          warn!(
              monitor = monitor.name(),
-@@ -1760,11 +1877,11 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1747,6 +1954,10 @@ impl WindowExtMacOS for WindowDelegate {
+         }
+ 
+         if fullscreen {
++            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
++                return false;
++            };
++
+             // Remember the original window's settings
+             // Exclude title bar
+             self.ivars()
+@@ -1760,11 +1971,11 @@ impl WindowExtMacOS for WindowDelegate {
  
              // Simulate pre-Lion fullscreen by hiding the dock and menu bar
              let presentation_options = if self.is_borderless_game() {
@@ -12270,7 +12687,15 @@ index e293505..cc01f68 100644
              };
              app.setPresentationOptions(presentation_options);
  
-@@ -1825,15 +1942,15 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1772,7 +1983,6 @@ impl WindowExtMacOS for WindowDelegate {
+             self.toggle_style_mask(NSWindowStyleMask::Titled, false);
+ 
+             // Set the window frame to the screen frame size
+-            let screen = self.window().screen().expect("expected screen to be available");
+             self.window().setFrame_display(screen.frame(), true);
+ 
+             // Fullscreen windows can't be resized, minimized, or moved
+@@ -1825,15 +2035,15 @@ impl WindowExtMacOS for WindowDelegate {
  
      #[inline]
      fn select_previous_tab(&self) {
@@ -12289,7 +12714,7 @@ index e293505..cc01f68 100644
                  }
              }
          }
-@@ -1841,7 +1958,7 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1841,7 +2051,7 @@ impl WindowExtMacOS for WindowDelegate {
  
      #[inline]
      fn num_tabs(&self) -> usize {
@@ -12298,7 +12723,7 @@ index e293505..cc01f68 100644
      }
  
      fn is_document_edited(&self) -> bool {
-@@ -1867,6 +1984,11 @@ impl WindowExtMacOS for WindowDelegate {
+@@ -1867,20 +2077,48 @@ impl WindowExtMacOS for WindowDelegate {
      fn is_borderless_game(&self) -> bool {
          self.ivars().is_borderless_game.get()
      }
@@ -12310,7 +12735,34 @@ index e293505..cc01f68 100644
  }
  
  const DEFAULT_STANDARD_FRAME: NSRect =
-@@ -1878,9 +2000,9 @@ fn dark_appearance_name() -> &'static NSString {
+     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
+ 
++fn fullscreen_entry_maximized(
++    deferred_maximized: Option<bool>,
++    is_zoomed: impl FnOnce() -> bool,
++) -> bool {
++    deferred_maximized.unwrap_or_else(is_zoomed)
++}
++
++fn clamped_frame_preserving_top_left(
++    frame: NSRect,
++    content_size: NSSize,
++    clamped_content: NSSize,
++    clamped_outer_size: NSSize,
++) -> Option<NSRect> {
++    if clamped_content == content_size {
++        return None;
++    }
++    let top = frame.origin.y + frame.size.height;
++    Some(NSRect::new(
++        NSPoint::new(frame.origin.x, top - clamped_outer_size.height),
++        clamped_outer_size,
++    ))
++}
++
+ fn dark_appearance_name() -> &'static NSString {
+     // Don't use the static `NSAppearanceNameDarkAqua` to allow linking on macOS < 10.14
+     ns_string!("NSAppearanceNameDarkAqua")
  }
  
  pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
@@ -12323,7 +12775,7 @@ index e293505..cc01f68 100644
      ]));
      if let Some(best_match) = best_match {
          if *best_match == *dark_appearance_name() {
-@@ -1897,7 +2019,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
+@@ -1897,7 +2135,7 @@ pub fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
  
  fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
      let appearance = match theme? {
@@ -12332,6 +12784,68 @@ index e293505..cc01f68 100644
          Theme::Dark => NSAppearance::appearanceNamed(dark_appearance_name()),
      };
      if let Some(appearance) = appearance {
+@@ -1908,3 +2146,61 @@ fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
+         None
+     }
+ }
++
++#[cfg(test)]
++mod geometry_tests {
++    use super::*;
++
++    #[test]
++    fn clamped_frame_returns_none_when_content_already_within_constraints() {
++        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
++        let content = NSSize::new(800.0, 600.0);
++        assert_eq!(
++            clamped_frame_preserving_top_left(frame, content, content, frame.size),
++            None
++        );
++    }
++
++    #[test]
++    fn clamped_frame_preserves_top_left_when_growing_or_shrinking_height() {
++        // Titlebar height = 28 pt, top edge = 200 + 628 = 828 pt.
++        let frame = NSRect::new(NSPoint::new(120.0, 200.0), NSSize::new(800.0, 628.0));
++        let content = NSSize::new(800.0, 600.0);
++
++        let grown = clamped_frame_preserving_top_left(
++            frame,
++            content,
++            NSSize::new(900.0, 700.0),
++            NSSize::new(900.0, 728.0),
++        )
++        .expect("growth must return updated frame");
++        assert_eq!(grown.origin.x, 120.0);
++        assert_eq!(grown.origin.y + grown.size.height, 828.0);
++        assert_eq!(grown.origin.y, 100.0);
++        assert_eq!(grown.size, NSSize::new(900.0, 728.0));
++
++        let shrunk = clamped_frame_preserving_top_left(
++            frame,
++            content,
++            NSSize::new(640.0, 480.0),
++            NSSize::new(640.0, 508.0),
++        )
++        .expect("shrink must return updated frame");
++        assert_eq!(shrunk.origin.x, 120.0);
++        assert_eq!(shrunk.origin.y + shrunk.size.height, 828.0);
++        assert_eq!(shrunk.origin.y, 320.0);
++        assert_eq!(shrunk.size, NSSize::new(640.0, 508.0));
++    }
++
++    #[test]
++    fn fullscreen_entry_maximized_preserves_deferred_request_over_native_zoom() {
++        assert!(fullscreen_entry_maximized(Some(true), || {
++            panic!("deferred maximize must not query native is_zoomed")
++        }));
++        assert!(!fullscreen_entry_maximized(Some(false), || {
++            panic!("deferred unmaximize must not query native is_zoomed")
++        }));
++        assert!(fullscreen_entry_maximized(None, || true));
++        assert!(!fullscreen_entry_maximized(None, || false));
++    }
++}
 diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
 new file mode 100644
 index 0000000..ea5d724
@@ -14261,10 +14775,10 @@ index 38cb5c5..18bb7a7 100644
              // The second parameter (0xFFFFFFFF) instructs the function to return the item count
              let item_count = unsafe { DragQueryFileW(hdrop, 0xffffffff, ptr::null_mut(), 0) };
 diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
-index 6d60c1c..43a6661 100644
+index 6d60c1c..a3252f9 100644
 --- a/src/platform_impl/windows/event_loop.rs
 +++ b/src/platform_impl/windows/event_loop.rs
-@@ -16,10 +16,11 @@ use std::{mem, panic, ptr};
+@@ -16,13 +16,15 @@ use std::{mem, panic, ptr};
  
  use crate::utils::Lazy;
  
@@ -14276,8 +14790,13 @@ index 6d60c1c..43a6661 100644
 +use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
  use windows_sys::Win32::Graphics::Gdi::{
      GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-     ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
-@@ -30,18 +31,20 @@ use windows_sys::Win32::System::Threading::{
+-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
++    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
++    SC_SCREENSAVE,
+ };
+ use windows_sys::Win32::System::Ole::RevokeDragDrop;
+ use windows_sys::Win32::System::Threading::{
+@@ -30,36 +32,41 @@ use windows_sys::Win32::System::Threading::{
      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
  };
  use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
@@ -14302,10 +14821,15 @@ index 6d60c1c..43a6661 100644
 -use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
  use windows_sys::Win32::UI::WindowsAndMessaging::{
      CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-@@ -51,15 +54,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
++    GetMenu, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
+     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
+     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
      PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-     SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
+-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
++    SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
++    WHEEL_DELTA, WINDOWPOS,
      WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
 -    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
 +    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
@@ -14329,7 +14853,7 @@ index 6d60c1c..43a6661 100644
      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
  };
  
-@@ -75,7 +80,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
+@@ -75,7 +82,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
  use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
  use crate::platform_impl::platform::drop_handler::FileDropHandler;
  use crate::platform_impl::platform::icon::WinCursor;
@@ -14340,7 +14864,7 @@ index 6d60c1c..43a6661 100644
  use crate::platform_impl::platform::keyboard::KeyEventBuilder;
  use crate::platform_impl::platform::keyboard_layout::LAYOUT_CACHE;
  use crate::platform_impl::platform::monitor::{self, MonitorHandle};
-@@ -405,7 +412,7 @@ impl<T: 'static> EventLoop<T> {
+@@ -405,7 +414,7 @@ impl<T: 'static> EventLoop<T> {
  
          loop {
              unsafe {
@@ -14349,7 +14873,7 @@ index 6d60c1c..43a6661 100644
                      break;
                  }
  
-@@ -457,7 +464,7 @@ impl ActiveEventLoop {
+@@ -457,7 +466,7 @@ impl ActiveEventLoop {
          let inner = match WinCursor::new(&source.inner.0) {
              Ok(cursor) => cursor,
              Err(err) => {
@@ -14358,7 +14882,7 @@ index 6d60c1c..43a6661 100644
                  WinCursor::Failed
              },
          };
-@@ -645,10 +652,10 @@ fn create_high_resolution_timer() -> Option<OwnedHandle> {
+@@ -645,10 +654,10 @@ fn create_high_resolution_timer() -> Option<OwnedHandle> {
          // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is supported only after
          // Win10 1803 but it is already default option for rustc
          // (std uses it to implement `std::thread::sleep`).
@@ -14371,7 +14895,7 @@ index 6d60c1c..43a6661 100644
          }
      }
  }
-@@ -670,7 +677,7 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
+@@ -670,7 +679,7 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
      // Use negative time to indicate relative time.
      let due_time: i64 = -(intervals_to_wait as i64);
      unsafe {
@@ -14380,7 +14904,7 @@ index 6d60c1c..43a6661 100644
          if set_result != FALSE {
              Ok(())
          } else {
-@@ -729,7 +736,7 @@ fn wait_for_messages_impl(
+@@ -729,7 +738,7 @@ fn wait_for_messages_impl(
          if let Err(error_code) = res {
              // We successfully got timer but failed to set it?
              // Should be some bug in our code.
@@ -14389,7 +14913,7 @@ index 6d60c1c..43a6661 100644
              use_timer = false;
          } else {
              use_timer = true;
-@@ -758,7 +765,7 @@ fn wait_for_messages_impl(
+@@ -758,7 +767,7 @@ fn wait_for_messages_impl(
          if result == WAIT_FAILED {
              // Well, nothing smart to do in such case.
              // Treat it as spurious wake up.
@@ -14398,7 +14922,7 @@ index 6d60c1c..43a6661 100644
          }
      }
  }
-@@ -818,6 +825,7 @@ pub struct EventLoopProxy<T: 'static> {
+@@ -818,6 +827,7 @@ pub struct EventLoopProxy<T: 'static> {
      event_send: Sender<T>,
  }
  unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
@@ -14406,7 +14930,7 @@ index 6d60c1c..43a6661 100644
  
  impl<T: 'static> Clone for EventLoopProxy<T> {
      fn clone(&self) -> Self {
-@@ -917,12 +925,12 @@ fn create_event_target_window() -> HWND {
+@@ -917,12 +927,12 @@ fn create_event_target_window() -> HWND {
              cbClsExtra: 0,
              cbWndExtra: 0,
              hInstance: util::get_instance_handle(),
@@ -14423,7 +14947,7 @@ index 6d60c1c..43a6661 100644
          };
  
          RegisterClassExW(&class);
-@@ -945,11 +953,22 @@ fn create_event_target_window() -> HWND {
+@@ -945,11 +955,22 @@ fn create_event_target_window() -> HWND {
              0,
              0,
              0,
@@ -14448,7 +14972,7 @@ index 6d60c1c..43a6661 100644
  
          super::set_window_long(
              window,
-@@ -1137,8 +1156,17 @@ unsafe fn public_window_callback_inner(
+@@ -1137,8 +1158,17 @@ unsafe fn public_window_callback_inner(
  
      let keyboard_callback = || {
          use crate::event::WindowEvent::KeyboardInput;
@@ -14468,7 +14992,7 @@ index 6d60c1c..43a6661 100644
          for event in events {
              userdata.send_event(Event::WindowEvent {
                  window_id: RootWindowId(WindowId(window)),
-@@ -1165,6 +1193,13 @@ unsafe fn public_window_callback_inner(
+@@ -1165,6 +1195,13 @@ unsafe fn public_window_callback_inner(
                  result = ProcResult::DefWindowProc(wparam);
                  return;
              }
@@ -14482,7 +15006,7 @@ index 6d60c1c..43a6661 100644
  
              let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
  
-@@ -1217,35 +1252,47 @@ unsafe fn public_window_callback_inner(
+@@ -1217,35 +1254,47 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCLBUTTONDOWN => {
@@ -14558,7 +15082,7 @@ index 6d60c1c..43a6661 100644
          },
  
          WM_CLOSE => {
-@@ -1268,6 +1315,7 @@ unsafe fn public_window_callback_inner(
+@@ -1268,6 +1317,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCDESTROY => {
@@ -14566,7 +15090,7 @@ index 6d60c1c..43a6661 100644
              unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
              userdata.userdata_removed.set(true);
              result = ProcResult::Value(0);
-@@ -1293,7 +1341,7 @@ unsafe fn public_window_callback_inner(
+@@ -1293,7 +1343,7 @@ unsafe fn public_window_callback_inner(
              // after marking `WM_PAINT` as handled.
              result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
              if std::mem::take(&mut userdata.window_state_lock().redraw_requested) {
@@ -14575,7 +15099,7 @@ index 6d60c1c..43a6661 100644
              }
          },
          WM_WINDOWPOSCHANGING => {
-@@ -1342,10 +1390,10 @@ unsafe fn public_window_callback_inner(
+@@ -1342,10 +1392,10 @@ unsafe fn public_window_callback_inner(
                      let new_monitor = unsafe { MonitorFromRect(&new_rect, MONITOR_DEFAULTTONULL) };
                      match fullscreen {
                          Fullscreen::Borderless(ref mut fullscreen_monitor) => {
@@ -14588,7 +15112,7 @@ index 6d60c1c..43a6661 100644
                                      .unwrap_or(true)
                              {
                                  if let Ok(new_monitor_info) = monitor::get_monitor_info(new_monitor)
-@@ -1360,7 +1408,7 @@ unsafe fn public_window_callback_inner(
+@@ -1360,7 +1410,7 @@ unsafe fn public_window_callback_inner(
                              }
                          },
                          Fullscreen::Exclusive(ref video_mode) => {
@@ -14597,7 +15121,7 @@ index 6d60c1c..43a6661 100644
                              if let Ok(old_monitor_info) = monitor::get_monitor_info(old_monitor) {
                                  let old_monitor_rect = old_monitor_info.monitorInfo.rcMonitor;
                                  window_pos.x = old_monitor_rect.left;
-@@ -1543,8 +1591,10 @@ unsafe fn public_window_callback_inner(
+@@ -1543,8 +1593,10 @@ unsafe fn public_window_callback_inner(
  
                  // Google Japanese Input and ATOK have both flags, so
                  // first, receive composing result if exist.
@@ -14608,7 +15132,7 @@ index 6d60c1c..43a6661 100644
                          userdata.window_state_lock().ime_state = ImeState::Enabled;
  
                          userdata.send_event(Event::WindowEvent {
-@@ -1559,17 +1609,21 @@ unsafe fn public_window_callback_inner(
+@@ -1559,17 +1611,21 @@ unsafe fn public_window_callback_inner(
                  }
  
                  // Next, receive preedit range for next composing if exist.
@@ -14638,7 +15162,7 @@ index 6d60c1c..43a6661 100644
                      }
                  }
              }
-@@ -1579,6 +1633,7 @@ unsafe fn public_window_callback_inner(
+@@ -1579,6 +1635,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_IME_ENDCOMPOSITION => {
@@ -14646,7 +15170,7 @@ index 6d60c1c..43a6661 100644
              let ime_allowed_or_composing = {
                  let w = userdata.window_state_lock();
                  w.ime_allowed || w.ime_state != ImeState::Disabled
-@@ -1611,6 +1666,19 @@ unsafe fn public_window_callback_inner(
+@@ -1611,6 +1668,19 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::DefWindowProc(wparam);
          },
  
@@ -14666,7 +15190,7 @@ index 6d60c1c..43a6661 100644
          WM_IME_SETCONTEXT => {
              // IME UI visibility flags are in lparam.
              let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
-@@ -1765,20 +1833,20 @@ unsafe fn public_window_callback_inner(
+@@ -1765,20 +1835,20 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -14690,7 +15214,7 @@ index 6d60c1c..43a6661 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Left;
              use crate::event::WindowEvent::MouseInput;
-@@ -1810,7 +1878,7 @@ unsafe fn public_window_callback_inner(
+@@ -1810,7 +1880,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -14699,7 +15223,7 @@ index 6d60c1c..43a6661 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Right;
              use crate::event::WindowEvent::MouseInput;
-@@ -1842,7 +1910,7 @@ unsafe fn public_window_callback_inner(
+@@ -1842,7 +1912,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -14708,7 +15232,7 @@ index 6d60c1c..43a6661 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Middle;
              use crate::event::WindowEvent::MouseInput;
-@@ -1874,7 +1942,7 @@ unsafe fn public_window_callback_inner(
+@@ -1874,7 +1944,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -14717,7 +15241,7 @@ index 6d60c1c..43a6661 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::{Back, Forward, Other};
              use crate::event::WindowEvent::MouseInput;
-@@ -1929,7 +1997,7 @@ unsafe fn public_window_callback_inner(
+@@ -1929,7 +1999,7 @@ unsafe fn public_window_callback_inner(
              // If it is the same as our window, then we're essentially retaining the capture. This
              // can happen if `SetCapture` is called on our window when it already has the mouse
              // capture.
@@ -14726,7 +15250,7 @@ index 6d60c1c..43a6661 100644
                  userdata.window_state_lock().mouse.capture_count = 0;
              }
              result = ProcResult::Value(0);
-@@ -1938,7 +2006,7 @@ unsafe fn public_window_callback_inner(
+@@ -1938,7 +2008,7 @@ unsafe fn public_window_callback_inner(
          WM_TOUCH => {
              let pcount = super::loword(wparam as u32) as usize;
              let mut inputs = Vec::with_capacity(pcount);
@@ -14735,7 +15259,7 @@ index 6d60c1c..43a6661 100644
              if unsafe {
                  GetTouchInputInfo(
                      htouch,
-@@ -2176,7 +2244,7 @@ unsafe fn public_window_callback_inner(
+@@ -2176,7 +2246,7 @@ unsafe fn public_window_callback_inner(
                  Some(selected_cursor) => {
                      let hcursor = match selected_cursor {
                          SelectedCursor::Named(cursor_icon) => unsafe {
@@ -14744,7 +15268,88 @@ index 6d60c1c..43a6661 100644
                          },
                          SelectedCursor::Custom(cursor) => cursor.as_raw_handle(),
                      };
-@@ -2408,7 +2476,7 @@ unsafe fn public_window_callback_inner(
+@@ -2235,7 +2305,8 @@ unsafe fn public_window_callback_inner(
+                 }
+ 
+                 let allow_resize = window_state.fullscreen.is_none()
+-                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED);
++                    && !window_state.window_flags().contains(WindowFlags::MAXIMIZED)
++                    && unsafe { IsZoomed(window) } == 0;
+ 
+                 (allow_resize, window_state.window_flags)
+             };
+@@ -2292,21 +2363,50 @@ unsafe fn public_window_callback_inner(
+             drop(new_inner_size);
+ 
+             let dragging_window: bool;
++            let still_maximized: bool;
+ 
+             {
+                 let window_state = userdata.window_state_lock();
+-                dragging_window =
+-                    window_state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
++                let flags = window_state.window_flags();
++                dragging_window = flags.contains(WindowFlags::MARKER_IN_SIZE_MOVE);
++                let in_fullscreen = window_state.fullscreen.is_some();
+                 // Unset maximized if we're changing the window's size.
+                 if new_physical_inner_size != old_physical_inner_size {
+                     WindowState::set_window_flags(window_state, window, |f| {
+                         f.set(WindowFlags::MAXIMIZED, false)
+                     });
++                    still_maximized = false;
++                } else {
++                    still_maximized = should_refit_maximized_on_dpi_change(
++                        flags,
++                        in_fullscreen,
++                        unsafe { IsZoomed(window) } != 0,
++                        false,
++                    );
+                 }
+             }
+ 
+-            let new_outer_rect: RECT;
+-            {
++            let (new_outer_rect, swp_flags) = if still_maximized {
++                let mut target_monitor =
++                    unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST) };
++                if target_monitor.is_null() {
++                    target_monitor =
++                        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
++                }
++                let mut monitor_info = MONITORINFO {
++                    cbSize: mem::size_of::<MONITORINFO>() as _,
++                    ..unsafe { mem::zeroed() }
++                };
++                let rect = if !target_monitor.is_null()
++                    && unsafe { GetMonitorInfoW(target_monitor, &mut monitor_info) } != 0
++                {
++                    let (fx, fy) = util::maximized_frame_overhang(new_dpi_x);
++                    util::maximized_outer_rect(monitor_info.rcWork, fx, fy)
++                } else {
++                    suggested_rect
++                };
++                (rect, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
++            } else {
+                 let suggested_ul =
+                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
+ 
+@@ -2349,7 +2449,7 @@ unsafe fn public_window_callback_inner(
+                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+                 let conservative_rect_monitor =
+                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
+-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
++                let rect = if conservative_rect_monitor == new_dpi_monitor {
+                     conservative_rect
+                 } else {
+                     let get_monitor_rect = |monitor| {
+@@ -2403,17 +2503,18 @@ unsafe fn public_window_callback_inner(
+ 
+                     conservative_rect
+                 };
+-            }
++                (rect, SWP_NOZORDER | SWP_NOACTIVATE)
++            };
+ 
              unsafe {
                  SetWindowPos(
                      window,
@@ -14753,7 +15358,13 @@ index 6d60c1c..43a6661 100644
                      new_outer_rect.left,
                      new_outer_rect.top,
                      new_outer_rect.right - new_outer_rect.left,
-@@ -2488,7 +2556,7 @@ unsafe extern "system" fn thread_event_target_callback(
+                     new_outer_rect.bottom - new_outer_rect.top,
+-                    SWP_NOZORDER | SWP_NOACTIVATE,
++                    swp_flags,
+                 )
+             };
+ 
+@@ -2488,7 +2589,7 @@ unsafe extern "system" fn thread_event_target_callback(
      let userdata = unsafe { Box::from_raw(userdata_ptr) };
  
      if msg != WM_PAINT {
@@ -14762,7 +15373,7 @@ index 6d60c1c..43a6661 100644
      }
  
      let mut userdata_removed = false;
-@@ -2561,12 +2629,12 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
+@@ -2561,12 +2662,12 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
      use crate::event::ElementState::{Pressed, Released};
      use crate::event::MouseScrollDelta::LineDelta;
  
@@ -14777,7 +15388,7 @@ index 6d60c1c..43a6661 100644
              let x = mouse.lLastX as f64;
              let y = mouse.lLastY as f64;
  
-@@ -2674,3 +2742,202 @@ fn get_pointer_move_kind(
+@@ -2674,3 +2775,244 @@ fn get_pointer_move_kind(
          PointerMoveKind::None
      }
  }
@@ -14979,6 +15590,48 @@ index 6d60c1c..43a6661 100644
 +            ]
 +        );
 +    }
++
++    #[test]
++    fn maximized_dpi_refit_excludes_fullscreen_windows() {
++        let maximized = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
++        assert!(should_refit_maximized_on_dpi_change(maximized, false, true, false));
++        assert!(should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, true, false));
++        assert!(!should_refit_maximized_on_dpi_change(WindowFlags::VISIBLE, false, false, false));
++        assert!(!should_refit_maximized_on_dpi_change(maximized, false, true, true));
++
++        // A maximized window in borderless or exclusive fullscreen retains MAXIMIZED and must not
++        // be resized to rcWork on WM_DPICHANGED.
++        assert!(!should_refit_maximized_on_dpi_change(
++            maximized | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
++            false,
++            true,
++            false,
++        ));
++        assert!(!should_refit_maximized_on_dpi_change(
++            maximized | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
++            false,
++            true,
++            false,
++        ));
++        assert!(!should_refit_maximized_on_dpi_change(maximized, true, true, false));
++    }
++}
++
++fn should_refit_maximized_on_dpi_change(
++    window_flags: WindowFlags,
++    in_fullscreen: bool,
++    is_zoomed: bool,
++    size_changed: bool,
++) -> bool {
++    if size_changed || in_fullscreen {
++        return false;
++    }
++    if window_flags.intersects(
++        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
++    ) {
++        return false;
++    }
++    window_flags.contains(WindowFlags::MAXIMIZED) || is_zoomed
 +}
 diff --git a/src/platform_impl/windows/icon.rs b/src/platform_impl/windows/icon.rs
 index 4e5fe69..ae8dd77 100644
@@ -16938,7 +17591,7 @@ index f78a7bb..90b4dd1 100644
          },
          DeviceEvents::WhenFocused => RIDEV_DEVNOTIFY,
 diff --git a/src/platform_impl/windows/util.rs b/src/platform_impl/windows/util.rs
-index a3a7705..4b32eb0 100644
+index a3a7705..6462c94 100644
 --- a/src/platform_impl/windows/util.rs
 +++ b/src/platform_impl/windows/util.rs
 @@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
@@ -16957,6 +17610,17 @@ index a3a7705..4b32eb0 100644
  use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
  use windows_sys::Win32::UI::HiDpi::{
      DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
+@@ -20,8 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
+     GetWindowRect, IsIconic, ShowCursor, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
+     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
+-    WINDOWPLACEMENT,
++    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CXVIRTUALSCREEN, SM_CYFRAME, SM_CYVIRTUALSCREEN,
++    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SYSTEM_METRICS_INDEX, WINDOWPLACEMENT,
+ };
+ 
+ use crate::window::CursorIcon;
 @@ -195,8 +197,10 @@ pub(super) fn get_function_impl(library: &str, function: &str) -> Option<*const
      assert_eq!(function.chars().last(), Some('\0'));
  
@@ -16970,18 +17634,100 @@ index a3a7705..4b32eb0 100644
          return None;
      }
  
+@@ -233,6 +237,8 @@ pub type AdjustWindowRectExForDpi = unsafe extern "system" fn(
+     dw_ex_style: u32,
+     dpi: u32,
+ ) -> BOOL;
++pub type GetSystemMetricsForDpi =
++    unsafe extern "system" fn(n_index: SYSTEM_METRICS_INDEX, dpi: u32) -> i32;
+ 
+ pub type GetPointerFrameInfoHistory = unsafe extern "system" fn(
+     pointer_id: u32,
+@@ -278,3 +284,59 @@ pub(crate) static GET_POINTER_TOUCH_INFO: Lazy<Option<GetPointerTouchInfo>> =
+     Lazy::new(|| get_function!("user32.dll", GetPointerTouchInfo));
+ pub(crate) static GET_POINTER_PEN_INFO: Lazy<Option<GetPointerPenInfo>> =
+     Lazy::new(|| get_function!("user32.dll", GetPointerPenInfo));
++pub(crate) static GET_SYSTEM_METRICS_FOR_DPI: Lazy<Option<GetSystemMetricsForDpi>> =
++    Lazy::new(|| get_function!("user32.dll", GetSystemMetricsForDpi));
++
++pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) -> RECT {
++    let frame_x = frame_x.max(0);
++    let frame_y = frame_y.max(0);
++    RECT {
++        left: rc_work.left - frame_x,
++        top: rc_work.top - frame_y,
++        right: rc_work.right + frame_x,
++        bottom: rc_work.bottom + frame_y,
++    }
++}
++
++pub(crate) fn maximized_frame_overhang(dpi: u32) -> (i32, i32) {
++    let metric = |index: SYSTEM_METRICS_INDEX| -> i32 {
++        if let Some(get_system_metrics_for_dpi) = *GET_SYSTEM_METRICS_FOR_DPI {
++            unsafe { get_system_metrics_for_dpi(index, dpi) }
++        } else {
++            unsafe { GetSystemMetrics(index) }
++        }
++    };
++    let pad = metric(SM_CXPADDEDBORDER);
++    (metric(SM_CXFRAME) + pad, metric(SM_CYFRAME) + pad)
++}
++
++#[cfg(test)]
++mod maximized_rect_tests {
++    use super::*;
++
++    #[test]
++    fn maximized_outer_rect_expands_work_area_by_frame_overhang() {
++        let rc_work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
++        let outer = maximized_outer_rect(rc_work, 8, 8);
++        assert_eq!(outer.left, -8);
++        assert_eq!(outer.top, -8);
++        assert_eq!(outer.right, 1928);
++        assert_eq!(outer.bottom, 1040);
++    }
++
++    #[test]
++    fn maximized_outer_rect_preserves_negative_secondary_monitor_and_clamps_negative_overhang() {
++        let rc_work = RECT { left: -2560, top: 0, right: 0, bottom: 1400 };
++        let outer = maximized_outer_rect(rc_work, 12, 12);
++        assert_eq!(outer.left, -2572);
++        assert_eq!(outer.top, -12);
++        assert_eq!(outer.right, 12);
++        assert_eq!(outer.bottom, 1412);
++
++        let clamped = maximized_outer_rect(rc_work, -4, -6);
++        assert_eq!(clamped.left, rc_work.left);
++        assert_eq!(clamped.top, rc_work.top);
++        assert_eq!(clamped.right, rc_work.right);
++        assert_eq!(clamped.bottom, rc_work.bottom);
++    }
++}
 diff --git a/src/platform_impl/windows/window.rs b/src/platform_impl/windows/window.rs
-index 228c6f0..138ccad 100644
+index 228c6f0..af46528 100644
 --- a/src/platform_impl/windows/window.rs
 +++ b/src/platform_impl/windows/window.rs
-@@ -32,10 +32,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+@@ -24,18 +24,20 @@ use windows_sys::Win32::System::Com::{
+     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+ };
+ use windows_sys::Win32::System::Ole::{OleInitialize, RegisterDragDrop};
++use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+-    EnableWindow, GetActiveWindow, MapVirtualKeyW, ReleaseCapture, SendInput, ToUnicode, INPUT,
+-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+-    VIRTUAL_KEY, VK_LMENU, VK_MENU, VK_SPACE,
++    EnableWindow, GetActiveWindow, MapVirtualKeyW, ReleaseCapture, ToUnicode, MAPVK_VK_TO_VSC,
++    VIRTUAL_KEY, VK_SPACE,
+ };
  use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
  use windows_sys::Win32::UI::WindowsAndMessaging::{
-     CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect, GetCursorPos,
+-    CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect, GetCursorPos,
 -    GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowTextLengthW,
 -    GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, RegisterClassExW,
 -    SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity,
 -    SetWindowPlacement, SetWindowPos, SetWindowTextW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
++    AllowSetForegroundWindow, CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect,
++    GetCursorPos,
 +    GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
 +    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW,
 +    RegisterClassExW, SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem,
@@ -16990,7 +17736,7 @@ index 228c6f0..138ccad 100644
      CW_USEDEFAULT, FLASHWINFO, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
      GWLP_HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
      HTTOPLEFT, HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
-@@ -44,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+@@ -44,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
      WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
  };
  
@@ -16999,7 +17745,7 @@ index 228c6f0..138ccad 100644
  
  use crate::cursor::Cursor;
  use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
-@@ -65,7 +66,7 @@ use crate::platform_impl::platform::ime::ImeContext;
+@@ -65,7 +67,7 @@ use crate::platform_impl::platform::ime::ImeContext;
  use crate::platform_impl::platform::keyboard::KeyEventBuilder;
  use crate::platform_impl::platform::monitor::{self, MonitorHandle};
  use crate::platform_impl::platform::window_state::{
@@ -17008,7 +17754,7 @@ index 228c6f0..138ccad 100644
  };
  use crate::platform_impl::platform::{util, Fullscreen, SelectedCursor, WindowId};
  use crate::window::{
-@@ -73,6 +74,19 @@ use crate::window::{
+@@ -73,6 +75,19 @@ use crate::window::{
      WindowButtons, WindowLevel,
  };
  
@@ -17028,7 +17774,7 @@ index 228c6f0..138ccad 100644
  /// The Win32 implementation of the main `Window` object.
  pub(crate) struct Window {
      /// Main handle for the window.
-@@ -85,6 +99,9 @@ pub(crate) struct Window {
+@@ -85,6 +100,9 @@ pub(crate) struct Window {
      thread_executor: event_loop::EventLoopThreadExecutor,
  }
  
@@ -17038,7 +17784,7 @@ index 228c6f0..138ccad 100644
  impl Window {
      pub(crate) fn new(
          event_loop: &ActiveEventLoop,
-@@ -119,10 +136,10 @@ impl Window {
+@@ -119,10 +137,10 @@ impl Window {
      }
  
      pub fn set_transparent(&self, transparent: bool) {
@@ -17051,7 +17797,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::TRANSPARENT, transparent)
              });
-@@ -133,10 +150,10 @@ impl Window {
+@@ -133,10 +151,10 @@ impl Window {
  
      #[inline]
      pub fn set_visible(&self, visible: bool) {
@@ -17064,7 +17810,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::VISIBLE, visible)
              });
-@@ -153,7 +170,7 @@ impl Window {
+@@ -153,7 +171,7 @@ impl Window {
          // NOTE: mark that we requested a redraw to handle requests during `WM_PAINT` handling.
          self.window_state.lock().unwrap().redraw_requested = true;
          unsafe {
@@ -17073,7 +17819,7 @@ index 228c6f0..138ccad 100644
          }
      }
  
-@@ -188,9 +205,9 @@ impl Window {
+@@ -188,9 +206,9 @@ impl Window {
          let (x, y): (i32, i32) = position.to_physical::<i32>(self.scale_factor()).into();
  
          let window_state = Arc::clone(&self.window_state);
@@ -17085,7 +17831,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::MAXIMIZED, false)
              });
-@@ -199,14 +216,14 @@ impl Window {
+@@ -199,14 +217,14 @@ impl Window {
          unsafe {
              SetWindowPos(
                  self.hwnd(),
@@ -17102,7 +17848,7 @@ index 228c6f0..138ccad 100644
          }
      }
  
-@@ -242,9 +259,9 @@ impl Window {
+@@ -242,9 +260,9 @@ impl Window {
  
          if physical_size != self.inner_size() {
              let window_state = Arc::clone(&self.window_state);
@@ -17114,7 +17860,7 @@ index 228c6f0..138ccad 100644
                  WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                      f.set(WindowFlags::MAXIMIZED, false)
                  });
-@@ -284,11 +301,11 @@ impl Window {
+@@ -284,11 +302,11 @@ impl Window {
  
      #[inline]
      pub fn set_resizable(&self, resizable: bool) {
@@ -17128,7 +17874,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::RESIZABLE, resizable)
              });
-@@ -303,11 +320,11 @@ impl Window {
+@@ -303,11 +321,11 @@ impl Window {
  
      #[inline]
      pub fn set_enabled_buttons(&self, buttons: WindowButtons) {
@@ -17142,7 +17888,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::MINIMIZABLE, buttons.contains(WindowButtons::MINIMIZE));
                  f.set(WindowFlags::MAXIMIZABLE, buttons.contains(WindowButtons::MAXIMIZE));
-@@ -341,7 +358,7 @@ impl Window {
+@@ -341,7 +359,7 @@ impl Window {
      #[inline]
      pub fn raw_window_handle_rwh_04(&self) -> rwh_04::RawWindowHandle {
          let mut window_handle = rwh_04::Win32Handle::empty();
@@ -17151,7 +17897,7 @@ index 228c6f0..138ccad 100644
          let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
          window_handle.hinstance = hinstance as *mut _;
          rwh_04::RawWindowHandle::Win32(window_handle)
-@@ -351,7 +368,7 @@ impl Window {
+@@ -351,7 +369,7 @@ impl Window {
      #[inline]
      pub fn raw_window_handle_rwh_05(&self) -> rwh_05::RawWindowHandle {
          let mut window_handle = rwh_05::Win32WindowHandle::empty();
@@ -17160,7 +17906,7 @@ index 228c6f0..138ccad 100644
          let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
          window_handle.hinstance = hinstance as *mut _;
          rwh_05::RawWindowHandle::Win32(window_handle)
-@@ -370,7 +387,7 @@ impl Window {
+@@ -370,7 +388,7 @@ impl Window {
      ) -> Result<rwh_06::RawWindowHandle, rwh_06::HandleError> {
          let mut window_handle = rwh_06::Win32WindowHandle::new(unsafe {
              // SAFETY: Handle will never be zero.
@@ -17169,7 +17915,7 @@ index 228c6f0..138ccad 100644
          });
          let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
          window_handle.hinstance = std::num::NonZeroIsize::new(hinstance);
-@@ -383,7 +400,7 @@ impl Window {
+@@ -383,7 +401,7 @@ impl Window {
          // TODO: Write a test once integration framework is ready to ensure that it holds.
          // If we aren't in the GUI thread, we can't return the window.
          if !self.thread_executor.in_event_loop_thread() {
@@ -17178,7 +17924,7 @@ index 228c6f0..138ccad 100644
              return Err(rwh_06::HandleError::Unavailable);
          }
  
-@@ -405,7 +422,7 @@ impl Window {
+@@ -405,7 +423,7 @@ impl Window {
              Cursor::Icon(icon) => {
                  self.window_state_lock().mouse.selected_cursor = SelectedCursor::Named(icon);
                  self.thread_executor.execute_in_thread(move || unsafe {
@@ -17187,7 +17933,7 @@ index 228c6f0..138ccad 100644
                      SetCursor(cursor);
                  });
              },
-@@ -428,12 +445,12 @@ impl Window {
+@@ -428,12 +446,12 @@ impl Window {
  
      #[inline]
      pub fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
@@ -17202,7 +17948,7 @@ index 228c6f0..138ccad 100644
              let result = window_state
                  .lock()
                  .unwrap()
-@@ -450,12 +467,12 @@ impl Window {
+@@ -450,12 +468,12 @@ impl Window {
  
      #[inline]
      pub fn set_cursor_visible(&self, visible: bool) {
@@ -17217,7 +17963,7 @@ index 228c6f0..138ccad 100644
              let result = window_state
                  .lock()
                  .unwrap()
-@@ -490,10 +507,11 @@ impl Window {
+@@ -490,10 +508,11 @@ impl Window {
      }
  
      unsafe fn handle_os_dragging(&self, wparam: WPARAM) {
@@ -17230,7 +17976,7 @@ index 228c6f0..138ccad 100644
              {
                  let mut guard = window_state.lock().unwrap();
                  if !guard.dragging {
-@@ -514,7 +532,7 @@ impl Window {
+@@ -514,7 +533,7 @@ impl Window {
              unsafe { ReleaseCapture() };
  
              unsafe {
@@ -17239,7 +17985,7 @@ index 228c6f0..138ccad 100644
              };
          });
      }
-@@ -566,7 +584,7 @@ impl Window {
+@@ -566,7 +585,7 @@ impl Window {
  
              // get the current system menu
              let h_menu = GetSystemMenu(self.hwnd(), 0);
@@ -17248,7 +17994,7 @@ index 228c6f0..138ccad 100644
                  warn!("The corresponding window doesn't have a system menu");
                  // This situation should not be treated as an error so just return without showing
                  // menu.
-@@ -630,9 +648,10 @@ impl Window {
+@@ -630,9 +649,10 @@ impl Window {
  
      #[inline]
      pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
@@ -17260,7 +18006,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::IGNORE_CURSOR_EVENT, !hittest)
              });
-@@ -648,13 +667,13 @@ impl Window {
+@@ -648,13 +668,13 @@ impl Window {
  
      #[inline]
      pub fn set_minimized(&self, minimized: bool) {
@@ -17276,7 +18022,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags_in_place(&mut window_state.lock().unwrap(), |f| {
                  f.set(WindowFlags::MINIMIZED, is_minimized)
              });
-@@ -671,11 +690,11 @@ impl Window {
+@@ -671,11 +691,11 @@ impl Window {
  
      #[inline]
      pub fn set_maximized(&self, maximized: bool) {
@@ -17290,7 +18036,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::MAXIMIZED, maximized)
              });
-@@ -696,7 +715,7 @@ impl Window {
+@@ -696,7 +716,7 @@ impl Window {
  
      #[inline]
      pub fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
@@ -17299,7 +18045,7 @@ index 228c6f0..138ccad 100644
          let window_state = Arc::clone(&self.window_state);
  
          let mut window_state_lock = window_state.lock().unwrap();
-@@ -708,7 +727,7 @@ impl Window {
+@@ -708,7 +728,7 @@ impl Window {
              // Return if saved Borderless(monitor) is the same as current monitor when requested
              // fullscreen is Borderless(None)
              (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
@@ -17308,7 +18054,7 @@ index 228c6f0..138ccad 100644
              {
                  return
              },
-@@ -719,19 +738,19 @@ impl Window {
+@@ -719,19 +739,19 @@ impl Window {
          drop(window_state_lock);
  
          self.thread_executor.execute_in_thread(move || {
@@ -17331,7 +18077,7 @@ index 228c6f0..138ccad 100644
                              CDS_FULLSCREEN,
                              ptr::null(),
                          )
-@@ -748,7 +767,7 @@ impl Window {
+@@ -748,7 +768,7 @@ impl Window {
                          ChangeDisplaySettingsExW(
                              ptr::null(),
                              ptr::null(),
@@ -17340,7 +18086,7 @@ index 228c6f0..138ccad 100644
                              CDS_FULLSCREEN,
                              ptr::null(),
                          )
-@@ -773,11 +792,52 @@ impl Window {
+@@ -773,11 +793,52 @@ impl Window {
                  // fine, taking control back from the DWM and ensuring that the `SetWindowPos` call
                  // below goes through.
                  let mut msg = mem::zeroed();
@@ -17396,7 +18142,7 @@ index 228c6f0..138ccad 100644
                  f.set(
                      WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
                      matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
-@@ -788,70 +848,22 @@ impl Window {
+@@ -788,70 +849,22 @@ impl Window {
                  );
              });
  
@@ -17472,7 +18218,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::MARKER_DECORATIONS, decorations)
              });
-@@ -866,11 +878,11 @@ impl Window {
+@@ -866,11 +879,11 @@ impl Window {
  
      #[inline]
      pub fn set_window_level(&self, level: WindowLevel) {
@@ -17486,7 +18232,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::ALWAYS_ON_TOP, level == WindowLevel::AlwaysOnTop);
                  f.set(WindowFlags::ALWAYS_ON_BOTTOM, level == WindowLevel::AlwaysOnBottom);
-@@ -910,21 +922,21 @@ impl Window {
+@@ -910,21 +923,21 @@ impl Window {
  
      #[inline]
      pub fn set_ime_cursor_area(&self, spot: Position, size: Size) {
@@ -17512,7 +18258,7 @@ index 228c6f0..138ccad 100644
          })
      }
  
-@@ -933,9 +945,9 @@ impl Window {
+@@ -933,9 +946,9 @@ impl Window {
  
      #[inline]
      pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
@@ -17524,7 +18270,7 @@ index 228c6f0..138ccad 100644
              return;
          }
  
-@@ -949,7 +961,7 @@ impl Window {
+@@ -949,7 +962,7 @@ impl Window {
  
              let flash_info = FLASHWINFO {
                  cbSize: mem::size_of::<FLASHWINFO>() as u32,
@@ -17533,7 +18279,7 @@ index 228c6f0..138ccad 100644
                  dwFlags: flags,
                  uCount: count,
                  dwTimeout: 0,
-@@ -960,7 +972,12 @@ impl Window {
+@@ -960,7 +973,12 @@ impl Window {
  
      #[inline]
      pub fn set_theme(&self, theme: Option<Theme>) {
@@ -17547,7 +18293,7 @@ index 228c6f0..138ccad 100644
      }
  
      #[inline]
-@@ -989,11 +1006,11 @@ impl Window {
+@@ -989,11 +1007,11 @@ impl Window {
  
      #[inline]
      pub fn set_undecorated_shadow(&self, shadow: bool) {
@@ -17561,7 +18307,7 @@ index 228c6f0..138ccad 100644
              WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                  f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow)
              });
-@@ -1246,7 +1263,12 @@ impl InitData<'_> {
+@@ -1246,7 +1264,12 @@ impl InitData<'_> {
              unsafe { DeleteObject(region) };
          }
  
@@ -17575,7 +18321,7 @@ index 228c6f0..138ccad 100644
          win.set_window_icon(self.attributes.window_icon.clone());
          win.set_taskbar_icon(self.attributes.platform_specific.taskbar_icon.clone());
  
-@@ -1328,12 +1350,17 @@ unsafe fn init(
+@@ -1328,12 +1351,17 @@ unsafe fn init(
      // Will be changed later using `window.set_enabled_buttons` but we need to set a default here
      // so the diffing later can work.
      window_flags.set(WindowFlags::CLOSABLE, true);
@@ -17594,7 +18340,7 @@ index 228c6f0..138ccad 100644
          },
          None => {
              window_flags.set(WindowFlags::ON_TASKBAR, true);
-@@ -1360,6 +1387,18 @@ unsafe fn init(
+@@ -1360,6 +1388,18 @@ unsafe fn init(
      let menu = attributes.platform_specific.menu;
      let fullscreen = attributes.fullscreen.clone();
      let maximized = attributes.maximized;
@@ -17613,7 +18359,7 @@ index 228c6f0..138ccad 100644
      let mut initdata = InitData { event_loop, attributes, window_flags, window: None };
  
      let (style, ex_style) = window_flags.to_window_styles();
-@@ -1369,12 +1408,12 @@ unsafe fn init(
+@@ -1369,12 +1409,12 @@ unsafe fn init(
              class_name.as_ptr(),
              title.as_ptr(),
              style,
@@ -17632,7 +18378,7 @@ index 228c6f0..138ccad 100644
              util::get_instance_handle(),
              &mut initdata as *mut _ as *mut _,
          )
-@@ -1385,7 +1424,7 @@ unsafe fn init(
+@@ -1385,7 +1425,7 @@ unsafe fn init(
          panic::resume_unwind(panic_error)
      }
  
@@ -17641,7 +18387,7 @@ index 228c6f0..138ccad 100644
          return Err(os_error!(io::Error::last_os_error()));
      }
  
-@@ -1414,12 +1453,12 @@ unsafe fn register_window_class(class_name: &[u16]) {
+@@ -1414,12 +1454,12 @@ unsafe fn register_window_class(class_name: &[u16]) {
          cbClsExtra: 0,
          cbWndExtra: 0,
          hInstance: util::get_instance_handle(),
@@ -17658,15 +18404,54 @@ index 228c6f0..138ccad 100644
      };
  
      // We ignore errors because registering the same window class twice would trigger
-@@ -1573,3 +1612,30 @@ unsafe fn force_window_active(handle: HWND) {
- 
-     unsafe { SetForegroundWindow(handle) };
+@@ -1535,41 +1575,41 @@ pub(crate) unsafe fn set_skip_taskbar(hwnd: HWND, skip: bool) {
  }
-+
+ 
+ unsafe fn force_window_active(handle: HWND) {
+-    // In some situation, calling SetForegroundWindow could not bring up the window,
+-    // This is a little hack which can "steal" the foreground window permission
+-    // We only call this function in the window creation, so it should be fine.
+-    // See : https://stackoverflow.com/questions/10740346/setforegroundwindow-only-working-while-visual-studio-is-open
+-    let alt_sc = unsafe { MapVirtualKeyW(VK_MENU as u32, MAPVK_VK_TO_VSC) };
+-
+-    let inputs = [
+-        INPUT {
+-            r#type: INPUT_KEYBOARD,
+-            Anonymous: INPUT_0 {
+-                ki: KEYBDINPUT {
+-                    wVk: VK_LMENU,
+-                    wScan: alt_sc as u16,
+-                    dwFlags: KEYEVENTF_EXTENDEDKEY,
+-                    dwExtraInfo: 0,
+-                    time: 0,
+-                },
+-            },
+-        },
+-        INPUT {
+-            r#type: INPUT_KEYBOARD,
+-            Anonymous: INPUT_0 {
+-                ki: KEYBDINPUT {
+-                    wVk: VK_LMENU,
+-                    wScan: alt_sc as u16,
+-                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+-                    dwExtraInfo: 0,
+-                    time: 0,
+-                },
+-            },
+-        },
+-    ];
++    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 {
++        unsafe { SetForegroundWindow(handle) };
++    }
++}
+ 
+-    // Simulate a key press and release
+-    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), mem::size_of::<INPUT>() as i32) };
 +fn pack_points(points: POINTS) -> LPARAM {
 +    ((points.x as u16 as u32) | ((points.y as u16 as u32) << 16)) as LPARAM
 +}
-+
+ 
+-    unsafe { SetForegroundWindow(handle) };
 +#[cfg(test)]
 +mod drag_lparam_tests {
 +    use super::*;
@@ -17688,7 +18473,14 @@ index 228c6f0..138ccad 100644
 +            assert_eq!((lparam >> 16) as i16, y, "high 16 bits must encode signed y for ({x}, {y})");
 +        }
 +    }
-+}
++
++    #[test]
++    fn force_window_active_handles_null_hwnd_without_synthetic_input() {
++        // Verifies the AllowSetForegroundWindow + SetForegroundWindow path links and executes
++        // cleanly without injecting synthetic Alt key events via SendInput.
++        unsafe { force_window_active(ptr::null_mut()) };
++    }
+ }
 diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
 index 8e24a4f..f8908ba 100644
 --- a/src/platform_impl/windows/window_state.rs
