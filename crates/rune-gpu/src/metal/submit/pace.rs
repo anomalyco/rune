@@ -230,7 +230,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
     loop {
         let target = loop {
             let timed_out = {
-                let mut inner = waiter.inner.lock();
+                let inner = waiter.inner.lock();
                 if inner.closed {
                     return;
                 }
