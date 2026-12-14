@@ -3,11 +3,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+#[cfg(feature = "json")]
+use crate::{LottieAnimation, LottieControl, lottie, lottie_static};
 use crate::{
-    AnimPlayback, Color, Cx, ElementShader, Env, GridRow, LiveShape, LottieAnimation,
-    LottieControl, Runtime, ShaderSpec, ShaderStatus, Shape, TextStyle, Track, Transform2D,
-    VectorFit, VectorGroup, VectorPlayer, VectorScene, VectorShape, canvas, canvas_live,
-    canvas_vector, canvas_vector_fit, canvas_with, el, grid, lottie, lottie_static,
+    AnimPlayback, Color, Cx, ElementShader, Env, GridRow, LiveShape, Runtime, ShaderSpec,
+    ShaderStatus, Shape, TextStyle, Track, Transform2D, VectorFit, VectorGroup, VectorPlayer,
+    VectorScene, VectorShape, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    el, grid,
 };
 
 const INVERT_WGSL: &str = r#"
@@ -18,6 +20,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[cfg(feature = "json")]
 const MINIMAL_LOTTIE_JSON: &str = r#"{
   "v": "5.12.2",
   "nm": "Hook Test",
@@ -157,23 +160,29 @@ fn vector_shape_lottie_and_grid_constructors_register_and_render_identically() {
     );
 
     // 4. Lottie constructors render via VectorHooks.
-    let anim = Arc::new(LottieAnimation::from_json_str(MINIMAL_LOTTIE_JSON).expect("valid lottie"));
-    let ctrl = LottieControl::new(Arc::clone(&anim));
-    let mut rt_lottie = Runtime::new(
-        (ctrl, anim),
-        |(c, a): &(LottieControl, Arc<LottieAnimation>), _: &mut Cx<_>| {
-            el().size(200.0, 100.0)
-                .child(lottie(c).size(100.0, 100.0))
-                .child(lottie_static(Arc::clone(a), 0.25, VectorFit::Contain).size(100.0, 100.0))
-        },
-        (200.0, 100.0),
-        Env::new(true, 1.0),
-    );
-    rt_lottie.frame(0.0);
-    assert!(
-        rt_lottie.instances.len() >= 2,
-        "lottie and lottie_static must emit instances via VectorHooks"
-    );
+    #[cfg(feature = "json")]
+    {
+        let anim =
+            Arc::new(LottieAnimation::from_json_str(MINIMAL_LOTTIE_JSON).expect("valid lottie"));
+        let ctrl = LottieControl::new(Arc::clone(&anim));
+        let mut rt_lottie = Runtime::new(
+            (ctrl, anim),
+            |(c, a): &(LottieControl, Arc<LottieAnimation>), _: &mut Cx<_>| {
+                el().size(200.0, 100.0)
+                    .child(lottie(c).size(100.0, 100.0))
+                    .child(
+                        lottie_static(Arc::clone(a), 0.25, VectorFit::Contain).size(100.0, 100.0),
+                    )
+            },
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt_lottie.frame(0.0);
+        assert!(
+            rt_lottie.instances.len() >= 2,
+            "lottie and lottie_static must emit instances via VectorHooks"
+        );
+    }
 
     // 5. GridRow::shape renders overlay vector strokes through VectorHooks.
     let row = Rc::new(

@@ -306,6 +306,7 @@ pub struct MorphPath {
 }
 
 /// Total vertices across `path`'s subpaths, saturating.
+#[cfg(feature = "json")]
 fn path_vertices(path: &Path) -> usize {
     path.subpaths
         .iter()
@@ -359,6 +360,7 @@ impl MorphPath {
     }
 
     /// Total flattened vertices owned across all keyframes and aligned morph segments.
+    #[cfg(feature = "json")]
     pub(super) fn vertex_count(&self) -> usize {
         let keys = self.track.iter_keys().map(|k| path_vertices(&k.value));
         let track_verts = match self.track.as_constant() {
@@ -371,6 +373,7 @@ impl MorphPath {
     }
 
     /// Number of keyframe poses stored on this morph track.
+    #[cfg(feature = "json")]
     #[inline]
     pub(super) fn key_count(&self) -> usize {
         self.track.key_count()

@@ -155,13 +155,19 @@ pub(super) unsafe fn raise_pane_events(
 unsafe fn jstring_to_option(
     env: &accesskit_android::jni::Env<'_>,
     raw: jstring,
-) -> Option<String> {
+) -> Result<Option<String>, ()> {
     if raw.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: `raw` is a non-null Java `String` local reference valid for this JNI call.
     let js = unsafe { accesskit_android::jni::objects::JString::from_raw(env, raw.cast()) };
-    js.try_to_string(env).ok()
+    match js.try_to_string(env) {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => {
+            clear_jni_exception(env);
+            Err(())
+        }
+    }
 }
 
 #[cfg_attr(not(feature = "accessibility"), allow(unused_variables))]
@@ -401,13 +407,19 @@ unsafe extern "system" fn native_a11y_node_semantics(
                 unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
             let ak_env = guard.borrow_env_mut();
             // SAFETY: JNI string parameters are valid references (or null) for this call.
-            let Some(class_name) = (unsafe { jstring_to_option(ak_env, class_name) }) else {
+            let Ok(Some(class_name)) = (unsafe { jstring_to_option(ak_env, class_name) }) else {
                 return ptr::null_mut();
             };
             // SAFETY: `content_description` is a valid JNI `String` reference (or null) for this call.
-            let content_description = unsafe { jstring_to_option(ak_env, content_description) };
+            let Ok(content_description) =
+                (unsafe { jstring_to_option(ak_env, content_description) })
+            else {
+                return ptr::null_mut();
+            };
             // SAFETY: `text` is a valid JNI `String` reference (or null) for this call.
-            let text = unsafe { jstring_to_option(ak_env, text) };
+            let Ok(text) = (unsafe { jstring_to_option(ak_env, text) }) else {
+                return ptr::null_mut();
+            };
             let query = crate::a11y::android::focusable::NodeQuery {
                 class_name: &class_name,
                 bounds_px: (has_bounds != JNI_FALSE).then_some([left, top, right, bottom]),

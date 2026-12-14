@@ -14,7 +14,7 @@ default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fon
 # `tooling`, `hot`, and `dbus`. Disable with `default-features = false` so lower-level crates
 # (`rune-core`, `rune-edit`, `rune-gpu`, `rune-image`, `rune-paint`, `rune-present`, `rune-render`,
 # `rune-spell`, `rune-text`) omit `serde` / `serde_json`.
-json = ["rune-core/json", "rune-edit/json"]
+json = ["rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.

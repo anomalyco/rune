@@ -2,9 +2,12 @@
 //! config directory, read and written with serde.
 //!
 //! ```no_run
+//! # #[cfg(feature = "json")]
+//! # {
 //! let mut prefs = rune_core::prefs::Prefs::open("com.example.notes");
 //! let size: f32 = prefs.get("text_size").unwrap_or(14.0);
 //! prefs.set("text_size", &(size + 1.0)).ok();
+//! # }
 //! ```
 //!
 //! The file is `prefs.json` in `~/Library/Application Support/<app id>` on macOS and iOS,

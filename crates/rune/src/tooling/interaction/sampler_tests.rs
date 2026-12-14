@@ -153,7 +153,7 @@ mod mac {
 
     #[test]
     fn names_are_demangled_and_the_standard_library_isnt_the_app() {
-        #[cfg(feature = "rustc-demangle")]
+        #[cfg(feature = "devtools")]
         {
             assert_eq!(demangled("__RNvCs1mieHSqJ4qC_1m11local_thing"), "m::local_thing");
             assert_eq!(demangled("__ZN3std6thread5sleep17h0123456789abcdefE"), "std::thread::sleep");
