@@ -602,12 +602,44 @@ fn rejected_shared_window_opens_close_handles_with_exact_failures() {
     assert!(wrong_type.is_closed());
     assert_eq!(wrong_type.failure().as_deref(), Some(expected_mismatch.as_str()));
 
-    // 6. Post-close opens fail with "parent window is closed" once no visible window remains
-    // (a hidden keep_running secondary window alone does not keep the app alive).
-    assert!(rt.request_close_window("inspector"));
+    // 6. Post-close opens fail immediately with "parent window is closed" even while a visible
+    // secondary window still exists (desktop shared secondaries use `keeps_loop: false`).
+    assert_eq!(rt.shared_window_keys(), ["inspector"]);
     assert_eq!(rt.request_close(), CloseResponse::Close);
+    let post_close_with_sec_handle = handle.open_shared_window(SharedWindowSpec::new(
+        "after-close-with-sec-h",
+        "After With Sec",
+        (120.0, 80.0),
+        view,
+    ));
+    assert!(post_close_with_sec_handle.is_closed());
+    assert_eq!(
+        post_close_with_sec_handle.failure().as_deref(),
+        Some("parent window is closed"),
+    );
+    let mut post_close_sec_tx = None;
+    rt.with_window("inspector", |w| {
+        w.update(|_, tx| {
+            post_close_sec_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
+                "after-close-sec-tx",
+                "After Sec Tx",
+                (120.0, 80.0),
+                view,
+            )));
+        });
+    });
+    let post_close_sec_tx = post_close_sec_tx.unwrap();
+    assert!(post_close_sec_tx.is_closed());
+    assert_eq!(post_close_sec_tx.failure().as_deref(), Some("parent window is closed"));
+    assert_eq!(rt.shared_window_keys(), ["inspector"]);
+
+    // Closing the remaining secondary leaves no visible windows; AppHandle still fails
+    // immediately without draining and Tx rejects on drain.
+    assert!(rt.request_close_window("inspector"));
     let post_close_handle =
         handle.open_shared_window(SharedWindowSpec::new("after-close-h", "After", (120.0, 80.0), view));
+    assert!(post_close_handle.is_closed());
+    assert_eq!(post_close_handle.failure().as_deref(), Some("parent window is closed"));
     let mut post_close_tx = None;
     rt.update(|_, tx| {
         post_close_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
@@ -618,13 +650,11 @@ fn rejected_shared_window_opens_close_handles_with_exact_failures() {
         )));
     });
     let post_close_tx = post_close_tx.unwrap();
-    assert!(post_close_handle.is_closed());
-    assert_eq!(post_close_handle.failure().as_deref(), Some("parent window is closed"));
     assert!(post_close_tx.is_closed());
     assert_eq!(post_close_tx.failure().as_deref(), Some("parent window is closed"));
     assert!(rt.shared_window_keys().is_empty());
 
-    // 7. Post-quit opens also fail with "parent window is closed".
+    // 7. Post-quit opens also fail immediately via AppHandle (without draining) and via Tx.
     let mut quit_app = App::new(AppSpec::new("Main", (200.0, 100.0), State::default, view));
     let _quit_sec = quit_app.shared_window(SharedWindowSpec::new("sec", "Sec", (120.0, 80.0), view));
     let quit_handle = quit_app.handle();
@@ -633,6 +663,8 @@ fn rejected_shared_window_opens_close_handles_with_exact_failures() {
     assert_eq!(quit_rt.request_quit(QuitReason::User), QuitResponse::Quit);
     let post_quit_handle =
         quit_handle.open_shared_window(SharedWindowSpec::new("after-quit-h", "After Quit", (120.0, 80.0), view));
+    assert!(post_quit_handle.is_closed());
+    assert_eq!(post_quit_handle.failure().as_deref(), Some("parent window is closed"));
     let mut post_quit_tx = None;
     quit_rt.update(|_, tx| {
         post_quit_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
@@ -643,8 +675,6 @@ fn rejected_shared_window_opens_close_handles_with_exact_failures() {
         )));
     });
     let post_quit_tx = post_quit_tx.unwrap();
-    assert!(post_quit_handle.is_closed());
-    assert_eq!(post_quit_handle.failure().as_deref(), Some("parent window is closed"));
     assert!(post_quit_tx.is_closed());
     assert_eq!(post_quit_tx.failure().as_deref(), Some("parent window is closed"));
 }

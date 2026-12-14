@@ -397,6 +397,16 @@ impl<S: 'static> Runtime<S> {
         if self.hooks.shared_windows.is_some() { self.sync_headless_focus(None, focused); }
     }
 
+    /// Closes the headless `AppHandle` shared-window open queue so any queued or subsequent
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) calls fail
+    /// immediately with `"parent window is closed"`.
+    pub(in crate::runtime::shared_state) fn close_headless_shared_window_queue(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host) = self.headless_host() {
+            host.shared.close_shared_windows();
+        }
+    }
+
     /// Fast inline guard draining headless shared-window opens, closes, focus, and handle requests.
     /// Zero-cost when `self` has no headless shared-window host attached.
     #[inline(always)]

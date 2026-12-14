@@ -23,13 +23,7 @@ impl<S: 'static> Runtime<S> {
         if from_handle.is_empty() && pending.is_empty() {
             return false;
         }
-        let primary_open = !self.window_closed();
-        let keep_alive = !self.quitted()
-            && (primary_open
-                || self
-                    .headless_host()
-                    .is_some_and(|h| h.windows.iter().any(|w| !w.hidden)));
-        if !keep_alive {
+        if self.quitted() || self.window_closed() {
             for (_, handle) in from_handle {
                 handle.mark_closed(Some("parent window is closed".to_owned()));
             }
@@ -48,7 +42,7 @@ impl<S: 'static> Runtime<S> {
             let Some(host) = self.headless_host_mut() else { break };
             added |= host.push_spec(
                 &primary_key,
-                primary_open,
+                true,
                 env,
                 initial_network,
                 initial_virtual_wall,
@@ -74,7 +68,7 @@ impl<S: 'static> Runtime<S> {
             let Some(host) = self.headless_host_mut() else { break };
             added |= host.push_spec(
                 &primary_key,
-                primary_open,
+                true,
                 env,
                 initial_network,
                 initial_virtual_wall,
