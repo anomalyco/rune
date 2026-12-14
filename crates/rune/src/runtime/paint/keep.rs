@@ -189,6 +189,9 @@ pub(in crate::runtime) struct PaintKeep {
     prev_nodes_gen: Option<u64>,
     old_identity_len: Option<usize>,
     end_nodes_gen: Option<u64>,
+    same_topo: scan::SameTopoState,
+    prev_plain_own: Option<u64>,
+    prev_any_screen_box: bool,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
     own_at: Vec<u64>,
@@ -214,6 +217,11 @@ pub(in crate::runtime) struct PaintKeep {
     /// Tests: nodes copied (or verified as copyable) in the last paint.
     #[cfg(test)]
     pub(in crate::runtime) last_kept: usize,
+    /// Tests: whether the last `keep_begin` hit `same_topo_known` and `fast_clean_own`.
+    #[cfg(test)]
+    pub(in crate::runtime) last_same_topo_fast: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) last_clean_span_fast: bool,
     /// Tests: suppress strict-mode panic in `record_mismatch` when intentionally probing a mismatch.
     #[cfg(test)]
     pub(in crate::runtime) allow_check_mismatch: bool,
@@ -561,6 +569,8 @@ impl RuntimeCore {
             return;
         }
         if !k.recording {
+            k.prev_plain_own = None;
+            k.clear_same_id_topo();
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, false);
             }
@@ -568,13 +578,15 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        let fits_stamp = (self.tree.nodes_gen(), current_epoch(), n);
-        if k.fits_stamp == Some(fits_stamp) && k.scan_flags.len() == n {
+        let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
+        let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
+        let clean_spans_ok = same_topo_known && prev_gen.is_some_and(|pg| k.same_topo.clean_spans_valid(pg, nodes_gen, n, cur_epoch, text_fill_gen));
+        let fits_stamp = (nodes_gen, cur_epoch, n);
+        let preserve_fits = k.scan_flags.len() == n && (k.fits_stamp == Some(fits_stamp) || (clean_spans_ok && k.fits_stamp.is_some_and(|(fg, _, fn_)| Some(fg) == prev_gen && fn_ == n)));
+        if preserve_fits {
             for f in &mut k.scan_flags { *f &= SCAN_FITS; }
         } else {
-            k.scan_flags.clear();
-            reserve_twin_headroom(&mut k.scan_flags, n, 64);
-            k.scan_flags.resize(n, 0);
+            k.scan_flags.clear(); reserve_twin_headroom(&mut k.scan_flags, n, 64); k.scan_flags.resize(n, 0);
             k.fits_stamp = None;
         }
         let has_ranged = !sel.is_empty() || !marks.is_empty();
@@ -584,11 +596,8 @@ impl RuntimeCore {
             }
         }
         if has_lifted { scan::prepare_lifted(self, tree_order); }
-        // Last paint's index of each node: identity reuse when `nodes_gen` is unchanged,
-        // else cursor advance + 1-step lookahead + suffix-only `by_id`.
-        let nodes_gen = self.tree.nodes_gen();
         let k = &mut self.paint.keep;
-        let same_topo = if k.prev_nodes_gen == Some(nodes_gen) && k.prev.len() == n {
+        let same_topo = if same_topo_known {
             debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
             if k.old_identity_len != Some(n) {
                 k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
@@ -603,9 +612,13 @@ impl RuntimeCore {
             if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
             struct_same
         };
-        scan::fill_fits(self);
-        let k = &mut self.paint.keep;
-        if !k.on {
+        let (prev_plain_own, prev_any_screen_box) = (k.prev_plain_own, k.prev_any_screen_box);
+        scan::fill_fits(self, clean_spans_ok && preserve_fits);
+        if !self.paint.keep.on {
+            let first_plain_own = (!has_lifted).then(|| scan::compute_plain_own(self)).flatten();
+            let k = &mut self.paint.keep;
+            k.prev_plain_own = first_plain_own;
+            k.same_topo.text_fill_gen_at_paint = text_fill_gen;
             if k.track_reasons {
                 k.record_begin_off(n, flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, true);
             }
@@ -613,13 +626,13 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
+        let k = &mut self.paint.keep;
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
-        // One past each subtree, and whether each node is as it was.
         let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
             k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
@@ -627,7 +640,18 @@ impl RuntimeCore {
         }
         k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
         let scan_ctx = scan::prepare_scan_ctx(self);
-        for i in 0..n {
+        let fast_clean_own = (same_topo && reuse_end && clean_spans_ok && evicted_pages == 0 && !logging() && !scan_ctx.any_per_node_dynamic && !has_ranged && !has_lifted && !prev_any_screen_box && prev_plain_own.is_some() && prev_plain_own == scan_ctx.plain_own).then_some(scan_ctx.plain_own).flatten();
+        let (mut clean_idx, mut i) = (0usize, 0usize);
+        while i < n {
+            if let Some(default_own) = fast_clean_own
+                && let Some(&(cs, ce)) = self.paint.keep.same_topo.clean_spans.get(clean_idx)
+                && cs as usize == i
+            {
+                clean_idx += 1;
+                scan::finish_clean_span_fast(self, &scan_ctx, cs as usize, ce as usize, default_own);
+                i = ce as usize;
+                continue;
+            }
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = &mut self.paint.keep;
@@ -674,14 +698,22 @@ impl RuntimeCore {
                     }
                 }
             }
+            i += 1;
         }
         let k = &mut self.paint.keep;
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
+        k.prev_plain_own = (!has_lifted).then_some(scan_ctx.plain_own).flatten();
+        k.same_topo.text_fill_gen_at_paint = text_fill_gen;
         layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
-        self.paint.keep.global_miss_reason = None;
-        self.paint.keep.last_same_topo = same_topo;
-        self.paint.keep.last_evicted_pages = evicted_pages;
+        #[cfg(test)]
+        {
+            k.last_same_topo_fast = same_topo_known;
+            k.last_clean_span_fast = fast_clean_own.is_some();
+        }
+        k.global_miss_reason = None;
+        k.last_same_topo = same_topo;
+        k.last_evicted_pages = evicted_pages;
     }
 
     #[inline]

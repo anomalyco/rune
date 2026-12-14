@@ -1,8 +1,18 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 67f6541522..29d5e9d990 100644
+index 67f6541..0820d1b 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -66,7 +66,6 @@ dx12 = [
+@@ -46,9 +46,6 @@ targets = [
+     "wasm32-unknown-unknown",
+ ]
+ 
+-[package.metadata.cargo-machete]
+-ignored = ["cfg_aliases"]
+-
+ [features]
+ device_lost_panic = []
+ dx12 = [
+@@ -66,7 +63,6 @@ dx12 = [
      "gpu-allocator/d3d12",
      "naga/hlsl-out",
      "once_cell/std",
@@ -10,7 +20,7 @@ index 67f6541522..29d5e9d990 100644
      "windows/Win32_Devices_Display",
      "windows/Win32_Graphics_Direct3D_Dxc",
      "windows/Win32_Graphics_Direct3D_Fxc",
-@@ -76,9 +75,6 @@ dx12 = [
+@@ -76,9 +72,6 @@ dx12 = [
      "windows/Win32_Graphics_Dxgi_Common",
      "windows/Win32_Graphics_Gdi",
      "windows/Win32_Security",
@@ -20,7 +30,17 @@ index 67f6541522..29d5e9d990 100644
      "windows/Win32_System_Threading",
      "windows/Win32_UI_WindowsAndMessaging",
  ]
-@@ -331,7 +327,7 @@ optional = true
+@@ -266,9 +259,6 @@ features = [
+ version = "0.30.8"
+ features = ["android-native-activity"]
+ 
+-[build-dependencies.cfg_aliases]
+-version = "0.2.2"
+-
+ [target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.js-sys]
+ version = "0.3.104"
+ optional = true
+@@ -331,7 +321,7 @@ optional = true
  
  [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
  version = "0.28"
@@ -29,8 +49,120 @@ index 67f6541522..29d5e9d990 100644
  optional = true
  default-features = false
  
+diff --git a/build.rs b/build.rs
+index 7430ccb..a0fec59 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,36 +1,73 @@
+-fn main() {
+-    cfg_aliases::cfg_aliases! {
+-        native: { not(target_arch = "wasm32") },
+-        send_sync: { any(
+-            not(target_arch = "wasm32"),
+-            all(feature = "fragile-send-sync-non-atomic-wasm", not(target_feature = "atomics"))
+-        ) },
+-        webgl: { all(target_arch = "wasm32", not(target_os = "emscripten"), gles) },
+-        Emscripten: { all(target_os = "emscripten", gles) },
+-        dx12: { all(target_os = "windows", feature = "dx12") },
+-        gles: { all(feature = "gles") },
+-        // Within the GL ES backend, use `std` and be Send + Sync only if we are using a target
+-        // that, among the ones where the GL ES backend is supported, has `std`.
+-        gles_with_std: { all(
+-            feature = "gles",
+-            any(
+-                not(target_arch = "wasm32"),
+-                // Accept wasm32-unknown-unknown, which uniquely has a stub `std`
+-                all(target_vendor = "unknown", target_os = "unknown"),
+-                // Accept wasm32-unknown-emscripten and similar, which has a real `std`
+-                target_os = "emscripten"
+-            )
+-        ) },
+-        metal: { all(target_vendor = "apple", feature = "metal") },
+-        vulkan: { all(not(target_arch = "wasm32"), feature = "vulkan") },
+-        drm: { all(
+-            feature = "drm",
+-            any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
+-        ) },
+-        any_backend: { any(dx12, metal, vulkan, gles) },
+-        // ⚠️ Keep in sync with target.cfg() definition in Cargo.toml and cfg_alias in `wgpu` crate ⚠️
+-        static_dxc: { all(target_os = "windows", feature = "static-dxc", not(target_arch = "aarch64"), target_env = "msvc") },
+-        supports_64bit_atomics: { target_has_atomic = "64" },
+-        supports_ptr_atomics: { target_has_atomic = "ptr" }
++use std::env;
++
++fn cfg_list_has(var: &str, expected: &str) -> bool {
++    match env::var(var) {
++        Ok(list) => list.split(',').any(|item| item == expected),
++        Err(_) => false,
++    }
++}
++
++fn feature(name: &str) -> bool {
++    env::var(name).as_deref() == Ok("1")
++}
++
++fn emit(alias: &str, enabled: bool) {
++    println!("cargo:rustc-check-cfg=cfg({alias})");
++    if enabled {
++        println!("cargo:rustc-cfg={alias}");
+     }
+ }
++
++fn main() {
++    println!("cargo:rerun-if-changed=build.rs");
++
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
++    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
++
++    let native = target_arch != "wasm32";
++    let send_sync = native
++        || (feature("CARGO_FEATURE_FRAGILE_SEND_SYNC_NON_ATOMIC_WASM")
++            && !cfg_list_has("CARGO_CFG_TARGET_FEATURE", "atomics"));
++    let gles = feature("CARGO_FEATURE_GLES");
++    let webgl = target_arch == "wasm32" && target_os != "emscripten" && gles;
++    let emscripten = target_os == "emscripten" && gles;
++    let dx12 = target_os == "windows" && feature("CARGO_FEATURE_DX12");
++    // Within the GL ES backend, use `std` and be Send + Sync only if we are using a target
++    // that, among the ones where the GL ES backend is supported, has `std`.
++    let gles_with_std = gles
++        && (native
++            || (target_vendor == "unknown" && target_os == "unknown")
++            || target_os == "emscripten");
++    let metal = target_vendor == "apple" && feature("CARGO_FEATURE_METAL");
++    let vulkan = native && feature("CARGO_FEATURE_VULKAN");
++    let drm = feature("CARGO_FEATURE_DRM")
++        && matches!(
++            target_os.as_str(),
++            "linux" | "freebsd" | "netbsd" | "openbsd"
++        );
++    let any_backend = dx12 || metal || vulkan || gles;
++    // Keep in sync with target.cfg() definition in Cargo.toml and cfg_alias in `wgpu` crate
++    let static_dxc = target_os == "windows"
++        && feature("CARGO_FEATURE_STATIC_DXC")
++        && target_arch != "aarch64"
++        && target_env == "msvc";
++    let supports_64bit_atomics = cfg_list_has("CARGO_CFG_TARGET_HAS_ATOMIC", "64");
++    let supports_ptr_atomics = cfg_list_has("CARGO_CFG_TARGET_HAS_ATOMIC", "ptr");
++
++    emit("native", native);
++    emit("send_sync", send_sync);
++    emit("webgl", webgl);
++    emit("Emscripten", emscripten);
++    emit("dx12", dx12);
++    emit("gles", gles);
++    emit("gles_with_std", gles_with_std);
++    emit("metal", metal);
++    emit("vulkan", vulkan);
++    emit("drm", drm);
++    emit("any_backend", any_backend);
++    emit("static_dxc", static_dxc);
++    emit("supports_64bit_atomics", supports_64bit_atomics);
++    emit("supports_ptr_atomics", supports_ptr_atomics);
++}
 diff --git a/src/auxil/dxgi/exception.rs b/src/auxil/dxgi/exception.rs
-index ac7d55d8f7..6472765e43 100644
+index ac7d55d..6472765 100644
 --- a/src/auxil/dxgi/exception.rs
 +++ b/src/auxil/dxgi/exception.rs
 @@ -1,7 +1,47 @@
@@ -217,7 +349,7 @@ index ac7d55d8f7..6472765e43 100644
 +    EXCEPTION_CONTINUE_EXECUTION
  }
 diff --git a/src/auxil/dxgi/factory.rs b/src/auxil/dxgi/factory.rs
-index ac050bcd33..6e3c74ef16 100644
+index ac050bc..6e3c74e 100644
 --- a/src/auxil/dxgi/factory.rs
 +++ b/src/auxil/dxgi/factory.rs
 @@ -9,7 +9,7 @@ use super::result::HResult as _;
@@ -230,7 +362,7 @@ index ac050bcd33..6e3c74ef16 100644
  
      // The Intel Haswell family of iGPUs had support for the D3D12 API but it was later
 diff --git a/src/auxil/dxgi/time.rs b/src/auxil/dxgi/time.rs
-index b740612468..598cbbb812 100644
+index b740612..598cbbb 100644
 --- a/src/auxil/dxgi/time.rs
 +++ b/src/auxil/dxgi/time.rs
 @@ -1,6 +1,10 @@
@@ -270,7 +402,7 @@ index b740612468..598cbbb812 100644
                  // counter * (1_000_000_000 / freq) but re-ordered to make more precise
                  (counter as u128 * 1_000_000_000) / frequency as u128
 diff --git a/src/dx12/adapter.rs b/src/dx12/adapter.rs
-index 621eea4cac..ed785ad2de 100644
+index 621eea4..ed785ad 100644
 --- a/src/dx12/adapter.rs
 +++ b/src/dx12/adapter.rs
 @@ -4,13 +4,8 @@ use std::thread;
@@ -636,7 +768,7 @@ index 621eea4cac..ed785ad2de 100644
                  device_index += 1;
                  continue;
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e2669a..59020e2345 100644
+index 9e90e26..59020e2 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -3477,7 +3609,7 @@ index 9e90e2669a..59020e2345 100644
 +    }
 +}
 diff --git a/src/dx12/dcomp.rs b/src/dx12/dcomp.rs
-index 46ef3da4d0..035f9bd907 100644
+index 46ef3da..035f9bd 100644
 --- a/src/dx12/dcomp.rs
 +++ b/src/dx12/dcomp.rs
 @@ -19,7 +19,7 @@ impl DCompLib {
@@ -3490,7 +3622,7 @@ index 46ef3da4d0..035f9bd907 100644
                      crate::SurfaceError::Other("Error loading dcomp.dll")
                  })
 diff --git a/src/dx12/descriptor.rs b/src/dx12/descriptor.rs
-index f57ba46e1e..0f7d1963d9 100644
+index f57ba46..0f7d196 100644
 --- a/src/dx12/descriptor.rs
 +++ b/src/dx12/descriptor.rs
 @@ -37,6 +37,10 @@ pub(super) struct GeneralHeap {
@@ -3668,7 +3800,7 @@ index f57ba46e1e..0f7d1963d9 100644
              start,
              handle_size,
 diff --git a/src/dx12/device.rs b/src/dx12/device.rs
-index 63fb31395b..28dd632746 100644
+index 63fb313..28dd632 100644
 --- a/src/dx12/device.rs
 +++ b/src/dx12/device.rs
 @@ -1,8 +1,8 @@
@@ -4435,7 +4567,7 @@ index 63fb31395b..28dd632746 100644
 +    }
 +}
 diff --git a/src/dx12/instance.rs b/src/dx12/instance.rs
-index fdb63bcb6e..90f0874854 100644
+index fdb63bc..90f0874 100644
 --- a/src/dx12/instance.rs
 +++ b/src/dx12/instance.rs
 @@ -44,7 +44,8 @@ impl crate::Instance for super::Instance {
@@ -4501,7 +4633,7 @@ index fdb63bcb6e..90f0874854 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635663..43bc843673 100644
+index 285d635..43bc843 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,14 @@ mod suballocation;
@@ -5848,7 +5980,7 @@ index 285d635663..43bc843673 100644
      }
  }
 diff --git a/src/dx12/sampler.rs b/src/dx12/sampler.rs
-index 4b58a0b423..bebe3eedb3 100644
+index 4b58a0b..bebe3ee 100644
 --- a/src/dx12/sampler.rs
 +++ b/src/dx12/sampler.rs
 @@ -107,8 +107,12 @@ impl SamplerHeap {
@@ -5867,7 +5999,7 @@ index 4b58a0b423..bebe3eedb3 100644
          let max_unique_samplers = private_caps
              .max_sampler_descriptor_heap_size
 diff --git a/src/dx12/shader_compilation.rs b/src/dx12/shader_compilation.rs
-index ff41e503a8..139ad00e9b 100644
+index ff41e50..139ad00 100644
 --- a/src/dx12/shader_compilation.rs
 +++ b/src/dx12/shader_compilation.rs
 @@ -17,7 +17,26 @@ pub(super) enum CompilerContainer {
@@ -5968,7 +6100,7 @@ index ff41e503a8..139ad00e9b 100644
  
      pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
 diff --git a/src/dx12/suballocation.rs b/src/dx12/suballocation.rs
-index 89c7dc4797..f50410e031 100644
+index 89c7dc4..f50410e 100644
 --- a/src/dx12/suballocation.rs
 +++ b/src/dx12/suballocation.rs
 @@ -27,8 +27,8 @@ enum AllocationInner {
@@ -6086,7 +6218,7 @@ index 89c7dc4797..f50410e031 100644
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
-index 47b8115a88..de2a31cfac 100644
+index 47b8115..de2a31c 100644
 --- a/src/gles/adapter.rs
 +++ b/src/gles/adapter.rs
 @@ -1,5 +1,5 @@
@@ -6337,7 +6469,7 @@ index 47b8115a88..de2a31cfac 100644
 +    }
  }
 diff --git a/src/gles/command.rs b/src/gles/command.rs
-index 427551cec8..5cb4b7c27b 100644
+index 427551c..5cb4b7c 100644
 --- a/src/gles/command.rs
 +++ b/src/gles/command.rs
 @@ -230,14 +230,39 @@ impl super::CommandEncoder {
@@ -6387,7 +6519,7 @@ index 427551cec8..5cb4b7c27b 100644
          // rebind textures, if needed
          let mut dirty_textures = 0u32;
 diff --git a/src/gles/device.rs b/src/gles/device.rs
-index 1c61cf3b70..6e348d548e 100644
+index 1c61cf3..6e348d5 100644
 --- a/src/gles/device.rs
 +++ b/src/gles/device.rs
 @@ -242,12 +242,124 @@ impl super::Device {
@@ -6878,7 +7010,7 @@ index 1c61cf3b70..6e348d548e 100644
          }
  
 diff --git a/src/gles/mod.rs b/src/gles/mod.rs
-index 24e26c67ec..cf666e85bb 100644
+index 24e26c6..cf666e8 100644
 --- a/src/gles/mod.rs
 +++ b/src/gles/mod.rs
 @@ -113,11 +113,17 @@ use self::wgl::AdapterContext;
@@ -7016,7 +7148,7 @@ index 24e26c67ec..cf666e85bb 100644
      state: command::State,
      private_caps: PrivateCapabilities,
 diff --git a/src/gles/queue.rs b/src/gles/queue.rs
-index 9984cd555b..a2730571ee 100644
+index 9984cd5..a273057 100644
 --- a/src/gles/queue.rs
 +++ b/src/gles/queue.rs
 @@ -1944,13 +1944,28 @@ impl crate::Queue for super::Queue {
@@ -7055,7 +7187,7 @@ index 9984cd555b..a2730571ee 100644
          Ok(())
      }
 diff --git a/src/gles/web.rs b/src/gles/web.rs
-index 326b4f35eb..218eeb2027 100644
+index 326b4f3..218eeb2 100644
 --- a/src/gles/web.rs
 +++ b/src/gles/web.rs
 @@ -103,6 +103,14 @@ impl Instance {
@@ -7092,7 +7224,7 @@ index 326b4f35eb..218eeb2027 100644
              unsafe { gl.disable(glow::CULL_FACE) };
              unsafe { gl.draw_buffers(&[glow::BACK]) };
 diff --git a/src/gles/wgl.rs b/src/gles/wgl.rs
-index 09ee3e9598..4edbf3b40e 100644
+index 09ee3e9..4edbf3b 100644
 --- a/src/gles/wgl.rs
 +++ b/src/gles/wgl.rs
 @@ -455,14 +455,20 @@ impl crate::Instance for Instance {
@@ -7125,7 +7257,7 @@ index 09ee3e9598..4edbf3b40e 100644
          let device = create_instance_device()?;
          let dc = device.dc;
 diff --git a/src/metal/adapter.rs b/src/metal/adapter.rs
-index c9c48c359b..2e2093378f 100644
+index c9c48c3..2e20933 100644
 --- a/src/metal/adapter.rs
 +++ b/src/metal/adapter.rs
 @@ -18,6 +18,21 @@ use crate::metal::QueueShared;
@@ -7159,7 +7291,7 @@ index c9c48c359b..2e2093378f 100644
          Self {
              msl_version,
 diff --git a/src/metal/device.rs b/src/metal/device.rs
-index d7287b9776..fd9428d032 100644
+index d7287b9..fd9428d 100644
 --- a/src/metal/device.rs
 +++ b/src/metal/device.rs
 @@ -22,7 +22,7 @@ use objc2_metal::{
@@ -7462,7 +7594,7 @@ index d7287b9776..fd9428d032 100644
      }
  
 diff --git a/src/metal/mod.rs b/src/metal/mod.rs
-index e227590e51..f764e30fce 100644
+index e227590..f764e30 100644
 --- a/src/metal/mod.rs
 +++ b/src/metal/mod.rs
 @@ -29,6 +29,7 @@ mod surface;
@@ -7853,7 +7985,7 @@ index e227590e51..f764e30fce 100644
 +    }
 +}
 diff --git a/src/vulkan/adapter.rs b/src/vulkan/adapter.rs
-index 196daf4c5c..5fcab0d0e4 100644
+index 196daf4..5fcab0d 100644
 --- a/src/vulkan/adapter.rs
 +++ b/src/vulkan/adapter.rs
 @@ -174,6 +174,9 @@ impl PhysicalDeviceFeatures {
@@ -8134,7 +8266,7 @@ index 196daf4c5c..5fcab0d0e4 100644
 +    }
 +}
 diff --git a/src/vulkan/command.rs b/src/vulkan/command.rs
-index 3ea853e67b..c962022e90 100644
+index 3ea853e..c962022 100644
 --- a/src/vulkan/command.rs
 +++ b/src/vulkan/command.rs
 @@ -4,9 +4,109 @@ use ash::vk;
@@ -9124,7 +9256,7 @@ index 3ea853e67b..c962022e90 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a582..2f4d9454c5 100644
+index 948f77a..2f4d945 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
 @@ -1,5 +1,14 @@
@@ -10168,7 +10300,7 @@ index 948f77a582..2f4d9454c5 100644
 +    }
 +}
 diff --git a/src/vulkan/instance.rs b/src/vulkan/instance.rs
-index 177587582a..0ca614f8d0 100644
+index 1775875..0ca614f 100644
 --- a/src/vulkan/instance.rs
 +++ b/src/vulkan/instance.rs
 @@ -230,7 +230,14 @@ impl super::Instance {
@@ -10531,7 +10663,7 @@ index 177587582a..0ca614f8d0 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414b62..14ce06081f 100644
+index 51e7414..14ce060 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -10716,7 +10848,7 @@ index 51e7414b62..14ce06081f 100644
      },
  }
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef165..e6e4f5330a 100644
+index 218b9ef..e6e4f53 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {

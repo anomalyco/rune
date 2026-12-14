@@ -151,6 +151,8 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {
         open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
         selection_menu: RuntimeCore::selection_menu_impl,

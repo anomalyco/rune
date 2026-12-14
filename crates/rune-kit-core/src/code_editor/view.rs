@@ -135,6 +135,7 @@ impl CodeEditor {
         };
 
         let mut plan_wrap_width = None;
+        let mut active_line_for_syntax: Option<usize> = None;
         let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = if edit.is_composing() {
@@ -164,6 +165,7 @@ impl CodeEditor {
                 let tail_newlines = count_newlines(&bytes[caret_clamped..]);
                 (display_text, active_line + tail_newlines + 1, active_line)
             };
+            active_line_for_syntax = Some(active_line);
             let wrap_width = resolve_wrap(line_count);
             plan_wrap_width = wrap_width;
             let source_text: &str = if has_folds { &edit.text } else { &display_text };
@@ -223,13 +225,26 @@ impl CodeEditor {
             handle.publish_snapshot(snapshot, wrap_settled);
         }
 
-        // Syntax highlighting spans (cached per revision) + user spans; never pass secure
-        // plaintext into the shared highlight cache or bracket matcher.
-        let spans = if edit.is_secure() {
-            rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans))
+        // Syntax highlighting spans (incrementally cached per model & revision) + user spans;
+        // never pass secure plaintext into the shared highlight cache or bracket matcher.
+        let (spans, syntax_pending) = if edit.is_secure() {
+            (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
         } else {
-            self.surface
-                .take_merged_shared_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text)
+            if !edit.text.is_empty() && (self.highlighter.is_some() || lang.is_some()) {
+                let _ = edit.certify_text_hash();
+            }
+            let active_line = active_line_for_syntax.unwrap_or_else(|| {
+                let focus = edit.focus.min(edit.text.len());
+                count_newlines(&edit.text.as_bytes()[..focus])
+            });
+            self.surface.take_merged_editor_spans(
+                k,
+                self.highlighter.as_ref(),
+                self.highlight_key,
+                lang,
+                &edit,
+                active_line,
+            )
         };
         let min_inner = self.surface.min_inner(line_px, pad_y);
         let focused = edit.focused;
@@ -266,11 +281,7 @@ impl CodeEditor {
             field = field.wrap_anywhere();
         }
         field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        field = match spans {
-            rune::SharedSpans::Empty => field,
-            rune::SharedSpans::Shared(rc) => field.spans_shared(rc),
-            other => field.spans(other.into_vec()),
-        };
+        field = spans.apply_to_el(field);
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         with_some!(field:
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
@@ -387,6 +398,20 @@ impl CodeEditor {
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
+        if let Some((pending_rev, step_seq)) = syntax_pending {
+            root = root.child(
+                el().key(format!("syntax-tick-{pending_rev}-{step_seq}"))
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(0.0, 0.0)
+                    .transition(rune::Transition::none())
+                    .inert()
+                    .a11y_hidden()
+                    .on_layout_any(|_, tx| {
+                        tx.instant();
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }),
+            );
+        }
         if !self.surface.plain && self.surface.internal_scroll {
             root = root.clip_rounded(k.field_metrics().radius);
         }

@@ -187,11 +187,7 @@ impl<'a> CodeView<'a> {
         );
         let min_inner = self.surface.min_inner(line_px, pad_y);
 
-        let mut code = match spans {
-            rune::SharedSpans::Empty => text(self.source),
-            rune::SharedSpans::Shared(rc) => El::rich_shared(self.source, rc),
-            other => rich(self.source, other.into_vec()),
-        };
+        let mut code = spans.apply_to_el(text(self.source));
         code = code.key("code").dir(Direction::Ltr).font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {

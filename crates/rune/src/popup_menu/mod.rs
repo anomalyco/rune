@@ -78,27 +78,27 @@ mod host {
 pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::type_complexity)]
 struct PopupMenuHooks {
-    show: fn(&Arc<Window>, Show, bool, Rc<Session>, Option<Waker>) -> bool,
-    stop: fn(host::Tracking),
+    start: fn(Waker),
+    answer: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver) -> bool,
+    open: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver, Option<&Arc<Window>>, bool) -> bool,
+    cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
+    stop: fn(&mut Presenter),
     #[cfg(target_os = "macos")]
     will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> =
-    crate::runtime::hooks::HookSlot::new();
+static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> = crate::runtime::hooks::HookSlot::new();
+#[cfg(not(target_arch = "wasm32"))]
+static PENDING_TURN: std::sync::Mutex<Option<Waker>> = std::sync::Mutex::new(None);
 
 /// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
 #[inline]
 pub(crate) fn register_popup_menu() {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        if POPUP_MENU_HOOK.get().is_some() {
-            return;
-        }
-        register_popup_menu_cold();
-    }
+    if POPUP_MENU_HOOK.get().is_none() { register_popup_menu_cold(); }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,24 +106,24 @@ pub(crate) fn register_popup_menu() {
 #[inline(never)]
 fn register_popup_menu_cold() {
     POPUP_MENU_HOOK.register(PopupMenuHooks {
-        show: host::show,
-        stop: host::stop,
+        start: host::start, answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
+        cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
         #[cfg(target_os = "macos")]
         will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
     });
+    if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_TURN).clone() { host::start(turn); }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn popup_menu_hook_registered() -> bool {
-    POPUP_MENU_HOOK.get().is_some()
-}
+pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_some() }
 
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
 /// menus hold the event loop in a modal loop of their own while they track (including Win32
 /// system titlebar menus and native menu bars).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn start(turn: Waker) {
-    host::start(turn);
+    *crate::sync::lock_unpoisoned(&PENDING_TURN) = Some(turn.clone());
+    if let Some(h) = POPUP_MENU_HOOK.get() { (h.start)(turn); }
 }
 
 /// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
@@ -399,7 +399,15 @@ impl Presenter {
         self.answer_core(core, &mut app)
     }
 
+    #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
+        let Some(h) = POPUP_MENU_HOOK.get() else {
+            return false;
+        };
+        (h.answer)(self, rt, app)
+    }
+
+    fn answer_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
         let Some((picked, pointer)) = self.session.as_ref().and_then(|s| s.take_answer()) else { return false };
         self.session = None;
         if let Err(error) = rt.resolve_popup(app, picked.as_deref()) {
@@ -428,7 +436,15 @@ impl Presenter {
         self.open_core(core, &mut app, window, paints)
     }
 
+    #[inline]
     pub(crate) fn open_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, window: Option<&Arc<Window>>, paints: bool) -> bool {
+        let Some(h) = POPUP_MENU_HOOK.get() else {
+            return false;
+        };
+        (h.open)(self, rt, app, window, paints)
+    }
+
+    fn open_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, window: Option<&Arc<Window>>, paints: bool) -> bool {
         if rt.popup_menu_fallback_active(app) {
             if window.is_none() {
                 if rt.popup_menu().is_some() {
@@ -449,13 +465,9 @@ impl Presenter {
                 // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
                 let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
-                if let Some(h) = POPUP_MENU_HOOK.get() {
-                    if (h.show)(window, show, dark, session.clone(), self.wake.clone()) {
-                        self.session = Some(session);
-                        return true;
-                    }
-                } else {
-                    debug_assert!(false, "PopupMenu shown without popup menu hook registered");
+                if host::show(window, show, dark, session.clone(), self.wake.clone()) {
+                    self.session = Some(session);
+                    return true;
                 }
             }
             rt.resolve_popup(app, None).ok();
@@ -472,8 +484,16 @@ impl Presenter {
         self.cancel_core(core, &mut app);
     }
 
+    #[inline]
     pub(crate) fn cancel_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
-        self.stop();
+        let Some(h) = POPUP_MENU_HOOK.get() else {
+            return;
+        };
+        (h.cancel)(self, rt, app);
+    }
+
+    fn cancel_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
+        self.stop_impl();
         rt.cancel_popups(app);
     }
 
@@ -485,11 +505,18 @@ impl Presenter {
     }
 
     fn stop(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        if let Some(h) = POPUP_MENU_HOOK.get() {
+            (h.stop)(self);
+        }
+    }
+
+    fn stop_impl(&mut self) {
         let Some(session) = self.session.take() else { return };
-        if let Some(menu) = session.cancel()
-            && let Some(h) = POPUP_MENU_HOOK.get()
-        {
-            (h.stop)(menu);
+        if let Some(menu) = session.cancel() {
+            host::stop(menu);
         }
     }
 }
@@ -497,6 +524,11 @@ impl Presenter {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn pending_turn() -> Option<Waker> {
+    crate::sync::lock_unpoisoned(&PENDING_TURN).clone()
 }
 
 #[cfg(test)]

@@ -11,17 +11,21 @@
 //! place BEFORE paint so zero blank frames ever appear, and releases `NodeText::layout`s on rows
 //! that scrolled far out of the active window so live heap stays bounded to visible + overscan.
 
+mod cache;
 mod eligibility;
 mod materialize;
+
+use std::rc::Rc;
 
 use rune_taffy::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
 use taffy::style::{CoreStyle, FlexboxContainerStyle};
 
 use super::*;
 use crate::el::Flow;
+use cache::{CachedRows, RowSpan, collect_external_targets, resolve_list_rows};
 use eligibility::{
-    PinContext, child_row_style_eligible, inset_all_auto, list_style_eligible,
-    margin_non_neg_no_auto, node_has_transform_or_motion, node_pins_row,
+    PinContext, inset_all_auto, list_style_eligible, margin_non_neg_no_auto,
+    node_has_transform_or_motion,
 };
 use materialize::solve_single_row_subtree;
 
@@ -44,12 +48,19 @@ pub(in crate::runtime) struct EagerCullViewport {
     pub(in crate::runtime) pinned_bottom: bool,
     pub(in crate::runtime) has_deferred: bool,
     pub(in crate::runtime) pinned_children: Vec<u32>,
+    cache: CachedRows,
 }
 
 impl EagerCullViewport {
     #[inline]
     pub(in crate::runtime) fn is_pinned(&self, row_ordinal: u32) -> bool {
         row_ordinal == 0 || self.pinned_children.binary_search(&row_ordinal).is_ok()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn rows_ptr(&self) -> usize {
+        self.cache.rows.as_ptr() as usize
     }
 
     /// Whether scrolling to `cur_scroll_y` at viewport height `cur_vp_h` approaches or crosses
@@ -119,7 +130,10 @@ impl EagerScrollCullState {
             + self
                 .viewports
                 .iter()
-                .map(|v| v.pinned_children.capacity() * std::mem::size_of::<u32>())
+                .map(|v| {
+                    v.pinned_children.capacity() * std::mem::size_of::<u32>()
+                        + v.cache.estimated_bytes()
+                })
                 .sum::<usize>()
     }
 
@@ -145,19 +159,21 @@ impl EagerScrollCullState {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RowSpan {
-    start: u32,
-    end: u32,
-}
-
 struct PlannedList {
     vp_idx: usize,
     list_idx: usize,
+    list_end: usize,
+    list_parent: Option<usize>,
     list_id: NodeId,
+    list_align: AlignItems,
+    web_focus: bool,
+    has_external_targets: bool,
+    has_nested_virtual: bool,
+    row_ids_hash: u64,
     scroll_y: f32,
     pinned_bottom: bool,
-    rows: Vec<RowSpan>,
+    rows: Rc<[RowSpan]>,
+    static_pinned: Rc<[u32]>,
     pinned_children: Vec<u32>,
 }
 
@@ -214,20 +230,7 @@ pub(super) fn prepare_cull_plan(
         && nodes.len() >= MIN_SCROLL_CULL_ROWS;
 
     if eligible_globally {
-        let mut external_targets: Vec<&str> = Vec::new();
-        for n in nodes.iter() {
-            if let Some(r) = n.cold.get().and_then(|c| c.rare.get()) {
-                if let Some(a) = r.above.as_ref() {
-                    external_targets.push(a.key.as_str());
-                }
-                if let Some(b) = r.above_boundary.as_deref() {
-                    external_targets.push(b);
-                }
-                if let Some(s) = r.span_y_of.as_deref() {
-                    external_targets.push(s);
-                }
-            }
-        }
+        let external_targets = collect_external_targets(nodes, m.prev_eager_culls);
         let pin_ctx = PinContext {
             focused: m.focused,
             web_focus: m.defaults.web_focus,
@@ -323,41 +326,25 @@ pub(super) fn prepare_cull_plan(
                 subtree_end(nodes, list_idx)
             };
             let list_align = taffy.style(nodes[list_idx].taffy).align_items();
-            let mut rows = Vec::new();
-            let mut pinned_children = Vec::new();
-            let mut all_valid = true;
-            let mut cur = list_idx + 1;
-            while cur < list_end {
-                if nodes[cur].parent() != Some(list_idx) {
-                    all_valid = false;
-                    break;
-                }
-                let row_end = subtree_end(nodes, cur);
-                if !child_row_style_eligible(taffy.style(nodes[cur].taffy), list_align) {
-                    all_valid = false;
-                    break;
-                }
-                let row_ord = rows.len() as u32;
-                let pin = node_pins_row(&nodes[cur], true, &pin_ctx)
-                    || nodes[(cur + 1)..row_end]
-                        .iter()
-                        .any(|d| node_pins_row(d, false, &pin_ctx));
-                if pin && row_ord != 0 {
-                    pinned_children.push(row_ord);
-                }
-                rows.push(RowSpan {
-                    start: cur as u32,
-                    end: row_end as u32,
-                });
-                cur = row_end;
-            }
-            if !all_valid || rows.len() < MIN_SCROLL_CULL_ROWS {
-                i += 1;
-                continue;
-            }
-
             let vp_id = resolve_node_id(&nodes[i], m.path_ids).unwrap_or(NodeId(0));
             let list_id = resolve_node_id(&nodes[list_idx], m.path_ids).unwrap_or(NodeId(0));
+            let prev = (vp_id != NodeId(0) && list_id != NodeId(0))
+                .then(|| {
+                    m.prev_eager_culls
+                        .iter()
+                        .find(|p| p.vp_id == vp_id && p.list_id == list_id)
+                })
+                .flatten();
+            let Some(resolved) =
+                resolve_list_rows(nodes, taffy, list_idx, list_end, list_align, &pin_ctx, prev)
+            else {
+                i += 1;
+                continue;
+            };
+            let rows = resolved.rows;
+            let static_pinned = resolved.static_pinned;
+            let pinned_children = resolved.pinned_children;
+
             let vp_spec = nodes[i].scroll.unwrap_or_default();
             let scroll_st = (vp_id != NodeId(0))
                 .then(|| m.scrolls.get(&vp_id))
@@ -366,13 +353,6 @@ pub(super) fn prepare_cull_plan(
             let scroll_y = scroll_st.map_or(0.0, |s| s.offset.max(0.0) as f32);
 
             let list_slot = nodes[list_idx].taffy;
-            let prev = (vp_id != NodeId(0) && list_id != NodeId(0))
-                .then(|| {
-                    m.prev_eager_culls
-                        .iter()
-                        .find(|p| p.vp_id == vp_id && p.list_id == list_id)
-                })
-                .flatten();
             let needs_dirty = if let Some(p) = prev {
                 (scroll_y - p.scroll_y).abs() > 1e-3
                     || p.needs_materialize(scroll_y, p.viewport_h)
@@ -404,10 +384,18 @@ pub(super) fn prepare_cull_plan(
             plan.lists.push(PlannedList {
                 vp_idx: i,
                 list_idx,
+                list_end,
+                list_parent: nodes[list_idx].parent(),
                 list_id,
+                list_align,
+                web_focus: m.defaults.web_focus,
+                has_external_targets: resolved.has_external_targets,
+                has_nested_virtual: resolved.has_nested_virtual,
+                row_ids_hash: resolved.row_ids_hash,
                 scroll_y,
                 pinned_bottom,
                 rows,
+                static_pinned,
                 pinned_children,
             });
             i = vp_end;
@@ -455,6 +443,31 @@ pub(super) fn prepare_cull_plan(
     plan
 }
 
+#[inline(always)]
+fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
+    let already_deferred = !nodes[start].rebuilt()
+        && !taffy.has_cached_layout(nodes[start].taffy)
+        && nodes[(start + 1)..end].iter().all(|n| {
+            !n.rebuilt()
+                && n.deferred_offscreen()
+                && !taffy.has_cached_layout(n.taffy)
+                && n.text_layout().is_none()
+        });
+    if already_deferred {
+        return;
+    }
+    for n in &nodes[start..end] {
+        taffy.clear_slot_cache(n.taffy);
+    }
+    for n in &mut nodes[(start + 1)..end] {
+        n.set_deferred_offscreen(true);
+        if n.text_layout().is_some() {
+            n.set_text_layout(None);
+            n.set_elided(None);
+        }
+    }
+}
+
 /// Applies `DEFERRED_OFFSCREEN` flags and releases offscreen `NodeText::layout`s after Taffy
 /// layout finishes, returning the committed [`EagerCullViewport`] descriptors.
 pub(super) fn mark_deferred_rows(
@@ -491,7 +504,7 @@ pub(super) fn mark_deferred_rows(
 
         if let Some(res) = target_result {
             if res.culled_count == 0 {
-                for row in &pl.rows {
+                for row in pl.rows.iter() {
                     for n in &mut nodes[(row.start as usize)..(row.end as usize)] {
                         n.set_deferred_offscreen(false);
                     }
@@ -510,16 +523,7 @@ pub(super) fn mark_deferred_rows(
                         n.set_deferred_offscreen(false);
                     }
                 } else {
-                    for n in &nodes[start..end] {
-                        taffy.clear_slot_cache(n.taffy);
-                    }
-                    for n in &mut nodes[(start + 1)..end] {
-                        n.set_deferred_offscreen(true);
-                        if n.text_layout().is_some() {
-                            n.set_text_layout(None);
-                            n.set_elided(None);
-                        }
-                    }
+                    defer_offscreen_row(taffy, nodes, start, end);
                 }
             }
             out.push(EagerCullViewport {
@@ -534,6 +538,19 @@ pub(super) fn mark_deferred_rows(
                 pinned_bottom: pl.pinned_bottom,
                 has_deferred: true,
                 pinned_children: pl.pinned_children.clone(),
+                cache: CachedRows {
+                    nodes_len: nodes.len(),
+                    list_idx: pl.list_idx,
+                    list_end: pl.list_end,
+                    list_parent: pl.list_parent,
+                    list_align: pl.list_align,
+                    web_focus: pl.web_focus,
+                    has_external_targets: pl.has_external_targets,
+                    has_nested_virtual: pl.has_nested_virtual,
+                    row_ids_hash: pl.row_ids_hash,
+                    rows: Rc::clone(&pl.rows),
+                    static_pinned: Rc::clone(&pl.static_pinned),
+                },
             });
             continue;
         }
@@ -544,7 +561,7 @@ pub(super) fn mark_deferred_rows(
         let list_bl = taffy.box_layout(nodes[pl.list_idx].taffy);
         let vp_h = vp_bl.h;
         if !vp_h.is_finite() || vp_h <= 0.0 {
-            for row in &pl.rows {
+            for row in pl.rows.iter() {
                 for n in &mut nodes[(row.start as usize)..(row.end as usize)] {
                     n.set_deferred_offscreen(false);
                 }
@@ -601,16 +618,7 @@ pub(super) fn mark_deferred_rows(
                 }
             } else {
                 any_deferred = true;
-                for n in &nodes[start..end] {
-                    taffy.clear_slot_cache(n.taffy);
-                }
-                for n in &mut nodes[(start + 1)..end] {
-                    n.set_deferred_offscreen(true);
-                    if n.text_layout().is_some() {
-                        n.set_text_layout(None);
-                        n.set_elided(None);
-                    }
-                }
+                defer_offscreen_row(taffy, nodes, start, end);
             }
         }
         if any_deferred {
@@ -626,6 +634,19 @@ pub(super) fn mark_deferred_rows(
                 pinned_bottom: pl.pinned_bottom,
                 has_deferred: true,
                 pinned_children: pl.pinned_children.clone(),
+                cache: CachedRows {
+                    nodes_len: nodes.len(),
+                    list_idx: pl.list_idx,
+                    list_end: pl.list_end,
+                    list_parent: pl.list_parent,
+                    list_align: pl.list_align,
+                    web_focus: pl.web_focus,
+                    has_external_targets: pl.has_external_targets,
+                    has_nested_virtual: pl.has_nested_virtual,
+                    row_ids_hash: pl.row_ids_hash,
+                    rows: Rc::clone(&pl.rows),
+                    static_pinned: Rc::clone(&pl.static_pinned),
+                },
             });
         }
     }

@@ -1115,7 +1115,7 @@ fn map_value_to_literal(value: f64, scalar: Scalar) -> Result<Literal, PipelineC
                 return Err(PipelineConstantError::SrcNeedsToBeFinite);
             }
 
-            let value = half::f16::from_f64(value);
+            let value = crate::f16::f16::from_f64(value);
             if !value.is_finite() {
                 return Err(PipelineConstantError::DstRangeTooSmall);
             }

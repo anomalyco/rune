@@ -258,6 +258,7 @@ pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
+pub use image::downsample_rgba;
 pub use image::encode_webp_lossless;
 pub use image::heif_available;
 pub use image::heif_release;
@@ -443,10 +444,11 @@ pub use rune_media::{
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
-    Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId, Reveal, Sequence,
-    ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
-    Transition, Travel, Vec2, Velocity,
+    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
+    Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
+    rubber_band_clamp, rubber_band_with,
 };
 #[cfg(feature = "speech")]
 pub mod speech {

@@ -390,7 +390,7 @@ impl Renderer {
 
     fn register_dependent_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, seed_backdrop: bool) {
         if self.layers.has_targets() { self.add_layer_format(device, format); }
-        if let Some(c) = &mut self.layers.cutout { c.ensure_for_format(device, format); }
+        super::layers::hooks::ensure_cutout_format(self, device, format);
         let [vw, vh] = self.target_frame(None).1;
         // A format that joins while backdrops are active gets its copy before the next draw, at
         // the place and size of an active copy from the last frame (never an idle-counting one).
@@ -410,7 +410,7 @@ impl Renderer {
         {
             self.ensure_backdrop(device, format, origin, size);
             if let Some(blur) = &mut self.backdrop_blur {
-                blur.ensure_composite(device, format);
+                super::backdrop_blur::hooks::ensure_composite(blur, device, format);
             }
         }
         #[cfg(feature = "media")]

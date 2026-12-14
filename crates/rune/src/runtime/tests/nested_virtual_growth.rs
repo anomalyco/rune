@@ -398,12 +398,12 @@ fn detached_scroll_still_snaps_growing_virtual_row_to_preserve_reader_anchor() {
         .filter_map(|e| {
             let key = e.key?;
             let idx: usize = key.strip_prefix('r')?.parse().ok()?;
-            (idx >= 3 && e.rect[1] >= 100.0 && e.rect[1] <= 240.0).then_some((idx, key, e.rect[1]))
+            (idx >= 4 && e.rect[1] >= 100.0 && e.rect[1] <= 240.0).then_some((idx, key, e.rect[1]))
         })
         .next()
         .expect("expected visible anchor row");
 
-    let grow_idx = anchor_idx - 2;
+    let grow_idx = anchor_idx - 4;
     let grow_key = format!("r{grow_idx}");
     rt.update(|s, _| s.rows[grow_idx] = 260.0);
     rt.frame(1.0 / 60.0);
