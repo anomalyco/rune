@@ -470,12 +470,11 @@ pub(crate) fn words_with_complex_segmenter(
     out
 }
 
-/// Explicit per-language load state machine for Windows' lazy `icu.dll` and Linux's lazy
-/// `libicuuc.so` word segmenters.
+/// Explicit per-language load state machine for Windows' lazy `icu.dll` word segmenter.
 ///
-/// Kept in `segmenter` (compiled on Windows and Linux without `segmenter-dictionaries`, and under
+/// Kept in `segmenter` (compiled on Windows without `segmenter-dictionaries`, and under
 /// `#[cfg(test)]` on every target) so every state transition is unit-tested cross-platform.
-#[cfg(any(test, all(any(target_os = "windows", target_os = "linux"), not(feature = "segmenter-dictionaries"))))]
+#[cfg(any(test, all(target_os = "windows", not(feature = "segmenter-dictionaries"))))]
 pub(crate) mod win32_state {
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -637,24 +636,12 @@ pub(crate) mod win32_state {
 
     impl LangLoadTable {
         const GATE_OPEN: u8 = 1 << 7;
-        #[cfg(any(test, all(target_os = "windows", not(feature = "segmenter-dictionaries"))))]
         const PENDING_MASK: u8 = (1 << ComplexLang::COUNT) - 1;
 
-        #[cfg(any(test, all(target_os = "windows", not(feature = "segmenter-dictionaries"))))]
         pub(crate) const fn new() -> Self {
             Self {
                 slots: [const { AtomicU8::new(LangLoadState::Unloaded as u8) }; ComplexLang::COUNT],
                 launch_gate: AtomicU8::new(0),
-            }
-        }
-
-        /// Creates a table whose cold-launch gate is already open, so the first encounter with an
-        /// `Unloaded` language immediately claims `Warming` (used by Linux `libicuuc.so`).
-        #[cfg(any(test, all(target_os = "linux", not(feature = "segmenter-dictionaries"))))]
-        pub(crate) const fn new_open() -> Self {
-            Self {
-                slots: [const { AtomicU8::new(LangLoadState::Unloaded as u8) }; ComplexLang::COUNT],
-                launch_gate: AtomicU8::new(Self::GATE_OPEN),
             }
         }
 
@@ -708,7 +695,6 @@ pub(crate) mod win32_state {
         /// Opens the cold-launch gate once the first frame is on screen and atomically drains the
         /// bitmask of languages encountered before presentation (zero on pure ASCII/Latin launches
         /// or repeat calls).
-        #[cfg(any(test, all(target_os = "windows", not(feature = "segmenter-dictionaries"))))]
         pub(crate) fn mark_first_frame_presented(&self) -> u8 {
             let mut cur = self.launch_gate.load(Ordering::Acquire);
             loop {

@@ -1,7 +1,7 @@
 //! Unit tests for Linux system `libicuuc.so` delegation, manifest dictionary gating for Apple
-//! (macOS/iOS) and Linux targets, and `LangLoadTable::new_open()` state transitions.
+//! (macOS/iOS) and Linux targets, and unavailable-ICU rule-based fallback.
 
-use super::{win32_state, words_with_complex_segmenter};
+use super::words_with_complex_segmenter;
 
 fn slices<'a>(text: &'a str, ends: &[usize]) -> Vec<&'a str> {
     let mut out = Vec::with_capacity(ends.len());
@@ -11,39 +11,6 @@ fn slices<'a>(text: &'a str, ends: &[usize]) -> Vec<&'a str> {
         start = end;
     }
     out
-}
-
-#[test]
-fn open_load_table_warms_on_first_encounter_without_gate() {
-    use win32_state::{ComplexLang, LangLoadEffect, LangLoadEvent, LangLoadState, LangLoadTable};
-
-    let table = LangLoadTable::new_open();
-    assert_eq!(table.pending_mask(), 0);
-    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Unloaded);
-
-    assert_eq!(
-        table.encounter(ComplexLang::Ja),
-        LangLoadEffect::SpawnWarmAndFallback,
-    );
-    assert_eq!(table.state(ComplexLang::Ja), LangLoadState::Warming);
-    assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::Fallback);
-
-    assert_eq!(
-        table.transition(ComplexLang::Ja, LangLoadEvent::WarmSucceeded),
-        LangLoadEffect::UseIcu,
-    );
-    assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
-
-    assert_eq!(
-        table.encounter(ComplexLang::Th),
-        LangLoadEffect::SpawnWarmAndFallback,
-    );
-    assert_eq!(
-        table.transition(ComplexLang::Th, LangLoadEvent::WarmFailed),
-        LangLoadEffect::Fallback,
-    );
-    assert_eq!(table.state(ComplexLang::Th), LangLoadState::Unavailable);
-    assert_eq!(table.encounter(ComplexLang::Th), LangLoadEffect::Fallback);
 }
 
 #[test]
@@ -77,22 +44,8 @@ fn manifest_omits_ios_and_linux_baked_complex_scripts_by_default() {
 
 #[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
 mod linux_live {
-    use std::time::Duration;
-
     use super::super::{word_ends, words};
     use super::slices;
-    use super::win32_state::{ComplexLang, LangLoadState};
-
-    fn wait_settled(lang: ComplexLang) -> LangLoadState {
-        let deadline = rune_core::time::now() + Duration::from_secs(5);
-        loop {
-            let state = super::super::unix::lang_state_for_test(lang);
-            if state != LangLoadState::Warming || rune_core::time::now() >= deadline {
-                return state;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
 
     fn assert_dictionary_segments(text: &str, label: &str) {
         let ends = words(text);
@@ -152,22 +105,32 @@ mod linux_live {
     }
 
     #[test]
+    fn first_use_japanese_and_chinese_word_boundaries() {
+        let ja_sample = "私は日本語を話します";
+        let jp_single = "xx 日本語 yy";
+        assert_eq!(slices(jp_single, &words(jp_single)), vec!["xx", " ", "日本語", " ", "yy"]);
+
+        if !super::super::unix::icu_available_for_test() {
+            // Minimal container without libicuuc.so: rule-based fallback keeps the run intact.
+            assert_eq!(words(ja_sample), vec![ja_sample.len()]);
+            return;
+        }
+
+        // First call must segment accurately on demand without swallowing the whole sentence.
+        assert_dictionary_segments(ja_sample, "Japanese");
+        assert_dictionary_segments("東京大阪名古屋の天気予報", "Japanese CJK+kana");
+        assert_dictionary_segments("中文文本测试", "Simplified Chinese");
+        assert_dictionary_segments("今天天气真好我们去公园散步", "Simplified Chinese sentence");
+        assert_dictionary_segments("繁體中文斷詞測試", "Traditional Chinese");
+
+        let uncached = super::super::unix::word_bounds_uncached_for_test(ja_sample, "ja")
+            .expect("uncached Japanese segmentation should succeed when libicuuc.so is available");
+        assert!(!uncached.is_empty());
+    }
+
+    #[test]
     fn dictionary_words_filters_uax14_no_break_cases() {
         let mut out = Vec::new();
-        super::super::unix::dictionary_words("ภาษาไทย", "th", &mut out);
-        super::super::unix::dictionary_words("ភាសាខ្មែរ", "km", &mut out);
-        let th_state = wait_settled(ComplexLang::Th);
-        let km_state = wait_settled(ComplexLang::Km);
-        assert!(
-            matches!(th_state, LangLoadState::Ready | LangLoadState::Unavailable),
-            "expected Thai slot to settle, got {th_state:?}",
-        );
-        assert!(
-            matches!(km_state, LangLoadState::Ready | LangLoadState::Unavailable),
-            "expected Khmer slot to settle, got {km_state:?}",
-        );
-
-        out.clear();
         super::super::unix::dictionary_words("\u{0E31}\u{0308}", "th", &mut out);
         assert!(out.is_empty(), "marks-only Thai run must not break: {out:?}");
 
@@ -176,82 +139,72 @@ mod linux_live {
 
         super::super::unix::dictionary_words("", "ja", &mut out);
         assert!(out.is_empty());
+
+        if !super::super::unix::icu_available_for_test() {
+            return;
+        }
+
+        for (sample, lang) in [
+            ("ภาษาไทยเป็นภาษาประจำชาติ", "th"),
+            ("ພາສາລາວເປັນພາສາທາງການ", "lo"),
+            ("ភាសាខ្មែរជាភាសាផ្លូវការ", "km"),
+            ("မြန်မာဘာသာစကားသည်", "my"),
+            ("私は日本語を話します", "ja"),
+        ] {
+            out.clear();
+            super::super::unix::dictionary_words(sample, lang, &mut out);
+            assert!(
+                !out.is_empty(),
+                "{lang}: expected interior dictionary breaks in {sample:?}",
+            );
+            for &b in &out {
+                assert!(b > 0 && b < sample.len() && sample.is_char_boundary(b));
+            }
+        }
     }
 
     #[test]
-    fn lazy_warm_and_dictionary_word_boundaries() {
-        let ja_sample = "私は日本語を話します";
+    fn surrogate_pairs_and_tls_reuse_across_lengths_and_scripts() {
         let th_sample = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";
-        let initial_ja = words(ja_sample);
-        let initial_th = words(th_sample);
-        assert_eq!(initial_ja.last(), Some(&ja_sample.len()));
-        assert_eq!(initial_th.last(), Some(&th_sample.len()));
+        let long = th_sample.repeat(8);
+        let long_ends = words(&long);
+        assert_eq!(long_ends.last(), Some(&long.len()));
+        assert_eq!(slices(&long, &long_ends).concat(), long);
 
-        let ja_state = wait_settled(ComplexLang::Ja);
-        let th_state = wait_settled(ComplexLang::Th);
-        assert!(
-            matches!(ja_state, LangLoadState::Ready | LangLoadState::Unavailable),
-            "expected Japanese slot to settle, got {ja_state:?}",
-        );
-        assert!(
-            matches!(th_state, LangLoadState::Ready | LangLoadState::Unavailable),
-            "expected Thai slot to settle, got {th_state:?}",
-        );
+        let short = "ภาษาไทย";
+        let short_ends = words(short);
+        assert_eq!(slices(short, &short_ends).concat(), short);
 
-        if ja_state == LangLoadState::Ready {
-            let jp_single = "xx 日本語 yy";
-            assert_eq!(slices(jp_single, &words(jp_single)), vec!["xx", " ", "日本語", " ", "yy"]);
-            assert_dictionary_segments(ja_sample, "Japanese");
+        let mixed = "😀日本語𠮷ภาษาไทย🇯🇵";
+        let mixed_ends = words(mixed);
+        let mixed_parts = slices(mixed, &mixed_ends);
+        assert_eq!(mixed_parts.first(), Some(&"😀"));
+        assert_eq!(mixed_parts.concat(), mixed);
 
-            let uncached = super::super::unix::word_bounds_uncached_for_test(
-                ja_sample,
-                ComplexLang::Ja,
-            )
-            .expect("uncached Japanese segmentation should succeed when libicuuc.so is ready");
-            assert!(!uncached.is_empty());
-        }
-
-        if th_state == LangLoadState::Ready {
-            assert_dictionary_segments(th_sample, "Thai");
-
-            let long = th_sample.repeat(8);
-            let long_ends = words(&long);
-            assert_eq!(long_ends.last(), Some(&long.len()));
-            assert_eq!(slices(&long, &long_ends).concat(), long);
-
-            let short = "ภาษาไทย";
-            let short_ends = words(short);
-            assert_eq!(slices(short, &short_ends).concat(), short);
-
-            let mixed = "😀日本語𠮷ภาษาไทย🇯🇵";
-            let mixed_ends = words(mixed);
-            let mixed_parts = slices(mixed, &mixed_ends);
-            assert_eq!(mixed_parts.first(), Some(&"😀"));
-            assert_eq!(mixed_parts.concat(), mixed);
+        for sample in ["日本語", "ພາສາລາວ", "ភាសាខ្មែរ", "မြန်မာဘာသာ", "中文测试", "ภาษาไทย"] {
+            let ends = words(sample);
+            assert_eq!(slices(sample, &ends).concat(), sample);
+            assert_eq!(ends.last(), Some(&sample.len()));
         }
     }
 
     #[test]
     fn southeast_asian_dictionary_bounds_preserve_burmese_word_navigation() {
         super::super::install();
+        if !super::super::unix::icu_available_for_test() {
+            return;
+        }
+
         let samples = [
-            (ComplexLang::Th, "th", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
-            (ComplexLang::Lo, "lo", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
-            (ComplexLang::Km, "km", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
-            (ComplexLang::My, "my", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
+            ("th", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            ("lo", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            ("km", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+            ("my", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
         ];
 
-        for (lang, code, text) in samples {
+        for (code, text) in samples {
             let mut dict_out = Vec::new();
             super::super::unix::dictionary_words(text, code, &mut dict_out);
-            let state = wait_settled(lang);
-            assert!(
-                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
-                "{code}: expected slot to settle, got {state:?}",
-            );
-            if state != LangLoadState::Ready {
-                continue;
-            }
             assert!(
                 !dict_out.is_empty(),
                 "{code}: expected interior UBRK_WORD dictionary breaks in {text:?}",
@@ -260,8 +213,8 @@ mod linux_live {
                 assert!(b > 0 && b < text.len() && text.is_char_boundary(b));
             }
 
-            let uncached = super::super::unix::word_bounds_uncached_for_test(text, lang)
-                .expect("uncached UBRK_WORD should succeed when libicuuc.so is ready");
+            let uncached = super::super::unix::word_bounds_uncached_for_test(text, code)
+                .expect("uncached UBRK_WORD should succeed when libicuuc.so is available");
             let expected_filtered: Vec<usize> = uncached
                 .into_iter()
                 .filter(|&b| super::super::is_valid_dictionary_boundary(text, b))
@@ -273,7 +226,7 @@ mod linux_live {
 
             // Burmese `၏` (U+104F) must remain distinct word boundaries in both `dictionary_words`
             // and Parley's `Analyzer` (`UBRK_LINE` omits them).
-            if lang == ComplexLang::My {
+            if code == "my" {
                 let genitive_start = text.find('၏').expect("Burmese sample contains U+104F");
                 let genitive_end = genitive_start + '၏'.len_utf8();
                 assert!(
@@ -298,14 +251,16 @@ mod linux_live {
 
     #[test]
     fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+        if !super::super::unix::icu_available_for_test() {
+            return;
+        }
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
-        for (lang, label, text) in [
-            (ComplexLang::Th, "Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
-            (ComplexLang::Lo, "Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
-            (ComplexLang::Km, "Khmer", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+        for (label, text) in [
+            ("Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            ("Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            ("Khmer", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
             (
-                ComplexLang::My,
                 "Burmese",
                 "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်",
             ),
@@ -322,18 +277,11 @@ mod linux_live {
                 false,
                 true,
             );
-            let state = wait_settled(lang);
             assert!(
-                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
-                "{label}: expected slot to settle, got {state:?}",
+                layout.len() >= 2,
+                "{label}: expected Parley to wrap spaceless text at 60px via libicuuc.so, got {} line(s)",
+                layout.len(),
             );
-            if state == LangLoadState::Ready {
-                assert!(
-                    layout.len() >= 2,
-                    "{label}: expected Parley to wrap spaceless text at 60px via libicuuc.so, got {} line(s)",
-                    layout.len(),
-                );
-            }
         }
     }
 }

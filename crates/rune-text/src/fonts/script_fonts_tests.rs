@@ -48,6 +48,7 @@ fn const_iso15924_table_maps_major_and_recent_scripts() {
         (UScript::MathematicalNotation, *b"Zmth"),
         (UScript::Symbols, *b"Zsym"),
         (UScript::SymbolsForEmoji, *b"Zsye"),
+        (UScript::Blis, *b"Blis"),
         (UScript::Adlam, *b"Adlm"),
         (UScript::Garay, *b"Gara"),
         (UScript::Sunuwar, *b"Sunu"),

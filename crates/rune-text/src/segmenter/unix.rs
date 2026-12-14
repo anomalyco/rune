@@ -1,7 +1,7 @@
 //! Word and Southeast Asian line-break boundaries in Thai, Lao, Khmer, Burmese, Chinese and
 //! Japanese from Linux's system ICU (`libicuuc.so.<ver>` or `libicuuc.so` loaded via `dlopen`),
-//! mirroring Windows' `icu.dll` (`segmenter/win32.rs`) and Apple's `libicucore.A.dylib`
-//! (`segmenter/macos.rs`) backends. Parley takes `ubrk_open(UBRK_WORD, ...)` boundaries (filtered
+//! mirroring Apple's `libicucore.A.dylib` (`segmenter/macos.rs`) and Windows' `icu.dll`
+//! (`segmenter/win32.rs`) backends. Parley takes `ubrk_open(UBRK_WORD, ...)` boundaries (filtered
 //! for UAX #14 LB9/LB21) for both word navigation inside those runs and line-break opportunities
 //! in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while double-click and word
 //! movement take `UBRK_WORD` boundaries from [`words`]. The default Linux build therefore links
@@ -10,22 +10,18 @@
 //!
 //! ASCII, Latin, and other non-complex scripts stay on ICU4X's rule-based segmenter
 //! (`WordSegmenter::new_for_non_complex_scripts`) and never `dlopen` `libicuuc.so` or spawn a
-//! thread. Each complex-script language (`th`, `lo`, `km`, `my`, `ja`) tracks its own explicit
-//! load state (`Unloaded | Warming | Ready | Unavailable`):
-//! - Southeast Asian (`th`, `lo`, `km`, `my`) Parley dictionary queries (`dictionary_words`) load
-//!   `libicuuc.so` and query `UBRK_WORD` synchronously on demand so spaceless SEA paragraphs wrap
-//!   cleanly on the first layout while preserving full word navigation boundaries (such as Burmese
-//!   `၏`), falling back gracefully (leaving `out` untouched) on minimal containers without
-//!   `libicuuc.so`.
-//! - Word selection (`words`) and CJK (`ja`) dictionary words warm lazily in the background on
-//!   first encounter via `rune_core::task::spawn`, returning rule-based boundaries until ready so
-//!   frames never stall on `dlopen` or dictionary loading.
+//! thread. Complex-script runs (`th`, `lo`, `km`, `my`, `ja`) load `libicuuc.so` once via
+//! `OnceLock` and open thread-local `UBRK_WORD` iterators synchronously on demand, guaranteeing
+//! exact first-use CJK double-click word selection and Southeast Asian line wrapping (including
+//! Burmese `၏` word navigation) with zero stale cached Parley layouts. On minimal containers
+//! without `libicuuc.so`, `OnceLock` latches `None` once and all calls fall back cleanly to
+//! ICU4X's rule-based segmenter.
 //!
 //! Once loaded, each thread caches per-locale `UBreakIterator` instances via `ubrk_setText`
-//! (detaching back to `EMPTY_U16` after each run), falling back cleanly to
-//! `ubrk_open`/`ubrk_close` when `ubrk_setText` is not exported. The opt-in
-//! `segmenter-dictionaries` feature links ICU4X's word and line dictionaries instead (useful for
-//! minimal or air-gapped containers without system ICU).
+//! (detaching back to `EMPTY_U16` via `DetachGuard`, evicting immediately if detach fails),
+//! falling back cleanly to `ubrk_open`/`ubrk_close` when `ubrk_setText` is not exported. The
+//! opt-in `segmenter-dictionaries` feature links ICU4X's word and line dictionaries instead
+//! (useful for minimal or air-gapped containers without system ICU).
 
 #![allow(unsafe_code)]
 
@@ -33,10 +29,6 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
-
-#[cfg(test)]
-use super::win32_state::LangLoadState;
-use super::win32_state::{ComplexLang, LangLoadEffect, LangLoadEvent, LangLoadTable};
 
 const UBRK_WORD: i32 = 1;
 const UBRK_DONE: i32 = -1;
@@ -49,22 +41,8 @@ const ICU_MAJOR_MAX: u32 = 85;
 const MAX_SCRATCH_UTF16: usize = 4096;
 const MAX_SCRATCH_UNITS: usize = 1024;
 
-/// Whether `lang` requires dictionary lookup for UAX #14 line breaking (class `SA`: Thai, Lao,
-/// Khmer, Burmese). Chinese and Japanese (`Ja`) break lines by Unicode rules and only use
-/// dictionary boundaries for word selection and movement.
-const fn is_sea_line_break_lang(lang: ComplexLang) -> bool {
-    matches!(
-        lang,
-        ComplexLang::Th | ComplexLang::Lo | ComplexLang::Km | ComplexLang::My
-    )
-}
-
-/// Per-language lazy load state table (`th`, `lo`, `km`, `my`, `ja`), with the gate open so
-/// background warm jobs dispatch on first complex-script encounter.
-static LANG_STATES: LangLoadTable = LangLoadTable::new_open();
-
 /// Process-wide `libicuuc.so` break-iterator exports, loaded lazily on the first complex-script
-/// query or background warm job.
+/// query.
 static ICU: OnceLock<Option<Icu>> = OnceLock::new();
 
 /// Static empty UTF-16 buffer used to detach cached `UBreakIterator`s after each call so no
@@ -81,29 +59,16 @@ pub(crate) fn install() {
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
 /// dictionary language (`th`, `lo`, `km`, `my`, or `ja`).
 ///
-/// Mirrors `segmenter/macos.rs` and `segmenter/win32.rs` by querying ICU's `UBRK_WORD` (`1`)
-/// iterator so Parley gets both exact word navigation boundaries (preserving Burmese `၏`
-/// boundaries that `UBRK_LINE` omits) and UAX #14 Southeast Asian line-break opportunities (after
-/// LB9/LB21 filtering). Southeast Asian runs (`th`, `lo`, `km`, `my`) load `libicuuc.so` on demand
-/// so spaceless paragraphs wrap on the first layout without baked ICU4X dictionaries, falling back
-/// gracefully (leaving `out` untouched) when `libicuuc.so` is unavailable. CJK (`ja`) runs break
-/// lines by rule and keep the lazy background-warm path.
+/// Mirrors `segmenter/macos.rs` by querying `libicuuc.so`'s `UBRK_WORD` (`1`) iterator
+/// synchronously on demand so Parley gets both exact first-use CJK/Burmese word navigation
+/// boundaries (preserving Burmese `၏` boundaries that `UBRK_LINE` omits) and UAX #14 Southeast
+/// Asian line-break opportunities (after LB9/LB21 filtering), falling back gracefully (leaving
+/// `out` untouched) when `libicuuc.so` is unavailable.
 pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
     if text.is_empty() {
         return;
     }
-    let Some(lang) = ComplexLang::from_language(language) else {
-        return;
-    };
-    let bounds = if is_sea_line_break_lang(lang) {
-        sea_dictionary_bounds(text, lang)
-    } else {
-        if !ensure_ready(lang) {
-            return;
-        }
-        word_bounds(text, lang)
-    };
-    let Some(bounds) = bounds else {
+    let Some(bounds) = word_bounds(text, language) else {
         return;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
@@ -119,104 +84,17 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with
 /// `text.len()` (empty for empty `text`). ASCII and non-complex scripts stay on ICU4X's rule-based
-/// segmenter without ever loading `libicuuc.so`; multi-scalar complex-script runs lazily warm
-/// their language in the background and delegate interior boundaries once `Ready`.
+/// segmenter without ever loading `libicuuc.so`; multi-scalar complex-script runs delegate their
+/// strictly interior boundaries synchronously on demand to `ubrk_open(UBRK_WORD, ...)` with that
+/// script's dictionary locale, falling back to rule-based boundaries when `libicuuc.so` is absent.
 pub(crate) fn words(text: &str) -> Vec<usize> {
     super::words_with_complex_segmenter(text, |run, language, out| {
-        let Some(lang) = ComplexLang::from_language(language) else {
-            return false;
-        };
-        if !ensure_ready(lang) {
-            return false;
-        }
-        let Some(bounds) = word_bounds(run, lang) else {
+        let Some(bounds) = word_bounds(run, language) else {
             return false;
         };
         out.extend(bounds);
         true
     })
-}
-
-/// Queries `libicuuc.so`'s `UBRK_WORD` (`1`) iterator synchronously for a Southeast Asian language
-/// (`th`, `lo`, `km`, `my`), advancing its `LANG_STATES` slot to `Ready` or `Unavailable` on first
-/// use so subsequent word queries reuse the settled state without redundant background warming.
-fn sea_dictionary_bounds(text: &str, lang: ComplexLang) -> Option<Vec<usize>> {
-    match LANG_STATES.transition(lang, LangLoadEvent::Encountered) {
-        LangLoadEffect::UseIcu => word_bounds(text, lang),
-        LangLoadEffect::SpawnWarmAndFallback => {
-            let mut guard = WarmGuard {
-                lang,
-                completed: false,
-            };
-            let bounds = word_bounds(text, lang);
-            guard.completed = true;
-            let event = if bounds.is_some() {
-                LangLoadEvent::WarmSucceeded
-            } else {
-                LangLoadEvent::WarmFailed
-            };
-            LANG_STATES.transition(lang, event);
-            bounds
-        }
-        LangLoadEffect::Fallback => {
-            if icu_known_unavailable() {
-                return None;
-            }
-            word_bounds(text, lang)
-        }
-    }
-}
-
-/// Returns `true` when `lang`'s `libicuuc.so` dictionary is ready for synchronous use. The first
-/// encounter transitions `Unloaded -> Warming`, dispatches one background warm job on
-/// `rune_core::task::spawn`, and returns `false` so the caller never stalls.
-fn ensure_ready(lang: ComplexLang) -> bool {
-    match LANG_STATES.encounter(lang) {
-        LangLoadEffect::UseIcu => true,
-        LangLoadEffect::Fallback => false,
-        LangLoadEffect::SpawnWarmAndFallback => {
-            if icu_known_unavailable() {
-                LANG_STATES.transition(lang, LangLoadEvent::WarmFailed);
-                return false;
-            }
-            if rune_core::task::spawn(lang.task_name(), move || warm_language(lang)).is_err() {
-                LANG_STATES.transition(lang, LangLoadEvent::SpawnFailed);
-            }
-            false
-        }
-    }
-}
-
-/// Ensures an unexpected unwind during warming never wedges a language in `Warming`.
-struct WarmGuard {
-    lang: ComplexLang,
-    completed: bool,
-}
-
-impl Drop for WarmGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            LANG_STATES.transition(self.lang, LangLoadEvent::WarmFailed);
-        }
-    }
-}
-
-/// Loads `libicuuc.so` and opens one uncached word iterator for `lang` on a background pool worker
-/// so ICU populates its process-wide dictionary cache without touching the UI thread or retaining
-/// a TLS iterator on the worker thread.
-fn warm_language(lang: ComplexLang) {
-    let mut guard = WarmGuard {
-        lang,
-        completed: false,
-    };
-    let ok = icu().is_some_and(|api| word_bounds_uncached(api, lang.sample(), lang).is_some());
-    guard.completed = true;
-    let event = if ok {
-        LangLoadEvent::WarmSucceeded
-    } else {
-        LangLoadEvent::WarmFailed
-    };
-    LANG_STATES.transition(lang, event);
 }
 
 type UBreakIterator = c_void;
@@ -241,11 +119,6 @@ struct Icu {
     set_text: Option<UbrkSetTextFn>,
     next: UbrkNextFn,
     close: UbrkCloseFn,
-}
-
-/// Returns `true` if a prior load attempt already proved `libicuuc.so` is missing on this host.
-fn icu_known_unavailable() -> bool {
-    ICU.get().is_some_and(Option::is_none)
 }
 
 /// Loads symbol `name` from `handle` as function pointer type `F`.
@@ -329,6 +202,43 @@ fn icu() -> Option<&'static Icu> {
     .as_ref()
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum LangSlot {
+    Th = 0,
+    Lo = 1,
+    Km = 2,
+    My = 3,
+    Ja = 4,
+    Root = 5,
+}
+
+impl LangSlot {
+    const COUNT: usize = 6;
+
+    fn from_language(language: &str) -> Self {
+        match language {
+            "th" => Self::Th,
+            "lo" => Self::Lo,
+            "km" => Self::Km,
+            "my" => Self::My,
+            "ja" => Self::Ja,
+            _ => Self::Root,
+        }
+    }
+
+    fn locale(self) -> &'static CStr {
+        match self {
+            Self::Th => c"th",
+            Self::Lo => c"lo",
+            Self::Km => c"km",
+            Self::My => c"my",
+            Self::Ja => c"ja",
+            Self::Root => c"",
+        }
+    }
+}
+
 /// Owned ICU `UBreakIterator` closed automatically when dropped or when the owning thread exits.
 struct OwnedBreakIterator {
     raw: *mut UBreakIterator,
@@ -371,7 +281,7 @@ impl Drop for DetachGuard<'_> {
 /// and per-run iterator initialization while allocating nothing on ASCII-only threads.
 struct IteratorCache {
     /// `None` = uninitialized; `Some(None)` = ICU failed to open the iterator for this locale.
-    slots: [Option<Option<OwnedBreakIterator>>; ComplexLang::COUNT],
+    slots: [Option<Option<OwnedBreakIterator>>; LangSlot::COUNT],
     utf16: Vec<u16>,
     units: Vec<usize>,
 }
@@ -379,7 +289,7 @@ struct IteratorCache {
 impl IteratorCache {
     fn new() -> Self {
         Self {
-            slots: [const { None }; ComplexLang::COUNT],
+            slots: [const { None }; LangSlot::COUNT],
             utf16: Vec::new(),
             units: Vec::new(),
         }
@@ -390,24 +300,24 @@ thread_local! {
     static CACHE: RefCell<Option<IteratorCache>> = const { RefCell::new(None) };
 }
 
-/// Opens a fresh `UBreakIterator` for `lang` bound to `utf16`.
+/// Opens a fresh `UBreakIterator` for `slot` bound to `utf16`.
 ///
 /// # Safety
 /// `utf16` must stay live and unmodified until the returned iterator is detached via
 /// `ubrk_setText` or dropped.
 unsafe fn open_iterator(
     api: &Icu,
-    lang: ComplexLang,
+    slot: LangSlot,
     utf16: &[u16],
     utf16_len: i32,
 ) -> Option<OwnedBreakIterator> {
     let mut status = 0i32;
-    // SAFETY: `lang.locale()` is a NUL-terminated `'static` C string and `utf16` stays live per
+    // SAFETY: `slot.locale()` is a NUL-terminated `'static` C string and `utf16` stays live per
     // the caller contract.
     let raw = unsafe {
         (api.open)(
             UBRK_WORD,
-            lang.locale().as_ptr(),
+            slot.locale().as_ptr(),
             utf16.as_ptr(),
             utf16_len,
             &mut status,
@@ -455,16 +365,15 @@ unsafe fn collect_units(
     }
 }
 
-/// Fallback path when `ubrk_setText` is unavailable (and used by background warming so worker
-/// threads retain no TLS iterator cache).
-fn word_bounds_uncached(api: &Icu, text: &str, lang: ComplexLang) -> Option<Vec<usize>> {
+/// Fallback path when `ubrk_setText` is unavailable.
+fn word_bounds_uncached(api: &Icu, text: &str, slot: LangSlot) -> Option<Vec<usize>> {
     if text.is_empty() {
         return Some(Vec::new());
     }
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let utf16_len = i32::try_from(utf16.len()).ok()?;
     // SAFETY: `owned` is declared after `utf16` and dropped explicitly below before `utf16` ends.
-    let owned = unsafe { open_iterator(api, lang, &utf16, utf16_len) }?;
+    let owned = unsafe { open_iterator(api, slot, &utf16, utf16_len) }?;
     let mut units = Vec::new();
     // SAFETY: `owned.raw` is a live iterator currently bound to `utf16`.
     unsafe { collect_units(api.next, owned.raw, utf16.len(), &mut units) };
@@ -491,11 +400,11 @@ fn word_bounds_cached(
     api: &Icu,
     set_text: UbrkSetTextFn,
     text: &str,
-    lang: ComplexLang,
+    slot_kind: LangSlot,
 ) -> Option<Vec<usize>> {
     CACHE.with_borrow_mut(|cell| {
         let cache = cell.get_or_insert_with(IteratorCache::new);
-        let slot_idx = lang as usize;
+        let slot_idx = slot_kind as usize;
         // Skip UTF-16 encoding when ICU already failed to open this locale on this thread.
         if matches!(cache.slots[slot_idx], Some(None)) {
             return None;
@@ -527,7 +436,7 @@ fn word_bounds_cached(
                 None => {
                     // SAFETY: `cache.utf16` stays live until `DetachGuard` detaches or closes the
                     // iterator below.
-                    let created = unsafe { open_iterator(api, lang, &cache.utf16, utf16_len) };
+                    let created = unsafe { open_iterator(api, slot_kind, &cache.utf16, utf16_len) };
                     slot.insert(created).as_ref()?.raw
                 }
             };
@@ -546,28 +455,29 @@ fn word_bounds_cached(
     })
 }
 
-/// Linux system ICU (`UBRK_WORD`) word boundaries in `text` for `lang`, as strictly ascending
+/// Linux system ICU (`UBRK_WORD`) word boundaries in `text` for `language`, as strictly ascending
 /// UTF-8 byte offsets past `0`. Returns `None` if `libicuuc.so` or the locale iterator is
 /// unavailable.
-fn word_bounds(text: &str, lang: ComplexLang) -> Option<Vec<usize>> {
+fn word_bounds(text: &str, language: &str) -> Option<Vec<usize>> {
     if text.is_empty() {
         return Some(Vec::new());
     }
     let api = icu()?;
+    let slot = LangSlot::from_language(language);
     match api.set_text {
-        Some(set_text) => word_bounds_cached(api, set_text, text, lang),
-        None => word_bounds_uncached(api, text, lang),
+        Some(set_text) => word_bounds_cached(api, set_text, text, slot),
+        None => word_bounds_uncached(api, text, slot),
     }
 }
 
 #[cfg(test)]
-pub(super) fn lang_state_for_test(lang: ComplexLang) -> LangLoadState {
-    LANG_STATES.state(lang)
+pub(super) fn icu_available_for_test() -> bool {
+    icu().is_some()
 }
 
 #[cfg(test)]
-pub(super) fn word_bounds_uncached_for_test(text: &str, lang: ComplexLang) -> Option<Vec<usize>> {
-    icu().and_then(|api| word_bounds_uncached(api, text, lang))
+pub(super) fn word_bounds_uncached_for_test(text: &str, language: &str) -> Option<Vec<usize>> {
+    icu().and_then(|api| word_bounds_uncached(api, text, LangSlot::from_language(language)))
 }
 
 #[cfg(test)]

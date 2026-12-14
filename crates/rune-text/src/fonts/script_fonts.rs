@@ -449,7 +449,7 @@ pub(crate) const fn script_iso_tag(script: UScript) -> Option<[u8; 4]> {
         UScript::OldPersian => *b"Xpeo",
         UScript::Balinese => *b"Bali",
         UScript::Batak => *b"Batk",
-        UScript::BlisSymbols => *b"Blis",
+        UScript::Blis => *b"Blis",
         UScript::Brahmi => *b"Brah",
         UScript::Cham => *b"Cham",
         UScript::Cirth => *b"Cirt",
