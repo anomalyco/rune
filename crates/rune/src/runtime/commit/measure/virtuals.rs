@@ -356,7 +356,7 @@ impl Measurement<'_> {
                         let plain_clean = !row.cold.has_memo() && match row.children.as_slice() {
                             [] => true,
                             [only] => only.children.is_empty() && !only.cold.has_memo(),
-                            kids => kids.iter().all(|c| c.key.is_none() && c.children.is_empty() && !c.cold.has_memo()),
+                            kids => kids.iter().all(|c| c.key.as_deref().is_none() && c.children.is_empty() && !c.cold.has_memo()),
                         };
                         if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
                         repair_path.clear();
@@ -528,7 +528,7 @@ fn measure_one_virtual(
         if let Some(h) = uniform_h {
             for r in v.mounted_row_range() { v.set_row_height(r, h); }
         } else if !skip_grid_measure {
-            let items = children(nodes, ci).map(|c| (&nodes[c])).map(|n| (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor));
+            let items = children(nodes, ci).map(|c| &nodes[c]).map(|n| (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor));
             let splice_undo = &mut *ctx.splice_undo;
             measure_grid_children(v, items, |v, ev| if let Some(undo) = splice_undo.as_mut() {
                 match ev { GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r), GridMeasureUndo::NoAnchor(idx, na) => undo.record_no_anchor(path, v, idx, na) }
