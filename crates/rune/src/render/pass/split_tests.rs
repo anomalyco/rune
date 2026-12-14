@@ -414,7 +414,7 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         renderer.draw(&mut encoder, &swapchain_view, core.clear_color());
         readback.copy_from(&mut encoder, &swapchain_tex);
         renderer.submit(queue, encoder);
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "validation error on swapchain-configured target: {err:?}");
         (readback.read(device), last_copy_for(&renderer, target_format))
     };

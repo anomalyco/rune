@@ -84,9 +84,11 @@ mod input;
 pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use input::field_menu::EditAction;
 pub use input::LargeContentItem;
+#[cfg(target_os = "windows")]
+pub(crate) use input::paste::MAX_PENDING_PASTES;
 pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]

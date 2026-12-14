@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU32;
 
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use super::encode::Zeros;
@@ -42,7 +42,9 @@ pub(super) mod fault {
     pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
     pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
     pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
+    #[cfg(feature = "metal-ray-query")]
     pub(crate) const ACCELERATION_STRUCTURE: u32 = 1 << 18;
+    #[cfg(feature = "metal-ray-query")]
     pub(crate) const ACCEL_ENCODER: u32 = 1 << 19;
 }
 
@@ -78,8 +80,9 @@ pub(crate) struct Shared {
     /// Active per-device ray-query / acceleration-structure limits clamped to hardware capabilities.
     pub(super) ray_query_limits: crate::ray_query::RayQueryLimits,
     /// Whether this OS and device support `MTLResidencySet` (macOS 15+ / iOS 18+).
+    #[cfg(feature = "metal-ray-query")]
     supports_residency_set: bool,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metal-ray-query"))]
     force_legacy_residency: AtomicBool,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
@@ -113,6 +116,7 @@ pub(crate) struct Shared {
     /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
     default_external_texture_params: OnceLock<Arc<super::store::Store>>,
     /// Small shared zero buffer used for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
     rt_zero_buffer: OnceLock<Arc<super::resource::BufferRaw>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
@@ -411,6 +415,7 @@ impl Shared {
     }
 
     /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn use_residency_set(&self) -> bool {
         #[cfg(test)]
         if self.force_legacy_residency.load(Ordering::Relaxed) {
@@ -420,12 +425,13 @@ impl Shared {
     }
 
     /// Forces the macOS 13–14 `useResource` fallback path in tests on macOS 15+ hosts.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metal-ray-query"))]
     pub(super) fn set_force_legacy_residency(&self, force: bool) {
         self.force_legacy_residency.store(force, Ordering::Relaxed);
     }
 
     /// Lazy 64-byte shared zero buffer for acceleration-structure size queries and empty TLAS builds.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn rt_zero_buffer(&self) -> Option<&Arc<super::resource::BufferRaw>> {
         if let Some(buf) = self.rt_zero_buffer.get() {
             return Some(buf);
@@ -536,6 +542,7 @@ pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
 }
 
 /// Queries whether `MTLResidencySet` is available on this OS and device (macOS 15+ / iOS 18+).
+#[cfg(feature = "metal-ray-query")]
 pub(super) fn probe_residency_set(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
     objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0)
         && device_class_responds_to(raw, objc2::sel!(newResidencySetWithDescriptor:error:))
@@ -607,4 +614,44 @@ impl MetalDevice {
     pub(crate) fn current_allocated_size(&self) -> Option<u64> {
         self.shared.current_allocated_size()
     }
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidBlas {
+    shared: Weak<Shared>,
+    label: Box<str>,
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) struct InvalidTlas;
+
+#[cfg(not(feature = "metal-ray-query"))]
+super::shader::debug_stub!(InvalidBlas, InvalidTlas);
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::BlasInterface for InvalidBlas {
+    fn prepare_compact_async(&self, callback: wgpu::custom::BlasCompactCallback) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("{}: cannot prepare invalid BLAS for compaction", self.label),
+            );
+        }
+        callback(Err(wgpu::BlasAsyncError));
+    }
+
+    fn ready_for_compaction(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(feature = "metal-ray-query"))]
+impl wgpu::custom::TlasInterface for InvalidTlas {}
+
+#[cfg(not(feature = "metal-ray-query"))]
+pub(super) fn invalid_blas(shared: &Arc<Shared>, label: &str) -> wgpu::custom::DispatchBlas {
+    wgpu::custom::DispatchBlas::custom(InvalidBlas {
+        shared: Arc::downgrade(shared),
+        label: Box::from(label),
+    })
 }

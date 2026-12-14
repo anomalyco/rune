@@ -563,7 +563,7 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let made = make();
-    let refused = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop()));
+    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     match refused {
         None => Some(made),
         Some(error) => {

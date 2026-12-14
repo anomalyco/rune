@@ -273,6 +273,9 @@ pub struct Atlas {
     /// `GpuMask`), so a CPU row upload has nothing to refill or evict (`rows_uploaded`). Set by
     /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
     pub(super) outline_fills: bool,
+    /// CoreGraphics pipeline that rasterized CG-hinted GPU masks in `map`, or `Mixed` if more
+    /// than one pipeline contributed before the atlas cleared.
+    pub(super) cg_hint_pipeline: fill::CgHintPipeline,
     /// Per-page count of GPU-only entries (`Residency::Pending`, `Filled`, or `GpuMask`) in
     /// `map`, maintained in O(1) so `rows_uploaded` and `has_gpu_masks_on_page` skip clean pages.
     pub(super) gpu_only_counts: [u32; MAX_OVERFLOW_PAGES],
@@ -536,6 +539,7 @@ impl Atlas {
             page_clock: 0,
             map: GlyphMap::default(),
             outline_fills: false,
+            cg_hint_pipeline: fill::CgHintPipeline::None,
             gpu_only_counts: [0; MAX_OVERFLOW_PAGES],
             lcd: false,
             lcd_wanted: false,
