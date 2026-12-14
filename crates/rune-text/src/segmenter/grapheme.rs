@@ -142,7 +142,7 @@ fn is_safe_grapheme_break_between(left: char, right: char) -> bool {
 
 /// Finds a guaranteed zero-lookbehind grapheme boundary strictly before `pos` (or `0` when none
 /// precedes `pos`) so local segmentation around `pos` stays bounded on multi-MB non-ASCII text.
-fn local_grapheme_context_start(text: &str, pos: usize) -> usize {
+pub(super) fn local_grapheme_context_start(text: &str, pos: usize) -> usize {
     let mut rev = text[..pos].char_indices().rev();
     let Some((mut right_idx, mut right_ch)) = rev.next() else {
         return 0;
@@ -159,7 +159,7 @@ fn local_grapheme_context_start(text: &str, pos: usize) -> usize {
 
 /// Finds a guaranteed zero-lookbehind grapheme boundary strictly after `pos` (or `text.len()`
 /// when none follows `pos`) so local segmentation around `pos` stays bounded on multi-MB text.
-fn local_grapheme_context_end(text: &str, pos: usize) -> usize {
+pub(super) fn local_grapheme_context_end(text: &str, pos: usize) -> usize {
     let mut iter = text[pos..].char_indices();
     let Some((_, mut left_ch)) = iter.next() else {
         return text.len();

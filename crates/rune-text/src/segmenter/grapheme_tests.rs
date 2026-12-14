@@ -1,5 +1,6 @@
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
+use super::grapheme::{local_grapheme_context_end, local_grapheme_context_start};
 use super::*;
 
 #[test]
