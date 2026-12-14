@@ -1202,7 +1202,8 @@ fi
         // Pre-populate $out before the first build with user-owned files whose names overlap
         // optional managed artifacts (`loader.js`, `math/custom.txt`) plus custom static files.
         mkdirSync(join(ws.out, 'math'), { recursive: true });
-        writeFileSync(join(ws.out, 'loader.js'), '// user-owned loader\n');
+        const customLoader = 'export async function bootRune() { return "custom"; }\n';
+        writeFileSync(join(ws.out, 'loader.js'), customLoader);
         writeFileSync(join(ws.out, 'math', 'custom.txt'), 'user-owned math\n');
         const customHtml = '<!doctype html><title>Custom Unmarked</title>';
         writeFileSync(join(ws.out, 'index.html'), customHtml);
@@ -1211,7 +1212,7 @@ fi
 
         // Build 1 (single-GPU): must NOT delete pre-existing user loader.js or math/custom.txt.
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
-        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), '// user-owned loader\n');
+        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), customLoader);
         assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
         assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
         assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
@@ -1230,7 +1231,7 @@ fi
             }),
             /refusing to overwrite existing custom .*loader\.js/,
         );
-        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), '// user-owned loader\n');
+        assert.equal(readFileSync(join(ws.out, 'loader.js'), 'utf8'), customLoader);
         assert.equal(existsSync(join(ws.out, 'app-webgl.js')), false);
         assert.equal(existsSync(join(ws.out, 'snippets')), false);
 
@@ -1238,7 +1239,10 @@ fi
         // (seeded with a legacy pre-manifest Rune loader.js to confirm seamless upgrade too).
         const dualOut = join(ws.dir, 'dual-out');
         mkdirSync(join(dualOut, 'math'), { recursive: true });
-        writeFileSync(join(dualOut, 'loader.js'), '// legacy Rune loader\nexport async function bootRune(options = {}) {}\n');
+        writeFileSync(
+            join(dualOut, 'loader.js'),
+            '// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.\nexport async function bootRune(options = {}) {}\n',
+        );
         writeFileSync(join(dualOut, 'math', 'custom.txt'), 'user-owned math\n');
         writeFileSync(join(dualOut, 'index.html'), customHtml);
         writeFileSync(join(dualOut, 'favicon.ico'), 'ico-bytes');

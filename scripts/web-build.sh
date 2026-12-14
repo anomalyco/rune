@@ -1337,8 +1337,8 @@ if "loader.js" in new_set and "loader.js" not in prev_entries:
             except (OSError, UnicodeDecodeError):
                 existing_text = ""
             is_rune_loader = (
-                "export async function bootRune(" in existing_text
-                or "Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`" in existing_text
+                "// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`."
+                in existing_text
             )
         if not is_rune_loader:
             sys.exit(
