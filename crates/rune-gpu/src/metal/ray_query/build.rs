@@ -19,6 +19,8 @@ use objc2_metal::{
     MTLAccelerationStructureTriangleGeometryDescriptor, MTLBuffer, MTLCommandEncoder, MTLDevice,
     MTLPrimitiveAccelerationStructureDescriptor, MTLResourceOptions, MTLResourceUsage,
 };
+use rune_core::HashSet;
+#[cfg(feature = "metal-wgsl-compiler")]
 use wgpu::naga::{self, valid::{Capabilities, ValidationFlags, Validator}};
 
 use crate::ray_query::{
@@ -31,6 +33,7 @@ use super::{
     tlas_descriptor, try_attribute_format,
 };
 use super::super::encode::MetalEncoder;
+#[cfg(feature = "metal-wgsl-compiler")]
 use super::super::layout::LayoutRaw;
 use super::super::resource::{BufferRaw, MetalBuffer};
 use super::super::{Obj, Shared, send_sync};
@@ -97,7 +100,7 @@ pub(in super::super) fn mark_built<'a>(
         }
         let mut deps = Vec::new();
         // Trusted internal `Arc` addresses: Fx-hash instead of SipHash.
-        let mut seen = naga::FastHashSet::default();
+        let mut seen = HashSet::default();
         for inst in tlas.get().iter().flatten() {
             let Some(ib) = inst.blas_as_custom::<MetalBlas>() else {
                 shared.report(
@@ -326,7 +329,7 @@ fn prepare_tlas_entry(
     shared: &Shared,
     tlas: &wgpu::Tlas,
     device_id: usize,
-    building_blases: &naga::FastHashSet<usize>,
+    building_blases: &HashSet<usize>,
     scratch_cursor: &mut u64,
 ) -> Result<PreparedTlas, String> {
     let mt = tlas.as_custom::<MetalTlas>().ok_or_else(|| {
@@ -339,7 +342,7 @@ fn prepare_tlas_entry(
     let mut bytes = Vec::new();
     let mut blas_ids = Vec::new();
     let mut dependencies = Vec::new();
-    let mut seen_deps = naga::FastHashSet::default();
+    let mut seen_deps = HashSet::default();
     let mut count: u32 = 0;
 
     for inst in tlas.get().iter().flatten() {
@@ -422,7 +425,7 @@ pub(in super::super) fn encode_build<'a>(
         let mut scratch_cursor = 0u64;
         let mut blas_plans = Vec::with_capacity(blas_list.len());
         let mut building_blases =
-            naga::FastHashSet::with_capacity_and_hasher(blas_list.len(), Default::default());
+            HashSet::with_capacity_and_hasher(blas_list.len(), Default::default());
         for entry in &blas_list {
             match prepare_blas_entry(entry, device_id, &mut scratch_cursor) {
                 Ok(plan) => {
@@ -569,6 +572,7 @@ pub(in super::super) fn encode_build<'a>(
 }
 
 /// Validates ray-query Naga capabilities and `acceleration_structure` layout parity for `ep_index`.
+#[cfg(feature = "metal-wgsl-compiler")]
 pub(in super::super) fn validate_stage_ray_query(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,

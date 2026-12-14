@@ -281,12 +281,12 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
 #[test]
 fn translate_reports_a_missing_entry_point_instead_of_panicking() {
     let ir = super::shader::Ir::parse("missing", "@compute @workgroup_size(1) fn main() {}", wgpu::ShaderRuntimeChecks::checked());
-    let resources = msl::EntryPointResources::default();
-    let missing = super::shader::Point { kind: naga::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
+    let resources = super::shader::EntryPointResources::default();
+    let missing = super::shader::Point { kind: super::shader::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
     let Err(err) = super::shader::translate(&ir, &missing, &resources, false, (3, 0)) else { panic!("a missing entry point translated") };
     assert!(err.contains("nope"), "{err}");
     // The module's only entry point is a compute one, so a vertex stage without a name has none.
-    let wrong_stage = super::shader::Point { kind: naga::ShaderStage::Vertex, entry: None, constants: &[] };
+    let wrong_stage = super::shader::Point { kind: super::shader::ShaderStage::Vertex, entry: None, constants: &[] };
     let Err(err) = super::shader::translate(&ir, &wrong_stage, &resources, false, (3, 0)) else { panic!("a vertex stage found an entry point") };
     assert!(err.contains("Vertex"), "{err}");
 }
