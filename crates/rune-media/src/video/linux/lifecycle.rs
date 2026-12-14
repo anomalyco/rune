@@ -193,3 +193,28 @@ pub(super) fn pull_preroll_with_downgrade<C, S, T>(
     }
     PrerollPullOutcome::AwaitingRenegotiation
 }
+
+/// Which `appsink` pull entry point supplies the replacement system-memory frame after a dmabuf
+/// downgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplacementPullQueue {
+    /// Paused / initial preroll: pull from `appsink_try_pull_preroll`.
+    Preroll,
+    /// Active playback (`GST_STATE_PLAYING`): pull from `appsink_try_pull_sample` so a replacement
+    /// CPU frame arriving on the regular sample queue never stalls behind preroll.
+    Sample,
+}
+
+/// Selects the `appsink` pull queue for the current playback state.
+#[inline]
+pub(super) const fn replacement_pull_queue(applied_playing: bool) -> ReplacementPullQueue {
+    if applied_playing { ReplacementPullQueue::Sample } else { ReplacementPullQueue::Preroll }
+}
+
+/// Whether a live-pull dmabuf downgrade must persist `awaiting_cpu_replacement = true` so
+/// `AsyncDone` cannot prematurely clear `seeking` (for both paused and playing seeks) before the
+/// replacement system-memory frame lands.
+#[inline]
+pub(super) const fn should_await_replacement_on_live_downgrade(seeking: bool) -> bool {
+    seeking
+}

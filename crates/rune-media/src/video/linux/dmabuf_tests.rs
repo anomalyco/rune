@@ -13,8 +13,9 @@ use super::gpu::{
     sort_decoder_factory_indices,
 };
 use super::lifecycle::{
-    DmabufLifecycle, PrerollPullOutcome, ReadCompletionKind, classify_read_result,
-    pull_preroll_with_downgrade,
+    DmabufLifecycle, PrerollPullOutcome, ReadCompletionKind, ReplacementPullQueue,
+    classify_read_result, pull_preroll_with_downgrade, replacement_pull_queue,
+    should_await_replacement_on_live_downgrade,
 };
 use super::state::{DecodedFrame, LinuxMediaHost, ResolvedSource, run_linux_turn};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
@@ -822,4 +823,81 @@ fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fall
     assert!(!prefers_custom_decoder_order(Some(&sw)));
     assert_eq!(apply_decoder_sort(&["vah264dec", "nvh264dec", "avdec_h264"], None), None);
     assert_eq!(apply_decoder_sort(&["vah264dec", "nvh264dec", "avdec_h264"], Some(&sw)), None);
+}
+
+#[test]
+fn active_playback_and_playing_seek_downgrade_use_sample_queue_and_gate_async_done() {
+    use std::collections::VecDeque;
+
+    assert_eq!(replacement_pull_queue(false), ReplacementPullQueue::Preroll);
+    assert_eq!(replacement_pull_queue(true), ReplacementPullQueue::Sample);
+    assert!(should_await_replacement_on_live_downgrade(true));
+    assert!(!should_await_replacement_on_live_downgrade(false));
+
+    struct DualQueueSink {
+        applied_playing: bool,
+        preroll_queue: VecDeque<Option<&'static str>>,
+        sample_queue: VecDeque<Option<&'static str>>,
+        sample_pulls: usize,
+        preroll_pulls: usize,
+    }
+
+    // Playing seek downgraded during live pull -> sets awaiting_cpu_replacement = true.
+    // An intervening AsyncDone finds sample_queue temporarily empty (None) and MUST stay
+    // AwaitingRenegotiation (never clearing seeking prematurely), then a subsequent iteration
+    // pulls the replacement CPU frame from the regular sample queue (NOT preroll_queue) and
+    // clears awaiting_cpu_replacement cleanly.
+    let mut sink = DualQueueSink {
+        applied_playing: true,
+        preroll_queue: VecDeque::from([Some("stale-preroll-must-not-be-used")]),
+        sample_queue: VecDeque::from([None, Some("playing-cpu-replacement")]),
+        sample_pulls: 0,
+        preroll_pulls: 0,
+    };
+    let mut awaiting = should_await_replacement_on_live_downgrade(true);
+    assert!(awaiting);
+
+    let async_done_turn = pull_preroll_with_downgrade(
+        &mut sink,
+        &mut awaiting,
+        |s, _| match replacement_pull_queue(s.applied_playing) {
+            ReplacementPullQueue::Sample => {
+                s.sample_pulls += 1;
+                s.sample_queue.pop_front().flatten()
+            }
+            ReplacementPullQueue::Preroll => {
+                s.preroll_pulls += 1;
+                s.preroll_queue.pop_front().flatten()
+            }
+        },
+        |_s, sample| Ok(Some(sample)),
+        |_s| Ok(()),
+        |_s, _| None,
+    );
+    assert_eq!(async_done_turn, PrerollPullOutcome::AwaitingRenegotiation);
+    assert!(awaiting, "AsyncDone must not clear seeking before replacement CPU frame lands");
+    assert_eq!(sink.preroll_pulls, 0, "playing replacement must pull sample queue, not preroll");
+    assert_eq!(sink.sample_pulls, 1);
+
+    let next_turn = pull_preroll_with_downgrade(
+        &mut sink,
+        &mut awaiting,
+        |s, _| match replacement_pull_queue(s.applied_playing) {
+            ReplacementPullQueue::Sample => {
+                s.sample_pulls += 1;
+                s.sample_queue.pop_front().flatten()
+            }
+            ReplacementPullQueue::Preroll => {
+                s.preroll_pulls += 1;
+                s.preroll_queue.pop_front().flatten()
+            }
+        },
+        |_s, sample| Ok(Some(sample)),
+        |_s| Ok(()),
+        |_s, _| None,
+    );
+    assert_eq!(next_turn, PrerollPullOutcome::Ready("playing-cpu-replacement"));
+    assert!(!awaiting, "replacement CPU frame from sample queue clears awaiting_cpu_replacement");
+    assert_eq!(sink.preroll_pulls, 0);
+    assert_eq!(sink.sample_pulls, 2);
 }

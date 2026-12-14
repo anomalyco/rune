@@ -5,7 +5,10 @@ use super::super::super::{Kind, Meta, Shared};
 use super::super::abi::{GstApi, GstState, GstStateChange};
 use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
-use super::super::lifecycle::{PrerollPullOutcome, pull_preroll_with_downgrade};
+use super::super::lifecycle::{
+    PrerollPullOutcome, ReplacementPullQueue, pull_preroll_with_downgrade, replacement_pull_queue,
+    should_await_replacement_on_live_downgrade,
+};
 use super::super::state::{
     FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
     check_first_frame_hold, decide_worker_drive, is_start_seek, normalize_duration_ns,
@@ -248,19 +251,18 @@ impl WorkerRun {
                     &mut awaiting,
                     |c, downgraded| {
                         let t = if downgraded { POLL_NS } else { 0 };
-                        c.1.appsink.as_ref().and_then(|s| s.appsink_try_pull_preroll(t))
+                        c.1.appsink.as_ref().and_then(|s| match replacement_pull_queue(c.0.applied_playing) {
+                            ReplacementPullQueue::Sample => s.appsink_try_pull_sample(t),
+                            ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(t),
+                        })
                     },
-                    |c, sample| {
-                        match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle)? {
-                            SampleUnpack::Frame { frame, caps, pts } => Ok(Some((frame, caps, pts))),
-                            SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
-                        }
+                    |c, sample| match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle)? {
+                        SampleUnpack::Frame { frame, caps, pts } => Ok(Some((frame, caps, pts))),
+                        SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
                     },
                     |c| c.0.downgrade_and_reseek(c.1, c.2),
                     |c, downgraded| {
-                        if !downgraded {
-                            return None;
-                        }
+                        if !downgraded { return None; }
                         while let Some(ev) = c.1.bus.pop() {
                             match ev {
                                 BusEvent::Error(err) => return Some(Err(err)),
@@ -440,17 +442,13 @@ pub(super) fn run_worker(
                 run.sync_audio_props(p, want_muted, want_volume);
                 if run.awaiting_cpu_replacement {
                     run.try_finish_preroll(p, &ch, &weak);
-                    if run.fatal {
-                        return;
-                    }
+                    if run.fatal { return; }
                 }
                 if (!run.ready || run.prerolling_unpark || run.awaiting_cpu_replacement)
                     && let Some(ev) = p.bus.timed_pop(POLL_NS)
                 {
                     run.handle_bus_event(ev, p, &ch, &weak);
-                    if run.fatal {
-                        return;
-                    }
+                    if run.fatal { return; }
                 }
             }
             continue;
@@ -704,12 +702,9 @@ pub(super) fn run_worker(
             && (run.applied_playing || run.seeking)
             && p.appsink.is_some()
         {
-            let sample = p.appsink.as_ref().and_then(|sink| {
-                if run.applied_playing {
-                    sink.appsink_try_pull_sample(POLL_NS)
-                } else {
-                    sink.appsink_try_pull_preroll(POLL_NS)
-                }
+            let sample = p.appsink.as_ref().and_then(|s| match replacement_pull_queue(run.applied_playing) {
+                ReplacementPullQueue::Sample => s.appsink_try_pull_sample(POLL_NS),
+                ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(POLL_NS),
             });
             if let Some(sample) = sample {
                 match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle) {
@@ -755,16 +750,14 @@ pub(super) fn run_worker(
                         }
                     }
                     Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
-                        let pos_ns = p
-                            .playbin
-                            .query_position_ns()
+                        let pos_ns = p.playbin.query_position_ns()
                             .unwrap_or_else(|| secs_to_gst_ns(run.parked_position));
                         if let Err(err) = run.downgrade_and_reseek(p, pos_ns) {
                             lock(&ch.state).error = Some(err);
                             wake_owner(&weak, kind);
                             return;
                         }
-                        if !run.applied_playing && run.seeking {
+                        if should_await_replacement_on_live_downgrade(run.seeking) {
                             run.awaiting_cpu_replacement = true;
                         }
                     }
