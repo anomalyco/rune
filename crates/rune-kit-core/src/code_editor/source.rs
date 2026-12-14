@@ -187,17 +187,7 @@ impl<'a> CodeView<'a> {
         );
         let min_inner = self.surface.min_inner(line_px, pad_y);
 
-        let mut code = match spans {
-            rune::SharedSpans::Empty => text(self.source),
-            rune::SharedSpans::ColorShared(rc, ..) => text(self.source).color_spans_shared(rc),
-            rune::SharedSpans::Shared(rc) | rune::SharedSpans::SharedCertified(rc, ..) => {
-                El::rich_shared(self.source, rc)
-            }
-            rune::SharedSpans::OwnedCertified(b, ..) => {
-                El::rich_certified(self.source, rune::text::CertifiedSpans::from_spans(b.into_vec()))
-            }
-            other => rich(self.source, other.into_vec()),
-        };
+        let mut code = spans.apply_to_el(text(self.source));
         code = code.key("code").dir(Direction::Ltr).font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {

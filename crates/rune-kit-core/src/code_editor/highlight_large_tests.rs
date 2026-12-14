@@ -12,14 +12,14 @@ use crate::Kit;
 use crate::syntax::{SYNTAX_GAUGE, Syntax, SyntaxSession, SyntaxTheme};
 
 fn make_large_tex(lines: usize) -> String {
-    let mut s = String::with_capacity(lines * 54);
+    let mut s = String::with_capacity(lines * 64);
     for i in 0..lines {
         match i % 5 {
-            0 => s.push_str(&format!("\\section{{Chapter {i}}} % heading note {i}\n")),
-            1 => s.push_str(&format!("\\textbf{{Bold {i}}} and $x_{{{i}}} = \\alpha + {i}$\n")),
-            2 => s.push_str(&format!("\\begin{{equation}} y = {i} \\cdot \\beta \\end{{equation}}\n")),
-            3 => s.push_str(&format!("% comment line number {i} with \\command\n")),
-            _ => s.push_str(&format!("\\emph{{Item {i}}} reference \\ref{{eq:{i}}}.\n")),
+            0 => s.push_str(&format!("\\section{{Chapter {i}: Incremental Analysis}} % heading note {i}\n")),
+            1 => s.push_str(&format!("\\textbf{{Bold paragraph {i}}} with $x_{{{i}}} = \\alpha + {i}$\n")),
+            2 => s.push_str(&format!("\\begin{{equation}} y_{{{i}}} = {i} \\cdot \\beta \\end{{equation}}\n")),
+            3 => s.push_str(&format!("% explanatory comment line number {i} referencing \\command\n")),
+            _ => s.push_str(&format!("\\emph{{Itemized entry {i}}} with cross reference \\ref{{eq:{i}}}.\n")),
         }
     }
     s
@@ -80,7 +80,7 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
     std::thread::spawn(|| {
         rest_editor_syntax_cache();
         let src = make_large_tex(8_500);
-        assert!(src.len() > 380 * 1024, "8.5k line .tex fixture must exceed 128 KiB cutoff");
+        assert!(src.len() > 410_000, "8.5k line .tex fixture must comfortably exceed 410 KB");
         let theme = SyntaxTheme::neutral(true);
         let mut edit = TextEdit::new(&src);
 
@@ -140,7 +140,7 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
             CodeEditor::new(&s.code)
                 .language("tex")
                 .width(Some(420.0))
-                .height(Some(240.0))
+                .height(240.0)
                 .on_edit(|s: &mut S| &mut s.code)
                 .build(&k)
         }
@@ -155,6 +155,33 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         let (final_spans, still_pending) = resolve_editor_spans(&rt.state.code, "tex", &theme, 0);
         assert!(still_pending.is_none(), "runtime continuation ticks must finish full document");
         assert!(last_line.clone().any(|b| final_spans.color_at(b).is_some()));
+
+        // Rapid back-to-back edits while a large file has pending lines must preserve trailing suffix colors.
+        let mut rapid = TextEdit::new(&src);
+        let _ = resolve_until_settled(&rapid, "tex", &theme, 0);
+        rapid.set_caret(0);
+        rapid.insert("\\begin{verbatim}\n");
+        let (mid1, pend1) = resolve_editor_spans(&rapid, "tex", &theme, 0);
+        assert!(pend1.is_some(), "unclosed verbatim at top of 8.5k lines stays pending after first step");
+        assert!(
+            rapid.line_range(8_496).any(|b| mid1.color_at(b).is_some()),
+            "trailing suffix must retain shifted colors while pending"
+        );
+        rapid.set_caret(rapid.line_range(1).start);
+        rapid.insert("x");
+        let (mid2, pend2) = resolve_editor_spans(&rapid, "tex", &theme, 0);
+        assert!(pend2.is_some(), "editing inside open verbatim remains pending");
+        assert!(
+            rapid.line_range(8_496).any(|b| mid2.color_at(b).is_some()),
+            "back-to-back edit while pending must preserve trailing suffix colors"
+        );
+        rapid.set_caret(0);
+        rapid.insert("% ");
+        let (mid3, _) = resolve_editor_spans(&rapid, "tex", &theme, 0);
+        assert!(
+            rapid.line_range(8_496).any(|b| mid3.color_at(b).is_some()),
+            "early convergence after commenting out verbatim must preserve trailing suffix colors"
+        );
 
         rest_editor_syntax_cache();
     })
@@ -171,16 +198,26 @@ fn caret_move_reuses_color_shared_and_fallbacks_preserve_colors() {
 
         let (s0, p0) = resolve_editor_spans(&edit, "latex", &theme, 0);
         assert!(p0.is_none());
-        let rc0 = Rc::clone(s0.as_color_shared().expect("ColorShared"));
+        assert!(s0.is_color_shared());
 
-        // Caret moves across lines return the exact same Rc<[ColorSpan]> (O(1) non-edit hit).
+        // Caret moves across lines return the exact same Rc<[ColorSpan]> zero-copy.
         edit.set_caret(edit.line_range(2).start + 3);
         let (s1, p1) = resolve_editor_spans(&edit, "tex", &theme, 2);
         assert!(p1.is_none());
         assert!(
-            Rc::ptr_eq(s1.as_color_shared().expect("ColorShared"), &rc0),
-            "caret move and canonical alias (latex/tex) must hit in O(1)"
+            s1.ptr_eq(&s0),
+            "caret move and canonical alias (latex/tex) must share ColorShared zero-copy"
         );
+
+        // Direct out-of-band same-length mutation to `pub TextEdit.text` must invalidate stale spans.
+        let mut mutated = edit.clone();
+        let orig_len = mutated.text.len();
+        mutated.text = "% ".to_owned() + &"a".repeat(orig_len - 2);
+        assert_eq!(mutated.text.len(), orig_len);
+        assert_eq!(mutated.content_revision(), edit.content_revision());
+        let (s_mut, p_mut) = resolve_editor_spans(&mutated, "tex", &theme, 0);
+        assert!(p_mut.is_none());
+        assert!(!s_mut.ptr_eq(&s0), "direct same-length TextEdit.text overwrite must not reuse stale spans");
 
         // Verify CodeEditor paints syntax colors across plain direct-display, concealed folds,
         // active IME preedit, and merged extra_spans.
@@ -203,7 +240,7 @@ fn caret_move_reuses_color_shared_and_fallbacks_preserve_colors() {
                 .language("tex")
                 .syntax_theme(SyntaxTheme::neutral(true))
                 .width(Some(360.0))
-                .height(Some(180.0))
+                .height(180.0)
                 .on_edit(|s: &mut S| &mut s.code);
             if !s.extra.is_empty() {
                 ed = ed.spans(s.extra.clone());

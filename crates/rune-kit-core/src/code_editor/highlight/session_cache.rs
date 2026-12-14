@@ -1,22 +1,22 @@
 //! Incremental [`SyntaxSessionPool`]-backed syntax highlighting cache for [`CodeEditor`](super::super::CodeEditor).
 //!
 //! Eliminates the 128 KiB / 32,768-token ceiling for built-in `.language(...)` editors:
-//! - O(1) non-edit hits reuse cached [`SharedSpans`] without hashing `edit.text`.
+//! - Settled cache hits reuse certified `SharedSpans` zero-copy after verifying the document's
+//!   certified or live content hash (detecting direct `TextEdit.text` mutations immediately).
 //! - A 1-slot `prev` ring restores bulk undo/redo flips (`Ctrl+A -> Delete -> Ctrl+Z`) in O(1)
 //!   while keeping the warm [`SyntaxSession`] synced for follow-up edits.
 //! - Single-range edits matching `edit.last_edit()` apply `session.apply_byte_edit(...)`, step
-//!   affected lines, and splice only the changed byte range in the retained spans.
+//!   affected lines, and splice only the changed byte range while preserving valid suffix spans.
 //! - Initial loads and unhinted replaces run within a bounded [`StepBudget`] around the active
 //!   line and request zero-visual continuation frames until settled.
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::rc::Rc;
 
 use rune::{ColorSpan, SharedSpans, Span, TextEdit};
 use rune_highlights::{Lang, SessionConfig, SessionPhase, StepBudget};
 
-use super::splice::{collect_range_spans, splice_session_lines};
+use super::splice::{collect_range_spans, line_byte_offset_in_str, line_start_in_str, splice_session_lines};
 use crate::syntax::{SYNTAX_GAUGE, SyntaxSession, SyntaxSessionPool, SyntaxTheme, hash_of};
 
 const INITIAL_STEP_BUDGET: StepBudget = StepBudget::new(4_096, 256 * 1024);
@@ -50,22 +50,10 @@ struct CachedDocSnapshot {
 
 impl CachedDocSnapshot {
     fn span_bytes(&self) -> usize {
-        match &self.spans {
-            SharedSpans::Empty => 0,
-            SharedSpans::ColorShared(rc, ..) => rc.len().saturating_mul(size_of::<ColorSpan>()),
-            SharedSpans::Shared(rc) | SharedSpans::SharedCertified(rc, ..) => rc.len().saturating_mul(size_of::<Span>()),
-            SharedSpans::Owned(b) | SharedSpans::OwnedCertified(b, ..) => b.len().saturating_mul(size_of::<Span>()),
-        }
-    }
-
-    fn shares_backing(&self, other: &Self) -> bool {
-        match (&self.spans, &other.spans) {
-            (SharedSpans::ColorShared(a, ..), SharedSpans::ColorShared(b, ..)) => Rc::ptr_eq(a, b),
-            (
-                SharedSpans::Shared(a) | SharedSpans::SharedCertified(a, ..),
-                SharedSpans::Shared(b) | SharedSpans::SharedCertified(b, ..),
-            ) => Rc::ptr_eq(a, b),
-            _ => false,
+        if self.spans.is_color_shared() {
+            self.spans.len().saturating_mul(size_of::<ColorSpan>())
+        } else {
+            self.spans.len().saturating_mul(size_of::<Span>())
         }
     }
 }
@@ -74,6 +62,8 @@ struct EditorSyntaxMeta {
     session_rev: u64,
     session_hash: u64,
     session_len: usize,
+    pending_line: usize,
+    pending_byte: usize,
     step_seq: u64,
     current: Option<CachedDocSnapshot>,
     prev: Option<CachedDocSnapshot>,
@@ -81,13 +71,22 @@ struct EditorSyntaxMeta {
 
 impl EditorSyntaxMeta {
     fn new(session_rev: u64, session_hash: u64, session_len: usize) -> Self {
-        Self { session_rev, session_hash, session_len, step_seq: 0, current: None, prev: None }
+        Self {
+            session_rev,
+            session_hash,
+            session_len,
+            pending_line: 0,
+            pending_byte: 0,
+            step_seq: 0,
+            current: None,
+            prev: None,
+        }
     }
 
     fn retained_bytes(&self) -> usize {
         let cur = self.current.as_ref().map_or(0, CachedDocSnapshot::span_bytes);
         let prev = match (&self.current, &self.prev) {
-            (Some(c), Some(p)) if c.shares_backing(p) => 0,
+            (Some(c), Some(p)) if c.spans.ptr_eq(&p.spans) => 0,
             (_, Some(p)) => p.span_bytes(),
             (_, None) => 0,
         };
@@ -110,13 +109,21 @@ impl EditorSyntaxMeta {
         })
     }
 
-    fn commit(&mut self, ctx: ResolveCtx<'_>, spans: SharedSpans, pending: bool, rotate: bool) -> (SharedSpans, Option<(u64, u64)>) {
+    fn commit(
+        &mut self,
+        ctx: ResolveCtx<'_>,
+        spans: SharedSpans,
+        pending: bool,
+        pending_pos: (usize, usize),
+        rotate: bool,
+    ) -> (SharedSpans, Option<(u64, u64)>) {
         if rotate {
             self.rotate_current_to_prev();
         }
         self.session_rev = ctx.rev;
         self.session_hash = ctx.text_hash;
         self.session_len = ctx.text_len;
+        (self.pending_line, self.pending_byte) = pending_pos;
         self.current = Some(CachedDocSnapshot {
             content_rev: ctx.rev,
             text_len: ctx.text_len,
@@ -209,6 +216,7 @@ impl EditorSyntaxCache {
     }
 
     fn finish_op(&mut self) {
+        self.pool.enforce_budget();
         self.meta.retain(|(k, _)| self.pool.contains(k));
         if self.meta.is_empty() && self.meta.capacity() > 0 {
             self.meta.shrink_to_fit();
@@ -273,26 +281,34 @@ impl EditorSyntaxCache {
             return (SharedSpans::EMPTY, None);
         }
 
-        // 2. O(1) non-edit hit on settled snapshot (caret move, blink, scroll): zero text hashing.
+        // Verify against a certified snapshot hash when available, or hash live bytes so direct
+        // same-length mutations to `pub TextEdit.text` never return stale highlights.
+        let text_hash = edit.certified_text_hash().unwrap_or_else(|| TextEdit::hash_bytes(edit.text.as_bytes()));
+        let ctx = ResolveCtx { rev, text_len, text_hash, theme, theme_hash, active_line };
+
+        // 2. Settled hit (caret move, blink, scroll) or pending continuation tick on unchanged text.
         if let Some(mi) = self.meta_index(key)
             && let Some(cur) = self.meta[mi].1.current.as_ref()
             && cur.content_rev == rev
             && cur.text_len == text_len
+            && cur.text_hash == text_hash
             && cur.theme_hash == theme_hash
-            && edit.cached_text_hash().is_none_or(|h| h == cur.text_hash)
         {
             if cur.settled {
-                return (cur.spans.clone(), None);
+                let spans = cur.spans.clone();
+                let _ = self.pool.get_mut(&key);
+                self.finish_op();
+                return (spans, None);
             }
-            if self.meta[mi].1.session_rev == rev && self.meta[mi].1.session_len == text_len {
-                let out = self.step_continuation(key, mi, rev, theme, active_line);
+            if self.meta[mi].1.session_rev == rev
+                && self.meta[mi].1.session_hash == text_hash
+                && self.meta[mi].1.session_len == text_len
+            {
+                let out = self.step_continuation(key, mi, rev, &edit.text, theme, active_line);
                 self.finish_op();
                 return out;
             }
         }
-
-        let text_hash = edit.cached_text_hash().unwrap_or_else(|| TextEdit::hash_bytes(edit.text.as_bytes()));
-        let ctx = ResolveCtx { rev, text_len, text_hash, theme, theme_hash, active_line };
 
         // 3. O(1) Undo/Redo bulk flip against the 1-slot `prev` snapshot ring.
         if let Some(mi) = self.meta_index(key)
@@ -331,7 +347,7 @@ impl EditorSyntaxCache {
             return out;
         }
 
-        // 5. O(changed lines) incremental edit via `edit.last_edit()`.
+        // 5. Incremental edit via `edit.last_edit()`.
         if let Some(last) = edit.last_edit()
             && last.new_rev == rev
             && last.new_hash == text_hash
@@ -350,7 +366,7 @@ impl EditorSyntaxCache {
             && self.pool.peek(&key).is_some_and(|s| !s.is_evicted() && !s.is_faulted())
         {
             let start = last.at as usize;
-            if let Some(out) = self.apply_incremental(key, mi, start..old_end, &edit.text[start..new_end], ctx) {
+            if let Some(out) = self.apply_incremental(key, mi, &edit.text, start..old_end, &edit.text[start..new_end], ctx) {
                 self.finish_op();
                 return out;
             }
@@ -367,29 +383,44 @@ impl EditorSyntaxCache {
         key: EditorSyntaxKey,
         mi: usize,
         rev: u64,
+        src: &str,
         theme: &SyntaxTheme,
         active_line: usize,
     ) -> (SharedSpans, Option<(u64, u64)>) {
+        let (hint_line, hint_byte) = (self.meta[mi].1.pending_line, self.meta[mi].1.pending_byte);
         let Some(session) = self.pool.get_mut(&key) else { return (SharedSpans::EMPTY, None) };
         if session.is_faulted() || session.is_evicted() {
             self.meta[mi].1.current = None;
             return (SharedSpans::EMPTY, None);
         }
-        let before = pending_cursor(session);
-        let step_res = session.step(viewport_window(active_line, session.line_count()), INITIAL_STEP_BUDGET);
+        let lc_before = session.line_count();
+        let step_res = session.step(viewport_window(active_line, lc_before), INITIAL_STEP_BUDGET);
         if session.is_faulted() {
             self.meta[mi].1.current = None;
             return (SharedSpans::EMPTY, None);
         }
-        let after = before.saturating_add(step_res.lines_processed).min(session.line_count());
+        let lc = session.line_count();
+        let doc_len = session.byte_len();
         let pending = session.is_pending();
+        let next_pending = pending_cursor(session);
         let old = self.meta[mi].1.current.as_ref().map_or(SharedSpans::EMPTY, |c| c.spans.clone());
-        let spans = if after > before {
-            splice_session_lines(session, &old, before..after, 0, session.byte_len(), theme)
+        let (spans, next_byte) = if let Some(settled) = step_res.settled_lines {
+            let dirty_start = settled.start.min(lc);
+            let dirty_end = settled.start.saturating_add(step_res.lines_processed).min(settled.end).min(lc);
+            let start_byte = if hint_line == dirty_start {
+                hint_byte
+            } else {
+                line_byte_offset_in_str(src, dirty_start)
+            };
+            let (s, end_b) = splice_session_lines(session, &old, dirty_start..dirty_end, start_byte, 0, doc_len, theme);
+            let nb = if dirty_end == next_pending { end_b } else { line_byte_offset_in_str(src, next_pending) };
+            (s, nb)
         } else {
-            old
+            (old, hint_byte)
         };
         let m = &mut self.meta[mi].1;
+        m.pending_line = next_pending;
+        m.pending_byte = next_byte;
         if let Some(cur) = m.current.as_mut() {
             cur.spans = spans.clone();
             cur.settled = !pending;
@@ -400,26 +431,31 @@ impl EditorSyntaxCache {
     fn retheme_warm(&mut self, key: EditorSyntaxKey, mi: usize, ctx: ResolveCtx<'_>) -> (SharedSpans, Option<(u64, u64)>) {
         let Some(session) = self.pool.get_mut(&key) else { return (SharedSpans::EMPTY, None) };
         if session.is_pending() {
-            let _ = session.step(viewport_window(ctx.active_line, session.line_count()), INITIAL_STEP_BUDGET);
+            let lc = session.line_count();
+            let _ = session.step(viewport_window(ctx.active_line, lc), INITIAL_STEP_BUDGET);
         }
         if session.is_faulted() {
             self.meta[mi].1.current = None;
             return (SharedSpans::EMPTY, None);
         }
         let pending = session.is_pending();
-        let spans = collect_range_spans(session, 0..pending_cursor(session), ctx.theme);
-        self.meta[mi].1.commit(ctx, spans, pending, false)
+        let next_pending = pending_cursor(session);
+        let (spans, end_b) = collect_range_spans(session, 0..next_pending, 0, ctx.theme);
+        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, end_b), false)
     }
 
     fn apply_incremental(
         &mut self,
         key: EditorSyntaxKey,
         mi: usize,
+        src: &str,
         byte_range: Range<usize>,
         inserted: &str,
         ctx: ResolveCtx<'_>,
     ) -> Option<(SharedSpans, Option<(u64, u64)>)> {
+        let edit_byte_start = byte_range.start;
         let old_len = self.meta[mi].1.session_len;
+        let (hint_line, hint_byte) = (self.meta[mi].1.pending_line, self.meta[mi].1.pending_byte);
         let prev_settled = self.meta[mi].1.current.as_ref().is_some_and(|c| c.settled);
         let old_spans = self.meta[mi].1.current.as_ref().map_or(SharedSpans::EMPTY, |c| c.spans.clone());
         let session = self.pool.get_mut(&key)?;
@@ -451,15 +487,35 @@ impl EditorSyntaxCache {
         }
         let pending = session.is_pending();
         let new_lc = session.line_count();
-        let spans = if prev_settled && !whole_doc {
+        let next_pending = pending_cursor(session);
+        let (spans, next_byte) = if !whole_doc {
             let dirty_start = edit_start.min(before);
-            let dirty_end = before.saturating_add(step_res.lines_processed).max(edit_new_end).min(new_lc);
+            let dirty_end = if prev_settled {
+                let tok_end = step_res
+                    .settled_lines
+                    .as_ref()
+                    .map_or(before, |r| r.start.saturating_add(step_res.lines_processed).min(r.end));
+                tok_end.max(edit_new_end).min(new_lc)
+            } else {
+                // Preserve both prefix and valid trailing suffix spans even when editing while pending.
+                let settled_end = step_res.settled_lines.as_ref().map_or(before, |r| r.end);
+                settled_end.max(edit_new_end).min(new_lc)
+            };
+            let start_byte = if dirty_start == edit_start {
+                line_start_in_str(src, edit_byte_start)
+            } else if dirty_start == hint_line {
+                hint_byte
+            } else {
+                line_byte_offset_in_str(src, dirty_start)
+            };
             let delta = ctx.text_len as isize - old_len as isize;
-            splice_session_lines(session, &old_spans, dirty_start..dirty_end, delta, old_len, ctx.theme)
+            let (s, end_b) = splice_session_lines(session, &old_spans, dirty_start..dirty_end, start_byte, delta, old_len, ctx.theme);
+            let nb = if dirty_end == next_pending { end_b } else { line_byte_offset_in_str(src, next_pending) };
+            (s, nb)
         } else {
-            collect_range_spans(session, 0..pending_cursor(session), ctx.theme)
+            collect_range_spans(session, 0..next_pending, 0, ctx.theme)
         };
-        Some(self.meta[mi].1.commit(ctx, spans, pending, true))
+        Some(self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), true))
     }
 
     fn reset_and_step(
@@ -470,7 +526,8 @@ impl EditorSyntaxCache {
         ctx: ResolveCtx<'_>,
     ) -> (SharedSpans, Option<(u64, u64)>) {
         let session = self.pool.open_with_config(key, Some(lang.name()), src, SessionConfig::default());
-        let _ = session.step(viewport_window(ctx.active_line, session.line_count()), INITIAL_STEP_BUDGET);
+        let lc = session.line_count();
+        let _ = session.step(viewport_window(ctx.active_line, lc), INITIAL_STEP_BUDGET);
         if session.is_faulted() {
             if let Some(mi) = self.meta_index(key) {
                 self.meta[mi].1.current = None;
@@ -478,7 +535,8 @@ impl EditorSyntaxCache {
             return (SharedSpans::EMPTY, None);
         }
         let pending = session.is_pending();
-        let spans = collect_range_spans(session, 0..pending_cursor(session), ctx.theme);
+        let next_pending = pending_cursor(session);
+        let (spans, end_b) = collect_range_spans(session, 0..next_pending, 0, ctx.theme);
         let mi = match self.meta_index(key) {
             Some(i) => i,
             None => {
@@ -486,7 +544,7 @@ impl EditorSyntaxCache {
                 self.meta.len() - 1
             }
         };
-        self.meta[mi].1.commit(ctx, spans, pending, true)
+        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, end_b), true)
     }
 }
 

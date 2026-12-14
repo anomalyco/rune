@@ -605,11 +605,8 @@ impl El {
 fn spans_compatible(spans: &SharedSpans) -> bool {
     match spans {
         SharedSpans::Empty | SharedSpans::ColorShared(_, _) => true,
-        SharedSpans::SharedCertified(_, _) | SharedSpans::OwnedCertified(_, _) => {
-            let proof = spans.proof();
-            proof.is_sorted_disjoint()
-                && (proof.is_paint_only()
-                    || !spans.as_slice().iter().any(|s| s.underline == Some(Color::TRANSPARENT)))
+        SharedSpans::SharedCertified(_, p) | SharedSpans::OwnedCertified(_, p) => {
+            p.is_direct_compatible()
         }
         SharedSpans::Shared(rc) => {
             crate::el::text_spec::spans_already_flat(rc)

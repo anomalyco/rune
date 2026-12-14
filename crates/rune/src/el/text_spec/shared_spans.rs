@@ -17,9 +17,9 @@ use crate::text::{CertifiedSpans, ColorSpan, Span, SpanProof};
 /// Internally-sealed [`SpanProof`] wrapper preventing construction of forged certified
 /// [`SharedSpans`] variants from arbitrary [`SpanProof`] values.
 #[doc(hidden)]
-#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SealedSpanProof(SpanProof);
+// 2 bytes (SpanProof + no_transparent_underline) packed into SharedSpans' tag padding.
+pub struct SealedSpanProof(SpanProof, bool);
 
 /// Compact span storage for `TextSpec::spans`.
 pub enum SharedSpans {
@@ -81,7 +81,7 @@ impl SharedSpans {
         } else if proof == SpanProof::UNCERTIFIED {
             Self::Owned(vec.into_boxed_slice())
         } else {
-            Self::OwnedCertified(vec.into_boxed_slice(), SealedSpanProof(proof))
+            Self::owned_certified(vec, proof)
         }
     }
 
@@ -98,7 +98,7 @@ impl SharedSpans {
             if proof == SpanProof::UNCERTIFIED {
                 Self::Shared(rc)
             } else {
-                Self::SharedCertified(rc, SealedSpanProof(proof))
+                Self::shared_certified(rc, proof)
             }
         }
     }
@@ -114,13 +114,13 @@ impl SharedSpans {
         }
         let proof = SpanProof::verify_color_spans(&spans);
         if proof.is_sorted_disjoint() {
-            Self::ColorShared(spans, SealedSpanProof(proof))
+            Self::ColorShared(spans, SealedSpanProof::new(proof, true))
         } else {
             let flat = crate::text::flatten_color_spans(&spans);
             if flat.is_empty() {
                 Self::Empty
             } else {
-                Self::ColorShared(flat.into(), SealedSpanProof(SpanProof::EMPTY))
+                Self::ColorShared(flat.into(), SealedSpanProof::new(SpanProof::EMPTY, true))
             }
         }
     }
@@ -719,4 +719,80 @@ impl crate::El {
 pub(crate) fn spans_already_flat(spans: &[Span]) -> bool {
     spans.iter().all(|s| s.start < s.end)
         && spans.windows(2).all(|w| w[0].end <= w[1].start)
+}
+
+impl SealedSpanProof {
+    #[inline]
+    pub(crate) const fn new(proof: SpanProof, no_transparent_underline: bool) -> Self {
+        Self(proof, no_transparent_underline)
+    }
+
+    #[inline]
+    fn for_spans(proof: SpanProof, spans: &[Span]) -> Self {
+        let no_trans = proof.is_paint_only()
+            || !spans.iter().any(|s| s.underline == Some(crate::Color::TRANSPARENT));
+        Self(proof, no_trans)
+    }
+
+    #[inline]
+    pub(crate) const fn is_direct_compatible(self) -> bool {
+        self.0.is_sorted_disjoint() && self.1
+    }
+}
+
+impl SharedSpans {
+    #[inline]
+    fn owned_certified(vec: Vec<Span>, proof: SpanProof) -> Self {
+        let sealed = SealedSpanProof::for_spans(proof, &vec);
+        Self::OwnedCertified(vec.into_boxed_slice(), sealed)
+    }
+
+    #[inline]
+    fn shared_certified(rc: Rc<[Span]>, proof: SpanProof) -> Self {
+        let sealed = SealedSpanProof::for_spans(proof, &rc);
+        Self::SharedCertified(rc, sealed)
+    }
+
+    /// Whether `self` and `other` share the same reference-counted backing slice (or are both empty).
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::ColorShared(a, _), Self::ColorShared(b, _)) => Rc::ptr_eq(a, b),
+            (
+                Self::Shared(a) | Self::SharedCertified(a, _),
+                Self::Shared(b) | Self::SharedCertified(b, _),
+            ) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Attaches `self` to a `text`, `rich`, or `text_input` element zero-copy while preserving
+    /// any already-established `SpanProof` (bypassing re-verification on cache hits).
+    #[doc(hidden)]
+    pub fn apply_to_el(self, mut el: crate::El) -> crate::El {
+        if self.is_empty() {
+            return el;
+        }
+        if let Some(inp) = el.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decorations = self;
+            el.sync_input_rich();
+        } else if let Some(t) = &mut el.text {
+            if t.cold.pills.is_empty() {
+                t.spans = match self {
+                    Self::Empty => Self::Empty,
+                    Self::ColorShared(rc, p) => Self::ColorShared(rc, p),
+                    Self::SharedCertified(rc, p) if p.0.is_sorted_disjoint() => Self::SharedCertified(rc, p),
+                    Self::OwnedCertified(b, p) if p.0.is_sorted_disjoint() => Self::OwnedCertified(b, p),
+                    Self::Shared(rc) if spans_already_flat(&rc) => Self::Shared(rc),
+                    other => Self::from_vec(crate::text::flatten_spans(&other.to_spans_vec())),
+                };
+            } else {
+                let full = self.to_spans_vec();
+                t.spans = Self::from_vec(crate::el::pills::with_pill_colors(&full, &t.cold.pills));
+            }
+            t.clear_shape();
+        }
+        el
+    }
 }

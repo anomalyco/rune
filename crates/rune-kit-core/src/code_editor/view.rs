@@ -230,6 +230,9 @@ impl CodeEditor {
         let (spans, syntax_pending) = if edit.is_secure() {
             (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
         } else {
+            if !edit.text.is_empty() && (self.highlighter.is_some() || lang.is_some()) {
+                let _ = edit.certify_text_hash();
+            }
             let active_line = active_line_for_syntax.unwrap_or_else(|| {
                 let focus = edit.focus.min(edit.text.len());
                 count_newlines(&edit.text.as_bytes()[..focus])
@@ -278,15 +281,7 @@ impl CodeEditor {
             field = field.wrap_anywhere();
         }
         field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        field = match spans {
-            rune::SharedSpans::Empty => field,
-            rune::SharedSpans::ColorShared(rc, ..) => field.color_spans_shared(rc),
-            rune::SharedSpans::Shared(rc) | rune::SharedSpans::SharedCertified(rc, ..) => field.spans_shared(rc),
-            rune::SharedSpans::OwnedCertified(b, ..) => {
-                field.spans_certified(rune::text::CertifiedSpans::from_spans(b.into_vec()))
-            }
-            other => field.spans(other.into_vec()),
-        };
+        field = spans.apply_to_el(field);
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         with_some!(field:
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,

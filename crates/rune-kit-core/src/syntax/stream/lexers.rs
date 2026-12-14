@@ -203,7 +203,12 @@ impl Lexers {
         // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
+            let faulted = self.streams[i].is_faulted();
+            self.last_provisional = faulted;
             let out = self.streams[i].rc();
+            if faulted {
+                self.streams.remove(i);
+            }
             self.evict_streams();
             return out;
         }
@@ -219,8 +224,12 @@ impl Lexers {
         {
             self.last.remove(i);
             let mut cs = CachedStream::from_code(lang, code);
+            let faulted = cs.is_faulted();
+            self.last_provisional = faulted;
             let out = cs.rc();
-            self.streams.push(cs);
+            if !faulted {
+                self.streams.push(cs);
+            }
             self.evict_streams();
             return out;
         }
@@ -241,9 +250,15 @@ impl Lexers {
     /// superseded prefixes into [`crate::syntax::CACHE`].
     pub(in crate::syntax) fn highlights_streaming_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
         self.sync_web_generation();
+        self.last_provisional = false;
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
+            let faulted = self.streams[i].is_faulted();
+            self.last_provisional = faulted;
             let out = self.streams[i].rc();
+            if faulted {
+                self.streams.remove(i);
+            }
             self.evict_streams();
             return out;
         }
@@ -261,11 +276,21 @@ impl Lexers {
                     self.streams[i..].rotate_left(1);
                 }
                 self.streams[back].reset(code);
-                self.streams[back].rc()
+                let faulted = self.streams[back].is_faulted();
+                self.last_provisional = faulted;
+                let out = self.streams[back].rc();
+                if faulted {
+                    self.streams.pop();
+                }
+                out
             } else {
                 let mut cs = CachedStream::from_code(lang, code);
+                let faulted = cs.is_faulted();
+                self.last_provisional = faulted;
                 let out = cs.rc();
-                self.streams.push(cs);
+                if !faulted {
+                    self.streams.push(cs);
+                }
                 out
             };
             self.evict_streams();
