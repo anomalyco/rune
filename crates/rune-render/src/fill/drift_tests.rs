@@ -80,14 +80,14 @@ fn zero_masks_and_unavailable_are_distinguishable_from_exact_agreement() {
 #[cfg(not(target_arch = "wasm32"))]
 fn real_test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(
+    let adapter = rune_core::task::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
     )
     .ok()?;
     if adapter.get_info().backend == wgpu::Backend::Noop {
         return None;
     }
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
