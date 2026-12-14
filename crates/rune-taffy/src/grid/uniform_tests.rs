@@ -7,7 +7,7 @@ use crate::{BaselineLayoutStore, LayoutStore};
 
 use super::{
     reset_uniform_grid_hits, uniform_grid_cache_hits, uniform_grid_child_computes,
-    uniform_grid_hits,
+    uniform_grid_hits, uniform_grid_incremental_hits, uniform_grid_validated_children,
 };
 
 fn assert_box_bit_eq(a: BoxLayout, b: BoxLayout, label: &str) {
@@ -446,7 +446,7 @@ fn uniform_auto_rows_virtual_grid_shape_matches_baseline_and_skips_clean_childre
         );
     }
 
-    // Warm layout mutating only 2 cells: clean 198 cells hit cache directly without recursing.
+    // Warm layout mutating only 2 cells: O(dirty) incremental path validates & places only 2 cells.
     reset_uniform_grid_hits();
     let (cr1, cc1, cl1) = build_compact(&mut comp, &[3, 147]);
     assert!(
@@ -454,9 +454,19 @@ fn uniform_auto_rows_virtual_grid_shape_matches_baseline_and_skips_clean_childre
         "warm virtual grid must still hit uniform fast path"
     );
     assert_eq!(
+        uniform_grid_incremental_hits(),
+        1,
+        "warm 2-cell mutation must hit O(dirty) incremental uniform grid path"
+    );
+    assert_eq!(
+        uniform_grid_validated_children(),
+        2,
+        "only the 2 mutated cells must be validated"
+    );
+    assert_eq!(
         uniform_grid_cache_hits(),
-        (cell_count - 2) as u64,
-        "198 clean cells must hit cache_get directly"
+        0,
+        "198 untouched cells must be skipped without cache_get"
     );
     assert_eq!(
         uniform_grid_child_computes(),
