@@ -118,7 +118,7 @@ pub(crate) struct Shared {
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
-    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibState<Obj<dyn MTLLibrary>>>,
+    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Held while one thread runs the callbacks retired work owes, so they run in order: a

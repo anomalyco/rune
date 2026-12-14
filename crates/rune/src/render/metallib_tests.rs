@@ -123,30 +123,62 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     );
 
     let table = include_str!("../../../rune-gpu/src/metal/builtin_table.rs");
-    let sources_block = table
-        .split("const SOURCES:")
-        .nth(1)
-        .and_then(|s| s.split("];").next())
-        .expect("builtin_table.rs SOURCES");
-    let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
-    assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
+    fn parse_sources<'a>(src: &'a str, marker: &str) -> Vec<&'a str> {
+        let block = src
+            .split(marker)
+            .nth(1)
+            .and_then(|s| s.split("];").next())
+            .unwrap_or_else(|| panic!("missing {marker}"));
+        block.split('"').skip(1).step_by(2).collect()
+    }
+    let macos_recorded = parse_sources(table, "const MACOS_SOURCES:");
+    let ios_recorded = parse_sources(table, "const IOS_SOURCES:");
+    assert!(!macos_recorded.is_empty(), "builtin_table.rs MACOS_SOURCES must not be empty");
+    assert!(!ios_recorded.is_empty(), "builtin_table.rs IOS_SOURCES must not be empty");
 
     let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
-    let rune_shaders: [(&str, String); 6] = [
-        ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
+    let core_shaders: [(&str, String); 4] = [
         ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
         ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
         ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
-        ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
         ("rune/surface_alpha.wgsl", include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
     ];
-    for (name, wgsl) in &rune_shaders {
+    for (name, wgsl) in &core_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);
         assert!(
-            recorded.binary_search(&hash.as_str()).is_ok(),
-            "built-in shader {name} (blake3 {hash}) is missing from crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+            macos_recorded.binary_search(&hash.as_str()).is_ok(),
+            "core built-in shader {name} (blake3 {hash}) is missing from MACOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+        );
+        assert!(
+            ios_recorded.binary_search(&hash.as_str()).is_ok(),
+            "core built-in shader {name} (blake3 {hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
         );
     }
+
+    // Classic uber is loaded via uber_native.metallib on macOS and stays in IOS_SOURCES only.
+    let uber_hash = super::super::builtin_wgsl_hash(super::super::uber_wgsl::classic());
+    assert!(
+        macos_recorded.binary_search(&uber_hash.as_str()).is_err(),
+        "uber (classic) must be excluded from macOS builtin_table.rs MACOS_SOURCES"
+    );
+    assert!(
+        ios_recorded.binary_search(&uber_hash.as_str()).is_ok(),
+        "uber (classic) (blake3 {uber_hash}) is missing from IOS_SOURCES in crates/rune-gpu/src/metal/builtin_table.rs"
+    );
+
+    // rune-media/video.wgsl lives in rune-media's crate-local metal_table.rs, not core builtin_table.rs.
+    let video_hash = super::super::builtin_wgsl_hash(include_str!("../../../rune-media/src/native_surface/video.wgsl"));
+    let media_table = include_str!("../../../rune-media/src/native_surface/metal_table.rs");
+    let media_recorded = parse_sources(media_table, "const SOURCES:");
+    assert!(
+        macos_recorded.binary_search(&video_hash.as_str()).is_err()
+            && ios_recorded.binary_search(&video_hash.as_str()).is_err(),
+        "rune-media/video.wgsl must not be duplicated in core builtin_table.rs"
+    );
+    assert!(
+        media_recorded.binary_search(&video_hash.as_str()).is_ok(),
+        "rune-media/video.wgsl (blake3 {video_hash}) is missing from crates/rune-media/src/native_surface/metal_table.rs"
+    );
 }
 
 #[test]

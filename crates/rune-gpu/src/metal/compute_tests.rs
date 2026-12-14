@@ -394,14 +394,36 @@ fn workgroup_memory_matches_wgpus_bit_for_bit() {
     assert_eq!(second, want_second);
 }
 
+#[cfg(target_os = "macos")]
+const LIGHT_METALLIB: &[u8] =
+    include_bytes!("../../../rune-light/src/shaders/light_native.metallib");
+#[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+const LIGHT_METALLIB: &[u8] =
+    include_bytes!("../../../rune-light/src/shaders/light_native_ios.metallib");
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+const LIGHT_METALLIB: &[u8] =
+    include_bytes!("../../../rune-light/src/shaders/light_native_ios_sim.metallib");
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const LIGHT_METALLIB: &[u8] = &[];
+
+mod light_metal_table {
+    include!("../../../rune-light/src/metal_table.rs");
+}
+
 /// Dispatches `rune-light`'s `field.wgsl` (the only built-in shader with `var<workgroup>`) with
-/// its exact bind-group layout so this backend loads it from `builtin_native.metallib` and binds
-/// its workgroup memory from `builtin_table.rs`.
+/// its exact bind-group layout after registering `rune-light`'s crate-local `.metallib`, so this
+/// backend loads it from `light_native*.metallib` and binds its workgroup memory from
+/// `rune-light/src/metal_table.rs`.
 fn run_field(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
     use wgpu::{BufferUsages as B, ShaderStages as S, TextureUsages as T};
     const FW: u32 = 48;
     const FH: u32 = 40;
     const PADDED_ROW: u32 = 512;
+    super::builtin::register_builtin_library(
+        LIGHT_METALLIB,
+        light_metal_table::SOURCES,
+        light_metal_table::FUNCTIONS,
+    );
     let src = format!(
         "{}\n{}",
         include_str!("../../../rune-light/src/shaders/common.wgsl"),
@@ -451,10 +473,24 @@ fn run_field(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
         compilation_options: Default::default(),
         cache: None,
     });
-    if let Some(super::shader::ShaderModule::Naga(ir)) = module.as_custom::<super::shader::ShaderModule>()
-        && super::builtin::known(&ir.hash)
+    if let Some(super::shader::ShaderModule::Naga(ir)) =
+        module.as_custom::<super::shader::ShaderModule>()
+        && !rune_core::env::flag("RUNE_DISABLE_METALLIB")
+        && std::env::var_os("RUNE_METAL_CAPTURE").is_none()
     {
-        assert!(!ir.was_parsed(), "light field pipeline missed the precompiled builtin table");
+        assert!(
+            super::builtin::known(&ir.hash),
+            "registered rune-light field.wgsl must be recognized by builtin::known"
+        );
+        if device
+            .as_custom::<super::MetalDevice>()
+            .is_some_and(|d| d.shared.builtin_usable())
+        {
+            assert!(
+                !ir.was_parsed(),
+                "light field pipeline missed the precompiled rune-light metallib table"
+            );
+        }
     }
     let frame_buf = buffer(device, 144, B::UNIFORM | B::COPY_DST);
     let mut frame = [0u32; 36];

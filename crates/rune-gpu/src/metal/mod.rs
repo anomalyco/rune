@@ -58,6 +58,8 @@ mod binding;
 #[cfg(all(test, target_os = "macos"))]
 mod binding_array_tests;
 mod builtin;
+#[cfg(test)]
+mod builtin_tests;
 mod bundle;
 #[cfg(all(test, target_os = "macos"))]
 mod bundle_tests;
@@ -259,6 +261,8 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
         shader::translate_with_lengths(&ir, &point, &layout.raw.stages[s], &layout.raw.binding_array_lengths, false, lang).unwrap_or_else(|e| panic!("{e}")).source
     })
 }
+
+pub use builtin::register_builtin_library;
 
 /// How many pipelines compiled at runtime because the precompiled library lacked them.
 #[doc(hidden)]
