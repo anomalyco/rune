@@ -322,14 +322,15 @@ opt-level = "z"
 [profile.release.package.wasmparser]
 opt-level = "z"
 
-# Keep small, compute-dense inner-loop leaf crates at -O2/-O3 so motion springs, instance packing,
-# layout, glyph/path rasterization, and content hashing stay fast while the workspace builds at -Os.
+# Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
+# layout, glyph/path rasterization, and content hashing stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all six crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-taffy]
-opt-level = 2
+opt-level = 3
 [profile.release.package.zeno]
 opt-level = 3
 [profile.release.package.blake3]

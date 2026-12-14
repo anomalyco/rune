@@ -302,7 +302,7 @@ impl RuntimeCore {
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
             let mb_margin = if !self.reduced_motion && (n.vis.cold.get().is_some() || n.cold.get().is_some()) {
-                motion_cold::motion_blur_margin_cold(n, sc * s)
+                motion_cold::motion_blur_margin_cold(n, sc, s)
             } else {
                 0.0
             };
@@ -471,7 +471,7 @@ impl RuntimeCore {
                 r[3] = b;
             }
             let (hairline_alpha, growth_card_clamped) = if n.vis.cold.get().is_some() {
-                motion_cold::apply_hairline_and_growth_card_cold(n, r_paint_exact, pcold.growth_bottom, sc * s, &mut r, &mut r_exact)
+                motion_cold::apply_hairline_and_growth_card_cold(n, r_paint_exact, pcold.growth_bottom, sc, s, &mut r, &mut r_exact)
             } else {
                 (1.0, false)
             };

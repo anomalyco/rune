@@ -133,7 +133,7 @@ pub(super) fn update_static_scale_cold(
 
 #[cold]
 #[inline(never)]
-pub(super) fn motion_blur_margin_cold(n: &Node, scale_px: f32) -> f32 {
+pub(super) fn motion_blur_margin_cold(n: &Node, sc: f32, s: f32) -> f32 {
     let base = n
         .vis
         .cold
@@ -153,7 +153,7 @@ pub(super) fn motion_blur_margin_cold(n: &Node, scale_px: f32) -> f32 {
     } else {
         base
     };
-    (live_cap * scale_px).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+    (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
 }
 
 #[cold]
@@ -362,7 +362,8 @@ pub(super) fn apply_hairline_and_growth_card_cold(
     n: &Node,
     r_paint_exact: [f32; 4],
     growth_bottom: Option<f32>,
-    scale_px: f32,
+    sc: f32,
+    s: f32,
     r: &mut [f32; 4],
     r_exact: &mut [f32; 4],
 ) -> (f32, bool) {
@@ -381,7 +382,7 @@ pub(super) fn apply_hairline_and_growth_card_cold(
         && !n.instant_changes()
         && let Some(gb) = growth_bottom
     {
-        let target_b = (gb - inset_b * scale_px).max(r[1] + min_h * scale_px);
+        let target_b = (gb - inset_b * sc * s).max(r[1] + min_h * sc * s);
         if r[3] > target_b + 0.5 && target_b >= r[1] {
             r[3] = target_b;
             r_exact[3] = target_b;
