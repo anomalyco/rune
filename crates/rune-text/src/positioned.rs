@@ -147,6 +147,13 @@ fn sanitize_rect(r: [f32; 4]) -> [f32; 4] {
 
 #[inline] fn is_visual(r: [f32; 4]) -> bool { r[2] > 0.0 && r[3] > 0.0 }
 
+#[inline]
+pub(super) fn same_visual_row(a: [f32; 4], b: [f32; 4]) -> bool {
+    let overlap = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    let min_h = a[3].min(b[3]);
+    overlap > 0.0 && min_h > 0.0 && overlap >= 0.35 * min_h
+}
+
 /// Evenly subdivides identical or heavily overlapping adjacent visual rects (ligatures such as
 /// `"fi"` or `"ffl"`) along their shared horizontal span within one line's visual char range.
 fn subdivide_ligatures(
@@ -166,7 +173,7 @@ fn subdivide_ligatures(
         while j < end && is_visual(rects[j]) {
             let c = rects[j];
             let (cx0, cy0, cx1, cy1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
-            if gy1.min(cy1) <= gy0.max(cy0) { break; }
+            if !same_visual_row(r0, c) { break; }
             let h_overlap = gx1.min(cx1) - gx0.max(cx0);
             let min_w = (gx1 - gx0).min(c[2]);
             let same_span = (cx0 - gx0).abs() <= 0.01 && (cx1 - gx1).abs() <= 0.01;
@@ -253,22 +260,30 @@ impl PositionedText {
         let mut prev_rtl = false;
         for (li, line) in lines.iter_mut().enumerate() {
             let (cs, ve) = (line.char_start as usize, line.vis_char_end as usize);
-            let (mut first_raw, mut last_raw) = (None, None);
-            for (ci, &r) in rects.iter().enumerate().take(ve).skip(cs) {
-                if is_visual(r) {
-                    if first_raw.is_none() { first_raw = Some(ci); }
-                    last_raw = Some(ci);
+            let (mut has_visual, mut geom_rtl) = (false, None);
+            let (mut row_first, mut row_last) = (None::<[f32; 4]>, [0.0f32; 4]);
+            for &r in &rects[cs..ve] {
+                if !is_visual(r) { continue; }
+                has_visual = true;
+                match row_first {
+                    None => { row_first = Some(r); row_last = r; }
+                    Some(rf) if same_visual_row(rf, r) => row_last = r,
+                    Some(rf) => {
+                        let (f_mid, l_mid) = (rf[0] + rf[2] * 0.5, row_last[0] + row_last[2] * 0.5);
+                        if (f_mid - l_mid).abs() > 0.01 { geom_rtl = Some(f_mid > l_mid); break; }
+                        row_first = Some(r); row_last = r;
+                    }
                 }
             }
+            if geom_rtl.is_none() && let Some(rf) = row_first {
+                let (f_mid, l_mid) = (rf[0] + rf[2] * 0.5, row_last[0] + row_last[2] * 0.5);
+                if (f_mid - l_mid).abs() > 0.01 { geom_rtl = Some(f_mid > l_mid); }
+            }
             let line_text = &text_slice[line.byte_start as usize..line.vis_byte_end as usize];
-            let rtl = if let (Some(f), Some(l)) = (first_raw, last_raw) {
-                let (rf, rl) = (rects[f], rects[l]);
-                let (f_mid, l_mid) = (rf[0] + rf[2] * 0.5, rl[0] + rl[2] * 0.5);
-                if f != l && (f_mid - l_mid).abs() > 0.01 {
-                    f_mid > l_mid
-                } else {
-                    crate::first_strong_char(line_text, false) == Some(crate::Direction::Rtl)
-                }
+            let rtl = if let Some(dir) = geom_rtl {
+                dir
+            } else if has_visual {
+                crate::first_strong_char(line_text, false) == Some(crate::Direction::Rtl)
             } else {
                 match crate::first_strong_char(line_text, false) {
                     Some(dir) => dir == crate::Direction::Rtl,
@@ -461,9 +476,9 @@ impl PositionedText {
         let (lo, hi) = (r[0], r[0] + r[2]);
         let mid = lo + r[2] * 0.5;
         let mut prev: Option<(f32, f32)> = None;
-        for k in (cs..ci).rev() {
-            let pr = rects[k];
+        for &pr in rects[cs..ci].iter().rev() {
             if !is_visual(pr) { continue; }
+            if !same_visual_row(r, pr) { break; }
             let pmid = pr[0] + pr[2] * 0.5;
             if (pmid - mid).abs() > 0.01 {
                 let gap = (pr[0] - hi).max(lo - (pr[0] + pr[2])).max(0.0);
@@ -474,6 +489,7 @@ impl PositionedText {
         let mut next: Option<(f32, f32)> = None;
         for &nr in &rects[(ci + 1)..ve] {
             if !is_visual(nr) { continue; }
+            if !same_visual_row(r, nr) { break; }
             let nmid = nr[0] + nr[2] * 0.5;
             if (nmid - mid).abs() > 0.01 {
                 let gap = (nr[0] - hi).max(lo - (nr[0] + nr[2])).max(0.0);
@@ -487,7 +503,13 @@ impl PositionedText {
             }
             (Some((_, nmid)), None) => nmid < mid,
             (None, Some((_, pmid))) => pmid > mid,
-            (None, None) => line.rtl,
+            (None, None) => {
+                let ch = &self.inner.text[self.inner.char_bytes[ci] as usize..self.inner.char_bytes[ci + 1] as usize];
+                match crate::first_strong_char(ch, false) {
+                    Some(dir) => dir == crate::Direction::Rtl,
+                    None => line.rtl,
+                }
+            }
         }
     }
 
@@ -527,6 +549,7 @@ impl Iterator for PositionedA11yLines<'_> {
         let continues_line = self.emitted_for_line;
 
         let scan_limit = (self.char_cursor + A11Y_MAX_CHARS + 1).min(vis_end);
+        let mut row_anchor: Option<[f32; 4]> = None;
         let mut chunk_rtl: Option<bool> = None;
         let mut prev_ltr_end = f32::NEG_INFINITY;
         let mut prev_rtl_start = f32::INFINITY;
@@ -534,9 +557,11 @@ impl Iterator for PositionedA11yLines<'_> {
         while run_end < scan_limit {
             let r = inner.rects[run_end];
             if is_visual(r) {
+                if row_anchor.is_some_and(|ar| !same_visual_row(ar, r)) { break; }
                 let c_rtl = self.text.char_is_rtl(li, run_end);
                 match chunk_rtl {
                     None => {
+                        row_anchor = Some(r);
                         chunk_rtl = Some(c_rtl);
                         prev_ltr_end = r[0] + r[2];
                         prev_rtl_start = r[0];
