@@ -184,6 +184,61 @@ impl RuntimeCore {
         }
     }
 
+    /// Routes an instant single-viewport vertical programmatic scroll (`Tx::scroll_to_y`) through
+    /// `PropertyUpdate::ScrollDelta` when the armed `VirtualWindowCertificate` covers `new_offset`
+    /// with no structural view/layout mutations, or lazily requests auto-pose arming when unarmed.
+    pub(in crate::runtime) fn route_programmatic_scroll_to_retained_pose(
+        &mut self,
+        viewport_id: NodeId,
+        new_offset: Vec2,
+        moved: bool,
+        no_structural_mutation: bool,
+    ) -> bool {
+        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).copied() {
+            if !no_structural_mutation {
+                let rearm = armed.root_node == viewport_id && !self.needs_commit();
+                let reason = if rearm {
+                    PoseRejectReason::OutsidePaintedCoverage
+                } else {
+                    PoseRejectReason::UnrelatedDirtyOrCommit
+                };
+                self.invalidate_pose_on_route(reason, Some(new_offset), Vec2::ZERO, rearm);
+                return false;
+            }
+            if armed.root_node == viewport_id && armed.virtual_window.is_none() {
+                self.invalidate_pose_on_route(PoseRejectReason::UnsupportedSubtree, Some(new_offset), Vec2::ZERO, false);
+                return false;
+            }
+            return self.route_wheel_to_retained_pose(viewport_id, new_offset, Vec2::ZERO, moved);
+        }
+        if !moved || self.needs_commit() {
+            return false;
+        }
+        if self.paint.has_active_retained_layers() {
+            return self.route_wheel_to_retained_pose(viewport_id, new_offset, Vec2::ZERO, moved);
+        }
+        if !self.tree.has_retained_layer
+            && let Some(&vi) = self.tree.node_index.get(&viewport_id)
+            && self.is_auto_pose_virtual_viewport(vi)
+        {
+            self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            let bridge = self.ensure_present_bridge(false);
+            if bridge.consecutive_zero_pose_arms() < PresentBridge::MAX_ZERO_YIELD_REARMS {
+                bridge.request_lazy_pose_arm();
+            }
+        }
+        false
+    }
+
+    /// Invalidates any armed pose layer when a non-vertical, anchored, or gliding programmatic
+    /// scroll request moves a viewport outside the in-certificate `PoseOnly` path.
+    #[inline]
+    pub(in crate::runtime) fn invalidate_pose_for_programmatic_scroll(&mut self) {
+        if self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
+            self.invalidate_pose_on_route(PoseRejectReason::UnrelatedDirtyOrCommit, None, Vec2::ZERO, false);
+        }
+    }
+
     /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
     /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
     pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
@@ -229,7 +284,7 @@ impl RuntimeCore {
         }
     }
 
-    fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool {
+    pub(super) fn viewport_root_observers_clean(&self, viewport_idx: usize, target_y: Option<f64>) -> bool {
         let n = &self.tree.nodes[viewport_idx];
         if n.virtual_list() || n.virtual_items() || n.scroll_snap.is_some() {
             return false;
@@ -275,10 +330,7 @@ impl RuntimeCore {
         self.tree
             .node_index
             .get(&viewport_id)
-            .and_then(|&vi| self.tree.nodes.get(vi))
-            .and_then(|n| n.cold.get())
-            .and_then(|c| c.retained_layer.as_deref())
-            .is_some()
+            .is_some_and(|&vi| self.node_retained_layer_id(vi).is_some())
     }
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
@@ -389,7 +441,6 @@ impl RuntimeCore {
             || self.live_pending()
             || self.has_dirty_active_or_retained_shape(retained_range)
             || self.has_pending_frame_captures()
-            || self.has_pending_after_presented()
             || self.has_pending_subtree_captures()
             || timer_or_loop_due
         {
@@ -404,7 +455,7 @@ impl RuntimeCore {
             || !self.pose_chrome_effect_rects_clear(None)
             || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
-            || !self.images.dirty_images().is_none()
+            || !self.dirty_images_safe_for_pose_only()
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
@@ -569,17 +620,12 @@ impl RuntimeCore {
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
     pub(crate) fn present_pose_telemetry(&self) -> PoseTelemetry {
-        self.paint
-            .present
-            .as_deref()
-            .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry())
+        self.paint.present.as_deref().map_or_else(PoseTelemetry::default, PresentBridge::pose_telemetry)
     }
 
     #[inline]
     pub(super) fn has_post_composite_overlays(&self) -> bool {
-        !self.motion.flights().is_empty()
-            || !self.motion.flying.is_empty()
-            || crate::app_drag::peek_global().is_some()
+        !self.motion.flights().is_empty() || !self.motion.flying.is_empty() || crate::app_drag::peek_global().is_some()
     }
 
     fn recomposite_retained_frame_into_instances(
@@ -621,48 +667,25 @@ impl RuntimeCore {
         };
         let already_built = bridge.take_built_this_frame();
         if !already_built && bridge.has_active_layers() {
-            let now_s = if self.wall_start.is_none() {
-                self.clock
-            } else {
-                bridge.wall_now_s()
-            };
+            let now_s = if self.wall_start.is_none() { self.clock } else { bridge.wall_now_s() };
             if let Some(frame) = bridge.sample_or_latest(now_s)
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
             {
-                if self.has_post_composite_overlays()
+                let needs_build = self.has_post_composite_overlays()
                     || !self.paint.host_dot_cycles.is_empty()
                     || !self.paint.layer_drop_shadows.is_empty()
-                    || self.paint.pixel_snap.easing()
-                {
-                    self.paint.present = Some(bridge);
-                    self.build();
-                    return self
-                        .paint
-                        .present
-                        .as_deref()
-                        .is_some_and(PresentBridge::is_animating);
-                }
-                if self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
+                    || self.paint.pixel_snap.easing();
+                if !needs_build && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
                     self.sync_captured_drawn_rects_for_frame(&frame, None);
-                    if let Some((x, y)) = pos {
-                        self.refresh_hover_for_build(x, y);
-                    }
-                    return self
-                        .paint
-                        .present
-                        .as_deref()
-                        .is_some_and(PresentBridge::is_animating);
+                    if let Some((x, y)) = pos { self.refresh_hover_for_build(x, y); }
+                } else {
+                    self.paint.present = Some(bridge);
+                    if !needs_build { self.paint.keep.off_once = true; }
+                    self.build();
                 }
-                self.paint.present = Some(bridge);
-                self.paint.keep.off_once = true;
-                self.build();
-                return self
-                    .paint
-                    .present
-                    .as_deref()
-                    .is_some_and(PresentBridge::is_animating);
+                return self.paint.present.as_deref().is_some_and(PresentBridge::is_animating);
             }
         }
         let animating = bridge.is_animating();
@@ -680,28 +703,14 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(mut bridge) = self.paint.present.take() else {
-            return false;
-        };
-        let now_s = if self.wall_start.is_none() {
-            self.clock
-        } else {
-            bridge.wall_now_s()
-        };
+        let Some(mut bridge) = self.paint.present.take() else { return false };
+        let now_s = if self.wall_start.is_none() { self.clock } else { bridge.wall_now_s() };
         if bridge.has_active_layers()
             && let Some(frame) = bridge.sample_or_latest(now_s)
             && Some(frame.frame_id) != bridge.last_composited_frame_id()
         {
-            if (!self.paint.host_dot_cycles.is_empty() || !self.paint.layer_drop_shadows.is_empty())
-                && self.tree.built
-                && self.tree.built_matches()
-            {
-                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
-                self.paint.present = Some(bridge);
-                self.build();
-                return true;
-            }
-            if self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
+            let host_effects = !self.paint.host_dot_cycles.is_empty() || !self.paint.layer_drop_shadows.is_empty();
+            if !host_effects && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                 self.paint.present = Some(bridge);
                 self.sync_captured_drawn_rects_for_frame(&frame, None);
                 return true;
@@ -709,7 +718,7 @@ impl RuntimeCore {
             if self.tree.built && self.tree.built_matches() {
                 self.paint.keep.retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
-                self.paint.keep.off_once = true;
+                if !host_effects { self.paint.keep.off_once = true; }
                 self.build();
                 return true;
             }
@@ -734,18 +743,13 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_pending_present_confirmations(&self) -> bool {
-        self.paint
-            .present
-            .as_deref()
-            .is_some_and(PresentBridge::has_pending_confirmations)
+        self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations)
     }
 
     /// Whether any eligible retained layer is currently live.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn has_active_retained_layers(&self) -> bool {
-        self.paint.has_active_retained_layers()
-    }
+    pub(crate) fn has_active_retained_layers(&self) -> bool { self.paint.has_active_retained_layers() }
 
     /// Whether retained presentation is currently animating, dirty/uncomposited, mid-capture, or manually driven.
     #[inline]
@@ -758,31 +762,20 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_uncomposited_retained_frame(&self) -> bool {
-        self.paint
-            .present
-            .as_deref()
-            .is_some_and(PresentBridge::has_uncomposited_frame)
+        self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
     }
 
-    /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active
-    /// `PoseOnly` `WheelEase` glide.
+    /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active `PoseOnly` `WheelEase` glide.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_animating(&self) -> bool {
-        self.paint
-            .present
-            .as_deref()
-            .is_some_and(PresentBridge::is_animating)
-            || self.wheel_ease_pose_active()
+        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active()
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
-        self.paint
-            .present
-            .as_deref()
-            .and_then(PresentBridge::next_wake_deadline)
+        self.paint.present.as_deref().and_then(PresentBridge::next_wake_deadline)
     }
 }
