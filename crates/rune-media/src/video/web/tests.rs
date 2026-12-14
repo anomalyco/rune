@@ -877,3 +877,86 @@ fn video_paused_before_metadata_transitions_to_ready_and_attaches_idle() {
     assert_eq!(c.presented, Some(0.0));
     assert_eq!(c.state(), PlayerState::Ready);
 }
+
+#[test]
+fn pre_enable_video_queue_deduplicates_prunes_and_drains_on_enable() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    let make_shared = |kind: Kind, url: &str| {
+        Arc::new(crate::video::Shared {
+            source: MediaSource::Url(url.into()),
+            headers: Vec::new(),
+            kind,
+            ctl: Mutex::new(Control { muted: kind == Kind::Video, kind, ..Control::default() }),
+            wakes: Mutex::new(Vec::new()),
+            waker: crate::video::WakerSlot::default(),
+            notified: AtomicU64::new(0),
+            native: Mutex::new(crate::video::backend::Native::default()),
+            backend: &crate::video::BACKEND,
+        })
+    };
+
+    // Start from a clean queue.
+    crate::lock::lock(&super::PRE_ENABLE_VIDEO).clear();
+
+    let playing_video = make_shared(Kind::Video, "https://cdn.example.com/pre-enable.mp4");
+    let paused_later = make_shared(Kind::Video, "https://cdn.example.com/paused-later.mp4");
+    let has_elem_paused = make_shared(Kind::Video, "https://cdn.example.com/has-elem.mp4");
+    let unplayed_video = make_shared(Kind::Video, "https://cdn.example.com/unplayed.mp4");
+    let audio_clip = make_shared(Kind::Audio, "https://cdn.example.com/audio.m4a");
+    let dropped_early = make_shared(Kind::Video, "https://cdn.example.com/dropped-early.mp4");
+    let dropped_before_drain = make_shared(Kind::Video, "https://cdn.example.com/dropped-late.mp4");
+
+    for clip in [&playing_video, &paused_later, &has_elem_paused, &audio_clip, &dropped_early, &dropped_before_drain] {
+        step(&mut crate::lock::lock(&clip.ctl), Event::Play);
+    }
+
+    super::queue_pre_enable_video(&dropped_early);
+    drop(dropped_early);
+    // Repeated play/edits on the same clip deduplicate via Weak::ptr_eq and prune dead entries.
+    super::queue_pre_enable_video(&playing_video);
+    super::queue_pre_enable_video(&playing_video);
+    super::queue_pre_enable_video(&paused_later);
+    super::queue_pre_enable_video(&has_elem_paused);
+    super::queue_pre_enable_video(&unplayed_video);
+    super::queue_pre_enable_video(&audio_clip);
+    super::queue_pre_enable_video(&dropped_before_drain);
+    assert_eq!(crate::lock::lock(&super::PRE_ENABLE_VIDEO).len(), 4);
+
+    // Pause two clips and drop one before web::enable() drains the queue.
+    step(&mut crate::lock::lock(&paused_later.ctl), Event::Pause);
+    step(&mut crate::lock::lock(&has_elem_paused.ctl), Event::Pause);
+    drop(dropped_before_drain);
+
+    let mut driven: Vec<Arc<crate::video::Shared>> = Vec::new();
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    let t0 = rune_core::time::now();
+    super::drain_pre_enable_video(
+        |clip| std::ptr::eq(clip, Arc::as_ptr(&has_elem_paused)),
+        |clip| {
+            driven.push(Arc::clone(clip));
+            if Arc::ptr_eq(clip, &playing_video) {
+                let mut ctl = crate::lock::lock(&clip.ctl);
+                assert!(run_web_turn(&mut ctl, &clip.source, &clip.headers, &mut host, t0, false));
+            }
+        },
+    );
+
+    assert_eq!(driven.len(), 2, "only playing video and element-backed video must be driven");
+    assert!(Arc::ptr_eq(&driven[0], &playing_video));
+    assert!(Arc::ptr_eq(&driven[1], &has_elem_paused));
+    assert!(host.commands.contains(&Command::Create {
+        url: "https://cdn.example.com/pre-enable.mp4".into(),
+        kind: Kind::Video,
+        muted: true,
+        volume: 1.0,
+    }));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+
+    // Queue is completely emptied (zero steady-state retention) and repeat drains are no-ops.
+    assert!(crate::lock::lock(&super::PRE_ENABLE_VIDEO).is_empty());
+    let mut second_drain = 0usize;
+    super::drain_pre_enable_video(|_| false, |_| second_drain += 1);
+    assert_eq!(second_drain, 0);
+}

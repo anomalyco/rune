@@ -354,9 +354,43 @@ unsafe impl Send for Native {}
 static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// Video clips whose `play()` ran before `enable_playback()` (for example before `App::run()`).
-/// Drained once in [`enable`] so steady-state retention is zero.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-static PRE_ENABLE_VIDEO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+/// Drained once in `enable()` so steady-state retention is zero.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+static PRE_ENABLE_VIDEO: std::sync::Mutex<Vec<std::sync::Weak<super::Shared>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records a playing video clip while `playback_enabled()` is still `false` (deduplicated by
+/// allocation pointer and pruning dead weak entries).
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+fn queue_pre_enable_video(shared: &std::sync::Arc<super::Shared>) {
+    if shared.kind == super::Kind::Video && crate::lock::lock(&shared.ctl).playing() {
+        let weak = std::sync::Arc::downgrade(shared);
+        let mut pending = crate::lock::lock(&PRE_ENABLE_VIDEO);
+        pending.retain(|w| w.strong_count() > 0);
+        if !pending.iter().any(|w| w.ptr_eq(&weak)) {
+            pending.push(weak);
+        }
+    }
+}
+
+/// Drains `PRE_ENABLE_VIDEO` via `std::mem::take` (zero steady-state retention) and invokes
+/// `drive_clip` for each live clip that already has a DOM element or still wants playback.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+fn drain_pre_enable_video(
+    mut has_element: impl FnMut(&super::Shared) -> bool,
+    mut drive_clip: impl FnMut(&std::sync::Arc<super::Shared>),
+) {
+    let pending: Vec<std::sync::Weak<super::Shared>> =
+        std::mem::take(&mut *crate::lock::lock(&PRE_ENABLE_VIDEO));
+    for weak in pending {
+        let Some(clip) = weak.upgrade() else { continue };
+        let elem = has_element(&clip);
+        let wants_play = crate::lock::lock(&clip.ctl).playing();
+        if elem || wants_play {
+            drive_clip(&clip);
+        }
+    }
+}
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 struct DomMediaHost<'a> {
@@ -594,15 +628,7 @@ pub(super) fn enable() {
     for clip in audio_clips {
         drive(&clip);
     }
-    let pending_video: Vec<Weak<Shared>> = std::mem::take(&mut *lock(&PRE_ENABLE_VIDEO));
-    for weak in pending_video {
-        let Some(clip) = weak.upgrade() else { continue };
-        let has_element = lock(&clip.native).element.is_some();
-        let wants_play = lock(&clip.ctl).playing();
-        if has_element || wants_play {
-            drive(&clip);
-        }
-    }
+    drain_pre_enable_video(|clip| lock(&clip.native).element.is_some(), drive);
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -622,14 +648,7 @@ pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, S
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn apply(shared: &Arc<Shared>) {
     if !playback_enabled() {
-        if shared.kind == Kind::Video && lock(&shared.ctl).playing() {
-            let weak = Arc::downgrade(shared);
-            let mut pending = lock(&PRE_ENABLE_VIDEO);
-            pending.retain(|w| w.strong_count() > 0);
-            if !pending.iter().any(|w| w.ptr_eq(&weak)) {
-                pending.push(weak);
-            }
-        }
+        queue_pre_enable_video(shared);
         return;
     }
     let should_drive = shared.kind == Kind::Audio
