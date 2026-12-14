@@ -534,6 +534,7 @@ impl SharedCore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
         let rejected = {
             let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
@@ -572,6 +573,12 @@ impl SharedCore {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    pub(crate) fn push_web_overlay(&self, builder: crate::platform::web_math::in_canvas::WebOverlayBuilder) {
+        crate::sync::lock_unpoisoned(&self.web_overlays).push(builder);
+        self.wake();
+    }
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(target_arch = "wasm32"))]
@@ -686,6 +693,7 @@ impl<S: 'static> AppHandle<S> {
     /// For conditional updates that may leave state unchanged, call
     /// [`Tx::request_urgent_frame`](crate::Tx::request_urgent_frame) inside
     /// [`update_if`](Self::update_if) when returning `true`.
+    #[inline]
     pub fn update_urgent(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {
         self.update_if(move |s, tx| {
             f(s, tx);
@@ -704,6 +712,7 @@ impl<S: 'static> AppHandle<S> {
     /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
     /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
     /// frame turn; web (`wasm32`) returns a disconnected handle.
+    #[inline]
     pub fn overlay<T: 'static>(
         &self,
         build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
@@ -721,8 +730,7 @@ impl<S: 'static> AppHandle<S> {
         {
             if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
             let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
-            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
-            self.shared.core.wake();
+            self.shared.core.push_web_overlay(builder);
             handle
         }
     }
@@ -736,9 +744,11 @@ pub(crate) trait DrainRuntime<S: 'static> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
+    #[inline]
     fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
         self.update_if_ordered(f)
     }
+    #[inline]
     fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
         self.core_mut()
     }
@@ -746,9 +756,11 @@ impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: 'static> DrainRuntime<S> for crate::runtime::HostRuntime<S> {
+    #[inline]
     fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
         self.update_if_ordered(f)
     }
+    #[inline]
     fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
         self.core_mut()
     }

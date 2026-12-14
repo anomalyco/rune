@@ -33,7 +33,6 @@ pub(super) struct Counts {
     pub(super) samplers: u8,
 }
 
-#[derive(Debug)]
 pub(crate) struct BindGroupLayout {
     /// Sorted by binding.
     entries: Arc<[wgpu::BindGroupLayoutEntry]>,
@@ -41,12 +40,10 @@ pub(crate) struct BindGroupLayout {
     valid: bool,
 }
 
-#[derive(Debug)]
 pub(crate) struct PipelineLayout {
     pub(super) raw: Arc<LayoutRaw>,
 }
 
-#[derive(Debug)]
 pub(crate) struct LayoutRaw {
     /// `true` when constructed from an invalid `BindGroupLayout` or when slot allocation failed.
     pub(super) invalid: bool,
@@ -90,12 +87,11 @@ impl LayoutRaw {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct BindGroup {
     pub(super) raw: Arc<GroupRaw>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct GroupRaw {
     /// `true` when created from an invalid layout or referencing any failed buffer, view, sampler, or external texture.
     pub(super) invalid: bool,
@@ -150,6 +146,7 @@ pub(super) struct BufferBind {
 }
 
 send_sync!(GroupRaw);
+super::shader::debug_stub!(BindGroupLayout, PipelineLayout, LayoutRaw, BindGroup, GroupRaw);
 
 /// The bind target an entry takes in a stage, advancing `counts` with overflow checks.
 fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<msl::BindTarget, String> {

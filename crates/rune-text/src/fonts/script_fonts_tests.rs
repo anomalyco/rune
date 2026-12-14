@@ -1,0 +1,130 @@
+use icu_properties::CodePointMapData;
+use icu_properties::props::Script as UScript;
+
+use super::{build_script_map, char_script_tag, script_iso_tag, script_runs};
+
+#[test]
+fn const_iso15924_table_maps_major_and_recent_scripts() {
+    let cases = [
+        (UScript::Common, *b"Zyyy"),
+        (UScript::Inherited, *b"Zinh"),
+        (UScript::Unknown, *b"Zzzz"),
+        (UScript::Latin, *b"Latn"),
+        (UScript::Arabic, *b"Arab"),
+        (UScript::Devanagari, *b"Deva"),
+        (UScript::Han, *b"Hani"),
+        (UScript::Hiragana, *b"Hira"),
+        (UScript::Katakana, *b"Kana"),
+        (UScript::Hangul, *b"Hang"),
+        (UScript::Thai, *b"Thai"),
+        (UScript::Myanmar, *b"Mymr"),
+        (UScript::Khmer, *b"Khmr"),
+        (UScript::Lao, *b"Laoo"),
+        (UScript::Cyrillic, *b"Cyrl"),
+        (UScript::Greek, *b"Grek"),
+        (UScript::Hebrew, *b"Hebr"),
+        (UScript::Syriac, *b"Syrc"),
+        (UScript::Ethiopic, *b"Ethi"),
+        (UScript::Armenian, *b"Armn"),
+        (UScript::Bengali, *b"Beng"),
+        (UScript::Bopomofo, *b"Bopo"),
+        (UScript::Cherokee, *b"Cher"),
+        (UScript::Coptic, *b"Copt"),
+        (UScript::Georgian, *b"Geor"),
+        (UScript::Gujarati, *b"Gujr"),
+        (UScript::Gurmukhi, *b"Guru"),
+        (UScript::Kannada, *b"Knda"),
+        (UScript::Malayalam, *b"Mlym"),
+        (UScript::Mongolian, *b"Mong"),
+        (UScript::Oriya, *b"Orya"),
+        (UScript::Sinhala, *b"Sinh"),
+        (UScript::Tamil, *b"Taml"),
+        (UScript::Telugu, *b"Telu"),
+        (UScript::Thaana, *b"Thaa"),
+        (UScript::Tibetan, *b"Tibt"),
+        (UScript::CanadianAboriginal, *b"Cans"),
+        (UScript::Yi, *b"Yiii"),
+        (UScript::Braille, *b"Brai"),
+        (UScript::MathematicalNotation, *b"Zmth"),
+        (UScript::Symbols, *b"Zsym"),
+        (UScript::SymbolsEmoji, *b"Zsye"),
+        (UScript::Blis, *b"Blis"),
+        (UScript::Adlam, *b"Adlm"),
+        (UScript::Garay, *b"Gara"),
+        (UScript::Sunuwar, *b"Sunu"),
+        (UScript::BeriaErfe, *b"Berf"),
+        (UScript::Sidetic, *b"Sidt"),
+        (UScript::TaiYo, *b"Tayo"),
+        (UScript::TolongSiki, *b"Tols"),
+        (UScript::TraditionalHanWithLatin, *b"Hntl"),
+    ];
+
+    for (script, expected) in cases {
+        let got = script_iso_tag(script);
+        assert_eq!(got, Some(expected), "ISO 15924 mismatch for {script:?}");
+        assert!(expected[0].is_ascii_uppercase());
+        assert!(expected[1..].iter().all(u8::is_ascii_lowercase));
+    }
+}
+
+#[test]
+fn unicode_codepoints_map_to_expected_iso15924_tags() {
+    let map = CodePointMapData::<UScript>::new();
+    let samples = [
+        ('A', *b"Latn"),
+        ('ش', *b"Arab"),
+        ('अ', *b"Deva"),
+        ('漢', *b"Hani"),
+        ('あ', *b"Hira"),
+        ('ア', *b"Kana"),
+        ('한', *b"Hang"),
+        ('ก', *b"Thai"),
+        ('က', *b"Mymr"),
+        ('ក', *b"Khmr"),
+        ('ກ', *b"Laoo"),
+        ('Я', *b"Cyrl"),
+        ('Ω', *b"Grek"),
+        ('א', *b"Hebr"),
+        ('ܐ', *b"Syrc"),
+        ('ሀ', *b"Ethi"),
+    ];
+    for (ch, expected) in samples {
+        let script = map.get(ch);
+        assert_eq!(
+            script_iso_tag(script),
+            Some(expected),
+            "codepoint {ch:?} ({script:?}) must map to {:?}",
+            std::str::from_utf8(&expected),
+        );
+    }
+}
+
+#[test]
+fn char_script_tag_and_script_runs_preserve_marks_and_extensions() {
+    let registered = build_script_map([
+        (b"Hebr", "SBL Hebrew"),
+        (b"Arab", "Scheherazade New"),
+        (b"Deva", "Noto Sans Devanagari"),
+        (b"Thai", "Noto Sans Thai"),
+    ]);
+
+    assert_eq!(char_script_tag('ש', &registered), Some(*b"Hebr"));
+    assert_eq!(char_script_tag('ع', &registered), Some(*b"Arab"));
+    assert_eq!(char_script_tag('क', &registered), Some(*b"Deva"));
+    assert_eq!(char_script_tag('ก', &registered), Some(*b"Thai"));
+    assert_eq!(char_script_tag('A', &registered), None);
+    assert_eq!(char_script_tag(' ', &registered), None);
+
+    // Hebrew with niqqud (Inherited) + Arabic with Arabic comma (Common with Script_Extensions).
+    let sample = "hi שָׁלוֹם عربي، ภาษาไทย!";
+    let runs = script_runs(sample, &registered);
+    let slices: Vec<(&str, [u8; 4])> = runs.into_iter().map(|(r, t)| (&sample[r], t)).collect();
+    assert_eq!(
+        slices,
+        vec![
+            ("שָׁלוֹם", *b"Hebr"),
+            ("عربي،", *b"Arab"),
+            ("ภาษาไทย", *b"Thai"),
+        ],
+    );
+}

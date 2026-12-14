@@ -684,7 +684,7 @@ fn tracked_cx_invalidation_rebuilds_only_views_that_query_keymap_state() {
     let after_mount = builds.get();
 
     click(&mut rt, "editor");
-    assert_eq!(builds.get(), after_mount + 1, "focus move commits once without extra keymap invalidation");
+    assert_eq!(builds.get(), after_mount, "in-place focus move does not rebuild non-querying view");
     let after_focus = builds.get();
     rt.key(ctrl('k'));
     rt.frame(0.0);

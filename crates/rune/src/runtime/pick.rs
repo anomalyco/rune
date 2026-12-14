@@ -1,7 +1,7 @@
 //! Point picking (`Runtime::element_at`, `elements_at`, `*_with`, `*_in`, `contains`) and
 //! picking options (`Pick`, `Picked`).
 use super::*;
-use super::types::NodePath;
+use super::types::{NodeKey, NodePath};
 
 /// An element [`Runtime::element_at`] found.
 ///
@@ -10,7 +10,7 @@ use super::types::NodePath;
 #[derive(Clone)]
 pub struct Picked {
     path: NodePath,
-    key: Option<Rc<str>>,
+    key: NodeKey,
     rect: [f32; 4],
     local: [f32; 2],
     /// [`El::data`] values from the picked element up to the root, nearest first.

@@ -273,6 +273,13 @@ impl RuntimeCore {
         }
         if !ext_mod {
             match self.focus_key(app, ev, shown, layer_scope, one) {
+                focus::FocusKeyOutcome::Local => {
+                    return if !self.commit.dirty && !one.frame_work() {
+                        input::KeyOutcome::Local
+                    } else {
+                        Handled
+                    };
+                }
                 focus::FocusKeyOutcome::Handled => return Handled,
                 focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
                 focus::FocusKeyOutcome::Ignored => {}
@@ -572,20 +579,21 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
     #[inline]
     pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
     }
 
     fn with_focused_state_dyn(
         &mut self,
         app: &mut dyn AppDriver,
         f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome,
+        app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
         if self.focused_input_disabled() { return false; }
@@ -607,14 +615,16 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let Some((saved_overrides, before_fp, before_sel)) = access(app.states()).map(|edit| {
+        let use_rev_change = !app_closure && !secure;
+        let Some((saved_overrides, before_fp, before_rev, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
-            let before_fp = change.as_ref().map(|_| edit.text_fingerprint());
-            (saved, before_fp, edit.caret_stamp())
+            let before_fp = (change.is_some() && !use_rev_change).then(|| edit.text_fingerprint());
+            let before_rev = edit.content_revision();
+            (saved, before_fp, before_rev, edit.caret_stamp())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -629,7 +639,13 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && access(app.states()).is_some_and(|e| before_fp != Some(e.text_fingerprint()))
+            && access(app.states()).is_some_and(|e| {
+                if use_rev_change {
+                    e.content_revision() != before_rev
+                } else {
+                    before_fp != Some(e.text_fingerprint())
+                }
+            })
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }

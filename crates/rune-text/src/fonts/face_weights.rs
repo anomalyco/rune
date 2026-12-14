@@ -386,7 +386,7 @@ pub(crate) fn register_canonical_blob_with(
 /// Initializes the process-wide shared default font collection (`SharedDefaultFonts::global()`)
 /// on the calling thread so the first window's `TextSystem::for_window` hits an already-warmed
 /// `OnceLock`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn warm_default_fonts() {
     let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
@@ -396,7 +396,7 @@ pub fn warm_default_fonts() {
 /// when `fonts` is empty, or `SharedDefaultFonts::for_custom(fonts)` when non-empty) on the
 /// calling thread so the first window's `TextSystem::for_window` hits an already-warmed `OnceLock`
 /// without parsing unused bundled default fonts.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
     if fonts.is_empty() {
@@ -406,7 +406,7 @@ pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 thread_local! {
     static BOOT_ASYNC_WAKER: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
         const { std::cell::RefCell::new(None) };
@@ -415,7 +415,7 @@ thread_local! {
 /// Runs `f` with a thread-local async system-fallback waker active so `TextSystem::for_window`
 /// enables non-blocking background system fallbacks before running `load_installed` /
 /// `load_slot_fallbacks`. Restores the previous slot on return or unwind.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn with_boot_async_system_fallbacks<R>(
     waker: Arc<dyn Fn() + Send + Sync>,
@@ -433,7 +433,8 @@ pub fn with_boot_async_system_fallbacks<R>(
 }
 
 /// Returns a clone of the active thread-local boot async fallback waker, if any.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(all(target_arch = "wasm32", not(target_os = "unknown")), allow(dead_code))]
 pub(crate) fn boot_async_fallback_waker() -> Option<Arc<dyn Fn() + Send + Sync>> {
     BOOT_ASYNC_WAKER.with(|slot| slot.borrow().clone())
 }

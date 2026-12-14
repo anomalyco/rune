@@ -326,6 +326,37 @@ impl RuntimeCore {
         }
     }
 
+    /// Skips rebuilding `pinned_unmounted_paths` when `path_ids` is already pruned and every
+    /// tracked unmounted pin still holds scroll, growth, or reveal state, keeping repeated
+    /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
+    fn prune_path_ids_if_needed(&mut self) {
+        let already_pruned = !self.tree.parked_paths_exact
+            && self.commit.memo.parked.parked_id_count() == 0
+            && self.tree.retired_paths.is_empty()
+            && self.tree.path_ids.len()
+                == self
+                    .tree
+                    .node_index
+                    .len()
+                    .saturating_add(self.tree.pinned_unmounted_paths.len())
+            && self.tree.pinned_unmounted_paths.iter().all(|path| {
+                self.tree.path_ids.get(path.as_str()).is_some_and(|id| {
+                    !self.tree.node_index.contains_key(id)
+                        && (self.scroll.scrolls.contains_key(id)
+                            || self.motion.stacks.contains_key(id)
+                            || self.motion.grows.contains_key(id)
+                            || self.motion.has_reveal(*id))
+                })
+            });
+        if already_pruned {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            self.tree.retired_paths = Vec::new();
+            types::NodePath::without_retired_tracking(types::NodePath::clear_retired);
+            return;
+        }
+        self.prune_path_ids();
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
     /// stale text layouts (keeping the last commit and every layout or elision still held by a
     /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
@@ -344,7 +375,7 @@ impl RuntimeCore {
         // references from prior commits drop their strong counts on this pass; if zero view
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
-        self.prune_path_ids();
+        self.prune_path_ids_if_needed();
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
@@ -370,7 +401,7 @@ impl RuntimeCore {
     /// dirty or disturbing mounted views or active loops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
-        self.prune_path_ids();
+        self.prune_path_ids_if_needed();
         self.commit.trim_after_view_close();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
@@ -427,7 +458,7 @@ impl RuntimeCore {
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.prune_path_ids();
+        self.prune_path_ids_if_needed();
         self.commit.rest();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();

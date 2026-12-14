@@ -86,6 +86,111 @@ pub struct PlacedLineWidget {
     pub height: f32,
 }
 
+/// Top-two paragraph width summary (`max`, strictly narrower `second`, and `max_count` holders of
+/// `max`) so shrinking the widest paragraph on Backspace resolves the new document max in O(1)
+/// without scanning every paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Top2Width {
+    pub(super) max: f32,
+    pub(super) second: f32,
+    pub(super) max_count: u32,
+}
+
+impl Top2Width {
+    #[inline]
+    pub(super) fn push(&mut self, w: f32) {
+        if w > self.max {
+            self.second = self.max;
+            self.max = w;
+            self.max_count = 1;
+        } else if w == self.max {
+            self.max_count = self.max_count.saturating_add(1);
+        } else if w > self.second {
+            self.second = w;
+        }
+    }
+
+    pub(super) fn scan_paragraphs(paragraphs: &[Paragraph]) -> (Self, Self) {
+        let (mut w, mut fw) = (Self::default(), Self::default());
+        for p in paragraphs {
+            w.push(p.widths[0]);
+            fw.push(p.widths[1]);
+        }
+        (w, fw)
+    }
+
+    pub(super) fn try_update(
+        self,
+        old_max_hits: u32,
+        old_touched_second: bool,
+        new_mid: Self,
+    ) -> Option<Self> {
+        if self.max_count == u32::MAX {
+            return None;
+        }
+        if self.max == 0.0 {
+            return if new_mid.max > 0.0 { Some(new_mid) } else { None };
+        }
+        let rem_max_count = self.max_count.checked_sub(old_max_hits)?;
+        if rem_max_count > 0 {
+            if !old_touched_second {
+                let mut out = Self {
+                    max: self.max,
+                    second: self.second,
+                    max_count: rem_max_count,
+                };
+                if new_mid.max_count > 0 {
+                    if new_mid.max > out.max {
+                        out.second = out.max.max(new_mid.second);
+                        out.max = new_mid.max;
+                        out.max_count = new_mid.max_count;
+                    } else if new_mid.max == out.max {
+                        out.max_count = out.max_count.saturating_add(new_mid.max_count);
+                        if new_mid.second > out.second {
+                            out.second = new_mid.second;
+                        }
+                    } else if new_mid.max > out.second {
+                        out.second = new_mid.max;
+                    }
+                }
+                return Some(out);
+            }
+            if new_mid.max_count > 0 {
+                if new_mid.max > self.max {
+                    return Some(Self {
+                        max: new_mid.max,
+                        second: self.max.max(new_mid.second),
+                        max_count: new_mid.max_count,
+                    });
+                }
+                if new_mid.max < self.max && new_mid.max >= self.second {
+                    return Some(Self {
+                        max: self.max,
+                        second: new_mid.max,
+                        max_count: rem_max_count,
+                    });
+                }
+                if new_mid.max == self.max && new_mid.second >= self.second {
+                    return Some(Self {
+                        max: self.max,
+                        second: new_mid.second,
+                        max_count: rem_max_count.saturating_add(new_mid.max_count),
+                    });
+                }
+            }
+            return None;
+        }
+        if !old_touched_second && new_mid.max_count > 0 && new_mid.max > self.second {
+            return Some(Self {
+                max: new_mid.max,
+                second: self.second.max(new_mid.second),
+                max_count: new_mid.max_count,
+            });
+        }
+        None
+    }
+}
+
 /// Process-monotonic non-zero identity of a [`ParagraphLayout`], preventing heap-address ABA
 /// across commits without pinning an `Rc` in per-commit scratch buffers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -264,6 +369,13 @@ impl ParagraphLayout {
         super::keying::note_edit_hint(ptr, len, model_id, rev, text_hash, last_edit);
     }
 
+    /// Binds a commit-certified `shape_key` to a previously noted edit hint for
+    /// `(ptr, len, text_hash)` so `reuse_bounds` verifies document identity in O(1).
+    #[doc(hidden)]
+    pub fn certify_edit_hint_shape(ptr: usize, len: usize, text_hash: u64, shape_key: u64) {
+        super::keying::certify_edit_hint_shape(ptr, len, text_hash, shape_key);
+    }
+
     /// Process-monotonic non-zero identity of this layout, stamped whenever a layout is built,
     /// filled (`fill_paragraphs`), or updated (`with_span_proof`).
     #[inline]
@@ -333,7 +445,11 @@ impl ParagraphLayout {
 
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
         let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
-        Self { id: ParagraphLayoutId::next(), paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: keyed.clone() }
+        let mut next_keyed = keyed.clone();
+        if lazy.is_none() && let Some(k) = next_keyed.as_mut() {
+            k.refresh_metrics(&paragraphs, height, !line_widgets.is_empty());
+        }
+        Self { id: ParagraphLayoutId::next(), paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
     }
 
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {

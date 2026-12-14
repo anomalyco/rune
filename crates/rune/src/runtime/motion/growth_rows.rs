@@ -121,6 +121,13 @@ impl RuntimeCore {
             self.apply_frozen_ride_dy(n_nodes, false);
             return;
         }
+        for stack in self.motion.stacks.values_mut() {
+            if !stack.shut_exits.is_empty() {
+                stack.shut_exits.retain(|id| {
+                    matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                });
+            }
+        }
         let mut emptied = Vec::new();
         let mut any_row_unsettled = false;
         for (cid, stack) in &self.motion.stacks {
@@ -248,7 +255,12 @@ impl RuntimeCore {
         // stack.order (including its gap), but its retained paint must stay clipped.
         for id in self.scene.exiting() {
             if let Some(&i) = self.tree.node_index.get(id)
-                && self.tree.nodes[i].parent().is_some_and(|p| self.motion.stacks.contains_key(&self.tree.nodes[p].id))
+                && self.tree.nodes[i].parent().is_some_and(|p| {
+                    self.motion
+                        .stacks
+                        .get(&self.tree.nodes[p].id)
+                        .is_some_and(|stack| stack.shut_exits.contains(id))
+                })
                 && self.tree.nodes[i].in_flow()
                 && !self.motion.grows.contains_key(id)
             {

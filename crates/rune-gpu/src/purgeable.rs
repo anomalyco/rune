@@ -18,7 +18,7 @@ pub enum PurgeableState {
 }
 
 impl PurgeableState {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", feature = "wgpu-metal-fallback"))]
     pub(crate) const fn to_mtl_raw(self) -> usize {
         match self {
             Self::KeepCurrent => 1,
@@ -28,7 +28,7 @@ impl PurgeableState {
         }
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback")))]
     pub(crate) const fn from_mtl_raw(raw: usize) -> Self {
         match raw {
             1 => Self::KeepCurrent,
@@ -61,7 +61,7 @@ impl PurgeableState {
 /// When promoting a volatile texture back to [`PurgeableState::NonVolatile`], a returned previous
 /// state of [`PurgeableState::Empty`] means the OS reclaimed its backing pages and the caller must
 /// discard and reload the texture before sampling it.
-#[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn set_texture_purgeable(
     texture: &wgpu::Texture,
@@ -73,6 +73,7 @@ pub fn set_texture_purgeable(
         if let Some(prev) = crate::metal::set_texture_purgeable(texture, state) {
             return Some(prev);
         }
+        #[cfg(feature = "wgpu-metal-fallback")]
         // SAFETY: `as_hal::<Metal>` borrows the live `wgpu-hal` Metal texture wrapper without
         // mutating `wgpu` ownership invariants; its `raw_handle()` is a live `MTLTexture` object
         // conforming to `MTLResource`, and `setPurgeableState:` takes/returns `NSUInteger`.
@@ -89,7 +90,7 @@ pub fn set_texture_purgeable(
 }
 
 /// Whether `device` supports purgeable GPU textures via [`set_texture_purgeable`].
-#[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", any(feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(unused_variables))]
 #[allow(unsafe_code)]
 pub fn supports_purgeable_textures(device: &wgpu::Device) -> bool {
     #[cfg(target_vendor = "apple")]
@@ -98,8 +99,11 @@ pub fn supports_purgeable_textures(device: &wgpu::Device) -> bool {
         if crate::metal::device_identity(device).is_some() {
             return true;
         }
+        #[cfg(feature = "wgpu-metal-fallback")]
         // SAFETY: read-only check for wgpu's Metal HAL backend on Apple targets.
         return unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_some();
+        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        return false;
     }
     #[cfg(not(target_vendor = "apple"))]
     false

@@ -12,9 +12,7 @@ use super::*;
 ///
 /// let spec = AppSpec::new("Draft", (480.0, 320.0), || true, |_, _| el());
 /// App::new(spec)
-///     .on_close_request(|has_unsaved, _| {
-///         if *has_unsaved { CloseResponse::Defer } else { CloseResponse::Close }
-///     })
+///     .on_close_request(|dirty, _| if *dirty { CloseResponse::Defer } else { CloseResponse::Close })
 ///     .run();
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,44 +32,35 @@ pub(crate) enum TurnScope<S> {
     WithKey { enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>) },
 }
 
-impl<S> Clone for TurnScope<S> {
-    fn clone(&self) -> Self { *self }
-}
-
+impl<S> Clone for TurnScope<S> { fn clone(&self) -> Self { *self } }
 impl<S> Copy for TurnScope<S> {}
 
 impl<S> TurnScope<S> {
+    #[inline]
     pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
         match self {
-            Self::Simple { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state);
-                #[cfg(not(feature = "hot"))]
-                enter(state);
-            }
-            Self::WithKey { enter, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", enter, state, key);
-                #[cfg(not(feature = "hot"))]
-                enter(state, key);
-            }
+            #[cfg(feature = "hot")]
+            Self::Simple { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state),
+            #[cfg(not(feature = "hot"))]
+            Self::Simple { enter, .. } => enter(state),
+            #[cfg(feature = "hot")]
+            Self::WithKey { enter, .. } => crate::hot::patched_or_original!("turn_scope::enter", enter, state, key),
+            #[cfg(not(feature = "hot"))]
+            Self::WithKey { enter, .. } => enter(state, key),
         }
     }
 
+    #[inline]
     pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
         match self {
-            Self::Simple { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state);
-                #[cfg(not(feature = "hot"))]
-                leave(state);
-            }
-            Self::WithKey { leave, .. } => {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", leave, state, key);
-                #[cfg(not(feature = "hot"))]
-                leave(state, key);
-            }
+            #[cfg(feature = "hot")]
+            Self::Simple { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state),
+            #[cfg(not(feature = "hot"))]
+            Self::Simple { leave, .. } => leave(state),
+            #[cfg(feature = "hot")]
+            Self::WithKey { leave, .. } => crate::hot::patched_or_original!("turn_scope::leave", leave, state, key),
+            #[cfg(not(feature = "hot"))]
+            Self::WithKey { leave, .. } => leave(state, key),
         }
     }
 }
@@ -769,10 +758,8 @@ impl<S: 'static> App<S> {
     /// [`Runtime::with_window`](crate::Runtime::with_window)). Use [`Self::turn_scope_with_key`]
     /// to also receive the active window's key. Replaces any earlier `turn_scope` or
     /// `turn_scope_with_key` on this app.
-    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self { self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave }); self }
 
     /// Like [`Self::turn_scope`], but passes the active window's key (`Option<&str>`, matching
     /// [`Cx::window_key`](crate::Cx::window_key) and [`Tx::window_key`](crate::Tx::window_key))
@@ -790,28 +777,16 @@ impl<S: 'static> App<S> {
     /// use rune::{App, AppSpec, el};
     ///
     /// #[derive(Default)]
-    /// struct State {
-    ///     active: Option<u32>,
-    ///     per_window: HashMap<String, u32>,
-    /// }
-    ///
+    /// struct State { active: Option<u32>, per_window: HashMap<String, u32> }
     /// fn enter(s: &mut State, key: Option<&str>) {
-    ///     if let Some(k) = key {
-    ///         s.active = s.per_window.remove(k).or(Some(0));
-    ///     }
+    ///     if let Some(k) = key { s.active = s.per_window.remove(k).or(Some(0)); }
     /// }
-    ///
     /// fn leave(s: &mut State, key: Option<&str>) {
-    ///     if let (Some(k), Some(v)) = (key, s.active.take()) {
-    ///         s.per_window.insert(k.to_owned(), v);
-    ///     }
+    ///     if let (Some(k), Some(v)) = (key, s.active.take()) { s.per_window.insert(k.to_owned(), v); }
     /// }
-    ///
     /// let _app = App::new(AppSpec::new("Main", (480.0, 320.0), State::default, |_, _| el()))
     ///     .turn_scope_with_key(enter, leave);
     /// ```
-    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self {
-        self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave });
-        self
-    }
+    #[inline]
+    pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self { self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave }); self }
 }

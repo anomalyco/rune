@@ -649,11 +649,16 @@ impl TextSystem {
         let (mut l, source) = if let Some(&prev) = self.shapes.get(&shape_key) {
             let entry = self.layouts.get_mut(&prev)?;
             if plain_single && entry.fits_single_line(max_width) {
+                let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
                 if max_width.is_some() {
                     entry.clear_unconstrained();
                 }
-                return Some(entry.value.clone());
+                let hit = entry.value.clone();
+                if was_used != g {
+                    self.layouts.note_used_touch(g, cost, was_promoted);
+                }
+                return Some(hit);
             }
             // Keep both definite widths used by distinct nodes this commit.
             // When the current width is held, try the previous frame's freed
@@ -768,7 +773,7 @@ impl TextSystem {
         };
         self.layouts.insert(key, entry);
         self.layouts.prime_l1(key, g, &l);
-        if max_width.is_some() || !matches!(source, Source::Shared(_)) {
+        if max_width.is_some_and(|w| w > 0.0) || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }
         Some(l)

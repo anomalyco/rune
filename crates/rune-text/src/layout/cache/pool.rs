@@ -197,26 +197,46 @@ impl Cache<Rc<Layout<Ink>>> {
         }
     }
 
+    #[inline]
+    pub(super) fn remove_recycling_deferred(
+        &mut self,
+        k: &u64,
+        shapes: &mut ShapeIndex,
+        layout_ids: &mut crate::layout::id::LayoutIds,
+    ) -> bool {
+        let Some(e) = self.map.remove(k) else {
+            return false;
+        };
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
+        self.note_removed_entry(e.used, e.cost, e.is_promoted());
+        self.bytes -= e.cost as u64;
+        shapes.note_evicted(e.shape, *k);
+        layout_ids.forget(&e.value);
+        self.tracker.with_mut(|tr| e.value.tracker_release(tr));
+        LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
+        true
+    }
+
+    #[inline]
+    pub(super) fn finish_recycling_batch(&mut self) {
+        self.prune_detached();
+        self.sync_gauge();
+        self.sync_recycled_gauge();
+    }
+
     pub(super) fn remove_recycling(
         &mut self,
         k: &u64,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
     ) {
-        let Some(e) = self.map.remove(k) else {
-            return;
-        };
-        if let Some(l1) = self.l1.as_deref_mut() {
-            l1.evict_slot(*k);
+        if self.remove_recycling_deferred(k, shapes, layout_ids) {
+            self.sync_gauge();
+            self.sync_recycled_gauge();
         }
-        self.l1_len = self.map.len();
-        self.bytes -= e.cost as u64;
-        self.sync_gauge();
-        shapes.note_evicted(e.shape, *k);
-        layout_ids.forget(&e.value);
-        self.tracker.with_mut(|tr| e.value.tracker_release(tr));
-        LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
-        self.sync_recycled_gauge();
     }
 
     pub(super) fn retain_evicting(
@@ -230,11 +250,20 @@ impl Cache<Rc<Layout<Ink>>> {
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
+        let used_gen = self.used_gen;
+        let used_gen_bytes = &mut self.used_gen_bytes;
+        let prob_bytes = &mut self.prob_bytes;
         let pool = &mut self.recycle;
         let l1 = &mut self.l1;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
+                if e.used == used_gen {
+                    *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                }
+                if !e.is_promoted() {
+                    *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                }
                 evicted = true;
                 if let Some(l1) = l1.as_deref_mut() {
                     l1.evict_slot(k);
@@ -278,9 +307,18 @@ impl Cache<Rc<ParagraphLayout>> {
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
+        let used_gen = self.used_gen;
+        let used_gen_bytes = &mut self.used_gen_bytes;
+        let prob_bytes = &mut self.prob_bytes;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
+                if e.used == used_gen {
+                    *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                }
+                if !e.is_promoted() {
+                    *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                }
                 if let Some(tr) = tr.as_deref_mut() {
                     e.value.tracker_release(tr);
                 }

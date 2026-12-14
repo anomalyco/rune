@@ -144,13 +144,48 @@ impl LayoutStore {
         child_mark: usize,
         children_dirty: bool,
     ) -> (SlotId, bool) {
+        self.sync_node_hinted(
+            key,
+            None,
+            node_idx,
+            style,
+            measure,
+            force_measure_dirty,
+            child_mark,
+            children_dirty,
+        )
+    }
+
+    /// Reconciles one node in post-order using an optional previous-commit [`SlotId`] hint.
+    /// Verifies `self.slot_owns_key(key, hint)` in one slice load before falling back to
+    /// `dense_by_key` / `sparse_by_key`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_node_hinted(
+        &mut self,
+        key: u64,
+        hint: Option<SlotId>,
+        node_idx: u32,
+        style: CompactStyle,
+        measure: Option<u64>,
+        force_measure_dirty: bool,
+        child_mark: usize,
+        children_dirty: bool,
+    ) -> (SlotId, bool) {
         let new_kids = &self.child_scratch[child_mark..];
         let child_start = self.curr_children.len() as u32;
         let child_len = new_kids.len() as u32;
         debug_assert!(child_len <= CHILD_LEN_MASK);
         self.curr_children.extend_from_slice(new_kids);
 
-        if let Some(s) = self.key_get(key) {
+        let existing = match hint {
+            Some(h) if self.slot_owns_key(key, h) => {
+                debug_assert_eq!(self.key_get(key), Some(h.0));
+                Some(h.0)
+            }
+            _ => self.key_get(key),
+        };
+        if let Some(s) = existing {
             debug_assert!(self.slot_owns_key(key, SlotId(s)));
             let idx = s as usize;
             let prev_idx = &mut self.node_idx[idx];

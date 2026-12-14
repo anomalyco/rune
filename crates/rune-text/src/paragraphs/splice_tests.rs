@@ -588,3 +588,187 @@ fn rebreak_unfinished_direct_editor_rejects_incompatible_direction_or_style() {
         "wrap_anywhere at 40px must break long unspaced tokens across multiple lines"
     );
 }
+
+#[test]
+fn splice_o1_head_y_and_fractional_scale_match_cold_build_bit_for_bit() {
+    let style = TextStyle::new(14.0, 400.0);
+    let max_w = Some(260.0);
+
+    for (idx, scale) in [1.0f32, 2.0, 1.25, 1.333_333_4, 1.5].into_iter().enumerate() {
+        let model = 200u64 + idx as u64;
+        let mut ts = local_text_system();
+        let mut doc = (0..18)
+            .map(|i| {
+                if i % 4 == 0 {
+                    format!("Wrapped paragraph {i:02} with enough words to break onto multiple visual lines at narrow width")
+                } else {
+                    format!("Short line {i:02}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rev = 1u64;
+        let mut prev_h = keying::fx_hash_bytes(doc.as_bytes());
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, prev_h, None);
+        let TextLayout::Paragraphs(mut pl) =
+            ts.layout_text(&plain_para_input(&doc, style), true, scale, max_w, Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+
+        // Edit near middle, split with newline, and delete back — verify exact y / y_frac parity.
+        let pos = doc.find("Short line 11").unwrap() + 5;
+        for (at, remove, insert) in [
+            (pos, 0usize, "X"),
+            (pos + 1, 0, "\n"),
+            (pos + 1, 1, ""),
+            (doc.len(), 0, " tail"),
+        ] {
+            let mut next = doc.clone();
+            next.replace_range(at..at + remove, insert);
+            let next_h = keying::fx_hash_bytes(next.as_bytes());
+            let next_rev = rev + 1;
+            let cert_sk = 0x1000_0000_0000_0000u64 ^ next_h ^ (scale.to_bits() as u64);
+            ParagraphLayout::note_edit_hint(
+                next.as_ptr().addr(),
+                next.len(),
+                model,
+                next_rev,
+                next_h,
+                Some((rev, next_rev, prev_h, next_h, at as u32, remove as u32, insert.len() as u32)),
+            );
+            ParagraphLayout::certify_edit_hint_shape(next.as_ptr().addr(), next.len(), next_h, cert_sk);
+            let mut input = plain_para_input(&next, style);
+            input.shape_key = Some(cert_sk);
+            let TextLayout::Paragraphs(inc) = ts.layout_text(
+                &input,
+                true,
+                scale,
+                max_w,
+                Alignment::Start,
+                Some(&TextLayout::Paragraphs(pl.clone())),
+            ) else {
+                panic!("expected ParagraphLayout");
+            };
+            let mut cold_ts = local_text_system();
+            let TextLayout::Paragraphs(cold) =
+                cold_ts.layout_text(&plain_para_input(&next, style), true, scale, max_w, Alignment::Start, None)
+            else {
+                panic!("expected ParagraphLayout");
+            };
+            assert_layouts_identical(&inc, &cold);
+            doc = next;
+            rev = next_rev;
+            prev_h = next_h;
+            pl = inc;
+        }
+    }
+}
+
+#[test]
+fn splice_top2_width_shrink_on_backspace_matches_cold_build() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0;
+    let max_w = None; // Unwrapped so every character changes paragraph width directly.
+    let model = 303u64;
+
+    let mut ts = local_text_system();
+    let mut doc = String::from(
+        "short\nWWWWWWWWWWWWWWWWWWWW\nmedium\nMMMMMMMMMMMMMM\ntiny\nKKKKKKKK",
+    );
+    let mut rev = 1u64;
+    let mut prev_h = keying::fx_hash_bytes(doc.as_bytes());
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, prev_h, None);
+    let TextLayout::Paragraphs(mut pl) =
+        ts.layout_text(&plain_para_input(&doc, style), true, scale, max_w, Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    let k0 = pl.keyed.as_ref().expect("keyed");
+    assert_eq!(k0.exact_int_y, pl.paragraphs.iter().all(|p| p.height.fract() == 0.0));
+    assert_eq!(k0.width_top2.max_count, 1);
+    assert!(k0.width_top2.max > k0.width_top2.second && k0.width_top2.second > 0.0);
+
+    // Repeatedly Backspace the widest paragraph (`W`s) from above `M`s down below `M`s.
+    let line_start = doc.find('W').unwrap();
+    for step in 0..16 {
+        let line_end = doc[line_start..].find('\n').map_or(doc.len(), |i| line_start + i);
+        let del_at = line_end - 1;
+        let mut next = doc.clone();
+        next.remove(del_at);
+        let next_h = keying::fx_hash_bytes(next.as_bytes());
+        let next_rev = rev + 1;
+        ParagraphLayout::note_edit_hint(
+            next.as_ptr().addr(),
+            next.len(),
+            model,
+            next_rev,
+            next_h,
+            Some((rev, next_rev, prev_h, next_h, del_at as u32, 1, 0)),
+        );
+        let TextLayout::Paragraphs(inc) = ts.layout_text(
+            &plain_para_input(&next, style),
+            true,
+            scale,
+            max_w,
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(pl.clone())),
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+        let mut cold_ts = local_text_system();
+        let TextLayout::Paragraphs(cold) =
+            cold_ts.layout_text(&plain_para_input(&next, style), true, scale, max_w, Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+        assert_layouts_identical(&inc, &cold);
+        let inc_k = inc.keyed.as_ref().expect("keyed");
+        let cold_k = cold.keyed.as_ref().expect("keyed");
+        assert_eq!(inc_k.width_top2, cold_k.width_top2, "step {step}: width_top2 parity");
+        assert_eq!(inc_k.full_width_top2, cold_k.full_width_top2, "step {step}: full_width_top2 parity");
+        doc = next;
+        rev = next_rev;
+        prev_h = next_h;
+        pl = inc;
+    }
+
+    // Tie-max case: make two paragraphs share the exact same max width, then shrink one.
+    let mut tie = String::from("AAAAAAAAAA\nAAAAAAAAAA\nBBBB");
+    let h_tie0 = keying::fx_hash_bytes(tie.as_bytes());
+    ParagraphLayout::note_edit_hint(tie.as_ptr().addr(), tie.len(), model + 1, 1, h_tie0, None);
+    let TextLayout::Paragraphs(pl_tie0) =
+        ts.layout_text(&plain_para_input(&tie, style), true, scale, max_w, Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl_tie0.keyed.as_ref().unwrap().width_top2.max_count, 2);
+    tie.remove(9);
+    let h_tie1 = keying::fx_hash_bytes(tie.as_bytes());
+    ParagraphLayout::note_edit_hint(
+        tie.as_ptr().addr(),
+        tie.len(),
+        model + 1,
+        2,
+        h_tie1,
+        Some((1, 2, h_tie0, h_tie1, 9, 1, 0)),
+    );
+    let TextLayout::Paragraphs(pl_tie1) = ts.layout_text(
+        &plain_para_input(&tie, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(pl_tie0)),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    let mut cold_tie_ts = local_text_system();
+    let TextLayout::Paragraphs(cold_tie1) =
+        cold_tie_ts.layout_text(&plain_para_input(&tie, style), true, scale, max_w, Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_layouts_identical(&pl_tie1, &cold_tie1);
+    assert_eq!(pl_tie1.keyed.as_ref().unwrap().width_top2, cold_tie1.keyed.as_ref().unwrap().width_top2);
+}

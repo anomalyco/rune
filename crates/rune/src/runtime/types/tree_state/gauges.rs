@@ -179,8 +179,8 @@ impl TreeState {
                     .saturating_add(rc_hdr)
                     .saturating_add(n.path.len());
             }
-            if let Some(k) = n.key.as_ref()
-                && count_shared(Rc::strong_count(k), k.as_ref(), skip_shared, seen)
+            if let Some((strong, k)) = n.key.shared_heap_info()
+                && count_shared(strong, k, skip_shared, seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }

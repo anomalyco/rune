@@ -513,6 +513,7 @@ features = [
     "NSScreen",
     "NSTextInputClient",
     "NSTextInputContext",
+    "NSTrackingArea",
     "NSView",
     "NSWindow",
     "NSWindowScripting",
