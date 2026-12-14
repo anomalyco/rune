@@ -369,6 +369,7 @@ fn virtual_padded_viewport_reports_end_visible_rows_at_max_scroll() {
                     col()
                         .key("rows")
                         .w_full()
+                        .growth(GrowthSpec::default())
                         .virtual_rows(
                             10,
                             20.0,
