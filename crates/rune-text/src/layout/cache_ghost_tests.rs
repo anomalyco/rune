@@ -61,7 +61,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     }
     let mut glyph_cache = crate::atlas::glyph_cache::GlyphCache::default();
     let budget = 8 * unit + layouts.map_bytes() + paragraphs.map_bytes();
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, &mut glyph_cache, 8, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 8, budget, None, true);
 
     assert!(!layouts.contains_key(&10), "oldest probationary key evicted under 20% probationary cap");
     assert!(layouts.ghost_len() >= 3, "evicted probationary shape keys recorded in ghost ring");
@@ -80,7 +80,7 @@ fn ghost_ring_promotes_reshaped_keys_after_probationary_eviction_and_clears_on_r
     assert!(!layouts.get(&99).unwrap().is_promoted());
 
     // ColdTrim (`recycle = false`) clears the ghost ring immediately.
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, &mut glyph_cache, 9, budget, None, false);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 9, budget, None, false);
     assert_eq!(layouts.ghost_len(), 0, "ColdTrim (recycle=false) must clear ghost ring");
     assert_eq!(layouts.ghost_gauge_bytes(), 0);
 }

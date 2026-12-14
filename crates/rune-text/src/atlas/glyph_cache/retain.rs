@@ -29,7 +29,6 @@ impl GlyphCache {
         self.spare_frame = 0;
         self.spare_ring = VecDeque::new();
         self.spare_ring_bytes = 0;
-        self.spare_ring_frame = 0;
         crate::paragraphs::clear_paragraph_vec_pool();
         crate::paragraphs::clear_paragraph_scratch();
         let frame = self.frame;
@@ -115,9 +114,19 @@ impl GlyphCache {
         if self.spare_frame < frame {
             self.spare = None;
         }
-        if self.spare_ring_frame < frame {
-            self.spare_ring.clear();
-            self.spare_ring_bytes = 0;
+        let mut expired_any = false;
+        while self
+            .spare_ring
+            .front()
+            .is_some_and(|s| s.valid_frame < frame)
+        {
+            if let Some(old) = self.spare_ring.pop_front() {
+                self.spare_ring_bytes = self.spare_ring_bytes.saturating_sub(old.entry.size());
+                expired_any = true;
+            }
+        }
+        if expired_any && self.spare_ring.is_empty() {
+            self.spare_ring.shrink_to_fit();
         }
         let before = self.entries.len();
         for (_, e) in self.entries.extract_if(|_, e| e.layout.strong_count() == 0) {
@@ -126,7 +135,6 @@ impl GlyphCache {
                 &mut self.spare_frame,
                 &mut self.spare_ring,
                 &mut self.spare_ring_bytes,
-                &mut self.spare_ring_frame,
                 e,
                 frame,
             );
@@ -148,7 +156,6 @@ impl GlyphCache {
                         &mut self.spare_frame,
                         &mut self.spare_ring,
                         &mut self.spare_ring_bytes,
-                        &mut self.spare_ring_frame,
                         e,
                         frame,
                     );

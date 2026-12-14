@@ -73,18 +73,49 @@ fn layout_sig(layout: &Layout<Ink>) -> LayoutSig {
     }
 }
 
-fn quad_sig(quads: &[GlyphQuad]) -> Vec<(u32, u32, u32, u32, u32, u32)> {
+#[derive(Debug, PartialEq, Eq)]
+struct QuadSig {
+    rect: [u32; 4],
+    uv: [u32; 2],
+    ink: u32,
+    byte: u32,
+    color: u32,
+    outline: Option<([u32; 2], u32, u32, u32, u32, u32, u32)>,
+    lcd: bool,
+}
+
+fn quad_sig(quads: &[GlyphQuad]) -> Vec<QuadSig> {
     quads
         .iter()
         .map(|q| {
-            (
-                q.rect[0].to_bits(),
-                q.rect[1].to_bits(),
-                q.rect[2].to_bits(),
-                q.rect[3].to_bits(),
-                q.uv[0].to_bits(),
-                q.uv[1].to_bits(),
-            )
+            let GlyphQuad {
+                rect,
+                uv,
+                ink,
+                byte,
+                color,
+                outline,
+                lcd,
+            } = *q;
+            QuadSig {
+                rect: rect.map(f32::to_bits),
+                uv: uv.map(f32::to_bits),
+                ink,
+                byte,
+                color,
+                outline: outline.map(|o| {
+                    (
+                        o.pen.map(f32::to_bits),
+                        o.scale.to_bits(),
+                        o.zoom.to_bits(),
+                        o.record,
+                        o.hint,
+                        o.radius.to_bits(),
+                        o.coverage,
+                    )
+                }),
+                lcd,
+            }
         })
         .collect()
 }
