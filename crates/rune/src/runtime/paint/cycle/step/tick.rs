@@ -20,6 +20,61 @@ pub(in super::super) struct CaretPulsePlan {
     pub(in super::super) fill: [f32; 4],
 }
 
+impl CaretPulseSlot {
+    #[inline]
+    pub(in super::super) fn is_pulse(&self) -> bool {
+        matches!(self.mode, CaretSlotMode::Pulse { .. })
+    }
+
+    #[inline]
+    pub(in super::super) fn is_hard(&self) -> bool {
+        matches!(self.mode, CaretSlotMode::Hard { .. })
+    }
+
+    #[inline]
+    pub(in super::super) fn holds(&self, instances: &[Instance]) -> bool {
+        !self.rects.is_empty()
+            && self.rects.iter().all(|&(at, rect)| {
+                instances.get(at).is_some_and(|q| q.rect == rect && q.params[1] == KIND_RECT)
+            })
+    }
+
+    #[inline]
+    pub(in super::super) fn fill_for(&self, alpha: f32) -> [f32; 4] {
+        if alpha <= 0.0 {
+            return [0.0; 4];
+        }
+        let cc = blend::premul(self.ink, self.opacity * alpha, self.srgb);
+        if self.fold_scale == 1.0 { cc } else { cc.map(|c| c * self.fold_scale) }
+    }
+
+    #[inline]
+    pub(in super::super) fn apply_fill(&self, fill: [f32; 4], instances: &mut [Instance]) {
+        for &(at, _) in &self.rects {
+            instances[at].fill = fill;
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn apply_fill_changed(&self, fill: [f32; 4], instances: &mut [Instance]) -> bool {
+        let bits = fill.map(f32::to_bits);
+        let mut changed = false;
+        for &(at, _) in &self.rects {
+            let dst = &mut instances[at].fill;
+            if dst.map(f32::to_bits) != bits {
+                *dst = fill;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    pub(in super::super) fn push_indices(&self, out: &mut Vec<u32>) {
+        out.extend(self.rects.iter().map(|&(at, _)| at as u32));
+    }
+}
+
 impl RuntimeCore {
     /// Whether a paced loop or animated icon wake armed at `due` is due at wall clock `wall`,
     /// allowing bounded sub-frame jitter so display-link / `ambient_fps` ticks matching the
@@ -119,36 +174,62 @@ impl RuntimeCore {
         let Some(cp) = &self.paint.keep.cycles.caret_pulse else {
             return if has_caret_pulse { Err("motion: a pulsing caret") } else { Ok(None) };
         };
-        if !has_caret_pulse || !self.caret_blink_eligible() || self.host.system_caret_blink.is_none() {
-            return Err("motion: a pulsing caret (ineligible)");
+        let err_ineligible = if cp.is_pulse() { "motion: a pulsing caret (ineligible)" } else { "caret blink due" };
+        let err_overlap = if cp.is_pulse() { "motion: a pulsing caret (scroll overlap)" } else { "caret blink due" };
+        let err_changed = if cp.is_pulse() { "motion: a pulsing caret (changed)" } else { "caret blink due" };
+        if !self.caret_blink_eligible() {
+            return Err(err_ineligible);
+        }
+        match cp.mode {
+            CaretSlotMode::Pulse { .. } => {
+                if !has_caret_pulse || self.host.system_caret_blink.is_none() {
+                    return Err(err_ineligible);
+                }
+            }
+            CaretSlotMode::Hard { timing, .. } => {
+                if has_caret_pulse || self.host.system_caret_blink != Some(timing) {
+                    return Err(err_ineligible);
+                }
+            }
         }
         if self.paint.keep.cycles.scrolls.iter().any(|sl| cp.rects.iter().any(|&(at, _)| sl.inst.contains(&at))) {
-            return Err("motion: a pulsing caret (scroll overlap)");
+            return Err(err_overlap);
         }
         let Some(n) = self.tree.nodes.get(cp.node).filter(|n| n.id == cp.node_id) else {
-            return Err("motion: a pulsing caret (changed)");
+            return Err(err_changed);
         };
         match &n.input {
             Some(inp) => {
                 if !inp.edit.focused || !inp.caret_blink || inp.edit.is_composing() || inp.edit.anchor != inp.edit.focus
                     || crate::runtime::selection::blink::CaretFingerprint::for_input(n.id, &inp.edit) != cp.target
                 {
-                    return Err("motion: a pulsing caret (changed)");
+                    return Err(err_changed);
                 }
             }
             None => {
                 let Some((byte, aff)) = self.caret_browse_collapsed_on(cp.node) else {
-                    return Err("motion: a pulsing caret (changed)");
+                    return Err(err_changed);
                 };
                 if n.text().is_none_or(|sp| sp.flags.has(crate::el::TextFlags::NO_CARET_BLINK))
                     || crate::runtime::selection::blink::CaretFingerprint::for_browse(n.id, byte, aff) != cp.target
                 {
-                    return Err("motion: a pulsing caret (changed)");
+                    return Err(err_changed);
                 }
             }
         }
-        let Some(alpha) = self.edit.caret_blink.peek_pulse_alpha(cp.target, cp.started, cp.period, wall) else {
-            return Err("motion: a pulsing caret (idle)");
+        let alpha = match cp.mode {
+            CaretSlotMode::Pulse { started, period } => {
+                let Some(a) = self.edit.caret_blink.peek_pulse_alpha(cp.target, started, period, wall) else {
+                    return Err("motion: a pulsing caret (idle)");
+                };
+                a
+            }
+            CaretSlotMode::Hard { started, timing } => {
+                let Some((a, _)) = self.edit.caret_blink.peek_hard_step(cp.target, started, timing, wall) else {
+                    return Err("caret blink due");
+                };
+                a
+            }
         };
         Ok(Some(CaretPulsePlan { fill: cp.fill_for(alpha) }))
     }
@@ -159,20 +240,49 @@ impl RuntimeCore {
         wall: f64,
         patched: &mut Vec<u32>,
     ) {
-        let (target, period, node, need_inval) = {
+        let (target, mode, node, need_inval) = {
             let Some(cp) = self.paint.keep.cycles.caret_pulse.as_mut() else { return };
-            cp.apply_fill(plan.fill, &mut self.instances);
-            cp.push_indices(patched);
-            let inval = !cp.invalidated_keep;
-            cp.invalidated_keep = true;
-            (cp.target, cp.period, cp.node, inval)
+            match cp.mode {
+                CaretSlotMode::Pulse { period, .. } => {
+                    cp.apply_fill(plan.fill, &mut self.instances);
+                    cp.push_indices(patched);
+                    let inval = !cp.invalidated_keep;
+                    cp.invalidated_keep = true;
+                    (
+                        cp.target,
+                        crate::runtime::selection::blink::BlinkMode::Pulse { period },
+                        cp.node,
+                        inval,
+                    )
+                }
+                CaretSlotMode::Hard { timing, .. } => {
+                    let changed = cp.apply_fill_changed(plan.fill, &mut self.instances);
+                    if changed || cp.invalidated_keep {
+                        cp.push_indices(patched);
+                    }
+                    let inval = changed && !cp.invalidated_keep;
+                    if changed {
+                        cp.invalidated_keep = true;
+                    }
+                    (
+                        cp.target,
+                        crate::runtime::selection::blink::BlinkMode::Hard(timing),
+                        cp.node,
+                        inval,
+                    )
+                }
+            }
         };
         let effects = self.edit.caret_blink.step(crate::runtime::selection::blink::BlinkEvent::Observe {
             target,
-            mode: crate::runtime::selection::blink::BlinkMode::Pulse { period },
+            mode,
             now: wall,
         });
-        debug_assert!(effects.is_empty(), "BlinkMode::Pulse must not emit WakeAt effects");
+        if matches!(mode, crate::runtime::selection::blink::BlinkMode::Pulse { .. }) {
+            debug_assert!(effects.is_empty(), "BlinkMode::Pulse must not emit WakeAt effects");
+        }
+        // `rearm_loop_wake` arms `self.edit.caret_blink.due()` immediately after `apply_caret_pulse`.
+        let _ = effects;
         if need_inval {
             fast::invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, node + 1);
         }

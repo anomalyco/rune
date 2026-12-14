@@ -188,13 +188,16 @@ impl RuntimeCore {
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
-        let has_caret_pulse_slot = keep.caret_pulse.is_some();
+        let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
+        let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
         let has_tracks = (self.motion.anim_sources & AnimSource::TRACKS) != 0 || self.scene.store().running();
         let external_live_wake = self.frame.live.waker().visible_pending();
         let live_src = (self.motion.anim_sources & AnimSource::LIVE) != 0;
         let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
         let has_caret_pulse = (self.motion.anim_sources & AnimSource::CARET_PULSE) != 0;
+        let caret_hard_due = self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall)));
+        let has_hard_caret_step = caret_hard_due && has_caret_hard_slot;
         let has_dirty_shapes = self.has_dirty_shape_for_mode();
         if has_scroll && self.paint.has_active_retained_layers() {
             return Err("retained present");
@@ -207,22 +210,23 @@ impl RuntimeCore {
         let waiting = self.waiting_work_for_loop_step(has_live && has_live_slots);
         debug_assert!(keep.generation != self.commit.commits || (loops <= drawn_loops && keep.dot_cycles.len() <= keep.dot_cycle_count));
         let why = if keep.generation != self.commit.commits { "other motion or a commit" }
-            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse { "no loop" }
+            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll && !has_caret_pulse && !has_hard_caret_step { "no loop" }
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
             // Reduced motion steps only for an essential loop or dot cycle, and not beside a
             // recorded animated icon: a window without one keeps ordinary frames.
             else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
+            else if !dt.is_finite() || dt < 0.0 || ((self.animating || (!has_icons && !has_hard_caret_step)) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || (!self.animating && self.loop_wake_due(d, wall))) { "scroll hold wake" }
-            else if self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall))) { "caret blink due" }
+            else if caret_hard_due && !has_caret_hard_slot { "caret blink due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { waiting.unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
         // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens /
-        // rigid scrolls / pulsing carets move; resting, a stepped cycle's or animated icon's wake is due.
+        // rigid scrolls / pulsing or hard-blinking carets move; resting, a stepped cycle's,
+        // animated icon's, or hard-blinking caret's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| self.loop_wake_due(due, wall));
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
@@ -240,7 +244,7 @@ impl RuntimeCore {
             return Err(other.iter().find(|(bit, _)| disallowed & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if !self.animating && !due { return Err("no loop due"); }
-        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && self.ambient.is_none()) { return Err("a slot moved"); }
+        if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && !has_hard_caret_step && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
         #[cfg(any(feature = "devtools", debug_assertions, test))]
         let rewind_active = if let Some(rewind) = self.motion.rewind() {

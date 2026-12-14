@@ -641,6 +641,7 @@ impl RuntimeCore {
 
     /// Selection highlight ranges to paint (`empty` when the active selectable selection belongs
     /// to a group with host-managed selection chrome).
+    #[cfg(test)]
     pub(in crate::runtime) fn painted_selection_ranges(&self) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         self.painted_selection_ranges_into(&mut out);

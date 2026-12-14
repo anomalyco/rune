@@ -305,6 +305,7 @@ impl PaintState {
             + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
+            + vb(&self.isolated_node_scratch) + vb(&self.isolated_layers_scratch)
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
@@ -330,6 +331,7 @@ impl PaintState {
         use crate::runtime::paint::state::BitVec;
         self.keep.release_hidden();
         self.text_quads.clear();
+        self.clear_isolated_caches();
         self.gradient_glyphs.clear();
         self.fast.release_hidden();
         self.inh_scratch = Vec::new();

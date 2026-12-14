@@ -130,6 +130,28 @@ impl CachedQuads<'_> {
         packed_fade: [u32; 4],
     ) -> usize {
         let [dx, dy] = self.delta;
+        if cycles.open.is_none() {
+            let all_in = self.cull[2] + dx <= clip[2]
+                && self.cull[0] + dx >= clip[0]
+                && self.cull[3] + dy <= clip[3]
+                && self.cull[1] + dy >= clip[1];
+            if all_in {
+                out.reserve(self.instances.len());
+                for &q in self.instances {
+                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                }
+                return self.instances.len();
+            }
+            let before = out.len();
+            for &q in self.instances {
+                let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
+                let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
+                if !(y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0]) {
+                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                }
+            }
+            return out.len() - before;
+        }
         let counter_cull = cycles
             .open_counter_outer_clip(self.instances.len())
             .map(|outer| [outer[0], clip[1], outer[2], clip[3]]);
