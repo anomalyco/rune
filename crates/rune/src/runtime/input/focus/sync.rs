@@ -441,6 +441,7 @@ impl RuntimeCore {
         let was_built = std::mem::replace(&mut self.tree.built, false);
         // `modal_scope` indexes the prior commit's `self.tree.nodes`; detach it while `nodes`
         // is temporarily swapped in so focus/keymap callbacks never read stale modal indices.
+        let before_swap_gen = self.tree.nodes_gen();
         let saved_modal_scope = self.kbd.modal_scope.take();
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
@@ -462,6 +463,7 @@ impl RuntimeCore {
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();
+        self.commit.a11y_reused.on_identity_gen(before_swap_gen, self.tree.nodes_gen());
         if summary_ready {
             self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
         }

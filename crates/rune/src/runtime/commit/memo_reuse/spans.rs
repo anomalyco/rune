@@ -125,12 +125,12 @@ impl A11yReusedTracker {
         self.spans.clear();
     }
 
-    /// Advances `to_nodes_gen` across an in-place measurement or retry-restore generation bump
-    /// that left the committed `tree.nodes` logically unchanged.
+    /// Advances `to_nodes_gen` across a temporary swap/restore or measurement generation bump
+    /// that leaves the committed `tree.nodes` logically unchanged.
     #[inline]
-    pub(in crate::runtime) fn advance_to_gen(&mut self, prev_gen: u64, next_gen: u64) {
-        if self.to_nodes_gen == prev_gen && (self.identity || !self.spans.is_empty()) {
-            self.to_nodes_gen = next_gen;
+    pub(crate) fn on_identity_gen(&mut self, from_gen: u64, to_gen: u64) {
+        if self.to_nodes_gen == from_gen && (self.identity || !self.spans.is_empty()) {
+            self.to_nodes_gen = to_gen;
         }
     }
 

@@ -725,7 +725,7 @@ impl RuntimeCore {
     pub(super) fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        self.commit.a11y_reused.advance_to_gen(before_gen, self.tree.nodes_gen());
+        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
     }
 
     #[inline]
