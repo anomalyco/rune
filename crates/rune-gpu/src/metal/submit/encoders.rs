@@ -25,7 +25,9 @@ use super::super::encode::{clear_subresource, zero_shared_subresource};
 use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-use super::{Callback, Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
+#[cfg(feature = "metal-ray-query")]
+use super::Callback;
+use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
