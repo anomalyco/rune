@@ -308,37 +308,38 @@ impl ImageAtlas {
             std::sync::Arc<crate::Decoded>,
         )> = Vec::new();
         let mut pixel_releases: Vec<std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>> = Vec::new();
-        let mut upload_one = |p: &crate::shelf::PendingWrite| {
-            if p.x + p.w <= page_w
-                && p.y + p.h <= page_h
-                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
-            {
-                upload(p.x, p.y, p.w, p.h, bytes);
-                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
-                *any_uploaded = true;
-                match &p.data {
-                    crate::shelf::PendingData::Frame(FrameData::GpuOnly {
-                        handle,
-                        decoded: Some(decoded),
-                    }) => {
-                        decoded_releases.push((
-                            std::sync::Arc::clone(handle),
-                            std::sync::Arc::clone(decoded),
-                        ));
+        let mut upload_one =
+            |p: &crate::shelf::PendingWrite, budget: &mut usize, uploaded_any: &mut bool| {
+                if p.x + p.w <= page_w
+                    && p.y + p.h <= page_h
+                    && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
+                {
+                    upload(p.x, p.y, p.w, p.h, bytes);
+                    *budget = budget.saturating_sub(bytes.len());
+                    *uploaded_any = true;
+                    match &p.data {
+                        crate::shelf::PendingData::Frame(FrameData::GpuOnly {
+                            handle,
+                            decoded: Some(decoded),
+                        }) => {
+                            decoded_releases.push((
+                                std::sync::Arc::clone(handle),
+                                std::sync::Arc::clone(decoded),
+                            ));
+                        }
+                        crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
+                            bytes: Some(rgba),
+                            ..
+                        }) => {
+                            pixel_releases.push(std::sync::Arc::clone(rgba));
+                        }
+                        _ => {}
                     }
-                    crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
-                        bytes: Some(rgba),
-                        ..
-                    }) => {
-                        pixel_releases.push(std::sync::Arc::clone(rgba));
-                    }
-                    _ => {}
                 }
-            }
-        };
+            };
 
         for p in &urgent {
-            upload_one(p);
+            upload_one(p, budget_remaining, any_uploaded);
         }
 
         let mut deferred: Vec<crate::shelf::PendingWrite> = Vec::new();
@@ -348,7 +349,7 @@ impl ImageAtlas {
                 .any(|d| d.same_slot(p.slot_x, p.slot_y, p.slot_w));
             let write_bytes = p.byte_len();
             if !slot_already_deferred && (write_bytes <= *budget_remaining || !*any_uploaded) {
-                upload_one(&p);
+                upload_one(&p, budget_remaining, any_uploaded);
             } else {
                 deferred.push(p);
             }
