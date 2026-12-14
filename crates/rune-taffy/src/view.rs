@@ -108,6 +108,7 @@ where
 {
     pub(crate) store: &'s mut LayoutStore,
     pub(crate) measure_leaf: F,
+    pub(crate) leaf_parent_independent: bool,
     pub(crate) in_whole_rows_col: bool,
     pub(crate) keep_grid_info: bool,
     pub(crate) container_ctx: Option<ContainerCtx>,
@@ -426,8 +427,11 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        let ignore_parent_w = slot.style.ignores_parent_width();
-        let ignore_parent_h = slot.style.ignores_parent_height();
+        // Custom leaf measurers receive the full `LayoutInput` (including `parent_size`), so
+        // leaf slots only mask parent axes when the caller opts in via `leaf_parent_independent`.
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
         slot.cache.get_masked(
             slot.cache_overflow,
             &store.cache_overflows,
@@ -442,8 +446,9 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        let ignore_parent_w = slot.style.ignores_parent_width();
-        let ignore_parent_h = slot.style.ignores_parent_height();
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
         slot.cache.store_masked(
             &mut slot.cache_overflow,
             &mut store.cache_overflows,

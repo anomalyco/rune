@@ -123,7 +123,6 @@ impl LayoutStore {
         for (key, old_s) in sparse_by_key.drain() {
             push_live(key, old_s);
         }
-        drop(push_live);
         if let Some(root) = root
             && let Some(&new_root) = remap_table.get(root.0 as usize)
             && new_root != UNMOUNTED
@@ -172,6 +171,16 @@ impl LayoutStore {
     }
 
     fn trim_auxiliary_buffers(&mut self, idle_rest: bool, already_remapped_aux: bool) {
+        let dense_cap = self.dense_key_cap();
+        if self.dense_by_key.len() > dense_cap {
+            for (offset, &s) in self.dense_by_key[dense_cap..].iter().enumerate() {
+                if s != UNMOUNTED {
+                    self.sparse_by_key.insert((dense_cap + offset) as u64, s);
+                    self.dense_live -= 1;
+                }
+            }
+            self.dense_by_key.truncate(dense_cap);
+        }
         shrink_key_map(&mut self.sparse_by_key, idle_rest, 64);
         while self.dense_by_key.last() == Some(&UNMOUNTED) {
             self.dense_by_key.pop();

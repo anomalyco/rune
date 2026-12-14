@@ -195,8 +195,8 @@ impl CompactCache {
                     let entry = &self.m0;
                     if entry.kd_available_space == key.kd_available_space
                         && self.m0_kd_def() == key.kd_def
-                        && CacheKey::x_axis_parent_size(entry.parent_size)
-                            == CacheKey::x_axis_parent_size(key.parent_size)
+                        && CacheKey::parent_size_values(entry.parent_size)
+                            == CacheKey::parent_size_values(key.parent_size)
                         && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
                     {
                         self.final_entry.meta |= 1 << RECENT_SHIFT;
@@ -216,8 +216,8 @@ impl CompactCache {
                     let kd_def = ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8;
                     if entry.kd_available_space == key.kd_available_space
                         && kd_def == key.kd_def
-                        && CacheKey::x_axis_parent_size(entry.parent_size)
-                            == CacheKey::x_axis_parent_size(key.parent_size)
+                        && CacheKey::parent_size_values(entry.parent_size)
+                            == CacheKey::parent_size_values(key.parent_size)
                         && CacheKey::size_is_valid_for(entry.parent_size, key.parent_size)
                     {
                         let size = entry.size;

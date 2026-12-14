@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::prelude::*;
-use crate::{BaselineLayoutStore, LayoutStore};
+use crate::{BaselineLayoutStore, CacheOverflowPool, CompactCache, LayoutStore, NO_OVERFLOW};
+use taffy::tree::{Baselines, LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode};
 
 fn assert_box_bits_eq(actual: BoxLayout, expected: BoxLayout, label: &str) {
     assert_eq!(
@@ -163,11 +164,11 @@ fn parent_width_resize_hits_compact_cache_for_fixed_leaves_and_recomputes_percen
     }
     let (mut row_root, _) = row_leaf_store.sync_node(1, 0, row_root_st, None, false, rrm, true);
     row_leaf_store.end_commit(&mut row_root, |_, _| {});
-    row_leaf_store.compute_layout(row_root, room0, measure_fixed);
+    row_leaf_store.compute_layout_with_parent_independent_measure(row_root, room0, measure_fixed);
     assert_eq!(row_leaf_store.storage_stats().cold_cache_bytes, 0);
     for w in [820.0, 860.0, 900.0, 940.0] {
         let mut calls = 0usize;
-        row_leaf_store.compute_layout(
+        row_leaf_store.compute_layout_with_parent_independent_measure(
             row_root,
             Size {
                 width: AvailableSpace::Definite(w),
@@ -305,7 +306,7 @@ fn parent_width_resize_hits_compact_cache_for_fixed_leaves_and_recomputes_percen
             width: AvailableSpace::Definite(w),
             height: AvailableSpace::Definite(400.0),
         };
-        comp.compute_layout(c_root, room, measure_any);
+        comp.compute_layout_with_parent_independent_measure(c_root, room, measure_any);
         base.compute_layout(b_root, room, measure_any);
         assert_box_bits_eq(comp.box_layout(c_root), base.box_layout(b_root), "root");
         assert_box_bits_eq(comp.box_layout(c_row), base.box_layout(b_row), "row");
@@ -367,7 +368,7 @@ fn parent_height_resize_hits_cache_for_fixed_leaves_and_recomputes_percent_heigh
         })
     };
 
-    comp.compute_layout(
+    comp.compute_layout_with_parent_independent_measure(
         c_root,
         Size {
             width: AvailableSpace::Definite(400.0),
@@ -392,7 +393,7 @@ fn parent_height_resize_hits_cache_for_fixed_leaves_and_recomputes_percent_heigh
             width: AvailableSpace::Definite(400.0),
             height: AvailableSpace::Definite(h),
         };
-        comp.compute_layout(c_root, room, |inputs, ctx, style| {
+        comp.compute_layout_with_parent_independent_measure(c_root, room, |inputs, ctx, style| {
             if ctx == Some(1) {
                 fixed_calls += 1;
             }
@@ -415,4 +416,112 @@ fn parent_height_resize_hits_cache_for_fixed_leaves_and_recomputes_percent_heigh
         );
         assert_eq!(comp.box_layout(c_pct).h, h * 0.5);
     }
+}
+#[test]
+fn generic_compute_layout_does_not_mask_custom_parent_dependent_leaf_measurer() {
+    let mut store = LayoutStore::new();
+    let mut root_st = CompactStyle::rune_base(FlexDirection::Row);
+    root_st.set_width(percent(1.0));
+    root_st.set_height(percent(1.0));
+    root_st.set_align_items(AlignItems::FLEX_START);
+
+    // Leaf style itself has no `%` properties, so style alone looks parent-independent,
+    // but the custom measurer directly reads `inputs.parent_size.{width, height}`.
+    let mut leaf_st = CompactStyle::rune_base(FlexDirection::Row);
+    leaf_st.set_width(length(100.0));
+    leaf_st.set_height(length(24.0));
+
+    store.begin_commit();
+    let lm = store.begin_children();
+    let (leaf, _) = store.sync_node(10, 1, leaf_st, Some(10), false, lm, false);
+    let rm = store.begin_children();
+    store.push_child(leaf);
+    let (mut root, _) = store.sync_node(1, 0, root_st, None, false, rm, true);
+    store.end_commit(&mut root, |_, _| {});
+
+    let mut seen_parents: Vec<Size<Option<f32>>> = Vec::new();
+    for (w, h) in [(400.0, 300.0), (520.0, 300.0), (520.0, 420.0)] {
+        seen_parents.clear();
+        store.compute_layout(
+            root,
+            Size {
+                width: AvailableSpace::Definite(w),
+                height: AvailableSpace::Definite(h),
+            },
+            |inputs, _, _| {
+                seen_parents.push(inputs.parent_size);
+                let base = inputs.parent_size.width.unwrap_or(0.0) * 0.25
+                    + inputs.parent_size.height.unwrap_or(0.0) * 0.1;
+                let mut out = LayoutOutput::from_outer_size(Size { width: 100.0, height: 24.0 });
+                out.baselines = Baselines::from_first(Some(base));
+                out
+            },
+        );
+        assert!(
+            seen_parents.contains(&Size { width: Some(w), height: Some(h) }),
+            "generic compute_layout must re-invoke custom leaf measurer at ({w}, {h}), got {seen_parents:?}"
+        );
+        assert_eq!(store.first_baseline(leaf), Some(w * 0.25 + h * 0.1));
+    }
+}
+
+#[test]
+fn compute_size_lookup_compares_both_canonicalized_parent_axes() {
+    let make_input = |kd_w: Option<f32>, pw: Option<f32>, ph: Option<f32>, axis: RequestedAxis| LayoutInput {
+        run_mode: RunMode::ComputeSize,
+        sizing_mode: SizingMode::InherentSize,
+        axis,
+        known_dimensions: Size { width: kd_w, height: None },
+        known_dimensions_are_definite: Size { width: true, height: true },
+        parent_size: Size { width: pw, height: ph },
+        available_space: Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        },
+        vertical_margins_are_collapsible: Line::FALSE,
+    };
+
+    // 1. Height-dependent node (`ignore_parent_h = false`) must MISS on parent height change
+    //    for both inline m0 and overflow slot 1, while still respecting RequestedAxis::Both.
+    let mut pool = CacheOverflowPool::new();
+    let mut ov = NO_OVERFLOW;
+    let mut cache = CompactCache::new();
+
+    let in_m0 = make_input(Some(100.0), Some(800.0), Some(400.0), RequestedAxis::Both);
+    let out_m0 = LayoutOutput::from_outer_size(Size { width: 100.0, height: 200.0 });
+    cache.store_masked(&mut ov, &mut pool, &in_m0, out_m0.clone(), false, false);
+    assert_eq!(ov, NO_OVERFLOW);
+
+    // Same parent height with narrower RequestedAxis::Vertical hits m0.
+    let q_vert = make_input(Some(100.0), Some(800.0), Some(400.0), RequestedAxis::Vertical);
+    assert_eq!(cache.get_masked(ov, &pool, &q_vert, false, false), Some(out_m0.clone()));
+
+    // Different parent height MUST MISS m0 when ignore_parent_h is false.
+    let q_h500 = make_input(Some(100.0), Some(800.0), Some(500.0), RequestedAxis::Both);
+    assert_eq!(cache.get_masked(ov, &pool, &q_h500, false, false), None);
+
+    // Store a second ComputeSize entry (allocating overflow slot 1) and verify height mismatch
+    // misses overflow slot 1 too.
+    let out_ov = LayoutOutput::from_outer_size(Size { width: 100.0, height: 250.0 });
+    cache.store_masked(&mut ov, &mut pool, &q_h500, out_ov.clone(), false, false);
+    assert_ne!(ov, NO_OVERFLOW);
+    assert_eq!(cache.get_masked(ov, &pool, &q_h500, false, false), Some(out_ov.clone()));
+    let q_h600 = make_input(Some(100.0), Some(800.0), Some(600.0), RequestedAxis::Both);
+    assert_eq!(cache.get_masked(ov, &pool, &q_h600, false, false), None);
+
+    // 2. Width-invariant, height-dependent node (`ignore_parent_w = true, ignore_parent_h = false`):
+    //    hits across parent width changes, misses across parent height changes.
+    let mut ov2 = NO_OVERFLOW;
+    let mut cache2 = CompactCache::new();
+    cache2.store_masked(&mut ov2, &mut pool, &in_m0, out_m0.clone(), true, false);
+    let q_w960_h400 = make_input(Some(100.0), Some(960.0), Some(400.0), RequestedAxis::Vertical);
+    assert_eq!(cache2.get_masked(ov2, &pool, &q_w960_h400, true, false), Some(out_m0.clone()));
+    let q_w960_h500 = make_input(Some(100.0), Some(960.0), Some(500.0), RequestedAxis::Both);
+    assert_eq!(cache2.get_masked(ov2, &pool, &q_w960_h500, true, false), None);
+
+    // 3. Height-invariant node (`ignore_parent_h = true`) hits across all parent heights.
+    let mut ov3 = NO_OVERFLOW;
+    let mut cache3 = CompactCache::new();
+    cache3.store_masked(&mut ov3, &mut pool, &in_m0, out_m0.clone(), true, true);
+    assert_eq!(cache3.get_masked(ov3, &pool, &q_w960_h500, true, true), Some(out_m0));
 }

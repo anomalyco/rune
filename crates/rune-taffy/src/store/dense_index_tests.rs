@@ -31,9 +31,10 @@ fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() 
         assert!(store.mounted_style(k, s).is_some());
     }
 
-    // 2. Mount high sparse keys (including u64::MAX - 5) and a boundary key (900) that initially
-    //    spills to sparse_by_key while dense_cap is smaller, then grow the store so dense_cap > 900.
-    let sparse_keys = [u64::MAX - 5, u64::MAX, 1_000_000, 900];
+    // 2. Mount high sparse keys (including u64::MAX - 5) and a boundary key strictly above the
+    //    current dense_key_cap() so it genuinely starts in sparse_by_key, then grow dense_cap past it.
+    let boundary_key = store.dense_key_cap() as u64 + 64;
+    let sparse_keys = [u64::MAX - 5, u64::MAX, 1_000_000, boundary_key];
     store.begin_commit();
     for &(k, _) in &slots {
         let m = store.begin_children();
@@ -49,13 +50,17 @@ fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() 
     store.finish_flatten();
     assert_eq!(store.live_count(), 204);
     assert!(store.dense_by_key.len() <= store.dense_key_cap());
+    assert!(
+        store.sparse_by_key.contains_key(&boundary_key),
+        "boundary key {boundary_key} must start in sparse_by_key"
+    );
     for &(sk, s, idx) in &sparse_slots {
         assert_eq!(store.mounted_node_index(sk), Some(idx as usize));
         assert_eq!(store.measure_hash(sk), Some(Some(sk)));
         assert!(store.mounted_style(sk, s).is_some());
     }
 
-    // Grow past 300 nodes so dense_cap exceeds 900, while keeping key 900 & u64::MAX - 5 live.
+    // Grow past 300 nodes so dense_cap exceeds boundary_key, while keeping boundary_key & u64::MAX - 5 live.
     store.begin_commit();
     for k in 0..320u64 {
         let m = store.begin_children();
@@ -68,8 +73,8 @@ fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() 
     }
     store.finish_flatten();
     assert_eq!(store.live_count(), 324);
-    assert!(store.dense_key_cap() > 900);
-    assert_eq!(store.mounted_node_index(900), Some(323));
+    assert!(store.dense_key_cap() as u64 > boundary_key);
+    assert_eq!(store.mounted_node_index(boundary_key), Some(323));
     assert_eq!(store.mounted_node_index(u64::MAX - 5), Some(320));
 
     // Rekey a dense key to a sparse key and a sparse key to a dense key.
@@ -81,25 +86,33 @@ fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() 
         (u64::MAX - 5, 10u64, s_sparse, 1u32),
     ];
     store.rekey_and_reuse_batch(rekeys.into_iter());
-    let m900 = store.begin_children();
-    let (mut s900, _) = store.sync_node(900, 2, CompactStyle::default(), Some(900), false, m900, false);
+    let mb = store.begin_children();
+    let (mut s_boundary, _) = store.sync_node(
+        boundary_key,
+        2,
+        CompactStyle::default(),
+        Some(boundary_key),
+        false,
+        mb,
+        false,
+    );
     store.finish_flatten();
     assert_eq!(store.live_count(), 3);
     assert_eq!(store.mounted_node_index(10), Some(1));
     assert_eq!(store.mounted_node_index(u64::MAX - 99), Some(0));
-    assert_eq!(store.mounted_node_index(900), Some(2));
+    assert_eq!(store.mounted_node_index(boundary_key), Some(2));
     assert_eq!(store.mounted_node_index(u64::MAX - 5), None);
     assert_eq!(store.mounted_node_index(0), None);
 
     // Compact via trim(false) & verify stats accounting + lookups after compaction.
     assert!(store.needs_compact());
-    let mut remapped = [s_dense, s_sparse, s900];
-    store.trim(false, Some(&mut s900), |me, new_s| remapped[me as usize] = new_s);
-    assert_eq!(remapped[2], s900);
+    let mut remapped = [s_dense, s_sparse, s_boundary];
+    store.trim(false, Some(&mut s_boundary), |me, new_s| remapped[me as usize] = new_s);
+    assert_eq!(remapped[2], s_boundary);
     assert_eq!(store.live_count(), 3);
     assert!(store.mounted_style(u64::MAX - 99, remapped[0]).is_some());
     assert!(store.mounted_style(10, remapped[1]).is_some());
-    assert!(store.mounted_style(900, remapped[2]).is_some());
+    assert!(store.mounted_style(boundary_key, remapped[2]).is_some());
 
     let stats = store.storage_stats();
     assert_eq!(stats.live_nodes, 3);
@@ -109,11 +122,11 @@ fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() 
     );
 
     // Idle trim preserves live mappings and shrinks dense_by_key cleanly.
-    store.trim(true, Some(&mut s900), |me, new_s| remapped[me as usize] = new_s);
+    store.trim(true, Some(&mut s_boundary), |me, new_s| remapped[me as usize] = new_s);
     assert_eq!(store.live_count(), 3);
     assert!(store.mounted_style(u64::MAX - 99, remapped[0]).is_some());
     assert!(store.mounted_style(10, remapped[1]).is_some());
-    assert!(store.mounted_style(900, remapped[2]).is_some());
+    assert!(store.mounted_style(boundary_key, remapped[2]).is_some());
 
     // Unmount everything -> idle rest releases both dense_by_key and sparse_by_key to 0.
     store.begin_commit();
@@ -227,4 +240,43 @@ fn set_box_layout_skips_mark_box_written_when_rect_and_inset_bits_are_unchanged(
     store.set_box_layout(sd.0 as usize, &Layout::default());
     assert!(store.is_box_written(sd), "newly mounted 0x0 slot remains marked written");
     store.finish_flatten();
+}
+#[test]
+fn trim_in_place_demotes_surviving_high_dense_key_to_sparse_and_shrinks_dense_vec() {
+    let mut store = LayoutStore::with_capacity(512);
+    assert_eq!(store.dense_key_cap(), 2048);
+
+    // Commit 1: mount key 1500 at SlotId(0) plus 200 trailing dense keys so key 1500 lives in
+    // `dense_by_key` (`1500 < 2048`) with `dense_by_key.len() == 1501` and `sparse_by_key` empty.
+    store.begin_commit();
+    let m_hi = store.begin_children();
+    let (s_hi, _) = store.sync_node(1500, 0, CompactStyle::default(), Some(1500), false, m_hi, false);
+    assert_eq!(s_hi, SlotId(0));
+    for k in 0..200u64 {
+        let m = store.begin_children();
+        let _ = store.sync_node(k, (k + 1) as u32, CompactStyle::default(), None, false, m, false);
+    }
+    store.finish_flatten();
+    assert_eq!(store.dense_by_key.len(), 1501);
+    assert!(store.sparse_by_key.is_empty());
+
+    // Commit 2: unmount all trailing keys, leaving only key 1500 at SlotId(0).
+    store.begin_commit();
+    let m_hi = store.begin_children();
+    let (s_hi2, _) = store.sync_node(1500, 0, CompactStyle::default(), Some(1500), false, m_hi, false);
+    assert_eq!(s_hi2, SlotId(0));
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 1);
+
+    // `trim_in_place(true)` truncates trailing dead slots, shrinks `slots.capacity()` to 1
+    // (`dense_key_cap() == 256`), demotes surviving key 1500 into `sparse_by_key`, and drops
+    // `dense_by_key` to 0 capacity without renumbering SlotId(0).
+    store.trim_in_place(true);
+    assert_eq!(store.live_count(), 1);
+    assert_eq!(store.dense_live, 0);
+    assert_eq!(store.dense_by_key.capacity(), 0);
+    assert_eq!(store.sparse_by_key.get(&1500), Some(&0));
+    assert_eq!(store.mounted_node_index(1500), Some(0));
+    assert_eq!(store.measure_hash(1500), Some(Some(1500)));
+    assert!(store.mounted_style(1500, SlotId(0)).is_some());
 }

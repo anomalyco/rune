@@ -595,13 +595,19 @@ impl LayoutStore {
         true
     }
 
-    pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
-    where
+    fn compute_layout_inner<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+        leaf_parent_independent: bool,
+    ) where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
         let mut view = LayoutStoreView {
             store: self,
             measure_leaf,
+            leaf_parent_independent,
             in_whole_rows_col: false,
             keep_grid_info: false,
             container_ctx: None,
@@ -614,13 +620,12 @@ impl LayoutStore {
         self.total_computed = self.total_computed.saturating_add(computed);
     }
 
-    /// Recomputes layout rooted at an interior node whose border-box size is already fixed by its
-    /// definite style, preserving its parent-space `(x, y)` origin.
-    pub fn compute_subtree_layout<F>(
+    fn compute_subtree_layout_inner<F>(
         &mut self,
         subroot: SlotId,
         available_space: Size<AvailableSpace>,
         measure_leaf: F,
+        leaf_parent_independent: bool,
     ) where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
@@ -631,6 +636,7 @@ impl LayoutStore {
         let mut view = LayoutStoreView {
             store: self,
             measure_leaf,
+            leaf_parent_independent,
             in_whole_rows_col: false,
             keep_grid_info: false,
             container_ctx: None,
@@ -644,6 +650,54 @@ impl LayoutStore {
         slot.box_rect[1] = orig_y;
         self.last_computed = computed;
         self.total_computed = self.total_computed.saturating_add(computed);
+    }
+
+    pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
+    where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_layout_inner(root, available_space, measure_leaf, false);
+    }
+
+    /// Like [`Self::compute_layout`], when the caller guarantees `measure_leaf` only depends on
+    /// `inputs.parent_size` through CSS style properties (`compute_leaf_layout` and percentage
+    /// padding/border insets), allowing parent-invariant leaves to hit `CompactCache` across
+    /// parent-axis resizes.
+    pub fn compute_layout_with_parent_independent_measure<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_layout_inner(root, available_space, measure_leaf, true);
+    }
+
+    /// Recomputes layout rooted at an interior node whose border-box size is already fixed by its
+    /// definite style, preserving its parent-space `(x, y)` origin.
+    pub fn compute_subtree_layout<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_subtree_layout_inner(subroot, available_space, measure_leaf, false);
+    }
+
+    /// Like [`Self::compute_subtree_layout`], with the same parent-independence contract on
+    /// `measure_leaf` as [`Self::compute_layout_with_parent_independent_measure`].
+    pub fn compute_subtree_layout_with_parent_independent_measure<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_subtree_layout_inner(subroot, available_space, measure_leaf, true);
     }
 }
 
