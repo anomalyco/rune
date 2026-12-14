@@ -408,3 +408,92 @@ fn syntax_gauge_returns_to_zero_on_rest_and_drops_prev_on_trim() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn crlf_widening_edits_and_pending_theme_switch_keep_exact_parity() {
+    std::thread::spawn(|| {
+        rest_editor_syntax_cache();
+        let dark = SyntaxTheme::neutral(true);
+        let light = SyntaxTheme::neutral(false);
+        let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Keyword, 700.0);
+
+        let check_parity = |edit: &TextEdit, theme: &SyntaxTheme, label: &str| {
+            let line = edit.line_of_byte(edit.focus);
+            let (got, _) = resolve_until_settled(edit, "tex", theme, line);
+            if !theme.has_weights() {
+                let want = cold_session_color_spans("tex", &edit.text, theme);
+                assert_eq!(got.as_color_spans().unwrap_or(&[]), want.as_slice(), "CRLF ColorSpan mismatch: {label}");
+            } else {
+                let want = cold_session_weighted_spans("tex", &edit.text, theme);
+                assert_eq!(got.as_slice(), want.as_slice(), "CRLF weighted Span mismatch: {label}");
+            }
+        };
+
+        // 1. CRLF (\r\n) document: interior edit, mid-CRLF `\n` deletion (widening to prev line),
+        //    re-inserting `\n` after standalone `\r` (after_cr && starts_lf widening), and CRLF split.
+        let crlf_doc = "\\section{Alpha}\r\n\\textbf{Beta}\r\n% note line\r\n\\emph{Gamma}\r\n";
+        for (theme, mode) in [(&dark, "color"), (&weighted, "weighted")] {
+            let mut edit = TextEdit::new(crlf_doc);
+            check_parity(&edit, theme, &format!("{mode}: crlf-initial"));
+
+            // Edit inside line 1.
+            let line1_off = edit.text.find("\\textbf").unwrap();
+            edit.set_caret(line1_off + 9);
+            edit.insert("Z");
+            check_parity(&edit, theme, &format!("{mode}: crlf-interior"));
+
+            // Delete `\n` out of line 0's `\r\n` (triggers MidCrlf widening to line 0).
+            let lf_pos = edit.text.find("\r\n").unwrap() + 1;
+            edit.set_selection(lf_pos, lf_pos + 1);
+            edit.insert("");
+            check_parity(&edit, theme, &format!("{mode}: mid-crlf-delete-lf"));
+
+            // Re-insert `\n` right after the standalone `\r` (triggers after_cr && starts_lf widening).
+            edit.set_caret(lf_pos);
+            edit.insert("\n");
+            check_parity(&edit, theme, &format!("{mode}: after-cr-insert-lf"));
+
+            // Insert a CRLF split inside line 2 and delete across CRLF boundary.
+            let gamma_pos = edit.text.find("\\emph").unwrap();
+            edit.set_caret(gamma_pos + 5);
+            edit.insert("\r\n\\section{Mid}\r\n");
+            check_parity(&edit, theme, &format!("{mode}: crlf-multiline-insert"));
+        }
+
+        // 2. Switching theme while a large file has pending continuation ticks must preserve all
+        //    trailing highlights and match a cold session after early-convergence continuation.
+        let big = make_large_tex(8_500);
+        let mut edit = TextEdit::new(&big);
+        let close_at = edit.line_range(4_800).start;
+        edit.set_caret(close_at);
+        edit.insert("\\end{verbatim}\n");
+        let _ = resolve_until_settled(&edit, "tex", &dark, 0);
+        edit.set_caret(0);
+        edit.insert("\\begin{verbatim}\n");
+        let (_, pend) = resolve_editor_spans(&edit, "tex", &dark, 0);
+        assert!(pend.is_some());
+
+        // Switch theme mid-pending -> trailing lines immediately re-theme, then finish via early convergence.
+        let (rethemed, pend_light) = resolve_editor_spans(&edit, "tex", &light, 0);
+        assert!(pend_light.is_some());
+        assert!(
+            edit.line_range(8_497).any(|b| rethemed.color_at(b).is_some()),
+            "theme switch while pending must keep trailing suffix colored"
+        );
+        let (settled_light, _) = resolve_until_settled(&edit, "tex", &light, 0);
+        assert!(
+            edit.line_range(8_497).any(|b| settled_light.color_at(b).is_some()),
+            "settling after mid-pending theme switch must keep full-document colors"
+        );
+        let cold_light = cold_session_color_spans("tex", &edit.text, &light);
+        assert_eq!(
+            settled_light.as_color_spans().unwrap_or(&[]),
+            cold_light.as_slice(),
+            "settled spans after mid-pending theme switch and early convergence must match cold session"
+        );
+
+        rest_editor_syntax_cache();
+    })
+    .join()
+    .unwrap();
+}
