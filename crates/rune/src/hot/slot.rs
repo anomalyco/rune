@@ -18,12 +18,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::Hub;
 use super::library::{
-    HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary, HotLibraryError, send_restart_required,
-    take_staged_cdylib,
+    CDYLIB_CONTROL_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary, HotLibraryError,
+    send_restart_required, take_staged_cdylib,
 };
 
-/// Current ABI version for the `#[repr(C)]` [`HotAbiDescriptor`].
-pub const HOT_ABI_VERSION: u32 = 1;
+/// Current ABI version for the `#[repr(C)]` [`HotAbiDescriptor`] and [`HotViewTable`] layout.
+pub const HOT_ABI_VERSION: u32 = 2;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -71,13 +71,13 @@ pub const fn dylib_abi_hash(rustc_tag: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// Non-empty compile-time compiler, target, and profile fingerprint emitted by `crates/rune/build.rs`.
+pub const RUNE_DYLIB_ABI_FINGERPRINT: &str = env!("RUNE_DYLIB_ABI_FINGERPRINT");
+
 /// Deterministic ABI fingerprint stamped into `rune` so host binaries and hot-reloaded `cdylib`
 /// modules automatically verify exact shared `dylib` and `rustc` identity before calling any
 /// Rust-ABI entry point.
-pub const RUNE_DYLIB_ABI_HASH: u64 = dylib_abi_hash(match option_env!("RUNE_DYLIB_RUSTC_TAG") {
-    Some(tag) => tag,
-    None => "",
-});
+pub const RUNE_DYLIB_ABI_HASH: u64 = dylib_abi_hash(RUNE_DYLIB_ABI_FINGERPRINT);
 
 /// C-ABI descriptor exported by a hot-reloadable `cdylib` under [`super::HOT_DESCRIPTOR_SYMBOL`]
 /// and validated strictly before any Rust-ABI symbol is resolved or called.
@@ -97,6 +97,16 @@ pub struct HotAbiDescriptor {
 }
 
 impl HotAbiDescriptor {
+    /// Sentinel returned by [`Self::export`] if descriptor construction panics inside a `cdylib`,
+    /// preventing an unwind from crossing the `extern "C"` boundary and aborting the host process.
+    pub const PANICKED_SENTINEL: Self = Self {
+        abi_version: 0,
+        reserved: u32::MAX,
+        rustc_abi_hash: 0,
+        schema_hash: 0,
+        generation: 0,
+    };
+
     /// Constructs a descriptor stamped with [`HOT_ABI_VERSION`].
     pub const fn new(rustc_abi_hash: u64, schema_hash: u64, generation: u64) -> Self {
         Self {
@@ -106,6 +116,19 @@ impl HotAbiDescriptor {
             schema_hash,
             generation,
         }
+    }
+
+    /// Returns `true` when this descriptor is [`Self::PANICKED_SENTINEL`].
+    pub const fn is_panicked_sentinel(&self) -> bool {
+        self.abi_version == 0 && self.reserved == u32::MAX
+    }
+
+    /// Panic-contained wrapper for `extern "C"` descriptor exports in hot-reloaded `cdylib` crates.
+    ///
+    /// Catches any panic before it can cross `extern "C"` (which would otherwise abort the host
+    /// process) and returns [`Self::PANICKED_SENTINEL`] instead.
+    pub fn export(build: impl FnOnce() -> Self) -> Self {
+        catch_unwind(AssertUnwindSafe(build)).unwrap_or(Self::PANICKED_SENTINEL)
     }
 
     /// Validates `abi_version`, `reserved`, and `rustc_abi_hash` against the running host.
@@ -141,8 +164,8 @@ pub struct HotViewTable<S> {
     pub generation: u64,
     /// Root view builder.
     pub view: fn(&S, &mut crate::Cx<S>) -> crate::El,
-    /// Optional per-frame poll hook.
-    pub poll: Option<fn(&mut S, &mut crate::Tx)>,
+    /// Optional per-frame poll hook; return `true` only when visible state changed.
+    pub poll: Option<fn(&mut S, f64, &mut crate::Tx) -> bool>,
     /// Optional keyboard event hook.
     pub on_key: Option<fn(&mut S, crate::KeyEvent, &mut crate::Tx) -> bool>,
     /// Optional hot-reload setup hook re-run before committing a patched view.
@@ -174,7 +197,13 @@ impl<S> HotViewTable<S> {
         }
     }
 
-    pub const fn with_poll(mut self, poll: fn(&mut S, &mut crate::Tx)) -> Self {
+    /// Panic-contained helper for `cdylib` table exports: returns `None` instead of unwinding
+    /// across FFI or dynamic-library boundaries when table construction panics.
+    pub fn export(build: impl FnOnce() -> Self) -> Option<Self> {
+        catch_unwind(AssertUnwindSafe(build)).ok()
+    }
+
+    pub const fn with_poll(mut self, poll: fn(&mut S, f64, &mut crate::Tx) -> bool) -> Self {
         self.poll = Some(poll);
         self
     }
@@ -265,7 +294,15 @@ impl<S> HotViewSlot<S> {
 
     /// Overrides the exported `cdylib` descriptor and table entry symbol names resolved by
     /// [`Self::poll_staged_in_frame`].
-    pub const fn with_symbols(
+    ///
+    /// # Safety
+    /// - `descriptor_symbol` must name a panic-contained `extern "C" fn() -> HotAbiDescriptor`
+    ///   symbol exported by staged `cdylib` modules (for example built via
+    ///   [`HotAbiDescriptor::export`]).
+    /// - `entry_symbol` must name a `fn() -> HotViewTable<S>` symbol compiled with the matching
+    ///   state type `S`, Rust toolchain, and `rune` crate ABI whenever the descriptor validates.
+    #[allow(unsafe_code)]
+    pub const unsafe fn with_symbols(
         mut self,
         descriptor_symbol: &'static str,
         entry_symbol: &'static str,
@@ -343,18 +380,27 @@ impl<S> HotViewSlot<S> {
         }
     }
 
-    /// Runs the active poll hook inside `catch_unwind`; if a hot-reloaded poll hook panics, logs
-    /// and falls back cleanly to the startup poll hook (when distinct).
-    pub fn poll(&self, state: &mut S, tx: &mut crate::Tx) {
+    /// Runs the active poll hook inside `catch_unwind`; returns `true` only when the hook reports
+    /// a visible state change. If a hot-reloaded poll hook panics, logs and falls back cleanly to
+    /// the startup poll hook (when distinct).
+    pub fn poll(&self, state: &mut S, clock: f64, tx: &mut crate::Tx) -> bool {
         let Some(poll) = self.table.poll else {
-            return;
+            return false;
         };
-        if catch_unwind(AssertUnwindSafe(|| poll(&mut *state, &mut *tx))).is_err() {
-            eprintln!("rune-hot: reloaded cdylib poll panicked; falling back to startup poll");
-            if self.table.generation != self.fallback.generation
-                && let Some(fallback_poll) = self.fallback.poll
-            {
-                catch_unwind(AssertUnwindSafe(|| fallback_poll(&mut *state, &mut *tx))).ok();
+        match catch_unwind(AssertUnwindSafe(|| poll(&mut *state, clock, &mut *tx))) {
+            Ok(changed) => changed,
+            Err(_) => {
+                eprintln!("rune-hot: reloaded cdylib poll panicked; falling back to startup poll");
+                if self.table.generation != self.fallback.generation
+                    && let Some(fallback_poll) = self.fallback.poll
+                {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        fallback_poll(&mut *state, clock, &mut *tx)
+                    }))
+                    .unwrap_or(false)
+                } else {
+                    false
+                }
             }
         }
     }
@@ -411,6 +457,11 @@ impl<S> HotViewSlot<S> {
         build_table: impl FnOnce() -> HotViewTable<S>,
         notify_hub: bool,
     ) -> ReloadOutcome {
+        if descriptor.is_panicked_sentinel() {
+            return ReloadOutcome::Panicked {
+                generation: descriptor.generation,
+            };
+        }
         if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
             return ReloadOutcome::AbiMismatch {
                 generation: descriptor.generation,
@@ -501,12 +552,17 @@ impl<S> HotViewSlot<S> {
             .last()
             .expect("just pushed pinned HotLibrary");
 
-        // SAFETY: caller upholds `descriptor_symbol` has `extern "C" fn() -> HotAbiDescriptor` ABI.
+        // SAFETY: caller upholds `descriptor_symbol` has `extern "C" fn() -> HotAbiDescriptor` ABI
+        // and contains panics before crossing `extern "C"` (for example via
+        // `HotAbiDescriptor::export`).
         let descriptor_fn: extern "C" fn() -> HotAbiDescriptor =
             unsafe { pinned.symbol(descriptor_symbol)? };
-        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(|| descriptor_fn())) else {
+        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(descriptor_fn)) else {
             return Ok(ReloadOutcome::Panicked { generation });
         };
+        if descriptor.is_panicked_sentinel() {
+            return Ok(ReloadOutcome::Panicked { generation });
+        }
 
         if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
             return Ok(ReloadOutcome::AbiMismatch {
@@ -573,7 +629,7 @@ impl<S> HotViewSlot<S> {
         // SAFETY: forwarded from `poll_staged`'s caller contract.
         let result = unsafe { self.reload_library(lib, descriptor_symbol, entry_symbol) };
         if let Ok(ReloadOutcome::RestartRequired { generation, .. }) = result {
-            let _ = send_restart_required(generation);
+            notify_restart_required(generation);
         }
         Some(result)
     }
@@ -597,7 +653,7 @@ impl<S> HotViewSlot<S> {
         if let Some((descriptor, build)) = self.pending_test_swap.take() {
             let outcome = self.try_swap_in_frame(descriptor, build);
             if let ReloadOutcome::RestartRequired { generation, .. } = outcome {
-                let _ = send_restart_required(generation);
+                notify_restart_required(generation);
             }
             return Some(Ok(outcome));
         }
@@ -616,9 +672,17 @@ impl<S> HotViewSlot<S> {
             self.reload_library_inner(lib, self.descriptor_symbol, self.entry_symbol, false)
         };
         if let Ok(ReloadOutcome::RestartRequired { generation, .. }) = result {
-            let _ = send_restart_required(generation);
+            notify_restart_required(generation);
         }
         Some(result)
+    }
+}
+
+fn notify_restart_required(generation: u64) {
+    if !send_restart_required(generation) {
+        eprintln!(
+            "rune-hot: failed to notify {CDYLIB_CONTROL_ENV} of RESTART_REQUIRED {generation}; manual restart may be required"
+        );
     }
 }
 
@@ -626,7 +690,16 @@ impl<S: 'static> crate::Runtime<S> {
     /// Attaches a [`HotViewSlot`] to this runtime so `view`, `poll`, `on_key`, and `setup`
     /// dispatch through the hot-reloaded table and auto-swap in a single frame on `cdylib`
     /// reloads.
-    pub fn set_hot_view_slot(&mut self, slot: HotViewSlot<S>) {
+    ///
+    /// # Safety
+    /// Attaching a [`HotViewSlot`] authorizes `RuntimeCore::frame_step` to automatically call
+    /// [`HotViewSlot::poll_staged_in_frame`] whenever `RUNE_HOT_CDYLIB_CONTROL` announces a
+    /// reload. The caller must ensure that any staged `cdylib` loaded from `RUNE_HOT_CDYLIB_DIR`
+    /// is a trusted native module for this host architecture whose descriptor and entry symbols
+    /// uphold the safety contracts of [`HotLibrary::load_direct`] and
+    /// [`HotViewSlot::reload_library`].
+    #[allow(unsafe_code)]
+    pub unsafe fn set_hot_view_slot(&mut self, slot: HotViewSlot<S>) {
         self.hooks.hot_slot = Some(slot);
     }
 

@@ -52,6 +52,10 @@ pub fn parse_shared_dylib_env(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// Cargo `--config` override passing `-C prefer-dynamic` consistently to both the host and
+/// `cdylib` builds when opt-in shared `rune-dylib` linking is enabled.
+pub const SHARED_DYLIB_CARGO_CONFIG: &str = r#"build.rustflags=["-C","prefer-dynamic"]"#;
+
 /// Extra `rustc` args enabling dynamic linking against opt-in shared `rune-dylib` /
 /// `rune-engine-dylib` dev libraries when `shared_dylib` is `true`.
 pub fn shared_dylib_rustc_args(shared_dylib: bool) -> Vec<String> {
@@ -78,6 +82,19 @@ pub fn shared_dylib_search_dirs(
     dirs
 }
 
+/// Returns the platform dynamic-loader search-path environment variable used when launching a
+/// host binary linked against shared `rune-dylib` (`PATH` on Windows,
+/// `DYLD_FALLBACK_LIBRARY_PATH` on macOS, `LD_LIBRARY_PATH` on Linux/Unix).
+pub const fn shared_dylib_loader_env_var(is_windows: bool, is_macos: bool) -> &'static str {
+    if is_windows {
+        "PATH"
+    } else if is_macos {
+        "DYLD_FALLBACK_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    }
+}
+
 /// Prepends shared `dylib` search directories onto the platform dynamic loader path for `cmd`.
 pub fn apply_shared_dylib_runtime_env(
     cmd: &mut Command,
@@ -85,13 +102,7 @@ pub fn apply_shared_dylib_runtime_env(
     profile_dir: &str,
     sysroot_libdir: Option<&Path>,
 ) {
-    let var = if cfg!(windows) {
-        "PATH"
-    } else if cfg!(target_os = "macos") {
-        "DYLD_LIBRARY_PATH"
-    } else {
-        "LD_LIBRARY_PATH"
-    };
+    let var = shared_dylib_loader_env_var(cfg!(windows), cfg!(target_os = "macos"));
     let mut paths = shared_dylib_search_dirs(target_dir, profile_dir, sysroot_libdir);
     if let Some(existing) = std::env::var_os(var) {
         paths.extend(std::env::split_paths(&existing));
@@ -103,8 +114,10 @@ pub fn apply_shared_dylib_runtime_env(
 }
 
 pub(super) fn detect_rustc_abi_tag() -> Option<String> {
-    if let Some(existing) = std::env::var_os(DYLIB_RUSTC_TAG_ENV).and_then(|v| v.into_string().ok())
-        && !existing.trim().is_empty()
+    if let Some(existing) = std::env::var_os(DYLIB_RUSTC_TAG_ENV)
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().replace(['\r', '\n'], " "))
+        .filter(|s| !s.is_empty())
     {
         return Some(existing);
     }
@@ -113,8 +126,8 @@ pub(super) fn detect_rustc_abi_tag() -> Option<String> {
         return None;
     }
     let text = String::from_utf8(out.stdout).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let sanitized = text.trim().replace(['\r', '\n'], " ");
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 pub(super) fn detect_rustc_target_libdir() -> Option<PathBuf> {
@@ -387,8 +400,18 @@ impl CdylibControl {
                             .ok();
                         client_ok =
                             stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
-                        if !client_ok && let Ok(mut guard) = accept_inner.state.lock() {
-                            guard.clients.retain(|(cid, _)| *cid != id);
+                        if !client_ok {
+                            drop(stream.shutdown(Shutdown::Both));
+                            let removed = accept_inner.state.lock().ok().and_then(|mut guard| {
+                                guard
+                                    .clients
+                                    .iter()
+                                    .position(|(cid, _)| *cid == id)
+                                    .map(|pos| guard.clients.remove(pos).1)
+                            });
+                            if let Some(removed_stream) = removed {
+                                drop(removed_stream.shutdown(Shutdown::Both));
+                            }
                         }
                     }
                     if client_ok && let Some(rx_stream) = rx_stream {
@@ -404,6 +427,9 @@ impl CdylibControl {
                                         Ok(0) | Err(_) => break,
                                         Ok(_) => {
                                             if rx_inner.closed.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            if !line.ends_with('\n') {
                                                 break;
                                             }
                                             if let Some(generation) =
@@ -515,14 +541,26 @@ impl CdylibControl {
             if ok {
                 notified += 1;
             } else {
+                drop(stream.shutdown(Shutdown::Both));
                 dead_ids.push(id);
             }
         }
 
-        if !dead_ids.is_empty()
-            && let Ok(mut guard) = self.inner.state.lock()
-        {
-            guard.clients.retain(|(id, _)| !dead_ids.contains(id));
+        if !dead_ids.is_empty() {
+            let mut removed_streams: Vec<TcpStream> = Vec::with_capacity(dead_ids.len());
+            if let Ok(mut guard) = self.inner.state.lock() {
+                let mut i = 0;
+                while i < guard.clients.len() {
+                    if dead_ids.contains(&guard.clients[i].0) {
+                        removed_streams.push(guard.clients.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            for stream in removed_streams {
+                drop(stream.shutdown(Shutdown::Both));
+            }
         }
         notified
     }
@@ -539,7 +577,7 @@ impl Drop for CdylibControl {
             .map(|mut guard| std::mem::take(&mut guard.clients));
         if let Some(clients) = clients {
             for (_, stream) in clients {
-                stream.shutdown(Shutdown::Both).ok();
+                drop(stream.shutdown(Shutdown::Both));
             }
         }
         TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();

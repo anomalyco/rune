@@ -102,7 +102,7 @@ pub(crate) trait AppDriver: ViewDriver {
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
-    fn poll_hot_slot_in_frame(&mut self);
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll;
     fn has_on_panic(&self) -> bool;
     fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
@@ -115,6 +115,16 @@ pub(crate) trait AppDriver: ViewDriver {
     /// Records that app state `S` may have been mutated during this driver borrow so any peer
     /// windows sharing `S` mark dirty and wake for the next frame.
     fn notify_state_changed(&mut self) {}
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum HotSlotPoll {
+    /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
+    Continue,
+    /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`
+    /// and rebuilding while the host saves `DevState` and restarts cleanly.
+    RestartRequired,
 }
 
 type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
@@ -337,8 +347,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         if let Some(slot) = &self.hooks.hot_slot
             && slot.has_poll()
         {
-            slot.poll(self.state, tx);
-            return true;
+            return slot.poll(self.state, clock, tx);
         }
         let Some(poll) = self.poll else { return false };
         app_call!(poll, self.state, clock, tx)
@@ -591,19 +600,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     #[allow(unsafe_code)]
-    fn poll_hot_slot_in_frame(&mut self) {
+    fn poll_hot_slot_in_frame(&mut self) -> HotSlotPoll {
         let Some(slot) = self.hooks.hot_slot.as_mut() else {
-            return;
+            return HotSlotPoll::Continue;
         };
-        // SAFETY: `HotViewSlot` was explicitly attached by the host for trusted staged `cdylib`
-        // reloads from `rune dev --cdylib`, and validates `HotAbiDescriptor` (`abi_version`,
-        // `rustc_abi_hash`, and `schema_hash`) before resolving or calling any Rust entry symbol.
+        // SAFETY: caller upheld `Runtime::set_hot_view_slot`'s `unsafe` contract (trusted staged
+        // `cdylib`s matching `S` and valid descriptor/entry symbols); `HotViewSlot` additionally
+        // validates `HotAbiDescriptor` before resolving or calling any Rust entry symbol.
         let result = unsafe { slot.poll_staged_in_frame() };
         let Some(result) = result else {
-            return;
+            return HotSlotPoll::Continue;
         };
         match result {
-            Ok(crate::hot::ReloadOutcome::InPlace { .. }) => {}
+            Ok(crate::hot::ReloadOutcome::InPlace { .. }) => HotSlotPoll::Continue,
             Ok(crate::hot::ReloadOutcome::RestartRequired {
                 generation,
                 previous_schema,
@@ -612,6 +621,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
                 eprintln!(
                     "rune-hot: state schema changed on gen-{generation} ({previous_schema:#x} -> {new_schema:#x}); requesting clean restart"
                 );
+                HotSlotPoll::RestartRequired
             }
             Ok(crate::hot::ReloadOutcome::AbiMismatch {
                 generation,
@@ -620,14 +630,17 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
                 eprintln!(
                     "rune-hot: rejected cdylib gen-{generation} due to ABI mismatch: {mismatch:?}"
                 );
+                HotSlotPoll::Continue
             }
             Ok(crate::hot::ReloadOutcome::Panicked { generation }) => {
                 eprintln!(
                     "rune-hot: cdylib gen-{generation} panicked while loading view table; keeping previous generation"
                 );
+                HotSlotPoll::Continue
             }
             Err(err) => {
                 eprintln!("rune-hot: failed to load staged cdylib: {err}");
+                HotSlotPoll::Continue
             }
         }
     }

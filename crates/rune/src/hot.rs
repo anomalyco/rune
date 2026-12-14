@@ -23,7 +23,7 @@ pub use library::{
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 pub use slot::{
     HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable,
-    RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
+    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
 };
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};

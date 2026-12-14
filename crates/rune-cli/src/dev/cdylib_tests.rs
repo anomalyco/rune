@@ -13,16 +13,17 @@ use crate::dev::mirror::discover_layout;
 use crate::watch::{FileCache, scan_sources_arc};
 
 use super::{
-    CdylibControl, FastLinkerProbe, KEEP_GENERATIONS, TargetPlatform, build_cdylib_cargo_args,
-    build_cdylib_cargo_args_with, build_cdylib_cargo_args_with_options, build_host_run_args,
-    built_cdylib_path, cdylib_build_env_overrides, cleanup_stale_generations,
-    detect_cdylib_in_manifest_str, detect_cdylib_target, dylib_prefix_and_ext,
-    fast_linker_rustc_args, has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
+    CdylibControl, FastLinkerProbe, KEEP_GENERATIONS, SHARED_DYLIB_CARGO_CONFIG, TargetPlatform,
+    build_cdylib_cargo_args, build_cdylib_cargo_args_with, build_cdylib_cargo_args_with_options,
+    build_host_run_args, build_host_run_args_with_options, built_cdylib_path,
+    cdylib_build_env_overrides, cleanup_stale_generations, detect_cdylib_in_manifest_str,
+    detect_cdylib_target, dylib_prefix_and_ext, fast_linker_rustc_args,
+    has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
     has_explicit_linker_in_env, has_shared_dylib_opt_in_in_manifest_str, next_generation_in_dir,
     parse_restart_required_line, parse_shadow_generation, parse_shared_dylib_env,
-    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, shared_dylib_rustc_args,
-    shared_dylib_search_dirs, stage_shadow_copy, stage_shadow_copy_and_notify,
-    sysroot_rust_lld_dir,
+    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, shared_dylib_loader_env_var,
+    shared_dylib_rustc_args, shared_dylib_search_dirs, stage_shadow_copy,
+    stage_shadow_copy_and_notify, sysroot_rust_lld_dir,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -720,6 +721,18 @@ fn cdylib_control_round_trips_bidirectional_restart_required_over_loopback() {
         None,
         "take_restart_required consumes once"
     );
+
+    // Unterminated trailing line at EOF (no newline) must be ignored.
+    let mut partial = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    partial.write_all(b"RESTART_REQUIRED 9").unwrap();
+    partial.flush().unwrap();
+    drop(partial);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        control.take_restart_required(),
+        None,
+        "unterminated trailing line at EOF must not trigger restart"
+    );
 }
 
 #[test]
@@ -769,24 +782,44 @@ shared-dylib = false
         vec!["-C".to_string(), "prefer-dynamic".to_string()]
     );
 
-    let cfg = sample_config(true);
-    let linker_args = vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()];
-    let default_args = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, false);
-    assert!(!default_args.iter().any(|a| a == "prefer-dynamic"));
+    assert_eq!(shared_dylib_loader_env_var(true, false), "PATH");
+    assert_eq!(
+        shared_dylib_loader_env_var(false, true),
+        "DYLD_FALLBACK_LIBRARY_PATH"
+    );
+    assert_eq!(shared_dylib_loader_env_var(false, false), "LD_LIBRARY_PATH");
 
-    let shared_args = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, true);
-    let sep = shared_args
+    let cfg = sample_cfg(true);
+    let linker_args = vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()];
+    let default_cdylib = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, false);
+    assert!(
+        !default_cdylib
+            .iter()
+            .any(|a| a == SHARED_DYLIB_CARGO_CONFIG)
+    );
+    let default_host = build_host_run_args_with_options(&cfg, false);
+    assert!(!default_host.iter().any(|a| a == SHARED_DYLIB_CARGO_CONFIG));
+
+    // When shared_dylib is enabled, BOTH host and cdylib receive -C prefer-dynamic consistently.
+    let shared_cdylib = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, true);
+    assert!(
+        shared_cdylib
+            .windows(2)
+            .any(|w| w == ["--config", SHARED_DYLIB_CARGO_CONFIG])
+    );
+    let shared_host = build_host_run_args_with_options(&cfg, true);
+    assert!(
+        shared_host
+            .windows(2)
+            .any(|w| w == ["--config", SHARED_DYLIB_CARGO_CONFIG])
+    );
+    let sep = shared_cdylib
         .iter()
         .position(|a| a == "--")
         .expect("separator before rustc args");
     assert_eq!(
-        &shared_args[sep + 1..],
-        &[
-            "-C".to_string(),
-            "prefer-dynamic".to_string(),
-            "-C".to_string(),
-            "link-arg=-fuse-ld=lld".to_string(),
-        ]
+        &shared_cdylib[sep + 1..],
+        &["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()]
     );
 
     let dirs = shared_dylib_search_dirs(Path::new("/t"), "debug", Some(Path::new("/sysroot/lib")));

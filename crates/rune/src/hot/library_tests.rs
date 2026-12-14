@@ -10,7 +10,7 @@ use rune_present::pacing::frame_cap::{FrameCap, FrameCapDecision};
 
 use crate::hot::{
     HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, Hub,
-    RUNE_DYLIB_ABI_HASH, ReloadOutcome, Session, dylib_abi_hash,
+    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, Session, dylib_abi_hash,
 };
 use crate::runtime::Env;
 use crate::{Cx, El, Key, KeyEvent, Tx, Waker, col, el};
@@ -107,11 +107,12 @@ fn view_panics(_s: &DemoState, _cx: &mut Cx<DemoState>) -> El {
     panic!("broken hot view")
 }
 
-fn poll_fallback(s: &mut DemoState, _tx: &mut Tx) {
+fn poll_fallback(s: &mut DemoState, _clock: f64, _tx: &mut Tx) -> bool {
     s.fallback_polls += 1;
+    true
 }
 
-fn poll_panics(_s: &mut DemoState, _tx: &mut Tx) {
+fn poll_panics(_s: &mut DemoState, _clock: f64, _tx: &mut Tx) -> bool {
     panic!("broken hot poll")
 }
 
@@ -289,8 +290,19 @@ fn hot_view_slot_contains_panics_during_swap_and_callbacks() {
         fallback_keys: 0,
     };
     let mut tx = Tx::default();
-    slot.poll(&mut state, &mut tx);
+    assert!(slot.poll(&mut state, 0.0, &mut tx));
     assert_eq!(state.fallback_polls, 1);
+
+    // Panic-contained export helpers return sentinel / None instead of unwinding across extern "C".
+    let sentinel = HotAbiDescriptor::export(|| panic!("descriptor panic"));
+    assert!(sentinel.is_panicked_sentinel());
+    assert_eq!(
+        slot.try_swap_in_frame(sentinel, || {
+            panic!("entry must never run for panicked descriptor sentinel")
+        }),
+        ReloadOutcome::Panicked { generation: 0 }
+    );
+    assert!(HotViewTable::<DemoState>::export(|| panic!("table panic")).is_none());
 
     let handled = slot.on_key(
         &mut state,
@@ -367,12 +379,14 @@ fn slot_view_v2(s: &SlotRuntimeState, _cx: &mut Cx<SlotRuntimeState>) -> El {
     }))
 }
 
-fn slot_poll_v1(s: &mut SlotRuntimeState, _tx: &mut Tx) {
+fn slot_poll_v1(s: &mut SlotRuntimeState, _clock: f64, _tx: &mut Tx) -> bool {
     s.polls_v1 += 1;
+    false
 }
 
-fn slot_poll_v2(s: &mut SlotRuntimeState, _tx: &mut Tx) {
+fn slot_poll_v2(s: &mut SlotRuntimeState, _clock: f64, _tx: &mut Tx) -> bool {
     s.polls_v2 += 1;
+    false
 }
 
 fn slot_key_v1(s: &mut SlotRuntimeState, _ev: KeyEvent, _tx: &mut Tx) -> bool {
@@ -400,6 +414,7 @@ fn slot_setup_panics(_s: &mut SlotRuntimeState, _wake: Waker) {
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn hot_view_slot_poll_staged_in_frame_swaps_in_single_frame_without_double_patch() {
     let hub: &'static Hub = Box::leak(Box::default());
     let wakes = Arc::new(AtomicU64::new(0));
@@ -434,13 +449,24 @@ fn hot_view_slot_poll_staged_in_frame_swaps_in_single_frame_without_double_patch
         Env::new(true, 1.0),
     );
     rt.frame.set_hot(session);
-    rt.set_hot_view_slot(slot);
+    // SAFETY: unit test exercises in-process staged swaps only (no external OS cdylib is loaded).
+    unsafe {
+        rt.set_hot_view_slot(slot);
+    }
 
     // Frame 1: renders v1 and dispatches poll_v1 through HotViewSlot.
     rt.frame(0.0);
     assert!(rt.find("slot-v1").is_some());
     assert!(rt.state.polls_v1 >= 1);
     assert_eq!(rt.state.setups_v1, 0);
+
+    // A no-op frame whose HotViewSlot::poll returns false must NOT trigger a redundant commit.
+    let commits_after_first = rt.commit.commits;
+    rt.frame(0.0);
+    assert_eq!(
+        rt.commit.commits, commits_after_first,
+        "no-op HotViewSlot::poll returning false must not trigger a commit"
+    );
 
     // Queued key event dispatches on_key_v1 through HotViewSlot.
     rt.key(KeyEvent {
@@ -469,9 +495,15 @@ fn hot_view_slot_poll_staged_in_frame_swaps_in_single_frame_without_double_patch
     assert!(rt.patch_pending());
 
     // Single frame swaps table, runs setup_v2, clears memos, and commits slot_view_v2
-    // WITHOUT firing hub.patched() a second time.
+    // exactly ONCE without double-patching Hub or triggering a second poll commit.
     let builds_before = SLOT_MEMO_BUILDS.load(Ordering::Relaxed);
+    let commits_before_swap = rt.commit.commits;
     rt.frame(0.0);
+    assert_eq!(
+        rt.commit.commits,
+        commits_before_swap + 1,
+        "hot swap with no-op poll must perform exactly 1 commit, not 2"
+    );
     assert_eq!(
         wakes.load(Ordering::Relaxed),
         1,
@@ -499,7 +531,10 @@ fn hot_view_slot_poll_staged_in_frame_swaps_in_single_frame_without_double_patch
         "poll_v2 dispatched on the swapped frame"
     );
 
-    // Subsequent frame dispatches on_key_v2 and does not re-run setup_v2.
+    // Subsequent no-op frame performs 0 commits; queued key dispatches on_key_v2 without re-running setup_v2.
+    let commits_after_swap = rt.commit.commits;
+    rt.frame(0.0);
+    assert_eq!(rt.commit.commits, commits_after_swap);
     rt.key(KeyEvent {
         key: Key::Function(3),
         mods: Default::default(),
@@ -604,6 +639,7 @@ fn hot_patch_pending_urgent_admits_unfocused_frame_cap_immediately() {
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn hot_view_slot_restart_required_sends_control_line_and_abi_hash_is_deterministic() {
     struct ClearWriter;
     impl Drop for ClearWriter {
@@ -612,7 +648,17 @@ fn hot_view_slot_restart_required_sends_control_line_and_abi_hash_is_determinist
         }
     }
 
+    assert_eq!(HOT_ABI_VERSION, 2);
+    assert!(
+        !RUNE_DYLIB_ABI_FINGERPRINT.is_empty(),
+        "build.rs must stamp a non-empty compiler/target/profile fingerprint"
+    );
     assert_ne!(RUNE_DYLIB_ABI_HASH, 0);
+    assert_eq!(
+        RUNE_DYLIB_ABI_HASH,
+        dylib_abi_hash(RUNE_DYLIB_ABI_FINGERPRINT)
+    );
+    assert_ne!(RUNE_DYLIB_ABI_HASH, dylib_abi_hash(""));
     assert_eq!(
         dylib_abi_hash("rustc 1.90.0"),
         dylib_abi_hash("rustc 1.90.0")
@@ -643,7 +689,7 @@ fn hot_view_slot_restart_required_sends_control_line_and_abi_hash_is_determinist
     let session = Session::join(hub, Arc::new(|| {}));
     let slot = HotViewSlot::with_hub(
         RUNE_DYLIB_ABI_HASH,
-        HotViewTable::new(0x1111_AAAA, 1, slot_view_v1),
+        HotViewTable::new(0x1111_AAAA, 1, slot_view_v1).with_setup(slot_setup_v1),
         hub,
     );
     let mut rt = crate::Runtime::new(
@@ -653,11 +699,16 @@ fn hot_view_slot_restart_required_sends_control_line_and_abi_hash_is_determinist
         Env::new(true, 1.0),
     );
     rt.frame.set_hot(session);
-    rt.set_hot_view_slot(slot);
+    // SAFETY: unit test exercises in-process staged swaps only (no external OS cdylib is loaded).
+    unsafe {
+        rt.set_hot_view_slot(slot);
+    }
     rt.frame(0.0);
+    let commits_before = rt.commit.commits;
 
-    // Stage a changed schema hash -> frame_step calls poll_staged_in_frame(), leaves gen 1 live,
-    // and writes `RESTART_REQUIRED 7\n` back to the control server.
+    // Stage a changed schema hash -> frame_step calls poll_staged_in_frame(), skips stale setup
+    // and rebuild before state persistence/restart, leaves gen 1 live, and writes
+    // `RESTART_REQUIRED 7\n` back to the control server.
     let changed = HotAbiDescriptor::new(RUNE_DYLIB_ABI_HASH, 0x2222_BBBB, 7);
     rt.hot_view_slot_mut()
         .unwrap()
@@ -667,6 +718,14 @@ fn hot_view_slot_restart_required_sends_control_line_and_abi_hash_is_determinist
 
     assert_eq!(rt.hot_view_slot().unwrap().generation(), 1);
     assert_eq!(rt.hot_view_slot().unwrap().schema_hash(), 0x1111_AAAA);
+    assert_eq!(
+        rt.state.setups_v1, 0,
+        "RestartRequired must skip re-running stale setup before restart"
+    );
+    assert_eq!(
+        rt.commit.commits, commits_before,
+        "RestartRequired must skip hot-patch rebuild before state persistence"
+    );
     let received = server.join().unwrap();
     assert_eq!(received, "RESTART_REQUIRED 7\n");
     assert_eq!(parse_restart_required_line(&received), Some(7));

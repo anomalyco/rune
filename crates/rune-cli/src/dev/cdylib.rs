@@ -43,11 +43,11 @@ pub use linker::{
 };
 pub use staging::{
     CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, CdylibControl, DYLIB_RUSTC_TAG_ENV, KEEP_GENERATIONS,
-    SHARED_DYLIB_ENV, apply_shared_dylib_runtime_env, cleanup_stale_generations,
-    copy_and_rename_shadow, finalize_staged_metadata, next_generation_in_dir,
-    parse_restart_required_line, parse_shadow_generation, parse_shared_dylib_env, shadow_filename,
-    shared_dylib_rustc_args, shared_dylib_search_dirs, stage_shadow_copy,
-    stage_shadow_copy_and_notify,
+    SHARED_DYLIB_CARGO_CONFIG, SHARED_DYLIB_ENV, apply_shared_dylib_runtime_env,
+    cleanup_stale_generations, copy_and_rename_shadow, finalize_staged_metadata,
+    next_generation_in_dir, parse_restart_required_line, parse_shadow_generation,
+    parse_shared_dylib_env, shadow_filename, shared_dylib_loader_env_var, shared_dylib_rustc_args,
+    shared_dylib_search_dirs, stage_shadow_copy, stage_shadow_copy_and_notify,
 };
 
 const FAST_DEV_CONFIG_FLAGS: &[&str] = &[
@@ -258,16 +258,16 @@ fn collected_features(cfg: &ResolvedDevConfig) -> Vec<&str> {
 /// archiving an unused `.rlib` on every edit.
 ///
 /// When `warm` is `true` (after the initial startup build succeeds), adds `--offline`. When
-/// `linker_rustc_args` is non-empty or `shared_dylib` is `true`, forwards per-crate `rustc` flags
-/// after `--` without touching global `RUSTFLAGS`.
+/// `shared_dylib` is `true`, passes `--config build.rustflags=["-C","prefer-dynamic"]` matching
+/// [`build_host_run_args_with_options`] so host and `cdylib` link dynamically against shared
+/// `dylib` crates with one shared Cargo fingerprint cache. Fast-linker flags still go after `--`.
 pub fn build_cdylib_cargo_args_with_options(
     cfg: &ResolvedDevConfig,
     warm: bool,
     linker_rustc_args: &[String],
     shared_dylib: bool,
 ) -> Vec<String> {
-    let dylib_args = shared_dylib_rustc_args(shared_dylib);
-    let mut args = Vec::with_capacity(28 + linker_rustc_args.len() + dylib_args.len());
+    let mut args = Vec::with_capacity(30 + linker_rustc_args.len());
     args.extend([
         "rustc".to_string(),
         "--manifest-path".to_string(),
@@ -284,6 +284,10 @@ pub fn build_cdylib_cargo_args_with_options(
         args.push("--config".to_string());
         args.push((*flag).to_string());
     }
+    if shared_dylib {
+        args.push("--config".to_string());
+        args.push(SHARED_DYLIB_CARGO_CONFIG.to_string());
+    }
     args.push("--config".to_string());
     args.push(format!("profile.dev.package.{}.opt-level=0", cfg.package));
     args.push("--config".to_string());
@@ -299,9 +303,8 @@ pub fn build_cdylib_cargo_args_with_options(
     if warm {
         args.push("--offline".to_string());
     }
-    if !dylib_args.is_empty() || !linker_rustc_args.is_empty() {
+    if !linker_rustc_args.is_empty() {
         args.push("--".to_string());
-        args.extend(dylib_args);
         args.extend(linker_rustc_args.iter().cloned());
     }
     args
@@ -341,8 +344,14 @@ pub fn cdylib_build_env_overrides(
 }
 
 /// Builds `cargo run` arguments for launching the host process in `cdylib` hot-reload mode.
-pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
-    let mut args = Vec::with_capacity(20 + cfg.app_args.len());
+///
+/// When `shared_dylib` is `true`, passes `--config build.rustflags=["-C","prefer-dynamic"]`
+/// consistently with [`build_cdylib_cargo_args_with_options`].
+pub fn build_host_run_args_with_options(
+    cfg: &ResolvedDevConfig,
+    shared_dylib: bool,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(22 + cfg.app_args.len());
     args.extend([
         "run".to_string(),
         "--manifest-path".to_string(),
@@ -355,6 +364,10 @@ pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     for flag in FAST_DEV_CONFIG_FLAGS {
         args.push("--config".to_string());
         args.push((*flag).to_string());
+    }
+    if shared_dylib {
+        args.push("--config".to_string());
+        args.push(SHARED_DYLIB_CARGO_CONFIG.to_string());
     }
     if let Some(bin) = &cfg.bin {
         args.push("--bin".to_string());
@@ -370,6 +383,11 @@ pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
         args.extend_from_slice(&cfg.app_args);
     }
     args
+}
+
+/// Builds `cargo run` arguments for launching the host process without shared `rune-dylib` linking.
+pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
+    build_host_run_args_with_options(cfg, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,7 +574,7 @@ where
         }
 
         let cargo = crate::cargo_program();
-        let run_args = build_host_run_args(&cfg);
+        let run_args = build_host_run_args_with_options(&cfg, shared_dylib);
         let mut cmd = Command::new(&cargo);
         cmd.args(&run_args)
             .current_dir(&cfg.meta.crate_dir)
