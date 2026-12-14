@@ -506,20 +506,21 @@ impl CacheValue for Rc<ParagraphLayout> {
         });
         let mut blank_buf = [(0usize, 0usize); 4];
         let mut blank_len = 0usize;
-        let mut blank_overflow: Vec<(usize, usize)> = Vec::new();
+        let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
         if !para_pinned && procwatch::gauges_enabled() {
             for p in &self.paragraphs {
                 if p.is_shaped() && p.start == p.end {
                     let addr = Rc::as_ptr(&p.layout).addr();
                     if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) {
                         *c += 1;
-                    } else if let Some((_, c)) = blank_overflow.iter_mut().find(|(a, _)| *a == addr) {
-                        *c += 1;
                     } else if blank_len < blank_buf.len() {
                         blank_buf[blank_len] = (addr, 1);
                         blank_len += 1;
                     } else {
-                        blank_overflow.push((addr, 1));
+                        *blank_overflow
+                            .get_or_insert_with(rustc_hash::FxHashMap::default)
+                            .entry(addr)
+                            .or_insert(0) += 1;
                     }
                 }
             }
@@ -537,8 +538,8 @@ impl CacheValue for Rc<ParagraphLayout> {
                 } else {
                     let self_refs = blank_buf[..blank_len]
                         .iter()
-                        .chain(&blank_overflow)
                         .find_map(|&(a, c)| (a == addr).then_some(c))
+                        .or_else(|| blank_overflow.as_ref().and_then(|m| m.get(&addr).copied()))
                         .unwrap_or(1);
                     Rc::strong_count(&p.layout) > self_refs
                 };
