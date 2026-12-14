@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
     NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSFilenamesPboardType,
-    NSRequestUserAttentionType, NSScreen, NSView, NSWindowButton, NSWindowDelegate,
+    NSRequestUserAttentionType, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowDelegate,
     NSWindowFullScreenButton, NSWindowLevel, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
@@ -27,8 +27,9 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{
     ns_string, NSArray, NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
-    NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject, NSObjectNSDelayedPerforming,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSNotification, NSObject,
+    NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString,
 };
 use tracing::{trace, warn};
 
@@ -146,14 +147,14 @@ define_class!(
 
     unsafe impl NSWindowDelegate for WindowDelegate {
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, _: Option<&AnyObject>) -> bool {
+        fn window_should_close(&self, _: Option<&NSWindow>) -> bool {
             trace_scope!("windowShouldClose:");
             self.queue_event(WindowEvent::CloseRequested);
             false
         }
 
         #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _: Option<&AnyObject>) {
+        fn window_will_close(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillClose:");
             self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
             // `setDelegate:` retains the previous value and then autoreleases it
@@ -166,14 +167,14 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResize:))]
-        fn window_did_resize(&self, _: Option<&AnyObject>) {
+        fn window_did_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidResize:");
             // NOTE: WindowEvent::Resized is reported in frameDidChange.
             self.emit_move_event();
         }
 
         #[unsafe(method(windowWillStartLiveResize:))]
-        fn window_will_start_live_resize(&self, _: Option<&AnyObject>) {
+        fn window_will_start_live_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillStartLiveResize:");
 
             let increments = self.ivars().resize_increments.get();
@@ -181,20 +182,20 @@ define_class!(
         }
 
         #[unsafe(method(windowDidEndLiveResize:))]
-        fn window_did_end_live_resize(&self, _: Option<&AnyObject>) {
+        fn window_did_end_live_resize(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidEndLiveResize:");
             self.set_resize_increments_inner(NSSize::new(1., 1.));
         }
 
         // This won't be triggered if the move was part of a resize.
         #[unsafe(method(windowDidMove:))]
-        fn window_did_move(&self, _: Option<&AnyObject>) {
+        fn window_did_move(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidMove:");
             self.emit_move_event();
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
-        fn window_did_change_backing_properties(&self, _: Option<&AnyObject>) {
+        fn window_did_change_backing_properties(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeBackingProperties:");
             let scale_factor = self.scale_factor();
             if scale_factor == self.ivars().previous_scale_factor.get() {
@@ -210,7 +211,7 @@ define_class!(
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
-        fn window_did_become_key(&self, _: Option<&AnyObject>) {
+        fn window_did_become_key(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidBecomeKey:");
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
@@ -218,7 +219,7 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResignKey:))]
-        fn window_did_resign_key(&self, _: Option<&AnyObject>) {
+        fn window_did_resign_key(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidResignKey:");
             // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
             // NSWindowDelegate will receive a didResignKey event despite no event
@@ -234,7 +235,7 @@ define_class!(
 
         /// Invoked when before enter fullscreen
         #[unsafe(method(windowWillEnterFullScreen:))]
-        fn window_will_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_will_enter_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillEnterFullScreen:");
 
             self.ivars().maximized.set(self.is_zoomed());
@@ -262,7 +263,7 @@ define_class!(
 
         /// Invoked when before exit fullscreen
         #[unsafe(method(windowWillExitFullScreen:))]
-        fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_will_exit_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowWillExitFullScreen:");
 
             self.ivars().in_fullscreen_transition.set(true);
@@ -273,7 +274,7 @@ define_class!(
         #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
         fn window_will_use_fullscreen_presentation_options(
             &self,
-            _: Option<&AnyObject>,
+            _: Option<&NSWindow>,
             proposed_options: NSApplicationPresentationOptions,
         ) -> NSApplicationPresentationOptions {
             trace_scope!("window:willUseFullScreenPresentationOptions:");
@@ -298,7 +299,7 @@ define_class!(
 
         /// Invoked when entered fullscreen
         #[unsafe(method(windowDidEnterFullScreen:))]
-        fn window_did_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_did_enter_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidEnterFullScreen:");
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
@@ -315,7 +316,7 @@ define_class!(
 
         /// Invoked when exited fullscreen
         #[unsafe(method(windowDidExitFullScreen:))]
-        fn window_did_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_did_exit_fullscreen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidExitFullScreen:");
 
             self.restore_state_from_fullscreen();
@@ -348,7 +349,7 @@ define_class!(
         /// This method indicates that there was an error, and you should clean up any
         /// work you may have done to prepare to enter full-screen mode.
         #[unsafe(method(windowDidFailToEnterFullScreen:))]
-        fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_did_fail_to_enter_fullscreen(&self, _: Option<&NSWindow>) {
             trace_scope!("windowDidFailToEnterFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
@@ -374,7 +375,7 @@ define_class!(
 
         /// Invoked when fail to exit fullscreen
         #[unsafe(method(windowDidFailToExitFullScreen:))]
-        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&AnyObject>) {
+        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&NSWindow>) {
             trace_scope!("windowDidFailToExitFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
@@ -392,14 +393,14 @@ define_class!(
 
         // Invoked when the occlusion state of the window changes
         #[unsafe(method(windowDidChangeOcclusionState:))]
-        fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
+        fn window_did_change_occlusion_state(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeOcclusionState:");
             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
             self.queue_event(WindowEvent::Occluded(!visible));
         }
 
         #[unsafe(method(windowDidChangeScreen:))]
-        fn window_did_change_screen(&self, _: Option<&AnyObject>) {
+        fn window_did_change_screen(&self, _: Option<&NSNotification>) {
             trace_scope!("windowDidChangeScreen:");
             let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
             if is_simple_fullscreen {
@@ -420,19 +421,19 @@ define_class!(
 
             let pb = sender.draggingPasteboard();
             #[allow(deprecated)]
-            let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(filenames) => filenames,
-                None => return NSDragOperation::None,
-            };
-            let filenames: Retained<NSArray<NSString>> =
-                unsafe { Retained::cast_unchecked(filenames) };
+            if let Some(filenames) = pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
+                let filenames: Retained<NSArray<NSString>> =
+                    unsafe { Retained::cast_unchecked(filenames) };
 
-            filenames.into_iter().for_each(|file| {
-                let path = PathBuf::from(file.to_string());
-                self.queue_event(WindowEvent::HoveredFile(path));
-            });
+                filenames.into_iter().for_each(|file| {
+                    let path = PathBuf::from(file.to_string());
+                    self.queue_event(WindowEvent::HoveredFile(path));
+                });
 
-            NSDragOperation::Copy
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
         }
 
         /// Invoked when the image is released
@@ -454,19 +455,19 @@ define_class!(
 
             let pb = sender.draggingPasteboard();
             #[allow(deprecated)]
-            let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(filenames) => filenames,
-                None => return false,
-            };
-            let filenames: Retained<NSArray<NSString>> =
-                unsafe { Retained::cast_unchecked(filenames) };
+            if let Some(filenames) = pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
+                let filenames: Retained<NSArray<NSString>> =
+                    unsafe { Retained::cast_unchecked(filenames) };
 
-            filenames.into_iter().for_each(|file| {
-                let path = PathBuf::from(file.to_string());
-                self.queue_event(WindowEvent::DroppedFile(path));
-            });
+                filenames.into_iter().for_each(|file| {
+                    let path = PathBuf::from(file.to_string());
+                    self.queue_event(WindowEvent::DroppedFile(path));
+                });
 
-            true
+                true
+            } else {
+                false
+            }
         }
 
         /// Invoked when the dragging operation is complete

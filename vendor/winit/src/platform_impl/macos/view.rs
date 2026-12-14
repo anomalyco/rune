@@ -601,9 +601,9 @@ define_class!(
             }
         }
 
-        #[unsafe(method(insertBackTab:))]
+        #[unsafe(method(insertBacktab:))]
         fn insert_back_tab(&self, _sender: Option<&AnyObject>) {
-            trace_scope!("insertBackTab:");
+            trace_scope!("insertBacktab:");
             let window = self.window();
             if let Some(first_responder) = window.firstResponder() {
                 if *first_responder == ***self {

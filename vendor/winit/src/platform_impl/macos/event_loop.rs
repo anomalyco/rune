@@ -471,6 +471,12 @@ pub struct EventLoopProxy<T> {
 unsafe impl<T: Send> Send for EventLoopProxy<T> {}
 unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
 
+impl<T> Drop for EventLoopProxy<T> {
+    fn drop(&mut self) {
+        self.source.invalidate();
+    }
+}
+
 impl<T> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
         EventLoopProxy::new(self.sender.clone())
