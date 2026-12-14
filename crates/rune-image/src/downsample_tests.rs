@@ -1,0 +1,186 @@
+//! Unit tests for public [`crate::downsample_rgba`], covering large raw-pixel sources crossing
+//! `8192` px/side, linear-premultiplied sRGB accuracy, 1:1 exact bit-identity, and upfront input
+//! validation without external codec dependencies.
+
+use crate::{MAX_PIXELS, MAX_SIDE, downsample_rgba};
+
+fn fill_solid(width: u32, height: u32, px: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for _ in 0..(width as usize * height as usize) {
+        out.extend_from_slice(&px);
+    }
+    out
+}
+
+#[test]
+fn downsample_rgba_handles_wide_and_tall_sources_crossing_max_side() {
+    // Exact 8192 × 1 boundary: left half red, right half blue -> 1024 × 1.
+    let mut exact = Vec::with_capacity(8192 * 4);
+    for x in 0..8192u32 {
+        exact.extend_from_slice(if x < 4096 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+    }
+    let out_exact = downsample_rgba(8192, 1, &exact, 1024, 1).expect("8192x1 -> 1024x1");
+    assert_eq!(out_exact.len(), 1024 * 4);
+    for (x, px) in out_exact.chunks_exact(4).enumerate() {
+        let want = if x < 512 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+        assert_eq!(px, &want, "mismatch at x={x}");
+    }
+
+    // Odd 8193 × 1 past MAX_SIDE: 1/3 white, 2/3 black -> linear 1/3 ≈ sRGB 156.
+    let mut over = Vec::with_capacity(8193 * 4);
+    for x in 0..8193u32 {
+        let v = if x % 3 == 1 { 255 } else { 0 };
+        over.extend_from_slice(&[v, v, v, 255]);
+    }
+    let out_over = downsample_rgba(8193, 1, &over, 1, 1).expect("8193x1 -> 1x1");
+    assert_eq!(out_over.len(), 4);
+    assert!((155..=157).contains(&out_over[0]), "expected linear 1/3 (~156), got {:?}", out_over);
+    assert_eq!(out_over[0], out_over[1]);
+    assert_eq!(out_over[1], out_over[2]);
+    assert_eq!(out_over[3], 255);
+
+    // Wide panoramic 11520 × 16 -> 1280 × 2 with four distinct opaque quadrants.
+    let (w, h) = (11520u32, 16u32);
+    let mut wide = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let px = match (x < w / 2, y < h / 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            };
+            wide.extend_from_slice(&px);
+        }
+    }
+    let out_wide = downsample_rgba(w, h, &wide, 1280, 2).expect("11520x16 -> 1280x2");
+    assert_eq!(out_wide.len(), 1280 * 2 * 4);
+    for y in 0..2usize {
+        for x in 0..1280usize {
+            let idx = (y * 1280 + x) * 4;
+            let want = match (x < 640, y == 0) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            };
+            assert_eq!(&out_wide[idx..idx + 4], &want, "wide mismatch at ({x}, {y})");
+        }
+    }
+
+    // Tall 16 × 9000 -> 2 × 1000 with top/bottom split.
+    let (tw, th) = (16u32, 9000u32);
+    let mut tall = Vec::with_capacity(tw as usize * th as usize * 4);
+    for y in 0..th {
+        let px = if y < th / 2 { [20, 120, 240, 255] } else { [240, 160, 40, 255] };
+        for _ in 0..tw {
+            tall.extend_from_slice(&px);
+        }
+    }
+    let out_tall = downsample_rgba(tw, th, &tall, 2, 1000).expect("16x9000 -> 2x1000");
+    assert_eq!(out_tall.len(), 2 * 1000 * 4);
+    assert_eq!(&out_tall[0..4], &[20, 120, 240, 255]);
+    let mid_top = 499 * 2 * 4;
+    let mid_bot = 500 * 2 * 4;
+    assert_eq!(&out_tall[mid_top..mid_top + 4], &[20, 120, 240, 255]);
+    assert_eq!(&out_tall[mid_bot..mid_bot + 4], &[240, 160, 40, 255]);
+    assert_eq!(&out_tall[out_tall.len() - 4..], &[240, 160, 40, 255]);
+}
+
+#[test]
+fn downsample_rgba_linear_premultiplied_accuracy_and_zero_alpha_rgb() {
+    // Opaque dyadic 4 × 4 -> 2 × 2 black/white checkerboard -> linear 0.5 = sRGB 188 (not 128).
+    let mut checker = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            checker.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let out_dyadic = downsample_rgba(4, 4, &checker, 2, 2).expect("dyadic opaque 4x4 -> 2x2");
+    assert_eq!(out_dyadic.len(), 2 * 2 * 4);
+    for px in out_dyadic.chunks_exact(4) {
+        assert_eq!(px, &[188, 188, 188, 255]);
+    }
+
+    // General non-dyadic opaque 6 × 6 -> 2 × 2: each 3 × 3 block has 3 white and 6 black -> 1/3.
+    let mut non_dyadic = Vec::with_capacity(6 * 6 * 4);
+    for _y in 0..6u32 {
+        for x in 0..6u32 {
+            let v = if x % 3 == 0 { 255 } else { 0 };
+            non_dyadic.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let out_gen = downsample_rgba(6, 6, &non_dyadic, 2, 2).expect("general opaque 6x6 -> 2x2");
+    assert_eq!(out_gen.len(), 2 * 2 * 4);
+    for px in out_gen.chunks_exact(4) {
+        assert!((155..=157).contains(&px[0]), "expected linear 1/3 (~156), got {:?}", px);
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert_eq!(px[3], 255);
+    }
+
+    // Translucent premultiplied: opaque red + transparent green must NOT bleed green.
+    let premul = [255, 0, 0, 255, 0, 255, 0, 0];
+    let out_premul = downsample_rgba(2, 1, &premul, 1, 1).expect("translucent 2x1 -> 1x1");
+    assert_eq!(out_premul[0], 255);
+    assert_eq!(out_premul[1], 0);
+    assert_eq!(out_premul[2], 0);
+    assert!((127..=128).contains(&out_premul[3]), "expected ~128 alpha, got {:?}", out_premul);
+
+    // Fully transparent source with non-zero RGB must emit zeroed RGB [0, 0, 0, 0].
+    let dirty_transparent = fill_solid(2, 2, [255, 128, 64, 0]);
+    let out_zero = downsample_rgba(2, 2, &dirty_transparent, 1, 1).expect("zero-alpha 2x2 -> 1x1");
+    assert_eq!(out_zero.as_slice(), &[0, 0, 0, 0]);
+}
+
+#[test]
+fn downsample_rgba_identity_preserves_exact_bytes() {
+    // Includes dirty zero-alpha RGB, low-alpha, mid-gray, and opaque bytes to prove no
+    // linear/premultiply round-trip occurs when (dst_width, dst_height) == (width, height).
+    let src: [u8; 16] = [
+        123, 45, 67, 0,
+        255, 127, 1, 1,
+        17, 128, 254, 128,
+        200, 100, 50, 255,
+    ];
+    let out = downsample_rgba(2, 2, &src, 2, 2).expect("1:1 identity copy");
+    assert_eq!(out.as_slice(), &src);
+}
+
+#[test]
+fn downsample_rgba_rejects_invalid_inputs_without_panicking() {
+    let valid_4x4 = fill_solid(4, 4, [10, 20, 30, 255]);
+
+    // Zero dimensions.
+    assert!(downsample_rgba(0, 0, &[], 0, 0).is_err());
+    assert!(downsample_rgba(0, 4, &[], 0, 4).is_err());
+    assert!(downsample_rgba(4, 0, &[], 4, 0).is_err());
+    assert!(downsample_rgba(4, 4, &valid_4x4, 0, 4).is_err());
+    assert!(downsample_rgba(4, 4, &valid_4x4, 4, 0).is_err());
+
+    // Upscaling (either or both axes).
+    assert!(downsample_rgba(4, 4, &valid_4x4, 5, 4).is_err());
+    assert!(downsample_rgba(4, 4, &valid_4x4, 4, 5).is_err());
+    assert!(downsample_rgba(4, 4, &valid_4x4, 8, 8).is_err());
+    assert!(downsample_rgba(1, 1, &[1, 2, 3, 255], 2, 1).is_err());
+
+    // Destination exceeding MAX_SIDE (8192), even with exact valid source length and 1:1 dims.
+    let over_side = MAX_SIDE + 1;
+    let strip = vec![255u8; over_side as usize * 4];
+    assert!(downsample_rgba(over_side, 1, &strip, over_side, 1).is_err());
+    assert!(downsample_rgba(1, over_side, &strip, 1, over_side).is_err());
+
+    // Mismatched byte lengths.
+    assert!(downsample_rgba(4, 4, &valid_4x4[..valid_4x4.len() - 1], 2, 2).is_err());
+    let mut too_long = valid_4x4.clone();
+    too_long.push(0);
+    assert!(downsample_rgba(4, 4, &too_long, 2, 2).is_err());
+    assert!(downsample_rgba(1, 1, &[], 1, 1).is_err());
+
+    // Overflowing dimensions and filter-table budget bounds.
+    assert!(downsample_rgba(u32::MAX, u32::MAX, &[], 1, 1).is_err());
+    assert!(downsample_rgba(u32::MAX, 2, &[], 1, 1).is_err());
+    assert!(downsample_rgba(1 << 16, 1 << 16, &[], 1, 1).is_err());
+    assert!(downsample_rgba((MAX_PIXELS + 1) as u32, 1, &[], 1, 1).is_err());
+}

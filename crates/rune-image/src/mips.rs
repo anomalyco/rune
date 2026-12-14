@@ -6,6 +6,7 @@ mod area;
 mod halve;
 mod srgb;
 
+pub use area::downsample_rgba;
 use area::{downsample_area_alive, downsample_rgba_alive};
 #[allow(unused_imports)]
 pub(crate) use area::{
@@ -318,7 +319,7 @@ pub(crate) fn resized_dimensions(
 
 /// Validates straight-alpha RGBA8 `bytes` and resamples them in linear-premultiplied light to
 /// `(nw, nh)`. Returns `bytes` unchanged when `(nw, nh) == (w, h)`.
-pub fn downsample_rgba_to(
+pub(crate) fn downsample_rgba_to(
     w: u32,
     h: u32,
     bytes: Vec<u8>,
@@ -364,7 +365,7 @@ pub(crate) fn downsample_rgba_to_with_max_source_alive(
     if (nw, nh) == (w, h) {
         return Some(Ok((w, h, bytes)));
     }
-    downsample_rgba_alive(w, h, &bytes, nw, nh, alive).map(|out| Ok((nw, nh, out)))
+    downsample_rgba_alive(w, h, &bytes, nw, nh, alive).map(|res| res.map(|out| (nw, nh, out)))
 }
 
 /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
@@ -418,7 +419,7 @@ pub(crate) fn downsample_rgb_to_rgba_with_max_source_alive(
         }
         return Some(Ok((w, h, out)));
     }
-    downsample_area_alive(w, h, bytes.as_chunks::<3>().0, nw, nh, alive).map(|out| Ok((nw, nh, out)))
+    downsample_area_alive(w, h, bytes.as_chunks::<3>().0, nw, nh, alive).map(|res| res.map(|out| (nw, nh, out)))
 }
 
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the

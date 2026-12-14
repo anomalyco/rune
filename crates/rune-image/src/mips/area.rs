@@ -3,6 +3,7 @@
 //! halving.
 
 use super::srgb::SRGB;
+use crate::ImageError;
 
 /// Fixed-point weight precision (`sum(weights) == 1 << 24 = 16,777,216`). High precision prevents
 /// periodic rounding bias on extreme downscale ratios (such as `6144×1 -> 1×1`) while `65535 *
@@ -372,6 +373,86 @@ fn halve_strip_to_one_linear_row<P: SourcePixel>(
     }
 }
 
+/// Fallibly allocates an output straight-alpha RGBA8 buffer for `nw × nh` pixels.
+fn alloc_rgba_out(nw: u32, nh: u32) -> Result<Vec<u8>, ImageError> {
+    let len = usize::try_from(nw)
+        .ok()
+        .and_then(|w| usize::try_from(nh).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))
+        .ok_or_else(|| ImageError("RGBA output dimensions overflow buffer size".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ImageError("out of memory allocating RGBA output buffer".into()))?;
+    Ok(out)
+}
+
+/// Downscales straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first)
+/// from `width × height` to `dst_width × dst_height` using area resampling in linear-premultiplied
+/// light.
+///
+/// Source dimensions may exceed `8192` pixels per side so callers can shrink large raw pixel
+/// buffers (such as panoramic screenshots or cameras) before upload, while destination dimensions
+/// stay within Rune's raster caps (`8192` px per side and `256 MiB` RGBA8) and each 1D filter
+/// table stays bounded (`src + 2 * dst <= 8192²`).
+///
+/// When `(dst_width, dst_height) == (width, height)`, copies `rgba` verbatim with exact bit
+/// identity and no linear/premultiply round-trip.
+///
+/// # Errors
+///
+/// Returns [`ImageError`] without allocating if any dimension is zero, `dst_width > width` or
+/// `dst_height > height`, the destination exceeds `8192` px per side or `256 MiB`, `rgba.len()`
+/// does not equal `width * height * 4`, an axis exceeds the filter-table budget, or allocation
+/// fails.
+pub fn downsample_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>, ImageError> {
+    if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
+        return Err(ImageError("RGBA image dimensions must be non-zero".into()));
+    }
+    if dst_width > width || dst_height > height {
+        return Err(ImageError(
+            "downsample_rgba only supports downscaling (destination exceeds source dimensions)"
+                .into(),
+        ));
+    }
+    if dst_width > crate::MAX_SIDE
+        || dst_height > crate::MAX_SIDE
+        || u64::from(dst_width) * u64::from(dst_height) * 4 > crate::MAX_ALLOC
+    {
+        return Err(ImageError(
+            "RGBA destination dimensions exceed maximum raster limits".into(),
+        ));
+    }
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)));
+    if expected != Some(rgba.len()) {
+        return Err(ImageError(
+            "RGBA buffer length does not match width * height * 4".into(),
+        ));
+    }
+    if u64::from(width) + 2 * u64::from(dst_width) > crate::MAX_PIXELS
+        || u64::from(height) + 2 * u64::from(dst_height) > crate::MAX_PIXELS
+    {
+        return Err(ImageError(
+            "RGBA source dimensions exceed maximum filter table budget".into(),
+        ));
+    }
+    if (dst_width, dst_height) == (width, height) {
+        let mut out = Vec::new();
+        out.try_reserve_exact(rgba.len())
+            .map_err(|_| ImageError("out of memory allocating RGBA output buffer".into()))?;
+        out.extend_from_slice(rgba);
+        return Ok(out);
+    }
+    downsample_rgba_alive(width, height, rgba, dst_width, dst_height, &|| true)
+        .expect("always alive")
+}
+
 /// Strip-based linear-`u16` dyadic `2×` pre-halving for opaque inputs whose dimensions align with
 /// `(nw, nh)` by `2^shifts` along both axes, encoding sRGB RGBA8 once at the final output.
 fn downsample_dyadic_opaque_alive<P: SourcePixel>(
@@ -383,14 +464,17 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
     ch: u32,
     shifts: u32,
     alive: &dyn Fn() -> bool,
-) -> Option<Vec<u8>> {
+) -> Option<Result<Vec<u8>, ImageError>> {
     let srgb = &*SRGB;
     let dec = &srgb.decode_u16;
     let strip_h = 1usize << shifts;
     let strip_pixels = strip_h * w as usize;
     let mut cur: Vec<[u16; 3]> = Vec::new();
     let mut next: Vec<[u16; 3]> = Vec::new();
-    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+    let mut out = match alloc_rgba_out(nw, nh) {
+        Ok(out) => out,
+        Err(err) => return Some(Err(err)),
+    };
 
     if cw == nw && ch == nh {
         for y in 0..nh {
@@ -408,7 +492,7 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
                 ]);
             }
         }
-        return Some(out);
+        return Some(Ok(out));
     }
 
     let x_weights = AxisWeights::new(cw, nw);
@@ -436,7 +520,7 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
         }
         emit_opaque_row(&vert, &mut out);
     }
-    Some(out)
+    Some(Ok(out))
 }
 
 /// Area-resamples straight-alpha sRGB RGBA8 `(w × h)` down to `(nw × nh)` in linear-premultiplied
@@ -448,7 +532,7 @@ pub(super) fn downsample_rgba_alive(
     nw: u32,
     nh: u32,
     alive: &dyn Fn() -> bool,
-) -> Option<Vec<u8>> {
+) -> Option<Result<Vec<u8>, ImageError>> {
     downsample_area_alive(w, h, src.as_chunks::<4>().0, nw, nh, alive)
 }
 
@@ -462,7 +546,7 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
     nw: u32,
     nh: u32,
     alive: &dyn Fn() -> bool,
-) -> Option<Vec<u8>> {
+) -> Option<Result<Vec<u8>, ImageError>> {
     if !alive() {
         return None;
     }
@@ -509,9 +593,12 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
             return downsample_dyadic_opaque_alive(w, src, nw, nh, cw, ch, shifts, alive);
         }
 
+        let mut out = match alloc_rgba_out(nw, nh) {
+            Ok(out) => out,
+            Err(err) => return Some(Err(err)),
+        };
         let x_weights = AxisWeights::new(w, nw);
         let y_weights = AxisWeights::new(h, nh);
-        let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
         let mut horiz = vec![[0u32; 3]; nw as usize];
         let mut vert = vec![[0u64; 3]; nw as usize];
         for y in 0..nh {
@@ -534,12 +621,15 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
             }
             emit_opaque_row(&vert, &mut out);
         }
-        return Some(out);
+        return Some(Ok(out));
     }
 
+    let mut out = match alloc_rgba_out(nw, nh) {
+        Ok(out) => out,
+        Err(err) => return Some(Err(err)),
+    };
     let x_weights = AxisWeights::new(w, nw);
     let y_weights = AxisWeights::new(h, nh);
-    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
     let mut horiz = vec![[0u32; 4]; nw as usize];
     let mut vert = vec![[0u64; 4]; nw as usize];
     for y in 0..nh {
@@ -562,5 +652,5 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
         }
         emit_rgba_row(&vert, &mut out);
     }
-    Some(out)
+    Some(Ok(out))
 }
