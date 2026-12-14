@@ -459,6 +459,27 @@ pub fn set_frame_slot_wake_ticketed(
     }
 }
 
+/// Updates the active in-flight frame latency (`1` for 2 drawables, `2` for 3 drawables) on a
+/// configured Rune native Metal surface without running a full `Surface::configure`.
+///
+/// Raising `1 -> 2` applies immediately (`CAMetalLayer.maximumDrawableCount = 3`). Lowering
+/// `2 -> 1` reaps completed command buffers first and returns `false` without mutating the layer
+/// if any presented frame for `surface` is still in flight on the GPU.
+///
+/// Returns `false` on non-native / non-Metal backends or unconfigured surfaces.
+#[doc(hidden)]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+pub fn set_metal_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    {
+        metal::set_surface_frame_latency(surface, max_in_flight)
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    {
+        false
+    }
+}
+
 /// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
 /// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
 /// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).

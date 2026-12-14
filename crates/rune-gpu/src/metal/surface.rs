@@ -158,6 +158,56 @@ impl MetalSurface {
         self.configured.lock().as_ref().and_then(|c| c.compact)
     }
 
+    /// Updates `max_in_flight` (`1` for 2 drawables, `2` for 3 drawables) and
+    /// `CAMetalLayer.maximumDrawableCount` directly without running a full `Surface::configure`.
+    ///
+    /// Raising `1 -> 2` applies immediately so active motion unlocks 3 drawables without blocking
+    /// or resetting swap-chain state. Lowering `2 -> 1` reaps completed command buffers first and
+    /// returns `false` without mutating the layer if any presented frame for this surface is
+    /// still in flight on the GPU.
+    pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
+        let clamped = max_in_flight.clamp(1, 2) as usize;
+        let (shared, prev) = {
+            let guard = self.configured.lock();
+            let Some(cfg) = guard.as_ref() else {
+                return false;
+            };
+            (cfg.shared.clone(), cfg.max_in_flight)
+        };
+        if clamped == prev {
+            return true;
+        }
+        if clamped > prev {
+            // Raise the layer's drawable cap before admitting a second in-flight frame.
+            self.layer.setMaximumDrawableCount(clamped + 1);
+            let mut guard = self.configured.lock();
+            let Some(cfg) = guard.as_mut() else {
+                return false;
+            };
+            cfg.max_in_flight = clamped;
+            return true;
+        }
+        // Lowering `2 -> 1`: reap already-completed submissions and refuse while any frame for
+        // this surface is still in flight so `CAMetalLayer.setMaximumDrawableCount:` never runs
+        // while a drawable is checked out.
+        shared.reap();
+        if shared.oldest_in_flight_surface(self.id).is_some() {
+            return false;
+        }
+        {
+            let mut guard = self.configured.lock();
+            let Some(cfg) = guard.as_mut() else {
+                return false;
+            };
+            if cfg.max_in_flight <= clamped {
+                return true;
+            }
+            cfg.max_in_flight = clamped;
+        }
+        self.layer.setMaximumDrawableCount(clamped + 1);
+        true
+    }
+
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
         let prev = std::mem::replace(&mut *self.pace_wake.lock(), wake);
         drop(prev);
@@ -392,6 +442,18 @@ impl SurfaceOutputDetailInterface for MetalOutput {
     fn texture_release(&self) {}
 }
 
+/// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
+/// configured Rune native Metal surface without running a full `Surface::configure`.
+pub fn set_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
+    surface
+        .as_custom::<MetalSurface>()
+        .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[path = "surface_cache_tests.rs"]
 mod surface_cache_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "surface_latency_tests.rs"]
+mod surface_latency_tests;

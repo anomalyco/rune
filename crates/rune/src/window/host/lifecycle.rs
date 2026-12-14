@@ -742,14 +742,12 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested {
-            if let Some((_, renderer)) = &mut self.gpu {
-                renderer.trim_uploads();
-            }
+        if !self.retire.poll_due(now) { return; }
+        #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
+        if self.rest == crate::window::Rest::Rested {
+            if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-            if let Some((_, renderer)) = &mut self.parked_gpu {
-                renderer.trim_uploads();
-            }
+            if let Some((_, renderer)) = &mut self.parked_gpu { renderer.trim_uploads(); }
         }
     }
 
@@ -792,6 +790,7 @@ impl Host {
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
+        #[cfg(target_os = "macos")] self.on_macos_drawable_rest(all);
         crate::window::rest::maybe_trim_heap();
     }
 }
