@@ -75,17 +75,36 @@ impl Scene {
             self.remove(from);
             let mut entrance = self.enter_anim(b);
             entrance.preserve_reduced_easing = false;
-            let fx_entrance = self
+            let mut fx_entrance = self
                 .enter_opacity_anim(b)
-                .or_else(|| self.presence_opacity_track(b).map(|_| entrance))
+                .or_else(|| self.presence_opacity_track(b).map(|_| Anim { token: 0, ..entrance }))
                 .map(|mut a| {
                     a.preserve_reduced_easing = false;
                     a
                 });
+            let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
+            let mut emit_instant = false;
+            if token != 0 {
+                if let Some(fx) = fx_entrance.as_mut() {
+                    if fx.token == 0 {
+                        fx.token = token;
+                    } else if fx.token != token {
+                        emit_instant = true;
+                    }
+                } else if entrance.token == 0 {
+                    entrance.token = token;
+                } else if entrance.token != token {
+                    emit_instant = true;
+                }
+            }
             // Reduce Motion's `FadeIn` plays only an opacity fade and strips transient blur.
             let allow_blur = !self.store.reduced_motion();
             let acts = self.phase_step(b, PhaseEvent::FadeIn { entrance, fx_entrance, allow_blur });
             self.apply(b, acts);
+            if emit_instant {
+                self.track_set(b, prop::TRAVEL, Vec2::ZERO);
+                self.track_animate(b, prop::TRAVEL, Vec2::new(1.0, 1.0), Anim { token, ..Anim::INSTANT });
+            }
             return;
         }
         let (from_base_radius, from_base_fill) = self.node_visual(a);
@@ -102,9 +121,9 @@ impl Scene {
             path.start_rotation = Some(from_rot);
         }
         self.track_set(b, prop::RADIUS, radius);
-        self.track_animate(b, prop::RADIUS, to_radius, anim.x);
+        self.track_animate(b, prop::RADIUS, to_radius, Anim { token: 0, ..anim.x });
         self.track_set(b, prop::FILL, fill);
-        self.track_animate(b, prop::FILL, to_fill, anim.y);
+        self.track_animate(b, prop::FILL, to_fill, Anim { token: 0, ..anim.y });
         self.intent(to, Intent::POSITION | Intent::SIZE | Intent::SHAPE, anim.y.curve.logical_duration());
         let start_rect = Rect::from_edges(start[0], start[1], start[2], start[3]);
         let own = self.current::<Vec2>(b, prop::OFFSET).unwrap_or(Vec2::ZERO);

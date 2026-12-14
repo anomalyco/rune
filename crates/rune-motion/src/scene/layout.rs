@@ -92,8 +92,15 @@ impl Scene {
             self.mark_dirty(i);
             return;
         }
-        if old == frame && !had_path && !pending_store_diff {
-            return;
+        if old == frame && !had_path {
+            let store_target_diff = has_store_frame
+                && self
+                    .node_track(i, prop::FRAME.id)
+                    .or_else(|| self.store.track_id(id, prop::FRAME))
+                    .is_some_and(|tid| self.store.lane_targets_4(tid.index_usize()) != frame.edges());
+            if !store_target_diff {
+                return;
+            }
         }
         if anim == LayoutAnim::INSTANT
             && !has_store_frame
