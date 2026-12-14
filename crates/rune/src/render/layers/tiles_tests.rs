@@ -603,7 +603,7 @@ fn gpu_warm_tiled_cache_stays_visible_when_ancestor_activates_scroll_fade_blur()
                     .key("vp")
                     .size(W as f32, H as f32)
                     .scroll(crate::ScrollSpec::default())
-                    .scroll_fade(crate::ScrollFade::strength(48.0).blur(7.7))
+                    .scroll_fade(crate::ScrollFade::strength(48.0).blur(7.7).with_end(crate::ScrollFade::strength(16.0)))
                     .child(content),
             )
     }
