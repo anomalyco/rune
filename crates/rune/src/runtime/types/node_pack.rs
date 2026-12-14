@@ -10,6 +10,9 @@ use std::rc::Rc;
 
 use crate::el::TextSpec;
 
+mod pool;
+use pool::{alloc_extra_box, record_retired_path, recycle_extra_box};
+
 /// Reference-counted immutable node path (`16 B` inline), shared between `Node::path` and
 /// `TreeState::path_ids` so each non-empty path string lives in a single heap allocation.
 ///
@@ -46,6 +49,26 @@ impl NodePath {
     #[inline(always)]
     pub(crate) fn strong_count(&self) -> usize {
         self.0.as_ref().map_or(0, Rc::strong_count)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn ptr_addr(&self) -> Option<usize> {
+        self.0.as_ref().map(|own| own.as_ptr().addr())
+    }
+}
+
+impl Drop for NodePath {
+    #[inline]
+    fn drop(&mut self) {
+        let Some(rc) = self.0.take() else {
+            return;
+        };
+        // Surviving rebuilds hold >= 3 strong refs (`path_ids` + old + new); removals hold 1.
+        // Only a drop from 2 -> 1 indicates a node just unmounted while still in `path_ids`.
+        // Copy only bytes + address so `rc` drops immediately to `strong_count == 1`.
+        if Rc::strong_count(&rc) == 2 {
+            record_retired_path(rc.as_ref(), rc.as_ptr().addr());
+        }
     }
 }
 
@@ -242,8 +265,30 @@ pub(crate) struct NodeExtra {
 
 /// 8-byte slot on [`super::Node`] unifying `Option<Box<NodeText>>` and `Cold<NodeCold>` while
 /// preserving `Cold<NodeCold>`'s read/write API.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct NodeColdSlot(pub(crate) Option<Box<NodeExtra>>);
+
+impl Clone for NodeColdSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.0.as_deref() {
+            None => Self(None),
+            Some(ex) => Self::from_parts(ex.text.clone(), ex.cold.clone()),
+        }
+    }
+}
+
+impl Drop for NodeColdSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut extra) = self.0.take() {
+            // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
+            extra.text = None;
+            extra.cold = crate::cold::Cold::NONE;
+            recycle_extra_box(extra);
+        }
+    }
+}
 
 impl NodeColdSlot {
     pub(crate) const NONE: Self = Self(None);
@@ -253,9 +298,11 @@ impl NodeColdSlot {
         if text.is_none() && cold.is_empty() {
             Self(None)
         } else {
-            Self(Some(Box::new(NodeExtra { text, cold })))
+            Self(Some(alloc_extra_box(text, cold)))
         }
     }
+
+
 
     #[cfg(any(debug_assertions, test))]
     #[inline(always)]
@@ -318,7 +365,7 @@ impl std::ops::DerefMut for NodeColdSlot {
     fn deref_mut(&mut self) -> &mut super::NodeCold {
         let ex = self
             .0
-            .get_or_insert_with(|| Box::new(NodeExtra { text: None, cold: crate::cold::Cold::NONE }));
+            .get_or_insert_with(|| alloc_extra_box(None, crate::cold::Cold::NONE));
         &mut ex.cold
     }
 }

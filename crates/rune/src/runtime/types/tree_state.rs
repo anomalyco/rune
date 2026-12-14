@@ -5,6 +5,8 @@ pub(in crate::runtime) use gauges::sync_tracked_slab_gauge;
 
 use super::*;
 
+pub(super) static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
+
 /// Retained node tree, id/key lookup tables and per-commit node capability flags.
 /// Ordered hot-first under `#[repr(C)]` so `nodes`, per-commit capability flags and `node_index`
 /// sit at offset 0 (landing inside `RuntimeCore`'s 128-byte `disp8` window).
@@ -108,6 +110,15 @@ pub(crate) struct TreeState {
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
     /// indices (cold tail keeps hot fields inside `disp8`).
     pub(crate) tables: NodeTables,
+    /// Non-parked unmounted path keys still pinned in `path_ids` (by reveals, scrolls, stacks, or
+    /// grows), stored as owned `String`s (zero extra `Rc` strong refs) for O(pinned) re-checks.
+    pub(in crate::runtime) pinned_unmounted_paths: Vec<String>,
+    /// Runtime-scoped path keys retired by `prune_exited`, drained on the next `path_ids` prune.
+    pub(in crate::runtime) retired_paths: Vec<String>,
+    /// `true` while every `ParkedSubtrees::parked_ids` entry is guaranteed resident in `path_ids`;
+    /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
+    /// detached `Picked` paths.
+    pub(in crate::runtime) parked_paths_exact: bool,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
     /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
@@ -228,7 +239,6 @@ impl TreeState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
         Self {
             nodes: Vec::new(),
             has_sticky: false,
@@ -288,6 +298,9 @@ impl TreeState {
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
             tables: NodeTables::default(),
+            pinned_unmounted_paths: Vec::new(),
+            retired_paths: Vec::new(),
+            parked_paths_exact: true,
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
             seen_scratch: std::cell::RefCell::new(HashSet::default()),
         }
