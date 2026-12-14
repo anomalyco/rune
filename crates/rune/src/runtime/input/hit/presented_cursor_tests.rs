@@ -700,12 +700,12 @@ fn presented_layer_grid_rebuilds_when_invisible_target_moves_with_same_content_k
             .expect("retained layer captured")
             .key
     };
-    let top_hit_key = |rt: &Runtime<State>, x: f32, y: f32| {
+    fn top_hit_key(rt: &Runtime<State>, x: f32, y: f32) -> Option<&str> {
         rt.core().top_hit_id_at(x, y).and_then(|id| {
             let &ni = rt.core().tree.node_index.get(&id)?;
             rt.core().tree.nodes[ni].key.as_deref()
         })
-    };
+    }
     let check_point = |rt: &Runtime<State>, x: f32, y: f32, label: &str| {
         let expected = brute_presented_hits_rev(rt.core(), x, y);
         let mut actual = Vec::new();

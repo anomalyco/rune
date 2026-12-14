@@ -783,14 +783,12 @@ impl Measurement<'_> {
 
 #[cfg(test)]
 impl<S: 'static> Runtime<S> {
-    /// Enables or disables `LayoutBoundary` subtree solving on `CommitKind::Remount` for
-    /// independent reference-mode parity testing.
+    /// Enables or disables `LayoutBoundary` subtree solving on `CommitKind::Remount`.
     pub(in crate::runtime) fn set_remount_layout_boundary(&mut self, enabled: bool) {
         self.core_mut().commit.reuse.force_full_remount_solve = !enabled;
     }
 
-    /// Arms a one-shot synchronous `text_epoch` advance during the next speculative
-    /// `LayoutBoundary` subtree solve to test fail-closed post-check fallback deterministically.
+    /// Arms a one-shot synchronous `text_epoch` advance during speculative boundary solving.
     pub(in crate::runtime) fn arm_remount_mid_pass_epoch_bump(&mut self) {
         self.core_mut().commit.reuse.inject_mid_pass_epoch_bump = true;
     }
