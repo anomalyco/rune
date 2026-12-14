@@ -463,5 +463,54 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
             UnfocusedQuietArm::Rejected("apple tbdr size"),
         );
         assert!(!renderer.core.has_retained_damage());
+
+        // Apple TBDR within 24 MiB (e.g. 2560x1640 = 16.02 MiB Retina) primes in 2 frames for
+        // synthetic_present just like focused RetainedState::arm.
+        assert_eq!(
+            prepare_unfocused_synthetic_quiet_blit(
+                &renderer,
+                &gpu.device,
+                &[[0, 0, 1, 1]],
+                clear,
+                (2560, 1640),
+                OFFSCREEN_FORMAT,
+                copy_dst,
+                last_active + Duration::from_secs(6),
+            ),
+            UnfocusedQuietArm::ArmedDirectly,
+        );
+        assert!(!renderer.core.has_retained_damage());
+
+        // Mobile TBDR > 8 MiB (e.g. 2048x1280 = 10 MiB) must NOT bypass TBDR's 8-frame admission
+        // gate on unfocused synthetic presents, while <= 8 MiB still primes cleanly.
+        renderer.core.lock_damage().policy = RetainedDamagePolicy::MobileTbdr;
+        renderer.core.set_window_focused_at(false, last_active + Duration::from_secs(7));
+        assert_eq!(
+            prepare_unfocused_synthetic_quiet_blit(
+                &renderer,
+                &gpu.device,
+                &[[0, 0, 1, 1]],
+                clear,
+                (2048, 1280),
+                OFFSCREEN_FORMAT,
+                copy_dst,
+                last_active + Duration::from_secs(7),
+            ),
+            UnfocusedQuietArm::Rejected("unfocused"),
+        );
+        assert!(!renderer.core.has_retained_damage());
+        assert_eq!(
+            prepare_unfocused_synthetic_quiet_blit(
+                &renderer,
+                &gpu.device,
+                &[[0, 0, 1, 1]],
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                copy_dst,
+                last_active + Duration::from_secs(7),
+            ),
+            UnfocusedQuietArm::ArmedDirectly,
+        );
     }
 }

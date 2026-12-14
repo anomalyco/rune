@@ -332,7 +332,9 @@ impl Host {
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
-            return self.draw_cpu(resizing);
+            self.draw_cpu(resizing);
+            self.sync_macos_launch_activity();
+            return;
         }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
@@ -346,6 +348,8 @@ impl Host {
             },
         };
         let _outcome = host_step::run(&mut frame);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_launch_activity();
         #[cfg(target_os = "windows")]
         if _outcome == host_step::Outcome::Presented
             && let Some(l) = self.win.as_ref()
@@ -356,6 +360,17 @@ impl Host {
             crate::platform::win32::paint_wake::acknowledge_os_expose(hwnd);
         }
         self.frame_reports.end_attempt(saved_attempt);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_macos_launch_activity(&self) {
+        let active = !self.life.covered()
+            && !self.life.finished()
+            && (!self.idle
+                || self.app.rt().scrolling()
+                || !self.after_presented.is_empty()
+                || self.app.rt().has_pending_after_presented());
+        crate::platform::macos::launch::set_window_active(self.slot as u64, active);
     }
 }
 

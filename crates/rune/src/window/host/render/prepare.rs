@@ -27,12 +27,6 @@ pub(in crate::window::host) fn prepare_window_render(
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
     host.app.rt_mut().frame.clear_default_ui_prepared();
-    #[cfg(target_os = "macos")]
-    crate::platform::macos::launch::note_frame_activity(
-        !host.idle,
-        host.app.rt().scrolling(),
-        !host.after_presented.is_empty() || host.app.rt().has_pending_after_presented(),
-    );
     let (size, has_alpha) = match host.win.as_ref() {
         Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
         None => unreachable!("window lives across frame"),
@@ -532,7 +526,9 @@ pub(super) fn prepare_unfocused_synthetic_quiet_blit(
     now: crate::time::Instant,
 ) -> UnfocusedQuietArm {
     use rune_render::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
-    use rune_render::damaged::{Blit, Clear, Retained, RetainedHazards, RetainedSpec, RetainedState};
+    use rune_render::damaged::{
+        Blit, Clear, Retained, RetainedDamagePolicy, RetainedHazards, RetainedSpec, RetainedState,
+    };
 
     if draw != [[0u32, 0, 1, 1]].as_slice() {
         return UnfocusedQuietArm::NotApplicable;
@@ -564,6 +560,8 @@ pub(super) fn prepare_unfocused_synthetic_quiet_blit(
         if !unfocused {
             return UnfocusedQuietArm::NotApplicable;
         }
+        let mobile_tbdr_gated = d.policy == RetainedDamagePolicy::MobileTbdr
+            && d.policy.gates_small_area_for(size, format);
         let step = if !rune_render::damaged::supports_clear(clear) {
             Step::Reject("clear")
         } else if size.0 == 0 || size.1 == 0 {
@@ -579,10 +577,13 @@ pub(super) fn prepare_unfocused_synthetic_quiet_blit(
                     {
                         *since = now;
                         Step::NotApplicable
+                    } else if mobile_tbdr_gated {
+                        Step::Reject(d.policy.reject_reason_for(false, true))
                     } else {
                         Step::PrimeDirect
                     }
                 }
+                _ if mobile_tbdr_gated => Step::Reject(d.policy.reject_reason_for(false, true)),
                 RetainedState::PrimedUnfocused { spec: old, since }
                     if *old == spec
                         && now.saturating_duration_since(*since)
@@ -599,7 +600,7 @@ pub(super) fn prepare_unfocused_synthetic_quiet_blit(
         match step {
             Step::NotApplicable => UnfocusedQuietArm::NotApplicable,
             Step::Reject(why) => {
-                if d.policy.exceeds_cap_for(size, format) {
+                if d.policy.exceeds_cap_for(size, format) || mobile_tbdr_gated {
                     let prev = std::mem::replace(
                         &mut d.retained,
                         RetainedState::ColdUnfocused { since: now },

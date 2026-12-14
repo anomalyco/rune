@@ -19,13 +19,13 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use super::launch_policy::{
-    ACTIVE_QOS_QUIET_WINDOW, LaunchActivity, LaunchRoleEffect, LaunchRoleEvent, LaunchRoleState,
-    perf_probe_enabled, step_launch_role,
+    LaunchActivity, LaunchRoleEffect, LaunchRoleEvent, LaunchRoleState, perf_probe_enabled,
+    step_launch_role,
 };
 
 /// `task_role_t` of `<mach/task_policy.h>`.
@@ -51,22 +51,18 @@ static RAISED_QOS_FROM: AtomicU32 = AtomicU32::new(UNRAISED_QOS);
 static RAISED_QOS_REL: AtomicI32 = AtomicI32::new(0);
 /// Whether the event loop has read what the session thread found.
 static TAKEN: AtomicBool = AtomicBool::new(false);
-const FLAG_ACTIVE_FRAMES: u8 = 1 << 0;
-const FLAG_SCROLLING: u8 = 1 << 1;
-const FLAG_AFTER_PRESENTED: u8 = 1 << 2;
+struct LaunchRoleCoordinator {
+    state: LaunchRoleState,
+    active_windows: Vec<u64>,
+}
 
-/// Explicit lifecycle state for deferred macOS launch foreground-QoS demotion.
-static ROLE_STATE: Mutex<LaunchRoleState> = Mutex::new(LaunchRoleState::Unraised);
-/// Fast-path mirror of `ROLE_STATE.is_pending()` so settled apps pay a single relaxed atomic load.
+/// Explicit lifecycle state and per-window active set for deferred macOS launch QoS demotion.
+static ROLE_COORD: Mutex<LaunchRoleCoordinator> = Mutex::new(LaunchRoleCoordinator {
+    state: LaunchRoleState::Unraised,
+    active_windows: Vec::new(),
+});
+/// Fast-path mirror of `ROLE_COORD.state.is_pending()` so settled apps pay one relaxed atomic load.
 static ROLE_PENDING: AtomicBool = AtomicBool::new(false);
-/// Dynamic activity flags observed on rendered frames while `ROLE_PENDING` is true.
-static ACTIVITY_FLAGS: AtomicU8 = AtomicU8::new(0);
-/// 1-based monotonic millisecond timestamp of the most recent active frame (`0` = none recorded).
-static LAST_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
-/// Monotonic anchor for [`LAST_ACTIVE_MS`].
-static ACTIVITY_EPOCH: OnceLock<crate::time::Instant> = OnceLock::new();
-/// Ensures at most one deferred unseen-rest re-check timer is armed at a time.
-static UNSEEN_RECHECK_ARMED: AtomicBool = AtomicBool::new(false);
 /// Cached `RUNE_PERF=1` launch flag.
 static PERF_PROBE: OnceLock<bool> = OnceLock::new();
 /// Ensures foreground task-role and main-thread QoS promotion runs at most once per process,
@@ -306,60 +302,45 @@ pub(crate) fn ignores_saved_windows() -> bool {
 /// The default AppKit reads before it looks for saved window state.
 pub(super) const IGNORE_SAVED_WINDOWS: &str = "ApplePersistenceIgnoreState";
 
-fn monotonic_ms_nonzero() -> u64 {
-    let origin = *ACTIVITY_EPOCH.get_or_init(crate::time::now);
-    let ms = crate::time::now()
-        .saturating_duration_since(origin)
-        .as_millis()
-        .min(u128::from(u64::MAX - 1)) as u64;
-    ms + 1
-}
-
 fn perf_probe_cached() -> bool {
-    *PERF_PROBE.get_or_init(|| perf_probe_enabled(std::env::var("RUNE_PERF").ok().as_deref()))
+    *PERF_PROBE.get_or_init(|| perf_probe_enabled(rune_core::env::var("RUNE_PERF").as_deref()))
 }
 
 fn step_role_state(event: LaunchRoleEvent) -> crate::machine::Effects<LaunchRoleEffect> {
-    let mut guard = ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let effects = step_launch_role(&mut guard, event);
-    ROLE_PENDING.store(guard.is_pending(), Ordering::Release);
+    let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+    let effects = step_launch_role(&mut coord.state, event);
+    let pending = coord.state.is_pending();
+    if !pending {
+        coord.active_windows.clear();
+    }
+    ROLE_PENDING.store(pending, Ordering::Release);
     effects
 }
 
-fn snapshot_activity() -> LaunchActivity {
-    let last_ms = LAST_ACTIVE_MS.load(Ordering::Acquire);
-    let flags = ACTIVITY_FLAGS.load(Ordering::Acquire);
-    let quiet_ms = ACTIVE_QOS_QUIET_WINDOW.as_millis() as u64;
-    let recent = last_ms != 0 && monotonic_ms_nonzero().saturating_sub(last_ms) < quiet_ms;
-    LaunchActivity {
-        active_frames: recent && (flags & FLAG_ACTIVE_FRAMES != 0),
-        scrolling: recent && (flags & FLAG_SCROLLING != 0),
-        after_presented: recent && (flags & FLAG_AFTER_PRESENTED != 0),
-        perf_probe: perf_probe_cached(),
-    }
-}
-
-/// Records live frame/scroll/`after_presented` activity while launch foreground QoS is still
-/// pending, so an actively rendering unfocused window stays on Apple Silicon performance cores
-/// instead of being demoted to efficiency cores mid-motion.
-pub(crate) fn note_frame_activity(active_frames: bool, scrolling: bool, after_presented: bool) {
+/// Records whether window `window_id` currently has active continuous presentation (`!idle`,
+/// scrolling, or pending `after_presented`) on either GPU or CPU rendering paths while launch
+/// foreground QoS is pending.
+pub(crate) fn set_window_active(window_id: u64, active: bool) {
     if !ROLE_PENDING.load(Ordering::Relaxed) {
         return;
     }
-    let flags = (u8::from(active_frames) * FLAG_ACTIVE_FRAMES)
-        | (u8::from(scrolling) * FLAG_SCROLLING)
-        | (u8::from(after_presented) * FLAG_AFTER_PRESENTED);
-    if flags == 0 {
+    let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+    if !coord.state.is_pending() {
         return;
     }
-    ACTIVITY_FLAGS.fetch_or(flags, Ordering::Release);
-    LAST_ACTIVE_MS.store(monotonic_ms_nonzero(), Ordering::Release);
+    if active {
+        if !coord.active_windows.contains(&window_id) {
+            coord.active_windows.push(window_id);
+        }
+    } else {
+        coord.active_windows.retain(|&id| id != window_id);
+    }
 }
 
 /// Each turn of the event loop. Once AppKit has launched the app, schedules a single one-shot
-/// check 1 s later: static/windowless inactive launches demote right away, while actively
-/// animating, scrolling, `after_presented`, or `RUNE_PERF=1` unfocused windows stay on P-cores
-/// until [`on_idle_rest`].
+/// check 1 s later that revalidates on the main thread: static/windowless inactive launches demote
+/// right away, while actively rendering unfocused windows (including low-rate `unfocused_fps`) and
+/// `RUNE_PERF=1` stay on Apple Silicon P-cores until [`on_window_rest`].
 pub(crate) fn settle() {
     if !ROLE_PENDING.load(Ordering::Relaxed) || super::launching() {
         return;
@@ -367,99 +348,119 @@ pub(crate) fn settle() {
     let has_role = RAISED_FROM.load(Ordering::Relaxed) != UNRAISED;
     let has_qos = RAISED_QOS_FROM.load(Ordering::Relaxed) != UNRAISED_QOS;
     if !has_role && !has_qos {
-        let mut guard = ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = LaunchRoleState::Unraised;
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        coord.state = LaunchRoleState::Unraised;
+        coord.active_windows.clear();
         ROLE_PENDING.store(false, Ordering::Release);
         return;
     }
     for effect in step_role_state(LaunchRoleEvent::LaunchFinished) {
-        if effect == LaunchRoleEffect::ArmPostLaunchCheck
-            && rune_core::task::spawn_after("rune-launch-role", Duration::from_secs(1), || {
-                handle_post_launch_check(active(), snapshot_activity());
-            })
+        if effect == LaunchRoleEffect::ArmPostLaunchCheck {
+            let schedule_on_main = || {
+                super::run_later("launch qos settle", finish_post_launch_check_on_main);
+            };
+            if rune_core::task::spawn_after(
+                "rune-launch-role",
+                Duration::from_secs(1),
+                schedule_on_main,
+            )
             .is_err()
-        {
-            std::thread::Builder::new()
-                .name("rune-launch-role".into())
-                .spawn(|| {
-                    std::thread::sleep(Duration::from_secs(1));
-                    handle_post_launch_check(active(), snapshot_activity());
-                })
-                .ok();
+                && std::thread::Builder::new()
+                    .name("rune-launch-role".into())
+                    .spawn(|| {
+                        std::thread::sleep(Duration::from_secs(1));
+                        super::run_later("launch qos settle", finish_post_launch_check_on_main);
+                    })
+                    .is_err()
+            {
+                let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+                if coord.state == LaunchRoleState::Checking {
+                    coord.state = LaunchRoleState::Raised;
+                    ROLE_PENDING.store(true, Ordering::Release);
+                }
+            }
         }
     }
 }
 
-/// Notifies the launch role policy when a window enters idle rest (`RestEffect::GiveBackUnused`,
-/// `all == false`) or unseen rest (`RestEffect::GiveBackAll`, `all == true`), demoting
-/// `TASK_FOREGROUND_APPLICATION` and `QOS_CLASS_USER_INTERACTIVE` back to default scheduling once
-/// the app is inactive and all continuous frame work has stopped.
-pub(crate) fn on_idle_rest(
-    all: bool,
-    active_frames: bool,
-    scrolling: bool,
-    after_presented: bool,
-) {
+/// Removes `window_id` from the active set when it enters idle rest (`GiveBackUnused`), unseen
+/// rest (`GiveBackAll`), or closes/hides (`RestEvent::Unseen`). Once no active windows remain and
+/// `RUNE_PERF=1` is not pinning P-cores, revalidates `!isActive()` on the main thread and demotes
+/// `TASK_FOREGROUND_APPLICATION` and `QOS_CLASS_USER_INTERACTIVE` back to default scheduling.
+pub(crate) fn on_window_rest(window_id: u64) {
     if !ROLE_PENDING.load(Ordering::Relaxed) {
         return;
     }
-    let snap = snapshot_activity();
-    let activity = LaunchActivity {
-        active_frames: snap.active_frames || active_frames,
-        scrolling: snap.scrolling || scrolling,
-        after_presented: snap.after_presented || after_presented,
-        perf_probe: snap.perf_probe,
+    let should_recheck = {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        coord.active_windows.retain(|&id| id != window_id);
+        coord.state == LaunchRoleState::DeferredUntilRest
+            && coord.active_windows.is_empty()
+            && !perf_probe_cached()
     };
-    // When a window goes unseen (`GiveBackAll`) immediately after drawing its last frame, `snap`
-    // still reflects that just-ended frame within `ACTIVE_QOS_QUIET_WINDOW`. Arm one bounded
-    // re-check after the quiet window so a sole unseen window still demotes once quiet while any
-    // other actively drawing window keeps performance-core QoS.
-    if all
-        && !active_frames
-        && !scrolling
-        && !after_presented
-        && !snap.perf_probe
-        && snap.keeps_foreground_qos()
-    {
-        let deferred = *ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner())
-            == LaunchRoleState::DeferredUntilRest;
-        if deferred
-            && UNSEEN_RECHECK_ARMED
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let delay = ACTIVE_QOS_QUIET_WINDOW + Duration::from_millis(100);
-            if rune_core::task::spawn_after("rune-launch-role-rest", delay, || {
-                UNSEEN_RECHECK_ARMED.store(false, Ordering::Release);
-                finish_idle_rest(active(), snapshot_activity());
-            })
-            .is_err()
-            {
-                UNSEEN_RECHECK_ARMED.store(false, Ordering::Release);
-            }
-        }
+    if should_recheck {
+        finish_idle_rest_with(active(), perf_probe_cached());
+    }
+}
+
+fn finish_post_launch_check_on_main() {
+    if !ROLE_PENDING.load(Ordering::Relaxed) {
         return;
     }
-    finish_idle_rest(active(), activity);
+    finish_post_launch_check_with(active(), perf_probe_cached());
 }
 
-pub(super) fn handle_post_launch_check(is_active: bool, activity: LaunchActivity) {
-    for effect in step_role_state(LaunchRoleEvent::PostLaunchCheck { is_active, activity }) {
+pub(super) fn finish_post_launch_check_with(is_active: bool, perf_probe: bool) {
+    let effects = {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = LaunchActivity {
+            has_active_windows: !coord.active_windows.is_empty(),
+            perf_probe,
+        };
+        let effects = step_launch_role(
+            &mut coord.state,
+            LaunchRoleEvent::PostLaunchCheck { is_active, activity },
+        );
+        let pending = coord.state.is_pending();
+        if !pending {
+            coord.active_windows.clear();
+        }
+        ROLE_PENDING.store(pending, Ordering::Release);
+        effects
+    };
+    for effect in effects {
         if effect == LaunchRoleEffect::Demote {
-            execute_demote(is_active);
+            execute_demote_on_main(is_active);
         }
     }
 }
 
-pub(super) fn finish_idle_rest(is_active: bool, activity: LaunchActivity) {
-    for effect in step_role_state(LaunchRoleEvent::IdleRest { is_active, activity }) {
+pub(super) fn finish_idle_rest_with(is_active: bool, perf_probe: bool) {
+    let effects = {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = LaunchActivity {
+            has_active_windows: !coord.active_windows.is_empty(),
+            perf_probe,
+        };
+        let effects = step_launch_role(
+            &mut coord.state,
+            LaunchRoleEvent::IdleRest { is_active, activity },
+        );
+        let pending = coord.state.is_pending();
+        if !pending {
+            coord.active_windows.clear();
+        }
+        ROLE_PENDING.store(pending, Ordering::Release);
+        effects
+    };
+    for effect in effects {
         if effect == LaunchRoleEffect::Demote {
-            execute_demote(is_active);
+            execute_demote_on_main(is_active);
         }
     }
 }
 
-fn execute_demote(is_active: bool) {
+fn execute_demote_on_main(is_active: bool) {
     let from_role = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
     let from_qos = RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel);
     let from_rel = RAISED_QOS_REL.load(Ordering::Relaxed);

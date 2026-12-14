@@ -53,9 +53,12 @@ fn settle_does_nothing_when_no_role_was_raised() {
     let _lock = ROLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_role = RAISED_FROM.swap(UNRAISED, Ordering::AcqRel);
     let prev_qos = RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel);
-    let prev_state = {
-        let mut guard = ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *guard, LaunchRoleState::Unraised)
+    let (prev_state, prev_windows) = {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::replace(&mut coord.state, LaunchRoleState::Unraised),
+            std::mem::take(&mut coord.active_windows),
+        )
     };
     let prev_pending = ROLE_PENDING.swap(false, Ordering::AcqRel);
     settle();
@@ -64,7 +67,11 @@ fn settle_does_nothing_when_no_role_was_raised() {
     assert!(!ROLE_PENDING.load(Ordering::Relaxed));
     RAISED_FROM.store(prev_role, Ordering::Release);
     RAISED_QOS_FROM.store(prev_qos, Ordering::Release);
-    *ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = prev_state;
+    {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        coord.state = prev_state;
+        coord.active_windows = prev_windows;
+    }
     ROLE_PENDING.store(prev_pending, Ordering::Release);
 }
 
@@ -93,21 +100,20 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
         raised_qos: u32,
         raised_rel: i32,
         role_state: LaunchRoleState,
+        active_windows: Vec<u64>,
         role_pending: bool,
-        activity_flags: u8,
-        last_active_ms: u64,
-        unseen_recheck: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
             RAISED_FROM.store(self.raised_role, Ordering::Release);
             RAISED_QOS_REL.store(self.raised_rel, Ordering::Relaxed);
             RAISED_QOS_FROM.store(self.raised_qos, Ordering::Release);
-            *ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = self.role_state;
+            {
+                let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+                coord.state = self.role_state;
+                coord.active_windows = std::mem::take(&mut self.active_windows);
+            }
             ROLE_PENDING.store(self.role_pending, Ordering::Release);
-            ACTIVITY_FLAGS.store(self.activity_flags, Ordering::Release);
-            LAST_ACTIVE_MS.store(self.last_active_ms, Ordering::Release);
-            UNSEEN_RECHECK_ARMED.store(self.unseen_recheck, Ordering::Release);
             if let Some(prev) = self.role {
                 set_role(prev);
             }
@@ -120,20 +126,22 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
     }
 
     let _lock = ROLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (prev_state, prev_windows) = {
+        let mut coord = ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::replace(&mut coord.state, LaunchRoleState::Unraised),
+            std::mem::take(&mut coord.active_windows),
+        )
+    };
     let _restore = Restore {
         role: role(),
         qos: current_thread_qos(),
         raised_role: RAISED_FROM.swap(UNRAISED, Ordering::AcqRel),
         raised_qos: RAISED_QOS_FROM.swap(UNRAISED_QOS, Ordering::AcqRel),
         raised_rel: RAISED_QOS_REL.load(Ordering::Relaxed),
-        role_state: {
-            let mut guard = ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, LaunchRoleState::Unraised)
-        },
+        role_state: prev_state,
+        active_windows: prev_windows,
         role_pending: ROLE_PENDING.swap(false, Ordering::AcqRel),
-        activity_flags: ACTIVITY_FLAGS.swap(0, Ordering::AcqRel),
-        last_active_ms: LAST_ACTIVE_MS.swap(0, Ordering::AcqRel),
-        unseen_recheck: UNSEEN_RECHECK_ARMED.swap(false, Ordering::AcqRel),
     };
 
     assert!(!crate::platform::macos::launch_policy::should_parallel_launch(true, false, false));
@@ -244,15 +252,15 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
     assert_eq!(RAISED_FROM.load(Ordering::Acquire), TASK_DEFAULT_APPLICATION);
     assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), QOS_CLASS_DEFAULT);
 
-    // Active unfocused work defers demotion past PostLaunchCheck until IdleRest.
+    // Active unfocused windows (multi-window) defer demotion past PostLaunchCheck until the last
+    // active window rests or closes, revalidated synchronously on the main thread.
+    set_window_active(1, true);
+    set_window_active(2, true);
     let eff: Vec<_> = step_role_state(LaunchRoleEvent::LaunchFinished).into_iter().collect();
     assert_eq!(eff, vec![LaunchRoleEffect::ArmPostLaunchCheck]);
-    handle_post_launch_check(
-        false,
-        LaunchActivity { active_frames: true, ..Default::default() },
-    );
+    finish_post_launch_check_with(false, false);
     assert_eq!(
-        *ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner()),
+        ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner()).state,
         LaunchRoleState::DeferredUntilRest
     );
     assert_eq!(role(), Some(TASK_FOREGROUND_APPLICATION));
@@ -260,19 +268,22 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
     assert_eq!(RAISED_FROM.load(Ordering::Acquire), TASK_DEFAULT_APPLICATION);
     assert_eq!(RAISED_QOS_FROM.load(Ordering::Acquire), QOS_CLASS_DEFAULT);
 
-    // IdleRest while scrolling or after_presented stays active keeps P-core QoS raised.
-    finish_idle_rest(
-        false,
-        LaunchActivity { scrolling: true, ..Default::default() },
+    // Window 1 resting while Window 2 is still active keeps P-core QoS raised.
+    set_window_active(1, false);
+    finish_idle_rest_with(false, false);
+    assert_eq!(
+        ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner()).state,
+        LaunchRoleState::DeferredUntilRest
     );
     assert_eq!(role(), Some(TASK_FOREGROUND_APPLICATION));
     assert_eq!(current_thread_qos().map(|(c, _)| c), Some(QOS_CLASS_USER_INTERACTIVE));
 
-    // Once continuous work stops and the window enters IdleRest while inactive, restore both
-    // Mach task role and main-thread QoS synchronously on the main thread.
-    finish_idle_rest(false, LaunchActivity::default());
+    // Once the last active window (Window 2) stops and enters IdleRest while inactive, restore
+    // both Mach task role and main-thread QoS synchronously on the main thread.
+    set_window_active(2, false);
+    finish_idle_rest_with(false, false);
     assert_eq!(
-        *ROLE_STATE.lock().unwrap_or_else(|e| e.into_inner()),
+        ROLE_COORD.lock().unwrap_or_else(|e| e.into_inner()).state,
         LaunchRoleState::Demoted
     );
     assert!(!ROLE_PENDING.load(Ordering::Acquire));

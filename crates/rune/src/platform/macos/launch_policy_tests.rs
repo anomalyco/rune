@@ -400,7 +400,7 @@ fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_
     assert_eq!(state, LaunchRoleState::KeptForeground);
     assert!(!state.is_pending());
 
-    // Static or windowless inactive launch with no continuous work demotes at PostLaunchCheck.
+    // Static or windowless inactive launch with no active windows demotes at PostLaunchCheck.
     let mut static_bg = LaunchRoleState::Unraised;
     step_launch_role(&mut static_bg, LaunchRoleEvent::Promoted);
     step_launch_role(&mut static_bg, LaunchRoleEvent::LaunchFinished);
@@ -423,11 +423,9 @@ fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_
     assert_eq!(static_bg, LaunchRoleState::Demoted);
     assert!(!static_bg.is_pending());
 
-    // Every active-work signal defers demotion past PostLaunchCheck until true IdleRest.
+    // Active windows and `RUNE_PERF=1` each defer demotion past PostLaunchCheck until IdleRest.
     let active_cases = [
-        LaunchActivity { active_frames: true, ..idle },
-        LaunchActivity { scrolling: true, ..idle },
-        LaunchActivity { after_presented: true, ..idle },
+        LaunchActivity { has_active_windows: true, ..idle },
         LaunchActivity { perf_probe: true, ..idle },
     ];
     for active_work in active_cases {
@@ -446,8 +444,8 @@ fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_
         assert_eq!(s, LaunchRoleState::DeferredUntilRest);
         assert!(s.is_pending());
 
-        // IdleRest on one window while work is still active (e.g. another window scrolling or
-        // RUNE_PERF=1) keeps DeferredUntilRest without demoting.
+        // IdleRest on one window while another window stays active or RUNE_PERF=1 is set keeps
+        // DeferredUntilRest without demoting.
         assert!(
             step_launch_role(
                 &mut s,
@@ -457,7 +455,7 @@ fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_
         );
         assert_eq!(s, LaunchRoleState::DeferredUntilRest);
 
-        // Once continuous work stops and the window enters IdleRest while inactive, demote once.
+        // Once the last active window rests/closes while inactive, demote once.
         let eff: Vec<_> = step_launch_role(
             &mut s,
             LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
@@ -486,7 +484,7 @@ fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_
         &mut activated,
         LaunchRoleEvent::PostLaunchCheck {
             is_active: false,
-            activity: LaunchActivity { scrolling: true, ..idle },
+            activity: LaunchActivity { has_active_windows: true, ..idle },
         },
     );
     assert_eq!(activated, LaunchRoleState::DeferredUntilRest);
@@ -521,5 +519,4 @@ fn perf_probe_enabled_matches_explicit_one_only() {
     assert!(!perf_probe_enabled(Some("")));
     assert!(!perf_probe_enabled(Some("0")));
     assert!(!perf_probe_enabled(Some("true")));
-    assert!(ACTIVE_QOS_QUIET_WINDOW < std::time::Duration::from_secs(1));
 }
