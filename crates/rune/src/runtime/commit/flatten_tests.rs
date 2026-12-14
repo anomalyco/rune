@@ -595,7 +595,7 @@ fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
         .count();
     assert_eq!(reused_from_c1, 1000, "all 1,000 Box<NodeExtra> heap addresses must be recycled");
 
-    rt.sync_arena_gauges();
+    rt.core_mut().sync_arena_gauges();
     if procwatch::gauges_enabled() {
         assert_eq!(
             types::NodeColdSlot::extra_pool_gauge_bytes(),

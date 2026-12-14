@@ -26,6 +26,7 @@ struct RetiredPaths {
 }
 
 struct NodeExtraPool {
+    #[allow(clippy::vec_box)]
     boxes: Vec<Box<NodeExtra>>,
     lease: procwatch::Lease,
 }
