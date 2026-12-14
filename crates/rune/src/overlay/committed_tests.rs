@@ -134,10 +134,25 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
     );
     assert!(!overlay.after_committed.has_pending_next_turn());
 
+    // Complete the waiting commit for `after_mutate` before testing promotion on a fresh overlay.
+    overlay.rt.frame(0.0);
+    overlay.dirty = false;
+    overlay.note_overlay_committed(false, true);
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![
+            ("mutator", CommittedOutcome::Committed),
+            ("after_mutate", CommittedOutcome::Committed),
+        ]
+    );
+    assert!(overlay.after_committed.is_empty());
+
     // 2. If `update` mutates `&mut T` before delivery, `AlreadyCurrentNextTurn` promotes to
     //    `WaitingCommit` so `Committed` never fires ahead of the committed buffer.
+    let (mut overlay, handle, wakes) = make_overlay();
     mark_committed_clean(&mut overlay, &wakes);
-    overlay.rt.state.outcomes.clear();
     handle.after_committed(|s, outcome, _| s.outcomes.push(("promoted", outcome)));
     overlay.sync_after_committed();
     assert!(overlay.after_committed.has_pending_next_turn());
@@ -170,6 +185,75 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
         overlay.rt.state.outcomes,
         vec![("promoted", CommittedOutcome::Committed)]
     );
+    assert!(overlay.after_committed.is_empty());
+}
+
+#[test]
+fn same_batch_callback_mutation_promotes_remaining_callbacks_to_waiting_commit() {
+    // Two callbacks queued in the same ready batch: callback #1 mutates state via `rt.update`,
+    // so callback #2 must NOT fire `Committed` on the same turn; it promotes to `WaitingCommit`
+    // until the new state actually commits.
+    let (mut overlay, handle, wakes) = make_overlay();
+    mark_committed_clean(&mut overlay, &wakes);
+
+    handle.after_committed(|s, outcome, _| {
+        s.value = 123;
+        s.outcomes.push(("cb1", outcome));
+    });
+    handle.after_committed(|s, outcome, _| {
+        assert_eq!(s.value, 123);
+        s.outcomes.push(("cb2", outcome));
+    });
+    overlay.sync_after_committed();
+    assert!(overlay.after_committed.has_pending_next_turn());
+    assert!(!overlay.after_committed.has_waiting_commit());
+
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("cb1", CommittedOutcome::Committed)],
+        "cb2 must not fire Committed before cb1's state mutation is committed"
+    );
+    assert!(overlay.after_committed.has_waiting_commit());
+    assert!(!overlay.after_committed.has_pending_next_turn());
+
+    // Once cb1's mutated state commits, next turn delivers cb2 with `Committed`.
+    overlay.rt.frame(0.0);
+    overlay.dirty = false;
+    overlay.note_overlay_committed(false, true);
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![
+            ("cb1", CommittedOutcome::Committed),
+            ("cb2", CommittedOutcome::Committed),
+        ]
+    );
+    assert!(overlay.after_committed.is_empty());
+
+    // If cb1 in a same-batch pair closes/hides the overlay, cb2 resolves with `NotCommitted`.
+    let (mut overlay, handle, wakes) = make_overlay();
+    mark_committed_clean(&mut overlay, &wakes);
+    handle.after_committed(|s, outcome, tx| {
+        s.outcomes.push(("closer", outcome));
+        tx.close_window();
+    });
+    handle.after_committed(|s, outcome, _| {
+        s.outcomes.push(("after_close", outcome));
+    });
+    overlay.sync_after_committed();
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![
+            ("closer", CommittedOutcome::Committed),
+            ("after_close", CommittedOutcome::NotCommitted),
+        ]
+    );
+    assert!(!overlay.presence.drawing());
     assert!(overlay.after_committed.is_empty());
 }
 

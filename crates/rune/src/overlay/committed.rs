@@ -173,27 +173,35 @@ impl AfterCommittedState {
         any
     }
 
-    /// Drains every ready next-turn batch as [`CommittedOutcome::Committed`].
-    pub(super) fn take_ready_next_turn(&mut self, out: &mut Vec<(u64, CommittedOutcome)>) {
-        let mut i = 0;
-        while i < self.batches.len() {
+    /// Pops the next ready callback ID in FIFO order from the frontmost ready next-turn batch,
+    /// removing that batch once its IDs are exhausted. Delivering one callback at a time lets the
+    /// host re-check intervening mutations or teardown before firing subsequent callbacks.
+    pub(super) fn pop_next_ready(&mut self) -> Option<u64> {
+        for i in 0..self.batches.len() {
             let ready = matches!(
                 self.batches[i],
                 Batch::AlreadyCurrentNextTurn { ready: true, .. }
                     | Batch::CommittedNextTurn { ready: true, .. }
             );
-            if ready {
-                if let Some(
-                    Batch::AlreadyCurrentNextTurn { ids, .. }
-                    | Batch::CommittedNextTurn { ids, .. },
-                ) = self.batches.remove(i)
-                {
-                    out.extend(ids.into_iter().map(|id| (id, CommittedOutcome::Committed)));
+            if !ready {
+                continue;
+            }
+            let (id, empty) = match &mut self.batches[i] {
+                Batch::AlreadyCurrentNextTurn { ids, .. }
+                | Batch::CommittedNextTurn { ids, .. } => {
+                    let id = (!ids.is_empty()).then(|| ids.remove(0));
+                    (id, ids.is_empty())
                 }
-            } else {
-                i += 1;
+                Batch::WaitingCommit { .. } => unreachable!(),
+            };
+            if empty {
+                self.batches.remove(i);
+            }
+            if id.is_some() {
+                return id;
             }
         }
+        None
     }
 
     /// Drains every `WaitingCommit` batch as [`CommittedOutcome::NotCommitted`].
@@ -414,25 +422,30 @@ impl OverlayCore {
     }
 
     /// Promotes any pending next-turn batch (`AlreadyCurrentNextTurn` or `CommittedNextTurn`)
-    /// if state dirtied before delivery, then runs ready next-turn `after_committed` batches on
-    /// the UI thread.
+    /// if state dirtied before delivery, then delivers ready next-turn `after_committed`
+    /// callbacks one by one on the UI thread, re-checking intervening mutations and teardown
+    /// after each callback so a later callback never observes an earlier callback's uncommitted
+    /// state as `Committed`.
     pub(super) fn poll_after_committed(&mut self, app: &mut dyn OverlayApp) {
-        if self.after_committed.is_empty() {
-            return;
-        }
-        if !self.presence.drawing() {
-            self.fail_after_committed(app);
-            return;
-        }
-        if self.has_intervening_mutation(app)
-            && self.after_committed.promote_next_turn_to_waiting()
-        {
-            self.release_frame_hold();
-        }
-        let mut completed = Vec::new();
-        self.after_committed.take_ready_next_turn(&mut completed);
-        if !completed.is_empty() {
-            self.deliver_after_committed(app, completed);
+        while !self.after_committed.is_empty() {
+            if self.closed || self.gpu_loss_failed() {
+                self.close_after_committed(app);
+                return;
+            }
+            if !self.presence.drawing() {
+                self.fail_after_committed(app);
+                return;
+            }
+            if self.has_intervening_mutation(app) {
+                if self.after_committed.promote_next_turn_to_waiting() {
+                    self.release_frame_hold();
+                }
+                return;
+            }
+            let Some(id) = self.after_committed.pop_next_ready() else {
+                return;
+            };
+            self.deliver_after_committed(app, vec![(id, CommittedOutcome::Committed)]);
         }
     }
 
