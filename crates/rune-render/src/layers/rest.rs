@@ -570,8 +570,6 @@ impl Renderer {
     /// trims staging chunks, and demotes quiet upload shadows. After `5 s` without compilation
     /// (once pinned pipelines have settled), discards shader modules and DX12 blobs while keeping
     /// compiled pipelines warm.
-
-
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         if let Some(h) = super::hooks::get() {
             (h.trim_unused_layers_pre)(self, resident);
