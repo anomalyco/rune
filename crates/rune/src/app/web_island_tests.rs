@@ -1,6 +1,7 @@
 use std::sync::{Arc, Weak, atomic::{AtomicUsize, Ordering}};
 
-use super::{IslandControl, WebWindowEventTarget, classify_web_window_event};
+use crate::app::{WebWindowEventTarget, classify_web_window_event};
+use super::IslandControl;
 
 #[test]
 fn classify_routes_live_island_window_event_to_island() {

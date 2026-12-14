@@ -385,21 +385,14 @@ impl Shared {
             "visibilitychange",
             Closure::new(move |_| {
                 if !runner.0.suspended.get() {
-                    for (id, canvas, _) in &*runner.0.all_canvases.borrow() {
-                        if let Some(canvas) = canvas.upgrade() {
-                            let is_visible = backend::is_visible(runner.document());
-                            // only fire if:
-                            // - not visible and intersects
-                            // - not visible and we don't know if it intersects yet
-                            // - visible and intersects
-                            if let (false, Some(true) | None) | (true, Some(true)) =
-                                (is_visible, canvas.borrow().is_intersecting)
-                            {
-                                runner.send_event(Event::WindowEvent {
-                                    window_id: *id,
-                                    event: WindowEvent::Occluded(!is_visible),
-                                });
-                            }
+                    let canvases: Vec<_> = runner.0.all_canvases.borrow().iter().map(|(id, c, _)| (*id, c.clone())).collect();
+                    for (window_id, canvas) in canvases {
+                        let Some(canvas) = canvas.upgrade() else { continue };
+                        let is_visible = backend::is_visible(runner.document());
+                        let fire = matches!((is_visible, canvas.borrow().is_intersecting), (false, Some(true) | None) | (true, Some(true)));
+                        drop(canvas);
+                        if fire {
+                            runner.send_event(Event::WindowEvent { window_id, event: WindowEvent::Occluded(!is_visible) });
                         }
                     }
                 }
@@ -543,13 +536,16 @@ impl Shared {
     // Process the destroy-pending windows. This should only be called from
     // `run_until_cleared`, somewhere between emitting `NewEvents` and `AboutToWait`.
     fn process_destroy_pending_windows(&self) {
-        while let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() {
-            self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
-            self.handle_event(Event::WindowEvent {
-                window_id: id,
-                event: crate::event::WindowEvent::Destroyed,
-            });
+        loop {
+            let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
+            let mut removed = Vec::new();
+            let mut canvases = self.0.all_canvases.borrow_mut();
+            let mut i = 0;
+            while i < canvases.len() { if canvases[i].0 == id { removed.push(canvases.swap_remove(i)); } else { i += 1; } }
+            drop(canvases);
+            drop(removed);
             self.0.redraw_pending.borrow_mut().remove(&id);
+            self.handle_event(Event::WindowEvent { window_id: id, event: crate::event::WindowEvent::Destroyed });
         }
     }
 

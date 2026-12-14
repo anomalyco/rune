@@ -68,9 +68,9 @@ pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
-pub(crate) use web_island::{RedrawKey, WebWindowEventTarget, classify_web_window_event};
-
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) use web_island::RedrawKey;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))] pub(crate) use web_island::{WebWindowEventTarget, classify_web_window_event};
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
