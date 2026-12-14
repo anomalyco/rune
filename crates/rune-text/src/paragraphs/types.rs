@@ -189,7 +189,7 @@ pub(super) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph> {
     recycled
 }
 
-fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
+pub(super) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
     v.clear();
     let cap = v.capacity();
     if !(PARAGRAPH_POOL_MIN_CAP..=PARAGRAPH_POOL_MAX_CAP).contains(&cap) {
@@ -209,13 +209,6 @@ fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
             *smallest = v;
         }
     });
-}
-
-impl Drop for ParagraphLayout {
-    fn drop(&mut self) {
-        let v = std::mem::take(&mut self.paragraphs);
-        recycle_paragraph_vec(v);
-    }
 }
 
 impl ParagraphLayout {

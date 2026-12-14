@@ -143,7 +143,11 @@ impl TextSystem {
         // neither keeps is broken again from it rather than shaped twice.
         let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
         let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref()));
-        self.last_paragraphs = Some(built.clone());
+        if let Some(old_last) = self.last_paragraphs.replace(built.clone())
+            && let Ok(old_pl) = Rc::try_unwrap(old_last)
+        {
+            types::recycle_paragraph_vec(old_pl.paragraphs);
+        }
         let cost = built.cache_cost();
         self.paragraphs.insert(key, Entry::new(built.clone(), g, cost, whole));
         TextLayout::Paragraphs(built)

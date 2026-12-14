@@ -91,24 +91,12 @@ pub enum ImePurpose {
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
-    El::text_input_owned(edit.view_snapshot(), style)
-}
-
-fn text_input_from_snapshot(mut edit: TextEdit, style: TextStyle) -> El {
-    let model_flags = InputModelFlags::of(&edit);
+    let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
+    let mut edit = edit.view_snapshot();
     edit.set_single_line(false);
     edit.sync_invariants();
-    let direct = edit.is_direct_display();
-    if direct && !edit.text.is_empty() {
-        let last = edit.last_edit().map(|le| (le.prev_rev, le.new_rev, le.at, le.removed, le.inserted));
-        crate::text::ParagraphLayout::note_edit_hint(
-            edit.text.as_ptr().addr(),
-            edit.text.len(),
-            edit.content_revision(),
-            last,
-        );
-    }
+    let direct = register_direct_hint(&edit);
     let mut e = text(if direct {
         String::new()
     } else {
@@ -228,13 +216,6 @@ pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
 }
 
 impl El {
-    /// Owned counterpart of [`text_input`]: moves an already-detached [`TextEdit`] view snapshot
-    /// into the element without cloning `edit.text` a second time.
-    #[doc(hidden)]
-    pub fn text_input_owned(edit: TextEdit, style: TextStyle) -> El {
-        text_input_from_snapshot(edit, style)
-    }
-
     /// The most characters this text field takes (Unicode scalar values, as PDF's `MaxLen`
     /// counts them), kept by the field itself as HTML's `maxlength`: typing past it does
     /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
@@ -639,5 +620,47 @@ impl El {
             });
         }
         self
+    }
+}
+
+fn register_direct_hint(edit: &TextEdit) -> bool {
+    let direct = edit.is_direct_display();
+    if direct && !edit.text.is_empty() {
+        let last = edit.last_edit().map(|le| (le.prev_rev, le.new_rev, le.at, le.removed, le.inserted));
+        crate::text::ParagraphLayout::note_edit_hint(
+            edit.text.as_ptr().addr(),
+            edit.text.len(),
+            edit.content_revision(),
+            last,
+        );
+    }
+    direct
+}
+
+impl El {
+    /// Owned counterpart of [`text_input`]: moves an already-detached [`TextEdit`] view snapshot
+    /// into the element without cloning `edit.text` a second time.
+    #[doc(hidden)]
+    pub fn text_input_owned(mut edit: TextEdit, style: TextStyle) -> El {
+        let model_flags = InputModelFlags::of(&edit);
+        edit.set_single_line(false);
+        edit.sync_invariants();
+        let direct = register_direct_hint(&edit);
+        let mut e = text(if direct { String::new() } else { edit.display().0 }).font(style);
+        e.role = RoleTag::TEXTBOX;
+        e.cold_mut().a11y.secure = edit.is_secure();
+        if let Some(t) = &mut e.text {
+            t.wrap = true;
+            t.set_wrap_anywhere(edit.is_secure());
+            t.redacted = edit.is_secure();
+            t.set_input_plain_content(direct);
+            if edit.is_byte_order() {
+                t.set_dir(TextDir::ByteOrder);
+            }
+        }
+        e.cold_mut().input = Some(Box::new(InputSpec::new(edit, model_flags)));
+        e.sync_input_pills();
+        e.sync_input_rich();
+        e
     }
 }

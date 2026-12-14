@@ -3,7 +3,7 @@
 use super::super::glyph_emit::{Placed, atlas_quad, first_line_in_band, place};
 use super::{
     COLOR, EMPTY, ENTRY_BYTES, Entry, Glyph, Key, MAX_BUCKET, PLACED, PackedMask, UNFLAT,
-    color_as_mask, mask_as_color, pack_sub,
+    color_as_mask, mask_as_color, pack_sub, take_spare,
 };
 use crate::*;
 
@@ -71,7 +71,7 @@ impl TextSystem {
                 (o.into_mut(), size)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let mut e = cache.take_spare().unwrap_or_default();
+                let mut e = take_spare(&mut cache.spare, &mut cache.spare_ring).unwrap_or_default();
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);

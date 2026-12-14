@@ -411,38 +411,6 @@ impl GlyphCache {
     #[cfg(test)]
     pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
 
-    /// Retires `e` into the 4-slot spare ring (clearing its weak layout handle) when within
-    /// `ENTRY_BYTES`.
-    fn push_spare(&mut self, mut e: Entry) {
-        if e.glyphs.capacity() * size_of::<Glyph>() > ENTRY_BYTES {
-            return;
-        }
-        e.layout = Weak::new();
-        if let Some(slot) = self.spare_ring.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(e);
-            return;
-        }
-        let idx = (self.spare_ring_head as usize) % SPARE_RING_LEN;
-        self.spare_ring[idx] = Some(e);
-        self.spare_ring_head = ((idx + 1) % SPARE_RING_LEN) as u8;
-    }
-
-    /// Takes a recycled `Entry` buffer, preferring `spare` (seeded by `begin_frame`) and then
-    /// the roomiest slot in the 4-slot `spare_ring`.
-    fn take_spare(&mut self) -> Option<Entry> {
-        if let Some(e) = self.spare.take() {
-            return Some(e);
-        }
-        let best = self
-            .spare_ring
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|e| (i, e.glyphs.capacity())))
-            .max_by_key(|&(_, cap)| cap)
-            .map(|(i, _)| i)?;
-        self.spare_ring[best].take()
-    }
-
     /// Immediately retires cached glyph entries for a superseded paragraph layout into the 4-slot
     /// spare ring so the replacement paragraph flattens into existing buffers with zero allocs.
     pub(crate) fn retire_superseded(&mut self, layout: &Rc<Layout<Ink>>) {
@@ -453,7 +421,7 @@ impl GlyphCache {
         let mut removed = 0usize;
         for (_, e) in self.entries.extract_if(|k, _| k.layout == at) {
             removed = removed.saturating_add(e.size());
-            self.push_spare(e);
+            push_spare(&mut self.spare_ring, &mut self.spare_ring_head, e);
         }
         if removed > 0 {
             self.bytes = self.bytes.saturating_sub(removed);
@@ -471,7 +439,7 @@ impl GlyphCache {
         let mut removed = 0usize;
         for (_, e) in self.entries.extract_if(|k, _| k.layout == at) {
             removed = removed.saturating_add(e.size());
-            self.push_spare(e);
+            push_spare(&mut self.spare_ring, &mut self.spare_ring_head, e);
         }
         if removed > 0 {
             self.bytes = self.bytes.saturating_sub(removed);
@@ -507,6 +475,37 @@ impl GlyphCache {
 
     #[doc(hidden)]
     pub fn bytes(&self) -> usize { self.bytes }
+}
+
+/// Retires `e` into the 4-slot spare ring (clearing its weak layout handle) when within
+/// `ENTRY_BYTES`.
+fn push_spare(spare_ring: &mut [Option<Entry>; SPARE_RING_LEN], head: &mut u8, mut e: Entry) {
+    if e.glyphs.capacity() * size_of::<Glyph>() > ENTRY_BYTES {
+        return;
+    }
+    e.layout = Weak::new();
+    if let Some(slot) = spare_ring.iter_mut().find(|s| s.is_none()) {
+        *slot = Some(e);
+        return;
+    }
+    let idx = (*head as usize) % SPARE_RING_LEN;
+    spare_ring[idx] = Some(e);
+    *head = ((idx + 1) % SPARE_RING_LEN) as u8;
+}
+
+/// Takes a recycled `Entry` buffer, preferring `spare` (seeded by `begin_frame`) and then
+/// the roomiest slot in the 4-slot `spare_ring`.
+fn take_spare(spare: &mut Option<Entry>, spare_ring: &mut [Option<Entry>; SPARE_RING_LEN]) -> Option<Entry> {
+    if let Some(e) = spare.take() {
+        return Some(e);
+    }
+    let best = spare_ring
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.as_ref().map(|e| (i, e.glyphs.capacity())))
+        .max_by_key(|&(_, cap)| cap)
+        .map(|(i, _)| i)?;
+    spare_ring[best].take()
 }
 
 /// Keeps the roomiest of the entries that went this frame, up to one paragraph's share, and
