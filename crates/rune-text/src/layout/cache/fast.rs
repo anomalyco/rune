@@ -239,4 +239,5 @@ impl std::ops::Deref for ShapeIndex {
 }
 
 #[cfg(test)]
+#[path = "fast_tests.rs"]
 mod fast_tests;
