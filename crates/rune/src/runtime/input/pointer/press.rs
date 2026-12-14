@@ -270,15 +270,9 @@ impl RuntimeCore {
         if self.node_disabled(ti) {
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
-            if let Some(ji) = self.textbox_input(ti) {
-                let now = self.now_clock();
-                if touch { self.input_touch_down(ji, (x, y), now, false, None); }
-                else {
-                    self.input_down(ji, (x, y), now, false, None, ji == ti, activation);
-                    if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
-                }
-            } else if !touch {
-                self.apply_press_focus(ti, x, y, false);
+            if !touch {
+                let focus_ti = self.textbox_input(ti).unwrap_or(ti);
+                self.apply_press_focus(focus_ti, x, y, false);
                 if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
             }
             return true;
