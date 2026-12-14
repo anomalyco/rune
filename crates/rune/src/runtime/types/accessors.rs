@@ -257,7 +257,7 @@ impl Node {
             target: old.target,
             local: old.local,
             taffy: old.taffy,
-            epoch: 0,
+            epoch: old.epoch,
             flags: NodeFlags::moved_stub(old.flags),
             parent_idx: old.parent_idx,
             role_tag: crate::el::RoleTag::GROUP,

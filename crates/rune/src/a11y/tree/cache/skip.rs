@@ -244,7 +244,12 @@ pub(super) fn try_skip_interior(
         return None;
     }
     let prev_nodes = &cache.prev.nodes;
-    if !(ctx.drawn_gen_same && same_shift && o == i) {
+    if ctx.drawn_gen_same && same_shift && o == i {
+        debug_assert!(
+            (1..len).all(|k| nodes[i + k].epoch() == prev_nodes[o + k].epoch),
+            "box_clean reused span interior epoch diverged"
+        );
+    } else {
         let drawn = view.drawn();
         let prev_drawn = &cache.prev_drawn;
         if prev_drawn.len() != prev_nodes.len() || drawn.len() < i + len {

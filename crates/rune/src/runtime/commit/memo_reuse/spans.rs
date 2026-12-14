@@ -125,6 +125,23 @@ impl A11yReusedTracker {
         self.spans.clear();
     }
 
+    /// Advances `to_nodes_gen` across an in-place measurement or retry-restore generation bump
+    /// that left the committed `tree.nodes` logically unchanged.
+    #[inline]
+    pub(in crate::runtime) fn advance_to_gen(&mut self, prev_gen: u64, next_gen: u64) {
+        if self.to_nodes_gen == prev_gen && (self.identity || !self.spans.is_empty()) {
+            self.to_nodes_gen = next_gen;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.spans
+            .capacity()
+            .saturating_add(self.scratch.capacity())
+            .saturating_mul(std::mem::size_of::<A11yReusedSpan>())
+    }
+
     #[inline]
     pub(in crate::runtime) fn spans_for(
         &self,
@@ -215,6 +232,7 @@ impl A11yReusedTracker {
                     continue;
                 }
                 let clean = can_box_clean
+                    && new_n.epoch() == old_n.epoch()
                     && !is_box_written(taffy, new_n.taffy)
                     && new_n.local.w.to_bits() == old_n.local.w.to_bits()
                     && new_n.local.h.to_bits() == old_n.local.h.to_bits()

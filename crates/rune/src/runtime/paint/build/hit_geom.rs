@@ -244,20 +244,24 @@ impl RuntimeCore {
                 self.hit.carry_unchanged_present_hits(prev_ptr);
             }
         }
-        let drawn_changed = {
-            let prev = self.paint.keep.prev_hit_geom();
-            !was_built
-                || self.paint.drawn.len() != prev.drawn.len()
-                || !self
-                    .paint
-                    .drawn
-                    .iter()
-                    .zip(prev.drawn.iter())
-                    .all(|(&a, &b)| same_f32_4(a, b))
-                || !drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale)
-        };
-        if drawn_changed {
+        if !self.a11y_active() {
             self.paint.bump_drawn_gen();
+        } else {
+            let drawn_changed = {
+                let prev = self.paint.keep.prev_hit_geom();
+                !was_built
+                    || self.paint.drawn.len() != prev.drawn.len()
+                    || !self
+                        .paint
+                        .drawn
+                        .iter()
+                        .zip(prev.drawn.iter())
+                        .all(|(&a, &b)| same_f32_4(a, b))
+                    || !drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale)
+            };
+            if drawn_changed {
+                self.paint.bump_drawn_gen();
+            }
         }
         if hit_changed {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);

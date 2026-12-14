@@ -9,7 +9,7 @@ use crate::runtime::Node;
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 /// What a tree update read last time: when none of it moved, nothing it builds can have.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub(super) struct Stamp {
     pub(super) commits: u64,
     pub(super) nodes_gen: u64,
