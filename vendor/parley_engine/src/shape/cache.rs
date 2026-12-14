@@ -244,11 +244,17 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
     }
 }
 
+/// Minimum plain-ASCII runs on a cached `ShapePlan` before building an [`AsciiShapeTable`].
+/// Deferring past initial UI frame launches avoids synchronous OpenType table audits and
+/// single-glyph `harfrust` probes on Frame 0 while keeping hot prose and scroll workloads warm.
+pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 24;
+
 /// Explicit lazy state machine for per-`ShapePlan` ASCII fast-path eligibility
 /// (Rune: `vendor/parley_engine.patch`).
 pub(crate) enum AsciiTableState {
-    /// First ASCII run seen; wait for a second ASCII run before building the verified table.
-    Cold,
+    /// Plain-ASCII runs seen so far on this `ShapePlan`; wait until
+    /// [`ASCII_TABLE_WARMUP_RUNS`] before building the verified table.
+    Cold(u8),
     /// Verified table ready for single-pass O(N) shaping.
     Ready(Box<AsciiShapeTable>),
     /// Plan uses AAT state machines, `trak`, or unsupported rules; always shape with `harfrust`.
@@ -295,7 +301,7 @@ impl AsciiTableCache {
             self.entries.push(AsciiTableEntry {
                 epoch,
                 id: key.into(),
-                state: AsciiTableState::Cold,
+                state: AsciiTableState::Cold(1),
             });
             return;
         }
@@ -308,7 +314,7 @@ impl AsciiTableCache {
         let entry = &mut self.entries[lowest];
         entry.epoch = epoch;
         entry.id = key.into();
-        entry.state = AsciiTableState::Cold;
+        entry.state = AsciiTableState::Cold(1);
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -322,7 +328,7 @@ impl AsciiTableCache {
                             AsciiTableState::Ready(t) => {
                                 size_of::<AsciiShapeTable>() + t.heap_bytes()
                             }
-                            AsciiTableState::Cold | AsciiTableState::Ineligible => 0,
+                            AsciiTableState::Cold(_) | AsciiTableState::Ineligible => 0,
                         }
                 })
                 .sum::<usize>()
