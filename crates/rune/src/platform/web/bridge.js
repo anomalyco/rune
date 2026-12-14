@@ -5090,7 +5090,7 @@ export function focusA11y(h, json) {
         clearMirrorSelection(h);
         return;
     }
-    if (f.o === 'textbox' && !f.f) {
+    if (f.o === 'textbox' && !f.te && f.f === undefined) {
         // The bridge's real <textarea>, <input>, or <input type="password"> is the sole active control
         // (or the mirror <input>/<textarea> itself in automation mode): clear the canvas focus proxies
         // so no duplicate textbox node appears in the tree.
@@ -5119,7 +5119,9 @@ export function focusA11y(h, json) {
         clearMirrorSelection(h);
         return;
     }
-    const fieldOwns = Boolean(f.f);
+    // Only editable text hosts holding DOM focus (`f.te === true`) own the focus proxy via
+    // `activeText`; named non-editable containers (trees/grids/listboxes with `f.f`) stay on canvas.
+    const fieldOwns = Boolean(f.te);
     const owner = fieldOwns ? activeText : h.canvas;
     const nextSemSig = focusSemanticSignature(f);
     if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner) {

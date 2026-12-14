@@ -159,9 +159,10 @@ impl RuntimeCore {
                         .and_then(|spec| spec.cold.links.get(k))
                         .is_some()
                 });
-            (i, active, target, inline_link)
+            let text_owner = !in_secure && self.web_has_editable_focus();
+            (i, active, target, inline_link, text_owner)
         });
-        let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link)| {
+        let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link, _)| {
             self.web_focus_rect(target, inline_link)
         });
         let at = (
@@ -174,10 +175,13 @@ impl RuntimeCore {
         );
         if mirror.focus_at == at { return None; }
         mirror.focus_at = at;
-        let next = focused.map(|(i, active, _, inline_link)| match active {
+        let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
                 let mut item = self.web_focus_item(row, None, rect);
                 if let Some(o) = item.as_object_mut() {
+                    if text_owner {
+                        o.insert("te".into(), json!(true));
+                    }
                     o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
                     if let Some(ac) = self.mirror_aria(i).auto_complete {
                         o.insert("fac".into(), json!(ac.as_aria()));
@@ -193,7 +197,16 @@ impl RuntimeCore {
                 }
                 item.to_string()
             }
-            None => self.web_focus_item(i, inline_link, rect).to_string(),
+            None => {
+                let mut item = self.web_focus_item(i, inline_link, rect);
+                if text_owner
+                    && let Some(o) = item.as_object_mut()
+                    && o.get("o").and_then(Value::as_str) != Some("textbox")
+                {
+                    o.insert("te".into(), json!(true));
+                }
+                item.to_string()
+            }
         }).unwrap_or_default();
         if mirror.focus_json == next { return None; }
         mirror.focus_json = next;
@@ -213,6 +226,7 @@ impl RuntimeCore {
             let name = link.label.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| clean_slice_for(spec, n.input.as_deref(), link.start as usize, link.end as usize));
             let mut o = serde_json::Map::new();
+            o.insert("id".into(), json!(format!("{}:{k}", n.id.0)));
             o.insert("o".into(), json!(role));
             o.insert("t".into(), json!(name));
             o.insert("r".into(), json!(rect));
@@ -234,6 +248,7 @@ impl RuntimeCore {
             base_focus_role
         };
         let mut o = serde_json::Map::new();
+        o.insert("id".into(), json!(n.id.0.to_string()));
         o.insert("o".into(), json!(focus_role));
         o.insert("r".into(), json!(rect));
         let desc = self.descendant_label(i, self.subtree_end(i));

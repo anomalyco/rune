@@ -263,7 +263,11 @@ impl FrameHost for WebFrameHost<'_> {
                 None => {}
             }
         }
-        if (!self.ran_loop_step || self.loop_needs_input_sync) && self.pose_plan.is_none() { self.r.sync_input(false); }
+        if (!self.ran_loop_step || self.loop_needs_input_sync) && self.pose_plan.is_none() {
+            self.r.sync_input(false);
+        } else {
+            self.r.sync_focus_a11y();
+        }
         let rt = self.r.app.rt();
         let skip_cursor = self.pose_plan.is_some() && (rt.pointer().is_none() || rt.is_touch_input());
         if !skip_cursor && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }

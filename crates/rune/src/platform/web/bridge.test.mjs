@@ -12314,9 +12314,19 @@ test('focusA11y enforces WAI-ARIA 1.2 single-owner aria-owns while preserving ho
         assert.equal(h.input.getAttribute('aria-owns'), null);
         assert.equal(h.input.getAttribute('aria-activedescendant'), null);
 
-        // 2. Active-descendant field (textarea): ownership & aria-activedescendant move solely to textarea;
-        //    canvas keeps pre-existing host tokens without focusContainer id.
-        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', r: [10, 56, 200, 28] }));
+        // 2. Named non-editable tree/grid (f.f present, f.te absent): stays owned by canvas, NOT inert textarea.
+        bridge.focusA11y(h, JSON.stringify({ id: 'tree-1', o: 'treeitem', t: 'src', co: 'tree', f: 'Workspace Files', r: [10, 40, 180, 24] }));
+        active = h.focusProxies[h.focusTurn];
+        assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+        assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.input.getAttribute('aria-activedescendant'), null);
+
+        // 3. Unlabeled editable combobox/field (f.te: true, f.f empty): ownership & aria-activedescendant
+        //    move solely to textarea; canvas keeps pre-existing host tokens without focusContainer id.
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-1', o: 'option', t: 'Apple', f: '', te: true, r: [10, 56, 200, 28] }));
         active = h.focusProxies[h.focusTurn];
         assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
         assert.equal(canvas.getAttribute('aria-activedescendant'), null);
@@ -12325,9 +12335,9 @@ test('focusA11y enforces WAI-ARIA 1.2 single-owner aria-owns while preserving ho
         assert.equal(h.input.getAttribute('aria-owns'), null);
         assert.equal(h.input.getAttribute('aria-activedescendant'), null);
 
-        // 3. Switching active field to <input> transfers single ownership from textarea to input.
+        // 4. Switching active editable field to <input> transfers single ownership from textarea to input.
         h.field = h.input;
-        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Banana', f: 'Search fruit', r: [10, 84, 200, 28] }));
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-2', o: 'option', t: 'Banana', f: 'Search fruit', te: true, r: [10, 84, 200, 28] }));
         active = h.focusProxies[h.focusTurn];
         assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
         assert.equal(canvas.getAttribute('aria-activedescendant'), null);
@@ -12416,11 +12426,33 @@ test('focusA11y updates geometry-only moves in place without flipping focusTurn 
             'position:absolute;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;',
         );
 
+        // Two distinct controls with identical role, label, and state but different target id MUST flip
+        // focusTurn and update aria-activedescendant (without leaking f.id onto the proxy DOM id).
+        bridge.focusA11y(h, JSON.stringify({ id: '41', o: 'button', t: 'Delete', r: [10, 120, 80, 32] }));
+        const deleteTurn0 = h.focusTurn;
+        const deleteProxy0 = h.focusProxies[deleteTurn0];
+        assert.equal(deleteProxy0.id, `rune-focus-${h.instanceId}-${deleteTurn0}`, 'proxy DOM id stays bridge-owned');
+        const writesBeforeSecondDelete = adWrites;
+
+        // Same id moving in geometry stays in place without flipping.
+        bridge.focusA11y(h, JSON.stringify({ id: '41', o: 'button', t: 'Delete', r: [10, 140, 80, 32] }));
+        assert.equal(h.focusTurn, deleteTurn0, 'same target id geometry move keeps focusTurn stable');
+        assert.equal(adWrites, writesBeforeSecondDelete);
+
+        // Moving focus to a second identical "Delete" button with id '42' flips focusTurn.
+        bridge.focusA11y(h, JSON.stringify({ id: '42', o: 'button', t: 'Delete', r: [10, 180, 80, 32] }));
+        assert.equal(h.focusTurn, deleteTurn0 ^ 1, 'distinct target id with identical label must flip focusTurn');
+        assert.equal(adWrites, writesBeforeSecondDelete + 1, 'distinct target id must update aria-activedescendant');
+        const deleteProxy1 = h.focusProxies[h.focusTurn];
+        assert.equal(deleteProxy1.id, `rune-focus-${h.instanceId}-${h.focusTurn}`);
+        assert.equal(canvas.getAttribute('aria-activedescendant'), deleteProxy1.id);
+
         // Clearing focus resets focusActive so re-focusing the same item re-activates aria-activedescendant.
+        const writesBeforeClear = adWrites;
         bridge.focusA11y(h, '');
         assert.equal(canvas.getAttribute('aria-activedescendant'), null);
-        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Saved', r: [15.06, 88, 92.5, 36] }));
-        assert.equal(adWrites, 2, 're-focusing after blur must re-activate aria-activedescendant');
+        bridge.focusA11y(h, JSON.stringify({ id: '42', o: 'button', t: 'Delete', r: [10, 180, 80, 32] }));
+        assert.equal(adWrites, writesBeforeClear + 1, 're-focusing after blur must re-activate aria-activedescendant');
         assert.equal(canvas.getAttribute('aria-activedescendant'), h.focusProxies[h.focusTurn].id);
     } finally {
         bridge.destroy(h);

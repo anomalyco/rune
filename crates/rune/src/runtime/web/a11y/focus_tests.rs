@@ -657,3 +657,201 @@ fn web_focus_proxy_emits_css_bounds_across_controls_active_descendant_inline_lin
     assert_eq!(r_after, [16.0, 240.0, 120.0, 28.0], "scrolling down by 40 px must shift focused button upward by 40 px");
     assert!(rt.core().web_a11y_focus(&mut mirror).is_none(), "idle frame after scroll emits no duplicate focus update");
 }
+
+#[test]
+fn web_focus_proxy_emits_explicit_text_owner_stable_id_and_updates_on_retained_pose_and_live_offset() {
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+    use crate::{Color, GesturePhase, Live, TextEdit, WheelEvent, text_input};
+
+    struct State {
+        unlabeled: TextEdit,
+        labeled: TextEdit,
+        offset: Live<[f32; 2]>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .size(480.0, 220.0)
+            // Named non-editable tree with active_descendant -> must NOT emit "te" (owned by canvas).
+            .child(
+                col()
+                    .key("nav-tree")
+                    .role("tree")
+                    .label("Workspace Files")
+                    .focusable(true)
+                    .active_descendant("tree-node-0")
+                    .absolute(10.0, 10.0)
+                    .size(180.0, 60.0)
+                    .child(el().key("tree-node-0").role("treeitem").label("src").size(160.0, 24.0)),
+            )
+            // Unlabeled editable field with active_descendant -> MUST emit "te": true (owned by activeText).
+            .child(
+                text_input(&s.unlabeled, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("unlabeled-combo")
+                    .active_descendant("unlabeled-opt")
+                    .absolute(10.0, 80.0)
+                    .size(180.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.unlabeled),
+            )
+            .child(
+                col()
+                    .role("listbox")
+                    .absolute(10.0, 112.0)
+                    .size(180.0, 30.0)
+                    .child(el().key("unlabeled-opt").role("option").label("First").size(160.0, 24.0)),
+            )
+            // Labeled editable combobox without active_descendant -> MUST emit "te": true.
+            .child(
+                text_input(&s.labeled, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("labeled-combo")
+                    .role("combobox")
+                    .label("Fruit")
+                    .absolute(210.0, 80.0)
+                    .size(160.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.labeled),
+            )
+            // Two distinct buttons with identical role and label -> must emit distinct "id".
+            .child(
+                el().key("del-a")
+                    .role("button")
+                    .label("Delete")
+                    .focusable(true)
+                    .on_press(|_: &mut State| {})
+                    .absolute(210.0, 10.0)
+                    .size(80.0, 28.0),
+            )
+            .child(
+                el().key("del-b")
+                    .role("button")
+                    .label("Delete")
+                    .focusable(true)
+                    .on_press(|_: &mut State| {})
+                    .absolute(300.0, 10.0)
+                    .size(80.0, 28.0),
+            )
+            // Focused button driven by zero-commit live_offset.
+            .child(
+                el().key("live-btn")
+                    .role("button")
+                    .label("Live")
+                    .focusable(true)
+                    .on_press(|_: &mut State| {})
+                    .absolute(210.0, 130.0)
+                    .size(80.0, 28.0)
+                    .live_offset(&s.offset),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            unlabeled: TextEdit::default(),
+            labeled: TextEdit::default(),
+            offset: Live::new([0.0, 0.0]),
+        },
+        view,
+        (480.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    // 1. Named non-editable tree: emits host label "f" but omits "te" (canvas stays owner).
+    let tree_f = focus_of(&mut rt, &mut mirror, "nav-tree");
+    assert_eq!(tree_f["o"], json!("treeitem"));
+    assert_eq!(tree_f["f"], json!("Workspace Files"));
+    assert_eq!(tree_f.get("te"), None, "non-editable tree must not set text-owner flag: {tree_f}");
+
+    // 2. Unlabeled editable field with active_descendant: emits "te": true even when "f" is empty.
+    let unl_f = focus_of(&mut rt, &mut mirror, "unlabeled-combo");
+    assert_eq!(unl_f["o"], json!("option"));
+    assert_eq!(unl_f["f"], json!(""));
+    assert_eq!(unl_f.get("te"), Some(&json!(true)), "unlabeled editable field must set te:true: {unl_f}");
+
+    // 3. Editable combobox without active_descendant: emits "te": true.
+    let combo_f = focus_of(&mut rt, &mut mirror, "labeled-combo");
+    assert_eq!(combo_f["o"], json!("combobox"));
+    assert_eq!(combo_f.get("te"), Some(&json!(true)), "editable combobox must set te:true: {combo_f}");
+
+    // 4. Two identical "Delete" buttons emit distinct stable "id" values.
+    let del_a = focus_of(&mut rt, &mut mirror, "del-a");
+    let del_b = focus_of(&mut rt, &mut mirror, "del-b");
+    assert_eq!((&del_a["o"], &del_a["t"]), (&del_b["o"], &del_b["t"]));
+    assert!(del_a["id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(del_b["id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_ne!(del_a["id"], del_b["id"], "distinct identical buttons must have distinct focus ids");
+
+    // 5. Zero-commit live_offset movement updates "r" while preserving stable "id".
+    let live0 = focus_of(&mut rt, &mut mirror, "live-btn");
+    assert_eq!(live0["r"], json!([210.0, 130.0, 80.0, 28.0]));
+    let live_commits = rt.core().commit.commits;
+    rt.state.offset.set([18.0, 24.0]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, live_commits, "live_offset must not commit tree");
+    let live1: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("live_offset must emit updated focus bounds"),
+    ).unwrap();
+    assert_eq!(live1["id"], live0["id"], "moving same node preserves focus id");
+    assert_eq!(live1["r"], json!([228.0, 154.0, 80.0, 28.0]));
+    assert!(rt.core().web_a11y_focus(&mut mirror).is_none());
+
+    // 6. PoseOnly retained-scroll frame updates web_a11y_focus bounds with zero commits.
+    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
+        let retained_spec = RetainedLayerSpec::new(RetainedLayerId(42)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+        );
+        el().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("ret-scroll")
+                .absolute(10.0, 10.0)
+                .size(220.0, 140.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .retained_layer(retained_spec)
+                .child(el().size(200.0, 48.0).fill(Color::BLACK))
+                .child(
+                    el().key("ret-btn")
+                        .role("button")
+                        .label("Retained")
+                        .focusable(true)
+                        .on_press(|_: &mut ()| {})
+                        .size(120.0, 28.0)
+                        .fill(Color::WHITE),
+                )
+                .child(el().size(200.0, 400.0).fill(Color::BLACK)),
+        )
+    }
+
+    let mut pose_rt = Runtime::new((), retained_view, (240.0, 190.0), Env::new(true, 1.0));
+    pose_rt.frame(0.0);
+    pose_rt.update(|_, tx| tx.focus("ret-btn", true));
+    pose_rt.frame(0.0);
+    for _ in 0..16 {
+        if !pose_rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let mut pose_mirror = A11yMirror::default();
+    let ret0: Value = serde_json::from_str(
+        pose_rt.core().web_a11y_focus(&mut pose_mirror).expect("initial retained focus"),
+    ).unwrap();
+    assert_eq!(ret0["r"], json!([10.0, 58.0, 120.0, 28.0]));
+    let _ = pose_rt.present_arm_pose_headless([240, 190]).expect("arm retained pose layer");
+    let pose_commits = pose_rt.core().commit.commits;
+    pose_rt.wheel_event(
+        WheelEvent::new(0.0, -32.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let _ = pose_rt.present_step_pose_headless([240, 190]).expect("step retained PoseOnly scroll");
+    assert_eq!(pose_rt.core().commit.commits, pose_commits, "PoseOnly scroll must not commit tree");
+    let ret1: Value = serde_json::from_str(
+        pose_rt.core().web_a11y_focus(&mut pose_mirror).expect("PoseOnly scroll must emit updated focus bounds"),
+    ).unwrap();
+    assert_eq!(ret1["id"], ret0["id"], "PoseOnly scroll preserves focus id");
+    assert_eq!(ret1["r"], json!([10.0, 26.0, 120.0, 28.0]));
+    assert!(pose_rt.core().web_a11y_focus(&mut pose_mirror).is_none());
+}
