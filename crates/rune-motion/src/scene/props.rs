@@ -134,6 +134,7 @@ impl Scene {
     }
 
     /// The property's presented value (last frame), falling back to the node's base value.
+    #[inline]
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
         match self.slot_ref(id)? {
             SlotRef::Active(i) => self.store.get(id, prop).or_else(|| self.base::<T>(i, prop.id)),
