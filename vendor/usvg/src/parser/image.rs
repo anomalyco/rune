@@ -327,7 +327,129 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
         return (state.opt.image_href_resolver.resolve_data)(&mime, Arc::new(data), state.opt);
     }
 
+    #[cfg(not(feature = "raster-images"))]
+    if let Some(after_colon) = strip_data_url_scheme(href) {
+        let data = decode_svg_data_url(after_colon)?;
+        return (state.opt.image_href_resolver.resolve_data)(
+            "image/svg+xml",
+            Arc::new(data),
+            state.opt,
+        );
+    }
+
     (state.opt.image_href_resolver.resolve_string)(href, state.opt)
+}
+
+#[cfg(not(feature = "raster-images"))]
+fn strip_data_url_scheme(href: &str) -> Option<&str> {
+    let trimmed = href.trim_matches(|ch: char| ch <= ' ');
+    if trimmed.get(..5)?.eq_ignore_ascii_case("data:") {
+        Some(&trimmed[5..])
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "raster-images"))]
+fn decode_svg_data_url(after_colon: &str) -> Option<Vec<u8>> {
+    let (header, body_and_frag) = after_colon.split_once(',')?;
+    if header.contains('#') {
+        return None;
+    }
+    let body = body_and_frag.split_once('#').map_or(body_and_frag, |(b, _)| b);
+
+    let mut parts = header.split(';');
+    if !parts.next()?.trim().eq_ignore_ascii_case("image/svg+xml") {
+        return None;
+    }
+    let is_base64 = parts
+        .next_back()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("base64"));
+
+    let decoded = percent_decode(body.as_bytes());
+    if is_base64 {
+        decode_base64(&decoded)
+    } else {
+        Some(decoded)
+    }
+}
+
+#[cfg(not(feature = "raster-images"))]
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(not(feature = "raster-images"))]
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut padding = 0usize;
+
+    for &b in input {
+        if matches!(b, b' ' | b'	' | b'
+' | b'' | 0x0c) {
+            continue;
+        }
+        if b == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding > 0 {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf[len] = val;
+        len += 1;
+        if len == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            len = 0;
+        }
+    }
+
+    match (len, padding) {
+        (0, 0) => {}
+        (2, 0 | 2) => out.push((buf[0] << 2) | (buf[1] >> 4)),
+        (3, 0 | 1) => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.

@@ -1277,20 +1277,24 @@ fn resolve_font(
     };
 
     // 0.2 and 0.4 are generic offsets used by some applications (Inkscape/librsvg).
-    let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i16;
-    let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i16;
+    let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i32;
+    let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i32;
 
     if let Ok(os2) = font.os2() {
-        subscript_offset = os2.y_subscript_y_offset();
-        superscript_offset = os2.y_superscript_y_offset();
+        subscript_offset = i32::from(os2.y_subscript_y_offset());
+        superscript_offset = i32::from(os2.y_superscript_y_offset());
     }
     if let (Ok(mvar), true) = (font.mvar(), !coords.is_empty()) {
         use skrifa::raw::tables::mvar::tags::*;
         let metric_delta = |tag| mvar.metric_delta(tag, coords).unwrap_or_default().to_f32();
 
-        subscript_offset += metric_delta(SBYO).round() as i16;
-        superscript_offset += metric_delta(SPYO).round() as i16;
+        subscript_offset = subscript_offset.saturating_add(metric_delta(SBYO).round() as i32);
+        superscript_offset = superscript_offset.saturating_add(metric_delta(SPYO).round() as i32);
     }
+
+    let subscript_offset = subscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let superscript_offset =
+        superscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
 
     Some(ResolvedFont {
         id,

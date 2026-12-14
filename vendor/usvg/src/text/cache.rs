@@ -299,6 +299,10 @@ fn outline(
 
 fn raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
     let bitmap_strikes = font.bitmap_strikes();
+    if bitmap_strikes.format() == Some(BitmapFormat::Sbix) {
+        return sbix_raster(font, glyph_id);
+    }
+
     // Unscaled selects the largest image available.
     let image = bitmap_strikes.glyph_for_size(SkrifaSize::unscaled(), glyph_id.into())?;
 
@@ -334,11 +338,118 @@ fn raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> 
             pixels_per_em: image.ppem_x as u16,
             bearing_x,
             bearing_y,
-            is_sbix: bitmap_strikes.format() == Some(BitmapFormat::Sbix),
+            is_sbix: false,
         }),
         // TODO: implement other bitmap formats
         BitmapData::Bgra(_) | BitmapData::Mask(_) => None,
     }
+}
+
+/// Resolves the largest `sbix` PNG strike for `glyph_id`, following up to
+/// `MAX_SBIX_DUPES` `dupe` indirections (which `skrifa 0.44`'s `BitmapStrikes`
+/// skips) while keeping bearings from the originally requested glyph.
+fn sbix_raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
+    const MAX_SBIX_DUPES: usize = 8;
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let sbix = font.sbix().ok()?;
+    let requested: skrifa::raw::types::GlyphId = glyph_id.into();
+    let strikes = sbix.strikes();
+    let mut best: Option<(u16, i16, i16, u32, u32, &[u8])> = None;
+
+    for idx in 0..strikes.len() {
+        let Ok(strike) = strikes.get(idx) else {
+            continue;
+        };
+        let ppem = strike.ppem();
+        if best.is_some_and(|(best_ppem, ..)| ppem <= best_ppem) {
+            continue;
+        }
+
+        let mut cur = requested;
+        for _ in 0..=MAX_SBIX_DUPES {
+            let Some(entry) = strike.glyph_data(cur).ok().flatten() else {
+                break;
+            };
+            let tag = entry.graphic_type();
+            if tag == Tag::new(b"dupe") {
+                let Some(bytes) = entry
+                    .data()
+                    .get(..2)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                else {
+                    break;
+                };
+                cur = skrifa::raw::types::GlyphId::new(u32::from(u16::from_be_bytes(bytes)));
+                continue;
+            }
+            if tag == Tag::new(b"png ") {
+                let data = entry.data();
+                if data.get(..8) != Some(&PNG_SIGNATURE[..]) {
+                    break;
+                }
+                let Some(width) = data
+                    .get(16..20)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(u32::from_be_bytes)
+                else {
+                    break;
+                };
+                let Some(height) = data
+                    .get(20..24)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(u32::from_be_bytes)
+                else {
+                    break;
+                };
+                if width >= 1 << 16 || height >= 1 << 16 {
+                    break;
+                }
+                best = Some((
+                    ppem,
+                    entry.origin_offset_x(),
+                    entry.origin_offset_y(),
+                    width,
+                    height,
+                    data,
+                ));
+            }
+            break;
+        }
+    }
+
+    let (ppem, x, y, width, height, data) = best?;
+    let (bearing_x, bearing_y) = if is_apple_color_emoji(font) {
+        let upem = font
+            .metrics(SkrifaSize::unscaled(), LocationRef::default())
+            .units_per_em;
+        (0.0, -(upem as f32) / 8.0)
+    } else {
+        let glyph_metrics = font.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
+        let lsb = glyph_metrics
+            .left_side_bearing(requested)
+            .unwrap_or_default();
+        let y_min = glyph_metrics.bounds(requested).unwrap_or_default().y_min;
+        (lsb, y_min)
+    };
+
+    Some(BitmapImage {
+        image: Image {
+            id: String::new(),
+            visible: true,
+            size: Size::from_wh(width as f32, height as f32)?,
+            rendering_mode: ImageRendering::OptimizeQuality,
+            kind: ImageKind::PNG(Arc::new(data.to_vec())),
+            abs_transform: Transform::default(),
+            abs_bounding_box: NonZeroRect::from_xywh(0.0, 0.0, width as f32, height as f32)?,
+        },
+        x,
+        y,
+        pixels_per_em: ppem,
+        bearing_x,
+        bearing_y,
+        is_sbix: true,
+    })
 }
 
 fn is_apple_color_emoji(font: &skrifa::FontRef<'_>) -> bool {

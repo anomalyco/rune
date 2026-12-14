@@ -86,7 +86,7 @@ index 4ecf4b7..b85158e 100644
  optional = true
  default-features = false
 diff --git a/src/parser/image.rs b/src/parser/image.rs
-index 97a8365..1d8a038 100644
+index 97a8365..08bb6c9 100644
 --- a/src/parser/image.rs
 +++ b/src/parser/image.rs
 @@ -64,6 +64,7 @@ impl ImageHrefResolver<'_> {
@@ -142,21 +142,142 @@ index 97a8365..1d8a038 100644
      if let Ok(url) = data_url::DataUrl::process(href) {
          let (data, _) = url.decode_to_vec().ok()?;
  
-@@ -312,10 +324,10 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
+@@ -312,10 +324,132 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
              url.mime_type().subtype.as_str()
          );
  
 -        (state.opt.image_href_resolver.resolve_data)(&mime, Arc::new(data), state.opt)
--    } else {
--        (state.opt.image_href_resolver.resolve_string)(href, state.opt)
 +        return (state.opt.image_href_resolver.resolve_data)(&mime, Arc::new(data), state.opt);
-     }
++    }
++
++    #[cfg(not(feature = "raster-images"))]
++    if let Some(after_colon) = strip_data_url_scheme(href) {
++        let data = decode_svg_data_url(after_colon)?;
++        return (state.opt.image_href_resolver.resolve_data)(
++            "image/svg+xml",
++            Arc::new(data),
++            state.opt,
++        );
++    }
 +
 +    (state.opt.image_href_resolver.resolve_string)(href, state.opt)
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn strip_data_url_scheme(href: &str) -> Option<&str> {
++    let trimmed = href.trim_matches(|ch: char| ch <= ' ');
++    if trimmed.get(..5)?.eq_ignore_ascii_case("data:") {
++        Some(&trimmed[5..])
++    } else {
++        None
++    }
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn decode_svg_data_url(after_colon: &str) -> Option<Vec<u8>> {
++    let (header, body_and_frag) = after_colon.split_once(',')?;
++    if header.contains('#') {
++        return None;
++    }
++    let body = body_and_frag.split_once('#').map_or(body_and_frag, |(b, _)| b);
++
++    let mut parts = header.split(';');
++    if !parts.next()?.trim().eq_ignore_ascii_case("image/svg+xml") {
++        return None;
++    }
++    let is_base64 = parts
++        .next_back()
++        .is_some_and(|p| p.trim().eq_ignore_ascii_case("base64"));
++
++    let decoded = percent_decode(body.as_bytes());
++    if is_base64 {
++        decode_base64(&decoded)
+     } else {
+-        (state.opt.image_href_resolver.resolve_string)(href, state.opt)
++        Some(decoded)
++    }
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn percent_decode(input: &[u8]) -> Vec<u8> {
++    fn hex(b: u8) -> Option<u8> {
++        match b {
++            b'0'..=b'9' => Some(b - b'0'),
++            b'a'..=b'f' => Some(b - b'a' + 10),
++            b'A'..=b'F' => Some(b - b'A' + 10),
++            _ => None,
++        }
++    }
++    let mut out = Vec::with_capacity(input.len());
++    let mut i = 0;
++    while i < input.len() {
++        if input[i] == b'%' && i + 2 < input.len() {
++            if let (Some(hi), Some(lo)) = (hex(input[i + 1]), hex(input[i + 2])) {
++                out.push((hi << 4) | lo);
++                i += 3;
++                continue;
++            }
++        }
++        out.push(input[i]);
++        i += 1;
++    }
++    out
++}
++
++#[cfg(not(feature = "raster-images"))]
++fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
++    let mut out = Vec::with_capacity((input.len() / 4) * 3);
++    let mut buf = [0u8; 4];
++    let mut len = 0usize;
++    let mut padding = 0usize;
++
++    for &b in input {
++        if matches!(b, b' ' | b'	' | b'
++' | b'' | 0x0c) {
++            continue;
++        }
++        if b == b'=' {
++            padding += 1;
++            if padding > 2 {
++                return None;
++            }
++            continue;
++        }
++        if padding > 0 {
++            return None;
++        }
++        let val = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'+' => 62,
++            b'/' => 63,
++            _ => return None,
++        };
++        buf[len] = val;
++        len += 1;
++        if len == 4 {
++            out.push((buf[0] << 2) | (buf[1] >> 4));
++            out.push((buf[1] << 4) | (buf[2] >> 2));
++            out.push((buf[2] << 6) | buf[3]);
++            len = 0;
++        }
+     }
++
++    match (len, padding) {
++        (0, 0) => {}
++        (2, 0 | 2) => out.push((buf[0] << 2) | (buf[1] >> 4)),
++        (3, 0 | 1) => {
++            out.push((buf[0] << 2) | (buf[1] >> 4));
++            out.push((buf[1] << 4) | (buf[2] >> 2));
++        }
++        _ => return None,
++    }
++    Some(out)
  }
  
  /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
-@@ -330,6 +342,7 @@ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFor
+@@ -330,6 +464,7 @@ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFor
  }
  
  /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
@@ -164,7 +285,7 @@ index 97a8365..1d8a038 100644
  fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
      match imagesize::image_type(data).ok()? {
          imagesize::ImageType::Gif => Some(ImageFormat::GIF),
-@@ -340,6 +353,11 @@ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
+@@ -340,6 +475,11 @@ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
      }
  }
  
@@ -177,7 +298,7 @@ index 97a8365..1d8a038 100644
  pub(crate) fn load_sub_svg(data: &[u8], opt: &Options) -> Option<ImageKind> {
      match Tree::from_data_nested(data, opt) {
 diff --git a/src/text/cache.rs b/src/text/cache.rs
-index d7d6fbc..6326849 100644
+index d7d6fbc..485253b 100644
 --- a/src/text/cache.rs
 +++ b/src/text/cache.rs
 @@ -5,12 +5,14 @@ use std::collections::HashMap;
@@ -421,7 +542,7 @@ index d7d6fbc..6326849 100644
      fn move_to(&mut self, x: f32, y: f32) {
          self.builder.move_to(x, y);
      }
-@@ -235,67 +279,74 @@ impl PathSink for PathBuilder {
+@@ -235,67 +279,185 @@ impl PathSink for PathBuilder {
  }
  
  #[inline(never)]
@@ -450,6 +571,10 @@ index d7d6fbc..6326849 100644
 -    let image = font.bitmap_strikes().select_bitmap(glyph_id.into(), None)?;
 +fn raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
 +    let bitmap_strikes = font.bitmap_strikes();
++    if bitmap_strikes.format() == Some(BitmapFormat::Sbix) {
++        return sbix_raster(font, glyph_id);
++    }
++
 +    // Unscaled selects the largest image available.
 +    let image = bitmap_strikes.glyph_for_size(SkrifaSize::unscaled(), glyph_id.into())?;
  
@@ -496,7 +621,7 @@ index d7d6fbc..6326849 100644
              bearing_x,
              bearing_y,
 -            is_sbix: image.source() == BitmapSource::Sbix,
-+            is_sbix: bitmap_strikes.format() == Some(BitmapFormat::Sbix),
++            is_sbix: false,
          }),
          // TODO: implement other bitmap formats
 -        Pixels::Bgra(_) | Pixels::Mask(_) => None,
@@ -511,6 +636,113 @@ index d7d6fbc..6326849 100644
 -            name.iter()
 -                .any(|name| name.name().chars().eq("AppleColorEmoji".chars()))
 -        })
++/// Resolves the largest `sbix` PNG strike for `glyph_id`, following up to
++/// `MAX_SBIX_DUPES` `dupe` indirections (which `skrifa 0.44`'s `BitmapStrikes`
++/// skips) while keeping bearings from the originally requested glyph.
++fn sbix_raster(font: &skrifa::FontRef<'_>, glyph_id: GlyphId) -> Option<BitmapImage> {
++    const MAX_SBIX_DUPES: usize = 8;
++    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
++
++    let sbix = font.sbix().ok()?;
++    let requested: skrifa::raw::types::GlyphId = glyph_id.into();
++    let strikes = sbix.strikes();
++    let mut best: Option<(u16, i16, i16, u32, u32, &[u8])> = None;
++
++    for idx in 0..strikes.len() {
++        let Ok(strike) = strikes.get(idx) else {
++            continue;
++        };
++        let ppem = strike.ppem();
++        if best.is_some_and(|(best_ppem, ..)| ppem <= best_ppem) {
++            continue;
++        }
++
++        let mut cur = requested;
++        for _ in 0..=MAX_SBIX_DUPES {
++            let Some(entry) = strike.glyph_data(cur).ok().flatten() else {
++                break;
++            };
++            let tag = entry.graphic_type();
++            if tag == Tag::new(b"dupe") {
++                let Some(bytes) = entry
++                    .data()
++                    .get(..2)
++                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
++                else {
++                    break;
++                };
++                cur = skrifa::raw::types::GlyphId::new(u32::from(u16::from_be_bytes(bytes)));
++                continue;
++            }
++            if tag == Tag::new(b"png ") {
++                let data = entry.data();
++                if data.get(..8) != Some(&PNG_SIGNATURE[..]) {
++                    break;
++                }
++                let Some(width) = data
++                    .get(16..20)
++                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
++                    .map(u32::from_be_bytes)
++                else {
++                    break;
++                };
++                let Some(height) = data
++                    .get(20..24)
++                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
++                    .map(u32::from_be_bytes)
++                else {
++                    break;
++                };
++                if width >= 1 << 16 || height >= 1 << 16 {
++                    break;
++                }
++                best = Some((
++                    ppem,
++                    entry.origin_offset_x(),
++                    entry.origin_offset_y(),
++                    width,
++                    height,
++                    data,
++                ));
++            }
++            break;
++        }
++    }
++
++    let (ppem, x, y, width, height, data) = best?;
++    let (bearing_x, bearing_y) = if is_apple_color_emoji(font) {
++        let upem = font
++            .metrics(SkrifaSize::unscaled(), LocationRef::default())
++            .units_per_em;
++        (0.0, -(upem as f32) / 8.0)
++    } else {
++        let glyph_metrics = font.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
++        let lsb = glyph_metrics
++            .left_side_bearing(requested)
++            .unwrap_or_default();
++        let y_min = glyph_metrics.bounds(requested).unwrap_or_default().y_min;
++        (lsb, y_min)
++    };
++
++    Some(BitmapImage {
++        image: Image {
++            id: String::new(),
++            visible: true,
++            size: Size::from_wh(width as f32, height as f32)?,
++            rendering_mode: ImageRendering::OptimizeQuality,
++            kind: ImageKind::PNG(Arc::new(data.to_vec())),
++            abs_transform: Transform::default(),
++            abs_bounding_box: NonZeroRect::from_xywh(0.0, 0.0, width as f32, height as f32)?,
++        },
++        x,
++        y,
++        pixels_per_em: ppem,
++        bearing_x,
++        bearing_y,
++        is_sbix: true,
++    })
++}
++
 +fn is_apple_color_emoji(font: &skrifa::FontRef<'_>) -> bool {
 +    font.localized_strings(StringId::POSTSCRIPT_NAME)
 +        .any(|name| name.chars().eq("AppleColorEmoji".chars()))
@@ -521,7 +753,7 @@ index d7d6fbc..6326849 100644
      // SEE: https://docs.rs/read-fonts/latest/read_fonts/tables/svg/type.Svg.html
  
      // TODO: Technically not 100% accurate because the SVG format in a OTF font
-@@ -304,8 +355,8 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
+@@ -304,8 +466,8 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
  
      // TODO: Glyph records can contain the data for multiple glyphs. We should
      // add a cache so we don't need to reparse the data every time.
@@ -532,7 +764,7 @@ index d7d6fbc..6326849 100644
      let tree = Tree::from_data(image_data, &Options::default()).ok()?;
  
      // Twitter Color Emoji seems to always have one SVG record per glyph,
-@@ -328,7 +379,11 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
+@@ -328,7 +490,11 @@ fn svg(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Node> {
      Some(node)
  }
  
@@ -545,7 +777,7 @@ index d7d6fbc..6326849 100644
      let color_glyph = font.color_glyphs().get(glyph_id.into())?;
  
      let mut svg = XmlWriter::new(xmlwriter::Options::default());
-@@ -343,6 +398,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
+@@ -343,6 +509,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
  
      let mut glyph_painter = GlyphPainter {
          font,
@@ -553,7 +785,7 @@ index d7d6fbc..6326849 100644
          svg: &mut svg,
          path_buf: &mut path_buf,
          gradient_index: 1,
-@@ -354,7 +410,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
+@@ -354,7 +521,7 @@ fn colr(font: &skrifa::Font, glyph_id: GlyphId) -> Option<Tree> {
          clip_stack: Vec::new(),
      };
  
@@ -629,7 +861,7 @@ index 26f5081..8f99f6d 100644
          self.transforms_stack.push(self.transform);
          self.transform = self.transform * transform;
 diff --git a/src/text/layout.rs b/src/text/layout.rs
-index 61cd686..ef2d3bc 100644
+index 61cd686..041d6f0 100644
 --- a/src/text/layout.rs
 +++ b/src/text/layout.rs
 @@ -1221,22 +1221,26 @@ fn resolve_font(
@@ -695,7 +927,7 @@ index 61cd686..ef2d3bc 100644
          }
          None => (
              -(units_per_em.get() as i16) / 9,
-@@ -1274,14 +1277,20 @@ fn resolve_font(
+@@ -1274,14 +1277,24 @@ fn resolve_font(
      };
  
      // 0.2 and 0.4 are generic offsets used by some applications (Inkscape/librsvg).
@@ -707,24 +939,28 @@ index 61cd686..ef2d3bc 100644
 -        Some(metrics) => metrics.y_offset.to_f32().round() as i16,
 -        None => (units_per_em.get() as f32 / 0.4).round() as i16,
 -    };
-+    let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i16;
-+    let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i16;
++    let mut subscript_offset = (units_per_em.get() as f32 / 0.2).round() as i32;
++    let mut superscript_offset = (units_per_em.get() as f32 / 0.4).round() as i32;
 +
 +    if let Ok(os2) = font.os2() {
-+        subscript_offset = os2.y_subscript_y_offset();
-+        superscript_offset = os2.y_superscript_y_offset();
++        subscript_offset = i32::from(os2.y_subscript_y_offset());
++        superscript_offset = i32::from(os2.y_superscript_y_offset());
 +    }
 +    if let (Ok(mvar), true) = (font.mvar(), !coords.is_empty()) {
 +        use skrifa::raw::tables::mvar::tags::*;
 +        let metric_delta = |tag| mvar.metric_delta(tag, coords).unwrap_or_default().to_f32();
 +
-+        subscript_offset += metric_delta(SBYO).round() as i16;
-+        superscript_offset += metric_delta(SPYO).round() as i16;
++        subscript_offset = subscript_offset.saturating_add(metric_delta(SBYO).round() as i32);
++        superscript_offset = superscript_offset.saturating_add(metric_delta(SPYO).round() as i32);
 +    }
++
++    let subscript_offset = subscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
++    let superscript_offset =
++        superscript_offset.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
  
      Some(ResolvedFont {
          id,
-@@ -1409,13 +1418,17 @@ fn shape_text_with_font(
+@@ -1409,13 +1422,17 @@ fn shape_text_with_font(
      variations: impl IntoIterator<Item = crate::FontVariation>,
      fonts: &mut FontCache,
  ) -> Option<Vec<Glyph>> {
@@ -749,7 +985,7 @@ index 61cd686..ef2d3bc 100644
  
      let bidi_info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
      let paragraph = &bidi_info.paragraphs[0];
-@@ -1423,7 +1436,10 @@ fn shape_text_with_font(
+@@ -1423,7 +1440,10 @@ fn shape_text_with_font(
  
      let mut glyphs = Vec::new();
  
@@ -761,7 +997,7 @@ index 61cd686..ef2d3bc 100644
  
      let mut features = Vec::new();
      if small_caps {
-@@ -1447,41 +1463,39 @@ fn shape_text_with_font(
+@@ -1447,41 +1467,39 @@ fn shape_text_with_font(
              harfrust::Direction::RightToLeft
          };
  
