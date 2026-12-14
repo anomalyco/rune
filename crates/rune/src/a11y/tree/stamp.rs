@@ -372,7 +372,6 @@ pub(super) fn focus_hash(view: SemanticView<'_>) -> u64 {
 /// IME preedit so typing or moving the caret/selection inside a `TextInput` / `TextArea`
 /// flushes immediately (0 ms) even while layout or spring animations run.
 #[inline]
-#[inline]
 pub(super) fn focused_input_hash(view: SemanticView<'_>) -> u64 {
     crate::runtime::hooks::a11y_focused_input_hash(view)
 }
