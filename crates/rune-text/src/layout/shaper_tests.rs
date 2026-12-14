@@ -904,6 +904,7 @@ fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
         SingleFont(inter.clone()),
         &mut exp_b,
     );
+    let boundary_hits_pre = warm.ascii_table_hits();
     warm.shape_text(
         "A(b)",
         &analysis,
@@ -913,6 +914,11 @@ fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
         &mut act_b,
     );
     assert_shaped_bit_identical(&exp_b, &act_b, "cross-run A|(b)");
+    assert_eq!(
+        warm.ascii_table_hits(),
+        boundary_hits_pre + 1,
+        "run 0 'A' hits AsciiShapeTable while run 1 '(b)' falls back on edge context"
+    );
 
     // Opt-in FontSelector::select_ascii_run skips per-grapheme callbacks with bit-exact output.
     struct AsciiRunSelector {
