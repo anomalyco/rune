@@ -681,3 +681,7 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "controlled_tests.rs"]
 mod controlled_tests;
+
+#[cfg(test)]
+#[path = "opt_tests.rs"]
+mod opt_tests;

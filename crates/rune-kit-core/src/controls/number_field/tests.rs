@@ -822,3 +822,103 @@ fn kit_number_field_on_edit_opt_codec_drops_same_turn_none() {
     assert_eq!(rt.state.fallback.committed_text(), Some("77"));
     assert!(rt.state.other.focused);
 }
+
+#[test]
+fn kit_number_field_on_edit_opt_suppresses_trailing_callbacks_and_stale_focus_change() {
+    use rune::{TextEdit, TextStyle, text_input};
+
+    struct App {
+        dialog: Option<NumberFieldState>,
+        fallback: NumberFieldState,
+        other: TextEdit,
+        dismiss_on_change: bool,
+        changes: Vec<Option<f64>>,
+        change_texts: Vec<Option<String>>,
+        commits: Vec<Option<f64>>,
+        commit_texts: Vec<Option<String>>,
+        focus_events: Vec<bool>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let snap = s.dialog.as_ref().unwrap_or(&s.fallback);
+        col()
+            .gap(8.0)
+            .child(
+                NumberField::new(snap)
+                    .label("Qty")
+                    .range(0.0..=100.0)
+                    .step(1.0)
+                    .integer()
+                    .stepper(true)
+                    .on_edit_opt(|a: &mut App| a.dialog.as_mut())
+                    .on_change(|a: &mut App, v| {
+                        a.changes.push(v);
+                        if a.dismiss_on_change {
+                            a.dialog = None;
+                        }
+                    })
+                    .on_change_text(|a: &mut App, t| a.change_texts.push(t.map(str::to_owned)))
+                    .on_commit(|a: &mut App, v| a.commits.push(v))
+                    .on_commit_text(|a: &mut App, t| a.commit_texts.push(t.map(str::to_owned)))
+                    .on_focus_change(|a: &mut App, focused, _| a.focus_events.push(focused))
+                    .build(&k)
+                    .key("nf"),
+            )
+            .child(
+                text_input(&s.other, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("other")
+                    .size(160.0, 28.0)
+                    .on_edit(|a: &mut App| &mut a.other),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            dialog: Some(NumberFieldState::new(Some(10.0))),
+            fallback: NumberFieldState::new(Some(0.0)),
+            other: TextEdit::new("other"),
+            dismiss_on_change: true,
+            changes: vec![],
+            change_texts: vec![],
+            commits: vec![],
+            commit_texts: vec![],
+            focus_events: vec![],
+        },
+        view,
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Dismissing in `on_change` on stepper click suppresses `on_change_text`, `on_commit`, `on_commit_text`.
+    let inc = find_path(&rt, "nf/stepper/increment").rect;
+    rt.pointer_move(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_down(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.pointer_up(inc[0] + inc[2] * 0.5, inc[1] + inc[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.changes, vec![Some(11.0)]);
+    assert!(rt.state.change_texts.is_empty());
+    assert!(rt.state.commits.is_empty());
+    assert!(rt.state.commit_texts.is_empty());
+
+    // Stale blur after `dialog = None` drops `on_focus_change(false)`.
+    rt.update(|s, _| {
+        let mut nf = NumberFieldState::new(Some(5.0));
+        nf.edit_mut().focused = true;
+        s.dialog = Some(nf);
+        s.dismiss_on_change = false;
+        s.focus_events.clear();
+    });
+    rt.frame(1.0 / 60.0);
+    let other = find(&rt, "other").rect;
+    rt.state.dialog = None;
+    rt.pointer_move(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_down(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.pointer_up(other[0] + 8.0, other[1] + other[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.other.focused);
+    assert!(rt.state.focus_events.is_empty());
+}

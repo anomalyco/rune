@@ -170,6 +170,7 @@ impl NumberFieldScrubTextHandler {
 
 #[derive(Clone)]
 pub(super) struct Callbacks {
+    pub(super) lens: NumberFieldLens,
     pub(super) on_change: Option<NumberFieldValueHandler>,
     pub(super) on_change_text: Option<NumberFieldTextHandler>,
     pub(super) on_commit: Option<NumberFieldValueHandler>,
@@ -179,19 +180,28 @@ pub(super) struct Callbacks {
 }
 
 impl Callbacks {
+    /// Emits `on_change` and (if the target still exists) `on_change_text`. Returns `false` when a
+    /// change callback dismissed the target so a trailing commit should be skipped.
     pub(super) fn emit_change(
         &self,
         mut state: StateAccess<'_>,
         value: Option<f64>,
         text: Option<&str>,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
+        let mut ran = false;
         if let Some(cb) = &self.on_change {
             cb.call(state.reborrow(), value, tx);
+            ran = true;
         }
         if let Some(cb) = &self.on_change_text {
-            cb.call(state, text, tx);
+            if ran && self.lens.try_call(state.reborrow()).is_none() {
+                return false;
+            }
+            cb.call(state.reborrow(), text, tx);
+            ran = true;
         }
+        !ran || self.lens.try_call(state).is_some()
     }
 
     pub(super) fn emit_commit(
@@ -201,10 +211,14 @@ impl Callbacks {
         text: Option<&str>,
         tx: &mut Tx,
     ) {
+        let mut ran = false;
         if let Some(cb) = &self.on_commit {
             cb.call(state.reborrow(), value, tx);
+            ran = true;
         }
-        if let Some(cb) = &self.on_commit_text {
+        if let Some(cb) = &self.on_commit_text
+            && (!ran || self.lens.try_call(state.reborrow()).is_some())
+        {
             cb.call(state, text, tx);
         }
     }
@@ -221,10 +235,14 @@ impl Callbacks {
         phase: ScrubPhase,
         tx: &mut Tx,
     ) {
+        let mut ran = false;
         if let (Some(cb), Some(v)) = (&self.on_scrub, value) {
             cb.call(state.reborrow(), v, phase, tx);
+            ran = true;
         }
-        if let Some(cb) = &self.on_scrub_text {
+        if let Some(cb) = &self.on_scrub_text
+            && (!ran || self.lens.try_call(state.reborrow()).is_some())
+        {
             cb.call(state, text, phase, tx);
         }
     }

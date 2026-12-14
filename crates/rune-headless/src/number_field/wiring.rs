@@ -54,8 +54,9 @@ pub struct NumberFieldWiring {
 }
 
 impl NumberFieldWiring {
-    fn callbacks(&self) -> Callbacks {
+    fn callbacks(&self, lens: &NumberFieldLens) -> Callbacks {
         Callbacks {
+            lens: lens.clone(),
             on_change: self.on_change.clone(),
             on_change_text: self.on_change_text.clone(),
             on_commit: self.on_commit.clone(),
@@ -146,7 +147,18 @@ impl NumberFieldWiring {
             return e;
         }
         if let Some(f) = &self.on_focus_change {
-            e = e.on_focus_change_handler(f.clone());
+            let handler = match &self.lens {
+                Some(lens) => {
+                    let (lens, f) = (lens.clone(), f.clone());
+                    BoolHandler::from_erased(move |mut s, focused, tx| {
+                        if lens.try_call(s.reborrow()).is_some() {
+                            f.call(s, focused, tx);
+                        }
+                    })
+                }
+                None => f.clone(),
+            };
+            e = e.on_focus_change_handler(handler);
         }
         if let Some(f) = &self.on_key {
             e = e.on_input_key_handler(f.clone());
@@ -160,7 +172,7 @@ impl NumberFieldWiring {
         if self.read_only {
             return e;
         }
-        let cbs = self.callbacks();
+        let cbs = self.callbacks(lens);
         if let Some(codec) = &self.codec {
             return bind_codec_input(e, lens, &synced, codec, &cbs);
         }
@@ -194,7 +206,7 @@ impl NumberFieldWiring {
         };
         let synced =
             controlled::synced_lens(lens, self.controlled.as_ref(), self.spec, self.codec.as_ref());
-        let cbs = self.callbacks();
+        let cbs = self.callbacks(lens);
         if let Some(codec) = &self.codec {
             let (lens, codec) = (synced, Rc::clone(codec));
             return e.on_press(TxHandler::from_erased(move |mut s, tx| {
@@ -204,8 +216,10 @@ impl NumberFieldWiring {
                     };
                     codec::step_codec_by(codec.as_ref(), nf, delta)
                 };
-                if let Some(t) = changed {
-                    cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
+                if let Some(t) = changed
+                    && !cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx)
+                {
+                    return;
                 }
                 cbs.emit_commit(s, approx, committed.as_deref(), tx);
             }));
@@ -219,8 +233,10 @@ impl NumberFieldWiring {
                 let (ch, com) = spec.step_by(nf, delta);
                 (ch, com, nf.committed_text.clone())
             };
-            if let Some(v) = changed {
-                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            if let Some(v) = changed
+                && !cbs.emit_change(s.reborrow(), v, text.as_deref(), tx)
+            {
+                return;
             }
             cbs.emit_commit(s, committed, text.as_deref(), tx);
         }))
@@ -236,7 +252,7 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let cbs = self.callbacks();
+        let cbs = self.callbacks(lens);
         let rate = self.scrub_rate;
         let base = e
             .focusable(false)
@@ -302,7 +318,7 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let cbs = self.callbacks();
+        let cbs = self.callbacks(lens);
         let rate = self.scrub_rate;
         if let Some(codec) = &self.codec {
             let (lens, codec) = (lens.clone(), Rc::clone(codec));
@@ -393,8 +409,10 @@ fn bind_f64_input(
                 let out = spec.commit(nf, force);
                 (out, nf.committed_text.clone())
             };
-            if let Some(v) = out.changed {
-                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            if let Some(v) = out.changed
+                && !cbs.emit_change(s.reborrow(), v, text.as_deref(), tx)
+            {
+                return;
             }
             if let Some(v) = out.committed {
                 cbs.emit_commit(s, v, text.as_deref(), tx);
@@ -412,8 +430,10 @@ fn bind_f64_input(
                 let (ch, com) = spec.step_by(nf, delta);
                 (ch, com, nf.committed_text.clone())
             };
-            if let Some(v) = changed {
-                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            if let Some(v) = changed
+                && !cbs.emit_change(s.reborrow(), v, text.as_deref(), tx)
+            {
+                return;
             }
             cbs.emit_commit(s, committed, text.as_deref(), tx);
         }));
@@ -428,8 +448,10 @@ fn bind_f64_input(
                 spec.set_numeric(nf, target).map(|(ch, com)| (ch, com, nf.committed_text.clone()))
             };
             if let Some((changed, committed, text)) = applied {
-                if let Some(v) = changed {
-                    cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+                if let Some(v) = changed
+                    && !cbs.emit_change(s.reborrow(), v, text.as_deref(), tx)
+                {
+                    return;
                 }
                 cbs.emit_commit(s, committed, text.as_deref(), tx);
             }
@@ -483,8 +505,10 @@ fn bind_codec_input(
                 };
                 codec::commit_codec(codec.as_ref(), nf, force)
             };
-            if let Some(t) = out.changed_text {
-                cbs.emit_change(s.reborrow(), out.approx_value, t.as_deref(), tx);
+            if let Some(t) = out.changed_text
+                && !cbs.emit_change(s.reborrow(), out.approx_value, t.as_deref(), tx)
+            {
+                return;
             }
             if let Some(t) = out.committed_text {
                 cbs.emit_commit(s, out.approx_value, t.as_deref(), tx);
@@ -501,8 +525,10 @@ fn bind_codec_input(
                 };
                 codec::step_codec_by(codec.as_ref(), nf, delta)
             };
-            if let Some(t) = changed {
-                cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
+            if let Some(t) = changed
+                && !cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx)
+            {
+                return;
             }
             cbs.emit_commit(s, approx, committed.as_deref(), tx);
         }));
@@ -517,8 +543,10 @@ fn bind_codec_input(
                 codec::set_codec_numeric(codec.as_ref(), nf, target)
             };
             if let Some((changed, committed, approx)) = applied {
-                if let Some(t) = changed {
-                    cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
+                if let Some(t) = changed
+                    && !cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx)
+                {
+                    return;
                 }
                 cbs.emit_commit(s, approx, committed.as_deref(), tx);
             }
