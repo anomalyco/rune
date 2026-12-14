@@ -621,8 +621,8 @@ fn encoder_poll_order_matches_backend_and_vendor() {
     for vendor in [0x10de_u32, 0x1002, 0x1414, 0] {
         assert_eq!(
             encoder_poll_order(wgpu::Backend::Dx12, vendor, false),
-            EncoderPoll::BeforeCreate,
-            "non-Intel D3D12 vendor 0x{vendor:04x} must poll before encoder creation"
+            EncoderPoll::Skip,
+            "non-Intel D3D12 vendor 0x{vendor:04x} skips redundant per-frame poll"
         );
         assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, vendor, true), EncoderPoll::Skip);
     }
@@ -686,22 +686,7 @@ fn create_frame_encoder_poll_ordering_and_skip_cases() {
         || events.borrow_mut().push("mark_lost"),
     );
     assert_eq!(dx_enc, 9);
-    assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel D3D12 poll must run before encoder creation");
-
-    events.borrow_mut().clear();
-    create_frame_encoder_with(
-        wgpu::Backend::Dx12,
-        0x10de,
-        false,
-        &counter,
-        || events.borrow_mut().push("create"),
-        || {
-            events.borrow_mut().push("poll");
-            Err(rune_gpu::health::PollFailed::Lost)
-        },
-        || events.borrow_mut().push("mark_lost"),
-    );
-    assert_eq!(*events.borrow(), vec!["poll", "mark_lost", "create"]);
+    assert_eq!(*events.borrow(), vec!["create"], "non-Intel D3D12 skips redundant pre-create poll");
 
     events.borrow_mut().clear();
     create_frame_encoder_with(
@@ -843,7 +828,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
     );
     assert_eq!(*events.borrow(), vec!["create"], "lost Intel DX12 must skip periodic poll");
 
-    // Non-Intel DX12 keeps per-frame BeforeCreate polling on every frame.
+    // Non-Intel DX12 skips redundant per-frame pre-create polling (Queue::submit maintains it).
     let non_intel_counter = AtomicU32::new(0);
     for frame in 1..=3u32 {
         events.borrow_mut().clear();
@@ -859,7 +844,7 @@ fn intel_dx12_polls_non_blockingly_every_60th_frame_and_marks_lost() {
             },
             || events.borrow_mut().push("mark_lost"),
         );
-        assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel DX12 frame {frame} must poll before create");
+        assert_eq!(*events.borrow(), vec!["create"], "non-Intel DX12 frame {frame} must skip redundant poll");
     }
 }
 
@@ -873,9 +858,13 @@ fn create_frame_encoder_caches_backend_and_retires_finished_work() {
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let info = gpu.adapter.get_info();
+    let limits = gpu.device.limits();
     assert_eq!(gpu.backend(), info.backend);
-    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
-    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
+    assert_eq!(gpu.vendor(), info.vendor);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.device_type(), info.device_type);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
+    assert_eq!(gpu.max_texture_dimension_2d(), limits.max_texture_dimension_2d);
 
     let enc = create_frame_encoder(&gpu);
     gpu.queue.submit([enc.finish()]);

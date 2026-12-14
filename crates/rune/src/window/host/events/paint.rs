@@ -127,14 +127,19 @@ impl Host {
             }
         }
         // The window procedure asks for this paint when a caption button's hover or
-        // press changes.
+        // press changes; skip full chrome sync when caption, maximize/fullscreen, scale, and
+        // titlebar state are unchanged since the previous paint.
         #[cfg(target_os = "windows")]
-        if let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if let Some(l) = &self.win {
+            sync_windows_chrome_if_changed(self.app.rt_mut(), l, self.chrome, self.titlebar);
+        }
         // Wayland windows refresh chrome, desktop button layout, and configure state (decoration
         // mode, tiled edges, allowed actions, full screen, maximize) from winit's cached state
-        // with no IPC.
+        // with no IPC; skip full chrome sync when none of those inputs changed.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if self.wayland && let Some(l) = &self.win {
+            sync_wayland_chrome_if_changed(self.app.rt_mut(), l, self.chrome, self.titlebar);
+        }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
         // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
         // an X11 round trip when the desktop's button layout changed (zero IPC on ordinary redraws).
@@ -166,58 +171,62 @@ impl Host {
     }
 }
 
-/// Per-UI-thread cache of the last `scroll_bars::generation()` applied to each window runtime
-/// (`RuntimeCore::residency_window_id()`), skipping `scroll_bars::current()` on steady frames via
-/// a single atomic generation check.
-struct PaintStampCache {
-    front: (u64, u64),
-    extra: Vec<(u64, u64)>,
+/// Bounded per-UI-thread cache keyed by `RuntimeCore::residency_window_id()` (`0` never caches),
+/// skipping redundant per-paint platform queries when the window's observed key is unchanged.
+struct PaintKeyCache<K> {
+    front: Option<(u64, K)>,
+    extra: Vec<(u64, K)>,
     evict_next: usize,
 }
 
-impl PaintStampCache {
+impl<K: Copy + PartialEq> PaintKeyCache<K> {
     const MAX_EXTRA: usize = 64;
 
     const fn new() -> Self {
-        Self { front: (0, 0), extra: Vec::new(), evict_next: 0 }
+        Self { front: None, extra: Vec::new(), evict_next: 0 }
     }
 
     #[inline]
-    fn matches(&self, window_id: u64, stamp: u64) -> bool {
-        if stamp == 0 || window_id == 0 {
+    fn matches(&self, window_id: u64, key: K) -> bool {
+        if window_id == 0 {
             return false;
         }
-        if self.front.0 == window_id {
-            return self.front.1 == stamp;
+        if let Some((id, k)) = self.front
+            && id == window_id
+        {
+            return k == key;
         }
-        self.extra.iter().any(|&(id, s)| id == window_id && s == stamp)
+        self.extra.iter().any(|&(id, k)| id == window_id && k == key)
     }
 
-    fn record(&mut self, window_id: u64, stamp: u64) {
-        if stamp == 0 || window_id == 0 {
+    fn record(&mut self, window_id: u64, key: K) {
+        if window_id == 0 {
             return;
         }
-        if self.front.0 == 0 || self.front.0 == window_id {
-            self.front = (window_id, stamp);
+        if self.front.is_none() || matches!(self.front, Some((id, _)) if id == window_id) {
+            self.front = Some((window_id, key));
             return;
         }
         if let Some(entry) = self.extra.iter_mut().find(|(id, _)| *id == window_id) {
-            entry.1 = stamp;
+            entry.1 = key;
             return;
         }
         if self.extra.len() >= Self::MAX_EXTRA {
             let slot = self.evict_next % Self::MAX_EXTRA;
             self.evict_next = self.evict_next.wrapping_add(1);
-            self.extra[slot] = (window_id, stamp);
+            self.extra[slot] = (window_id, key);
         } else {
-            self.extra.push((window_id, stamp));
+            self.extra.push((window_id, key));
         }
     }
 }
 
+#[cfg(test)]
+type PaintStampCache = PaintKeyCache<u64>;
+
 thread_local! {
-    static SCROLL_BARS_STAMPS: std::cell::RefCell<PaintStampCache> =
-        const { std::cell::RefCell::new(PaintStampCache::new()) };
+    static SCROLL_BARS_STAMPS: std::cell::RefCell<PaintKeyCache<u64>> =
+        const { std::cell::RefCell::new(PaintKeyCache::new()) };
 }
 
 fn sync_scroll_bars_if_changed(
@@ -240,6 +249,98 @@ fn sync_scroll_bars_if_changed(
     }
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, PartialEq)]
+struct WinChromeKey {
+    full_screen: bool,
+    maximized: bool,
+    scale_bits: u32,
+    titlebar_set: crate::titlebar::TitlebarSet,
+    caption: Option<crate::titlebar::Caption>,
+    rtl: bool,
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static WIN_CHROME_STAMPS: std::cell::RefCell<PaintKeyCache<WinChromeKey>> =
+        const { std::cell::RefCell::new(PaintKeyCache::new()) };
+}
+
+#[cfg(target_os = "windows")]
+fn win_chrome_key(rt: &crate::runtime::RuntimeCore, l: &crate::window::surface::Win) -> WinChromeKey {
+    WinChromeKey {
+        full_screen: l.is_full_screen(),
+        maximized: l.is_maximized(),
+        scale_bits: (l.window.scale_factor() as f32).to_bits(),
+        titlebar_set: rt.titlebar_set(),
+        caption: l.native.frame.as_ref().map(|f| f.caption(&l.window)),
+        rtl: crate::labels::rtl(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_chrome_if_changed(
+    rt: &mut crate::runtime::RuntimeCore,
+    l: &crate::window::surface::Win,
+    chrome: crate::tooling::Chrome,
+    titlebar: Option<crate::Titlebar>,
+) {
+    let window_id = rt.residency_window_id();
+    let key = win_chrome_key(rt, l);
+    if WIN_CHROME_STAMPS.with(|c| c.borrow().matches(window_id, key)) {
+        return;
+    }
+    sync_chrome_core(rt, l, chrome, titlebar);
+    let after = win_chrome_key(rt, l);
+    WIN_CHROME_STAMPS.with(|c| c.borrow_mut().record(window_id, after));
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[derive(Clone, Copy, PartialEq)]
+struct WaylandChromeKey {
+    wm: crate::WindowManagerState,
+    maximized: bool,
+    full_screen: bool,
+    resizable: bool,
+    scale_bits: u32,
+    layout_gen: u64,
+    own_frame: bool,
+    titlebar_set: crate::titlebar::TitlebarSet,
+    resize_edges: (crate::ResizeEdges, bool),
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+thread_local! {
+    static WAYLAND_CHROME_STAMPS: std::cell::RefCell<PaintKeyCache<WaylandChromeKey>> =
+        const { std::cell::RefCell::new(PaintKeyCache::new()) };
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn sync_wayland_chrome_if_changed(
+    rt: &mut crate::runtime::RuntimeCore,
+    l: &crate::window::surface::Win,
+    chrome: crate::tooling::Chrome,
+    titlebar: Option<crate::Titlebar>,
+) {
+    let window_id = rt.residency_window_id();
+    let key = WaylandChromeKey {
+        wm: chrome::linux_wm_state::read_wayland(&l.window),
+        maximized: l.is_maximized(),
+        full_screen: l.is_full_screen(),
+        resizable: l.window.is_resizable(),
+        scale_bits: (l.window.scale_factor() as f32).to_bits(),
+        layout_gen: crate::titlebar::linux::desktop_layout_generation(),
+        own_frame: l.native.own_frame,
+        titlebar_set: rt.titlebar_set(),
+        resize_edges: rt.resize_edges_config(),
+    };
+    if WAYLAND_CHROME_STAMPS.with(|c| c.borrow().matches(window_id, key)) {
+        return;
+    }
+    sync_chrome_core(rt, l, chrome, titlebar);
+    WAYLAND_CHROME_STAMPS.with(|c| c.borrow_mut().record(window_id, key));
+}
+
 #[cfg(test)]
 mod tests {
     use super::PaintStampCache;
@@ -247,7 +348,7 @@ mod tests {
     #[test]
     fn paint_stamp_cache_skips_matching_generation_and_resyncs_on_bump() {
         let mut cache = PaintStampCache::new();
-        assert!(!cache.matches(1, 0), "stamp 0 never skips");
+        assert!(!cache.matches(0, 1), "window_id 0 never skips");
         assert!(!cache.matches(1, 1), "cold window must sync on first frame");
 
         cache.record(1, 1);

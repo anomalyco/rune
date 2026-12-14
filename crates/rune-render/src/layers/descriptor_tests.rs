@@ -157,3 +157,50 @@ fn independent_renderer_registries_with_identical_encoder_keys_never_collide() {
     assert!(slot_a.is_confirmed_for(ctx0));
     assert!(!slot_b.is_confirmed_for(ctx0), "abandoned renderer B encoder must stay unconfirmed");
 }
+
+#[test]
+fn tracked_descriptor_registry_parks_common_guards_inline_and_recycles_overflow_capacity() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    let ctx0 = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let mut commit = DescriptorCommit::default();
+    let mut reg = TrackedDescriptorRegistry::<u64>::default();
+    let mut slot = DescriptorSlot::<QUAD_BYTES>::new();
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    // Steady state (1 outstanding + 1 batch guard): zero overflow heap allocation.
+    reg.register(1);
+    assert!(reg.try_park_outstanding(&1, &counter));
+    assert!(slot.needs_upload(&[1u8; QUAD_BYTES], ctx0, &mut commit));
+    assert!(reg.try_park(&1, commit.take_pending().expect("batch 1")).is_ok());
+    let mut g1 = reg.take(&1);
+    assert_eq!(g1.overflow_capacity(), 0, "two guards must fit inline with zero heap alloc");
+    g1.complete_all();
+    assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
+
+    // Overflow (>2 guards): recycles overflow Vec capacity on subsequent frames.
+    reg.register(2);
+    assert!(reg.try_park_outstanding(&2, &counter));
+    for v in 2u8..=4 {
+        assert!(slot.needs_upload(&[v; QUAD_BYTES], ctx0, &mut commit));
+        assert!(reg.try_park(&2, commit.take_pending().expect("batch")).is_ok());
+    }
+    let mut g2 = reg.take(&2);
+    let cap2 = g2.overflow_capacity();
+    assert!(cap2 > 0, "4 guards spill into overflow Vec");
+    g2.complete_all();
+    reg.recycle_overflow(g2.into_overflow());
+    assert_eq!(reg.spare_overflow_len(), 1);
+
+    reg.register(3);
+    assert!(reg.try_park_outstanding(&3, &counter));
+    for v in 5u8..=7 {
+        assert!(slot.needs_upload(&[v; QUAD_BYTES], ctx0, &mut commit));
+        assert!(reg.try_park(&3, commit.take_pending().expect("batch")).is_ok());
+    }
+    let mut g3 = reg.take(&3);
+    assert_eq!(reg.spare_overflow_len(), 0, "recycled overflow Vec must be popped and reused");
+    assert!(g3.overflow_capacity() >= cap2);
+    g3.complete_all();
+    assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 0);
+}
