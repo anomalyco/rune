@@ -368,6 +368,12 @@ fn detailed_grid_info_reports_tracks_items_and_clears_when_stale() {
     assert!(comp.detailed_grid_info(cr).is_none());
     assert!(base.detailed_grid_info(br).is_none());
 
+    // Default mode skips DetailedGridInfo when the grid has no out-of-flow children.
+    comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
+    assert!(comp.detailed_grid_info(cr).is_none());
+
+    // Inspector opt-in invalidates warm layouts automatically and retains DetailedGridInfo.
+    comp.set_retain_grid_info(true);
     comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
     base.compute_layout(br, room, |inputs, _, style| {
         LayoutOutput::from_outer_size(crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO).size)

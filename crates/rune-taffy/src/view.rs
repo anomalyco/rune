@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use taffy::compute::{
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout,
+    compute_block_layout, compute_cached_layout, compute_grid_layout, compute_hidden_layout,
+    compute_oof_layout,
 };
 use taffy::geometry::Size;
 use taffy::style::{
@@ -109,6 +109,7 @@ where
     pub(crate) store: &'s mut LayoutStore,
     pub(crate) measure_leaf: F,
     pub(crate) in_whole_rows_col: bool,
+    pub(crate) keep_grid_info: bool,
     pub(crate) container_ctx: Option<ContainerCtx>,
     pub(crate) computed_nodes: usize,
 }
@@ -120,6 +121,16 @@ where
     #[inline(always)]
     fn slot(&self, node_id: NodeId) -> &RetainedSlot {
         &self.store.slots[u64::from(node_id) as usize]
+    }
+
+    #[inline]
+    fn grid_has_oof_children(&self, node_id: NodeId) -> bool {
+        let s = self.slot(node_id);
+        let start = s.child_start as usize;
+        let end = start + s.child_len() as usize;
+        self.store.curr_children[start..end]
+            .iter()
+            .any(|&child| self.store.slots[child as usize].style.position().is_out_of_flow())
     }
 
     #[inline(always)]
@@ -184,7 +195,7 @@ where
                             Display::FlowRoot => compute_block_layout(view, node_id, inputs, None),
                             Display::Flex => {
                                 view.in_whole_rows_col = whole_col;
-                                let mut r = compute_flexbox_layout(view, node_id, inputs);
+                                let mut r = crate::flex::compute_flexbox_layout(view, node_id, inputs);
                                 if let Some(avail_w) = fit_row_avail
                                     && r.size.width > avail_w
                                 {
@@ -199,9 +210,13 @@ where
                                     };
                                     view.container_ctx =
                                         Some(ContainerCtx::new(node_id, &min_inputs));
-                                    let min_w = compute_flexbox_layout(view, node_id, min_inputs)
-                                        .size
-                                        .width;
+                                    let min_w = crate::flex::compute_flexbox_layout(
+                                        view,
+                                        node_id,
+                                        min_inputs,
+                                    )
+                                    .size
+                                    .width;
                                     let clamped_w = r.size.width.min(avail_w.max(min_w));
                                     if clamped_w < r.size.width {
                                         if inputs.run_mode == RunMode::ComputeSize
@@ -227,7 +242,7 @@ where
                                             };
                                             view.container_ctx =
                                                 Some(ContainerCtx::new(node_id, &clamped_inputs));
-                                            r = compute_flexbox_layout(
+                                            r = crate::flex::compute_flexbox_layout(
                                                 view,
                                                 node_id,
                                                 clamped_inputs,
@@ -238,7 +253,38 @@ where
                                 view.in_whole_rows_col = false;
                                 r
                             }
-                            Display::Grid => compute_grid_layout(view, node_id, inputs),
+                            Display::Grid => {
+                                let has_oof = view.grid_has_oof_children(node_id);
+                                let want_detail = view.store.retain_grid_info || has_oof;
+                                if !want_detail
+                                    && let Some(out) =
+                                        crate::grid::try_compute_grid_layout(view, node_id, inputs)
+                                {
+                                    if out.oof_candidates.is_empty() {
+                                        out
+                                    } else {
+                                        let prev_keep =
+                                            core::mem::replace(&mut view.keep_grid_info, true);
+                                        let out = compute_grid_layout(view, node_id, inputs);
+                                        view.keep_grid_info = prev_keep;
+                                        out
+                                    }
+                                } else {
+                                    let prev_keep =
+                                        core::mem::replace(&mut view.keep_grid_info, want_detail);
+                                    let out = compute_grid_layout(view, node_id, inputs);
+                                    view.keep_grid_info = prev_keep;
+                                    if !want_detail && !out.oof_candidates.is_empty() {
+                                        let prev_keep =
+                                            core::mem::replace(&mut view.keep_grid_info, true);
+                                        let out = compute_grid_layout(view, node_id, inputs);
+                                        view.keep_grid_info = prev_keep;
+                                        out
+                                    } else {
+                                        out
+                                    }
+                                }
+                            }
                             Display::None => unreachable!(),
                         };
                         view.container_ctx = None;
@@ -510,8 +556,13 @@ where
 
     #[inline(always)]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
-        self.store
-            .grid_infos
-            .insert(u64::from(node_id), DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)));
+        if self.keep_grid_info || self.store.retain_grid_info {
+            self.store.grid_infos.insert(
+                u64::from(node_id),
+                DetailedLayoutInfo::Grid(Box::new(detailed_grid_info)),
+            );
+        } else if !self.store.grid_infos.is_empty() {
+            self.store.grid_infos.remove(&u64::from(node_id));
+        }
     }
 }

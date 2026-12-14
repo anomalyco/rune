@@ -2,25 +2,24 @@
 //!
 //! Instead of maintaining a general-purpose `TaffyTree` (`SlotMap`s / `SparseSet`, parent links,
 //! per-node child `Vec`s, dual 92-byte `Layout`s, and `Option<NodeContext>`), `LayoutStore` holds:
-//! - Dense 160-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`), with sparse
-//!   side tables for leaf `measures`, rare `grid_infos`, border/percent `resolved_insets`, and
-//!   a recycled `CacheOverflowPool` slab for multi-measure / cold-final cache overflows.
+//! - Dense 152-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`) with inline
+//!   leaf `measure_hash`, sparse side tables for rare `grid_infos` and border/percent
+//!   `resolved_insets`, a recycled `CacheOverflowPool` slab for multi-measure / cold-final cache
+//!   overflows, and reusable `SolverScratch` arenas for zero-allocation Flexbox/Grid solves.
 //! - Double-buffered flat `Vec<u32>` child arenas (`prev_children` / `curr_children`) plus a
 //!   reusable DFS `child_scratch` stack so `flatten` allocates zero child `Vec`s.
 //! - Single-pass post-order dirty propagation during `flatten`, with an `O(1)` warm unmount check
-//!   when the mounted key count is unchanged.
+//!   and `O(unmounted)` hash removal via `prev_live_slots`.
 
 #![forbid(unsafe_code)]
 
-mod slot;
 mod commit;
+mod slot;
+mod tables;
 mod trim;
 
-pub use slot::{BoxLayout, SlotChildIter, SlotId};
 pub(crate) use slot::RetainedSlot;
-
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+pub use slot::{BoxLayout, SlotChildIter, SlotId};
 
 use taffy::DetailedGridInfo;
 use taffy::compute::compute_root_layout;
@@ -29,9 +28,11 @@ use taffy::style::{AvailableSpace, Display};
 use taffy::tree::{ClearState, DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput};
 
 use crate::cache::{CacheOverflowPool, NO_OVERFLOW};
+use crate::scratch::SolverScratch;
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 use slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, MUTATED_BIT};
+use tables::{KeyMap, preserve_inline_inset};
 
 /// Self-contained detached layout snapshot for one node in a parked subtree (`CompactCache`
 /// without overflow slab handles, plus resolved unrounded `box_rect` and `inset`).
@@ -66,53 +67,6 @@ enum CommitPhase {
     Flattening,
 }
 
-#[derive(Default)]
-pub(crate) struct FxU64(u64);
-
-impl Hasher for FxU64 {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-pub(crate) type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<FxU64>>;
-
-#[inline]
-fn preserve_inline_inset(
-    slot: &mut RetainedSlot,
-    slot_id: u32,
-    new_style: &CompactStyle,
-    resolved_insets: &mut KeyMap<[f32; 4]>,
-) {
-    if slot.inset_mode() == INSET_INLINE_PAD
-        && let Some(old_pad) = slot.style.inline_length_padding()
-        && new_style.inline_length_padding().map(|p| p.map(f32::to_bits)) != Some(old_pad.map(f32::to_bits))
-    {
-        resolved_insets.insert(slot_id as u64, old_pad);
-        slot.set_inset_mode(INSET_SIDE);
-    }
-}
-
 /// Retained layout store integrated directly with Rune's commit pass.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStore {
@@ -129,6 +83,10 @@ pub struct LayoutStore {
     pub(crate) curr_children: Vec<u32>,
     child_scratch: Vec<u32>,
     mutated_slots: Vec<u32>,
+    /// Dense lists of mounted slot indices from the current and previous commits so
+    /// `finish_flatten` unmounts only slots whose `node_idx[s] == UNMOUNTED`.
+    curr_live_slots: Vec<u32>,
+    prev_live_slots: Vec<u32>,
     /// Per-`slot_idx` bitset of slots whose layout box or style was written since the last
     /// committed `clear_box_written()`. Survives discarded/retried passes so aborted Taffy
     /// writes are never lost.
@@ -137,9 +95,12 @@ pub struct LayoutStore {
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) cache_overflows: CacheOverflowPool,
     pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
-    measures: KeyMap<u64>,
+    /// Whether to retain `DetailedGridInfo` for grids without out-of-flow children (inspector opt-in).
+    pub(crate) retain_grid_info: bool,
     resolved_insets: KeyMap<[f32; 4]>,
+    pub(crate) scratch: SolverScratch,
     phase: CommitPhase,
+    commit_gen: u32,
     prev_live: usize,
     visited_existing: usize,
     last_computed: usize,
@@ -165,13 +126,17 @@ impl LayoutStore {
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             mutated_slots: Vec::new(),
+            curr_live_slots: Vec::with_capacity(capacity),
+            prev_live_slots: Vec::with_capacity(capacity),
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
             cache_overflows: CacheOverflowPool::new(),
             grid_infos: KeyMap::default(),
-            measures: KeyMap::default(),
+            retain_grid_info: false,
             resolved_insets: KeyMap::default(),
+            scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
+            commit_gen: 0,
             prev_live: 0,
             visited_existing: 0,
             last_computed: 0,
@@ -340,8 +305,25 @@ impl LayoutStore {
         BoxLayout { x, y, w, h, inset }
     }
 
+    /// Enables or disables retaining `DetailedGridInfo` on `Display::Grid` containers that have
+    /// no out-of-flow children (disabled by default to avoid per-grid heap allocations).
+    #[inline]
+    pub fn set_retain_grid_info(&mut self, retain: bool) {
+        if retain && !self.retain_grid_info {
+            self.mark_all_dirty();
+        }
+        self.retain_grid_info = retain;
+    }
+
+    /// Whether `DetailedGridInfo` is retained for grids without out-of-flow children.
+    #[inline]
+    pub fn retain_grid_info(&self) -> bool {
+        self.retain_grid_info
+    }
+
     /// Resolved grid track positions, counts, line names, and item placements from the most
-    /// recent `PerformLayout` of a `Display::Grid` container with children, or `None` otherwise.
+    /// recent `PerformLayout` of a `Display::Grid` container with out-of-flow children (or when
+    /// [`Self::set_retain_grid_info`] is enabled), or `None` otherwise.
     #[inline]
     pub fn detailed_grid_info(&self, id: SlotId) -> Option<&DetailedGridInfo> {
         match self.grid_infos.get(&(id.0 as u64))? {
@@ -386,7 +368,7 @@ impl LayoutStore {
     pub fn measure_hash(&self, key: u64) -> Option<Option<u64>> {
         let &s = self.by_key.get(&key)?;
         let slot = &self.slots[s as usize];
-        Some(slot.has_context().then(|| self.measures.get(&(s as u64)).copied().unwrap_or(0)))
+        Some(slot.has_context().then_some(slot.measure_hash))
     }
 
     /// Updates `id`'s style (for intra-commit two-pass refits like `aspect_fit` and `anchored_fit`)
@@ -523,11 +505,13 @@ impl LayoutStore {
             store: self,
             measure_leaf,
             in_whole_rows_col: false,
+            keep_grid_info: false,
             container_ctx: None,
             computed_nodes: 0,
         };
         compute_root_layout(&mut view, root.to_taffy(), available_space);
         let computed = view.computed_nodes;
+        self.scratch.sync_gauge();
         self.last_computed = computed;
         self.total_computed = self.total_computed.saturating_add(computed);
     }
@@ -550,11 +534,13 @@ impl LayoutStore {
             store: self,
             measure_leaf,
             in_whole_rows_col: false,
+            keep_grid_info: false,
             container_ctx: None,
             computed_nodes: 0,
         };
         compute_root_layout(&mut view, subroot.to_taffy(), available_space);
         let computed = view.computed_nodes;
+        self.scratch.sync_gauge();
         let slot = &mut self.slots[subroot.0 as usize];
         slot.box_rect[0] = orig_x;
         slot.box_rect[1] = orig_y;
@@ -579,10 +565,12 @@ mod store_tests {
         assert_eq!(zero.prev_children.capacity(), 0);
         assert_eq!(zero.curr_children.capacity(), 0);
         assert_eq!(zero.child_scratch.capacity(), 0);
+        assert_eq!(zero.curr_live_slots.capacity(), 0);
+        assert_eq!(zero.prev_live_slots.capacity(), 0);
         assert_eq!(zero.grid_infos.capacity(), 0);
-        assert_eq!(zero.measures.capacity(), 0);
         assert_eq!(zero.resolved_insets.capacity(), 0);
         assert_eq!(zero.cache_overflows.capacity(), 0);
+        assert_eq!(zero.scratch.heap_bytes(), 0);
 
         let nonzero = LayoutStore::with_capacity(8);
         assert!(nonzero.child_scratch.capacity() >= 64);
