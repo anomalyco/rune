@@ -7,14 +7,22 @@
 include!("uber/windfoil_hash.rs");
 
 #[cfg(feature = "wgpu-metal-fallback")]
-const LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil.metallib");
+const LIBRARY: &[u8] = super::uber_wgsl::UBER_WINDFOIL_METALLIB_BYTES;
 #[cfg(feature = "metal-backend")]
-const NATIVE_LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil_native.metallib");
+const NATIVE_LIBRARY: &[u8] = super::uber_wgsl::UBER_WINDFOIL_NATIVE_METALLIB_BYTES;
 
 /// Whether the libraries were built from the WGSL this build joined (render/uber_wgsl.rs).
 const WGSL_MATCHES: bool = super::uber_wgsl::same(super::uber_wgsl::WINDFOIL_BLAKE3, WINDFOIL_WGSL_BLAKE3);
 /// Whether they were built for Windfoil's layout as this build has it.
 const ABI_MATCHES: bool = super::variant::windfoil_abi_hash() == WINDFOIL_ABI_FNV64;
+#[cfg(all(
+    any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
+    rune_require_precompiled_shaders
+))]
+const _: () = assert!(
+    ABI_MATCHES,
+    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber_windfoil.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+);
 
 /// The Windfoil shader from the library for `device`'s backend and its pipeline, when the
 /// library matches Windfoil's WGSL and layout and the device takes it.

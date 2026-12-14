@@ -572,7 +572,9 @@ impl ThumbnailDecoder {
             let (width, height, rgba) = if w.max(h) > max_size {
                 let (tw, th) = rune_image::scaled_dimensions(w, h, max_size);
                 // Display P3 shares the sRGB transfer curve, so linear-light downsampling is exact.
-                rune_image::downsample_rgba(w, h, bytes, tw, th).map_err(|e| e.to_string())?
+                let out = rune_image::downsample_rgba(w, h, &bytes, tw, th)
+                    .map_err(|e| e.to_string())?;
+                (tw, th, out)
             } else {
                 (w, h, bytes)
             };

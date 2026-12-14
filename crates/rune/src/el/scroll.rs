@@ -179,7 +179,7 @@ impl El {
         /// header stuck there. Everything [`El::scroll_edge_fade`] says of sticky elements, explicit
         /// masks and [`El::scroll_margin`] applies.
         [el(e)] scroll_fade(fade: ScrollFade) => {
-            let edges = &mut e.cold_mut().scroll_edges;
+            rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); let edges = &mut e.cold_mut().scroll_edges;
             edges.fade = fade.width;
             edges.fade_style = fade.style;
         };

@@ -411,6 +411,9 @@ impl<S: 'static> App<S> {
     #[inline]
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         let effects = effects.into();
+        if !effects.is_empty() {
+            rune_render::effect_warm::register_for_effects(effects);
+        }
         self.prewarm_effects = effects;
         self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]

@@ -417,13 +417,8 @@ impl RuntimeCore {
             block_cert!();
         }
 
-        let (rows, cur, pad, vp, max_list_offset) = (
-            v.row_count(),
-            v.mounted_row_range(),
-            v.pad_start_f64(),
-            f64::from(v.viewport),
-            v.camera_max_offset(),
-        );
+        let (rows, cur, pad, vp, max_list_offset) =
+            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.camera_max_offset());
         let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
         // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
         // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.

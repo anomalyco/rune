@@ -23,6 +23,7 @@ pub(super) struct LayerScope {
     pub(super) hit_origin: [f32; 4],
     pub(super) primitive_start: usize,
     pub(super) surface_start: usize,
+    pub(super) own_round: Option<([f32; 4], [f32; 4])>,
     pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
 }
 
@@ -155,7 +156,7 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
     #[inline]
-    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+    pub(in crate::runtime::paint) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
         if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }
@@ -326,6 +327,7 @@ impl RuntimeCore {
             });
             (mask_r, radii)
         });
+        let own_round_raw = own_round;
         let mut hit_clip = intersect(pinh_clips.0, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
         let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
@@ -724,6 +726,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start,
             surface_start,
+            own_round: own_round.or_else(|| own_round_raw.map(|(mr, _)| (mr, [0.0; 4]))),
             layer_round,
         }
     }

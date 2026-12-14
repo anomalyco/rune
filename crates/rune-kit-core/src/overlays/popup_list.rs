@@ -329,25 +329,23 @@ impl PopupListCore {
             listbox = listbox.label(label);
         }
         let viewport = bind.bind_viewport(listbox.build());
-        bind.bind_content(
-            col()
-                .key("list")
-                .preserve_focus_on_press(true)
-                .w_full()
-                .shrink()
-                .min_h(0.0)
-                .child(crate::scroll_bar(k, &scroll_area_key(&self.key), "viewport", viewport).w_full().shrink().min_h(0.0))
-                .child(
-                    el().key("empty")
-                        .h(if empty { row_h } else { 0.0 })
-                        .px(8.0)
-                        .center_y()
-                        .clip_soft(0.0)
-                        .pixel_snap(empty)
-                        .opacity(if empty { 1.0 } else { 0.0 })
-                        .child(text(self.empty).font(k.ty.ui_compact).color(k.c.text_weak)),
-                ),
-        )
+        col()
+            .key("list")
+            .hit().preserve_focus_on_press(true)
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .child(crate::scroll_bar(k, &scroll_area_key(&self.key), "viewport", viewport).w_full().shrink().min_h(0.0))
+            .child(
+                el().key("empty")
+                    .h(if empty { row_h } else { 0.0 })
+                    .px(8.0)
+                    .center_y()
+                    .clip_soft(0.0)
+                    .pixel_snap(empty)
+                    .opacity(if empty { 1.0 } else { 0.0 })
+                    .child(text(self.empty).font(k.ty.ui_compact).color(k.c.text_weak)),
+            )
     }
 
     fn build(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn PopupBind, outside_observer: Option<El>) {

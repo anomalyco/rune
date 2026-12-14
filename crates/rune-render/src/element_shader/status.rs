@@ -80,6 +80,9 @@ impl crate::Renderer {
         watched: &[u64],
         report: &mut dyn FnMut(u64, ShaderStatus),
     ) {
+        if !watched.is_empty() || self.layers.element_shaders.is_some() {
+            super::hooks::register_element_shader_render();
+        }
         self.drain_element_shaders();
         if let Some(cache) = &self.layers.element_shaders {
             for (hash, status) in cache.settled_statuses() {
@@ -101,6 +104,9 @@ impl crate::Renderer {
         watched: &[u64],
         report: &mut dyn FnMut(u64, ShaderStatus),
     ) {
+        if !watched.is_empty() || self.layers.element_shaders.is_some() {
+            super::hooks::register_element_shader_render();
+        }
         let layer_fmt = self.layer_format();
         #[cfg(not(target_arch = "wasm32"))]
         self.element_shader_worker.set_watched_hashes(watched);

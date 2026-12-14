@@ -90,10 +90,11 @@ pub(crate) struct EditHooks {
         &mut Tx,
         Option<&mut frame::EndOfFrameRequests>,
     ),
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(in crate::runtime) can_perform_edit_action:
         fn(&RuntimeCore, &mut dyn AppDriver, field_menu::EditAction) -> bool,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     pub(in crate::runtime) perform_edit_action:
         fn(&mut RuntimeCore, &mut dyn AppDriver, field_menu::EditAction) -> bool,
     pub(in crate::runtime) run_ime:
@@ -256,10 +257,21 @@ pub(crate) fn register_edit() {
     register_edit_cold();
 }
 
+fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    rune_edit::TextEdit::from_html(html)
+        .pills()
+        .map(|(r, id)| (r, id.to_owned()))
+        .collect()
+}
+
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
     register_selection();
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
+    crate::drag_out::register_drag_out();
+    rune_transfer::clipboard::register_html_pill_extractor(extract_html_pills_impl);
     EDIT_HOOK.register(EditHooks {
         with_focused_state_dyn: RuntimeCore::with_focused_state_dyn_impl,
         copy_or_cut_focused: RuntimeCore::copy_or_cut_focused_impl,
@@ -273,9 +285,9 @@ fn register_edit_cold() {
         field_menu_pick: RuntimeCore::field_menu_pick_impl,
         latch_field_menu_resolution: RuntimeCore::latch_field_menu_resolution_impl,
         finish_deferred_field_menu: RuntimeCore::finish_deferred_field_menu_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         can_perform_edit_action: RuntimeCore::can_perform_edit_action_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         perform_edit_action: RuntimeCore::perform_edit_action_impl,
         run_ime: RuntimeCore::run_ime_impl,
         finish_ime: RuntimeCore::finish_ime_impl,

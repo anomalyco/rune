@@ -22,6 +22,9 @@ use crate::{Direction, Flow, TextInput};
 mod blank_tests;
 #[cfg(test)]
 mod certified_tests;
+mod fallback_retain;
+#[cfg(test)]
+mod fallback_retain_tests;
 mod flow;
 mod keying;
 mod layout;
@@ -36,6 +39,8 @@ mod nowrap_tests;
 mod piece_tests;
 #[cfg(test)]
 mod rebreak_waiting_tests;
+#[cfg(test)]
+mod reflow_keys_tests;
 #[cfg(test)]
 mod settled_ime_tests;
 mod splice;

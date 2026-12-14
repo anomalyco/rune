@@ -756,6 +756,7 @@ fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certifi
         let list = col()
             .key("rows")
             .w_full()
+            .growth(crate::el::GrowthSpec::default())
             .virtual_rows(
                 80,
                 480.0,
@@ -806,6 +807,7 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
         let list_a = col()
             .key("rows-a")
             .w_full()
+            .growth(crate::el::GrowthSpec::default())
             .virtual_rows(
                 80,
                 480.0,
@@ -817,6 +819,7 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
         let list_b = col()
             .key("rows-b")
             .w_full()
+            .growth(crate::el::GrowthSpec::default())
             .virtual_rows(
                 120,
                 32.0,

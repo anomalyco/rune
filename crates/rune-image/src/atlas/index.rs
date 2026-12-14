@@ -71,8 +71,7 @@ impl ImageAtlas {
         let frame = self.frame;
         let (was_touched, page_idx) = {
             let slot = self.slots.get_mut(&key)?;
-            let was = slot.touched;
-            slot.touched = true;
+            let was = slot.exposure.touch(true);
             slot.last_frame = frame;
             (was, slot.page)
         };
@@ -130,7 +129,7 @@ impl ImageAtlas {
 
     pub(super) fn insert_indexed_slot(&mut self, key: SlotKey, slot: Slot) {
         let new_page = slot.page;
-        let touched = slot.touched;
+        let touched = slot.exposure.is_touched();
         if let Some(old) = self.slots.remove(&mut self.pages, &key) {
             self.unindex_slot_kind(key, old.page);
         }
@@ -241,10 +240,10 @@ impl ImageAtlas {
                 self.unmanaged_slots.insert(key);
                 self.unmanaged_pages.insert(slot.page);
             }
-            if slot.shown {
+            if slot.exposure.is_shown() {
                 self.shown_slots.push(key);
             }
-            if slot.touched {
+            if slot.exposure.is_touched() {
                 self.touched_slots.push(key);
             }
         }

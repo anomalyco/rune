@@ -28,6 +28,7 @@ pub mod platform_face {
 pub(crate) mod script_fonts;
 #[doc(hidden)]
 pub mod system_fonts;
+pub(crate) use system_fonts::needs_no_font;
 pub(crate) mod system_weight;
 pub(crate) mod trak;
 pub(crate) mod web_fallback;

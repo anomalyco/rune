@@ -543,3 +543,42 @@ fn bucket_256_and_large_children_reuse_buffers_and_drain_on_trim_and_rest() {
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
 }
+
+#[test]
+fn children_pool_40mib_active_cap_trims_and_drains_with_exact_gauge() {
+    pool::clear_pool();
+    assert_eq!(MAX_CHILDREN_POOL_BYTES, 40 << 20);
+
+    // Build enough 4-slot child Vecs to exceed the legacy 8 MiB ceiling while staying under 40 MiB.
+    let one_vec_bytes = 4 * std::mem::size_of::<El>();
+    let target_vecs = ((12 << 20) / one_vec_bytes).max(1_000);
+    let mut burst: Vec<Vec<El>> = (0..target_vecs)
+        .map(|_| Vec::with_capacity(4))
+        .collect();
+    for v in burst.drain(..) {
+        pool::recycle_children(v);
+    }
+    assert_eq!(
+        pool::children_pool_len(),
+        target_vecs,
+        "40 MiB active pool must retain > 8 MiB of child Vecs without dropping"
+    );
+    assert!(pool::pool_bytes() > (8 << 20));
+    assert!(pool::pool_bytes() <= MAX_CHILDREN_POOL_BYTES);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // Active trim still clamps each bucket to TRIM_KEEP_CHILDREN_PER_BUCKET (64).
+    pool::trim_pool();
+    assert!(pool::children_pool_len() <= 64);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // Idle rest drains cleanly to 0 B.
+    pool::clear_pool();
+    assert_eq!(pool::children_pool_len(), 0);
+    assert_eq!(pool::pool_bytes(), 0);
+    assert_eq!(pool::pool_gauge_bytes(), 0);
+}

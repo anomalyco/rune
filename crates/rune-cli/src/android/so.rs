@@ -5,12 +5,65 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::CliError;
-use crate::args::error_fmt;
+use crate::args::{error_fmt, usage_fmt};
+
+/// Native `.so` stripping mode applied to the staged APK copy.
+///
+/// The compiled `.so` in `target/` is never modified in-place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StripMode {
+    /// Package the `.so` unstripped (equivalent to `--keep-debug-symbols`).
+    None,
+    /// Strip DWARF debug sections with `llvm-strip --strip-debug` (default).
+    #[default]
+    Debuginfo,
+    /// Strip debug sections and non-dynamic `.symtab`/`.strtab` symbols with
+    /// `llvm-strip --strip-all`, preserving all `SHF_ALLOC` sections (`.dynsym`,
+    /// `.eh_frame`, `.ARM.exidx`, `.note.gnu.build-id`).
+    Symbols,
+}
+
+impl StripMode {
+    pub fn parse(value: &str) -> Result<Self, CliError> {
+        match value.trim() {
+            "none" => Ok(Self::None),
+            "debuginfo" => Ok(Self::Debuginfo),
+            "symbols" => Ok(Self::Symbols),
+            other => Err(usage_fmt(format_args!(
+                "invalid --strip '{other}'; expected one of: none, debuginfo, symbols"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Debuginfo => "debuginfo",
+            Self::Symbols => "symbols",
+        }
+    }
+
+    /// Returns the `llvm-strip` flag for this mode, or `None` when stripping is disabled.
+    pub const fn llvm_strip_flag(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Debuginfo => Some("--strip-debug"),
+            Self::Symbols => Some("--strip-all"),
+        }
+    }
+}
+
+impl fmt::Display for StripMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Result of verifying an Android `.so` against NDK `DT_NEEDED` libraries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,31 +336,66 @@ debug = false",
 
 /// Prepares `so_path` for APK packaging using the real NDK `llvm-strip` binary on disk.
 ///
-/// Never modifies `so_path` in-place: when `keep_debug_symbols` is `false` and `llvm_strip` is
-/// available, runs `llvm-strip --strip-debug -o <staged_path> <so_path>`, leaving `target/`
-/// untouched for `lldb`, `ndk-stack`, and `llvm-symbolizer`. Falls back with a warning to
-/// packaging `so_path` unstripped if `llvm-strip` is unavailable or fails.
+/// Thin wrapper around [`stage_packaged_so_mode`] mapping `keep_debug_symbols = true` to
+/// [`StripMode::None`] and `false` to [`StripMode::Debuginfo`].
 pub fn stage_packaged_so(
     so_path: &Path,
     staged_path: &Path,
     keep_debug_symbols: bool,
     llvm_strip: Option<&Path>,
 ) -> Result<StagedSo, CliError> {
+    let strip = if keep_debug_symbols {
+        StripMode::None
+    } else {
+        StripMode::Debuginfo
+    };
+    stage_packaged_so_mode(so_path, staged_path, strip, llvm_strip)
+}
+
+/// Prepares `so_path` for APK packaging with an explicit [`StripMode`] using the real NDK
+/// `llvm-strip` binary on disk.
+///
+/// Never modifies `so_path` in-place: when `strip` is [`StripMode::Debuginfo`] or
+/// [`StripMode::Symbols`] and `llvm_strip` is available, runs `llvm-strip <flag> -o <staged_path>
+/// <so_path>`, leaving `target/` untouched for `lldb`, `ndk-stack`, and `llvm-symbolizer`.
+/// Falls back with a warning to packaging `so_path` unstripped if `llvm-strip` is unavailable or fails.
+pub fn stage_packaged_so_mode(
+    so_path: &Path,
+    staged_path: &Path,
+    strip: StripMode,
+    llvm_strip: Option<&Path>,
+) -> Result<StagedSo, CliError> {
     let mut tool_runner = run_tool;
-    stage_packaged_so_with(
-        so_path,
-        staged_path,
-        keep_debug_symbols,
-        llvm_strip,
-        &mut tool_runner,
-    )
+    stage_packaged_so_mode_with(so_path, staged_path, strip, llvm_strip, &mut tool_runner)
 }
 
 /// Prepares `so_path` for APK packaging using a pluggable command runner (unit-testable).
+///
+/// Thin wrapper around [`stage_packaged_so_mode_with`] mapping `keep_debug_symbols = true` to
+/// [`StripMode::None`] and `false` to [`StripMode::Debuginfo`].
 pub fn stage_packaged_so_with<R>(
     so_path: &Path,
     staged_path: &Path,
     keep_debug_symbols: bool,
+    llvm_strip: Option<&Path>,
+    runner: &mut R,
+) -> Result<StagedSo, CliError>
+where
+    R: FnMut(&Path, &[OsString]) -> Result<String, CliError>,
+{
+    let strip = if keep_debug_symbols {
+        StripMode::None
+    } else {
+        StripMode::Debuginfo
+    };
+    stage_packaged_so_mode_with(so_path, staged_path, strip, llvm_strip, runner)
+}
+
+/// Prepares `so_path` for APK packaging with an explicit [`StripMode`] and pluggable command runner.
+pub fn stage_packaged_so_mode_with<R>(
+    so_path: &Path,
+    staged_path: &Path,
+    strip: StripMode,
     llvm_strip: Option<&Path>,
     runner: &mut R,
 ) -> Result<StagedSo, CliError>
@@ -328,7 +416,7 @@ where
     }
     let unstripped_bytes = meta.len();
 
-    if keep_debug_symbols {
+    let Some(strip_flag) = strip.llvm_strip_flag() else {
         return Ok(StagedSo {
             packaged_path: so_path.to_path_buf(),
             unstripped_bytes,
@@ -337,7 +425,7 @@ where
             warning: None,
             oversized_note: None,
         });
-    }
+    };
 
     if paths_alias_same_file(so_path, staged_path) {
         return Err(error_fmt(format_args!(
@@ -379,7 +467,7 @@ where
     fs::remove_file(staged_path).ok();
 
     let args = [
-        OsString::from("--strip-debug"),
+        OsString::from(strip_flag),
         OsString::from("-o"),
         staged_path.as_os_str().to_os_string(),
         so_path.as_os_str().to_os_string(),
@@ -402,7 +490,7 @@ where
                     packaged_bytes: unstripped_bytes,
                     stripped: false,
                     warning: Some(format!(
-                        "warning: `llvm-strip --strip-debug` did not produce {}; packaging unstripped {}",
+                        "warning: `llvm-strip {strip_flag}` did not produce {}; packaging unstripped {}",
                         staged_path.display(),
                         so_path.display()
                     )),
@@ -423,7 +511,7 @@ where
                 packaged_bytes: unstripped_bytes,
                 stripped: false,
                 warning: Some(format!(
-                    "warning: `llvm-strip --strip-debug` failed for {} ({err}); packaging unstripped {}",
+                    "warning: `llvm-strip {strip_flag}` failed for {} ({err}); packaging unstripped {}",
                     so_path.display(),
                     so_path.display()
                 )),
@@ -492,7 +580,75 @@ fn paths_alias_same_file(so_path: &Path, staged_path: &Path) -> bool {
     resolve_path_for_alias_check(staged_path).is_some_and(|canon_staged| canon_staged == canon_so)
 }
 
-fn resolve_ndk_lib<R>(
+struct WindowsClangWrapper {
+    target: String,
+    sysroot_triple: String,
+    api_level: Option<String>,
+}
+
+fn resolve_windows_clang_wrapper(clang: &Path) -> Option<WindowsClangWrapper> {
+    let file_name = clang.file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+        return None;
+    }
+    let stem = &file_name[..file_name.len() - 4];
+    let lower_stem = &lower[..lower.len() - 4];
+    if !lower_stem.ends_with("-clang") {
+        return None;
+    }
+    let target = &stem[..stem.len() - "-clang".len()];
+    let raw_triple = target.trim_end_matches(|c: char| c.is_ascii_digit());
+    if raw_triple.is_empty() {
+        return None;
+    }
+    let api_digits = &target[raw_triple.len()..];
+    let sysroot_triple = if raw_triple.eq_ignore_ascii_case("armv7a-linux-androideabi") {
+        "arm-linux-androideabi".to_string()
+    } else {
+        raw_triple.to_string()
+    };
+    Some(WindowsClangWrapper {
+        target: target.to_string(),
+        sysroot_triple,
+        api_level: (!api_digits.is_empty()).then(|| api_digits.to_string()),
+    })
+}
+
+fn resolve_ndk_sysroot_lib(
+    clang: &Path,
+    wrapper: &WindowsClangWrapper,
+    lib_name: &str,
+) -> Option<PathBuf> {
+    if lib_name.is_empty() || lib_name == "." || lib_name == ".." || lib_name.contains(['/', '\\']) {
+        return None;
+    }
+    let prebuilt_dir = clang.parent()?.parent()?;
+    let triple_dir = prebuilt_dir
+        .join("sysroot")
+        .join("usr")
+        .join("lib")
+        .join(&wrapper.sysroot_triple);
+    if let Some(api) = &wrapper.api_level {
+        let api_lib = triple_dir.join(api).join(lib_name);
+        if api_lib.is_file() {
+            return Some(api_lib);
+        }
+    }
+    let base_lib = triple_dir.join(lib_name);
+    base_lib.is_file().then_some(base_lib)
+}
+
+fn parse_print_file_name(out: &str, lib_name: &str) -> Option<PathBuf> {
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed == lib_name {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_file().then_some(path)
+}
+
+pub(crate) fn resolve_ndk_lib<R>(
     clang: &Path,
     lib_name: &str,
     runner: &mut R,
@@ -500,14 +656,28 @@ fn resolve_ndk_lib<R>(
 where
     R: FnMut(&Path, &[OsString]) -> Result<String, CliError>,
 {
-    let arg = OsString::from(format!("-print-file-name={lib_name}"));
-    let out = runner(clang, &[arg])?;
-    let trimmed = out.trim();
-    if trimmed.is_empty() || trimmed == lib_name {
-        return Ok(None);
+    let print_arg = OsString::from(format!("-print-file-name={lib_name}"));
+    if let Some(wrapper) = resolve_windows_clang_wrapper(clang) {
+        let target_args = [
+            OsString::from("-target"),
+            OsString::from(&wrapper.target),
+            print_arg,
+        ];
+        let native_clang = clang.with_file_name("clang.exe");
+        if native_clang.is_file()
+            && let Ok(out) = runner(&native_clang, &target_args)
+            && let Some(found) = parse_print_file_name(&out, lib_name)
+        {
+            return Ok(Some(found));
+        }
+        if let Some(found) = resolve_ndk_sysroot_lib(clang, &wrapper, lib_name) {
+            return Ok(Some(found));
+        }
+        let out = runner(clang, &target_args)?;
+        return Ok(parse_print_file_name(&out, lib_name));
     }
-    let path = PathBuf::from(trimmed);
-    Ok(path.is_file().then_some(path))
+    let out = runner(clang, &[print_arg])?;
+    Ok(parse_print_file_name(&out, lib_name))
 }
 
 fn run_tool(program: &Path, args: &[OsString]) -> Result<String, CliError> {

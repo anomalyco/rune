@@ -69,7 +69,7 @@ pub(crate) use hub::Hub;
 use hub::{Dispatch, HubCore, Presence, dispatch_typed, enqueue_core, validate};
 #[cfg(test)]
 pub(crate) use hub::fire;
-pub(crate) use guard::MenuGuard;
+pub(crate) use guard::{MenuGuard, register_native_menu};
 #[cfg(target_os = "macos")]
 pub(crate) use guard::{
     bar_ready, bar_waits, ensure_default_menu, list_window, promote_default_menu,
@@ -122,7 +122,7 @@ struct ItemMeta {
 
 impl ItemMeta {
     fn new(title: String) -> Self {
-        Self {
+        register_native_menu(); Self {
             id: title.clone(),
             title,
             location: Location::App,
@@ -475,6 +475,7 @@ impl<S: 'static> App<S> {
     /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
+        register_native_menu();
         self.shared.menus.push(item);
         self
     }
@@ -491,6 +492,7 @@ impl<S: 'static> AppHandle<S> {
     /// (except inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
+        register_native_menu();
         let items = items.into_iter();
         let mut actions = Vec::with_capacity(items.size_hint().0);
         let descriptions: Vec<_> = items.map(|i| i.split(&mut actions)).collect();
@@ -501,6 +503,7 @@ impl<S: 'static> AppHandle<S> {
 
     #[inline]
     pub fn take_menu_errors(&self) -> Vec<MenuError> {
+        register_native_menu();
         self.shared.menus.core.take_errors()
     }
 }
@@ -508,6 +511,7 @@ impl<S: 'static> AppHandle<S> {
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
 #[cfg(target_os = "macos")]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
+    register_native_menu();
     macos::set_jump_menu(list);
 }
 
@@ -526,5 +530,8 @@ pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::run
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shutdown() {
     #[cfg(all(target_os = "linux", feature = "dbus"))]
-    linux::shutdown();
+    guard::shutdown_linux();
 }
+
+#[cfg(test)]
+pub(crate) use guard::native_menu_hook_registered;

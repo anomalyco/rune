@@ -9,25 +9,12 @@ use super::{ABI_MATCHES, Shaders, TrackedShader, WGSL, emit_precompiled_fallback
 // would, and the BLAKE3 of the WGSL each came from (`uber/pass_dxbc_hash.rs`).
 include!("../uber/pass_dxbc_hash.rs");
 
-pub const ALPHA_VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/alpha.vs.dxbc");
-pub const ALPHA_FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/alpha.fs.dxbc");
-pub const LAYER_BLUR_VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/layer_blur.vs.dxbc");
-pub const BACKDROP_BLUR: [&[u8]; 3] = [
-    include_bytes!("../../shaders/dxbc/backdrop_blur.vs.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_blur.fs_down.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_blur.fs_up.dxbc"),
-];
-pub const BACKDROP_COMPOSITE: [&[u8]; 2] = [
-    include_bytes!("../../shaders/dxbc/backdrop_composite.vs.dxbc"),
-    include_bytes!("../../shaders/dxbc/backdrop_composite.fs.dxbc"),
-];
-pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
-    include_bytes!("../../shaders/dxbc/layer_blur.fs0.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs1.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs2.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs3.dxbc"),
-    include_bytes!("../../shaders/dxbc/layer_blur.fs4.dxbc"),
-];
+pub const ALPHA_VERTEX: &[u8] = crate::uber_wgsl::ALPHA_DXBC_BYTES[0];
+pub const ALPHA_FRAGMENT: &[u8] = crate::uber_wgsl::ALPHA_DXBC_BYTES[1];
+pub const LAYER_BLUR_VERTEX: &[u8] = crate::uber_wgsl::LAYER_BLUR_VS_DXBC_BYTES;
+pub const BACKDROP_BLUR: [&[u8]; 3] = crate::uber_wgsl::BACKDROP_BLUR_DXBC_BYTES;
+pub const BACKDROP_COMPOSITE: [&[u8]; 2] = crate::uber_wgsl::BACKDROP_COMPOSITE_DXBC_BYTES;
+pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = crate::uber_wgsl::LAYER_BLUR_FS_DXBC_BYTES;
 /// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`.
 pub const GLYPH_COMPACT: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
 /// Standalone SIMD32 unfaded 24 B compact gray-glyph pass (`shaders/glyph_compact_unfaded.wgsl`).
@@ -301,6 +288,15 @@ macro_rules! paired_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        #[cfg(rune_require_precompiled_shaders)]
+        const _: () = assert!(
+            $abi_const,
+            concat!(
+                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                $what,
+                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+            )
+        );
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
@@ -548,6 +544,15 @@ macro_rules! paired_inline_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        #[cfg(rune_require_precompiled_shaders)]
+        const _: () = assert!(
+            $abi_const,
+            concat!(
+                "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and the precompiled DX12 ",
+                $what,
+                " shader was compiled for another pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows"
+            )
+        );
         pub const $fresh_const: bool = {
             use crate::uber_wgsl::same;
             glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)

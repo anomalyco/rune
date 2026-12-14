@@ -5,6 +5,7 @@
 mod drift;
 mod shrink;
 pub use drift::FillDrift;
+pub(crate) use drift::fill_drift_enabled;
 
 use super::*;
 use rune_text::QueuedFill;
@@ -428,19 +429,7 @@ pub(crate) const fn backend_atlas_copy_src(backend: wgpu::Backend) -> bool {
 /// (`Renderer::fill_drift` / `atlas_tests`). Kept off in normal runs so Apple Silicon Metal can
 /// allocate the `R8Unorm` glyph atlas in `MTLStorageMode::Shared` for zero-blit uploads.
 fn atlas_copy_src() -> bool {
-    #[cfg(any(test, feature = "test-hooks"))]
-    {
-        true
-    }
-    #[cfg(all(not(any(test, feature = "test-hooks")), target_arch = "wasm32"))]
-    {
-        false
-    }
-    #[cfg(all(not(any(test, feature = "test-hooks")), not(target_arch = "wasm32")))]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("RUNE_FILL_DRIFT").is_some())
-    }
+    cfg!(any(test, feature = "test-hooks")) || drift::fill_drift_enabled()
 }
 
 impl Renderer {

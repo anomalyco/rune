@@ -13,48 +13,18 @@
 
 #![allow(unsafe_code)]
 
+mod attach;
 mod calls;
 mod strings;
 mod vm;
 
-use std::ffi::{CStr, c_void};
+use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 
-use jni_sys::{
-    _jobject, JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIEnv, JNIInvokeInterface_,
-    JNINativeInterface_, jclass, jfieldID, jmethodID,
-};
+use jni_sys::{_jobject, JNIEnv, JNINativeInterface_, jclass, jfieldID, jmethodID};
 pub(super) use self::vm::discover_java_vm;
 pub(super) use jni_sys::{JNI_FALSE, JNI_TRUE, JavaVM, jint, jobject, jvalue};
-
-/// Returns `vm`'s `JNIInvokeInterface_` function table when both `vm` and its table pointer are
-/// non-null.
-///
-/// # Safety
-/// `vm` must be null or a valid `JavaVM*` whose first word points to a live `JNIInvokeInterface_`
-/// table for at least `'a`.
-unsafe fn vm_table<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface_> {
-    if vm.is_null() {
-        return None;
-    }
-    // SAFETY: caller guarantees `vm` is valid and points to a live `JNIInvokeInterface_` pointer.
-    unsafe { (*vm).as_ref() }
-}
-
-struct DetachGuard(NonNull<JavaVM>);
-
-impl Drop for DetachGuard {
-    fn drop(&mut self) {
-        let vm = self.0.as_ptr();
-        // SAFETY: `vm` is the live process `JavaVM*` that `with_env` attached on this thread.
-        unsafe {
-            if let Some(detach) = vm_table(vm).and_then(|t| t.DetachCurrentThread) {
-                let _ = detach(vm);
-            }
-        }
-    }
-}
 
 /// Scoped, thread-affine handle to an attached `JNIEnv*` whose `JNINativeInterface_` function
 /// table pointer is non-null and whose entry state has no pending Java exception.
@@ -69,8 +39,8 @@ pub(super) struct Env<'a> {
     _scope: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-/// Runs `f` with a thread-attached [`Env`], automatically detaching on exit (including unwind) if
-/// this call attached the thread.
+/// Runs `f` with a thread-attached [`Env`], attaching detached Rust threads once as named JNI
+/// daemons that detach automatically on thread exit (or immediately on exit during TLS teardown).
 ///
 /// Returns `None` if `vm` is null, attachment fails, the `JNIEnv` function table is null, or an
 /// already-attached caller enters with a pending Java exception (preserving the caller's exception
@@ -82,40 +52,22 @@ pub(super) unsafe fn with_env<R>(
     vm: *mut JavaVM,
     f: impl for<'a> FnOnce(Env<'a>) -> R,
 ) -> Option<R> {
-    let vm_nn = NonNull::new(vm)?;
-    let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is valid for the process lifetime per caller contract; `GetEnv` writes the
-    // calling thread's `JNIEnv*` into `env_ptr`.
-    let (vtable, rc) = unsafe {
-        let vtable = vm_table(vm)?;
-        let rc = (vtable.GetEnv?)(vm, &mut env_ptr, JNI_VERSION_1_6);
-        (vtable, rc)
-    };
-    let _detach = if rc == JNI_EDETACHED {
-        // SAFETY: attaching the current Rust thread writes a valid `JNIEnv*` into `env_ptr`.
-        let attach_rc = unsafe { (vtable.AttachCurrentThread?)(vm, &mut env_ptr, ptr::null_mut()) };
-        if attach_rc != JNI_OK {
+    let body = |raw: NonNull<JNIEnv>| {
+        // SAFETY: `raw` is attached to the current thread for the duration of this closure, and
+        // its first word points to ART's static `JNINativeInterface_` table.
+        let table = unsafe { (*raw.as_ptr()).as_ref()? };
+        let env = Env {
+            raw,
+            table,
+            _scope: PhantomData,
+        };
+        if env.has_pending_exception() {
             return None;
         }
-        Some(DetachGuard(vm_nn))
-    } else if rc == JNI_OK {
-        None
-    } else {
-        return None;
+        Some(f(env))
     };
-    let raw = NonNull::new(env_ptr.cast::<JNIEnv>())?;
-    // SAFETY: `raw` is attached to the current thread until `_detach` drops after `f` returns,
-    // and its first word points to ART's static `JNINativeInterface_` table.
-    let table = unsafe { (*raw.as_ptr()).as_ref()? };
-    let env = Env {
-        raw,
-        table,
-        _scope: PhantomData,
-    };
-    if env.has_pending_exception() {
-        return None;
-    }
-    Some(f(env))
+    // SAFETY: caller upholds `with_env`'s `vm` process-lifetime contract.
+    unsafe { attach::with_raw_env(vm, body) }.flatten()
 }
 
 /// Runs `f` with a thread-attached [`Env`], discarding whether attachment succeeded.

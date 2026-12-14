@@ -654,3 +654,94 @@ fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() 
     assert_eq!(run_kind(2), 0, "rich_certified must match rich on custom TextMeasurer");
     assert_eq!(run_kind(3), 0, "color_spans_shared must match rich on custom TextMeasurer");
 }
+
+#[test]
+fn text_input_zero_copy_shared_spans_fast_path_and_slow_path_parity() {
+    use crate::text::{CertifiedSpans, ColorSpan};
+    use crate::{Ime, PaintCommand, TextEdit, text_input};
+
+    let kw = crate::color::hex("#c792ea").unwrap();
+    let ident = crate::color::hex("#82aaff").unwrap();
+    let src = "fn main() { let x = 1; }";
+    let color_rc: Rc<[ColorSpan]> = Rc::from([ColorSpan::new(0, 2, kw), ColorSpan::new(3, 7, ident)]);
+    let span_rc: Rc<[Span]> = Rc::from([Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)]);
+    let edit = TextEdit::new(src);
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Plain direct-display text_input shares `ColorShared` zero-copy across InputSpec and TextSpec.
+    let el_color = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color = el_color.cold.get().and_then(|c| c.input.as_deref()).expect("input spec");
+    let txt_color = el_color.text.as_deref().expect("text spec");
+    assert!(inp_color.decorations.is_color_shared());
+    assert!(txt_color.spans.is_color_shared());
+    assert!(
+        Rc::ptr_eq(inp_color.decorations.as_color_shared().unwrap(), &color_rc)
+            && Rc::ptr_eq(txt_color.spans.as_color_shared().unwrap(), &color_rc),
+        "color_spans_shared on plain direct-display text_input must share Rc<[ColorSpan]> zero-copy"
+    );
+
+    // 2. `spans_shared` and `spans_certified` also share / preserve proof on plain direct-display fields.
+    let el_shared = text_input(&edit, style).spans_shared(Rc::clone(&span_rc));
+    let txt_shared = el_shared.text.as_deref().expect("text spec");
+    assert!(
+        Rc::ptr_eq(txt_shared.spans.as_shared().unwrap(), &span_rc),
+        "spans_shared on plain direct-display text_input must share Rc<[Span]> zero-copy"
+    );
+
+    let cert: CertifiedSpans = [Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)].into_iter().collect();
+    let el_cert = text_input(&edit, style).spans_certified(cert);
+    let txt_cert = el_cert.text.as_deref().expect("text spec");
+    assert!(txt_cert.spans.proof().is_paint_only_and_disjoint());
+
+    // 3. `InputSpec::decorations` PartialEq matches across ColorShared and full Span forms in O(1) for ptr_eq.
+    let el_color2 = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color2 = el_color2.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    let inp_shared = el_shared.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    assert_eq!(inp_color.decorations, inp_color2.decorations);
+    assert_eq!(inp_color.decorations, inp_shared.decorations);
+
+    // 4. Slow path: `.conceal(...)` after `.color_spans_shared(...)` maps ColorSpan through DisplayMap.
+    let el_concealed = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc)).conceal([0..3]);
+    let txt_concealed = el_concealed.text.as_deref().expect("text spec");
+    assert_eq!(
+        txt_concealed.spans.color_at(0),
+        Some(ident),
+        "concealed fallback must remap ColorSpan offsets onto displayed bytes"
+    );
+
+    // 5. Transparent placeholder underline still resolves on plain direct-display fields.
+    let el_ul = text_input(&edit, style).color(kw).spans(vec![Span::new(0, 2).underline(Color::TRANSPARENT)]);
+    let ul_span = &el_ul.text.as_deref().unwrap().spans.as_slice()[0];
+    assert_eq!(ul_span.underline, Some(kw));
+
+    // 6. Runtime frame_snapshot parity: plain and IME preedit both paint `kw` on `text_input`.
+    struct S {
+        edit: TextEdit,
+        spans: Rc<[ColorSpan]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("inp")
+                .w_full()
+                .on_edit(|s: &mut S| &mut s.edit)
+                .color_spans_shared(Rc::clone(&s.spans)),
+        )
+    }
+    let mut rt = Runtime::new(S { edit: TextEdit::new(src), spans: Rc::clone(&color_rc) }, view, (240.0, 80.0), Env::new(true, 1.0));
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    assert!(
+        snap.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must paint syntax color"
+    );
+    let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("inp")).unwrap().rect;
+    rt.pointer_down(rect[0] + 4.0, rect[1] + 4.0);
+    rt.pointer_up(rect[0] + 4.0, rect[1] + 4.0);
+    rt.frame(1.0 / 60.0);
+    rt.ime(Ime::Preedit("X".into(), Some((1, 1)), Vec::new()));
+    let snap_ime = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert!(
+        snap_ime.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must keep syntax color during IME preedit"
+    );
+}

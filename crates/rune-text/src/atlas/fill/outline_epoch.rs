@@ -166,7 +166,7 @@ impl Atlas {
                 Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
             }
         }
-        self.outline_fills = any_gpu_only;
+        self.set_outline_fills(any_gpu_only);
         self.outlines.release_keeping_backing();
         true
     }

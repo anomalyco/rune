@@ -107,7 +107,7 @@ fn shaped_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 fn is_line_shaped<S: 'static>(rt: &Runtime<S>, key: &str, target_line: usize) -> bool {
     let p = editor_layout(rt, key);
     let mut line_no = 0usize;
-    for q in &p.paragraphs {
+    for q in p.paragraphs.iter() {
         let next = line_no + q.lines as usize;
         if target_line >= line_no && target_line < next {
             return q.is_shaped();
@@ -166,7 +166,7 @@ fn assert_visible_rows_shaped_at<S: 'static>(
     let band_hi = target_y_px + (viewport_h - 20.0) * scale;
     let mut visible_indices = Vec::new();
     let mut line_no = 0usize;
-    for q in &p.paragraphs {
+    for q in p.paragraphs.iter() {
         if q.y + q.height > band_lo && q.y < band_hi {
             assert!(
                 q.is_shaped(),

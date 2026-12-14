@@ -334,6 +334,7 @@ impl fmt::Debug for RetainedRegion {
 impl RetainedRegion {
     /// Creates a new unmounted [`RetainedRegion`] handle with a unique monotonic id.
     pub fn new() -> Self {
+        rune_render::layers::register_layer_effects();
         Self { hub: Arc::new(RegionHub::new()) }
     }
 

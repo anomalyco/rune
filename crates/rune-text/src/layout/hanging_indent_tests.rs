@@ -457,7 +457,7 @@ fn by_paragraph_applies_hanging_indent_to_every_paragraph_and_rebreaks_on_change
     input.hanging_indent = HangingIndent::None;
     let laid3 = ts.layout_text(&input, false, 1.0, Some(220.0), Alignment::Start, Some(&laid2));
     let TextLayout::Paragraphs(pl3) = &laid3 else { panic!("expected ParagraphLayout") };
-    for p in &pl3.paragraphs {
+    for p in pl3.paragraphs.iter() {
         assert_eq!(line_start_x(&p.layout.get(1).unwrap()), 0.0);
     }
 }

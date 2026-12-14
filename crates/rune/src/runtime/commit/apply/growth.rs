@@ -355,7 +355,7 @@ impl RuntimeCore {
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
             let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
-            let glide = nodes[j].glide.map(|s| (s, self.fold_limit(id, j, hidden.is_some(), &mut scratch.old_finder)));
+            let glide = nodes[j].glide.map(|s| (s, self.fold_limit_for(nodes, c, j, h, hidden.is_some(), &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
@@ -441,7 +441,8 @@ impl RuntimeCore {
                     let lifted = g.lift() > 0.0;
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
-                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    let prev_delegated = (-prev_d).max(0.0) as f32;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 } + prev_delegated;
                     if (t - g.target).abs() > 1e-4
                         && !g.moving()
                         && g.paced()
@@ -461,7 +462,9 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
-                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
+                    if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5) {
+                        self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene);
+                    }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }

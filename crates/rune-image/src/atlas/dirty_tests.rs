@@ -713,7 +713,7 @@ fn budgeted_end_frame_keeps_mid_frame_resized_slot_urgent_under_zero_budget() {
 
     atlas.end_frame();
     assert!(
-        atlas.slots.get(&(mid.id, 0)).is_some_and(|s| s.shown),
+        atlas.slots.get(&(mid.id, 0)).is_some_and(|s| s.exposure.is_shown()),
         "duplicate touched_slots entry must not clobber slot.shown back to false"
     );
     assert_eq!(

@@ -51,6 +51,7 @@ pub struct AboutPanel {
 impl AboutPanel {
     /// Creates an empty panel specification that keeps every default from the app bundle.
     pub fn new() -> Self {
+        super::register_native_menu();
         Self::default()
     }
 

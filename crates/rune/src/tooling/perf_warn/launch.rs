@@ -111,19 +111,19 @@ pub(crate) fn report(setup: f64, init: f64, view: f64, total: f64) -> Option<Str
 /// `fork()`, unchanged across `execve()`) and this executable image's pre-`main` initializer
 /// timestamp before the OS start time is treated as inherited from a launcher such as `cargo run`
 /// or a shell wrapper.
-#[cfg(any(target_os = "linux", target_os = "macos", all(test, debug_assertions)))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", all(test, debug_assertions)))]
 pub(super) const MAX_DIRECT_PRE_INIT_NS: u64 = 50_000_000;
 
 /// [`MAX_DIRECT_PRE_INIT_NS`] in seconds, for Linux's floating-point `/proc/self/stat`
 /// calculation.
-#[cfg(any(target_os = "linux", all(test, debug_assertions)))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, debug_assertions)))]
 pub(super) const MAX_DIRECT_PRE_INIT_SECS: f64 = MAX_DIRECT_PRE_INIT_NS as f64 * 1e-9;
 
 /// Sentinel stored in image-entry timestamp atomics before the pre-`main` initializer runs.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 const IMAGE_START_UNSET: u64 = u64::MAX;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[allow(unsafe_code)]
 fn read_clock_ns(clock_id: libc::clockid_t) -> Option<u64> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -136,31 +136,32 @@ fn read_clock_ns(clock_id: libc::clockid_t) -> Option<u64> {
     sec.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
-/// `CLOCK_BOOTTIME` nanosecond timestamp captured before `main` via `.init_array`. Freshly
-/// initialized when `execve` replaces the process image, unlike `/proc/self/stat` field 22.
-#[cfg(target_os = "linux")]
+/// `CLOCK_BOOTTIME` nanosecond timestamp captured via `.init_array` when the ELF binary or
+/// Android shared library loads. Freshly initialized when `execve` replaces the process image on
+/// Linux or when `dlopen` loads `lib<app>.so` on Android, unlike `/proc/self/stat` field 22.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 static IMAGE_START_BOOTTIME_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(IMAGE_START_UNSET);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn image_start_boottime_ns() -> Option<u64> {
     let raw = IMAGE_START_BOOTTIME_NS.load(std::sync::atomic::Ordering::Acquire);
     (raw != IMAGE_START_UNSET).then_some(raw)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 extern "C" fn record_image_start() {
     if let Some(ns) = read_clock_ns(libc::CLOCK_BOOTTIME).filter(|&ns| ns != IMAGE_START_UNSET) {
         IMAGE_START_BOOTTIME_NS.store(ns, std::sync::atomic::Ordering::Release);
     }
 }
 
-/// Run by the ELF loader on the main thread before `main` to record image entry on
-/// `CLOCK_BOOTTIME`.
-// SAFETY: ELF `.init_array` holds C-ABI function pointers invoked before `main`.
-// `record_image_start` calls only `clock_gettime(CLOCK_BOOTTIME)` and a single atomic store,
-// requiring no allocator, locks, or Rust runtime initialization.
-#[cfg(target_os = "linux")]
+/// Run by the ELF loader when the image loads to record image entry on `CLOCK_BOOTTIME`.
+// SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the ELF binary or shared
+// library loads (before `main` on Linux; during `dlopen` on Android). `record_image_start` calls
+// only `clock_gettime(CLOCK_BOOTTIME)` and a single atomic store, requiring no allocator, locks,
+// or Rust runtime initialization.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -293,26 +294,32 @@ pub(super) fn macos_process_age(
 
 /// Extracts field 22 (`starttime`, in clock ticks since boot) from `/proc/self/stat`.
 /// Fields after the command's closing parenthesis start at field 3.
-#[cfg(any(target_os = "linux", all(test, debug_assertions)))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, debug_assertions)))]
 pub(super) fn parse_linux_stat_start_ticks(stat: &str) -> Option<f64> {
     stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Combines Linux's `/proc/self/stat` + `schedstat` + `status` estimate with the `.init_array`
-/// `CLOCK_BOOTTIME` timestamp (`image_start_ns`).
+/// Combines Linux and Android `/proc/self/stat` + `schedstat` + `status` estimates with the
+/// `.init_array` `CLOCK_BOOTTIME` timestamp (`image_start_ns`).
 ///
-/// Direct launches reach `.init_array` well within `MAX_DIRECT_PRE_INIT_SECS` and keep the
-/// sub-millisecond `/proc` estimate (including kernel/loader time before `.init_array`). When the
-/// lower-bound gap from `starttime` to `image_start_ns` is at least `MAX_DIRECT_PRE_INIT_SECS`
-/// (as when `cargo run` compiles and `execvp`s the binary in place), returns exact elapsed time
-/// since `image_start_ns` instead.
-#[cfg(any(target_os = "linux", all(test, debug_assertions)))]
-pub(super) fn linux_process_age(
+/// When `check_pre_init_cutoff` is `true` (desktop Linux), direct launches reach `.init_array`
+/// well within `MAX_DIRECT_PRE_INIT_SECS` and keep the sub-millisecond `/proc` estimate
+/// (including kernel/loader time before `.init_array`); if the lower-bound gap from `starttime`
+/// to `image_start_ns` is at least `MAX_DIRECT_PRE_INIT_SECS` (as when `cargo run` compiles and
+/// `execvp`s the binary in place), returns exact elapsed time since `image_start_ns` instead.
+///
+/// When `check_pre_init_cutoff` is `false` (Android), `/proc/self/stat` is preserved across the
+/// normal 80–350 ms Zygote/ART startup window before `System.loadLibrary` (`dlopen`) runs
+/// `.init_array`, falling back to elapsed time since `image_start_ns` only when `/proc/self/stat`
+/// is unavailable or invalid.
+#[cfg(any(target_os = "linux", target_os = "android", all(test, debug_assertions)))]
+pub(super) fn linux_process_age_with_cutoff(
     stat: Option<(f64, f64)>,
     ran_secs: Option<f64>,
     never_blocked: bool,
     now_ns: u64,
     image_start_ns: Option<u64>,
+    check_pre_init_cutoff: bool,
 ) -> Option<std::time::Duration> {
     use std::time::Duration;
     let image_age = image_start_ns.map(|start| Duration::from_nanos(now_ns.saturating_sub(start)));
@@ -322,7 +329,7 @@ pub(super) fn linux_process_age(
         return image_age;
     };
     let tick_end_secs = (start_ticks + 1.0) / ticks_per_sec;
-    if let Some(start_ns) = image_start_ns {
+    if let Some(start_ns) = image_start_ns.filter(|_| check_pre_init_cutoff) {
         let image_start_secs = start_ns as f64 * 1e-9;
         let pre_init_earliest = (image_start_secs - tick_end_secs).max(0.0);
         if pre_init_earliest >= MAX_DIRECT_PRE_INIT_SECS {
@@ -341,13 +348,27 @@ pub(super) fn linux_process_age(
     age.is_finite().then(|| Duration::from_secs_f64(age))
 }
 
+/// Desktop Linux wrapper enforcing the `MAX_DIRECT_PRE_INIT_SECS` `execve` cutoff.
+#[cfg(all(test, debug_assertions))]
+pub(super) fn linux_process_age(
+    stat: Option<(f64, f64)>,
+    ran_secs: Option<f64>,
+    never_blocked: bool,
+    now_ns: u64,
+    image_start_ns: Option<u64>,
+) -> Option<std::time::Duration> {
+    linux_process_age_with_cutoff(stat, ran_secs, never_blocked, now_ns, image_start_ns, true)
+}
+
 /// How long this process has run, from the system's record of its start: with [marks](crate::marks),
 /// what places a launch's steps from the process's start, the time before `main` included. On
 /// Linux and macOS, if the process was replaced in place by `execve` after its launcher ran for at
 /// least 50 ms (such as `cargo run` compiling first or a shell wrapper before `exec`), counts from
-/// when this executable image loaded before `main` instead of the inherited `fork()` time. In a
-/// browser, how long the page has existed, from the start of its navigation: the time spent
-/// fetching and compiling the module included.
+/// when this executable image loaded before `main` instead of the inherited `fork()` time. On
+/// Android, counts from `/proc/self/stat` across Zygote/ART startup, falling back to when the
+/// native shared library loaded if `/proc/self/stat` is unavailable. In a browser, how long the
+/// page has existed, from the start of its navigation: the time spent fetching and compiling the
+/// module included.
 pub fn process_age() -> Option<std::time::Duration> {
     #[cfg(target_arch = "wasm32")]
     return crate::time::page_age();
@@ -372,7 +393,7 @@ fn system_process_age() -> Option<std::time::Duration> {
         };
         macos_process_age(proc_start_rt, now_rt, now_mono, img_rt, img_mono)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // Field 22 of /proc/self/stat is the start in clock ticks since boot (10 ms on most
         // systems), set at `fork()` and unchanged across `execve()`. The main thread's time on a
@@ -381,6 +402,11 @@ fn system_process_age() -> Option<std::time::Duration> {
         // (no voluntary context switch), as before `main`; otherwise the age is taken as the
         // middle of what is left of the tick. Both are read before the clock, so neither runs
         // past it.
+        //
+        // On Android, `lib<app>.so` is loaded via `System.loadLibrary` (`dlopen`) 80–350 ms after
+        // Zygote forks the process, so only desktop Linux applies the 50 ms `execve` cutoff;
+        // Android keeps `/proc/self/stat` and falls back to `.init_array` `CLOCK_BOOTTIME` only
+        // when `/proc/self/stat` is unavailable.
         let start = std::fs::read_to_string("/proc/self/stat")
             .ok()
             .and_then(|stat| parse_linux_stat_start_ticks(&stat));
@@ -394,7 +420,14 @@ fn system_process_age() -> Option<std::time::Duration> {
         // SAFETY: sysconf reads a configuration value and takes no pointers.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
         let now_ns = read_clock_ns(libc::CLOCK_BOOTTIME)?;
-        linux_process_age(start.map(|s| (s, ticks)), ran, never_blocked, now_ns, image_start_boottime_ns())
+        linux_process_age_with_cutoff(
+            start.map(|s| (s, ticks)),
+            ran,
+            never_blocked,
+            now_ns,
+            image_start_boottime_ns(),
+            cfg!(target_os = "linux"),
+        )
     }
     #[cfg(windows)]
     {
@@ -409,6 +442,6 @@ fn system_process_age() -> Option<std::time::Duration> {
         let start = std::time::UNIX_EPOCH + Duration::from_nanos(ticks * 100);
         crate::time::system_now().duration_since(start).ok()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
     { None }
 }

@@ -185,15 +185,14 @@ impl RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x` for viewports without
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow();
+        let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);

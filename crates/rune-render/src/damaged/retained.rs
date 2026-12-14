@@ -3,10 +3,9 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `24 MiB` stay `Cold` and draw
-//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate non-scroll partial
-//! updates (including `1 px` synthetic-present empty-damage frames) on `8` small-area frames,
-//! release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
+//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `8 MiB` stay `Cold` and draw
+//! whole directly in TBDR tile SRAM with `0 B` retained VRAM (keeping `<= 8 MiB` popups on 2-frame
+//! priming), while cold `1 px` synthetic-present empty-damage frames never allocate `"last frame"`.
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -35,13 +34,11 @@ pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
 const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
 
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`24 MiB`).
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`8 MiB`).
 ///
-/// Covers standard Retina laptop windows (`2560 × 1640` at `16.02 MiB`, `2940 × 1847` at
-/// `20.70 MiB`, `3024 × 1964` at `22.66 MiB`) so quiet unchanged frames hit the fullscreen blit
-/// fast path while capping 4K/5K/HDR viewports (`> 24 MiB`). Visible idle rest (`IdleTrim` /
-/// `GiveBackUnused`) drops the texture back to `Cold` after 2 s so idle footprint adds 0 bytes.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 24 << 20;
+/// Keeps `<= 8 MiB` popups/panels on 2-frame priming while full Retina windows (`> 8 MiB`) draw
+/// whole directly in Apple TBDR tile SRAM with `0 B` retained-damage VRAM.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 8 << 20;
 
 /// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
 pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
@@ -379,17 +376,23 @@ impl RetainedState {
                     *self = Self::ColdUnfocused { since };
                     return (RetainedEffect::None, retired);
                 }
-                *self = if gated {
-                    Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
-                } else {
-                    Self::Priming(spec)
-                };
+                if !synthetic_present {
+                    *self = if gated {
+                        Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
+                    } else {
+                        Self::Priming(spec)
+                    };
+                }
                 return (RetainedEffect::PrimeDirect, retired);
             }
             return (RetainedEffect::Reuse, None);
         }
         if !eligible {
             return (RetainedEffect::None, self.release());
+        }
+        // Cold empty-damage synthetic presents never advance priming or allocate `"last frame"`.
+        if synthetic_present && self.as_allocated().is_none() {
+            return (RetainedEffect::PrimeDirect, None);
         }
         // Same geometry but upgraded usage (TEXTURE_BINDING / COPY_DST): demand is already proven.
         let upgrade = self

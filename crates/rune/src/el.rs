@@ -115,7 +115,7 @@ pub use input::{Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiC
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
-pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
+pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf, col_reverse, row_reverse};
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
@@ -485,7 +485,7 @@ const _: () = assert!(std::mem::size_of::<Option<El>>() == 160);
 const _: () = assert!(std::mem::size_of::<Visual>() == 32);
 
 #[inline]
-fn base(dir: FlexDirection) -> El {
+pub(in crate::el) fn base(dir: FlexDirection) -> El {
     El {
         // Relative makes every element the containing block for its absolute children, so they
         // size and pin against their parent's padding box. Taffy's default (static) hands them
@@ -624,9 +624,13 @@ pub fn canvas_vector_fit(scene: std::sync::Arc<crate::VectorScene>, time_secs: f
 }
 
 macro_rules! live_binding_setters {
-    ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident);)*) => {$(
+    (@reg) => {};
+    (@reg layer) => { rune_render::layers::register_layer_effects(); };
+    (@reg layer_warm) => { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); };
+    ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident $(, $hook:ident)?);)*) => {$(
         $(#[$meta])*
         pub fn $name(mut self, value: impl Into<crate::live::Binding<$ty>>) -> Self {
+            live_binding_setters!(@reg $($hook)?);
             self.bind_live(crate::live::Bound::new(value, crate::live::Property::$prop));
             self
         }
@@ -636,9 +640,9 @@ macro_rules! live_binding_setters {
 impl El {
     live_binding_setters! {
         /// Bind opacity directly to a latest-wins value, without rebuilding or laying out the view.
-        live_opacity(f32 => Opacity);
+        live_opacity(f32 => Opacity, layer_warm);
         /// Bind a subtree's Gaussian blur (sigma in points), optionally smoothed with `Live::smooth`.
-        live_blur(f32 => Blur);
+        live_blur(f32 => Blur, layer_warm);
         /// Bind an additive parent-space offset in points. Descendants and hit tests follow it.
         live_offset([f32; 2] => Offset);
         /// Bind uniform scale about the element's [`origin`](Self::origin) (default centre
@@ -650,7 +654,7 @@ impl El {
         /// [`El::clip_soft`] (e.g. `.clip_soft(0.0)`) or [`El::clip_rounded`] on an unscaled parent
         /// viewport wrapping this element—not on the scaled element itself, whose own clip scales
         /// with its drawn rect—or the scaled subtree will paint over siblings and take their presses.
-        live_scale(f32 => Scale);
+        live_scale(f32 => Scale, layer);
         /// Bind the element's own presented width as a fraction of its laid-out width (clamped
         /// `>= 0.0`, default `1.0`), anchored by [`origin`](Self::origin) (default centre
         /// `(0.5, 0.5)`; use `(0.0, 0.5)` for left-anchored progress bars), without rebuilding,
@@ -692,7 +696,7 @@ impl El {
         /// let needle = el().size(4.0, 48.0).fill(Color::WHITE).origin(0.5, 1.0).live_rotation(&angle);
         /// angle.set(std::f32::consts::FRAC_PI_4);
         /// ```
-        live_rotation(f32 => Rotation);
+        live_rotation(f32 => Rotation, layer_warm);
         /// Bind perspective rotation about the vertical axis (`rotateY`) in radians about the
         /// element's [`origin`](Self::origin) (default centre `(0.5, 0.5)`), without rebuilding or
         /// laying out the view.
@@ -703,12 +707,12 @@ impl El {
         /// inverse homography, culling faces turned to or past ±90°. Accepts a `&Live<f32>`, a
         /// smoothed [`Live::smooth`](crate::Live::smooth) binding, or a [`Tween<f32>`](crate::Tween).
         /// Non-finite values normalize to `0.0`.
-        live_rotate_y(f32 => RotateY);
+        live_rotate_y(f32 => RotateY, layer_warm);
         /// Bind perspective rotation about the horizontal axis (`rotateX`) in radians about
         /// [`origin`](Self::origin), without rebuilding or laying out the view. Positive angles
         /// tip the top edge away and the bottom edge nearer using [`El::perspective`]; faces at or
         /// past ±90° are culled. Non-finite values normalize to `0.0`.
-        live_rotate_x(f32 => RotateX);
+        live_rotate_x(f32 => RotateX, layer_warm);
         /// Bind the [start, end] span of a shape's strokes that draws, as fractions (0 to 1) of
         /// their combined length, as [`Shape::trimmed`](crate::Shape::trimmed) cuts them. A
         /// [`Tween`](crate::Tween) runs a countdown ring or a travelling dash without rebuilding.

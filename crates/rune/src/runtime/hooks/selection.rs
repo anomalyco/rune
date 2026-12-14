@@ -88,17 +88,18 @@ pub(in crate::runtime) struct SelectionHooks {
         )
     ))]
     pub(in crate::runtime) serve_primary: fn(&mut RuntimeCore, &mut dyn AppDriver),
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(in crate::runtime) can_perform_selection_edit_action:
         fn(&RuntimeCore, crate::runtime::field_menu::EditAction) -> bool,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     pub(in crate::runtime) perform_selection_edit_action:
         fn(&mut RuntimeCore, &mut dyn AppDriver, crate::runtime::field_menu::EditAction) -> bool,
 }
 
 static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn can_perform_selection_edit_action_impl(
     rt: &RuntimeCore,
     action: crate::runtime::field_menu::EditAction,
@@ -110,7 +111,7 @@ fn can_perform_selection_edit_action_impl(
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn perform_selection_edit_action_impl(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -150,6 +151,8 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {
         open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
         selection_menu: RuntimeCore::selection_menu_impl,
@@ -184,9 +187,9 @@ fn register_selection_cold() {
             )
         ))]
         serve_primary: RuntimeCore::serve_primary_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         can_perform_selection_edit_action: can_perform_selection_edit_action_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         perform_selection_edit_action: perform_selection_edit_action_impl,
     });
 }
@@ -521,7 +524,8 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     #[inline]
     pub(super) fn can_perform_selection_edit_action(
         &self,
@@ -533,7 +537,7 @@ impl RuntimeCore {
         (h.can_perform_selection_edit_action)(self, action)
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     #[inline]
     pub(super) fn perform_selection_edit_action(
         &mut self,

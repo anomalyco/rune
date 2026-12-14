@@ -1,0 +1,1 @@
+- Add `--strip <none|debuginfo|symbols>` (and TOML `strip`) to `rune android` and `scripts/android-run.sh` so staged APK native libraries can strip `.symtab`/`.strtab` via `llvm-strip --strip-all` while keeping the unstripped `target/` `.so`, and fix Windows NDK `.cmd`/`.bat` clang wrapper `.so` verification by invoking sibling `clang.exe` directly with sysroot fallback.

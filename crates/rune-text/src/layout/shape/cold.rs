@@ -3,6 +3,7 @@ use super::*;
 
 #[path = "cold_ascii.rs"]
 mod ascii;
+pub(crate) use ascii::printable_ascii_fully_covered;
 
 type Spacings = [(std::ops::Range<usize>, f32)];
 

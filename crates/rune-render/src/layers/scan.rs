@@ -143,6 +143,10 @@ impl Renderer {
             self.set_layer_drop_shadows(drop_shadows);
         }
         if self.layers.pending_backdrop_filters.as_slice() != backdrop_filters {
+            debug_assert!(
+                backdrop_filters.is_empty() || backdrop_blur::hooks::get().is_some(),
+                "BackdropFilterDraw synced without BACKDROP_BLUR_HOOK registered"
+            );
             self.set_backdrop_filters(backdrop_filters);
         }
     }

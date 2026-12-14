@@ -109,7 +109,10 @@ impl RuntimeCore {
             if !self.scroll.fold_sections.is_empty() {
                 self.scroll.fold_sections.retain(|(row, section), _| {
                     self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                        && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                        && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                            || self.tree.node_index.get(row).is_some_and(|&ri| {
+                                self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                            }))
                 });
             }
             if !self.motion.fold_headers.is_empty() {
@@ -352,7 +355,10 @@ impl RuntimeCore {
         }
         self.scroll.fold_sections.retain(|(row, section), _| {
             self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                    || self.tree.node_index.get(row).is_some_and(|&ri| {
+                        self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                    }))
         });
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
         // the header it shuts under.

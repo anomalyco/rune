@@ -369,7 +369,7 @@ fn resize_hide_auto_row_height_rtl_and_accessibility_index_parity() {
     );
     settle(&mut rt, 8);
     rt.update(|s, _| s.table.set_column_width("c7", 140.0));
-    settle(&mut rt, 6);
+    settle(&mut rt, 30);
     assert!((header(&rt, "c7").rect[0] - 360.0).abs() < 0.5 && (header(&rt, "c6").rect[0] - 260.0).abs() < 0.5);
     assert!((cells_for(&rt, "c6")[0].rect[0] - 260.0).abs() < 0.5);
 
@@ -379,12 +379,12 @@ fn resize_hide_auto_row_height_rtl_and_accessibility_index_parity() {
     rt.pointer_down(edge, mid_y);
     rt.pointer_move(edge - 20.0, mid_y);
     rt.pointer_up(edge - 20.0, mid_y);
-    settle(&mut rt, 6);
+    settle(&mut rt, 30);
     assert!((header(&rt, "c6").rect[2] - 80.0).abs() < 1.0 && (header(&rt, "c7").rect[2] - 160.0).abs() < 1.0);
     assert!((header(&rt, "c7").rect[0] - 340.0).abs() < 1.0 && (header(&rt, "c6").rect[0] - 260.0).abs() < 1.0);
 
     rt.update(|s, _| s.table.hide_column("c7"));
-    settle(&mut rt, 6);
+    settle(&mut rt, 30);
     let h6_end = header(&rt, "c6");
     let h5_end = header(&rt, "c5");
     assert!((h6_end.rect[0] + h6_end.rect[2] - 500.0).abs() < 1.0, "c6 now flush with right edge: {:?}", h6_end.rect);

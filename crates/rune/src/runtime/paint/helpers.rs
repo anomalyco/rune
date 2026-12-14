@@ -187,12 +187,27 @@ fn geometry_caret(
         Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
         _ => [cx / s, cy / s, 2.0 * scale, h / s],
     };
+    Some((geometry_caret_pixel_rect(r, [gx, gy, gh], scale, s, style), area))
+}
+
+/// Computes the painted caret rectangle `[x, y, w, h]` in device pixels for an `El::text_geometry`
+/// caret metric `[gx, gy, gh]` (field-local logical points) inside field rect `r` (device px).
+#[inline]
+pub(in crate::runtime::paint) fn geometry_caret_pixel_rect(
+    r: [f32; 4],
+    caret: [f32; 3],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> [f32; 4] {
+    let [gx, gy, gh] = caret;
+    let (px_x, cy, h) = (gx * scale * s, r[1] + gy * scale * s, gh * scale * s);
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = (width_pt * s * scale).max(1.0);
     let half = caret_center_offset_px(style, caret_w);
-    let caret_x = if half > 0.0 { r[0] + (px(gx) - half).max(0.0) } else { cx };
+    let caret_x = if half > 0.0 { r[0] + (px_x - half).max(0.0) } else { r[0] + px_x };
     let (caret_y, caret_h) = caret_vertical_span(cy, h, scale, s, style);
-    Some(([caret_x, caret_y, caret_w, caret_h], area))
+    [caret_x, caret_y, caret_w, caret_h]
 }
 
 /// Whether `looping`'s sampled value multiplies the element's opacity.

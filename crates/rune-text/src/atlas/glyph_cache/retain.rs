@@ -194,7 +194,7 @@ impl GlyphCache {
                 TextLayout::Paragraphs(p) => {
                     let g = group_count;
                     let mut any = false;
-                    for q in &p.paragraphs {
+                    for q in p.paragraphs.iter() {
                         if Rc::weak_count(&q.layout) > 0 {
                             para_groups.insert(Rc::as_ptr(&q.layout).addr(), g);
                             any = true;

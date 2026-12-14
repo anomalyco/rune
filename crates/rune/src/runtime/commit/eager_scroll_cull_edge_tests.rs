@@ -341,3 +341,191 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
         "revealing row-0/title must not materialize unrelated row-250/title"
     );
 }
+
+#[test]
+fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll() {
+    #[derive(Clone)]
+    struct IncState {
+        order: Vec<usize>,
+        rev: Vec<u32>,
+        focusable_row: usize,
+        header_tick: u32,
+    }
+
+    fn inc_view(s: &IncState, _: &mut Cx<IncState>) -> El {
+        let style = TextStyle::new(13.0, 400.0);
+        let rows = s.order.iter().map(|&id| {
+            let rev = s.rev[id];
+            let is_focusable = id == s.focusable_row;
+            crate::memo(format!("memo-row-{id}"), (rev, is_focusable), move || {
+                let mut r = row()
+                    .w_full()
+                    .h(ROW_H)
+                    .px(12.0)
+                    .center_y()
+                    .fill(if id % 2 == 0 { ROW_A } else { ROW_B })
+                    .child(
+                        text(format!("Item {id:04} r{rev}"))
+                            .key(format!("title-{id}"))
+                            .font(style)
+                            .color(Color::WHITE),
+                    );
+                if is_focusable {
+                    r = r.focusable(true);
+                }
+                r
+            })
+        });
+        col()
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                text(format!("hdr-{}", s.header_tick))
+                    .key("hdr")
+                    .font(style)
+                    .color(Color::WHITE),
+            )
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(col().key("rows").w_full().children(rows)),
+            )
+    }
+
+    let n = 500usize;
+    let init = IncState {
+        order: (0..n).collect(),
+        rev: vec![0; n],
+        focusable_row: 300,
+        header_tick: 0,
+    };
+    let mut culled = Runtime::new(init.clone(), inc_view, (960.0, 600.0), Env::new(true, 2.0));
+    let mut reference = Runtime::new(init, inc_view, (960.0, 600.0), Env::new(true, 2.0));
+    reference
+        .core_mut()
+        .commit
+        .eager_scroll_cull
+        .disable_for_test = true;
+    culled.frame(0.0);
+    reference.frame(0.0);
+
+    // Warm commit 2 so `row_ids_hash` holds committed non-zero NodeIds.
+    culled.update(|s, _| s.header_tick = 1);
+    reference.update(|s, _| s.header_tick = 1);
+    culled.frame(DT);
+    reference.frame(DT);
+
+    let ptr_warm = culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr();
+    assert!(
+        culled.core().commit.eager_scroll_cull.viewports()[0]
+            .pinned_children
+            .contains(&300),
+        "focusable offscreen row 300 must be statically pinned"
+    );
+    assert!(node_by_key(&culled, "title-200").text_layout().is_none());
+
+    // 1. Mutate one visible row and one offscreen row: must reuse `Rc<[RowSpan]>` with zero
+    //    reallocation and keep bit-exact parity with unculled reference.
+    culled.update(|s, _| {
+        s.rev[3] += 1;
+        s.rev[220] += 1;
+    });
+    reference.update(|s, _| {
+        s.rev[3] += 1;
+        s.rev[220] += 1;
+    });
+    culled.frame(DT);
+    reference.frame(DT);
+    assert_eq!(
+        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
+        ptr_warm,
+        "partial row mutation must reuse cached Rc<[RowSpan]>"
+    );
+    assert!(node_by_key(&culled, "title-220").text_layout().is_none());
+    assert_instances_bit_identical(
+        culled.instances(),
+        reference.instances(),
+        "partial row mutation",
+    );
+
+    // 2. Move focus to offscreen row 300 (keyed by `memo("memo-row-300", ..)`): focus lands
+    //    identically to the unculled reference while reusing `Rc<[RowSpan]>`.
+    culled.update(|_, tx| tx.focus("memo-row-300", true));
+    reference.update(|_, tx| tx.focus("memo-row-300", true));
+    culled.frame(DT);
+    reference.frame(DT);
+    assert_eq!(
+        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
+        ptr_warm,
+        "focus change must reuse cached Rc<[RowSpan]>"
+    );
+    let c_focus = culled.core().kbd.focus.path();
+    let r_focus = reference.core().kbd.focus.path();
+    assert!(
+        c_focus.is_some_and(|p| p.ends_with("memo-row-300")),
+        "Tx::focus must land on offscreen focusable memo-row-300, got {c_focus:?}"
+    );
+    assert_eq!(c_focus, r_focus);
+
+    // 3. Move static pin from row 300 to row 310 via memoized row rebuild.
+    culled.update(|s, _| s.focusable_row = 310);
+    reference.update(|s, _| s.focusable_row = 310);
+    culled.frame(DT);
+    reference.frame(DT);
+    let pinned = &culled.core().commit.eager_scroll_cull.viewports()[0].pinned_children;
+    assert!(
+        !pinned.contains(&300),
+        "row 300 must be unpinned after losing focusable"
+    );
+    assert!(
+        pinned.contains(&310),
+        "row 310 must be pinned after gaining focusable"
+    );
+    assert_eq!(
+        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
+        ptr_warm
+    );
+
+    // 4. Swap two memoized rows (unpinned row 250 and statically pinned row 310) with zero
+    //    per-row rebuilds: `row_ids_hash` must detect the swap and update `pinned_children`!
+    culled.update(|s, _| s.order.swap(250, 310));
+    reference.update(|s, _| s.order.swap(250, 310));
+    culled.frame(DT);
+    reference.frame(DT);
+    let pinned_after_swap = &culled.core().commit.eager_scroll_cull.viewports()[0].pinned_children;
+    assert!(
+        pinned_after_swap.contains(&250) && !pinned_after_swap.contains(&310),
+        "swapped memoized rows must refresh static pins via row_ids_hash: {pinned_after_swap:?}"
+    );
+    assert_eq!(
+        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
+        ptr_warm,
+        "row swap with identical spans still reuses Rc<[RowSpan]>"
+    );
+
+    // 5. Scroll offscreen rows into view and back offscreen, verifying bit-exact parity.
+    for y in [7_200.0, 0.0, 12_000.0] {
+        culled.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", y);
+        });
+        reference.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", y);
+        });
+        culled.frame(DT);
+        reference.frame(DT);
+        assert_instances_bit_identical(
+            culled.instances(),
+            reference.instances(),
+            &format!("incremental cull scroll y={y}"),
+        );
+    }
+}
