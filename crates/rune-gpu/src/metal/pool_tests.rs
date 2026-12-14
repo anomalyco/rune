@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::SharedTextureFence;
 use crate::lazy_init::{Subresource, SubresourceRange};
 
-use super::pool::{INLINE_SUBMIT_SLOTS, PoolStats, SubmitPool, SubmitSlots};
+use super::pool::{INLINE_SUBMIT_SLOTS, METAL_POOL_GAUGE, PoolStats, SubmitPool, SubmitSlots};
 use super::submit::{Keep, SLOT_PENDING, TextureUses};
 
 #[test]
@@ -84,6 +84,9 @@ fn keep_submit_slot_recycles_on_steady_submits_and_never_reuses_fenced_slot() {
     // (otherwise resetting to SLOT_PENDING would corrupt the live fence).
     keep.use_texture(&uses);
     let mut fence = uses.capture_fence();
+    // Hold a clone of the captured fence across the next allocation so the allocator cannot
+    // legitimately reuse `first_ptr` after `fence` promotes to `Idle`.
+    let held_fence = fence.clone();
     assert!(matches!(fence, SharedTextureFence::PendingEncode { .. }));
     keep.stamp_submit_with_pool(20, Some(&pool));
     assert_eq!(
@@ -107,6 +110,7 @@ fn keep_submit_slot_recycles_on_steady_submits_and_never_reuses_fenced_slot() {
         .spare_slot_ptr()
         .expect("uncontested cancelled slot must be reclaimed");
     assert_ne!(cancel_ptr, first_ptr);
+    drop(held_fence);
 
     // Unsubmitted cancellation WITH a live fence must NOT recycle the slot.
     keep.use_texture(&uses);
@@ -199,8 +203,24 @@ fn submit_pool_recycles_pass_bindings_and_pending_scratch_and_releases_on_trim()
     assert_eq!(reused_discards.as_ptr(), discard_ptr);
     pool.recycle_pending_discards(reused_discards);
 
+    assert_eq!(METAL_POOL_GAUGE.name(), "rune.gpu.metal.pool");
+    assert_eq!(METAL_POOL_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    if procwatch::gauges_enabled() {
+        assert!(
+            pool.gauge_bytes() > 0,
+            "pooled scratch must be accounted on rune.gpu.metal.pool"
+        );
+        assert!(METAL_POOL_GAUGE.get() >= pool.gauge_bytes() as i64);
+    }
+
     pool.trim();
     assert_eq!(pool.stats(), PoolStats::default());
+    assert_eq!(pool.gauge_bytes(), 0, "trim must zero rune.gpu.metal.pool lease");
+    drop(pool);
+    assert!(
+        METAL_POOL_GAUGE.get() >= 0,
+        "rune.gpu.metal.pool must never underflow"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -290,17 +310,40 @@ fn steady_metal_frames_reuse_rec_pass_descriptor_bindings_and_views_and_trim_on_
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 #[test]
-fn pooled_render_pass_descriptor_resets_depth_stencil_and_releases_attachments() {
-    use super::bench::gpu;
+fn pooled_render_pass_descriptor_resets_all_objc_attachments_and_releases_targets() {
+    use objc2_metal::{MTLCounterDontSample, MTLLoadAction, MTLStoreAction};
+
     use super::device::MetalDevice;
     use super::resource::{MetalTexture, MetalView};
 
-    let (device, queue) = gpu();
+    let adapter = pollster::block_on(super::instance().request_adapter(&Default::default())).unwrap();
+    let ts_feature = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: ts_feature,
+        ..Default::default()
+    }))
+    .unwrap();
     let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    let has_timestamps = !ts_feature.is_empty() && shared.counter_caps.timestamp_stage;
 
-    let color = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("pool reset color"),
+    let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pool reset msaa color"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let resolve_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pool reset resolve color"),
         size: wgpu::Extent3d {
             width: 16,
             height: 16,
@@ -313,33 +356,52 @@ fn pooled_render_pass_descriptor_resets_depth_stencil_and_releases_attachments()
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
-    let depth = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("pool reset depth"),
+    let depth_stencil = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pool reset depth stencil"),
         size: wgpu::Extent3d {
             width: 16,
             height: 16,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: 4,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
-    let color_view = color.create_view(&Default::default());
-    let depth_view = depth.create_view(&Default::default());
-    let depth_tex_weak = Arc::downgrade(&depth.as_custom::<MetalTexture>().unwrap().raw);
-    let depth_view_weak = Arc::downgrade(&depth_view.as_custom::<MetalView>().unwrap().raw);
+    let occlusion_qs = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("pool reset occlusion"),
+        ty: wgpu::QueryType::Occlusion,
+        count: 1,
+    });
+    let timestamp_qs = has_timestamps.then(|| {
+        device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("pool reset timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        })
+    });
 
-    // Pass 1 attaches color + depth, then retires and drops depth texture/view.
+    let msaa_view = msaa_color.create_view(&Default::default());
+    let resolve_view = resolve_color.create_view(&Default::default());
+    let ds_view = depth_stencil.create_view(&Default::default());
+    let ds_tex_weak = Arc::downgrade(&depth_stencil.as_custom::<MetalTexture>().unwrap().raw);
+    let ds_view_weak = Arc::downgrade(&ds_view.as_custom::<MetalView>().unwrap().raw);
+
+    // Pass 1 exercises color + MSAA resolve + depth + stencil + occlusion + optional timestamps.
     let mut enc1 = device.create_command_encoder(&Default::default());
     {
+        let ts_writes = timestamp_qs.as_ref().map(|qs| wgpu::RenderPassTimestampWrites {
+            query_set: qs,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        });
         let _pass = enc1.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("color+depth"),
+            label: Some("full attachments"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
-                resolve_target: None,
+                view: &msaa_view,
+                resolve_target: Some(&resolve_view),
                 depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
@@ -347,18 +409,23 @@ fn pooled_render_pass_descriptor_resets_depth_stencil_and_releases_attachments()
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
+                view: &ds_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
             }),
-            ..Default::default()
+            timestamp_writes: ts_writes,
+            occlusion_query_set: Some(&occlusion_qs),
+            multiview_mask: None,
         });
     }
     let idx1 = queue.submit([enc1.finish()]);
-    drop((depth_view, depth));
+    drop((ds_view, depth_stencil, msaa_view, msaa_color, occlusion_qs, timestamp_qs));
     device
         .poll(wgpu::PollType::Wait {
             submission_index: Some(idx1),
@@ -366,26 +433,66 @@ fn pooled_render_pass_descriptor_resets_depth_stencil_and_releases_attachments()
         })
         .unwrap();
 
-    // Pooled descriptor must have released the depth texture/view while staying parked in pool.
+    // Pooled descriptor must have cleared every Objective-C attachment property before parking.
     assert_eq!(shared.pool.stats().render_pass_descs, 1);
     assert_eq!(
-        depth_tex_weak.strong_count(),
+        ds_tex_weak.strong_count(),
         0,
-        "pooled descriptor must not retain depth MTLTexture"
+        "pooled descriptor must not retain depth-stencil MTLTexture"
     );
     assert_eq!(
-        depth_view_weak.strong_count(),
+        ds_view_weak.strong_count(),
         0,
-        "retired depth view must drop cleanly"
+        "retired depth-stencil view must drop cleanly"
     );
+    {
+        let lease = shared.pool.lease_render_pass_desc();
+        let d = lease.raw();
+        // SAFETY: index 0 always exists on `MTLRenderPassDescriptor::colorAttachments`.
+        let color0 = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        assert!(color0.texture().is_none(), "color[0].texture must be nil");
+        assert!(color0.resolveTexture().is_none(), "color[0].resolveTexture must be nil");
+        assert_eq!(color0.level(), 0);
+        assert_eq!(color0.slice(), 0);
+        assert_eq!(color0.depthPlane(), 0);
+        assert_eq!(color0.loadAction(), MTLLoadAction::DontCare);
+        assert_eq!(color0.storeAction(), MTLStoreAction::DontCare);
 
-    // Pass 2 reuses the same pooled descriptor for a color-only pass with zero Metal errors.
+        let depth_att = d.depthAttachment();
+        assert!(depth_att.texture().is_none(), "depthAttachment.texture must be nil");
+        assert_eq!(depth_att.loadAction(), MTLLoadAction::DontCare);
+        assert_eq!(depth_att.storeAction(), MTLStoreAction::DontCare);
+
+        let stencil_att = d.stencilAttachment();
+        assert!(stencil_att.texture().is_none(), "stencilAttachment.texture must be nil");
+        assert_eq!(stencil_att.loadAction(), MTLLoadAction::DontCare);
+        assert_eq!(stencil_att.storeAction(), MTLStoreAction::DontCare);
+
+        assert!(
+            d.visibilityResultBuffer().is_none(),
+            "visibilityResultBuffer must be nil"
+        );
+        if has_timestamps {
+            // SAFETY: attachment 0 always exists on `MTLRenderPassDescriptor::sampleBufferAttachments`.
+            let sample0 = unsafe { d.sampleBufferAttachments().objectAtIndexedSubscript(0) };
+            assert!(
+                sample0.sampleBuffer().is_none(),
+                "sampleBufferAttachments[0].sampleBuffer must be nil"
+            );
+            assert_eq!(sample0.startOfVertexSampleIndex(), MTLCounterDontSample);
+            assert_eq!(sample0.endOfVertexSampleIndex(), MTLCounterDontSample);
+            assert_eq!(sample0.startOfFragmentSampleIndex(), MTLCounterDontSample);
+            assert_eq!(sample0.endOfFragmentSampleIndex(), MTLCounterDontSample);
+        }
+    }
+
+    // Pass 2 reuses the same pooled descriptor for a plain 1x color-only pass with zero Metal errors.
     let mut enc2 = device.create_command_encoder(&Default::default());
     {
         let _pass = enc2.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("color-only reuse"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
+                view: &resolve_view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {

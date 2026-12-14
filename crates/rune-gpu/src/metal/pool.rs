@@ -7,9 +7,7 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -39,6 +37,16 @@ const MAX_POOLED_DRAWABLE_TEXTURES: usize = 4;
 const MAX_POOLED_VIEWS: usize = 8;
 const MAX_POOLED_PENDING_VECS: usize = 4;
 const PENDING_VEC_TRIM_CAP: usize = 256;
+const ARC_HEADER_BYTES: usize = 2 * std::mem::size_of::<usize>();
+
+/// Rust-heap breakdown gauge tracking pooled native Metal steady-frame submission scratch
+/// (`SubmitSlot`, `Rec`, `PassBindings`, `TextureRaw`, `ViewRaw`, and pending-op vector capacity).
+pub(super) static METAL_POOL_GAUGE: procwatch::Gauge =
+    procwatch::Gauge::heap("rune.gpu.metal.pool");
+
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * std::mem::size_of::<T>()
+}
 
 /// Small-buffer-optimized storage for `Keep::submit_slots`.
 #[derive(Debug, Default)]
@@ -283,7 +291,6 @@ impl Drop for RenderPassDescLease<'_> {
     }
 }
 
-#[derive(Default)]
 struct PoolInner {
     submit_slots: Vec<crate::SubmitSlot>,
     recs: Vec<Arc<Mutex<Rec>>>,
@@ -294,6 +301,65 @@ struct PoolInner {
     pending_inits: Vec<Vec<(Arc<TextureRaw>, SubresourceRange)>>,
     pending_cpu_zeroes: Vec<Vec<(Arc<TextureRaw>, SubresourceRange)>>,
     pending_discards: Vec<Vec<(Arc<TextureRaw>, Subresource)>>,
+    lease: procwatch::Lease,
+}
+
+impl Default for PoolInner {
+    fn default() -> Self {
+        Self {
+            submit_slots: Vec::new(),
+            recs: Vec::new(),
+            render_pass_descs: Vec::new(),
+            pass_bindings: Vec::new(),
+            drawable_textures: Vec::new(),
+            views: Vec::new(),
+            pending_inits: Vec::new(),
+            pending_cpu_zeroes: Vec::new(),
+            pending_discards: Vec::new(),
+            lease: procwatch::Lease::empty(&METAL_POOL_GAUGE),
+        }
+    }
+}
+
+impl PoolInner {
+    fn estimated_bytes(&self) -> usize {
+        let mut bytes = vec_bytes(&self.submit_slots)
+            + self.submit_slots.len() * (ARC_HEADER_BYTES + std::mem::size_of::<AtomicU64>())
+            + vec_bytes(&self.recs)
+            + self.recs.len() * (ARC_HEADER_BYTES + std::mem::size_of::<Mutex<Rec>>())
+            + vec_bytes(&self.render_pass_descs)
+            + vec_bytes(&self.pass_bindings)
+            + vec_bytes(&self.drawable_textures)
+            + self.drawable_textures.len() * (ARC_HEADER_BYTES + std::mem::size_of::<TextureRaw>())
+            + vec_bytes(&self.views)
+            + self.views.len() * (ARC_HEADER_BYTES + std::mem::size_of::<ViewRaw>())
+            + vec_bytes(&self.pending_inits)
+            + vec_bytes(&self.pending_cpu_zeroes)
+            + vec_bytes(&self.pending_discards);
+        for rec in &self.recs {
+            if let Some(guard) = rec.try_lock() {
+                bytes += guard.heap_bytes();
+            }
+        }
+        for v in &self.pending_inits {
+            bytes += vec_bytes(v);
+        }
+        for v in &self.pending_cpu_zeroes {
+            bytes += vec_bytes(v);
+        }
+        for v in &self.pending_discards {
+            bytes += vec_bytes(v);
+        }
+        bytes
+    }
+
+    fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let bytes = self.estimated_bytes();
+        self.lease.set(bytes);
+    }
 }
 
 /// Snapshot of pooled object counts for unit tests.
@@ -345,7 +411,12 @@ fn prepare_pending_vec<T>(mut vec: Vec<T>) -> Option<Vec<T>> {
 
 impl SubmitPool {
     pub(super) fn take_submit_slot(&self) -> Option<crate::SubmitSlot> {
-        self.inner.lock().submit_slots.pop()
+        let mut inner = self.inner.lock();
+        let slot = inner.submit_slots.pop();
+        if slot.is_some() {
+            inner.sync_gauge();
+        }
+        slot
     }
 
     /// Reclaims `slot` into the free-list only when uniquely owned (`Arc::get_mut` succeeds),
@@ -359,11 +430,17 @@ impl SubmitPool {
         let mut inner = self.inner.lock();
         if inner.submit_slots.len() < MAX_POOLED_SUBMIT_SLOTS {
             inner.submit_slots.push(slot);
+            inner.sync_gauge();
         }
     }
 
     pub(super) fn take_rec(&self) -> Option<Arc<Mutex<Rec>>> {
-        self.inner.lock().recs.pop()
+        let mut inner = self.inner.lock();
+        let rec = inner.recs.pop();
+        if rec.is_some() {
+            inner.sync_gauge();
+        }
+        rec
     }
 
     pub(super) fn recycle_rec(&self, mut rec: Arc<Mutex<Rec>>) {
@@ -377,16 +454,21 @@ impl SubmitPool {
         let mut inner = self.inner.lock();
         if inner.recs.len() < MAX_POOLED_RECS {
             inner.recs.push(rec);
+            inner.sync_gauge();
         }
     }
 
     pub(super) fn lease_render_pass_desc(&self) -> RenderPassDescLease<'_> {
-        let desc = self
-            .inner
-            .lock()
-            .render_pass_descs
-            .pop()
-            .unwrap_or_else(PooledRenderPassDesc::new);
+        // Release the pool mutex before allocating a fresh Objective-C descriptor.
+        let pooled = {
+            let mut inner = self.inner.lock();
+            let desc = inner.render_pass_descs.pop();
+            if desc.is_some() {
+                inner.sync_gauge();
+            }
+            desc
+        };
+        let desc = pooled.unwrap_or_else(PooledRenderPassDesc::new);
         RenderPassDescLease {
             pool: self,
             inner: Some(desc),
@@ -397,6 +479,7 @@ impl SubmitPool {
         let mut inner = self.inner.lock();
         if inner.render_pass_descs.len() < MAX_POOLED_PASS_DESCS {
             inner.render_pass_descs.push(desc);
+            inner.sync_gauge();
         } else {
             drop(inner);
             autoreleasepool(|_| drop(desc));
@@ -404,7 +487,16 @@ impl SubmitPool {
     }
 
     pub(super) fn take_pass_bindings(&self) -> PassBindings {
-        match self.inner.lock().pass_bindings.pop() {
+        // Release the pool mutex before synchronizing buffer-swap state or constructing fresh bindings.
+        let pooled = {
+            let mut inner = self.inner.lock();
+            let bindings = inner.pass_bindings.pop();
+            if bindings.is_some() {
+                inner.sync_gauge();
+            }
+            bindings
+        };
+        match pooled {
             Some(mut bindings) => {
                 bindings.sync_swaps();
                 bindings
@@ -418,6 +510,7 @@ impl SubmitPool {
         let mut inner = self.inner.lock();
         if inner.pass_bindings.len() < MAX_POOLED_PASS_BINDINGS {
             inner.pass_bindings.push(bindings);
+            inner.sync_gauge();
         }
     }
 
@@ -428,7 +521,14 @@ impl SubmitPool {
         usage: wgpu::TextureUsages,
     ) -> Arc<TextureRaw> {
         let fresh = TextureRaw::drawable(raw, format, usage);
-        let recycled = self.inner.lock().drawable_textures.pop();
+        let recycled = {
+            let mut inner = self.inner.lock();
+            let slot = inner.drawable_textures.pop();
+            if slot.is_some() {
+                inner.sync_gauge();
+            }
+            slot
+        };
         if let Some(mut slot) = recycled
             && let Some(inner) = Arc::get_mut(&mut slot)
         {
@@ -442,23 +542,34 @@ impl SubmitPool {
         let Some(inner) = Arc::get_mut(&mut raw) else {
             return;
         };
-        inner.uses = None;
-        inner.lazy_init = None;
-        inner.owner = None;
-        inner.live = None;
-        inner.drawable = false;
+        // Release the Metal texture BEFORE dropping `owner` so external backing memory stays
+        // valid for the full Objective-C lifetime of the texture.
         let mtl = inner.raw.take();
         if mtl.is_some() {
             autoreleasepool(|_| drop(mtl));
         }
+        let owner = inner.owner.take();
+        inner.uses = None;
+        inner.lazy_init = None;
+        inner.live = None;
+        inner.drawable = false;
+        drop(owner);
         let mut pool = self.inner.lock();
         if pool.drawable_textures.len() < MAX_POOLED_DRAWABLE_TEXTURES {
             pool.drawable_textures.push(raw);
+            pool.sync_gauge();
         }
     }
 
     pub(super) fn make_view_raw(&self, fresh: ViewRaw) -> Arc<ViewRaw> {
-        let recycled = self.inner.lock().views.pop();
+        let recycled = {
+            let mut inner = self.inner.lock();
+            let slot = inner.views.pop();
+            if slot.is_some() {
+                inner.sync_gauge();
+            }
+            slot
+        };
         if let Some(mut slot) = recycled
             && let Some(inner) = Arc::get_mut(&mut slot)
         {
@@ -472,22 +583,35 @@ impl SubmitPool {
         let Some(inner) = Arc::get_mut(&mut view) else {
             return;
         };
-        inner.uses = None;
-        inner.texture = None;
-        inner.owner = None;
-        inner.drawable = false;
+        // Release the Metal texture BEFORE dropping `owner` or parent `texture` so CoreVideo /
+        // external backing owners are never reclaimed while Metal still holds the texture.
         let mtl = inner.raw.take();
         if mtl.is_some() {
             autoreleasepool(|_| drop(mtl));
         }
+        let texture = inner.texture.take();
+        let owner = inner.owner.take();
+        inner.uses = None;
+        inner.drawable = false;
+        drop(texture);
+        drop(owner);
         let mut pool = self.inner.lock();
         if pool.views.len() < MAX_POOLED_VIEWS {
             pool.views.push(view);
+            pool.sync_gauge();
         }
     }
 
     pub(super) fn take_pending_inits(&self) -> Vec<(Arc<TextureRaw>, SubresourceRange)> {
-        self.inner.lock().pending_inits.pop().unwrap_or_default()
+        let pooled = {
+            let mut inner = self.inner.lock();
+            let v = inner.pending_inits.pop();
+            if v.is_some() {
+                inner.sync_gauge();
+            }
+            v
+        };
+        pooled.unwrap_or_default()
     }
 
     pub(super) fn recycle_pending_inits(&self, vec: Vec<(Arc<TextureRaw>, SubresourceRange)>) {
@@ -495,12 +619,21 @@ impl SubmitPool {
             let mut inner = self.inner.lock();
             if inner.pending_inits.len() < MAX_POOLED_PENDING_VECS {
                 inner.pending_inits.push(vec);
+                inner.sync_gauge();
             }
         }
     }
 
     pub(super) fn take_pending_cpu_zeroes(&self) -> Vec<(Arc<TextureRaw>, SubresourceRange)> {
-        self.inner.lock().pending_cpu_zeroes.pop().unwrap_or_default()
+        let pooled = {
+            let mut inner = self.inner.lock();
+            let v = inner.pending_cpu_zeroes.pop();
+            if v.is_some() {
+                inner.sync_gauge();
+            }
+            v
+        };
+        pooled.unwrap_or_default()
     }
 
     pub(super) fn recycle_pending_cpu_zeroes(
@@ -511,12 +644,21 @@ impl SubmitPool {
             let mut inner = self.inner.lock();
             if inner.pending_cpu_zeroes.len() < MAX_POOLED_PENDING_VECS {
                 inner.pending_cpu_zeroes.push(vec);
+                inner.sync_gauge();
             }
         }
     }
 
     pub(super) fn take_pending_discards(&self) -> Vec<(Arc<TextureRaw>, Subresource)> {
-        self.inner.lock().pending_discards.pop().unwrap_or_default()
+        let pooled = {
+            let mut inner = self.inner.lock();
+            let v = inner.pending_discards.pop();
+            if v.is_some() {
+                inner.sync_gauge();
+            }
+            v
+        };
+        pooled.unwrap_or_default()
     }
 
     pub(super) fn recycle_pending_discards(&self, vec: Vec<(Arc<TextureRaw>, Subresource)>) {
@@ -524,6 +666,7 @@ impl SubmitPool {
             let mut inner = self.inner.lock();
             if inner.pending_discards.len() < MAX_POOLED_PENDING_VECS {
                 inner.pending_discards.push(vec);
+                inner.sync_gauge();
             }
         }
     }
@@ -533,9 +676,15 @@ impl SubmitPool {
     pub(super) fn trim(&self) {
         let drained = {
             let mut inner = self.inner.lock();
+            inner.lease.set(0);
             std::mem::take(&mut *inner)
         };
         autoreleasepool(|_| drop(drained));
+    }
+
+    #[cfg(test)]
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.inner.lock().lease.bytes()
     }
 
     #[cfg(test)]

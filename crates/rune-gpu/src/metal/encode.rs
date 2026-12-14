@@ -188,6 +188,14 @@ impl Rec {
             && self.pending_discards.is_empty()
     }
 
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.signals.capacity() * std::mem::size_of::<(Obj<dyn MTLEvent>, u64)>()
+            + self.rt_dependencies.capacity() * std::mem::size_of::<Arc<super::ray_query::BlasRaw>>()
+            + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
+            + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
+            + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
+    }
+
     pub(super) fn is_poisoned(&self) -> bool { matches!(self.open, Open::Poisoned) }
 
     /// Poisons the encoder after a `nil` command buffer or encoder, balancing `Shared::recording`
