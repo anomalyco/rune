@@ -881,61 +881,62 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     assert_eq!(rt_hid_short.core().text.cached_layout_count(), 0);
     assert_eq!(rt_hid_long.core().text.cached_layout_count(), 0);
 
-    // 6. Auto-sized hidden single-line secure inputs (no fixed width) must also emit bit-identical
-    //    constant-mask caret metadata across short ("a") vs long ("hunter2-very-long-secret")
-    //    secrets despite differing auto-sized box widths.
-    fn auto_hidden_view(s: &SingleState, _: &mut Cx<SingleState>) -> El {
+    // 6. Auto-sized hidden single-line secure inputs (start, centered, and end-aligned) emit
+    //    bit-identical constant-mask caret metadata across short ("a") vs long secrets even when
+    //    live auto-sized box widths and x0 origins differ.
+    struct AutoHiddenState {
+        field: TextEdit,
+        align: u8,
+    }
+    fn auto_hidden_view(s: &AutoHiddenState, _: &mut Cx<AutoHiddenState>) -> El {
         let style = TextStyle::new(14.0, 400.0);
-        col().size(320.0, 80.0).items_start().child(
+        let box_el = col().size(320.0, 80.0);
+        let box_el = match s.align {
+            0 => box_el.items_start(),
+            1 => box_el.items_center(),
+            _ => box_el.items_end(),
+        };
+        box_el.child(
             text_input(&s.field, style)
                 .key("pw")
                 .single_line()
                 .secure()
                 .padding(6.0)
-                .on_edit(|st: &mut SingleState| &mut st.field),
+                .on_edit(|st: &mut AutoHiddenState| &mut st.field),
         )
     }
-    let make_auto_hidden = |secret: &str, pos: usize| {
-        let mut field = TextEdit::new(secret).secure();
-        field.focused = true;
-        field.set_selection(pos, pos);
-        let mut rt = Runtime::with_text(
-            SingleState { field },
-            auto_hidden_view,
-            (320.0, 80.0),
-            Env::new(true, 1.0),
-            inter_ts(),
-        );
-        rt.window_focus(true);
-        rt
-    };
-    let mut rt_ah_short = make_auto_hidden("a", 1);
-    let mut rt_ah_long = make_auto_hidden("hunter2-very-long-secret", 15);
-    let ah_short = rt_ah_short.frame_snapshot(0.0).snapshot;
-    let ah_long = rt_ah_long.frame_snapshot(0.0).snapshot;
-    let ah_w_short = rt_ah_short
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("pw"))
-        .unwrap()
-        .rect[2];
-    let ah_w_long = rt_ah_long
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("pw"))
-        .unwrap()
-        .rect[2];
-    assert!(
-        ah_w_long - ah_w_short > 40.0,
-        "expected auto-sized hidden fields to differ in width ({ah_w_short} vs {ah_w_long})"
-    );
-    let ah_meta = caret_meta(&ah_short);
-    assert_eq!(ah_meta.0, Some(0));
-    assert_eq!(ah_meta.1, Some(MULTILINE_SECURE_MASK.len()));
-    assert!(ah_meta.2.is_some());
-    assert_eq!(caret_meta(&ah_long), ah_meta);
-    assert_eq!(rt_ah_short.core().text.cached_layout_count(), 0);
-    assert_eq!(rt_ah_long.core().text.cached_layout_count(), 0);
+    for align in [0u8, 1, 2] {
+        let make_ah = |secret: &str, pos: usize| {
+            let mut field = TextEdit::new(secret).secure();
+            field.focused = true;
+            field.set_selection(pos, pos);
+            let mut rt = Runtime::with_text(
+                AutoHiddenState { field, align },
+                auto_hidden_view,
+                (320.0, 80.0),
+                Env::new(true, 1.0),
+                inter_ts(),
+            );
+            rt.window_focus(true);
+            rt
+        };
+        let mut rt_s = make_ah("a", 1);
+        let mut rt_l = make_ah("hunter2-very-long-secret", 15);
+        let snap_s = rt_s.frame_snapshot(0.0).snapshot;
+        let snap_l = rt_l.frame_snapshot(0.0).snapshot;
+        let rect_s = rt_s.elements().into_iter().find(|e| e.key.as_deref() == Some("pw")).unwrap().rect;
+        let rect_l = rt_l.elements().into_iter().find(|e| e.key.as_deref() == Some("pw")).unwrap().rect;
+        assert!(rect_l[2] - rect_s[2] > 40.0, "align={align}: live widths must differ");
+        if align > 0 {
+            assert!(rect_s[0] - rect_l[0] > 20.0, "align={align}: live x0 must shift");
+        }
+        let meta = caret_meta(&snap_s);
+        assert_eq!((meta.0, meta.1), (Some(0), Some(MULTILINE_SECURE_MASK.len())));
+        assert!(meta.2.is_some());
+        assert_eq!(caret_meta(&snap_l), meta, "align={align}: hidden caret metadata must match");
+        assert_eq!(rt_s.core().text.cached_layout_count(), 0);
+        assert_eq!(rt_l.core().text.cached_layout_count(), 0);
+    }
 
     rt_mw.update(|s, _| s.field.set_selection(0, 3));
     rt_mn.update(|s, _| s.field.set_selection(0, 1));
