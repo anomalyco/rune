@@ -519,7 +519,11 @@ pub(crate) enum Input {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     FileResized(Box<(std::path::PathBuf, ResizeTarget, ImageLimits)>),
     /// `ImageCache::url`, and `ImageCache::file` on web.
-    Url(String, u32),
+    Url(
+        String,
+        #[cfg_attr(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")), allow(dead_code))]
+        u32,
+    ),
     /// `ImageCache::file_with_limits` on web.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     UrlLimited(Box<(String, u32, ImageLimits)>),
