@@ -368,7 +368,7 @@ impl ApplicationDelegate {
         if !self.ivars().event_handler.in_use() {
             self.handle_event(event);
         } else {
-            tracing::debug!(?event, "had to queue event since another is currently being handled");
+            crate::tracing::debug!(?event, "had to queue event since another is currently being handled");
             let this = self.retain();
             self.ivars().run_loop.queue_closure(move || this.handle_event(event));
         }
@@ -524,10 +524,10 @@ fn window_activation_hack(app: &NSApplication) {
             window.canBecomeKeyWindow(),
             wants_initial_activation,
         ) {
-            tracing::trace!("Activating visible window");
+            crate::tracing::trace!("Activating visible window");
             window.makeKeyAndOrderFront(None);
         } else {
-            tracing::trace!("Skipping activating invisible or inactive window");
+            crate::tracing::trace!("Skipping activating invisible or inactive window");
         }
     })
 }

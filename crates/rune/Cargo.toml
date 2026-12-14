@@ -241,7 +241,7 @@ dbus = ["dep:async-channel", "dep:async-executor", "dep:async-io", "dep:futures-
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (x11rb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
-# through Wayland's data-control protocol (wl-clipboard-rs: text, HTML, files and PNG images).
+# through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an

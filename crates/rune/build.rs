@@ -138,7 +138,7 @@ fn desktop_embed_cfg() {
 
 /// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where X11 windows, overlays,
 /// shortcuts, pointer queries and arboard's clipboard are compiled in. `cfg(wayland_only)`: the
-/// same targets without it, Wayland only, with the clipboard on wl-clipboard-rs (Cargo.toml, `x11`).
+/// same targets without it, Wayland only, with the clipboard on Wayland data-control (Cargo.toml, `x11`).
 fn x11_cfg() {
     println!("cargo::rustc-check-cfg=cfg(x11)");
     println!("cargo::rustc-check-cfg=cfg(wayland_only)");

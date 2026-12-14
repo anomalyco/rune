@@ -7,7 +7,7 @@ fn main() {
 
 /// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where X11 clipboard and `arboard`
 /// are compiled in. `cfg(wayland_only)`: the same targets without it, Wayland only, with the
-/// primary-selection fallback on `wl-clipboard-rs`.
+/// primary-selection fallback on Wayland data-control (`ext_data_control_v1` / `zwlr_data_control_v1`).
 fn x11_cfg() {
     println!("cargo::rustc-check-cfg=cfg(x11)");
     println!("cargo::rustc-check-cfg=cfg(wayland_only)");

@@ -65,7 +65,7 @@ unsafe fn try_cursor_from_selector(sel: Sel) -> Option<Retained<NSCursor>> {
         let cursor: Option<Retained<NSCursor>> = unsafe { msg_send![cls, performSelector: sel] };
         cursor
     } else {
-        tracing::warn!("cursor `{sel}` appears to be invalid");
+        crate::tracing::warn!("cursor `{sel}` appears to be invalid");
         None
     }
 }
