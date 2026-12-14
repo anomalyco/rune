@@ -247,7 +247,7 @@ impl TextSystem {
                 .map(|l| &l.content);
             prev
                 .filter(|_| no_pills_or_blocks)
-                .and_then(|p| reuse_bounds(p, content, hint, lazy_source, rebreak || rebreak_first, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
+                .and_then(|p| reuse_bounds(p, content, hint, lazy_source, rebreak || rebreak_first, spec.shape_key, &layout_spans, layout_disjoint, style_key, forced, start_flow, &mut self.last_diff))
         };
         if let Some(b) = bounds
             && prev_rc.is_some()
