@@ -160,3 +160,78 @@ fn classify_caret_key_on_paragraph_platform_modifier_matrix() {
         assert_eq!(classify_caret_key_on(&ev(Key::Down, shift), platform, false), Some((CaretMove::Down, true)));
     }
 }
+
+#[test]
+fn paragraph_navigation_concealed_newlines_and_crlf() {
+    let ev = |key: Key, mods: Mods| KeyEvent { key, mods };
+    let opt = Mods { alt: true, ..Mods::default() };
+    let ctrl_cmd = Mods { ctrl: true, cmd: true, ..Mods::default() };
+    let ctrl_shift = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
+
+    // Directional snapping across concealed newlines prevents trapping the caret on either edge.
+    let mut e = TextEdit::new("a\nbcde\nz").with_concealed([1..6]);
+    e.set_caret(1);
+    e.key_in_on(&ev(Key::Down, ctrl_cmd), None, KeyPlatform::Linux);
+    assert_eq!((e.anchor, e.focus), (6, 6), "Ctrl+Down must snap forward past concealed 1..6");
+    e.key_in_on(&ev(Key::Down, ctrl_cmd), None, KeyPlatform::Linux);
+    assert_eq!(e.focus, 7);
+    e.key_in_on(&ev(Key::Down, ctrl_cmd), None, KeyPlatform::Linux);
+    assert_eq!(e.focus, 8);
+    e.set_caret(6);
+    e.key_in_on(&ev(Key::Up, ctrl_cmd), None, KeyPlatform::Linux);
+    assert_eq!((e.anchor, e.focus), (1, 1), "Ctrl+Up must snap backward past concealed 1..6");
+    e.key_in_on(&ev(Key::Up, ctrl_cmd), None, KeyPlatform::Linux);
+    assert_eq!(e.focus, 0);
+    e.set_caret(1);
+    e.key_in_on(&ev(Key::Down, ctrl_shift), None, KeyPlatform::Linux);
+    assert_eq!((e.anchor, e.focus), (1, 6));
+
+    // macOS Option+Down/Up over concealed range hiding both newlines (`1..7`).
+    let mut mac_c = TextEdit::new("a\nbcde\nz").with_concealed([1..7]);
+    mac_c.set_caret(1);
+    mac_c.key_in_on(&ev(Key::Down, opt), None, KeyPlatform::Mac);
+    assert_eq!(mac_c.focus, 7);
+    mac_c.key_in_on(&ev(Key::Down, opt), None, KeyPlatform::Mac);
+    assert_eq!(mac_c.focus, 8);
+    mac_c.set_caret(7);
+    mac_c.key_in_on(&ev(Key::Up, opt), None, KeyPlatform::Mac);
+    assert_eq!(mac_c.focus, 1);
+    mac_c.key_in_on(&ev(Key::Up, opt), None, KeyPlatform::Mac);
+    assert_eq!(mac_c.focus, 0);
+
+    // CRLF consistency: macOS Option+Down lands before `\r\n` (never between `\r` and `\n`),
+    // and both platforms skip `\r\n` cleanly across non-empty and empty paragraphs.
+    let mut crlf = TextEdit::new("abc\r\ndef\r\nghi");
+    crlf.set_caret(1);
+    for exp in [3, 8, 13] {
+        crlf.key_in_on(&ev(Key::Down, opt), None, KeyPlatform::Mac);
+        assert_eq!(crlf.focus, exp);
+    }
+    crlf.set_caret(11);
+    for exp in [10, 5, 0] {
+        crlf.key_in_on(&ev(Key::Up, opt), None, KeyPlatform::Mac);
+        assert_eq!(crlf.focus, exp);
+    }
+    crlf.set_caret(1);
+    for exp in [5, 10, 13] {
+        crlf.key_in_on(&ev(Key::Down, ctrl_cmd), None, KeyPlatform::Windows);
+        assert_eq!(crlf.focus, exp);
+    }
+
+    let mut empty_crlf = TextEdit::new("abc\r\n\r\ndef");
+    empty_crlf.set_caret(0);
+    for exp in [3, 5, 10] {
+        empty_crlf.key_in_on(&ev(Key::Down, opt), None, KeyPlatform::Mac);
+        assert_eq!(empty_crlf.focus, exp);
+    }
+    empty_crlf.set_caret(0);
+    for exp in [5, 7, 10] {
+        empty_crlf.key_in_on(&ev(Key::Down, ctrl_cmd), None, KeyPlatform::Windows);
+        assert_eq!(empty_crlf.focus, exp);
+    }
+    empty_crlf.set_caret(7);
+    for exp in [5, 0] {
+        empty_crlf.key_in_on(&ev(Key::Up, ctrl_cmd), None, KeyPlatform::Windows);
+        assert_eq!(empty_crlf.focus, exp);
+    }
+}

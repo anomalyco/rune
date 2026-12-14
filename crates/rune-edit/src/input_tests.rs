@@ -953,11 +953,11 @@ fn paragraph_navigation_platform_semantics_selection_multi_caret_and_secure() {
     e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
     assert_eq!((e.focus, e.secondary_carets().map(|(_, f, _)| f).collect::<Vec<_>>()), (0, vec![p1 + 1]));
     e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
-    assert_eq!((e.focus, e.has_secondary_carets()), (0, false));
+    assert_eq!((e.focus, e.has_extra_carets()), (0, false));
     e.set_caret(2);
     e.key_in_read_only_on(&key(Key::Down, ctrl_cmd), flow, KeyPlatform::Linux);
     assert_eq!((e.focus, e.text.as_str()), (p1 + 1, text));
-    let mut sec = TextEdit::new("secret1\nsecret2").secure();
+    let mut sec = TextEdit::new("secret1\nsecret2").secure(); sec.set_single_line(false);
     assert_eq!((sec.paragraph_jump(3, false, true), sec.paragraph_jump(3, true, false)), (0, sec.text.len()));
     sec.key_in_on(&key(Key::Up, opt_s), None, KeyPlatform::Mac); assert_eq!((sec.anchor, sec.focus), (0, sec.text.len()));
     sec.key_in_on(&key(Key::Down, ctrl_cmd), None, KeyPlatform::Linux); assert_eq!((sec.anchor, sec.focus), (sec.text.len(), sec.text.len()));

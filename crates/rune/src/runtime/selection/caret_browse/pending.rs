@@ -23,6 +23,15 @@ pub(crate) enum Landing {
     WordForward,
     /// Crossing a row boundary backward by word (`Ctrl/Option+Left` takes the last word's start).
     WordBackward,
+    /// Crossing a row boundary forward by paragraph (`Option+Down` on macOS takes the first
+    /// text's first paragraph end; `Ctrl+Down` elsewhere lands at byte 0).
+    ParagraphForward,
+    /// Crossing a row boundary backward by paragraph (`Option/Ctrl+Up` takes the last text's
+    /// last paragraph start).
+    ParagraphBackward,
+    /// Stepping by paragraph from an offscreen focus at `offset` inside `Target::rel_path` once
+    /// its row is remounted.
+    ParagraphStep { offset: usize, down: bool },
     /// First visual line of the row's first selectable text at unscrolled `goal_x` (Down).
     TopAtX(f32),
     /// Last visual line of the row's last selectable text at unscrolled `goal_x` (Up).
@@ -139,8 +148,9 @@ fn scroll_effect(target: &Target) -> Effect {
     let (page_y, down) = match target.landing {
         Landing::PageAt { list_y, down, .. } => (Some(list_y), down),
         Landing::Start => (None, target.scan_dir >= 0),
-        Landing::WordForward | Landing::TopAtX(_) => (None, true),
-        Landing::End | Landing::WordBackward | Landing::BottomAtX(_) => (None, false),
+        Landing::WordForward | Landing::ParagraphForward | Landing::TopAtX(_) => (None, true),
+        Landing::End | Landing::WordBackward | Landing::ParagraphBackward | Landing::BottomAtX(_) => (None, false),
+        Landing::ParagraphStep { down, .. } => (None, down),
         Landing::ExactOffset { .. } => (None, target.scan_dir >= 0),
     };
     Effect::ScrollAndMount {

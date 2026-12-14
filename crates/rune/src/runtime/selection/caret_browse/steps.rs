@@ -8,11 +8,11 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::text::TextLayout;
 
-fn para_start(s: &str, at: usize) -> usize {
+pub(super) fn para_start(s: &str, at: usize) -> usize {
     s[..at].rfind('\n').map_or(0, |k| k + 1)
 }
 
-fn para_end(s: &str, at: usize) -> usize {
+pub(super) fn para_end(s: &str, at: usize) -> usize {
     match s[at..].find('\n') {
         Some(k) => {
             let nl = at + k;

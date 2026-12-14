@@ -281,28 +281,40 @@ impl TextEdit {
         if self.is_masked() {
             return if down { self.text.len() } else { 0 };
         }
-        let at = at.min(self.text.len());
+        let b = self.text.as_bytes();
+        let at = at.min(b.len());
+        let crlf_end = |pos: usize| {
+            let nl = self.paragraph_end(pos);
+            if nl > pos && nl < b.len() && b[nl] == b'\n' && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+        };
+        let after_break = |end: usize| {
+            if b.get(end) == Some(&b'\r') && b.get(end + 1) == Some(&b'\n') {
+                (end + 2).min(b.len())
+            } else {
+                (end + 1).min(b.len())
+            }
+        };
         if !down {
             let start = self.paragraph_start(at);
             if at > start {
                 start
             } else if start > 0 {
-                self.paragraph_start(start - 1)
+                let prev = if start >= 2 && b[start - 2] == b'\r' { start - 2 } else { start - 1 };
+                self.paragraph_start(prev)
             } else {
                 0
             }
         } else if macos {
-            let end = self.paragraph_end(at);
+            let end = crlf_end(at);
             if at < end {
                 end
-            } else if end < self.text.len() {
-                self.paragraph_end((end + 1).min(self.text.len()))
+            } else if end < b.len() {
+                crlf_end(after_break(end))
             } else {
                 end
             }
         } else {
-            let end = self.paragraph_end(at);
-            (end + 1).min(self.text.len())
+            after_break(crlf_end(at))
         }
     }
 
