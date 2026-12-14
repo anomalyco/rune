@@ -111,7 +111,6 @@ impl Host {
         #[cfg(target_os = "windows")]
         if !drew
             && visible
-            && !self.closing_at_creation()
             && !self.life.finished()
             && !event_loop.exiting()
             && self.win.as_ref().is_some_and(|w| {
@@ -133,7 +132,6 @@ impl Host {
         if !drew
             && visible
             && !self.wayland
-            && !self.closing_at_creation()
             && !self.life.finished()
             && !event_loop.exiting()
             && self.win.as_ref().is_some_and(|w| {
