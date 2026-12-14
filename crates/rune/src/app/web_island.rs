@@ -67,13 +67,16 @@ impl IslandControl {
     pub(crate) fn mark_mounted(&self, mounted: bool) {
         if mounted {
             *crate::sync::lock_unpoisoned(&self.error) = None;
+        } else {
+            *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         self.mounted.store(mounted, Ordering::Release);
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
     pub(crate) fn fail(&self, err: impl Into<String>) {
         *crate::sync::lock_unpoisoned(&self.error) = Some(err.into());
+        *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.mounted.store(false, Ordering::Release);
     }
 
@@ -426,3 +429,37 @@ impl<S: 'static> WebIsland<S> {
         self
     }
 }
+
+/// Routing target for an incoming browser `WindowEvent` identified by its `WindowId`.
+///
+/// Distinguishes live sibling islands, the active primary window, and stale events arriving for a
+/// closed island or retired primary window so stale events are never misrouted to the primary
+/// canvas.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebWindowEventTarget {
+    Island,
+    Primary,
+    Stale,
+}
+
+/// Classifies an incoming browser `WindowEvent` by whether its `window_id` belongs to a live
+/// sibling island, the active primary window, or a closed/stale window.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+pub(crate) fn classify_web_window_event<Id: Copy + Eq>(
+    is_live_island: bool,
+    primary_window_id: Option<Id>,
+    event_window_id: Id,
+) -> WebWindowEventTarget {
+    if is_live_island {
+        WebWindowEventTarget::Island
+    } else if primary_window_id == Some(event_window_id) {
+        WebWindowEventTarget::Primary
+    } else {
+        WebWindowEventTarget::Stale
+    }
+}
+
+#[cfg(test)]
+#[path = "web_island_tests.rs"]
+mod tests;

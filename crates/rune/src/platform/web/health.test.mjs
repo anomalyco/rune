@@ -323,6 +323,63 @@ test('disposeAllGpuWatches removes uncapturederror listeners and mutes pending d
     assert.deepEqual(lost, []);
 });
 
+test('watchGpu returns a per-watch disposer that detaches only that watch without disturbing siblings', async () => {
+    disposeAllGpuWatches();
+    const listeners = new Set();
+    let resolveLost;
+    const device = {
+        addEventListener(type, fn) { if (type === 'uncapturederror') listeners.add(fn); },
+        removeEventListener(type, fn) { if (type === 'uncapturederror') listeners.delete(fn); },
+        lost: new Promise((resolve) => { resolveLost = resolve; }),
+    };
+    const errorsA = [];
+    const lostA = [];
+    const errorsB = [];
+    const lostB = [];
+    const disposeA = watchGpu(
+        device,
+        (kind, msg) => errorsA.push([kind, msg]),
+        (reason, msg) => lostA.push([reason, msg]),
+        true,
+    );
+    const disposeB = watchGpu(
+        device,
+        (kind, msg) => errorsB.push([kind, msg]),
+        (reason, msg) => lostB.push([reason, msg]),
+        true,
+    );
+    assert.equal(typeof disposeA, 'function');
+    assert.equal(typeof disposeB, 'function');
+    assert.equal(listeners.size, 2);
+
+    // Disposing watch A removes only its listener; sibling watch B remains active.
+    disposeA();
+    // Repeated per-watch disposal is idempotent.
+    disposeA();
+    assert.equal(listeners.size, 1);
+
+    for (const fn of listeners) {
+        fn({
+            preventDefault() {},
+            error: { constructor: { name: 'GPUValidationError' }, message: 'sibling still live' },
+        });
+    }
+    assert.deepEqual(errorsA, []);
+    assert.deepEqual(errorsB, [['GPUValidationError', 'sibling still live']]);
+
+    // Pending device.lost notifies only the remaining live sibling watch B.
+    resolveLost({ reason: 'unknown', message: 'reset' });
+    await device.lost;
+    assert.deepEqual(lostA, []);
+    assert.deepEqual(lostB, [['unknown', 'reset']]);
+
+    // Global disposeAllGpuWatches cleans up the remaining watch B and stays idempotent.
+    disposeAllGpuWatches();
+    assert.equal(listeners.size, 0);
+    disposeAllGpuWatches();
+    disposeB();
+});
+
 function makeProbeHarness({ preferred = 'bgra8unorm', fail = () => null } = {}) {
     const canvases = [];
     const configures = [];
