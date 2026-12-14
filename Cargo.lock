@@ -1415,12 +1415,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "float-cmp"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4134,15 +4128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rgb"
-version = "0.8.53"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "rich-clipboard"
 version = "0.0.1"
 dependencies = [
@@ -4749,7 +4734,6 @@ dependencies = [
  "gif",
  "image-webp",
  "log",
- "rgb",
  "rune-usvg",
  "svgtypes",
  "tiny-skia",
@@ -4860,7 +4844,6 @@ version = "0.11.4"
 dependencies = [
  "arrayref",
  "bytemuck",
- "strict-num",
 ]
 
 [[package]]
@@ -5512,9 +5495,6 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
-dependencies = [
- "float-cmp",
-]
 
 [[package]]
 name = "strum"
@@ -6543,14 +6523,12 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "cfg-if",
- "cfg_aliases",
  "hashbrown",
  "js-sys",
  "log",
  "naga",
  "parking_lot",
  "portable-atomic",
- "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
@@ -6945,7 +6923,6 @@ dependencies = [
  "block2",
  "bytemuck",
  "calloop",
- "cfg_aliases",
  "concurrent-queue",
  "cursor-icon",
  "dispatch2",

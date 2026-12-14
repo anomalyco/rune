@@ -140,14 +140,12 @@ mod raster_images {
     }
 
     fn rgb_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
-        use rgb::FromSlice;
-
         let mut i = 0;
         let dst = pixmap.data_mut();
-        for p in data.as_rgb() {
-            dst[i + 0] = p.r;
-            dst[i + 1] = p.g;
-            dst[i + 2] = p.b;
+        for p in data.chunks_exact(3) {
+            dst[i + 0] = p[0];
+            dst[i + 1] = p[1];
+            dst[i + 2] = p[2];
             dst[i + 3] = 255;
 
             i += tiny_skia::BYTES_PER_PIXEL;
@@ -155,11 +153,9 @@ mod raster_images {
     }
 
     fn rgba_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
-        use rgb::FromSlice;
-
         let mut i = 0;
         let dst = pixmap.data_mut();
-        for p in data.as_rgba() {
+        for p in crate::filter::as_rgba(data) {
             let a = p.a as f64 / 255.0;
             dst[i + 0] = (p.r as f64 * a + 0.5) as u8;
             dst[i + 1] = (p.g as f64 * a + 0.5) as u8;

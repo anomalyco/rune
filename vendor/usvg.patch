@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 4ecf4b7..b85158e 100644
+index 4ecf4b7..16d7cf9 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -76,7 +76,7 @@ index 4ecf4b7..b85158e 100644
  [dependencies.roxmltree]
  version = "0.21.1"
  
-@@ -118,7 +110,7 @@ version = "0.2"
+@@ -118,13 +110,14 @@ version = "0.2"
  version = "1.0"
  
  [dependencies.skrifa]
@@ -85,6 +85,13 @@ index 4ecf4b7..b85158e 100644
  features = ["std"]
  optional = true
  default-features = false
+ 
+ [dependencies.strict-num]
+ version = "0.1.1"
++default-features = false
+ 
+ [dependencies.svgtypes]
+ version = "0.16.2"
 diff --git a/src/parser/image.rs b/src/parser/image.rs
 index 97a8365..6d2802e 100644
 --- a/src/parser/image.rs
@@ -1060,11 +1067,124 @@ index 61cd686..5b44a80 100644
              let pos = positions[i];
              let info = infos[i];
              let idx = run.start + info.cluster as usize;
+diff --git a/src/tree/geom.rs b/src/tree/geom.rs
+index c291370..d0a9b66 100644
+--- a/src/tree/geom.rs
++++ b/src/tree/geom.rs
+@@ -1,23 +1,98 @@
+ // Copyright 2018 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+-use strict_num::ApproxEqUlps;
+ use svgtypes::{Align, AspectRatio};
+ pub use tiny_skia_path::{NonZeroRect, Rect, Size, Transform};
+ 
++/// Approximate equality comparisons within ULPs (Units in the Last Place).
++pub trait ApproxEqUlps {
++    /// Signed integer type representing ULP counts.
++    type Ulps: Copy;
++
++    /// Tests whether `self` and `other` are within `ulps` ULPs.
++    fn approx_eq_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool;
++
++    /// Tests whether `self` and `other` are not within `ulps` ULPs.
++    #[inline]
++    fn approx_ne_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool {
++        !self.approx_eq_ulps(other, ulps)
++    }
++}
++
++impl ApproxEqUlps for f32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &f32, ulps: i32) -> bool {
++        if *self == *other {
++            return true;
++        }
++        if self.is_sign_positive() != other.is_sign_positive() {
++            return false;
++        }
++        let diff = (self.to_bits() as i32).wrapping_sub(other.to_bits() as i32);
++        diff >= -ulps && diff <= ulps
++    }
++}
++
++impl ApproxEqUlps for f64 {
++    type Ulps = i64;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &f64, ulps: i64) -> bool {
++        if *self == *other {
++            return true;
++        }
++        if self.is_sign_positive() != other.is_sign_positive() {
++            return false;
++        }
++        let diff = (self.to_bits() as i64).wrapping_sub(other.to_bits() as i64);
++        diff >= -ulps && diff <= ulps
++    }
++}
++
++impl ApproxEqUlps for strict_num::PositiveF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
++impl ApproxEqUlps for strict_num::NonZeroPositiveF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
++impl ApproxEqUlps for strict_num::NormalizedF32 {
++    type Ulps = i32;
++
++    #[inline]
++    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
++        self.get().approx_eq_ulps(&other.get(), ulps)
++    }
++}
++
+ /// Approximate zero equality comparisons.
+ pub trait ApproxZeroUlps: ApproxEqUlps {
+     /// Checks if the number is approximately zero.
+-    fn approx_zero_ulps(&self, ulps: <Self::Flt as strict_num::Ulps>::U) -> bool;
++    fn approx_zero_ulps(&self, ulps: Self::Ulps) -> bool;
+ }
+ 
+ impl ApproxZeroUlps for f32 {
++    #[inline]
+     fn approx_zero_ulps(&self, ulps: i32) -> bool {
+         self.approx_eq_ulps(&0.0, ulps)
+     }
+ }
+ 
+ impl ApproxZeroUlps for f64 {
++    #[inline]
+     fn approx_zero_ulps(&self, ulps: i64) -> bool {
+         self.approx_eq_ulps(&0.0, ulps)
+     }
 diff --git a/src/tree/mod.rs b/src/tree/mod.rs
-index fd0a806..b6135ee 100644
+index fd0a806..bd5750e 100644
 --- a/src/tree/mod.rs
 +++ b/src/tree/mod.rs
-@@ -15,6 +15,7 @@ pub use tiny_skia_path;
+@@ -8,13 +8,14 @@ mod text;
+ use std::fmt::Display;
+ use std::sync::{Arc, OnceLock};
+ 
+-pub use strict_num::{self, ApproxEqUlps, NonZeroPositiveF32, NormalizedF32, PositiveF32};
++pub use strict_num::{self, NonZeroPositiveF32, NormalizedF32, PositiveF32};
+ 
+ pub use tiny_skia_path;
+ 
  pub use self::geom::*;
  pub use self::text::*;
  

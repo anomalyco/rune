@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 2bf73af..b342278 100644
+index 2bf73af..194fa42 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -37,7 +37,15 @@ index 2bf73af..b342278 100644
  [[example]]
  name = "custom_href_resolver"
  path = "examples/custom_href_resolver.rs"
-@@ -90,10 +82,6 @@ optional = true
+@@ -78,6 +70,7 @@ path = "examples/minimal.rs"
+ 
+ [dependencies.bytemuck]
+ version = "1.16"
++features = ["derive"]
+ 
+ [dependencies.gif]
+ version = "0.14.1"
+@@ -90,21 +83,21 @@ optional = true
  [dependencies.log]
  version = "0.4"
  
@@ -45,10 +53,11 @@ index 2bf73af..b342278 100644
 -version = "0.5"
 -features = ["eq-separator"]
 -
- [dependencies.rgb]
- version = "0.8"
- 
-@@ -102,9 +90,16 @@ version = "0.16.2"
+-[dependencies.rgb]
+-version = "0.8"
+-
+ [dependencies.svgtypes]
+ version = "0.16.2"
  
  [dependencies.tiny-skia]
  version = "0.12.0"
@@ -65,3 +74,248 @@ index 2bf73af..b342278 100644
  default-features = false
  
  [dependencies.zune-jpeg]
+diff --git a/src/filter/box_blur.rs b/src/filter/box_blur.rs
+index 169256c..a479d3c 100644
+--- a/src/filter/box_blur.rs
++++ b/src/filter/box_blur.rs
+@@ -6,7 +6,7 @@
+ #![allow(clippy::needless_range_loop)]
+ 
+ use super::ImageRefMut;
+-use rgb::RGBA8;
++use super::RGBA8;
+ use std::cmp;
+ 
+ const STEPS: usize = 5;
+diff --git a/src/filter/color_matrix.rs b/src/filter/color_matrix.rs
+index 3e00148..4138db4 100644
+--- a/src/filter/color_matrix.rs
++++ b/src/filter/color_matrix.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use super::{ImageRefMut, f32_bound};
+-use rgb::RGBA8;
++use super::RGBA8;
+ use usvg::filter::ColorMatrixKind as ColorMatrix;
+ 
+ /// Applies a color matrix filter.
+diff --git a/src/filter/composite.rs b/src/filter/composite.rs
+index 2d94360..db2cc89 100644
+--- a/src/filter/composite.rs
++++ b/src/filter/composite.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use super::{ImageRef, ImageRefMut, f32_bound};
+-use rgb::RGBA8;
++use super::RGBA8;
+ use usvg::ApproxZeroUlps;
+ 
+ /// Performs an arithmetic composition.
+diff --git a/src/filter/convolve_matrix.rs b/src/filter/convolve_matrix.rs
+index bd14dfe..0df6794 100644
+--- a/src/filter/convolve_matrix.rs
++++ b/src/filter/convolve_matrix.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use super::{ImageRefMut, f32_bound};
+-use rgb::RGBA8;
++use super::RGBA8;
+ use usvg::filter::{ConvolveMatrix, EdgeMode};
+ 
+ /// Applies a convolve matrix.
+diff --git a/src/filter/lighting.rs b/src/filter/lighting.rs
+index f09fa38..e7396df 100644
+--- a/src/filter/lighting.rs
++++ b/src/filter/lighting.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use super::{ImageRef, ImageRefMut, f32_bound};
+-use rgb::RGBA8;
++use super::RGBA8;
+ use usvg::filter::{DiffuseLighting, LightSource, SpecularLighting};
+ use usvg::{ApproxEqUlps, ApproxZeroUlps, Color};
+ 
+diff --git a/src/filter/mod.rs b/src/filter/mod.rs
+index 6baf57d..9696f0a 100644
+--- a/src/filter/mod.rs
++++ b/src/filter/mod.rs
+@@ -3,7 +3,29 @@
+ 
+ use std::rc::Rc;
+ 
+-use rgb::{FromSlice, RGBA8};
++/// An 8-bit RGBA pixel.
++#[derive(Copy, Clone, Default, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
++#[repr(C)]
++pub struct RGBA8 {
++    /// Red channel.
++    pub r: u8,
++    /// Green channel.
++    pub g: u8,
++    /// Blue channel.
++    pub b: u8,
++    /// Alpha channel.
++    pub a: u8,
++}
++
++#[inline]
++pub(crate) fn as_rgba(bytes: &[u8]) -> &[RGBA8] {
++    bytemuck::cast_slice(bytes)
++}
++
++#[inline]
++pub(crate) fn as_rgba_mut(bytes: &mut [u8]) -> &mut [RGBA8] {
++    bytemuck::cast_slice_mut(bytes)
++}
+ use tiny_skia::IntRect;
+ use usvg::{ApproxEqUlps, ApproxZeroUlps};
+ 
+@@ -113,15 +135,15 @@ impl PixmapExt for tiny_skia::Pixmap {
+     }
+ 
+     fn into_srgb(&mut self) {
+-        demultiply_alpha(self.data_mut().as_rgba_mut());
+-        from_linear_rgb(self.data_mut().as_rgba_mut());
+-        multiply_alpha(self.data_mut().as_rgba_mut());
++        demultiply_alpha(as_rgba_mut(self.data_mut()));
++        from_linear_rgb(as_rgba_mut(self.data_mut()));
++        multiply_alpha(as_rgba_mut(self.data_mut()));
+     }
+ 
+     fn into_linear_rgb(&mut self) {
+-        demultiply_alpha(self.data_mut().as_rgba_mut());
+-        into_linear_rgb(self.data_mut().as_rgba_mut());
+-        multiply_alpha(self.data_mut().as_rgba_mut());
++        demultiply_alpha(as_rgba_mut(self.data_mut()));
++        into_linear_rgb(as_rgba_mut(self.data_mut()));
++        multiply_alpha(as_rgba_mut(self.data_mut()));
+     }
+ }
+ 
+@@ -550,7 +572,7 @@ fn get_input(
+         usvg::filter::Input::SourceAlpha => {
+             let mut image = source.clone();
+             // Set RGB to black. Keep alpha as is.
+-            for p in image.data_mut().as_rgba_mut() {
++            for p in as_rgba_mut(image.data_mut()) {
+                 p.r = 0;
+                 p.g = 0;
+                 p.b = 0;
+@@ -581,11 +603,11 @@ trait PixmapToImageRef<'a> {
+ 
+ impl<'a> PixmapToImageRef<'a> for tiny_skia::Pixmap {
+     fn as_image_ref(&'a self) -> ImageRef<'a> {
+-        ImageRef::new(self.width(), self.height(), self.data().as_rgba())
++        ImageRef::new(self.width(), self.height(), as_rgba(self.data()))
+     }
+ 
+     fn as_image_ref_mut(&'a mut self) -> ImageRefMut<'a> {
+-        ImageRefMut::new(self.width(), self.height(), self.data_mut().as_rgba_mut())
++        ImageRefMut::new(self.width(), self.height(), as_rgba_mut(self.data_mut()))
+     }
+ }
+ 
+@@ -907,9 +929,9 @@ fn apply_component_transfer(
+ ) -> Result<Image, Error> {
+     let mut pixmap = input.into_color_space(cs)?.take()?;
+ 
+-    demultiply_alpha(pixmap.data_mut().as_rgba_mut());
++    demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
+     component_transfer::apply(fe, pixmap.as_image_ref_mut());
+-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
++    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
+ 
+     Ok(Image::from_image(pixmap, cs))
+ }
+@@ -921,9 +943,9 @@ fn apply_color_matrix(
+ ) -> Result<Image, Error> {
+     let mut pixmap = input.into_color_space(cs)?.take()?;
+ 
+-    demultiply_alpha(pixmap.data_mut().as_rgba_mut());
++    demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
+     color_matrix::apply(fe.kind(), pixmap.as_image_ref_mut());
+-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
++    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
+ 
+     Ok(Image::from_image(pixmap, cs))
+ }
+@@ -936,7 +958,7 @@ fn apply_convolve_matrix(
+     let mut pixmap = input.into_color_space(cs)?.take()?;
+ 
+     if fe.preserve_alpha() {
+-        demultiply_alpha(pixmap.data_mut().as_rgba_mut());
++        demultiply_alpha(as_rgba_mut(pixmap.data_mut()));
+     }
+ 
+     convolve_matrix::apply(fe, pixmap.as_image_ref_mut());
+@@ -979,7 +1001,7 @@ fn apply_displacement_map(
+     let mut pixmap2 = input2.into_color_space(cs)?.take()?;
+ 
+     // The displacement map must be read using non-premultiplied color values.
+-    demultiply_alpha(pixmap2.data_mut().as_rgba_mut());
++    demultiply_alpha(as_rgba_mut(pixmap2.data_mut()));
+ 
+     let mut pixmap = tiny_skia::Pixmap::try_create(region.width(), region.height())?;
+ 
+@@ -1027,7 +1049,7 @@ fn apply_turbulence(
+         pixmap.as_image_ref_mut(),
+     );
+ 
+-    multiply_alpha(pixmap.data_mut().as_rgba_mut());
++    multiply_alpha(as_rgba_mut(pixmap.data_mut()));
+ 
+     Ok(Image::from_image(pixmap, cs))
+ }
+diff --git a/src/filter/morphology.rs b/src/filter/morphology.rs
+index 980593f..7ce983c 100644
+--- a/src/filter/morphology.rs
++++ b/src/filter/morphology.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use super::ImageRefMut;
+-use rgb::RGBA8;
++use super::RGBA8;
+ use usvg::filter::MorphologyOperator;
+ 
+ /// Applies a morphology filter.
+diff --git a/src/image.rs b/src/image.rs
+index 8058e7b..a47270d 100644
+--- a/src/image.rs
++++ b/src/image.rs
+@@ -140,14 +140,12 @@ mod raster_images {
+     }
+ 
+     fn rgb_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
+-        use rgb::FromSlice;
+-
+         let mut i = 0;
+         let dst = pixmap.data_mut();
+-        for p in data.as_rgb() {
+-            dst[i + 0] = p.r;
+-            dst[i + 1] = p.g;
+-            dst[i + 2] = p.b;
++        for p in data.chunks_exact(3) {
++            dst[i + 0] = p[0];
++            dst[i + 1] = p[1];
++            dst[i + 2] = p[2];
+             dst[i + 3] = 255;
+ 
+             i += tiny_skia::BYTES_PER_PIXEL;
+@@ -155,11 +153,9 @@ mod raster_images {
+     }
+ 
+     fn rgba_to_pixmap(data: &[u8], pixmap: &mut tiny_skia::Pixmap) {
+-        use rgb::FromSlice;
+-
+         let mut i = 0;
+         let dst = pixmap.data_mut();
+-        for p in data.as_rgba() {
++        for p in crate::filter::as_rgba(data) {
+             let a = p.a as f64 / 255.0;
+             dst[i + 0] = (p.r as f64 * a + 0.5) as u8;
+             dst[i + 1] = (p.g as f64 * a + 0.5) as u8;

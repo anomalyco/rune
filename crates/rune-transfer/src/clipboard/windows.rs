@@ -318,6 +318,7 @@ pub(crate) fn pack_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
 }
 
 /// Unpacks a Win32 `CF_HDROP` buffer (`fWide != 0` UTF-16LE or ANSI) into [`PathBuf`]s.
+#[cfg(test)]
 pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
     if raw.len() < 20 {
         return Vec::new();
@@ -335,7 +336,15 @@ pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
             if slice.is_empty() {
                 break;
             }
-            out.push(PathBuf::from(String::from_utf16_lossy(slice)));
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                out.push(PathBuf::from(std::ffi::OsString::from_wide(slice)));
+            }
+            #[cfg(not(windows))]
+            {
+                out.push(PathBuf::from(String::from_utf16_lossy(slice)));
+            }
         }
     } else {
         for slice in body.split(|&b| b == 0) {
