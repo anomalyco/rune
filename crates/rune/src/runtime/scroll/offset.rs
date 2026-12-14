@@ -142,8 +142,8 @@ impl RuntimeCore {
     /// scroll are left alone.
     pub(in crate::runtime) fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
         let commits_before = self.commit.commits;
+        self.hydrate_virtual_prefixes_for_offsets(app, &requests);
         self.resolve_stale_virtuals_for_offsets(app, &requests);
-        // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         let animate = !self.reduced_motion && !self.settled;
         // Jumps: (viewport, horizontal, offset, source, hand), reapplied once virtual rows land.

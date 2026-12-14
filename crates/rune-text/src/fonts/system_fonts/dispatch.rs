@@ -72,6 +72,8 @@ pub(super) fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
             }))
         }
         FallbackJob::SystemMono => FallbackResult::SystemMono { preferred_family: None, entries: Vec::new() },
+        #[cfg(target_vendor = "apple")]
+        FallbackJob::SlotFallback => FallbackResult::SlotFallback { entries: Vec::new() },
         FallbackJob::InstalledFamily { name } => FallbackResult::InstalledFamily { name: name.clone(), entries: Vec::new() },
     }
 }
@@ -129,11 +131,11 @@ pub(super) fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Ve
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn try_cached_family_entries(names: &[&str]) -> Option<Vec<PreloadedFont>> {
+pub(super) fn try_cached_family_entries(names: &[&str]) -> Option<Vec<PreloadedFont>> {
     blobs::try_cached_paths(&platform::try_cached_family_files(names)?)
 }
 #[cfg(target_arch = "wasm32")]
-fn try_cached_family_entries(_: &[&str]) -> Option<Vec<PreloadedFont>> { Some(Vec::new()) }
+pub(super) fn try_cached_family_entries(_: &[&str]) -> Option<Vec<PreloadedFont>> { Some(Vec::new()) }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn try_cached_fallback_entries(chars: &[char], locale: Option<&str>, cap: usize) -> Option<Vec<PreloadedFont>> {
@@ -177,7 +179,7 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> {
 fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { Some((None, Vec::new())) }
 
 impl TextSystem {
-    fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
+    pub(super) fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
         if pending { self.has_unresolved_fallback = true; }
         pending
@@ -195,7 +197,7 @@ impl TextSystem {
 
     /// Runs the shared 3-tier fallback pipeline: memory cache hit -> async worker enqueue ->
     /// synchronous platform load, invalidating unresolved shaped layouts on change.
-    fn resolve_three_tier<A, T>(
+    pub(super) fn resolve_three_tier<A, T>(
         &mut self,
         slot: Option<FallbackSlot>,
         arg: A,

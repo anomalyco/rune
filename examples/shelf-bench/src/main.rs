@@ -24,9 +24,9 @@ use crate::layout::{
     build_card, empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
 };
 use crate::probes::{
-    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
-    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed,
-    first_pixels_json, idle_ram_json, parse_args,
+    FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeRecorder, ProbeState,
+    SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed, first_pixels_json,
+    idle_ram_json, parse_args,
 };
 use crate::tiles::{Catalog, ITEM_COUNT, TAG_KEYS, TAGS, format_prefixed_usize};
 
@@ -54,16 +54,14 @@ struct AppState {
     boot_age: Duration,
 }
 
-impl AppState {
-    fn new(
-        mode: LayoutMode,
-        probe: ProbeKind,
-        handle: AppHandle<AppState>,
-        recorder: Rc<RefCell<ProbeRecorder>>,
-        exit_code: Rc<Cell<i32>>,
-        boot_instant: Instant,
-        boot_age: Duration,
-    ) -> Self {
+struct PrewarmedShelf {
+    catalog: Catalog,
+    visible: Vec<usize>,
+    masonry: MasonryPlan,
+}
+
+impl PrewarmedShelf {
+    fn build(mode: LayoutMode) -> Self {
         let catalog = Catalog::build();
         let visible: Vec<usize> = (0..catalog.items.len()).collect();
         let mut masonry = MasonryPlan::empty();
@@ -82,26 +80,13 @@ impl AppState {
         catalog.prewarm_tiles(initial_tiles);
         Self {
             catalog,
-            mode,
-            search: TextEdit::new(""),
-            last_query: String::new(),
-            tag_filter: None,
             visible,
-            filter_version: 1,
-            selected_id: None,
-            masonry: RefCell::new(masonry),
-            viewport_size: Cell::new((WINDOW_W, WINDOW_H)),
-            scroll_y: Cell::new(0.0),
-            status_cache: RefCell::new(None),
-            handle,
-            probe: ProbeState::from_kind(probe),
-            recorder,
-            exit_code,
-            boot_instant,
-            boot_age,
+            masonry,
         }
     }
+}
 
+impl AppState {
     fn fail_and_quit(&self, msg: &str, tx: &mut Tx) {
         self.recorder.borrow_mut().current_kind = FrameKind::Ignore;
         eprintln!("shelf-bench: {msg}");
@@ -776,17 +761,33 @@ fn main() {
     let handle = app.handle();
     let (mode, probe) = (cfg.mode, cfg.probe);
     let state_exit = Rc::clone(&exit_code);
-    app.init(move || {
-        AppState::new(
+    app.init_send(
+        move || PrewarmedShelf::build(mode),
+        move |PrewarmedShelf {
+                  catalog,
+                  visible,
+                  masonry,
+              }| AppState {
+            catalog,
             mode,
-            probe,
+            search: TextEdit::new(""),
+            last_query: String::new(),
+            tag_filter: None,
+            visible,
+            filter_version: 1,
+            selected_id: None,
+            masonry: RefCell::new(masonry),
+            viewport_size: Cell::new((WINDOW_W, WINDOW_H)),
+            scroll_y: Cell::new(0.0),
+            status_cache: RefCell::new(None),
             handle,
+            probe: ProbeState::from_kind(probe),
             recorder,
-            state_exit,
+            exit_code: state_exit,
             boot_instant,
             boot_age,
-        )
-    })
+        },
+    )
     .run();
     if exit_code.get() != 0 {
         std::process::exit(exit_code.get());

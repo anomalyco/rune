@@ -575,7 +575,7 @@ pub(super) fn build_with_reuse(
                 built.set_size_of_set(size);
             }
             if roles::table_container(s.role) && built.row_count().is_none() {
-                built.set_row_count(list.keys.len());
+                built.set_row_count(list.logical_item_count());
             }
         }
         // An app's own place in the set or table wins over the virtual list's index.
@@ -695,7 +695,7 @@ fn virtual_container_set_size(
     Some(
         list.eager_set_items
             .as_ref()
-            .map_or(list.keys.len(), |e| e.total(true)),
+            .map_or(list.logical_item_count(), |e| e.total(true)),
     )
 }
 
@@ -719,7 +719,7 @@ pub(crate) fn virtual_set_pos(
         let (ord, total) = eager.pos_of(index, roles::ordered_set(parent_role))?;
         return Some((ord + 1, Some(total), false));
     }
-    Some((index + 1, Some(list.keys.len()), false))
+    Some((index + 1, Some(list.logical_item_count()), false))
 }
 
 /// Per-item `size_of_set` for an ordered-set item: levelled items carry their level's explicit

@@ -716,3 +716,24 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
         SegoeEffect::Load { styles: SegoeStyles::REGULAR, allow_text_symbols: true },
     );
 }
+
+#[test]
+fn slot_fallback_slot_transitions_pending_clear_and_loaded() {
+    let mut async_state = super::AsyncFallbacks::default();
+    assert!(!async_state.is_pending(FallbackSlot::SlotFallback));
+    assert!(async_state.mark_pending(FallbackSlot::SlotFallback));
+    assert!(async_state.is_pending(FallbackSlot::SlotFallback));
+    assert!(
+        !async_state.mark_pending(FallbackSlot::SlotFallback),
+        "duplicate pending request must coalesce",
+    );
+    async_state.clear_pending(FallbackSlot::SlotFallback);
+    assert!(!async_state.is_pending(FallbackSlot::SlotFallback));
+    assert!(async_state.mark_pending(FallbackSlot::SlotFallback));
+    assert!(async_state.mark_loaded(FallbackSlot::SlotFallback));
+    assert!(!async_state.is_pending(FallbackSlot::SlotFallback));
+    assert!(
+        !async_state.mark_pending(FallbackSlot::SlotFallback),
+        "loaded slot must not re-enter pending",
+    );
+}

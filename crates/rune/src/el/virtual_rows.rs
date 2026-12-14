@@ -413,6 +413,38 @@ impl crate::el::virtual_list::VirtualList {
     }
 }
 
+/// Minimum row count before Frame-0 prefix bootstrap activates on fresh unpinned
+/// `offset == 0.0` `virtual_rows` / `virtual_grid` lists.
+pub(crate) const FRAME0_PREFIX_THRESHOLD: usize = 256;
+
+/// Conservative Frame-0 prefix item cap for a fresh unpinned `offset == 0.0` virtual list or
+/// grid, covering `viewport * (1.0 + PINNED_FIRST_GUARD)` plus two extra visual rows of margin.
+/// Returns `None` when the list is within [`FRAME0_PREFIX_THRESHOLD`] or the prefix already
+/// covers `total_count`.
+pub(crate) fn frame0_prefix_cap(
+    total_count: usize,
+    viewport_main: f32,
+    overscan_vp: f32,
+    estimate: f32,
+    gap: f32,
+    grid_cols: usize,
+) -> Option<usize> {
+    if total_count <= FRAME0_PREFIX_THRESHOLD
+        || !viewport_main.is_finite()
+        || viewport_main <= 0.0
+        || !estimate.is_finite()
+        || estimate <= 0.0
+    {
+        return None;
+    }
+    let guard_vp = 0.05_f32.min(overscan_vp.max(0.0));
+    let stride = (estimate + gap.max(0.0)).max(1.0);
+    let visible_rows = ((viewport_main * (1.0 + guard_vp)) / stride).ceil().max(1.0) as usize;
+    let cols = grid_cols.max(1);
+    let cap = visible_rows.saturating_add(2).saturating_mul(cols);
+    (cap > 0 && cap < total_count).then_some(cap)
+}
+
 /// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
 /// ([`El::virtual_selected_row`]) on a pass that reveals. Without a name, debug builds warn.
 pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el: &El, path: &str, reveals: bool) {

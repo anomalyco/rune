@@ -145,8 +145,12 @@ impl TextSystem {
         text.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
         text.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
         text.follow_full_faces();
-        text.load_installed(families.0);
-        text.load_installed(families.1);
+        if !text.slot_system_mono[0] || families.0.contains(',') {
+            text.load_installed(families.0);
+        }
+        if !text.slot_system_mono[1] || families.1.contains(',') {
+            text.load_installed(families.1);
+        }
         text.sync_cjk_fallbacks();
         text.load_slot_fallbacks();
         text.sync_fonts_gauge();
@@ -328,8 +332,39 @@ impl TextSystem {
         }
     }
 
+    /// Lazily inflates and registers bundled Inter `Medium500` / `SemiBold600` into a shared
+    /// default collection before glyph layout whenever a query or shape requests `weight > 400.0`.
+    #[inline]
+    fn ensure_bundled_inter_for_weight(&mut self, weight: f32) {
+        #[cfg(all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(test, feature = "embedded-fonts"),
+        ))]
+        {
+            if !weight.is_finite() || weight <= 400.0 {
+                return;
+            }
+            let Some(shared) = self.shared_fonts.as_ref() else {
+                return;
+            };
+            let has_overrides = !fonts::face_weights::declared_snapshot().is_empty();
+            let needed = fonts::default_fonts::BundledInterMask::for_weight(weight, has_overrides);
+            if shared.ensure_bundled_inter(&mut self.font_cx.collection, needed) {
+                self.primary_traks.clear();
+                self.primary_axes.clear();
+                self.sync_fonts_gauge();
+            }
+        }
+        #[cfg(not(all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(test, feature = "embedded-fonts"),
+        )))]
+        let _ = weight;
+    }
+
     /// The `trak` table of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_trak(&mut self, family: Family, weight: f32, italic: bool) -> Option<Rc<Trak>> {
+        self.ensure_bundled_inter_for_weight(weight);
         let key = (family, weight.to_bits(), italic);
         if let Some(trak) = self.primary_traks.get(&key) {
             return trak.clone();
@@ -356,6 +391,7 @@ impl TextSystem {
     /// The hidden-axis coordinates (`hidden_axes`) of the font text in `family` at `weight`
     /// shapes with first.
     pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[parley::FontVariation]> {
+        self.ensure_bundled_inter_for_weight(weight);
         let key = (family, weight.to_bits(), italic);
         if let Some(axes) = self.primary_axes.get(&key) {
             return axes.clone();
@@ -394,6 +430,7 @@ impl TextSystem {
 
     /// The font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
+        self.ensure_bundled_inter_for_weight(weight);
         if self.needs_system_mono(family, false) {
             self.system_mono();
         }
