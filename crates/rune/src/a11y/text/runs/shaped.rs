@@ -4,7 +4,12 @@ use super::{Line, push_span_chunks};
 
 /// Maximum characters per `Role::TextRun`: `accesskit_consumer` truncates `character_index` to
 /// `u8` before binary-searching `Node::word_starts(&[u8])`.
-const A11Y_MAX_CHARS: usize = 255;
+pub(super) const A11Y_MAX_CHARS: usize = 255;
+
+/// Reusable scratch entry for one visual cluster or replaced inline image on a line.
+/// The trailing index points into `piece_pills` when a replaced image carries an accessible label.
+#[allow(clippy::type_complexity)]
+pub(super) type RawCluster = (std::ops::Range<usize>, f32, f32, bool, bool, Option<usize>);
 
 pub(in crate::a11y::text) fn strip_trailing_break<'a>(text: &'a str, lengths: &'a [u8]) -> (&'a str, &'a [u8]) {
     if let Some(p) = text.strip_suffix("\r\n") && lengths.last() == Some(&2) {
@@ -130,6 +135,7 @@ pub(in crate::a11y::text) fn push_chunked_line(line: Line, content: &str, out: &
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_piece_runs(
     p: crate::text::Piece<'_>,
     content: &str,
@@ -137,6 +143,7 @@ pub(super) fn push_piece_runs(
     s: f32,
     origin: [f32; 2],
     blank_dx: f32,
+    raw_clusters: &mut Vec<RawCluster>,
     out: &mut Vec<Line>,
 ) {
     let origin = [origin[0] + p.x / s, origin[1]];
@@ -145,7 +152,7 @@ pub(super) fn push_piece_runs(
     if !p.is_blank() {
         for li in p.line_range() {
             let Some(ln) = p.layout.get(li) else { break };
-            if !push_bidi_line_runs(&p, ln, li, content, &piece_pills, s, origin, out) {
+            if !push_bidi_line_runs(&p, ln, li, content, &piece_pills, s, origin, raw_clusters, out) {
                 break;
             }
         }
@@ -219,6 +226,7 @@ fn push_bidi_line_runs(
     piece_pills: &[crate::text::PillChip],
     s: f32,
     origin: [f32; 2],
+    raw_clusters: &mut Vec<RawCluster>,
     out: &mut Vec<Line>,
 ) -> bool {
     let m = line.metrics();
@@ -235,7 +243,7 @@ fn push_bidi_line_runs(
 
     let mut max_right = line_start;
     let has_replaced = piece_pills.iter().any(|pill| pill.bare.as_deref().is_some_and(|b| b.replace.is_some()));
-    let mut replaced_boxes: Vec<(std::ops::Range<usize>, f32, f32, Option<&str>)> = Vec::new();
+    let mut replaced_boxes: Vec<(std::ops::Range<usize>, f32, f32, Option<usize>)> = Vec::new();
     if has_replaced {
         for item in line.items() {
             if let parley::PositionedLayoutItem::InlineBox(ib) = item
@@ -247,14 +255,19 @@ fn push_bidi_line_runs(
                 let r = p.content(pill.start as usize)..p.content(pill.end as usize);
                 if r.start < range.end && r.end <= range.end && !r.is_empty() {
                     max_right = max_right.max(ib.x + ib.width);
-                    replaced_boxes.push((r, (ib.x - line_start) / s, ib.width / s, bare.label.as_deref()));
+                    replaced_boxes.push((
+                        r,
+                        (ib.x - line_start) / s,
+                        ib.width / s,
+                        bare.label.is_some().then_some(k),
+                    ));
                 }
             }
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    let mut raw_clusters: Vec<(std::ops::Range<usize>, f32, f32, bool, bool, Option<&str>)> = Vec::new();
+    raw_clusters.clear();
+    raw_clusters.reserve(range.len().min(A11Y_MAX_CHARS));
     for run in line.runs() {
         if has_replaced && crate::text::is_hidden_size(run.font_size()) {
             continue;
@@ -322,13 +335,18 @@ fn push_bidi_line_runs(
 
         let run_start = cur_byte;
         let has_label = slice.iter().any(|c| c.5.is_some());
-        let (mut lengths, mut positions, mut widths, mut word_starts) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let cap = (slice.len() + usize::from(is_last_slice)).min(A11Y_MAX_CHARS);
+        let (mut lengths, mut positions, mut widths, mut word_starts) = (
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::new(),
+        );
 
         if has_label {
             let mut spoken = String::new();
             let mut raw_offsets = Vec::new();
-            for (r, vis_left, vis_w, _, _, label) in slice {
+            for (r, vis_left, vis_w, _, _, label_pill) in slice {
                 if r.end <= cur_byte { continue; }
                 let pos = if run_rtl {
                     (max_x - (vis_left + vis_w.max(0.0))).max(0.0)
@@ -350,7 +368,11 @@ fn push_bidi_line_runs(
                         &mut raw_offsets,
                     );
                 }
-                if let Some(lbl) = *label {
+                if let Some(lbl) = (*label_pill)
+                    .and_then(|k| piece_pills.get(k))
+                    .and_then(|pill| pill.bare.as_deref())
+                    .and_then(|b| b.label.as_deref())
+                {
                     spoken.push_str(lbl);
                     let start_len = lengths.len();
                     if lbl.is_ascii() { lengths.resize(start_len + lbl.len(), 1); } else { lengths.extend(lbl.chars().map(|ch| ch.len_utf8() as u8)); }

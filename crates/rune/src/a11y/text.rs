@@ -21,6 +21,8 @@ mod long_field;
 mod long_field_tests;
 mod positioned;
 pub(crate) mod runs;
+#[cfg(test)]
+mod runs_alloc_tests;
 mod spelling;
 #[cfg(test)]
 mod spelling_tests;
@@ -116,6 +118,84 @@ impl Walk {
     }
 }
 
+/// Builds each `Role::TextRun` node from `lines`, moving per-character vectors directly when
+/// `lines` is owned and cloning only for shared `LineCache` hits.
+fn for_each_run(
+    lines: LocalLines,
+    content: &str,
+    node_id: u64,
+    base: [f64; 2],
+    w: &Walk,
+    mut emit: impl FnMut(usize, &str, AkId, AkNode, AkRect),
+) {
+    let mut build = |k: usize,
+                     next_continues: bool,
+                     l_rect: [f32; 4],
+                     l_rtl: bool,
+                     l_continues: bool,
+                     l_spelling: bool,
+                     l_start: usize,
+                     val: &str,
+                     mut positions: Vec<f32>,
+                     lengths: Vec<u8>,
+                     widths: Vec<f32>,
+                     word_starts: Vec<u8>| {
+        let id = line_id(node_id, k);
+        let bounds = AkRect {
+            x0: round(f64::from(l_rect[0]) + base[0]),
+            y0: round(f64::from(l_rect[1]) + base[1]),
+            x1: round(f64::from(l_rect[0] + l_rect[2]) + base[0]),
+            y1: round(f64::from(l_rect[1] + l_rect[3]) + base[1]),
+        };
+        let mut run = AkNode::new(Role::TextRun);
+        run.set_value(val);
+        run.set_text_direction(if l_rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
+        if l_continues && k > 0 {
+            run.set_previous_on_line(line_id(node_id, k - 1));
+        }
+        if next_continues {
+            run.set_next_on_line(line_id(node_id, k + 1));
+        }
+        // BiDi runs measure RTL positions from the right, unlike long-field lines.
+        w.set_run_bounds(&mut run, bounds, &mut positions, l_rtl);
+        run.set_character_lengths(lengths);
+        run.set_character_positions(positions);
+        run.set_character_widths(widths);
+        run.set_word_starts(word_starts);
+        if l_spelling {
+            run.set_is_spelling_error();
+        }
+        emit(l_start, val, id, run, bounds);
+    };
+    match lines {
+        LocalLines::Owned(vec) => {
+            let mut iter = vec.into_iter().enumerate().peekable();
+            while let Some((k, l)) = iter.next() {
+                let next_continues = iter.peek().is_some_and(|(_, next)| next.continues_line);
+                let Line {
+                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, ..
+                } = l;
+                let val = text.as_deref().unwrap_or_else(|| content.get(range.clone()).unwrap_or_default());
+                build(
+                    k, next_continues, rect, rtl, continues_line, spelling_error,
+                    range.start, val, positions, lengths, widths, word_starts,
+                );
+            }
+        }
+        LocalLines::Cached(arc) => {
+            for (k, l) in arc.iter().enumerate() {
+                let next_continues = arc.get(k + 1).is_some_and(|next| next.continues_line);
+                let val = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
+                build(
+                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error,
+                    l.range.start, val, l.positions.clone(), l.lengths.clone(),
+                    l.widths.clone(), l.word_starts.clone(),
+                );
+            }
+        }
+    }
+}
+
 /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
 /// links and named inline icons of any text, pushed after it as its children.
 pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
@@ -131,41 +211,15 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
     if let Some((content, lines)) = found {
+        let sel = selection(view, i, &content, &lines);
+        out.reserve(lines.len());
         let dr = view.drawn()[i];
         let base = [round(f64::from(dr[0]) + w.shift[0]), round(f64::from(dr[1]) + w.shift[1])];
-        let make_run = |k: usize, l: &Line| -> (AkId, AkNode, AkRect) {
-            let id = line_id(n.id, k);
-            let bounds = AkRect {
-                x0: round(f64::from(l.rect[0]) + base[0]), y0: round(f64::from(l.rect[1]) + base[1]),
-                x1: round(f64::from(l.rect[0] + l.rect[2]) + base[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + base[1]),
-            };
-            let mut run = AkNode::new(Role::TextRun);
-            run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
-            run.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
-            if l.continues_line && k > 0 {
-                run.set_previous_on_line(line_id(n.id, k - 1));
-            }
-            if lines.get(k + 1).is_some_and(|next| next.continues_line) {
-                run.set_next_on_line(line_id(n.id, k + 1));
-            }
-            let mut positions = l.positions.clone();
-            // BiDi runs measure RTL positions from the right, unlike long-field lines.
-            w.set_run_bounds(&mut run, bounds, &mut positions, l.rtl);
-            run.set_character_lengths(l.lengths.clone());
-            run.set_character_positions(positions);
-            run.set_character_widths(l.widths.clone());
-            run.set_word_starts(l.word_starts.clone());
-            if l.spelling_error {
-                run.set_is_spelling_error();
-            }
-            (id, run, bounds)
-        };
         if !spec.cold.blocks.iter().any(|b| b.is_heading()) {
-            for (k, l) in lines.iter().enumerate() {
-                let (id, run, _) = make_run(k, l);
+            for_each_run(lines, &content, n.id, base, w, |_, _, id, run, _| {
                 out[me].1.push_child(id);
                 out.push((id, run));
-            }
+            });
         } else {
             struct OpenHeading {
                 para: usize,
@@ -200,9 +254,9 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             let mut byte_at = 0usize;
             let mut para_idx = 0usize;
             let bytes = content.as_bytes();
-            let mut extras: Vec<(AkId, AkNode)> = Vec::new();
-            for (k, l) in lines.iter().enumerate() {
-                let start = l.range.start.min(bytes.len());
+            let mut extras: Vec<(AkId, AkNode)> = Vec::with_capacity(lines.len());
+            for_each_run(lines, &content, n.id, base, w, |l_start, run_text, id, run, bounds| {
+                let start = l_start.min(bytes.len());
                 if start < byte_at {
                     byte_at = 0;
                     para_idx = 0;
@@ -213,8 +267,6 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
                     }
                     byte_at += 1;
                 }
-                let (id, run, bounds) = make_run(k, l);
-                let run_text = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
                 let blk = spec.cold.blocks.get(para_idx).copied().unwrap_or(crate::edit::Block::Paragraph);
                 if let Some(level) = blk.heading_level() {
                     let is_soft = spec.cold.soft_breaks.binary_search(&(para_idx as u32)).is_ok();
@@ -246,11 +298,11 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
                     out[me].1.push_child(id);
                     extras.push((id, run));
                 }
-            }
+            });
             flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
             out.extend(extras);
         }
-        if let Some(sel) = selection(view, i, &content, &lines) { out[me].1.set_text_selection(sel); }
+        if let Some(sel) = sel { out[me].1.set_text_selection(sel); }
     } else if long_field && let Some(input) = n.input.as_deref() {
         // A long field (past `RUN_MAX_BYTES`, waiting paragraphs, or clipped lines): its
         // selection in its value's bytes on the field itself, and one stable child container
