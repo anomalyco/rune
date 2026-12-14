@@ -143,7 +143,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
         .preserve_focus_on_press(spec.focus_routed)
         .child(main_grid);
     if spec.focus_routed {
-        root = root.on_press(TxHandler::any(|tx| tx.live_only()));
+        root = root.on_background_press(TxHandler::any(|tx| tx.live_only()));
     }
 
     if !rows.extra_row.is_empty() {
