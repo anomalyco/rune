@@ -814,15 +814,18 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
         }
     }
 
-    // 3. One underlying shaped Run split across 100 colored spans: cluster visits stay linear (no O(S * G) duplication).
-    let color_spans: Vec<Span> = runs
+    // 3. Zero-padding span boxes + underline brush spans genuinely split one shaped Run into many
+    //    GlyphRuns sharing the same `run().index()`: cluster visits must remain O(G) (no O(S * G)).
+    let zero_pad_style = SpanBox::new().bg(KEY_BG).border(RING, 1.0).corners([4.0; 4]);
+    let zero_pad_runs: Vec<SpanBoxRun> = runs.iter().map(|r| SpanBoxRun { style: zero_pad_style, ..*r }).collect();
+    let brush_spans: Vec<Span> = zero_pad_runs
         .iter()
         .enumerate()
-        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).color(if i % 2 == 0 { OVER_C } else { UNDER_C }))
+        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).underline(if i % 2 == 0 { OVER_C } else { UNDER_C }))
         .collect();
     let split_input = TextInput {
-        content: &src, spans: &color_spans, blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT,
-        pills: &[], span_boxes: &runs, inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[],
+        content: &src, spans: &brush_spans, blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT,
+        pills: &[], span_boxes: &zero_pad_runs, inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[],
         span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
         line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
@@ -830,14 +833,28 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
         by_line: false, by_paragraph: false, dir: TextDir::Fixed(Flow::Ltr),
     };
     let split_layout = ts.layout_for_spec(&split_input, scale, None, Alignment::Start);
+    let split_line = split_layout.get(0).expect("single line");
+    let mut glyph_run_count = 0usize;
+    let mut shared_run_indices = FxHashSet::default();
+    for item in split_line.items() {
+        if let PositionedLayoutItem::GlyphRun(gr) = item {
+            glyph_run_count += 1;
+            shared_run_indices.insert(gr.run().index());
+        }
+    }
+    assert!(
+        glyph_run_count >= 50 && shared_run_indices.len() < glyph_run_count,
+        "expected many GlyphRuns sharing an underlying Run, got {glyph_run_count} GlyphRuns across {} Run(s)",
+        shared_run_indices.len(),
+    );
     let _ = crate::layout::cursor::take_range_box_cluster_visits();
     let _ = crate::layout::decorations::take_span_box_run_visits();
     let _ = take_span_box_cluster_visits();
     let mut split_got = Vec::new();
-    span_box_decorations(&split_layout, &runs, style.size, scale, origin, &mut split_got);
+    span_box_decorations(&split_layout, &zero_pad_runs, style.size, scale, origin, &mut split_got);
     let split_cl = take_span_box_cluster_visits();
     let split_runs = crate::layout::decorations::take_span_box_run_visits();
-    assert_eq!(split_got.len(), runs.len());
+    assert_eq!(split_got.len(), zero_pad_runs.len());
     assert!(split_cl <= src.len() * 3, "split GlyphRuns must not duplicate cluster indexing, got {split_cl}");
-    assert!(split_runs <= runs.len() * 12 + 64, "split GlyphRuns must stay linear, got {split_runs}");
+    assert!(split_runs <= zero_pad_runs.len() * 12 + 64, "split GlyphRuns must stay linear, got {split_runs}");
 }

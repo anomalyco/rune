@@ -50,6 +50,8 @@ struct SpanBoxGlyphRun {
 struct SpanBoxLine {
     inline_boxes: FxHashMap<u64, parley::PositionedInlineBox>,
     shaped_runs: Vec<SpanBoxShapedRun>,
+    seen_gen: Vec<u32>,
+    scan_gen: u32,
     glyph_runs: IntervalIndex<SpanBoxGlyphRun, f32>,
     zero_adv_runs: Vec<SpanBoxGlyphRun>,
 }
@@ -207,9 +209,12 @@ impl SpanBoxLine {
                 _ => {}
             }
         }
+        let seen_gen = vec![0u32; shaped_runs.len()];
         Self {
             inline_boxes,
             shaped_runs,
+            seen_gen,
+            scan_gen: 0,
             glyph_runs: IntervalIndex::new(
                 glyph_runs,
                 x_sorted,
@@ -222,26 +227,26 @@ impl SpanBoxLine {
     }
 
     fn scan(&mut self, ids: (u64, u64), range: std::ops::Range<usize>, gx: (f32, f32)) -> FragmentScan {
-        let Self { inline_boxes, shaped_runs, glyph_runs, zero_adv_runs } = self;
+        let Self { inline_boxes, shaped_runs, seen_gen, scan_gen, glyph_runs, zero_adv_runs } = self;
         let (lead_id, trail_id) = ids;
         let (a, b) = (range.start, range.end);
         let (gx0, gx1) = gx;
         let mut s = FragmentScan::empty();
         s.lead_box = inline_boxes.get(&lead_id).map(|ib| (ib.x, ib.width));
         s.trail_box = inline_boxes.get(&trail_id).map(|ib| (ib.x, ib.width));
-        let mut scanned_inline = [u32::MAX; 4];
-        let mut scanned_len = 0usize;
-        let mut scanned_overflow: Vec<u32> = Vec::new();
+        if *scan_gen == u32::MAX {
+            seen_gen.fill(0);
+            *scan_gen = 1;
+        } else {
+            *scan_gen += 1;
+        }
+        let stamp_gen = *scan_gen;
         let mut scan_run_clusters = |s: &mut FragmentScan, slot: u32| {
-            if scanned_inline[..scanned_len].contains(&slot) || scanned_overflow.contains(&slot) {
+            let stamp = &mut seen_gen[slot as usize];
+            if *stamp == stamp_gen {
                 return;
             }
-            if scanned_len < scanned_inline.len() {
-                scanned_inline[scanned_len] = slot;
-                scanned_len += 1;
-            } else {
-                scanned_overflow.push(slot);
-            }
+            *stamp = stamp_gen;
             let sr = &shaped_runs[slot as usize];
             if sr.clusters.is_empty() { return; }
             let lo = sr.clusters.partition_point(|c| c.max_end <= a);
