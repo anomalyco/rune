@@ -307,9 +307,9 @@ if [ "$rewritten_count" -lt 7 ]; then
   exit 1
 fi
 
-# Copy canonical WGSL shader sources into staged crates/rune-paint/shaders/ so rune-paint's
-# build.rs derives shader_consts strictly inside the packaged .crate archive.
-echo "==> Copying WGSL shader sources into staged rune-ui-paint"
+# Verify crate-local WGSL shader copies in crates/rune-paint/shaders/ exist and match the
+# canonical shaders in crates/rune-render/src/shaders/ (LF-normalized).
+echo "==> Verifying crate-local WGSL shader sources in staged rune-ui-paint"
 PAINT_SHADER_FILES=(
   "clip.wgsl"
   "shader.wgsl"
@@ -318,13 +318,22 @@ PAINT_SHADER_FILES=(
   "backdrop_blur.wgsl"
   "backdrop_composite.wgsl"
 )
-mkdir -p "$SRC/crates/rune-paint/shaders"
+src_norm_tmp="$STAGE_DIR/paint-shader-src.tmp"
+dst_norm_tmp="$STAGE_DIR/paint-shader-dst.tmp"
 for rel in "${PAINT_SHADER_FILES[@]}"; do
   src_f="$SRC/crates/rune-render/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
   [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  cp "$src_f" "$dst_f"
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-paint shader missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  awk '{ sub(/\r$/, ""); print }' "$src_f" > "$src_norm_tmp"
+  awk '{ sub(/\r$/, ""); print }' "$dst_f" > "$dst_norm_tmp"
+  if ! cmp -s "$src_norm_tmp" "$dst_norm_tmp"; then
+    rm -f "$src_norm_tmp" "$dst_norm_tmp"
+    printf 'error: crates/rune-paint/shaders/%s differs from crates/rune-render/src/shaders/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    exit 1
+  fi
 done
+rm -f "$src_norm_tmp" "$dst_norm_tmp"
 
 # Copy MIT LICENSE into each MIT crate folder so every .crate tarball includes its license text.
 [ -f "$SRC/LICENSE" ] || { echo "error: missing root LICENSE file" >&2; exit 1; }

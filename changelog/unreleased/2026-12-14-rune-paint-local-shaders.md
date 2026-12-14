@@ -1,0 +1,1 @@
+- `rune-paint`: commit crate-local copies of the six WGSL shaders under `crates/rune-paint/shaders/` and verify workspace parity against `crates/rune-render/src/shaders/` in `build.rs` and `scripts/publish-crates.sh`, fixing vendored builds with versioned folder names (such as Flatpak builds).

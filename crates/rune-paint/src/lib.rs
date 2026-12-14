@@ -12,8 +12,7 @@ mod instance;
 mod layer;
 mod place;
 
-/// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by
-/// `build.rs`.
+/// Constants and ABI parameters parsed directly from `shaders/*.wgsl` by `build.rs`.
 #[allow(
     clippy::excessive_precision,
     reason = "the generated constants keep the digits the WGSL source wrote"
@@ -41,3 +40,6 @@ pub use instance::{
 pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shader_sources_tests;
