@@ -818,7 +818,7 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
     type CardState = (u8, crate::pixels::Pixels);
     fn card_view(s: &CardState, _: &mut Cx<CardState>) -> El {
         let child = if s.0 == 1 {
-            el().key("child").size(80.0, 80.0).pixels_fit(&s.1, crate::SurfaceFit::Cover)
+            el().key("child").size(80.0, 80.0).pixels_fit(&s.1, crate::SurfaceFit::Fill)
         } else {
             el().key("child").size(80.0, 80.0).fill(Color::WHITE)
         };
