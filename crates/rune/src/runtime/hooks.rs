@@ -39,7 +39,7 @@ impl<T> HookSlot<T> {
     /// Registers `hooks` once; concurrent or duplicate registrations are no-ops.
     #[inline]
     pub(in crate::runtime) fn register(&self, hooks: T) {
-        let _ = self.inner.set(hooks);
+        self.inner.set(hooks).ok();
     }
 }
 
