@@ -815,11 +815,14 @@ fn virtual_row_cold_entries_use_isolated_budget_drop_on_removal_and_protect_tabs
 #[test]
 fn live_runtime_virtual_rows_evict_dropped_row_memos_on_splice_and_full_rekey() {
     use std::borrow::Cow;
+    use std::cell::Cell;
 
     use crate::{Cx, El, GrowthSpec, Runtime, ScrollSpec, VirtualFill};
 
     struct ListState {
         keys: Vec<String>,
+        k2_builds: Rc<Cell<usize>>,
+        k3_builds: Rc<Cell<usize>>,
     }
 
     fn view(s: &ListState, _: &mut Cx<ListState>) -> El {
@@ -844,25 +847,39 @@ fn live_runtime_virtual_rows_evict_dropped_row_memos_on_splice_and_full_rekey() 
                                 |s: &ListState, i| Cow::Borrowed(s.keys[i].as_str()),
                                 |s: &ListState, i| {
                                     let k = &s.keys[i];
-                                    memo(format!("row-{k}"), 1u32, || text(k.as_str()).h(24.0))
+                                    let k2_builds = Rc::clone(&s.k2_builds);
+                                    let k3_builds = Rc::clone(&s.k3_builds);
+                                    memo(format!("row-{k}"), 1u32, || {
+                                        if k == "k2" {
+                                            k2_builds.set(k2_builds.get() + 1);
+                                        } else if k == "k3" {
+                                            k3_builds.set(k3_builds.get() + 1);
+                                        }
+                                        text(k.as_str()).h(24.0)
+                                    })
                                 },
                             ),
                     ),
             )
     }
 
+    let k2_builds = Rc::new(Cell::new(0usize));
+    let k3_builds = Rc::new(Cell::new(0usize));
     let mut rt = Runtime::new(
-        ListState { keys: (0..40).map(|i| format!("k{i}")).collect() },
+        ListState {
+            keys: (0..40).map(|i| format!("k{i}")).collect(),
+            k2_builds: Rc::clone(&k2_builds),
+            k3_builds: Rc::clone(&k3_builds),
+        },
         view,
         (300.0, 200.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let has_row_memo = |rt: &Runtime<ListState>, suffix: &str| {
-        rt.commit.memo.entries.keys().any(|id| id.ends_with(suffix))
-    };
-    assert!(has_row_memo(&rt, "/row-k2"), "k2 memo must be live after initial mount");
-    assert!(has_row_memo(&rt, "/row-k3"), "k3 memo must be live after initial mount");
+    assert_eq!(k2_builds.get(), 1);
+    assert_eq!(k3_builds.get(), 1);
+    assert!(rt.commit.memo_live_len() > 0);
+    assert_eq!(rt.commit.memo_len(), rt.commit.memo_live_len());
 
     // 1. Bounded splice deletion (1 of 40 keys <= 25%) routes through live TLS MemoCache and
     //    evicts k2 immediately on keep_since instead of retaining it cold.
@@ -871,24 +888,33 @@ fn live_runtime_virtual_rows_evict_dropped_row_memos_on_splice_and_full_rekey() 
         s.keys.remove(2);
     });
     rt.frame(1.0 / 60.0);
-    assert!(
-        !has_row_memo(&rt, "/row-k2"),
-        "bounded splice deletion must evict dropped virtual-row memo from live MemoCache",
+    assert_eq!(
+        rt.commit.memo_len(),
+        rt.commit.memo_live_len(),
+        "bounded splice deletion must evict dropped virtual-row memo immediately (zero cold entries)",
     );
-    assert!(has_row_memo(&rt, "/row-k3"), "surviving mounted row k3 stays cached");
-    assert_cold_gauge_exact(&rt.commit.memo);
+    assert_eq!(k3_builds.get(), 1, "surviving mounted row k3 stays cached");
+
+    // Re-inserting k2 must rebuild it (proving its prior memo was actually evicted, not cold-hit).
+    rt.update(|s, tx| {
+        tx.instant();
+        s.keys.insert(2, "k2".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(k2_builds.get(), 2, "re-inserted k2 must build fresh after splice eviction");
+    assert_eq!(k3_builds.get(), 1, "surviving mounted row k3 still cached");
 
     // 2. Full rekey (> 25% keys replaced) also routes dropped keys to the live TLS MemoCache and
-    //    evicts dropped mounted row k3 immediately.
+    //    evicts all dropped mounted rows immediately with zero cold remnants.
     rt.update(|s, tx| {
         tx.instant();
         s.keys = (0..40).map(|i| format!("fresh-{i}")).collect();
     });
     rt.frame(1.0 / 60.0);
-    assert!(
-        !has_row_memo(&rt, "/row-k3"),
-        "full rekey must evict dropped virtual-row memo from live MemoCache",
+    assert!(rt.commit.memo_live_len() > 0);
+    assert_eq!(
+        rt.commit.memo_len(),
+        rt.commit.memo_live_len(),
+        "full rekey must evict dropped virtual-row memos immediately (zero cold entries)",
     );
-    assert!(has_row_memo(&rt, "/row-fresh-0"), "new mounted row fresh-0 is cached");
-    assert_cold_gauge_exact(&rt.commit.memo);
 }

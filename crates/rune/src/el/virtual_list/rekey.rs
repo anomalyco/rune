@@ -18,6 +18,7 @@ impl VirtualList {
     /// Replaces the rows while deduplicating repeated keys in place (`key#dup1`, `key#dup2`, ...)
     /// and building `Places` in a single pass. Skips empty-list probes on initial load, tracks
     /// order equality and reorder membership inline, and bounds anchor lookup to the viewport.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn set_keys_deduping(
         &mut self,
