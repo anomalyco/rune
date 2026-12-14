@@ -10,7 +10,7 @@ mod tree_state;
 
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
@@ -49,7 +49,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Rc<str>>,
+    pub key: NodeKey,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
     /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
     pub(super) cold: NodeColdSlot,

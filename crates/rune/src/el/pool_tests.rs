@@ -1,9 +1,12 @@
 use std::rc::Rc;
 
-use super::pool::{self, MAX_CHILDREN_POOL_BYTES};
-use super::{Cursor, El, Handlers, TextSpec, TxHandler, col, row, text};
+use super::pool::{
+    self, MAX_CHILDREN_POOL_BYTES, MAX_EXACT_STR_BUF_LEN, MAX_LARGE_CHILDREN_POOL_BYTES,
+};
+use super::{Cursor, El, ElKey, Handlers, TextSpec, TextStr, TxHandler, col, row, text};
 use crate::cold::{Cold, SharedBox};
-use crate::tooling::test_alloc::allocs;
+use crate::runtime::NodeKey;
+use crate::tooling::test_alloc::{ReleaseCheck, allocs, watch_release};
 use crate::{Color, Cx, Env, Runtime, memo};
 
 #[test]
@@ -14,9 +17,18 @@ fn el_pool_preserves_locked_struct_sizes() {
         assert_eq!(std::mem::size_of::<Option<El>>(), 160, "Option<El> must remain 160 bytes");
         assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
         assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
+        assert_eq!(std::mem::size_of::<TextStr>(), 24, "TextStr must remain 24 bytes");
+        assert_eq!(std::mem::size_of::<ElKey>(), 24, "ElKey must remain 24 bytes");
+        assert_eq!(std::mem::size_of::<NodeKey>(), 16, "NodeKey must remain 16 bytes");
         assert_eq!(std::mem::size_of::<SharedBox<TextSpec>>(), 8);
         assert_eq!(std::mem::size_of::<Option<SharedBox<TextSpec>>>(), 8);
         assert_eq!(std::mem::size_of::<Cold<Handlers>>(), 8);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(std::mem::size_of::<TextStr>(), 12, "TextStr must remain 12 bytes on 32-bit");
+        assert_eq!(std::mem::size_of::<ElKey>(), 12, "ElKey must remain 12 bytes on 32-bit");
+        assert_eq!(std::mem::size_of::<NodeKey>(), 8, "NodeKey must remain 8 bytes on 32-bit");
     }
 }
 
@@ -314,17 +326,25 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
 fn redacted_text_spec_is_never_pooled_and_trim_bounds_pool() {
     pool::clear_pool();
 
-    let secret = text(String::from("super-secret-token-value")).secure();
+    let secret = text(String::from("super-secret-token-value-exceeding-inline")).secure();
     assert!(secret.text.as_deref().unwrap().redacted);
     drop(secret);
     assert_eq!(pool::text_spec_pool_len(), 0, "redacted TextSpec must never enter ElPool");
+    assert_eq!(pool::exact_str_pool_len(), 0, "redacted TextStr must never enter exact_str_bufs");
 
-    // Oversized child buffers (`cap > 64`) are never parked.
-    let huge = col().children((0..128).map(|_| row()));
-    drop(huge);
-    assert_eq!(pool::children_pool_len(), 0, "cap > 64 child Vec must not enter ElPool");
+    // Child buffers up to `256` enter the `<= 256` size-classed bucket (covering `virtual_rows`
+    // windows), while buffers exceeding `MAX_LARGE_CHILDREN_POOL_BYTES` (16 MiB) are never parked.
+    let window_list = col().children((0..128).map(|_| row()));
+    drop(window_list);
+    assert_eq!(pool::children_pool_len(), 1, "cap <= 256 child Vec must enter size-classed bucket");
+    pool::clear_pool();
 
-    // `trim_pool()` trims excess entries to the warm floor and syncs the gauge lease.
+    let over_16m_cap = MAX_LARGE_CHILDREN_POOL_BYTES / std::mem::size_of::<El>() + 1;
+    let huge_vec: Vec<El> = Vec::with_capacity(over_16m_cap);
+    pool::recycle_children(huge_vec);
+    assert_eq!(pool::large_children_pool_len(), 0, "child Vec > 16 MiB must never be parked");
+
+    // `trim_pool()` trims excess entries to the warm floor, drains `large_children`, and syncs gauge.
     let mut burst: Vec<El> = (0..200)
         .map(|_| {
             row()
@@ -341,6 +361,7 @@ fn redacted_text_spec_is_never_pooled_and_trim_bounds_pool() {
 
     pool::trim_pool();
     assert!(pool::children_pool_len() <= 64);
+    assert_eq!(pool::large_children_pool_len(), 0);
     assert!(pool::text_spec_pool_len() <= 64);
     assert!(pool::handlers_pool_len() <= 64);
     if procwatch::gauges_enabled() {
@@ -348,6 +369,177 @@ fn redacted_text_spec_is_never_pooled_and_trim_bounds_pool() {
     }
 
     pool::clear_pool();
+    assert_eq!(pool::pool_bytes(), 0);
+    assert_eq!(pool::pool_gauge_bytes(), 0);
+}
+
+#[test]
+fn exact_str_buf_pool_reuses_buffers_skips_secure_and_drains_on_rest() {
+    pool::clear_pool();
+
+    // 1. Non-secure `&str` (`> INLINE_CAP` and `<= 96` B) parks on drop and reuses with 0 allocs.
+    let title_a = "Row title exceeding inline cap of 22 bytes";
+    let title_b = "Updated title with exact same byte length!";
+    assert_eq!(title_a.len(), title_b.len());
+    assert!(title_a.len() > 22 && title_a.len() <= MAX_EXACT_STR_BUF_LEN);
+
+    let mut batch: Vec<El> = (0..64).map(|_| text(title_a)).collect();
+    batch.clear();
+    assert_eq!(pool::exact_str_pool_len(), 64);
+    assert_eq!(pool::text_spec_pool_len(), 64);
+
+    pool::reset_pool_stats();
+    let before = allocs();
+    for _ in 0..64 {
+        batch.push(text(title_b));
+    }
+    for item in &batch {
+        assert_eq!(item.text.as_deref().unwrap().content.as_str(), title_b);
+    }
+    batch.clear();
+    let delta = allocs() - before;
+    let stats = pool::pool_stats();
+    assert_eq!(delta, 0, "warm exact-length &str text build+drop must perform 0 heap allocs");
+    assert_eq!(stats.exact_str_hits, 64);
+    assert_eq!(stats.exact_str_misses, 0);
+    assert_eq!(stats.text_spec_hits, 64);
+    assert_eq!(stats.text_spec_misses, 0);
+
+    // 2. Over-allocated `String` (`cap > len`, `<= 96`) reuses pooled buffer AND zeroizes spare cap.
+    let mut over_a = String::with_capacity(80);
+    over_a.push_str("detail-string-with-spare-cap-for-pool");
+    let over_len = over_a.len();
+    drop(text(over_a));
+    assert!(pool::exact_str_pool_len() >= 65);
+
+    let mut over_b = String::with_capacity(80);
+    over_b.push_str("secret-spare-capacity-must-still-wipe");
+    assert_eq!(over_b.len(), over_len);
+    over_b.push_str("-SENSITIVE-TAIL");
+    over_b.truncate(over_len);
+    let (ptr, cap) = (over_b.as_ptr(), over_b.capacity());
+    pool::reset_pool_stats();
+    let (reused_el, check) = watch_release(ptr, cap, || text(over_b));
+    assert_eq!(check, ReleaseCheck::Zeroed, "Wiped spare-capacity zeroization must remain intact");
+    assert_eq!(
+        reused_el.text.as_deref().unwrap().content.as_str(),
+        "secret-spare-capacity-must-still-wipe",
+    );
+    assert_eq!(pool::pool_stats().exact_str_hits, 1);
+    drop(reused_el);
+
+    // 3. Strings > 96 bytes and `.secure()` / redacted text are never parked in `exact_str_bufs`.
+    pool::clear_pool();
+    let too_long = "x".repeat(MAX_EXACT_STR_BUF_LEN + 1);
+    drop(text(too_long.as_str()));
+    assert_eq!(pool::exact_str_pool_len(), 0, "strings > 96 bytes must not enter exact_str_bufs");
+
+    pool::clear_pool();
+    let sec = text("secret-payload-longer-than-twenty-two-bytes").secure();
+    let (sec_ptr, sec_len) = {
+        let c = &sec.text.as_deref().unwrap().content;
+        (c.as_ptr(), c.len())
+    };
+    let (_, sec_check) = watch_release(sec_ptr, sec_len, || drop(sec));
+    assert_eq!(sec_check, ReleaseCheck::Zeroed, "secure TextSpec drop must still zeroize content");
+    assert_eq!(pool::exact_str_pool_len(), 0, "secure TextStr must never be pooled");
+    assert_eq!(pool::text_spec_pool_len(), 0, "secure TextSpec must never be pooled");
+
+    // 4. End-to-end `Runtime::rest()` drains `exact_str_bufs` and zeroes `rune.el.pool`.
+    let mut rt = Runtime::new(
+        0u32,
+        |tick: &u32, _: &mut Cx<u32>| {
+            col()
+                .key("root")
+                .size(300.0, 200.0)
+                .child(text(format!("Dynamic long text row payload tick {tick:04}")))
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|t, tx| {
+        *t = 1;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(pool::exact_str_pool_len() >= 1);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+    rt.rest();
+    assert_eq!(pool::exact_str_pool_len(), 0, "rest() must drain exact_str_bufs");
+    assert_eq!(pool::pool_bytes(), 0, "rest() must release all ElPool bytes");
+    assert_eq!(pool::pool_gauge_bytes(), 0, "rest() must zero rune.el.pool gauge");
+}
+
+#[test]
+fn bucket_256_and_large_children_reuse_buffers_and_drain_on_trim_and_rest() {
+    pool::clear_pool();
+
+    // 1. `<= 256` bucket covers `virtual_rows` mounted windows (e.g. 200 children) with 0 allocs.
+    let warm_200 = col().children((0..200).map(|_| row()));
+    drop(warm_200);
+    assert_eq!(pool::children_pool_len(), 1);
+    assert_eq!(pool::large_children_pool_len(), 0);
+
+    pool::reset_pool_stats();
+    let before = allocs();
+    let reuse_200 = col().children((0..200).map(|_| row()));
+    drop(reuse_200);
+    let delta = allocs() - before;
+    let stats = pool::pool_stats();
+    assert_eq!(delta, 0, "warm 200-child Vec<El> must reuse <= 256 bucket with 0 allocs");
+    assert_eq!(stats.children_hits, 1);
+    assert_eq!(stats.children_misses, 0);
+
+    // 2. Two `large_children` slots (`cap > 256`) reuse large lists with 0 allocs.
+    pool::clear_pool();
+    let list_a = col().children((0..1024).map(|_| row()));
+    let list_b = col().children((0..2048).map(|_| row()));
+    drop(list_a);
+    drop(list_b);
+    assert_eq!(pool::large_children_pool_len(), 2);
+
+    pool::reset_pool_stats();
+    let before = allocs();
+    let list_a2 = col().children((0..1024).map(|_| row()));
+    let list_b2 = col().children((0..2048).map(|_| row()));
+    drop((list_a2, list_b2));
+    let delta = allocs() - before;
+    let stats = pool::pool_stats();
+    assert_eq!(delta, 0, "warm 2-slot large_children rebuild must perform 0 heap allocs");
+    assert_eq!(stats.large_children_hits, 2);
+    assert_eq!(stats.large_children_misses, 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // 3. `trim_pool()` drains `large_children` immediately.
+    pool::trim_pool();
+    assert_eq!(pool::large_children_pool_len(), 0, "trim_pool() must drain large_children");
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // 4. End-to-end `Runtime::rest()` drains both `<= 256` and `large_children` to 0 B.
+    let mut rt = Runtime::new(
+        0u32,
+        |tick: &u32, _: &mut Cx<u32>| {
+            let n = if tick % 2 == 0 { 600 } else { 601 };
+            col()
+                .key("root")
+                .size(400.0, 400.0)
+                .children((0..n).map(|_| row()))
+        },
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(pool::large_children_pool_len(), 1);
+    rt.rest();
+    assert_eq!(pool::children_pool_len(), 0);
+    assert_eq!(pool::large_children_pool_len(), 0);
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
 }

@@ -437,8 +437,8 @@ fn presented_run_cache_invalidates_on_target_and_layer_order_changes_with_same_b
 
     check_frame(&rt, "frame0");
     assert_eq!(rt.core().presented_runs_rebuilds(), 1);
-    let top_0 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
-    assert_eq!(top_0.flatten().as_deref(), Some("layer-b"));
+    let top_0 = rt.core().top_hit_id_at(80.0, 75.0).and_then(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.as_deref());
+    assert_eq!(top_0, Some("layer-b"));
 
     // Frame 1: add a retained target inside layer-a while keeping base_len identical.
     rt.update(|s, _| s.extra_target = true);
@@ -453,8 +453,8 @@ fn presented_run_cache_invalidates_on_target_and_layer_order_changes_with_same_b
     assert_eq!(rt.core().hit.hits.len(), base_len_0, "base_len must stay identical");
     check_frame(&rt, "frame2-swapped-order");
     assert_eq!(rt.core().presented_runs_rebuilds(), 3, "run cache must invalidate when layer order swaps");
-    let top_2 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
-    assert_eq!(top_2.flatten().as_deref(), Some("layer-a-extra"));
+    let top_2 = rt.core().top_hit_id_at(80.0, 75.0).and_then(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.as_deref());
+    assert_eq!(top_2, Some("layer-a-extra"));
 }
 
 #[cfg(target_os = "windows")]
