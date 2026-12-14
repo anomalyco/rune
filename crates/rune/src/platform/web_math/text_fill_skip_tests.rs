@@ -37,7 +37,7 @@ fn note_view(s: &NoteState, _: &mut Cx<NoteState>) -> El {
     col()
         .key("root")
         .size(320.0, 160.0)
-        .child(el().key("dot").size(1.0, 1.0).x(s.dot_x).fill(dot_color))
+        .child(el().key("dot").size(1.0 + s.dot_x, 1.0).fill(dot_color))
         .child(
             col()
                 .key("scroll")
