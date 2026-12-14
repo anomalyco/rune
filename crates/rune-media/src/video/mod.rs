@@ -181,7 +181,7 @@ pub(crate) use macos::test_frames;
 use crate::native_surface::{ByteFrame, NativeSurface};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Fallback seconds per frame for internal snapping when a stream reports no positive rate.
 pub(crate) const DEFAULT_FRAME: f64 = 1.0 / 30.0;
@@ -300,19 +300,83 @@ pub fn layer_showing(shared: &Arc<Shared>, size: (u32, u32)) -> bool { (shared.b
 #[doc(hidden)]
 pub fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) { (shared.backend.unlayer)(shared, surface) }
 
+/// Coordinates one-shot live playback activation (`enable_playback`) with lazy backend hook
+/// registration (`register_enable_hook`) so:
+/// 1. Binaries that never construct a [`Player`] never statically reference `backend::enable()`.
+/// 2. Regardless of call order or concurrent races between `enable_playback()` and the first
+///    `Player::create`, the registered backend hook runs **strictly once** once both have happened.
+struct PlaybackGate {
+    enabled: AtomicBool,
+    ran: AtomicBool,
+    hook: OnceLock<fn()>,
+}
+
+impl PlaybackGate {
+    const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            ran: AtomicBool::new(false),
+            hook: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn register(&self, hook: fn()) {
+        if self.hook.get().is_some() {
+            return;
+        }
+        self.register_cold(hook);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_cold(&self, hook: fn()) {
+        let _ = self.hook.get_or_init(|| hook);
+        // Pairs with the `SeqCst` fence in `enable()` so at least one side observes both
+        // `enabled == true` and `hook == Some(...)` under concurrent execution.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.try_run();
+    }
+
+    fn enable(&self) {
+        self.enabled.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.try_run();
+    }
+
+    fn try_run(&self) {
+        if !self.ran.load(Ordering::Acquire)
+            && self.enabled.load(Ordering::Acquire)
+            && let Some(&hook) = self.hook.get()
+            && !self.ran.swap(true, Ordering::AcqRel)
+        {
+            hook();
+        }
+    }
+}
+
 /// Set once a window event loop runs. Until then (headless runs, tests) no player is created.
-static PLAYBACK: AtomicBool = AtomicBool::new(false);
+static PLAYBACK_GATE: PlaybackGate = PlaybackGate::new();
+
+#[inline]
+pub(super) fn register_enable_hook() {
+    PLAYBACK_GATE.register(backend::enable);
+}
 
 /// Called by the windowed shell before its event loop starts.
 #[doc(hidden)]
 pub fn enable_playback() {
-    if !PLAYBACK.swap(true, Ordering::AcqRel) {
-        backend::enable();
-    }
+    PLAYBACK_GATE.enable();
 }
 
-pub(crate) fn playback_enabled() -> bool {
-    PLAYBACK.load(Ordering::Acquire)
+#[doc(hidden)]
+pub fn playback_enabled() -> bool {
+    PLAYBACK_GATE.is_enabled()
 }
 
 #[cfg(target_os = "linux")]
@@ -387,3 +451,94 @@ mod win_machine;
 #[path = "windows/audio/endpoint.rs"]
 #[allow(dead_code)]
 mod win_audio_endpoint;
+
+#[cfg(test)]
+mod playback_gate_tests {
+    use super::PlaybackGate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn register_before_enable_runs_hook_strictly_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        CALLS.store(0, Ordering::SeqCst);
+
+        let gate = PlaybackGate::new();
+        assert!(!gate.is_enabled());
+        gate.register(hook);
+        gate.register(hook);
+        assert!(!gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        gate.enable();
+        assert!(gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        gate.enable();
+        gate.register(hook);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn enable_before_register_runs_hook_strictly_once() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        CALLS.store(0, Ordering::SeqCst);
+
+        let gate = PlaybackGate::new();
+        gate.enable();
+        gate.enable();
+        assert!(gate.is_enabled());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        gate.register(hook);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        gate.register(hook);
+        gate.enable();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_register_and_enable_runs_hook_strictly_once() {
+        use std::sync::{Arc, Barrier};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        for iter in 0..200 {
+            CALLS.store(0, Ordering::SeqCst);
+            let gate = Arc::new(PlaybackGate::new());
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::with_capacity(4);
+            for role in 0..4 {
+                let g = Arc::clone(&gate);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    if role % 2 == 0 {
+                        g.register(hook);
+                    } else {
+                        g.enable();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("gate race thread");
+            }
+            assert!(gate.is_enabled(), "iter {iter}: gate must be enabled");
+            assert_eq!(
+                CALLS.load(Ordering::SeqCst),
+                1,
+                "iter {iter}: enable hook must run strictly once across concurrent callers",
+            );
+        }
+    }
+}

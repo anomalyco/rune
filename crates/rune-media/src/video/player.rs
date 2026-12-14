@@ -148,6 +148,7 @@ impl Player {
             native: Mutex::new(backend::Native::default()),
             backend: &BACKEND,
         });
+        super::register_enable_hook();
         backend::created(&shared);
         if kind == Kind::Audio && !playback_enabled() {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
