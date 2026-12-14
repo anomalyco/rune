@@ -18,6 +18,10 @@ rune = { workspace = true }
 rune-kit = { workspace = true, default-features = true }
 rune-motion = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native builds run `--html` static export (`www/scripts/build.ts`) while wasm32 stays lean (`default-features = false`).
+rune = { workspace = true, features = ["tooling"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
 
