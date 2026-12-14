@@ -29,10 +29,10 @@ use rows::Rows;
 ///
 /// **Tables** size each column to its content. A table that doesn't fit shrinks its columns in
 /// proportion to their content (wrapping cell text), down to each column's longest word capped at
-/// [`MarkdownStyle::table_min_column`]; past that it clips. While a stream is inside a table (the
-/// last row has no newline yet and [`Markdown::streaming`] is on), the row still arriving doesn't
-/// widen columns, so columns move at most once per finished row. Otherwise the text is taken as
-/// whole, and a table ending it sizes to every row. A trailing `| a | b |` line is already drawn
+/// [`MarkdownStyle::table_min_column`]; past that it clips. With [`Markdown::streaming`] on, the
+/// first body row sizes the columns as its text arrives. Later rows count at their newline so
+/// earlier rows stay still between newlines. Otherwise every row counts, including one at the
+/// end of the text without a newline. A trailing `| a | b |` line is already drawn
 /// as the header it is about to become; while streaming, a trailing `| a` line that can't be one
 /// yet draws nothing until it is a table or the next line shows it isn't.
 #[derive(Clone, Debug, Default, PartialEq)]

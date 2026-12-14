@@ -311,12 +311,12 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(!rt.animating, "closed table must rest at 0 Hz after settling");
     }
 
-    // B. Earlier row's `0.20 s` spring is mid-flight when `t.open` flips `true -> false`:
+    // B. The first row's `0.20 s` spring is mid-flight when `t.open` flips `true -> false`:
     //    closing the table must never cancel or snap the in-flight spring.
     {
         let mut rt = new_rt(
             StreamDoc {
-                src: "| A | B |\n|---|---|\n| very_wide_row_zero_already_arriving | 1".to_owned(),
+                src: "| A | B |\n|---|---|\n| item".to_owned(),
                 style: MarkdownStyle::neutral(true),
                 width: 680.0,
                 streaming: true,
@@ -326,8 +326,8 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
             1.0,
         );
         let w0 = table_outer(&rt).rect[2];
-        // Settle row 0 and begin row 1 so `t.open` stays true while row 0's spring launches.
-        push_chunk(&mut rt, " |\n| short | 2");
+        // Row zero can already open the column while its last cell is still arriving.
+        push_chunk(&mut rt, "_with_a_much_longer_identifier | 1");
         rt.frame(dt);
         rt.frame(dt);
         let w_mid = table_outer(&rt).rect[2];
@@ -335,7 +335,7 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(w_mid > w0 + 5.0 && w_target - w_mid > 80.0, "spring is mid-flight: w0={w0} w_mid={w_mid} target={w_target}");
 
         // Now close the table (`t.open` flips `true -> false`) while >80pt remains on the spring.
-        push_chunk(&mut rt, " |\n\nClosed.\n");
+        push_chunk(&mut rt, " |\n| short | 2 |\n\nClosed.\n");
         rt.frame(dt);
         let w_after_close = table_outer(&rt).rect[2];
         assert!(
