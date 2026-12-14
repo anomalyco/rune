@@ -9,7 +9,20 @@ use crate::animated;
 use crate::avif;
 use crate::heif;
 use crate::jxl;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+mod gif;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
+mod jpeg;
+pub(crate) mod orient;
+#[cfg(feature = "png")]
+mod png;
 mod raster;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+mod webp;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
+pub(crate) use png::decode_png_rgba;
+#[cfg(feature = "png")]
+pub(crate) use png::png_buffer_to_rgba8;
 #[cfg(any(
     feature = "png",
     all(
@@ -17,9 +30,10 @@ mod raster;
         any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
     )
 ))]
-pub(crate) use raster::decode_still_raster_image_crate;
+pub(crate) use raster::decode_still_raster;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use raster::disabled_codec_error;
+pub use raster::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 pub use raster::{png_rgba_bytes, png_rgba8};
 

@@ -72,8 +72,16 @@ pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> 
         let (width, height) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
         let rgba = match ((width, height) == (w, h), image.crisp()) {
             (true, _) => src.into_raw(),
-            (false, true) => ::image::imageops::resize(&src, width, height, ::image::imageops::FilterType::Nearest).into_raw(),
-            (false, false) => resample(src, width, height),
+            (false, true) => {
+                let img = ::image::RgbaImage::from_raw(w, h, src.into_raw())
+                    .ok_or_else(|| "invalid cursor RGBA buffer".to_string())?;
+                ::image::imageops::resize(&img, width, height, ::image::imageops::FilterType::Nearest).into_raw()
+            }
+            (false, false) => {
+                let img = ::image::RgbaImage::from_raw(w, h, src.into_raw())
+                    .ok_or_else(|| "invalid cursor RGBA buffer".to_string())?;
+                resample(img, width, height)
+            }
         };
         let hot = [(image.hot()[0], width), (image.hot()[1], height)].map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
         Ok(Decoded { rgba, width, height, hot, scale })

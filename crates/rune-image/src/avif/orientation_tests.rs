@@ -163,7 +163,7 @@ fn parse_orientation_handles_irot_0_90_180_270_and_imir_axes() {
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[test]
 fn composed_irot_and_imir_respect_ipma_order_and_match_stepwise_pixel_transforms() {
-    use image::metadata::Orientation;
+    use crate::decode::orient::Orientation;
 
     // Asymmetric 3x2 RGBA8 grid where every pixel has a unique value.
     let src_w = 3u32;
@@ -500,7 +500,7 @@ pub(crate) fn inject_transforms_into_hello_avif(orig: &[u8], transforms: &[(&[u8
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_rgba_and_probe_apply_irot_and_imir_in_ipma_order_on_real_avif() {
-    use image::metadata::Orientation;
+    use crate::decode::orient::Orientation;
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();

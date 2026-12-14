@@ -50,8 +50,12 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
     }
 
     assert!(
-        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:image", "dep:png", "arboard?/image-data"]"#),
-        "rune-transfer `png` feature must gate arboard/image-data via `arboard?/image-data`"
+        transfer_manifest.contains(r#"png = ["rune-image/png", "dep:png"]"#),
+        "rune-transfer `png` feature must wire directly to rune-image/png and dep:png without dep:image or arboard/image-data"
+    );
+    assert!(
+        !transfer_manifest.contains("image-data"),
+        "rune-transfer must not enable arboard/image-data"
     );
     for line in transfer_manifest.lines() {
         let trimmed = line.trim_start();

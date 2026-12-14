@@ -1,25 +1,95 @@
-//! Still raster image decoding via the `image` crate (and codec-specific fast paths) plus
-//! disabled-codec error reporting and single-format PNG decode helpers.
+//! Still raster image decoding directly through format codecs (`png`, `zune-jpeg`, `image-webp`,
+//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in `image/exr`), disabled-codec error reporting, and
+//! single-format PNG decode helpers.
 
-#[cfg(any(
-    feature = "png",
-    all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
-    )
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "bmp", feature = "ico", feature = "exr")
 ))]
-use crate::{ColorGamut, icc, mips};
+use crate::mips;
 use crate::{ImageError, ImageLimits};
 
 use super::DecodedRgba;
-#[cfg(any(
-    feature = "png",
-    all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
-    )
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "bmp", feature = "ico", feature = "exr")
 ))]
 use super::over_budget;
+
+#[cfg(feature = "png")]
+pub use super::png::{png_rgba_bytes, png_rgba8};
+
+/// Straight-alpha RGBA8 pixel buffer returned by [`png_rgba8`] without exposing `image::RgbaImage`.
+///
+/// Mirrors the subset of `image::RgbaImage` methods used across Rune crates (`dimensions`, `width`,
+/// `height`, `as_raw`, `into_raw`, `get_pixel`, `pixels`, `pixels_mut`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+/// Single RGBA pixel wrapper matching `image::Rgba<u8>`'s tuple field `.0` and indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbaPixel(pub [u8; 4]);
+
+impl std::ops::Index<usize> for RgbaPixel {
+    type Output = u8;
+    #[inline]
+    fn index(&self, index: usize) -> &u8 {
+        &self.0[index]
+    }
+}
+
+impl RgbaImage {
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self { width, height, data }
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[inline]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    pub fn as_raw(&self) -> &[u8] {
+        &self.data
+    }
+
+    #[inline]
+    pub fn into_raw(self) -> Vec<u8> {
+        self.data
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
+        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        RgbaPixel([self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]])
+    }
+
+    #[inline]
+    pub fn pixels(&self) -> impl Iterator<Item = &[u8; 4]> {
+        self.data.as_chunks::<4>().0.iter()
+    }
+
+    #[inline]
+    pub fn pixels_mut(&mut self) -> impl Iterator<Item = &mut [u8; 4]> {
+        self.data.as_chunks_mut::<4>().0.iter_mut()
+    }
+}
 
 /// Returns an actionable [`ImageError`] naming the required Cargo feature when `bytes` sniff
 /// as a recognised native raster format whose decoder feature is disabled in this build.
@@ -104,7 +174,7 @@ pub(super) fn decode_still_raster_with_limits(
         feature = "exr"
     ))]
     {
-        Some(decode_still_raster_image_crate(bytes, budget, max_px))
+        Some(decode_still_raster(bytes, budget, max_px))
     }
     #[cfg(not(any(
         feature = "png",
@@ -141,7 +211,7 @@ pub(super) fn decode_still_raster_with_limits(
     if !alive() {
         return None;
     }
-    Some(decode_still_raster_image_crate(bytes, budget, max_px))
+    Some(decode_still_raster(bytes, budget, max_px))
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
@@ -163,7 +233,7 @@ pub(super) fn decode_still_raster_with_limits(
         any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
     )
 ))]
-pub(crate) fn decode_still_raster_image_crate(
+pub(crate) fn decode_still_raster(
     bytes: &[u8],
     budget: ImageLimits,
     max_px: Option<u32>,
@@ -172,20 +242,98 @@ pub(crate) fn decode_still_raster_image_crate(
     if let Some(err) = disabled_codec_error(bytes) {
         return Err(err);
     }
+
+    #[cfg(feature = "png")]
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return super::png::decode_png(bytes, budget, max_px);
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return super::jpeg::decode_jpeg(bytes, budget, max_px);
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return super::webp::decode_webp(bytes, budget, max_px);
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return super::gif::decode_gif(bytes, budget, max_px);
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "bmp"))]
+    if bytes.starts_with(b"BM") {
+        let decode_limits = if max_px.is_some() { budget.for_source_decode() } else { budget };
+        let (w, h, rgba) = crate::bmp::decode_bmp(bytes, decode_limits)?;
+        return finish_srgb_rgba(w, h, rgba, crate::ColorGamut::Srgb, budget, max_px);
+    }
+
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
+    if bytes.len() >= 6
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && matches!(bytes[2], 1 | 2)
+        && bytes[3] == 0
+    {
+        let decode_limits = if max_px.is_some() { budget.for_source_decode() } else { budget };
+        let (w, h, rgba, gamut) = crate::ico::decode_ico(bytes, decode_limits)?;
+        return finish_srgb_rgba(w, h, rgba, gamut, budget, max_px);
+    }
+
     if crate::exr::is_exr(bytes) {
         #[cfg(not(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
         return Err(ImageError("OpenEXR images need rune's `exr` feature".into()));
         #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-        {
-            let exr_budget = if max_px.is_some() { budget.for_source_decode() } else { budget };
-            let (_w, _h) = crate::exr::dimensions_with_limits(bytes, exr_budget)?;
-        }
+        return decode_exr_still(bytes, budget, max_px);
     }
-    use crate::image_crate::{self as image, ImageDecoder};
+
+    Err(ImageError("unsupported or unrecognized image format".into()))
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "bmp", feature = "ico")
+))]
+fn finish_srgb_rgba(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    gamut: crate::ColorGamut,
+    budget: ImageLimits,
+    max_px: Option<u32>,
+) -> Result<DecodedRgba, ImageError> {
+    let source_side = if max_px.is_some() { budget.max_source_side() } else { budget.max_side() };
+    let (tw, th) = max_px.map_or((w, h), |m| mips::scaled_dimensions(w, h, m));
+    if (tw, th) != (w, h) {
+        if !budget.fits(tw, th, 4) {
+            return Err(over_budget());
+        }
+        let (sw, sh, rgba) =
+            mips::downsample_rgba_to_with_max_source(w, h, rgba, tw, th, source_side)?;
+        Ok((sw, sh, rgba, gamut))
+    } else {
+        if !budget.fits(w, h, 4) {
+            return Err(over_budget());
+        }
+        Ok((w, h, rgba, gamut))
+    }
+}
+
+#[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+fn decode_exr_still(
+    bytes: &[u8],
+    budget: ImageLimits,
+    max_px: Option<u32>,
+) -> Result<DecodedRgba, ImageError> {
+    use ::image::{self as image, ImageDecoder};
+
+    let exr_budget = if max_px.is_some() { budget.for_source_decode() } else { budget };
+    let (_w, _h) = crate::exr::dimensions_with_limits(bytes, exr_budget)?;
+
     let error = |e: image::ImageError| ImageError(e.to_string());
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| ImageError(e.to_string()))?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::OpenExr);
     let source_side = if max_px.is_some() { budget.max_source_side() } else { budget.max_side() };
     let source_alloc = if max_px.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
     let mut limits = image::Limits::default();
@@ -193,8 +341,7 @@ pub(crate) fn decode_still_raster_image_crate(
     limits.max_image_height = Some(source_side);
     limits.max_alloc = Some(source_alloc);
     reader.limits(limits.clone());
-    // `ImageReader::decode`, keeping the decoder to read its EXIF orientation (a phone's JPEG
-    // stores its pixels as the sensor saw them and says how to turn them upright).
+
     let mut decoder = reader.into_decoder().map_err(error)?;
     let (dw, dh) = decoder.dimensions();
     let total_bytes = decoder.total_bytes();
@@ -203,12 +350,7 @@ pub(crate) fn decode_still_raster_image_crate(
             return Err(over_budget());
         }
         let (tw, th) = mips::scaled_dimensions(dw, dh, max_px);
-        if !budget.fits(tw, th, 4) {
-            return Err(over_budget());
-        }
-        let is_rgb8_downscale = decoder.color_type() == image::ColorType::Rgb8 && (tw, th) != (dw, dh);
-        let bpp = if is_rgb8_downscale { 3 } else { 4 };
-        if !budget.source_fits_alloc(dw, dh, bpp) || total_bytes > source_alloc {
+        if !budget.fits(tw, th, 4) || !budget.source_fits_alloc(dw, dh, 4) || total_bytes > source_alloc {
             return Err(over_budget());
         }
     } else if !budget.fits(dw, dh, 4) || total_bytes > source_alloc {
@@ -216,104 +358,53 @@ pub(crate) fn decode_still_raster_image_crate(
     }
     limits.reserve(total_bytes).map_err(error)?;
     decoder.set_limits(limits).map_err(error)?;
-    let mut orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    if orientation == image::metadata::Orientation::NoTransforms && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        orientation = crate::scaled::png_exif_orientation(bytes);
-    }
-    let icc = decoder.icc_profile().ok().flatten();
-    let cicp = icc::png_cicp_gamut(bytes);
-    let image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
-    let (w, h) = (image.width(), image.height());
+
+    let img = image::DynamicImage::from_decoder(decoder).map_err(error)?;
+    let (w, h) = (img.width(), img.height());
     let (tw, th) = max_px.map_or((w, h), |max_px| mips::scaled_dimensions(w, h, max_px));
     if (tw, th) != (w, h) {
-        // Downsample in sensor coordinates before applying EXIF orientation so rotating a large
-        // source operates on the small output buffer rather than duplicating a full-size frame.
-        let (sw, sh, rgba, gamut) = match image {
-            // Skip the full-size RGBA8 intermediate for opaque RGB8 images that are downscaling:
-            // classify/convert ICC in place on the 3-byte RGB8 buffer and resample directly to RGBA8.
-            image::DynamicImage::ImageRgb8(rgb) => {
-                let mut raw = rgb.into_raw();
-                let gamut = icc::apply_rgb(icc.as_deref(), cicp, &mut raw);
-                let (sw, sh, rgba) = mips::downsample_rgb_to_rgba_with_max_source(w, h, &raw, tw, th, source_side)?;
-                (sw, sh, rgba, gamut)
-            }
+        let (sw, sh, rgba) = match img {
             image::DynamicImage::ImageRgb32F(rgb) => {
-                let (sw, sh, rgba) = crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th)?;
-                (sw, sh, rgba, ColorGamut::Srgb)
+                crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th)?
             }
             image::DynamicImage::ImageRgba32F(rgba) => {
-                let (sw, sh, rgba) = crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th)?;
-                (sw, sh, rgba, ColorGamut::Srgb)
+                crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th)?
             }
             other => {
-                let mut raw = other.into_rgba8().into_raw();
-                let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
-                let (sw, sh, rgba) = mips::downsample_rgba_to_with_max_source(w, h, raw, tw, th, source_side)?;
-                (sw, sh, rgba, gamut)
+                let raw = other.into_rgba8().into_raw();
+                mips::downsample_rgba_to_with_max_source(w, h, raw, tw, th, source_side)?
             }
         };
-        let (ow, oh, rgba) = crate::scaled::apply_orientation_rgba(sw, sh, rgba, orientation)?;
-        if !budget.fits(ow, oh, 4) {
+        if !budget.fits(sw, sh, 4) {
             return Err(over_budget());
         }
-        Ok((ow, oh, rgba, gamut))
+        Ok((sw, sh, rgba, crate::ColorGamut::Srgb))
     } else {
-        let mut image = image;
-        image.apply_orientation(orientation);
-        let (w, h) = (image.width(), image.height());
         if !budget.fits(w, h, 4) {
             return Err(over_budget());
         }
-        let (raw, gamut) = match image {
-            image::DynamicImage::ImageRgb32F(rgb) => (
-                crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw())?,
-                ColorGamut::Srgb,
-            ),
-            image::DynamicImage::ImageRgba32F(rgba) => (
-                crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw())?,
-                ColorGamut::Srgb,
-            ),
-            other => {
-                let mut raw = other.into_rgba8().into_raw();
-                let gamut = icc::apply_rgba(icc.as_deref(), cicp, &mut raw);
-                (raw, gamut)
+        let raw = match img {
+            image::DynamicImage::ImageRgb32F(rgb) => {
+                crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw())?
             }
+            image::DynamicImage::ImageRgba32F(rgba) => {
+                crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw())?
+            }
+            other => other.into_rgba8().into_raw(),
         };
-        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
-        if expected != Some(raw.len()) {
-            return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
-        }
-        Ok((w, h, raw, gamut))
+        Ok((w, h, raw, crate::ColorGamut::Srgb))
     }
 }
 
-/// A PNG decoded to 8-bit RGBA by the PNG decoder alone. `image::load_from_memory_with_format`
-/// dispatches on the format at run time, which links every codec the crate is built with (JPEG,
-/// WebP, GIF, BMP, ICO) into an app that only ever reads PNGs from the clipboard or a cursor.
-/// The same decoder and limits as that call's PNG arm, with embedded RGB ICC profiles converted
-/// to sRGB when the `icc` feature is enabled.
-#[cfg(feature = "png")]
-#[doc(hidden)]
-pub fn png_rgba8(bytes: &[u8]) -> crate::image_crate::ImageResult<crate::image_crate::RgbaImage> {
-    use crate::image_crate::{self as image, ImageDecoder};
-    let mut decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), image::Limits::default())?;
-    let icc = decoder.icc_profile().ok().flatten();
-    let cicp = icc::png_cicp_gamut(bytes);
-    let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
-    match cicp {
-        Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
-        Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
-        Some(ColorGamut::Srgb) => {}
-        None => icc::convert_rgba_to_srgb(icc.as_deref(), &mut rgba),
-    }
-    Ok(rgba)
-}
-
-/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` without exposing
-/// `image::RgbaImage` to downstream crates (used by `rune-text` for `sbix`/`CBDT` emoji strikes).
-#[cfg(feature = "png")]
-#[doc(hidden)]
-pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let img = png_rgba8(bytes).ok()?;
-    Some((img.width(), img.height(), img.into_raw()))
-}
+#[cfg(all(
+    test,
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    feature = "png",
+    feature = "jpeg",
+    feature = "gif",
+    feature = "webp",
+    feature = "bmp",
+    feature = "ico"
+))]
+#[path = "codec_tests.rs"]
+mod codec_tests;

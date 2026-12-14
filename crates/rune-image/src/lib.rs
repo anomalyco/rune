@@ -6,20 +6,13 @@
 
 use std::sync::{Arc, OnceLock};
 
-#[cfg(any(
-    feature = "png",
-    all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
-    )
-))]
-pub(crate) use ::image as image_crate;
-
 pub(crate) mod animated;
 mod app_icon;
 mod atlas;
 mod avif;
 mod blocks;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
+mod bmp;
 mod cache;
 #[doc(hidden)]
 pub mod color_info;
@@ -47,6 +40,8 @@ mod heif;
 mod icc;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
+mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
 mod image;
@@ -90,6 +85,7 @@ pub use color_info::{
     pq_eotf, pq_inv_eotf,
 };
 pub use cover::raster_rgba_cover;
+pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;

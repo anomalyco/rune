@@ -230,18 +230,16 @@ pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<IconRaster
         )
     ))]
     {
-        let mut reader = crate::image_crate::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format().map_err(|e| path_error(file, &e))?;
-        let mut limits = crate::image_crate::Limits::default();
-        limits.max_image_width = Some(MAX_ICON_SIDE);
-        limits.max_image_height = Some(MAX_ICON_SIDE);
-        limits.max_alloc = Some(MAX_ICON_FILE_BYTES);
-        reader.limits(limits);
-        let img = reader.decode().map_err(|e| path_error(file, &e))?.into_rgba8();
-        if img.width() > MAX_ICON_SIDE || img.height() > MAX_ICON_SIDE {
+        let limits = crate::ImageLimits::new()
+            .with_max_side(MAX_ICON_SIDE)
+            .with_max_alloc(MAX_ICON_FILE_BYTES);
+        let (w, h, rgba, _gamut) =
+            crate::decode::decode_still_raster(&bytes, limits, None)
+                .map_err(|e| path_error(file, &e))?;
+        if w > MAX_ICON_SIDE || h > MAX_ICON_SIDE {
             return Err(too_large_icon(file));
         }
-        Ok((img.width(), img.height(), None, img.into_raw()))
+        Ok((w, h, None, rgba))
     }
     #[cfg(not(any(
         feature = "png",

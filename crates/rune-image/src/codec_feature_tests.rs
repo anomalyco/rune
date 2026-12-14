@@ -230,18 +230,27 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
         );
     }
-    for dep in ["image = {", "jpeg-decoder = {", "moxcms = {", "png = {"] {
+    for dep in ["zune-jpeg = {", "zune-core = {", "gif = {", "image-webp = {", "moxcms = {", "png = {"] {
         let first = manifest
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
             .unwrap_or_else(|| panic!("missing dependency `{dep}`"));
         assert!(first.contains("optional = true"), "`{dep}` must be optional: {first}");
     }
-    assert_eq!(
-        manifest.lines().filter(|l| l.trim_start().starts_with("image = {")).count(),
-        1,
-        "image must be declared exactly once in crates/rune-image/Cargo.toml"
+    assert!(
+        !manifest.contains("jpeg-decoder"),
+        "crates/rune-image/Cargo.toml must not depend on duplicate jpeg-decoder"
     );
+    for feat in ["png", "jpeg", "gif", "webp", "bmp", "ico"] {
+        let line = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{feat} = [")))
+            .unwrap_or_else(|| panic!("missing feature `{feat}`"));
+        assert!(
+            !line.contains("dep:image"),
+            "default codec feature `{feat}` must not pull `dep:image`: {line}"
+        );
+    }
     assert!(
         !manifest.contains("wasm-image"),
         "crates/rune-image/Cargo.toml must not declare duplicate renamed image dependency"
