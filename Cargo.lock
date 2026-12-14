@@ -5231,6 +5231,7 @@ dependencies = [
 name = "rune-taffy"
 version = "0.0.1"
 dependencies = [
+ "procwatch",
  "stacker",
  "taffy",
 ]

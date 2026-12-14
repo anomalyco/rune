@@ -12,6 +12,7 @@ default = []
 baseline-taffy = []
 
 [dependencies]
+procwatch = { workspace = true }
 taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]

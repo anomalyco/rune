@@ -85,14 +85,15 @@ pub(crate) struct RetainedSlot {
     pub(crate) style: CompactStyle,
     pub(crate) cache: CompactCache,
     pub(crate) box_rect: [f32; 4],
+    pub(crate) measure_hash: u64,
     pub(crate) child_start: u32,
     pub(crate) child_len_and_flags: u32,
     pub(crate) cache_overflow: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 144);
+const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 160);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<RetainedSlot>() == 144);
+const _: () = assert!(core::mem::size_of::<RetainedSlot>() == 152);
 
 impl RetainedSlot {
     #[inline(always)]
@@ -101,6 +102,7 @@ impl RetainedSlot {
             style: CompactStyle::default(),
             cache: CompactCache::new(),
             box_rect: [0.0; 4],
+            measure_hash: 0,
             child_start: 0,
             child_len_and_flags: 0,
             cache_overflow: NO_OVERFLOW,
