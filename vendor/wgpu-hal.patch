@@ -270,7 +270,7 @@ index b740612468..598cbbb812 100644
                  // counter * (1_000_000_000 / freq) but re-ordered to make more precise
                  (counter as u128 * 1_000_000_000) / frequency as u128
 diff --git a/src/dx12/adapter.rs b/src/dx12/adapter.rs
-index 621eea4cac..3064d5f61d 100644
+index 621eea4cac..ed785ad2de 100644
 --- a/src/dx12/adapter.rs
 +++ b/src/dx12/adapter.rs
 @@ -4,13 +4,8 @@ use std::thread;
@@ -325,7 +325,7 @@ index 621eea4cac..3064d5f61d 100644
              },
          })
      }
-@@ -1401,16 +1407,210 @@ impl crate::Adapter for super::Adapter {
+@@ -1401,16 +1407,219 @@ impl crate::Adapter for super::Adapter {
      }
  }
  
@@ -418,8 +418,9 @@ index 621eea4cac..3064d5f61d 100644
 +            | 0x87CA
 +            | 0x8A50..=0x8A7F
 +            | 0x4540..=0x457F
-+            | 0x4E50..=0x4E7F
 +            | 0x4600..=0x46FF
++            | 0x4C80..=0x4C9A
++            | 0x4E50..=0x4E7F
 +            | 0x9A00..=0x9AFF
 +            | 0xA700..=0xA7FF
 +    ) || name.contains("Iris(R) Xe")
@@ -462,6 +463,14 @@ index 621eea4cac..3064d5f61d 100644
 +            TIER2,
 +            Some([32, 0, 101, 6078]),
 +            "Intel(R) Iris(R) Xe Graphics",
++        ));
++        assert!(!supports_d3d12_placed_suballocation(
++            0x8086,
++            0x4C8A,
++            true,
++            TIER2,
++            Some([32, 0, 101, 6078]),
++            "Intel(R) Rocket Lake GPU",
 +        ));
 +        assert!(!supports_d3d12_placed_suballocation(
 +            0x8086,
@@ -541,7 +550,7 @@ index 621eea4cac..3064d5f61d 100644
      impl Drop for DeviceInfoSetGuard {
          fn drop(&mut self) {
              // SAFETY: device_info_set is a valid HDEVINFO and is only dropped once via this guard
-@@ -1423,16 +1623,15 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
+@@ -1423,16 +1632,15 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
  
      let mut device_index = 0u32;
      loop {
@@ -561,7 +570,7 @@ index 621eea4cac..3064d5f61d 100644
                  if GetLastError() == ERROR_NO_MORE_ITEMS {
                      break;
                  }
-@@ -1448,9 +1647,10 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
+@@ -1448,9 +1656,10 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                  device_info_set,
                  &device_info_data,
                  SPDRP_HARDWAREID,
@@ -575,7 +584,7 @@ index 621eea4cac..3064d5f61d 100644
              );
          }
  
-@@ -1466,11 +1666,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
+@@ -1466,11 +1675,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                  device_info_set,
                  &device_info_data,
                  SPDRP_HARDWAREID,
@@ -592,7 +601,7 @@ index 621eea4cac..3064d5f61d 100644
              {
                  device_index += 1;
                  continue;
-@@ -1502,11 +1702,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
+@@ -1502,11 +1711,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                  device_info_set,
                  &device_info_data,
                  SPDRP_BUSNUMBER,
@@ -609,7 +618,7 @@ index 621eea4cac..3064d5f61d 100644
              {
                  device_index += 1;
                  continue;
-@@ -1522,11 +1722,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
+@@ -1522,11 +1731,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                  device_info_set,
                  &device_info_data,
                  SPDRP_ADDRESS,

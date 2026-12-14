@@ -443,7 +443,7 @@ pub(in crate::window::host) fn prepare_window_render(
         } else {
             rt.frame.clear_default_ui_prepared();
         }
-        (has_shadow || !invalidated, invalidated)
+        (true, invalidated)
     } else {
         (false, false)
     };

@@ -26,7 +26,7 @@ fn rows_uploaded_and_evict_pending_fills_advance_page_gen_and_resets() {
     let g0 = atlas.reserve(glyph_key(1), 24, 24, 0, 0, fill(1, 0)).expect("page 0 reserve");
     assert_eq!(g0.page, 0);
     let blocker = atlas
-        .put(2040, 2000, &vec![3u8; 2040 * 2000], 0, 0)
+        .put(2040, 2010, &vec![3u8; 2040 * 2010], 0, 0)
         .expect("fill remaining page 0");
     assert_eq!(blocker.page, 0);
     let g1 = atlas.reserve(glyph_key(2), 20, 20, 0, 0, fill(2, 0)).expect("page 1 reserve");
@@ -158,11 +158,12 @@ fn forget_outline_masks_records_and_refill_gpu_masks_reclaim_shelf_packed_texels
     // C. `forget_outline_masks` forgets GPU masks across both page 0 and overflow page 1 in one
     //    `resets` bump, advancing both `page_gen(0)` and `page_gen(1)` and leaving CPU masks intact.
     let blocker = atlas
-        .put(2040, 2000, &vec![5u8; 2040 * 2000], 0, 0)
+        .put(2040, 2010, &vec![5u8; 2040 * 2010], 0, 0)
         .expect("fill page 0");
     assert_eq!(blocker.page, 0);
     let p1_gpu = atlas.reserve(glyph_key(15), 24, 24, 0, 0, fill(15, 0)).expect("p1_gpu");
     assert_eq!(p1_gpu.page, 1);
+    assert_eq!(atlas.page_count(), 2);
 
     let packed0_c = atlas.shelf(0).packed_texels;
     let packed1_c = atlas.shelf(1).packed_texels;

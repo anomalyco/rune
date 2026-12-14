@@ -1496,8 +1496,9 @@ fn supports_d3d12_placed_suballocation(
             | 0x87CA
             | 0x8A50..=0x8A7F
             | 0x4540..=0x457F
-            | 0x4E50..=0x4E7F
             | 0x4600..=0x46FF
+            | 0x4C80..=0x4C9A
+            | 0x4E50..=0x4E7F
             | 0x9A00..=0x9AFF
             | 0xA700..=0xA7FF
     ) || name.contains("Iris(R) Xe")
@@ -1540,6 +1541,14 @@ mod suballocation_policy_tests {
             TIER2,
             Some([32, 0, 101, 6078]),
             "Intel(R) Iris(R) Xe Graphics",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x4C8A,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Rocket Lake GPU",
         ));
         assert!(!supports_d3d12_placed_suballocation(
             0x8086,

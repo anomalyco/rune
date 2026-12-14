@@ -133,11 +133,11 @@ fn mid_prepare_gpu_mask_eviction_invalidates_keep_cycles_and_recovers_next_frame
     });
     let view = target.create_view(&Default::default());
 
-    let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 \
-                  The quick brown fox jumps over the lazy dog while glyphs settle cleanly.";
+    const SAMPLE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 \
+                          The quick brown fox jumps over the lazy dog while glyphs settle cleanly.";
     let mut rt = Runtime::new(
         (),
-        move |_, _| el().size(480.0, 180.0).child(text(sample)),
+        |_, _| el().size(480.0, 180.0).child(text(SAMPLE)),
         (480.0, 180.0),
         Env::default(),
     );
@@ -309,7 +309,7 @@ fn retire_trim_unused_syncs_atlas_used_rows_and_clears_empty_page_epoch() {
     rt.core_mut().text.release_masks_keeping_backing();
     assert_eq!(rt.core().text.atlas.page_rows(0), 0);
 
-    let _ = retire.trim_unused(&gpu, &mut renderer, rt.core_mut(), ResidencyDetail::Basic);
+    let _ = retire.trim_unused(&gpu, &mut renderer, rt.core_mut(), ResidencyDetail::Owners);
     assert_eq!(
         renderer.core.uploads.atlas_used_rows.first().copied(),
         Some(0),
