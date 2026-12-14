@@ -425,7 +425,11 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
         s.active = 15;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(plain_slot_reuse_hits(), 30, "30 untouched rows must reuse");
+    assert_eq!(
+        plain_slot_reuse_hits(),
+        32,
+        "30 untouched rows + 2 unchanged unkeyed text children inside mutated rows must reuse"
+    );
     assert_eq!(
         plain_slot_coalesced_merges(),
         28,
@@ -622,8 +626,8 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     rt.frame(1.0 / 60.0);
     assert_eq!(
         plain_slot_reuse_hits(),
-        31,
-        "31/31 untouched rows under .whole_rows() must reuse"
+        32,
+        "31/31 untouched rows + 1 unchanged unkeyed label child in r-5 under .whole_rows() must reuse"
     );
     let mut fresh = Runtime::new(
         rt.state.clone(),
@@ -680,8 +684,8 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     tog.frame(2.0 / 60.0);
     assert_eq!(
         plain_slot_reuse_hits(),
-        31,
-        "steady state after whole_rows = true must hit 31/31"
+        32,
+        "steady state after whole_rows = true must hit 31 untouched rows + 1 unchanged unkeyed child in r-3"
     );
 
     reset_plain_slot_reuse_hits();

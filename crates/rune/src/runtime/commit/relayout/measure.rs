@@ -217,7 +217,7 @@ impl Measurement<'_> {
                 apply_virtual_anchor(self.nodes, self.motion, v, list_idx, scroll_idx, raw, held, can_anchor);
             }
             if paths.len() > 16 { paths.truncate(16); paths.shrink_to(16); }
-            for s in paths.iter_mut().filter(|s| s.capacity() > 128) { s.clear(); s.shrink_to(128); }
+            for s in paths.iter_mut() { s.clear(); if s.capacity() > 128 { s.shrink_to(128); } }
         });
     }
 

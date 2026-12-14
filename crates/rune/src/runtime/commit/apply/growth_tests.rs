@@ -755,8 +755,9 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
 }
 
 #[test]
-fn assume_old_present_and_drew_nothing_work_with_concurrent_exiting_growth_rows() {
+fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_growth_rows() {
     use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Transition, col, el, text};
+    const ROW_FILL: Color = Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
     struct State {
         rows: Vec<u32>,
         badge: u32,
@@ -785,7 +786,7 @@ fn assume_old_present_and_drew_nothing_work_with_concurrent_exiting_growth_rows(
                                 el().key(format!("r{id}"))
                                     .w_full()
                                     .h(30.0)
-                                    .fill(Color::rgb(0.2, 0.4, 0.8))
+                                    .fill(ROW_FILL)
                                     .transition(fade)
                                     .child(text(format!("Row {id}")))
                             })),
@@ -808,49 +809,46 @@ fn assume_old_present_and_drew_nothing_work_with_concurrent_exiting_growth_rows(
 
     let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     let r1_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().id;
-    // Find a mounted offscreen overscan row that drew nothing last frame.
+    // Collect two mounted offscreen overscan rows that drew nothing last frame:
+    // one to remove on a non-replacing churn commit, one to re-enter on a view-replacing filter.
     let mut dn = Vec::new();
     rt.core().drew_nothing_into(&mut dn);
-    let offscreen = rt
+    let offscreen: Vec<(NodeId, u32)> = rt
         .tree
         .nodes
         .iter()
         .enumerate()
-        .find(|&(i, n)| {
+        .filter(|&(i, n)| {
             dn.get(i).copied().unwrap_or(false)
                 && n.key.as_deref().is_some_and(|k| k.starts_with('r'))
         })
-        .map(|(_, n)| (n.id, n.key.as_deref().unwrap()[1..].parse::<u32>().unwrap()));
+        .map(|(_, n)| (n.id, n.key.as_deref().unwrap()[1..].parse::<u32>().unwrap()))
+        .collect();
+    assert!(offscreen.len() >= 2, "expected at least 2 mounted offscreen overscan rows, got {offscreen:?}");
+    let (off_drop_id, off_drop_num) = offscreen[0];
+    let (off_keep_id, off_keep_num) = offscreen[1];
 
-    // Remove visible r1 (starts exit transition + closing space) and offscreen row (if mounted).
+    // 1. Non-replacing churn: remove visible r1 and unseen offscreen row.
     rt.update(|s, tx| {
-        s.rows.retain(|&id| id != 1 && offscreen.is_none_or(|(_, o)| id != o));
+        s.rows.retain(|&id| id != 1 && id != off_drop_num);
         tx.animated();
     });
     rt.frame(1.0 / 60.0);
 
-    assert!(
-        !rt.scene.exiting().is_empty(),
-        "visible removed row r1 must keep scene.exiting() non-empty"
-    );
+    assert!(!rt.scene.exiting().is_empty(), "visible removed row r1 must keep scene.exiting() non-empty");
     let stack = rt.motion.stacks.get(&list_id).expect("growth stack present");
+    assert!(stack.closing.contains_key(&r1_id), "visible leaving row r1 must enter stack.closing");
     assert!(
-        stack.closing.contains_key(&r1_id),
-        "visible leaving row r1 must enter stack.closing"
+        !stack.closing.contains_key(&off_drop_id),
+        "unseen offscreen leaving row must not hold closing space via drew_nothing"
     );
-    if let Some((off_id, _)) = offscreen {
-        assert!(
-            !stack.closing.contains_key(&off_id),
-            "unseen offscreen leaving row must not hold closing space via drew_nothing"
-        );
-    }
-    assert!(
-        rt.core().commit.apply_scratch.unseen_ids.is_empty(),
-        "non-replaced churn commit must not populate unseen_ids HashSet"
+    assert_eq!(
+        rt.core().commit.apply_scratch.unseen_ids.capacity(),
+        0,
+        "non-replaced churn commit must never allocate unseen_ids HashSet"
     );
 
-    // Mutate unrelated sibling while scene.exiting() is still non-empty so assume_old_present
-    // runs on staying ReusedSpans (verifying clean_spans debug_asserts & PaintKeep parity).
+    // 2. Follow-up commit while scene.exiting() is active exercises assume_old_present on staying spans.
     rt.update(|s, tx| {
         s.badge = 1;
         tx.animated();
@@ -858,5 +856,23 @@ fn assume_old_present_and_drew_nothing_work_with_concurrent_exiting_growth_rows(
     rt.frame(1.0 / 60.0);
     assert!(!rt.scene.exiting().is_empty(), "exit still active across follow-up commit");
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert!(rt.core().commit.apply_scratch.unseen_ids.is_empty());
+    assert_eq!(rt.core().commit.apply_scratch.unseen_ids.capacity(), 0);
+
+    // 3. View-replacing filter drops every visible row while keeping mounted unseen row `off_keep_num`:
+    // `any_replaced` populates `unseen_ids` and `reenter_unseen_row` transitions `off_keep_id` to Entering.
+    assert_eq!(rt.scene.phase(off_keep_id), Some(rune_motion::PresencePhase::Present));
+    rt.update(|s, tx| {
+        s.rows = (off_keep_num..40).collect();
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(rt.scene.phase(off_keep_id), Some(rune_motion::PresencePhase::Entering { .. })),
+        "surviving previously-unseen row must re-enter as Entering on replaced_view(), got {:?}",
+        rt.scene.phase(off_keep_id)
+    );
+    assert!(
+        rt.core().commit.apply_scratch.entering_ids.contains(&off_keep_id),
+        "re-entered row must be tracked in entering_ids"
+    );
 }

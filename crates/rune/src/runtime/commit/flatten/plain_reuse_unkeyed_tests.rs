@@ -45,7 +45,8 @@ fn assert_instances_bit_identical(
             ib.clip.map(f32::to_bits),
             "{label}[{idx}].clip"
         );
-        assert_eq!(ia.kind, ib.kind, "{label}[{idx}].kind");
+        assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
+        assert_eq!(ia.kind(), ib.kind(), "{label}[{idx}].kind");
     }
 }
 
@@ -75,6 +76,19 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
     struct State {
         tick: u32,
     }
+    const GRAY: Color = Color {
+        r: 0.6,
+        g: 0.6,
+        b: 0.6,
+        a: 1.0,
+    };
+    const BLUE: Color = Color {
+        r: 0.2,
+        g: 0.4,
+        b: 0.8,
+        a: 1.0,
+    };
+
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let ts = TextStyle::new(13.0, 400.0).lh(18.0);
         col().key("root").size(320.0, 120.0).child(
@@ -83,16 +97,13 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
                 .w_full()
                 .h(40.0)
                 .gap(8.0)
-                .child(El::style(text("Steady Title"), ts).color(Color::WHITE))
-                .child(
-                    El::style(text(format!("tick {}", s.tick)), ts)
-                        .color(Color::rgb(0.6, 0.6, 0.6)),
-                )
+                .child(text("Steady Title").font(ts).color(Color::WHITE))
+                .child(text(format!("tick {}", s.tick)).font(ts).color(GRAY))
                 .child(
                     row()
                         .size(48.0, 20.0)
-                        .fill(Color::rgb(0.2, 0.4, 0.8))
-                        .child(El::style(text("OK"), ts).color(Color::WHITE)),
+                        .fill(BLUE)
+                        .child(text("OK").font(ts).color(Color::WHITE)),
                 ),
         )
     }
@@ -192,25 +203,53 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
     struct State {
         inserted: bool,
     }
+    const BLUE: Color = Color {
+        r: 0.2,
+        g: 0.4,
+        b: 0.8,
+        a: 1.0,
+    };
+    const GREEN: Color = Color {
+        r: 0.2,
+        g: 0.7,
+        b: 0.3,
+        a: 1.0,
+    };
+    const RED: Color = Color {
+        r: 0.8,
+        g: 0.2,
+        b: 0.2,
+        a: 1.0,
+    };
+
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut c = col().key("root").size(240.0, 200.0);
         // Unchanged unkeyed leading plain sibling reuses at #0 even when later siblings shift.
-        c = c.child(crate::el().size(40.0, 20.0).fill(Color::rgb(0.2, 0.4, 0.8)));
+        c = c.child(crate::el().size(40.0, 20.0).fill(BLUE));
         if s.inserted {
-            c = c.child(crate::el().size(40.0, 24.0).fill(Color::rgb(0.2, 0.7, 0.3)));
+            // Inserted ahead of the interactive & absolute siblings, shifting their positional IDs.
+            c = c.child(crate::el().size(40.0, 24.0).fill(GREEN));
         }
-        // Interactive unkeyed sibling shifts when `inserted` toggles -> triggers key_warnings.
+        // Interactive unkeyed sibling shifts (#1 -> #2) -> triggers key_warnings.
         c = c.child(
             crate::el()
                 .size(60.0, 24.0)
-                .fill(Color::rgb(0.8, 0.2, 0.2))
+                .fill(RED)
                 .on_press(|_: &mut State| {}),
         );
-        // Unkeyed Position::Absolute sibling jumps from x=10 to x=120 -> must snap, not slide.
-        let abs_x = if s.inserted { 120.0 } else { 10.0 };
+        // Two unkeyed Position::Absolute siblings so positional ID root/#3 SURVIVES insertion:
+        // before insert: root/#2 is at x=10, root/#3 is at x=160.
+        // after insert:  root/#3 now holds the x=10 box (same NodeId, rect jumps 160 -> 10)
+        // and must snap instantaneously instead of springing from x=160.
         c = c.child(
             crate::el()
-                .absolute(abs_x, 40.0)
+                .absolute(10.0, 60.0)
+                .size(30.0, 20.0)
+                .fill(Color::WHITE),
+        );
+        c = c.child(
+            crate::el()
+                .absolute(160.0, 60.0)
                 .size(30.0, 20.0)
                 .fill(Color::WHITE),
         );
@@ -222,6 +261,23 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
     rt.set_system_reduced_motion(false);
     rt.commit.enable_key_warnings();
     rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let abs3_before = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.path.as_str() == "root/#3")
+        .unwrap();
+    let surviving_id = abs3_before.id;
+    let frame_before = rt
+        .scene
+        .get(surviving_id, rune_motion::prop::FRAME)
+        .unwrap();
+    assert!(
+        (frame_before.x - 160.0).abs() < 0.01,
+        "initial root/#3 starts at x=160, got {frame_before:?}"
+    );
 
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
@@ -239,15 +295,26 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
         !rt.commit.key_warnings().unwrap().is_empty(),
         "unkeyed insertion ahead of interactive sibling must still emit key warning"
     );
-    let abs_node = rt
+    let abs3_after = rt
         .tree
         .nodes
         .iter()
         .find(|n| n.path.as_str() == "root/#3")
         .unwrap();
-    let frame = rt.scene.get(abs_node.id, rune_motion::prop::FRAME).unwrap();
+    assert_eq!(
+        abs3_after.id, surviving_id,
+        "root/#3 must reuse the surviving positional NodeId so snap detection is exercised"
+    );
+    let frame_after = rt
+        .scene
+        .get(surviving_id, rune_motion::prop::FRAME)
+        .unwrap();
     assert!(
-        (frame.x - 120.0).abs() < 0.01,
-        "reused/shifted unkeyed Position::Absolute sibling must land at x=120, got {frame:?}"
+        (frame_after.x - 10.0).abs() < 0.01,
+        "surviving shifted unkeyed Position::Absolute sibling must snap immediately to x=10, got {frame_after:?}"
+    );
+    assert!(
+        !rt.scene.store().is_node_animating(surviving_id),
+        "snapped Position::Absolute sibling must not carry an in-flight frame spring"
     );
 }
