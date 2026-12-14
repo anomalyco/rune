@@ -102,3 +102,30 @@ fn opencode_kit_theme_with_ext_propagates_through_cx_and_invalidates_memos() {
     assert_eq!(builds.get(), 2);
     assert_eq!(seen_bg.get(), CUSTOM_BG);
 }
+
+#[test]
+fn external_theme_struct_update_from_neutral_and_ext_override_compiles() {
+    let base = rune_kit::Kit::neutral(true);
+    let mut c = base.c;
+    c.bg_base = CUSTOM_BG;
+    c.text_base = CUSTOM_FG;
+    let radius = rune_kit::Radius { md: 12.0, ..base.radius };
+    let custom = ThirdPartyTokens { bg: CUSTOM_BG, fg: CUSTOM_FG, radius: 12.0 };
+
+    let via_facade = rune_kit::Kit { c, radius, ..rune_kit::Kit::neutral(true) }.with_ext(custom.clone());
+    assert!(via_facade.dark);
+    assert_eq!(via_facade.c.bg_base, CUSTOM_BG);
+    assert_eq!(via_facade.c.text_base, CUSTOM_FG);
+    assert_eq!(via_facade.radius.md, 12.0);
+    assert_eq!(via_facade.radius.sm, base.radius.sm);
+    assert_eq!(via_facade.ext::<ThirdPartyTokens>(), Cow::Borrowed(&custom));
+    assert_eq!(read_via_core::<ThirdPartyTokens>(&via_facade), Cow::Borrowed(&custom));
+    assert!(std::ptr::eq(&*via_facade.ext::<ThirdPartyTokens>(), &*read_via_core::<ThirdPartyTokens>(&via_facade)));
+
+    let via_core = rune_kit_core::Kit { c, radius, ..rune_kit_core::Kit::neutral(false) }.with_ext(custom.clone());
+    assert!(!via_core.dark);
+    assert_eq!(via_core.c.bg_base, CUSTOM_BG);
+    assert_eq!(via_core.radius.md, 12.0);
+    assert_eq!(via_core.ext::<ThirdPartyTokens>(), Cow::Borrowed(&custom));
+    let _button = rune_kit::Button::new("Save").build(&via_core);
+}

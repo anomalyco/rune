@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 23-crate development build
-# (`rune-ui`, eighteen `rune-ui-*` internal crates and four `rune-ui-*` vendored forks, the
-# AccessKit adapters) to crates.io without modifying any committed manifest in the repository.
+# Stage, package, verify, and (optionally) publish Rune's 30-crate development build
+# (`rune-ui`, eighteen `rune-ui-*` internal crates, five `rune-ui-*` vendored forks, and six
+# public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
 #   scripts/publish-crates.sh --version 0.0.0-dev.1 [--rev <git-ref>] [--stage-dir <dir>]
@@ -18,11 +18,11 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 23-crate core closure (rune-ui, eighteen rune-ui-*
-internal crates and four rune-ui-* vendored forks), scans for public-repo
-hygiene and secrets, packages all 23 .crate archives in dependency order,
-verifies an isolated unpacked consumer build, and publishes only when --publish
-is explicitly passed.
+staged manifests for the 30-crate publish closure (rune-ui, eighteen rune-ui-*
+internal crates, five rune-ui-* vendored forks, and six public rune-ui-*
+companion crates), scans for public-repo hygiene and secrets, packages all 30
+.crate archives in dependency order, verifies an isolated unpacked consumer
+build, and publishes only when --publish is explicitly passed.
 
 Options:
   --version <semver>   Required. SemVer 2.0.0 version (e.g. 0.0.0-dev.1).
@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 23-crate minimal core closure in topological publish order:
+# 30-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -185,6 +185,12 @@ CRATES=(
   "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
+  "crates/rune-register|rune-register|rune-ui-register|rune_register|MIT"
+  "crates/rune-highlights|rune-highlights|rune-ui-highlights|rune_highlights|MIT AND Apache-2.0"
+  "crates/rune-headless|rune-headless|rune-ui-headless|rune_headless|MIT"
+  "crates/rune-mermaid|rune-mermaid|rune-ui-mermaid|rune_mermaid|MIT"
+  "crates/rune-kit-core|rune-kit-core|rune-ui-kit-core|rune_kit_core|MIT AND OFL-1.1 AND (MIT OR Apache-2.0) AND Unicode-3.0"
+  "crates/rune-kit|rune-kit|rune-ui-kit|rune_kit|MIT"
 )
 CRATE_COUNT="${#CRATES[@]}"
 
@@ -562,14 +568,24 @@ done
 rewrite_crate_manifest() {
   local dir="$1"
   local pub_name="$2"
-  local lic="$3"
+  local lib_name="$3"
+  local lic="$4"
   local manifest="$SRC/$dir/Cargo.toml"
 
-  awk -v pub_name="$pub_name" -v ver="$VERSION" -v lic="$lic" '
+  awk -v pub_name="$pub_name" -v lib_name="$lib_name" -v ver="$VERSION" -v lic="$lic" '
     BEGIN {
       section = ""
       skip_section = 0
       pkg_flushed = 0
+      default_lib = pub_name
+      gsub(/-/, "_", default_lib)
+      is_public_crate = (pub_name == "rune-ui" || \
+        pub_name == "rune-ui-register" || \
+        pub_name == "rune-ui-highlights" || \
+        pub_name == "rune-ui-headless" || \
+        pub_name == "rune-ui-mermaid" || \
+        pub_name == "rune-ui-kit-core" || \
+        pub_name == "rune-ui-kit")
     }
     function flush_pkg() {
       if (pkg_flushed) return
@@ -588,12 +604,18 @@ rewrite_crate_manifest() {
         print ""
         print "[package.metadata.docs.rs]"
         print "targets = [\"x86_64-unknown-linux-gnu\"]"
-        print ""
-        print "[lib]"
-        print "name = \"rune\""
       } else {
         print "readme = false"
-        print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\"]"
+        if (pub_name == "rune-ui-mermaid") {
+          print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\", \"fixtures/*\"]"
+        } else {
+          print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\"]"
+        }
+      }
+      if (lib_name != "" && lib_name != default_lib) {
+        print ""
+        print "[lib]"
+        print "name = \"" lib_name "\""
       }
     }
     {
@@ -619,11 +641,11 @@ rewrite_crate_manifest() {
         if ($0 ~ /^publish[ \t]*=/) { next }
         if ($0 ~ /^(autotests|autoexamples|autobenches)[ \t]*=/) { next }
         if ($0 ~ /^repository[ \t]*=|^homepage[ \t]*=|^documentation[ \t]*=|^readme[ \t]*=|^exclude[ \t]*=/) { next }
-        if (pub_name == "rune-ui-text" && $0 ~ /^license(\.workspace)?[ \t]*=/) {
+        if ($0 ~ /^license(\.workspace)?[ \t]*=/) {
           print "license = \"" lic "\""
           next
         }
-        if (pub_name != "rune-ui" && $0 ~ /^description[ \t]*=[ \t]*"/) {
+        if (!is_public_crate && $0 ~ /^description[ \t]*=[ \t]*"/) {
           desc = $0
           sub(/^description[ \t]*=[ \t]*"/, "", desc)
           sub(/"[ \t]*$/, "", desc)
@@ -666,10 +688,10 @@ rewrite_crate_manifest() {
 }
 
 for entry in "${CRATES[@]}"; do
-  IFS='|' read -r dir _repo_pkg pub_name _lib_name lic <<< "$entry"
+  IFS='|' read -r dir _repo_pkg pub_name lib_name lic <<< "$entry"
   case "$dir" in
     vendor/*) ;;
-    *) rewrite_crate_manifest "$dir" "$pub_name" "$lic" ;;
+    *) rewrite_crate_manifest "$dir" "$pub_name" "$lib_name" "$lic" ;;
   esac
 done
 
@@ -797,7 +819,8 @@ scan_tree() {
         ! -name '*.crate' \
         -print0 \
       | xargs -0 grep -HnE -- "$HYGIENE_RE" 2>/dev/null \
-      | grep -Fv 'host.example.ts.net' || true
+      | grep -Fv 'host.example.ts.net' \
+      | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \
@@ -904,6 +927,10 @@ embedded-fonts = ["rune-ui/embedded-fonts"]
 
 [dependencies]
 rune-ui = { version = "=$VERSION", default-features = false }
+rune-ui-headless = "=$VERSION"
+rune-ui-kit-core = { version = "=$VERSION", features = ["markdown", "mermaid", "math"] }
+rune-ui-kit = "=$VERSION"
+rune-ui-register = "=$VERSION"
 
 [patch.crates-io]
 EOF
@@ -918,21 +945,48 @@ EOF
 } > "$CONSUMER_DIR/Cargo.toml"
 
 cat > "$CONSUMER_DIR/src/main.rs" <<'EOF'
+use std::any::TypeId;
+
 use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 use rune::{AppSpec, Color, Cx, El, Env, Runtime, col, text};
+use rune_headless::Placement;
+use rune_kit::{Button, Kit};
+use rune_register::{collect, register, slice};
+
+slice!(SMOKE_ITEMS: &'static str);
+register!(SMOKE_ITEMS: &'static str = ["smoke"]);
 
 fn view(_: &(), _: &mut Cx<()>) -> El {
+    let kit = Kit::neutral(true);
+    let _placement = Placement::BottomStart;
     col()
         .w_full()
         .h_full()
         .center()
+        .gap(8.0)
         .fill(Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 })
         .child(text("Hello, Rune").color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }))
+        .child(Button::new("Hello").build(&kit))
 }
 
 #[allow(dead_code)]
 fn readme_example_compiles() {
     let _spec = AppSpec::new("Hello", (400.0, 240.0), || (), view);
+}
+
+fn verify_companions() {
+    assert_eq!(
+        TypeId::of::<rune_kit::Kit>(),
+        TypeId::of::<rune_kit_core::Kit>(),
+        "rune-ui-kit and rune-ui-kit-core must share one canonical Kit TypeId",
+    );
+    let _btn = Button::new("Hello").build(&Kit::neutral(true));
+    let _placement = Placement::BottomStart;
+    let items = collect(&SMOKE_ITEMS);
+    #[cfg(not(target_family = "wasm"))]
+    assert_eq!(items, ["smoke"]);
+    #[cfg(target_family = "wasm")]
+    assert!(items.is_empty());
 }
 
 fn render_offscreen() -> usize {
@@ -960,6 +1014,7 @@ fn render_offscreen() -> usize {
 }
 
 fn main() {
+    verify_companions();
     let lit = render_offscreen();
     println!("rune-ui consumer smoke ok: {lit} lit pixels");
 }
@@ -968,6 +1023,7 @@ fn main() {
 mod tests {
     #[test]
     fn renders_offscreen_frame() {
+        super::verify_companions();
         assert!(super::render_offscreen() > 0);
     }
 }
