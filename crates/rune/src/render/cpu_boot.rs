@@ -757,6 +757,7 @@ fn shrink_live<T>(v: &mut Vec<T>) {
 }
 
 /// Clears `v` and releases its backing allocation to zero capacity.
+#[cfg(feature = "cpu-boot")]
 #[inline]
 fn clear_and_release<T>(v: &mut Vec<T>) {
     v.clear();

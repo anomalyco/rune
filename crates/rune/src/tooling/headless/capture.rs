@@ -458,7 +458,8 @@ pub(super) fn rebind_capture_target(
             rt.invalidate();
         }
         let _ = win.app.frame(0.0);
-    } else if state.gpu.is_some()
+    } else if cfg!(feature = "cpu-boot")
+        && state.gpu.is_some()
         && !need_hard_gpu
         && !gpu_has_sink
         && state.cpu_first == crate::CpuFirst::Only

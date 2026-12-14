@@ -414,7 +414,7 @@ pub mod record {
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub(super) mod bin {
+pub(in crate::render) mod bin {
     use crate::render::Instance;
 
     pub(in crate::render) struct Layer {

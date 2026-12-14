@@ -174,13 +174,13 @@ pub(crate) fn register_bundled_fonts(
     collection: &mut Collection,
     family_aliases: &mut FamilyAliases,
 ) -> Vec<FamilyId> {
-    let mut registered = Vec::with_capacity(DEFAULT_FONTS_CAPACITY);
     #[cfg(all(
         not(all(target_arch = "wasm32", target_os = "unknown")),
         any(test, feature = "embedded-fonts"),
     ))]
     {
         let _ = family_aliases;
+        let mut registered = Vec::with_capacity(DEFAULT_FONTS_CAPACITY);
         let faces = face_weights::declared_snapshot();
         for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
             let mut added = face_weights::register_canonical_blob_with(
@@ -193,14 +193,17 @@ pub(crate) fn register_bundled_fonts(
             added.sort_unstable();
             registered.extend(added);
         }
+        registered
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
+        let mut registered = Vec::with_capacity(DEFAULT_FONTS_CAPACITY);
         for data in DEFAULT_FONTS {
             let mut added = face_weights::register(collection, family_aliases, data);
             added.sort_unstable();
             registered.extend(added);
         }
+        registered
     }
     #[cfg(all(
         not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -208,8 +211,8 @@ pub(crate) fn register_bundled_fonts(
     ))]
     {
         let _ = (collection, family_aliases);
+        Vec::new()
     }
-    registered
 }
 
 /// Registers boot-time fonts (`fonts`, or bundled defaults when empty) into `collection` and

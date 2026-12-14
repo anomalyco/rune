@@ -26,6 +26,7 @@ pub(super) fn note_headless_cpu_init() {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
 pub(super) fn headless_cpu_init_count() -> usize {
     HEADLESS_CPU_INITS.with(std::cell::Cell::get)
 }
