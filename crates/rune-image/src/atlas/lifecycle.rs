@@ -315,7 +315,7 @@ impl ImageAtlas {
                 else { all_fit = false; break; }
             }
             if !all_fit {
-                for &(_, _, dst, [nx, ny, w, _]) in plan.iter().rev() { self.pages[dst].shelves.free(true, nx, ny, w); }
+                for &(_, _, dst, [nx, ny, w, _]) in plan.iter().rev() { self.pages[dst].free_rect(nx, ny, w); }
                 continue;
             }
             let mut grew_dst = Vec::new();
