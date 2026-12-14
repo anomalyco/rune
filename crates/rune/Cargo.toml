@@ -550,6 +550,9 @@ name = "pinned_fold_upper_stability"
 name = "transcript_wheel_fold_tests"
 
 [[test]]
+name = "transcript_reading_virtual_tests"
+
+[[test]]
 name = "motion_gate_ci"
 required-features = ["devtools"]
 
