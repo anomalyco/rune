@@ -14,7 +14,7 @@ use source::{
     merge_path_handlers, picture_key, picture_side,
 };
 pub(in crate::runtime) use source::{FlattenTarget, Place};
-pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio, unwrapped_width};
+pub(in crate::runtime) use source::{fit_room, fitted, pixel_ratio};
 use text_prep::{prepare_text, text_measure_key};
 
 pub(crate) use super::path::in_scope;

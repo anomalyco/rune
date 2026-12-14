@@ -132,55 +132,12 @@ pub(super) struct PinContext<'a> {
     pub(super) external_targets: &'a [&'a str],
 }
 
-/// Whether `n` carries any feature that requires eager layout/shaping even while offscreen
-/// (out-of-flow positioning, transforms/offsets/scales/motion, focusability, links, overlays,
-/// sticky, nested scroll/growth/virtual, inputs, live/animated bindings, layout/visibility
-/// observers, external anchor targets, secure/redacted/inline/reveal text, focus, or layout reads).
+/// Whether `n` carries any visual offset, scale, rotation, 2D/3D transform, or active motion that
+/// could shift painted geometry relative to its layout box.
 #[inline]
-pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -> bool {
-    if !n.in_flow()
-        || n.vis_flags.raise()
-        || n.scale_track()
-        || n.virtual_list()
-        || n.virtual_items()
-        || n.is_secure()
-        || n.in_secure()
-        || n.flow() != Flow::Ltr
-        || n.pin() != Pin::Flowing
-    {
+pub(super) fn node_has_transform_or_motion(n: &Node) -> bool {
+    if n.vis_flags.raise() || n.scale_track() {
         return true;
-    }
-    if let Some(fp) = ctx.focused
-        && (n.path.as_str() == fp
-            || (is_row_root
-                && fp.len() > n.path.len()
-                && fp.starts_with(n.path.as_str())
-                && fp.as_bytes()[n.path.len()] == b'/'))
-    {
-        return true;
-    }
-    if !ctx.layout_reads.is_empty() {
-        let key = n.key.as_deref();
-        let path = n.path.as_str();
-        if ctx.layout_reads.iter().any(|r| {
-            let (scope, target) = layout_read::unwrap_key(&r.key);
-            target == path
-                || key.is_some_and(|k| target == k)
-                || scope.is_some_and(|s| s == path || key.is_some_and(|k| s == k))
-        }) {
-            return true;
-        }
-    }
-    if !ctx.external_targets.is_empty() {
-        let key = n.key.as_deref();
-        let path = n.path.as_str();
-        if ctx
-            .external_targets
-            .iter()
-            .any(|&t| t == path || key.is_some_and(|k| t == k))
-        {
-            return true;
-        }
     }
     if let Some(vc) = n.vis.cold.get()
         && let Some(vr) = vc.rare.get()
@@ -204,9 +161,76 @@ pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -
         return true;
     }
     if let Some(c) = n.cold.get() {
+        if c.transition.is_some() || c.static_scale != 1.0 {
+            return true;
+        }
+        if let Some(r) = c.rare.get()
+            && (!r.live.is_empty()
+                || r.looping.is_some()
+                || r.matched.is_some()
+                || r.frame_motion.is_some()
+                || r.transition_motion.is_some()
+                || r.glide.is_some()
+                || r.ride_bottom.is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `n` carries any feature that requires eager layout/shaping even while offscreen
+/// (out-of-flow positioning, transforms/offsets/scales/motion, focusability, links, overlays,
+/// sticky, nested scroll/growth/virtual, inputs, live/animated bindings, layout/visibility
+/// observers, external anchor targets, secure/redacted/inline/reveal text, focus, or layout reads).
+#[inline]
+pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -> bool {
+    if !n.in_flow()
+        || node_has_transform_or_motion(n)
+        || n.virtual_list()
+        || n.virtual_items()
+        || n.is_secure()
+        || n.in_secure()
+        || n.flow() != Flow::Ltr
+        || n.pin() != Pin::Flowing
+    {
+        return true;
+    }
+    if let Some(fp) = ctx.focused
+        && (n.path.as_str() == fp
+            || (is_row_root
+                && fp.len() > n.path.len()
+                && fp.starts_with(n.path.as_str())
+                && fp.as_bytes()[n.path.len()] == b'/'))
+    {
+        return true;
+    }
+    if !ctx.layout_reads.is_empty() {
+        let path = n.path.as_str();
+        let matches_selector = |sel: &str| {
+            n.named(sel)
+                || n.text_spec().is_some_and(|spec| {
+                    spec.cold.get().is_some_and(|c| {
+                        c.highlights.iter().any(|h| {
+                            h.key
+                                .as_deref()
+                                .is_some_and(|hk| crate::flight::selects_under(sel, path, hk))
+                        })
+                    })
+                })
+        };
+        if ctx.layout_reads.iter().any(|r| {
+            let (scope, target) = layout_read::unwrap_key(&r.key);
+            matches_selector(target) || scope.is_some_and(matches_selector)
+        }) {
+            return true;
+        }
+    }
+    if !ctx.external_targets.is_empty() && ctx.external_targets.iter().any(|&t| n.named(t)) {
+        return true;
+    }
+    if let Some(c) = n.cold.get() {
         if c.scroll.is_some()
-            || c.transition.is_some()
-            || c.static_scale != 1.0
             || c.focus
                 .get()
                 .is_some_and(|f| !f.disabled && !f.opt_out && (f.enabled || f.autofocus || f.group))
@@ -215,13 +239,6 @@ pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -
         }
         if let Some(r) = c.rare.get()
             && (r.input.is_some()
-                || !r.live.is_empty()
-                || r.looping.is_some()
-                || r.matched.is_some()
-                || r.frame_motion.is_some()
-                || r.transition_motion.is_some()
-                || r.glide.is_some()
-                || r.ride_bottom.is_some()
                 || r.above.is_some()
                 || r.portal.is_some()
                 || r.span_y_of.is_some()

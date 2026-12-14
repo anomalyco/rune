@@ -98,7 +98,7 @@ pub(super) enum ScrollXChild {
 /// measures a max-content main size unwrapped (a column measures its height wrapped at the
 /// viewport's width). With vertical scrolling too it keeps its natural height instead of
 /// stretching to the viewport's.
-pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
+fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
     let w = style.size().width;
     if w.is_auto() || w == Dimension::percent(1.0) {
         style.set_width(Dimension::max_content());

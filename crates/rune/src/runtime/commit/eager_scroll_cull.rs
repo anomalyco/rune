@@ -21,7 +21,7 @@ use super::*;
 use crate::el::Flow;
 use eligibility::{
     PinContext, child_row_style_eligible, inset_all_auto, list_style_eligible,
-    margin_non_neg_no_auto, node_pins_row,
+    margin_non_neg_no_auto, node_has_transform_or_motion, node_pins_row,
 };
 use materialize::solve_single_row_subtree;
 
@@ -300,6 +300,7 @@ pub(super) fn prepare_cull_plan(
                     && cn.sticky.is_none()
                     && cn.flow() == Flow::Ltr
                     && cn.in_flow()
+                    && !node_has_transform_or_motion(cn)
                     && list_style_eligible(cst)
                     && matches!(cst.position(), Position::Static | Position::Relative)
                     && (cst.position() != Position::Relative || inset_all_auto(cst.inset()))
@@ -509,6 +510,9 @@ pub(super) fn mark_deferred_rows(
                         n.set_deferred_offscreen(false);
                     }
                 } else {
+                    for n in &nodes[start..end] {
+                        taffy.clear_slot_cache(n.taffy);
+                    }
                     for n in &mut nodes[(start + 1)..end] {
                         n.set_deferred_offscreen(true);
                         if n.text_layout().is_some() {
@@ -552,13 +556,19 @@ pub(super) fn mark_deferred_rows(
         } else {
             list_bl.y
         };
-        let content_h = if pl.list_idx == pl.vp_idx {
-            pl.rows.last().map_or(0.0, |r| {
-                let b = taffy.box_layout(nodes[r.start as usize].taffy);
-                b.y + b.h + vp_bl.inset[3]
-            })
+        let bottom_inset = if pl.list_idx == pl.vp_idx {
+            vp_bl.inset[3]
         } else {
-            list_bl.h
+            list_bl.inset[3]
+        };
+        let last_row_end = pl.rows.last().map_or(0.0, |r| {
+            let b = taffy.box_layout(nodes[r.start as usize].taffy);
+            b.y + b.h + bottom_inset
+        });
+        let content_h = if pl.list_idx == pl.vp_idx {
+            last_row_end
+        } else {
+            list_bl.h.max(last_row_end)
         };
         let eff_scroll_y = if pl.pinned_bottom {
             (list_top + content_h - vp_h).max(0.0)

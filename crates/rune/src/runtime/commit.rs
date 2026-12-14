@@ -74,6 +74,8 @@ pub(super) mod apply_scratch;
 mod device;
 pub(super) mod eager_scroll_cull;
 #[cfg(test)]
+mod eager_scroll_cull_edge_tests;
+#[cfg(test)]
 mod eager_scroll_cull_tests;
 mod fired;
 mod measurement;
@@ -582,7 +584,6 @@ impl CommitState {
     }
 }
 
-pub(super) use flatten::unwrapped_width;
 pub(super) use measure::Measured;
 pub(super) use measurement::Measurement;
 use fired::Fired;

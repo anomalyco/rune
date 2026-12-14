@@ -225,18 +225,17 @@ fn resolve_definite_child(
         .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
     let min_w = resolve_lpa_against_w(cs.min_size().width, inner_w)?;
     let max_w = resolve_lpa_against_w(cs.max_size().width, inner_w)?;
+    let margin_x = margin.left + margin.right;
     let w = match cs.size().width.expand() {
         ExpandedDimension::Length(v) if v.is_finite() => v.maybe_clamp(min_w, max_w).max(pb_x),
         ExpandedDimension::Percent(p) if p.is_finite() => {
             (inner_w * p).maybe_clamp(min_w, max_w).max(pb_x)
         }
-        ExpandedDimension::Auto if align_self == AlignSelf::STRETCH => {
-            (inner_w - margin.left - margin.right)
-                .max(0.0)
-                .maybe_clamp(min_w, max_w)
-                .max(pb_x)
-        }
-        ExpandedDimension::Stretch => (inner_w - margin.left - margin.right)
+        ExpandedDimension::Auto if align_self == AlignSelf::STRETCH => (inner_w - margin_x)
+            .max(0.0)
+            .maybe_clamp(min_w, max_w)
+            .max(pb_x),
+        ExpandedDimension::Stretch => (inner_w - margin_x)
             .max(0.0)
             .maybe_clamp(min_w, max_w)
             .max(pb_x),
@@ -371,15 +370,20 @@ where
     let container_w = raw_w.maybe_clamp(min_size.width, max_size.width).max(pb_x);
     let inner_w = (container_w - pb_x).max(0.0);
 
-    // Pass 1: fail-closed validation of all direct children and exact main-axis height sum.
+    // Pass 1: fail-closed validation of all direct children, exact main-axis height sum
+    // (matching `sizing.rs`), and exact row-by-row accumulated end y (matching `align.rs`).
     let mut item_sum = 0.0f32;
+    let mut accum_y = content_box_inset.top;
     {
         let start = view.store.slots[u64::from(node) as usize].child_start as usize;
         let children = &view.store.curr_children[start..start + child_count];
-        for &child_idx in children {
+        for (order, &child_idx) in children.iter().enumerate() {
             let cs = &view.store.slots[child_idx as usize].style;
             let rc = resolve_definite_child(cs, inner_w, align_items)?;
-            item_sum += rc.h + (rc.margin.top + rc.margin.bottom);
+            let margin_y = rc.margin.top + rc.margin.bottom;
+            item_sum += rc.h + margin_y;
+            let gap_before = if order == 0 { 0.0 } else { gap_y };
+            accum_y += gap_before + margin_y + rc.h;
         }
     }
 
@@ -434,7 +438,7 @@ where
         )
     };
 
-    let total_content_h = item_sum + total_gap + pb_y;
+    let total_content_h = (accum_y + content_box_inset.bottom).max(content_outer_h);
     let eff_scroll_y = if pinned_bottom {
         (list_top + total_content_h - vp_h).max(0.0)
     } else {
@@ -465,7 +469,7 @@ where
         };
         let gap_before = if order == 0 { 0.0 } else { gap_y };
         let offset_main = y_cursor + gap_before + rc.margin.top;
-        let free_cross = inner_w - (rc.w + rc.margin.left + rc.margin.right);
+        let free_cross = inner_w - (rc.w + (rc.margin.left + rc.margin.right));
         let keyword = if rc.align_self.is_safe() && free_cross < 0.0 {
             AlignItemsKeyword::Start
         } else {

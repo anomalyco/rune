@@ -87,7 +87,26 @@ fn row_matches_reveal(
     key: &str,
     highlight: Option<&str>,
 ) -> bool {
-    let split_key = key.rsplit_once('/');
+    if let Some(hkey) = highlight {
+        let has_key = nodes[row_start..row_end]
+            .iter()
+            .any(|n| super::super::path::in_scope(&n.path, scope) && n.named(key));
+        if !has_key {
+            return false;
+        }
+        return nodes[row_start..row_end].iter().any(|n| {
+            super::super::path::in_scope(&n.path, scope)
+                && n.text_spec().is_some_and(|spec| {
+                    !spec.cold.highlights.is_empty()
+                        && !n.is_secure()
+                        && spec.cold.highlights.iter().any(|h| {
+                            h.key
+                                .as_deref()
+                                .is_some_and(|hk| crate::flight::selects_under(hkey, &n.path, hk))
+                        })
+                })
+        });
+    }
     for n in &nodes[row_start..row_end] {
         if !super::super::path::in_scope(&n.path, scope) {
             continue;
@@ -95,26 +114,16 @@ fn row_matches_reveal(
         if n.named(key) {
             return true;
         }
-        if let Some((prefix, tail)) = split_key
-            && (n.named(prefix) || n.named(tail))
-        {
-            return true;
-        }
         if let Some(spec) = n.text_spec()
             && !spec.cold.highlights.is_empty()
             && !n.is_secure()
+            && spec.cold.highlights.iter().any(|h| {
+                h.key
+                    .as_deref()
+                    .is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
+            })
         {
-            let h_target = highlight.unwrap_or(key);
-            if spec.cold.highlights.iter().any(|h| {
-                h.key.as_deref().is_some_and(|hk| {
-                    crate::flight::selects_under(h_target, &n.path, hk)
-                        || split_key.is_some_and(|(_, tail)| {
-                            crate::flight::selects_under(tail, &n.path, hk)
-                        })
-                })
-            }) {
-                return true;
-            }
+            return true;
         }
     }
     false
