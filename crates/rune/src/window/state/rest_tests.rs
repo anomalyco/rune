@@ -515,6 +515,7 @@ fn unpaced_wake_deadline_quantizes_to_stable_one_second_steps_and_keeps_low_memo
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resources_dropped() {
     use super::should_poll_after_resource_drop;

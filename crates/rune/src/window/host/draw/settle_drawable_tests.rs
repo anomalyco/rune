@@ -130,7 +130,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
     use std::borrow::Cow;
 
     use crate::runtime::AnimSource;
-    use crate::{Color, Env, Runtime, ScrollSpec, Spring, VirtualFill, col, el};
+    use crate::{Color, Env, GrowthSpec, Runtime, ScrollSpec, Spring, VirtualFill, col, el};
 
     let keys: Vec<String> = (0..40).map(|i| format!("r{i}")).collect();
     let mut rt = Runtime::new(
@@ -139,6 +139,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
             let list = col()
                 .key("rows")
                 .w_full()
+                .growth(GrowthSpec::default())
                 .virtual_fill(VirtualFill::Budgeted)
                 .virtual_rows(
                     keys.len(),
