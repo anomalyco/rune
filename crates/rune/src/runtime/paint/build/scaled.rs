@@ -264,10 +264,11 @@ struct ScaledGuard<'a> {
     nodes: SavedNodeScratch,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
+    isolated_scale_ratio: Option<f32>,
 }
 
 impl<'a> ScaledGuard<'a> {
-    fn enter(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
+    fn enter(core: &'a mut RuntimeCore, order: &[usize], ratio: f32) -> Self {
         let instances = std::mem::take(&mut core.instances);
         let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
         let surfaces = std::mem::take(&mut core.surfaces);
@@ -278,6 +279,7 @@ impl<'a> ScaledGuard<'a> {
         let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
+        let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
         let has_inputs = !core.edit.input_scroll.is_empty()
             || order.iter().any(|&idx| core.tree.nodes[idx].input.is_some());
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
@@ -315,6 +317,7 @@ impl<'a> ScaledGuard<'a> {
             nodes,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
             switched_smoothing,
+            isolated_scale_ratio,
         }
     }
 
@@ -322,6 +325,7 @@ impl<'a> ScaledGuard<'a> {
 
 impl Drop for ScaledGuard<'_> {
     fn drop(&mut self) {
+        self.core.paint.fast.isolated_scale_ratio = self.isolated_scale_ratio;
         self.core.instances = std::mem::take(&mut self.instances);
         self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
@@ -507,7 +511,7 @@ impl RuntimeCore {
         };
         let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
         let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
-        let guard = ScaledGuard::enter(self, order);
+        let guard = ScaledGuard::enter(self, order, ratio);
         let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope);
         let mut instances = std::mem::take(&mut guard.core.instances);
         let marks = std::mem::take(&mut guard.core.marks);

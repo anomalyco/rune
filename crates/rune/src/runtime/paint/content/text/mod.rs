@@ -80,7 +80,12 @@ impl RuntimeCore {
                 None => (sc, r),
             };
             let tk = if cover.is_some() { 1.0 } else { sc };
-            let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
+            let ratio = self.paint.fast.isolated_scale_ratio.unwrap_or(1.0).max(1e-4);
+            let raster = if cover.is_some() {
+                1.0
+            } else {
+                scale_motion.raster(sc / ratio, rest / ratio) * ratio
+            };
             (n.id, color, tk, raster, zk, zr)
         };
         if cover.is_none() && scale_motion == ScaleMotion::Live {

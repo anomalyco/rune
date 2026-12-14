@@ -534,7 +534,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
 
-    let render_whole = |rev_val: u64, clocks: &[f64], expected: &[Instance]| -> Vec<u8> {
+    let render_whole = |rev_val: u64, steps: &[(f64, f64)], expected: &[Instance]| -> Vec<u8> {
         let mut ref_rt = Runtime::new(
             ArmShapeState {
                 rev: Rc::new(Cell::new(rev_val)),
@@ -545,8 +545,9 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         );
         ref_rt.set_system_reduced_motion(false);
         ref_rt.frame(0.0);
-        for &clk in clocks {
+        for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
+            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(
@@ -661,10 +662,10 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
 
     // Frames 2-4: prime the retained damage target through direct -> catch-up -> Partial so the
     // missed-drawable recovery below exercises the retained `KeptDraw::Partial` path.
-    let mut clocks = Vec::new();
+    let mut steps = Vec::new();
     for step in 1..=3 {
         let p = rt.core_mut().loop_step(DT).expect("prime loop_step");
-        clocks.push(rt.core().clock);
+        steps.push((rt.core().clock, rt.core().t));
         let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
         if step <= 2 {
             assert_eq!(d, Ok(KeptDraw::Whole));
@@ -679,7 +680,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         .core_mut()
         .loop_step(DT)
         .expect("rev-1 shape splice in loop_step");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
 
     // Frame 6: clean spinner tick (no new rev bump) still carries sticky spliced shape range, so
     // `arm_loop_inline` stays matched to `held_paint` and recovers on retained `KeptDraw::Partial`.
@@ -687,7 +688,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         .core_mut()
         .loop_step(DT)
         .expect("clean spinner tick after missed splice");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
     let (px6, d6) = draw(&mut renderer, &mut rt, Some(&p6));
     assert_eq!(
         d6,
@@ -696,7 +697,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     );
     assert_eq!(
         px6,
-        render_whole(1, &clocks, &rt.core().instances),
+        render_whole(1, &steps, &rt.core().instances),
         "missed-drawable rev-1 splice must recover pixel-identically"
     );
 
@@ -706,7 +707,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         .core_mut()
         .loop_step(DT)
         .expect("live rev-2 shape splice in loop_step");
-    clocks.push(rt.core().clock);
+    steps.push((rt.core().clock, rt.core().t));
     let (px7, d7) = draw(&mut renderer, &mut rt, Some(&p7));
     assert_eq!(
         d7,
@@ -715,7 +716,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
     );
     assert_eq!(
         px7,
-        render_whole(2, &clocks, &rt.core().instances),
+        render_whole(2, &steps, &rt.core().instances),
         "live rev-2 shape splice must match fresh render pixel-identically"
     );
 }

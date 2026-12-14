@@ -782,7 +782,10 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     // Two consecutive forced full build() frames on vp-a reuse outer + inner Vec capacities in place.
     let mut bytes_after_build2 = 0usize;
     for pass in 1..=2u32 {
-        rt.update(|t, _| *t += 1);
+        rt.update(|t, tx| {
+            *t += 1;
+            tx.instant();
+        });
         rt.frame(DT);
         let cyc = &rt.core().paint.keep.cycles;
         assert_eq!(rt.core().paint_count(), paints1 + u64::from(pass));
@@ -808,7 +811,10 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
             break;
         }
     }
-    rt.update(|t, _| *t += 1);
+    rt.update(|t, tx| {
+        *t += 1;
+        tx.instant();
+    });
     rt.frame(DT);
     assert!(rt.core().paint.keep.cycles.scrolls.is_empty());
     assert_eq!(rt.core().paint.keep.cycles.scroll_pool.len(), 1);

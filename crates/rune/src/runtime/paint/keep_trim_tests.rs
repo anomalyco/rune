@@ -326,7 +326,26 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
         "prev.capacity {} must shrink to <= 1.5x live ({expected_cap})",
         k.prev.capacity()
     );
-    assert!(k.prev_rec_extras.capacity() <= k.rec_extras.len().saturating_add(k.rec_extras.len() / 2).max(64));
+    let steady_extras = k.rec_extras.len();
+    let expected_extras_cap = if steady_extras == 0 {
+        64
+    } else {
+        steady_extras
+            .saturating_add((steady_extras >> 3).max(16))
+            .max(64)
+            .div_ceil(64)
+            * 64
+    };
+    assert!(
+        k.rec_extras.capacity() <= expected_extras_cap,
+        "rec_extras.capacity {} exceeded quantized headroom ({expected_extras_cap})",
+        k.rec_extras.capacity()
+    );
+    assert!(
+        k.prev_rec_extras.capacity() <= expected_extras_cap,
+        "prev_rec_extras.capacity {} exceeded quantized headroom ({expected_extras_cap})",
+        k.prev_rec_extras.capacity()
+    );
     let [_, ret_hits, _, _, _] = k.retained.twin_capacities();
     assert!(ret_hits.0 <= expected_cap && ret_hits.1 <= expected_cap, "retained hits twins must shrink: {ret_hits:?}");
     assert!(k.retained_bytes() < peak_bytes / 4);

@@ -523,9 +523,10 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
     }
 
     // Frame 1: transient capacity overflow drops the target glyphs and schedules ONE immediate wake.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.show_anchors = true;
         s.show_target = true;
+        tx.instant();
     });
     let animating = rt.frame(dt);
     assert!(!animating, "static view must not claim continuous animation");
@@ -612,7 +613,10 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
 
     // Frame 3: once a clean frame succeeds, `prev_frame_missed_glyphs` resets to `false`.
-    rt.update(|s, _| s.overflow_count = 2);
+    rt.update(|s, tx| {
+        s.overflow_count = 2;
+        tx.instant();
+    });
     let animating = rt.frame(dt);
     assert!(!animating);
     assert!(!rt.core().text.atlas.missed_this_frame());
@@ -621,7 +625,10 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
 
     // Frame 4: a later overflow after a clean frame is re-armed for one-shot recovery.
-    rt.update(|s, _| s.overflow_count = OVERFLOW);
+    rt.update(|s, tx| {
+        s.overflow_count = OVERFLOW;
+        tx.instant();
+    });
     let animating = rt.frame(dt);
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
