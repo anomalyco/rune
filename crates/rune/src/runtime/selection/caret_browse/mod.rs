@@ -623,6 +623,17 @@ impl RuntimeCore {
                     }
                 }
             }
+            CaretMove::ParagraphUp | CaretMove::ParagraphDown => {
+                let down = mov == CaretMove::ParagraphDown;
+                match self.step_paragraph(host, &texts, focus_pos, focus_byte, down, shift) {
+                    StepOut::Mounted(dn, db, da) => (dn, db, da, None),
+                    StepOut::Seek(target) => {
+                        self.request_and_drive_pending_caret(app, target, scope);
+                        one.live_only();
+                        return true;
+                    }
+                }
+            }
             CaretMove::PageUp | CaretMove::PageDown => {
                 let down = mov == CaretMove::PageDown;
                 let gx = self
