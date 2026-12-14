@@ -263,7 +263,7 @@ pub(super) fn store_offset_snap_now_cold(
 
 #[inline(never)]
 pub(super) fn snap_moving_node(
-    pixel_snap: &mut pixel_snap::PixelSnap,
+    pixel_snap: &mut pixel_snap::Glides,
     scene: &Scene,
     n: &Node,
     p: &rune_motion::Presented,
