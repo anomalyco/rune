@@ -7,13 +7,14 @@ use crate::runtime::commit::text_layout;
 enum Path {
     // Device pixels by cluster start byte, just like GlyphQuad::byte.
     Wrap(Box<[[f32; 2]]>),
-    // Keep earlier chunks visible while the new suffix waits for room.
-    Append { cuts: Vec<u32>, dx: f32 },
+    Append { dx: f32 },
 }
 
 pub(in crate::runtime) struct WrapGlide {
     target: Rc<Layout<Ink>>,
     path: Path,
+    // A later width retarget must not join a still-clipped suffix to old ink.
+    cuts: Vec<u32>,
     axis: usize,
     start: f32,
     end: [f32; 2],
@@ -87,13 +88,15 @@ impl MotionState {
         let (a, b) = (before.content_str(), spec.content_str());
         if before.style != spec.style || before.align != spec.align || (a != b && !(incoming && b.starts_with(a))) { return; }
         let end = [n.local.w, n.local.h];
-        let prev = match prev.filter(|g| Rc::ptr_eq(source, &g.target)) {
+        let mut prev = match prev.filter(|g| Rc::ptr_eq(source, &g.target)) {
             Some(g) if g.matches(n) => {
                 self.wrap_glides.insert(n.id, g);
                 return;
             }
             g => g,
         };
+        let mut cuts = prev.as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.cuts));
+        if a != b { cuts.push(a.len() as u32); }
         let single = source.len() == 1 && target.len() == 1;
         let start = [frame.w, frame.h];
         let size = |l: &Layout<Ink>| [l.width() / scale, text_layout::clamped_height(l, spec, scale) / scale];
@@ -107,13 +110,8 @@ impl MotionState {
                 // translated backwards by the entire change in column width.
                 let x = |l: &Layout<Ink>| l.get(0).unwrap().metrics().offset;
                 let dx = x(source) - x(target) + prev.as_ref().and_then(WrapGlide::line_shift).unwrap_or(0.0);
-                let mut cuts = match prev.map(|g| g.path) {
-                    Some(Path::Append { cuts, .. }) => cuts,
-                    _ => Vec::new(),
-                };
-                if a != b { cuts.push(a.len() as u32); }
                 self.wrap_glides.insert(n.id, WrapGlide {
-                    target: target.clone(), path: Path::Append { cuts, dx },
+                    target: target.clone(), path: Path::Append { dx }, cuts,
                     axis: 0, start: frame.w, end, from_size, to_size: size(target), remaining: 1.0,
                     from_ink, ink: [1.0; 2],
                 });
@@ -140,24 +138,23 @@ impl MotionState {
         }) != Some(count) { return; }
         // A wider column need not move a single destination glyph. Keep the
         // original arc on its uninterrupted height spring in that case.
-        if same_wrap {
-            let Some(mut g) = prev else {
-                self.reflow_widths.remove(&n.id);
-                return;
-            };
-            if g.end[g.axis] == end[g.axis] && g.end[1] == end[1] {
-                g.target = target.clone();
-                g.end = end;
-                self.wrap_glides.insert(n.id, g);
-                return;
-            }
+        if same_wrap && prev.is_none() && cuts.is_empty() {
+            self.reflow_widths.remove(&n.id);
+            return;
+        }
+        if same_wrap && let Some(mut g) = prev && g.end[g.axis] == end[g.axis] && g.end[1] == end[1] {
+            g.target = target.clone();
+            g.cuts = cuts;
+            g.end = end;
+            self.wrap_glides.insert(n.id, g);
+            return;
         }
         // A new line break at equal height must not follow a nearly finished
         // height spring. On reversal also skip a height already crossing its goal.
         let dh = (start[1] - end[1]).abs();
         let axis = usize::from(old.local.h != end[1] && (dh > 1.0 || dh >= (start[0] - end[0]).abs()));
         self.wrap_glides.insert(n.id, WrapGlide {
-            target: target.clone(), path: Path::Wrap(delta.into_boxed_slice()),
+            target: target.clone(), path: Path::Wrap(delta.into_boxed_slice()), cuts,
             axis, start: start[axis], end, from_size, to_size: size(target), remaining: 1.0,
             from_ink, ink: [1.0; 2],
         });
@@ -170,24 +167,23 @@ impl WrapGlide {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
+        let bytes = self.cuts.capacity() * std::mem::size_of::<u32>();
         match &self.path {
-            Path::Wrap(delta) => std::mem::size_of_val(&**delta),
-            Path::Append { cuts, .. } => cuts.capacity() * std::mem::size_of::<u32>(),
+            Path::Wrap(delta) => bytes + std::mem::size_of_val(&**delta),
+            Path::Append { .. } => bytes,
         }
     }
 
     pub(in crate::runtime) fn line_shift(&self) -> Option<f32> {
         match self.path {
-            Path::Append { dx, .. } => Some(dx * self.remaining),
+            Path::Append { dx } => Some(dx * self.remaining),
             Path::Wrap(_) => None,
         }
     }
 
     pub(in crate::runtime) fn separates(&self, a: u32, b: u32) -> bool {
-        match &self.path {
-            Path::Append { cuts, .. } => cuts.partition_point(|&at| at <= a) != cuts.partition_point(|&at| at <= b),
-            Path::Wrap(delta) => (a as usize) < delta.len() && (b as usize) >= delta.len(),
-        }
+        let i = self.cuts.partition_point(|&at| at <= a);
+        self.cuts.get(i).is_some_and(|&at| at <= b)
     }
 
     pub(in crate::runtime) fn sample(&mut self, frame: MRect, pad: [f32; 4]) {

@@ -366,16 +366,22 @@ fn streamed_value_already_measured_at_both_widths_does_not_fade_again() {
 
 #[test]
 fn streamed_value_appended_during_a_wrap_keeps_the_prefix_on_its_arc() {
+    for suffix in ["55555555", " 55555555"] {
+        check_mid_wrap_append(suffix);
+    }
+}
+
+fn check_mid_wrap_append(suffix: &str) {
     let mut rt = open_value("---", "22 33 44", true);
     let mut control = open_value("---", "22 33 44", true);
     let initial = value_ink(&rt, 0);
     assert!(initial[4][1] > initial[0][1] + 10.0);
     for r in [&mut rt, &mut control] {
-        r.update(|d, tx| { tx.instant(); d.width = 400.0; d.src.push(' '); });
+        r.update(|d, tx| { tx.instant(); d.width = 400.0; });
     }
     let mut visible = initial.len();
     for tick in 0..75 {
-        if tick == 3 { push_chunk(&mut rt, "55555555"); }
+        if tick == 3 { push_chunk(&mut rt, suffix); }
         if tick == 6 { push_chunk(&mut rt, " |\n"); }
         rt.frame(1.0 / 120.0);
         control.frame(1.0 / 120.0);
