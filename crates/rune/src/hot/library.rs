@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -176,12 +176,13 @@ mod raw {
                 symbol: name.to_owned(),
             })?;
             // SAFETY: `self.0` is pinned for the process lifetime and `c_name` is NUL-terminated.
-            let sym = unsafe { self.0.get::<*const ()>(c_name.as_bytes_with_nul()) }.map_err(
-                |err| HotLibraryError::SymbolNotFound {
-                    symbol: name.to_owned(),
-                    detail: err.to_string(),
-                },
-            )?;
+            let sym =
+                unsafe { self.0.get::<*const ()>(c_name.as_bytes_with_nul()) }.map_err(|err| {
+                    HotLibraryError::SymbolNotFound {
+                        symbol: name.to_owned(),
+                        detail: err.to_string(),
+                    }
+                })?;
             let ptr = *sym;
             if ptr.is_null() {
                 return Err(HotLibraryError::SymbolNotFound {
@@ -473,6 +474,58 @@ pub fn latest_staged_cdylib() -> Option<StagedCdylib> {
     staged_slot().lock().ok().and_then(|g| g.clone())
 }
 
+fn control_writer_slot() -> &'static Mutex<Option<TcpStream>> {
+    static WRITER: OnceLock<Mutex<Option<TcpStream>>> = OnceLock::new();
+    WRITER.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_control_writer(stream: Option<TcpStream>) {
+    let previous = {
+        let Ok(mut guard) = control_writer_slot().lock() else {
+            return;
+        };
+        std::mem::replace(&mut *guard, stream)
+    };
+    drop(previous);
+}
+
+/// Formats a bidirectional `RESTART_REQUIRED <generation>\n` control line sent back to
+/// `rune dev --cdylib`.
+pub(crate) fn format_restart_required_line(generation: u64) -> String {
+    format!("RESTART_REQUIRED {generation}\n")
+}
+
+/// Parses a `RESTART_REQUIRED <generation>` control line.
+#[cfg(test)]
+pub(crate) fn parse_restart_required_line(line: &str) -> Option<u64> {
+    let rest = line.trim().strip_prefix("RESTART_REQUIRED ")?;
+    rest.trim().parse::<u64>().ok()
+}
+
+/// Sends `RESTART_REQUIRED <generation>\n` back over the active `RUNE_HOT_CDYLIB_CONTROL`
+/// stream so `rune dev --cdylib` can save `DevState` and restart cleanly after a state schema
+/// change. Returns `true` when the request was flushed to the control socket.
+pub fn send_restart_required(generation: u64) -> bool {
+    let writer = {
+        let Ok(guard) = control_writer_slot().lock() else {
+            return false;
+        };
+        guard.as_ref().and_then(|stream| stream.try_clone().ok())
+    };
+    let Some(mut stream) = writer else {
+        return false;
+    };
+    stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .ok();
+    let payload = format_restart_required_line(generation);
+    let ok = stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
+    if !ok {
+        set_control_writer(None);
+    }
+    ok
+}
+
 /// Parses a single `RELOAD <generation> <path>` line sent over `RUNE_HOT_CDYLIB_CONTROL`.
 pub(crate) fn parse_reload_line(line: &str) -> Option<StagedCdylib> {
     let rest = line.trim().strip_prefix("RELOAD ")?;
@@ -549,6 +602,10 @@ pub(crate) fn connect_cdylib_listener(hub: &'static Hub) -> bool {
                     return;
                 }
             };
+            stream.set_nodelay(true).ok();
+            if let Ok(writer) = stream.try_clone() {
+                set_control_writer(Some(writer));
+            }
             // Reconcile manifest AFTER subscribing to the control socket so any reload published
             // concurrently with startup/connect is observed without a race window.
             if let Some(ref staging_dir) = dir {
@@ -569,6 +626,7 @@ pub(crate) fn connect_cdylib_listener(hub: &'static Hub) -> bool {
                     }
                 }
             }
+            set_control_writer(None);
         })
         .ok();
     true

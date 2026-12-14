@@ -561,7 +561,7 @@ impl RuntimeCore {
                 true
             }
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
-            Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
+            Action::FieldMenu(path, at, local, from_touch) => self.field_menu(app, path, at, local, from_touch, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
             Action::TextDrag(drop) => self.run_text_drag_drop(app, *drop, one),
             Action::Blur => {

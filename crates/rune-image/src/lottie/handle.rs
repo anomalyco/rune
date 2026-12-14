@@ -37,7 +37,7 @@ pub(crate) struct State {
     pub(crate) source_url: Option<Arc<str>>,
     pub(crate) animation_id: Option<Arc<str>>,
     pub(crate) result: OnceLock<Result<Arc<LoadedLottie>, LottieError>>,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
@@ -52,13 +52,13 @@ impl State {
             source_url,
             animation_id,
             result: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 impl Drop for State {
     fn drop(&mut self) {
         let cancel_id = self

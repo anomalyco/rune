@@ -413,14 +413,22 @@ impl Renderer {
                 )
                 .is_none()
             {
-                if crate::gpu_log_enabled() {
-                    let err = pass.diagnose_split_failure(
-                        self,
+                let err = pass.diagnose_split_failure(
+                    self,
+                    format,
+                    origin,
+                    size,
+                    Some(regions),
+                );
+                if err.is_missing_target_copy_usage() {
+                    pass::report_missing_backdrop_copy_usage(
+                        "backdrop_blur",
+                        err,
                         format,
-                        origin,
-                        size,
-                        Some(regions),
+                        target.is_some(),
+                        &self.backdrops,
                     );
+                } else if crate::gpu_log_enabled() {
                     log_draw_split_fallback(
                         err,
                         at,

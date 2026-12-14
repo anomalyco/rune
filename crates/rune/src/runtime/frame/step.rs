@@ -37,19 +37,26 @@ impl RuntimeCore {
             .begin_frame_telemetry(crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
-            if app.has_hot_setup() {
-                // Re-run `setup` through the patch table so theme, font, and state setup
-                // edits take effect before the patched view commits.
-                let ((), setup) = crate::with_scene_setup(|| {
-                    crate::text::lend(&mut self.text, || app.run_hot_setup())
-                });
-                self.frame.merge_scene_setup(setup);
-                self.follow_font_families();
+            #[cfg(not(target_arch = "wasm32"))]
+            let restart_required =
+                app.poll_hot_slot_in_frame() == super::driver::HotSlotPoll::RestartRequired;
+            #[cfg(target_arch = "wasm32")]
+            let restart_required = false;
+            if !restart_required {
+                if app.has_hot_setup() {
+                    // Re-run `setup` through the patch table so theme, font, and state setup
+                    // edits take effect before the patched view commits.
+                    let ((), setup) = crate::with_scene_setup(|| {
+                        crate::text::lend(&mut self.text, || app.run_hot_setup())
+                    });
+                    self.frame.merge_scene_setup(setup);
+                    self.follow_font_families();
+                }
+                // Replace handler trait objects before queued input can call an old vtable.
+                // A regular commit preserves keyed nodes, scrolls and spring velocities.
+                self.commit.clear_memo();
+                self.commit(app, &Tx::default());
             }
-            // Replace handler trait objects before queued input can call an old vtable.
-            // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
-            self.commit(app, &Tx::default());
         }
         let mut tx = std::mem::take(&mut self.frame.pending);
         let mut ran = false;

@@ -35,7 +35,23 @@ impl<L> Default for BuiltinLibState<L> {
 impl<L> BuiltinLibState<L> {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { phase: BuiltinLibPhase::Cold, generation: 0 }
+        Self::with_generation(0)
+    }
+
+    #[inline]
+    pub(crate) const fn with_generation(generation: u64) -> Self {
+        Self {
+            phase: BuiltinLibPhase::Cold,
+            generation,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn failed_with_generation(generation: u64) -> Self {
+        Self {
+            phase: BuiltinLibPhase::Failed,
+            generation,
+        }
     }
 
     #[inline]
@@ -83,31 +99,47 @@ pub(crate) fn step<L: Clone>(
                 BuiltinLibPhase::Loaded(existing) => Some(existing.clone()),
                 BuiltinLibPhase::Cold | BuiltinLibPhase::Failed => None,
             };
-            BuiltinLibOutcome { library, drop_outside_lock: loaded }
+            BuiltinLibOutcome {
+                library,
+                drop_outside_lock: loaded,
+            }
         }
-        BuiltinLibEvent::LoadFinished { loaded: Some(loaded), .. } => match &state.phase {
+        BuiltinLibEvent::LoadFinished {
+            loaded: Some(loaded),
+            ..
+        } => match &state.phase {
             BuiltinLibPhase::Cold => {
                 state.phase = BuiltinLibPhase::Loaded(loaded.clone());
-                BuiltinLibOutcome { library: Some(loaded), drop_outside_lock: None }
+                BuiltinLibOutcome {
+                    library: Some(loaded),
+                    drop_outside_lock: None,
+                }
             }
-            BuiltinLibPhase::Loaded(existing) => {
-                BuiltinLibOutcome { library: Some(existing.clone()), drop_outside_lock: Some(loaded) }
-            }
-            BuiltinLibPhase::Failed => {
-                BuiltinLibOutcome { library: None, drop_outside_lock: Some(loaded) }
-            }
+            BuiltinLibPhase::Loaded(existing) => BuiltinLibOutcome {
+                library: Some(existing.clone()),
+                drop_outside_lock: Some(loaded),
+            },
+            BuiltinLibPhase::Failed => BuiltinLibOutcome {
+                library: None,
+                drop_outside_lock: Some(loaded),
+            },
         },
         BuiltinLibEvent::LoadFinished { loaded: None, .. } => match &state.phase {
             BuiltinLibPhase::Cold => {
                 state.phase = BuiltinLibPhase::Failed;
-                BuiltinLibOutcome { library: None, drop_outside_lock: None }
+                BuiltinLibOutcome {
+                    library: None,
+                    drop_outside_lock: None,
+                }
             }
-            BuiltinLibPhase::Loaded(existing) => {
-                BuiltinLibOutcome { library: Some(existing.clone()), drop_outside_lock: None }
-            }
-            BuiltinLibPhase::Failed => {
-                BuiltinLibOutcome { library: None, drop_outside_lock: None }
-            }
+            BuiltinLibPhase::Loaded(existing) => BuiltinLibOutcome {
+                library: Some(existing.clone()),
+                drop_outside_lock: None,
+            },
+            BuiltinLibPhase::Failed => BuiltinLibOutcome {
+                library: None,
+                drop_outside_lock: None,
+            },
         },
         BuiltinLibEvent::Release => {
             state.generation = state.generation.wrapping_add(1);
@@ -118,11 +150,15 @@ pub(crate) fn step<L: Clone>(
                     else {
                         unreachable!();
                     };
-                    BuiltinLibOutcome { library: None, drop_outside_lock: Some(old) }
+                    BuiltinLibOutcome {
+                        library: None,
+                        drop_outside_lock: Some(old),
+                    }
                 }
-                BuiltinLibPhase::Cold | BuiltinLibPhase::Failed => {
-                    BuiltinLibOutcome { library: None, drop_outside_lock: None }
-                }
+                BuiltinLibPhase::Cold | BuiltinLibPhase::Failed => BuiltinLibOutcome {
+                    library: None,
+                    drop_outside_lock: None,
+                },
             }
         }
         BuiltinLibEvent::Disable => {
@@ -131,8 +167,118 @@ pub(crate) fn step<L: Clone>(
                 BuiltinLibPhase::Loaded(old) => Some(old),
                 BuiltinLibPhase::Cold | BuiltinLibPhase::Failed => None,
             };
-            BuiltinLibOutcome { library: None, drop_outside_lock: old }
+            BuiltinLibOutcome {
+                library: None,
+                drop_outside_lock: old,
+            }
         }
+    }
+}
+
+/// Per-device cached precompiled Metal libraries: slot `0` is the core `builtin_native*.metallib`,
+/// and slots `1..` correspond 1-to-1 to crate-local libraries registered via
+/// [`crate::register_builtin_metal_library`].
+///
+/// Extra slots are created lazily on first lookup so core-only apps allocate zero `Vec` capacity.
+/// `base_generation` advances on every `release_all` and `disable_all` so an in-flight load for a
+/// previously unallocated slot cannot install a stale handle after a rest/park release.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BuiltinLibSet<L> {
+    core: BuiltinLibState<L>,
+    extras: Vec<BuiltinLibState<L>>,
+    base_generation: u64,
+    disabled: bool,
+}
+
+impl<L> Default for BuiltinLibSet<L> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<L> BuiltinLibSet<L> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            core: BuiltinLibState::new(),
+            extras: Vec::new(),
+            base_generation: 0,
+            disabled: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    #[inline]
+    pub(crate) fn base_generation(&self) -> u64 {
+        self.base_generation
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, slot: usize) -> Option<&BuiltinLibState<L>> {
+        if slot == 0 {
+            Some(&self.core)
+        } else {
+            self.extras.get(slot - 1)
+        }
+    }
+
+    pub(crate) fn slot_mut(&mut self, slot: usize) -> &mut BuiltinLibState<L> {
+        if slot == 0 {
+            return &mut self.core;
+        }
+        let idx = slot - 1;
+        if self.extras.len() <= idx {
+            let gen_now = self.base_generation;
+            let disabled = self.disabled;
+            self.extras.resize_with(idx + 1, || {
+                if disabled {
+                    BuiltinLibState::failed_with_generation(gen_now)
+                } else {
+                    BuiltinLibState::with_generation(gen_now)
+                }
+            });
+        }
+        &mut self.extras[idx]
+    }
+
+    pub(crate) fn release_all(&mut self) -> Vec<L>
+    where
+        L: Clone,
+    {
+        self.base_generation = self.base_generation.wrapping_add(1);
+        let mut dropped = Vec::new();
+        if let Some(old) = step(&mut self.core, BuiltinLibEvent::Release).drop_outside_lock {
+            dropped.push(old);
+        }
+        for extra in &mut self.extras {
+            if let Some(old) = step(extra, BuiltinLibEvent::Release).drop_outside_lock {
+                dropped.push(old);
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn disable_all(&mut self) -> Vec<L>
+    where
+        L: Clone,
+    {
+        self.disabled = true;
+        self.base_generation = self.base_generation.wrapping_add(1);
+        let mut dropped = Vec::new();
+        if let Some(old) = step(&mut self.core, BuiltinLibEvent::Disable).drop_outside_lock {
+            dropped.push(old);
+        }
+        for extra in &mut self.extras {
+            if let Some(old) = step(extra, BuiltinLibEvent::Disable).drop_outside_lock {
+                dropped.push(old);
+            }
+        }
+        dropped
     }
 }
 

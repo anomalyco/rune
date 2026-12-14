@@ -165,7 +165,7 @@ impl TextSystem {
             }
         }
         let (start, end) = entry.lines[i];
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if self.glyph_effect.is_none() && start < end {
             let mut gi = start as usize;
             let end_u = end as usize;

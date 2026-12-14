@@ -14,6 +14,7 @@ use super::*;
 pub use copy_rect::{CopyRect, clamp_copy_rect};
 pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
 pub use split::SplitFailure;
+pub(crate) use split::report_missing_backdrop_copy_usage;
 
 pub struct Backdrop {
     pub format: wgpu::TextureFormat,

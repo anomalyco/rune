@@ -787,3 +787,209 @@ fn touch_double_tap_selects_word_and_bumps_touch_selection_revision() {
     assert_eq!(snap.kind, TouchSelectionKind::SelectableRange);
     assert!(snap.revision > rev0, "touch double-tap must bump touch_selection_rev");
 }
+
+fn field_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
+    let c = rt.core();
+    let i = c.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = &c.tree.nodes[i];
+    let (spec, flow, s) = (n.text().unwrap(), n.text_layout().unwrap().view(), c.env.scale);
+    let [ox, oy] = crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
+    let bb = flow.caret(byte, parley::Affinity::Downstream, 1.5 * s);
+    (ox + bb.x0 as f32 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
+}
+
+fn touch_hold_at<S: 'static>(rt: &mut Runtime<S>, id: u64, x: f32, y: f32) {
+    let t0 = rt.core().clock;
+    rt.touch(id, TouchPhase::Started, x, y, t0);
+    rt.frame(0.6);
+    rt.touch(id, TouchPhase::Ended, x, y, t0 + 0.6);
+    rt.frame(0.0);
+}
+
+#[test]
+fn touch_hold_in_text_input_selects_word_and_preserves_mouse_right_click_policy() {
+    struct S { edit: TextEdit, sel_changes: usize }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(340.0, 80.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("field").single_line().size(320.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.edit).on_input_selection(|s: &mut S, _| s.sel_changes += 1),
+        )
+    }
+    let board = crate::clipboard::memory();
+    let mut rt = Runtime::new(S { edit: TextEdit::new("hello world again"), sel_changes: 0 }, view, (340.0, 80.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    assert!(!rt.core().host.text_menus);
+    rt.set_touch_controls(false);
+    rt.frame(0.0);
+
+    let ((hx, hy), (ax, ay), frect) = (field_byte_pt(&rt, "field", 1), field_byte_pt(&rt, "field", 13), rt.presented("field").unwrap().0);
+    let (bx, by) = (frect[0] + 290.0, frect[1] + frect[3] * 0.5);
+
+    // 1. Desktop mouse right-click on unfocused field stays collapsed caret.
+    rt.secondary_down(hx, hy);
+    rt.secondary_up(hx, hy);
+    rt.frame(0.0);
+    let m = rt.core().popup_menu().expect("mouse field menu");
+    assert!(rt.state.edit.focused && rt.state.edit.range().0 == rt.state.edit.range().1);
+    assert!(!m.find("cut").unwrap().is_enabled() && !m.find("copy").unwrap().is_enabled() && m.find("paste").unwrap().is_enabled());
+    rt.resolve_popup(None).unwrap();
+
+    // 2. Unfocused touch hold (touch_controls=false): selects word, bumps rev, fires on_input_selection, copies "hello".
+    rt.update(|s, tx| { tx.blur(); s.edit.set_caret(0); });
+    rt.frame(0.0);
+    let (rev0, sc0) = (rt.core().edit.touch_selection_rev, rt.state.sel_changes);
+    touch_hold_at(&mut rt, 1, hx, hy);
+    let snap = rt.core().touch_selection_snapshot().expect("field range snapshot");
+    let menu = rt.core().popup_menu().expect("touch hold popup");
+    assert!(rt.state.edit.focused && rt.state.edit.range() == (0, 5) && rt.state.sel_changes > sc0);
+    assert!(snap.kind == TouchSelectionKind::FieldRange && snap.revision > rev0);
+    assert!(menu.find("cut").unwrap().is_enabled() && menu.find("copy").unwrap().is_enabled());
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("hello"));
+
+    // 3. Pre-focused (touch_controls=true): touch hold selects word; mouse right-click collapses caret.
+    rt.set_touch_controls(true);
+    rt.update(|s, _| s.edit.set_caret(0));
+    rt.frame(0.0);
+    touch_hold_at(&mut rt, 2, ax, ay);
+    assert_eq!(rt.state.edit.range(), (12, 17));
+    rt.resolve_popup(None).unwrap();
+    rt.secondary_down(hx, hy);
+    rt.secondary_up(hx, hy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.range().0, rt.state.edit.range().1);
+    rt.resolve_popup(None).unwrap();
+
+    // 4. Blank-space hold places collapsed caret (Paste enabled, Cut/Copy disabled).
+    touch_hold_at(&mut rt, 3, bx, by);
+    let blank = rt.core().popup_menu().expect("blank-space menu");
+    assert!(rt.state.edit.range() == (17, 17) && !blank.find("cut").unwrap().is_enabled() && !blank.find("copy").unwrap().is_enabled() && blank.find("paste").unwrap().is_enabled());
+    rt.resolve_popup(None).unwrap();
+
+    // 5. Multi-word selection (0, 11) preserved on inside hold, reselected on outside hold;
+    //    blank trailing hold after selected final word (12, 17) collapses caret instead of preserving.
+    rt.update(|s, _| s.edit.set_selection(0, 11));
+    rt.frame(0.0);
+    touch_hold_at(&mut rt, 4, hx, hy);
+    assert_eq!(rt.state.edit.range(), (0, 11));
+    rt.resolve_popup(None).unwrap();
+    touch_hold_at(&mut rt, 5, ax, ay);
+    assert_eq!(rt.state.edit.range(), (12, 17));
+    rt.resolve_popup(None).unwrap();
+    touch_hold_at(&mut rt, 6, bx, by);
+    let trail = rt.core().popup_menu().expect("trailing blank menu");
+    assert!(rt.state.edit.range() == (17, 17) && !trail.find("cut").unwrap().is_enabled() && !trail.find("copy").unwrap().is_enabled() && trail.find("paste").unwrap().is_enabled());
+    rt.resolve_popup(None).unwrap();
+}
+
+#[test]
+fn touch_hold_in_text_input_covers_in_window_menus_disabled_geometry_readonly_secure_spell_and_conceal() {
+    #[derive(Default)]
+    struct Fb { edit: TextEdit, field_reqs: Vec<FieldMenuRequest>, popup_reqs: Vec<PopupMenuRequest> }
+    fn fb_init() -> Fb { Fb { edit: TextEdit::new("hello world"), ..Default::default() } }
+    fn fb_view(s: &Fb, _: &mut Cx<Fb>) -> El {
+        col().size(280.0, 60.0).child(text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("field").single_line().size(260.0, 32.0).on_edit(|s: &mut Fb| &mut s.edit))
+    }
+
+    // 1. App::in_window_popup_menus(true) with on_field_menu, then on_popup_menu only.
+    let board = crate::clipboard::memory();
+    let mut fbrt = App::new(AppSpec::new("touch-fm", (280.0, 60.0), fb_init, fb_view))
+        .in_window_popup_menus(true).on_field_menu(|s: &mut Fb, req, _| s.field_reqs.push(req))
+        .headless_runtime((280.0, 60.0), Env::new(true, 1.0));
+    fbrt.use_clipboard(&board);
+    fbrt.frame(0.0);
+    let (fx, fy) = field_byte_pt(&fbrt, "field", 1);
+    touch_hold_at(&mut fbrt, 1, fx, fy);
+    assert!(fbrt.state.edit.range() == (0, 5) && fbrt.state.field_reqs.len() == 1 && fbrt.state.field_reqs[0].menu().find("copy").unwrap().is_enabled());
+    fbrt.update(|_, tx| tx.resolve_field_menu(Some("copy")));
+    fbrt.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("hello"));
+
+    let mut pmrt = App::new(AppSpec::new("touch-pm", (280.0, 60.0), fb_init, fb_view))
+        .in_window_popup_menus(true).on_popup_menu(|s: &mut Fb, req, _| s.popup_reqs.push(req))
+        .headless_runtime((280.0, 60.0), Env::new(true, 1.0));
+    pmrt.frame(0.0);
+    let (px, py) = field_byte_pt(&pmrt, "field", 1);
+    touch_hold_at(&mut pmrt, 1, px, py);
+    assert!(pmrt.state.edit.range() == (0, 5) && pmrt.state.popup_reqs.len() == 1 && pmrt.state.popup_reqs[0].menu().find("copy").unwrap().is_enabled());
+    pmrt.update(|_, tx| tx.resolve_popup_menu(None));
+    pmrt.frame(0.0);
+
+    // 2. without_field_menu, text_geometry, read_only, secure, spellcheck trailing space, and conceal.
+    let _spell_guard = crate::spell::with_test_misspelled(|s| s.find("wrnog").map(|p| vec![(p, p + 5)]).unwrap_or_default());
+    struct Modes { quiet: TextEdit, geom: TextEdit, ro: TextEdit, secret: TextEdit, sp: TextEdit, concealed: TextEdit }
+    fn modes_view(s: &Modes, _: &mut Cx<Modes>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let lines = vec![crate::TextGeometryLine { range: 0..10, rect: [0.0, 0.0, 100.0, 20.0], carets: (0..=10).map(|k| k as f32 * 10.0).collect() }];
+        col().size(280.0, 220.0)
+            .child(text_input(&s.quiet, st).key("quiet").single_line().without_field_menu().on_edit(|s: &mut Modes| &mut s.quiet).size(240.0, 28.0))
+            .child(text_input(&s.geom, st).key("geom").single_line().text_geometry(lines).on_edit(|s: &mut Modes| &mut s.geom).size(240.0, 28.0))
+            .child(text_input(&s.ro, st).key("ro").single_line().read_only(true).on_edit(|s: &mut Modes| &mut s.ro).size(240.0, 28.0))
+            .child(text_input(&s.secret, st).key("secret").single_line().secure().on_edit(|s: &mut Modes| &mut s.secret).size(240.0, 28.0))
+            .child(text_input(&s.sp, st).key("sp").single_line().spellcheck(true).on_edit(|s: &mut Modes| &mut s.sp).size(240.0, 28.0))
+            .child(text_input(&s.concealed, st).key("concealed").single_line().conceal([0..2, 4..6]).on_edit(|s: &mut Modes| &mut s.concealed).size(240.0, 28.0))
+    }
+    let mut rt = Runtime::new(
+        Modes {
+            quiet: TextEdit::new("hello world"), geom: TextEdit::new("alpha beta"), ro: TextEdit::new("readonly word"),
+            secret: TextEdit::new("hunter two"), sp: TextEdit::new("hello wrnog"), concealed: TextEdit::new("**hi** tail"),
+        },
+        modes_view, (280.0, 220.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // without_field_menu: word select bumps rev; unfocused focus-gain with existing selection ALSO bumps rev.
+    let (qrev, (qx, qy)) = (rt.core().edit.touch_selection_rev, field_byte_pt(&rt, "quiet", 1));
+    touch_hold_at(&mut rt, 1, qx, qy);
+    assert!(rt.state.quiet.range() == (0, 5) && rt.core().popup_menu().is_none() && rt.core().edit.touch_selection_rev > qrev);
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    let qrev2 = rt.core().edit.touch_selection_rev;
+    assert!(rt.core().touch_selection_snapshot().is_none());
+    touch_hold_at(&mut rt, 2, qx, qy);
+    let qsnap = rt.core().touch_selection_snapshot().expect("refocused quiet range snapshot");
+    assert!(rt.state.quiet.focused && rt.state.quiet.range() == (0, 5) && rt.core().popup_menu().is_none());
+    assert!(qsnap.kind == TouchSelectionKind::FieldRange && qsnap.revision > qrev2);
+
+    // text_geometry: final word select + trailing blank collapses instead of preserving.
+    let grect = rt.presented("geom").unwrap().0;
+    touch_hold_at(&mut rt, 3, grect[0] + 75.0, grect[1] + 10.0);
+    assert_eq!(rt.state.geom.range(), (6, 10));
+    rt.resolve_popup(None).unwrap();
+    touch_hold_at(&mut rt, 4, grect[0] + 160.0, grect[1] + 10.0);
+    assert_eq!(rt.state.geom.range(), (10, 10));
+    rt.resolve_popup(None).unwrap();
+
+    // read_only: selects word, enables Copy, disables Cut/Paste, editable=false snapshot.
+    let (rx, ry) = field_byte_pt(&rt, "ro", 2);
+    touch_hold_at(&mut rt, 5, rx, ry);
+    let (rm, ro_snap) = (rt.core().popup_menu().expect("read-only menu"), rt.core().touch_selection_snapshot().expect("read-only range snapshot"));
+    assert!(rt.state.ro.range() == (0, 8) && rm.find("copy").unwrap().is_enabled() && !rm.find("cut").unwrap().is_enabled() && !rm.find("paste").unwrap().is_enabled());
+    assert!(ro_snap.kind == TouchSelectionKind::FieldRange && !ro_snap.editable && ro_snap.can_copy);
+    rt.resolve_popup(None).unwrap();
+
+    // secure: never exposes word boundaries.
+    let srect = rt.presented("secret").unwrap().0;
+    touch_hold_at(&mut rt, 6, srect[0] + 12.0, srect[1] + srect[3] * 0.5);
+    let sm = rt.core().popup_menu().expect("secure menu");
+    assert!(rt.state.secret.range().0 == rt.state.secret.range().1 && !sm.find("cut").unwrap().is_enabled() && !sm.find("copy").unwrap().is_enabled() && sm.find("paste").unwrap().is_enabled());
+    rt.resolve_popup(None).unwrap();
+
+    // spellcheck: trailing blank hold past misspelled "wrnog" collapses caret; direct hold selects it.
+    let sprect = rt.presented("sp").unwrap().0;
+    touch_hold_at(&mut rt, 7, sprect[0] + 220.0, sprect[1] + sprect[3] * 0.5);
+    let sp_blank = rt.core().popup_menu().expect("spell trailing blank menu");
+    assert!(rt.state.sp.range() == (11, 11) && sp_blank.find("learn-spelling").is_none() && sp_blank.find("paste").unwrap().is_enabled());
+    rt.resolve_popup(None).unwrap();
+    let (spx, spy) = field_byte_pt(&rt, "sp", 7);
+    touch_hold_at(&mut rt, 8, spx, spy);
+    assert!(rt.state.sp.range() == (6, 11) && rt.core().popup_menu().unwrap().find("learn-spelling").is_some());
+    rt.resolve_popup(None).unwrap();
+
+    // conceal: EditOverrideGuard maps display hit to model word "tail" (7..11).
+    let (cx, cy) = field_byte_pt(&rt, "concealed", 4);
+    touch_hold_at(&mut rt, 9, cx, cy);
+    assert_eq!(rt.state.concealed.range(), (7, 11));
+    rt.resolve_popup(None).unwrap();
+}

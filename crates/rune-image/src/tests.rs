@@ -138,7 +138,7 @@ fn png_jpeg_and_icns_decode_and_malformed_containers_fail() {
         let mut encoded = std::io::Cursor::new(Vec::new());
         source.write_to(&mut encoded, format).unwrap();
         let bytes = encoded.into_inner();
-        assert_eq!(browser_decodes(&bytes), format == image::ImageFormat::Jpeg, "web decodes JPEG in the browser, PNG itself");
+        assert_eq!(browser_decodes(&bytes), cfg!(feature = "web-browser") && format == image::ImageFormat::Jpeg, "web decodes JPEG in the browser, PNG itself");
         let d = decode(&bytes).unwrap();
         assert_eq!((d.mips[0].width, d.mips[0].height), (8, 4));
         assert_eq!((d.mips.last().unwrap().width, d.mips.last().unwrap().height), (1, 1));

@@ -833,3 +833,81 @@ fn settled_separated_by_line_view_stays_idle_and_preserves_offscreen_waiting_acr
 
     assert_sibling_toggles_idle(&mut rt, "middle");
 }
+
+fn single_doc_view(s: &DocState, _: &mut Cx<DocState>) -> El {
+    col()
+        .key("scroll-solo")
+        .size(280.0, 100.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(s.body.as_str())
+                .key("doc-solo")
+                .font(TextStyle::new(12.0, 400.0).mono())
+                .w(260.0)
+                .wrap()
+                .by_line(),
+        )
+}
+
+#[test]
+fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
+    let mut rt = Runtime::new(
+        lazy_doc_state(),
+        single_doc_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let scroll_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.named("scroll-solo"))
+        .unwrap()
+        .id;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 1400.0;
+    rt.frame(1.0 / 60.0);
+    assert!(waiting_in_reach(&rt, "doc-solo"));
+
+    let doc_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.named("doc-solo"))
+        .expect("doc-solo node");
+    let (ptr0, id0) = match rt.core().tree.nodes[doc_idx].text_layout() {
+        Some(crate::text::TextLayout::Paragraphs(p)) => (Rc::as_ptr(p), p.id()),
+        _ => panic!("expected ParagraphLayout on doc-solo"),
+    };
+    let shaped0 = shaped_count(&rt, "doc-solo");
+
+    // Single-owner background fill mutates the `ParagraphLayout` allocation in place while
+    // stamping a fresh `ParagraphLayoutId`.
+    assert!(
+        rt.core_mut()
+            .fill_text_within(std::time::Duration::ZERO, Some(1.0), TextFillScope::All)
+    );
+    let (ptr1, id1) = match rt.core().tree.nodes[doc_idx].text_layout() {
+        Some(crate::text::TextLayout::Paragraphs(p)) => (Rc::as_ptr(p), p.id()),
+        _ => panic!("expected ParagraphLayout on doc-solo after in-place fill"),
+    };
+    assert_eq!(ptr1, ptr0, "sole-owner fill_text_within must mutate ParagraphLayout in place");
+    assert!(id1 > id0, "in-place fill must advance ParagraphLayoutId");
+    assert!(shaped_count(&rt, "doc-solo") > shaped0);
+
+    // Stale `shaped_epoch` (font/feature invalidation) makes `fill_paragraphs_in_place` return
+    // `None`; `fill_text_within` must still restore the node's `TextLayout` intact.
+    assert!(rt.core_mut().text.set_family_features("Inter", "'ss01' 1"));
+    let _ = rt
+        .core_mut()
+        .fill_text_within(std::time::Duration::MAX, Some(1.0), TextFillScope::All);
+    assert!(
+        rt.core().tree.nodes[doc_idx].text_layout().is_some(),
+        "stale-epoch fill_text_within must restore taken TextLayout onto the node"
+    );
+    let _ = rt.core_mut().text.clear_family_features("Inter");
+}

@@ -17,12 +17,13 @@ mod slot;
 pub use library::{
     CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
     HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
-    latest_staged_cdylib, parse_shadow_generation, shadow_filename, shadow_filename_for,
-    take_staged_cdylib,
+    latest_staged_cdylib, parse_shadow_generation, send_restart_required, shadow_filename,
+    shadow_filename_for, take_staged_cdylib,
 };
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 pub use slot::{
-    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, ReloadOutcome,
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable,
+    RUNE_DYLIB_ABI_FINGERPRINT, RUNE_DYLIB_ABI_HASH, ReloadOutcome, dylib_abi_hash,
 };
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};

@@ -417,7 +417,7 @@ pub(crate) fn downsample_rgb_to_rgba_with_max_source_alive(
 
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the
 /// longest side, downsamples them in linear-premultiplied light to fit `max_px`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) fn maybe_downsample_rgba(
     w: u32,
     h: u32,
@@ -447,7 +447,7 @@ pub(super) fn maybe_downsample_rgba_with_max_source(
 #[cfg_attr(
     not(any(
         test,
-        all(target_arch = "wasm32", target_os = "unknown"),
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
         feature = "gif",
         feature = "webp",
         feature = "png"
@@ -563,7 +563,7 @@ fn build_sub_mips_alive(base: &Mip, alive: &dyn Fn() -> bool) -> Option<Box<[Mip
 }
 
 /// A mip chain under construction: mip 0 at once, then the smaller levels a slice of rows at a time.
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 pub(super) struct MipSteps<'a> {
     source: &'a [u8],
     mips: Vec<Mip>,
@@ -572,7 +572,7 @@ pub(super) struct MipSteps<'a> {
     opaque: bool,
 }
 
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 impl<'a> MipSteps<'a> {
     pub(super) fn new(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self, ImageError> {
         let (mip0, has_alpha) = build_mip0(width, height, bytes)?;

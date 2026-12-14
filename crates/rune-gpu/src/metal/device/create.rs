@@ -133,7 +133,7 @@ pub(in crate::metal) fn new(
         default_external_texture_params: OnceLock::new(),
         rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
-        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::new()),
+        builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),
