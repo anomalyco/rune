@@ -2,10 +2,9 @@
 //! pinned cells), sharing `LayoutTracker` / `LAYOUTS_GAUGE` while keeping `TextSystem::layouts`,
 //! `shapes`, and `layout_ids` completely untouched.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{Cache, Entry, LayoutTracker};
+use super::{Cache, Entry, LayoutTrackerHandle};
 use crate::{Ink, Layout};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -37,7 +36,7 @@ pub(crate) struct GridLayoutCache {
 }
 
 impl GridLayoutCache {
-    pub(crate) fn with_tracker(tracker: Rc<RefCell<LayoutTracker>>) -> Self {
+    pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
         Self {
             inner: Cache::with_tracker(tracker),
             clock: 0,

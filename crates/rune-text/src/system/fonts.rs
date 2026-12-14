@@ -194,6 +194,7 @@ impl TextSystem {
             measurer,
             font_cx: FontContext { collection, source_cache },
             layouts: Cache::with_tracker(layout_tracker.clone()),
+            grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             elisions: Cache::with_tracker(layout_tracker.clone()),
             paragraphs: Cache::with_tracker(layout_tracker.clone()),
             runs: Cache::with_tracker(layout_tracker),
