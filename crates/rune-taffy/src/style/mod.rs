@@ -752,6 +752,16 @@ impl CompactStyle {
             && matches!(decode_dir(self.box_flags), FlexDirection::Column)
             && ((self.box_flags >> 2) & 0b11) == 0
     }
+
+    /// Whether this node's layout computation is independent of `inputs.parent_size.height`
+    /// (no aspect ratio and no percentage vertical `size`/`min_size`/`max_size`).
+    #[inline(always)]
+    pub(crate) fn ignores_parent_height(&self) -> bool {
+        self.aspect_ratio().is_none()
+            && self.size().height.into_raw().tag() != CompactLength::PERCENT_TAG
+            && self.min_size().height.into_raw().tag() != CompactLength::PERCENT_TAG
+            && self.max_size().height.into_raw().tag() != CompactLength::PERCENT_TAG
+    }
 }
 
 mod cold;

@@ -380,7 +380,9 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache.get(slot.cache_overflow, &store.cache_overflows, input)
+        let ignore_parent_h = slot.style.ignores_parent_height();
+        slot.cache
+            .get_with_parent_h(slot.cache_overflow, &store.cache_overflows, input, ignore_parent_h)
     }
 
     #[inline(always)]

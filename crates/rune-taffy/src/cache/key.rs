@@ -73,6 +73,11 @@ impl CacheKey {
     }
 
     #[inline(always)]
+    pub(super) fn x_axis_parent_size_with_axis(parent_size: u64) -> u64 {
+        parent_size & (X_AXIS_VALUE_MASK | BOTH_SIGN_BITS_MASK)
+    }
+
+    #[inline(always)]
     fn requested_axis_bits(parent_size: u64) -> u64 {
         parent_size & BOTH_SIGN_BITS_MASK
     }

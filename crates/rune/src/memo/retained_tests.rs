@@ -832,7 +832,9 @@ fn identical_focus_exit_and_rewind_frames_vs_full_rebuild() {
     });
     rt_in_iso.frame(1.0 / 60.0);
     rt_in_full.frame(1.0 / 60.0);
-    assert!(views_in_iso.load(Ordering::Relaxed) > before);
+    // Full fallback rebuild + `settle_reads_and_focus` re-measure after focus rescue activates
+    // `composer`'s `.on_edit` (`edit.focused = true`), matching control `rt_in_full`.
+    assert_eq!(views_in_iso.load(Ordering::Relaxed), before + 2);
     assert_eq!(views_in_iso.load(Ordering::Relaxed), views_in_full.load(Ordering::Relaxed));
     assert_eq!(
         rt_in_iso.retained_stats().last_fallback,

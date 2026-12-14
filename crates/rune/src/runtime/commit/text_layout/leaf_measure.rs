@@ -431,8 +431,8 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
 }
 
 /// Shapes an uncached (`Keep::Secret`) Parley layout for a secure field's placeholder so
-/// intrinsic sizing matches `placeholder_options` without populating the shared layout cache.
-fn layout_secure_placeholder(
+/// intrinsic sizing and paint match `placeholder_options` without populating the shared layout cache.
+pub(in crate::runtime) fn layout_secure_placeholder(
     text: &mut TextSystem,
     inp: &crate::el::InputSpec,
     spec: &TextSpec,

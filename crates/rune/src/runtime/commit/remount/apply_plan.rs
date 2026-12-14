@@ -232,9 +232,7 @@ impl Measurement<'_> {
                 }
             }
             if text.text_epoch() == start_text_epoch {
-                if any_kept && self.committing {
-                    text.touch_kept_layouts();
-                }
+                let _ = any_kept;
                 self.stats.layout_nodes = nodes.len();
                 if self.committing {
                     self.stats.layout_total_nodes = nodes.len();

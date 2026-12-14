@@ -255,9 +255,6 @@ impl Measurement<'_> {
         if text.text_epoch() != text_epoch {
             return false;
         }
-        if scan.any_kept_text && self.committing {
-            text.touch_kept_layouts();
-        }
         true
     }
 }
@@ -354,7 +351,6 @@ pub(super) struct UntouchedScan {
     text_epoch: u64,
     scale_bits: u32,
     pub(super) has_external_dep: bool,
-    pub(super) any_kept_text: bool,
     pub(super) relayout_text: Vec<usize>,
 }
 
@@ -364,7 +360,6 @@ impl UntouchedScan {
             text_epoch,
             scale_bits,
             has_external_dep: false,
-            any_kept_text: false,
             relayout_text: Vec::new(),
         }
     }
@@ -388,9 +383,7 @@ impl UntouchedScan {
                         && spec.cold.advance_in.is_none()
                         && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)
                 };
-                if can_keep {
-                    self.any_kept_text = true;
-                } else {
+                if !can_keep {
                     self.relayout_text.push(new_idx);
                 }
             }
