@@ -44,11 +44,23 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
     n + rem.iter().filter(|&&b| b == b'\n').count()
 }
 
+/// Steps a forward selection whose active `focus` lands immediately after `'\n'` back by one byte
+/// so the active-line band and gutter highlight stay on the last selected line.
+#[inline]
+fn step_back_trailing_newline(bytes: &[u8], anchor: usize, focus: usize) -> usize {
+    let a = anchor.min(bytes.len());
+    let f = focus.min(bytes.len());
+    if f > a && bytes[f - 1] == b'\n' { f - 1 } else { f }
+}
+
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
 /// active, and computes the caret's byte offset in the resulting display text.
 pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
     if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
-        return (Cow::Borrowed(&edit.text), edit.focus.min(edit.text.len()));
+        return (
+            Cow::Borrowed(&edit.text),
+            step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus),
+        );
     }
     let (owned, pre_range) = edit.display();
     let caret = match pre_range {
@@ -60,7 +72,10 @@ pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
                 .min(pre_end - pre_start);
             (pre_start + rel).min(owned.len())
         }
-        None => edit.display_index(edit.focus).min(owned.len()),
+        None => {
+            let (da, df) = edit.display_selection_range(edit.anchor, edit.focus);
+            step_back_trailing_newline(owned.as_bytes(), da, df)
+        }
     };
     (Cow::Owned(owned), caret)
 }
@@ -122,7 +137,11 @@ impl CodeEditor {
         let mut plan_wrap_width = None;
         let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
-                let focus_clamped = edit.focus.min(edit.text.len());
+                let focus_clamped = if edit.is_composing() {
+                    edit.focus.min(edit.text.len())
+                } else {
+                    step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus)
+                };
                 let active_src = count_newlines(&edit.text.as_bytes()[..focus_clamped]);
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
                     match &fold_byte_map {
