@@ -204,9 +204,21 @@ impl requests::ScrollTables {
         self.wheel_lock.ended_at(now, cancelled);
     }
 
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn restart_wheel_unphased(
+        &mut self,
+        now: f64,
+        mods: crate::Mods,
+        pending: Option<Attempt>,
+    ) {
+        self.wheel_lock.restart_unphased(now, mods, pending);
+    }
+
     #[inline]
     pub(super) fn wheel_lost(&mut self, pending: Option<Attempt>) {
         self.wheel_lock.lost(pending);
+        self.clear_web_wheel_claim();
         for st in self.scrolls.values_mut() {
             st.hand.clear();
         }

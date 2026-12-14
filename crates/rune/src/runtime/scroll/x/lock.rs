@@ -65,16 +65,21 @@ enum DeltaKind {
 }
 
 impl DeltaKind {
-    /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
-    fn step(&mut self, now: f64, whole: bool) -> bool {
-        let notched = match *self {
+    /// Read-only preview of [`Self::step`] without mutating the run's delta kind.
+    fn preview(self, now: f64, whole: bool) -> bool {
+        match self {
             DeltaKind::Notched { at } | DeltaKind::Precise { at } if now - at > RUN_IDLE => whole,
             // A fraction ends a run of whole lines' easing: a touchpad swipe whose first delta was
             // exactly a line is precise from its first fraction on.
             DeltaKind::Notched { .. } => whole,
             DeltaKind::Precise { .. } => false,
             DeltaKind::Idle => whole,
-        };
+        }
+    }
+
+    /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
+    fn step(&mut self, now: f64, whole: bool) -> bool {
+        let notched = self.preview(now, whole);
         *self = if notched {
             DeltaKind::Notched { at: now }
         } else {
@@ -298,6 +303,12 @@ impl WheelLock {
     /// Whether a delta at `now` that is whole lines (`whole`) is a notch: the run it belongs to decides.
     pub(in crate::runtime) fn notched(&mut self, now: f64, whole: bool) -> bool {
         self.kind.step(now, whole)
+    }
+
+    /// Read-only preview of [`Self::notched`] so web wheel claim checks do not mutate `DeltaKind`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn would_be_notched(&self, now: f64, whole: bool) -> bool {
+        self.kind.preview(now, whole)
     }
 
     /// Who has the gesture arriving now: deltas of older gestures don't reach it.
@@ -599,6 +610,15 @@ impl WheelLock {
             from,
             cancelled,
         };
+    }
+
+    /// Restarts an unphased gesture at `now` with `mods` (e.g. a discrete perpendicular notch
+    /// or vertical edge reversal after an unclaimed web wheel gesture).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(super) fn restart_unphased(&mut self, now: f64, mods: crate::Mods, pending: Option<Attempt>) {
+        self.restart(pending);
+        self.mods = Some(mods);
+        self.phase = WheelPhase::Unphased { at: Some(now) };
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.

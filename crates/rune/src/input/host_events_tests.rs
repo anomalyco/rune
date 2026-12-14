@@ -114,7 +114,7 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
 
     let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
-    assert!(redraw && used.is_none());
+    assert!(redraw && used == Some(true));
     rt.frame(0.0);
     assert_eq!(rt.state.wheels.len(), 1);
     assert!((rt.state.wheels[0].dy - (-20.0)).abs() < 1e-4);
