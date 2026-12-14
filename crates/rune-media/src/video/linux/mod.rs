@@ -4,14 +4,17 @@
 //!
 //! No `libgstreamer-dev` headers or link-time GStreamer libraries are required to build Rune on
 //! Linux. `libglib-2.0.so.0`, `libgobject-2.0.so.0`, `libgstreamer-1.0.so.0`, `libgstapp-1.0.so.0`,
-//! and `libgstvideo-1.0.so.0` load lazily on first playback or headless decode; missing runtime
-//! libraries or plugins fail cleanly with [`PlayerState::Failed`](super::PlayerState::Failed) and
-//! an actionable install hint.
+//! `libgstvideo-1.0.so.0`, and optional `libgstallocators-1.0.so.0` load lazily on first playback
+//! or headless decode; missing runtime libraries or plugins fail cleanly with
+//! [`PlayerState::Failed`](super::PlayerState::Failed) and an actionable install hint.
 //!
-//! Video negotiates `NV12` (sampled directly on the GPU) or `BGRA` / `RGBA` into
-//! [`NativeSurface`](crate::NativeSurface). Audio clips (`Player::audio`) use `fakesink` for video
-//! so no video decoder or window is created, and idle players hold zero worker threads or
-//! GStreamer pipelines until drawn, preloaded, or played.
+//! Live video synchronizes GStreamer decoder ranks to prefer hardware decoders on Rune's active
+//! Vulkan render GPU and negotiates zero-copy `memory:DMABuf` (`DMA_DRM` explicit modifiers +
+//! legacy linear) into [`NativeSurface::push_dmabuf`](crate::NativeSurface::push_dmabuf), retaining
+//! each `GstSample` until GPU read completion and falling back seamlessly to system-memory `NV12` /
+//! `BGRA` / `RGBA` whenever dmabuf import is unavailable. Audio clips (`Player::audio`) use
+//! `fakesink` for video so no video decoder or window is created, and idle players hold zero
+//! worker threads or GStreamer pipelines until drawn, preloaded, or played.
 //!
 //! All per-player GStreamer objects (`playbin3`/`playbin`, `appsink`, `GstBus`) transition
 //! synchronously to `GST_STATE_NULL` and release their GObject references (`gst_object_unref` plus
@@ -28,8 +31,11 @@
 #[cfg(target_os = "linux")]
 mod abi;
 mod caps;
+#[cfg(test)]
+mod dmabuf_tests;
 #[cfg(target_os = "linux")]
 mod ffi;
+mod gpu;
 #[cfg(target_os = "linux")]
 mod pipeline;
 mod state;
@@ -44,7 +50,7 @@ use self::pipeline::WorkerHandle;
 use self::still::StillDecoder;
 #[cfg(target_os = "linux")]
 use self::state::{
-    LinuxMediaHost, ResolvedSource, next_due, run_linux_turn, validate_source_syntax,
+    DecodedFrame, LinuxMediaHost, ResolvedSource, next_due, run_linux_turn, validate_source_syntax,
 };
 #[cfg(target_os = "linux")]
 use super::phases::Item;
@@ -53,7 +59,7 @@ use super::{Kind, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture
 #[cfg(target_os = "linux")]
 use crate::lock::lock;
 #[cfg(target_os = "linux")]
-use crate::native_surface::{ByteFrame, NativeSurface, Orient};
+use crate::native_surface::{NativeSurface, Orient};
 #[cfg(target_os = "linux")]
 use rune_core::time::Instant;
 #[cfg(target_os = "linux")]
@@ -72,7 +78,7 @@ struct GstHost<'a> {
     native: &'a mut Native,
     /// Video frame deferred until after `shared.native` and `shared.ctl` locks drop, so any
     /// `NativeSurface` waker callback runs with no player locks held.
-    pending_push: Option<(ByteFrame, u64)>,
+    pending_push: Option<(DecodedFrame, u64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -161,11 +167,11 @@ impl LinuxMediaHost for GstHost<'_> {
         }
     }
 
-    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)> {
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)> {
         self.native.worker.as_ref().and_then(|w| w.take_frame(alloc_id))
     }
 
-    fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
+    fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
         self.pending_push = Some((frame, frame_id));
         Ok(())
     }
@@ -297,14 +303,18 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         );
         (active, host.pending_push)
     };
-    if let Some((frame, frame_id)) = pending_push
-        && let Err(err) = surface.push_bytes(frame, frame_id)
-    {
-        let mut native = lock(&shared.native);
-        let mut ctl = lock(&shared.ctl);
-        ctl.fail(err);
-        native.worker = None;
-        return false;
+    if let Some((frame, frame_id)) = pending_push {
+        let res = match frame {
+            DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
+            DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
+        };
+        if let Err(err) = res {
+            let mut native = lock(&shared.native);
+            let mut ctl = lock(&shared.ctl);
+            ctl.fail(err);
+            native.worker = None;
+            return false;
+        }
     }
     active
 }

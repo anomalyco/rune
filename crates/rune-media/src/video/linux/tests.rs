@@ -5,7 +5,7 @@ use super::caps::{
     parse_colorimetry, parse_framerate, unpack_video_frame,
 };
 use super::state::{
-    FIRST_FRAME_HOLD_MAX, FirstFrameHold, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
+    DecodedFrame, FIRST_FRAME_HOLD_MAX, FirstFrameHold, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
     MISSING_GSTREAMER_HINT, PARK_IDLE, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive,
     WorkerDriveInput, check_first_frame_hold, decide_worker_drive, format_gst_error,
     format_missing_element_error, format_missing_library_error, gst_ns_to_secs, is_start_seek,
@@ -138,11 +138,11 @@ impl LinuxMediaHost for MockGstHost {
         self.pulled_notes += 1;
     }
 
-    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)> {
-        self.next_frame.take().map(|(frame, pts)| (frame, pts, alloc_id()))
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)> {
+        self.next_frame.take().map(|(frame, pts)| (DecodedFrame::Bytes(frame), pts, alloc_id()))
     }
 
-    fn push_frame(&mut self, _frame: ByteFrame, frame_id: u64) -> Result<(), String> {
+    fn push_frame(&mut self, _frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
         if let Some(err) = self.push_error.clone() {
             return Err(err);
         }

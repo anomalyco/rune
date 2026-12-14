@@ -6,20 +6,22 @@
 
 #![allow(unsafe_code)]
 
+mod dmabuf;
 mod element;
 
+pub(super) use dmabuf::sync_decoder_ranks;
 pub(super) use element::GstElementRef;
 
 use super::abi::{
     GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
     GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi, GstBuffer, GstMapInfo, GstMessage,
-    GstVideoMeta, take_gerror,
+    take_gerror,
 };
 use super::caps::{
-    GstPixelFormat, NegotiatedCaps, PlaneLayout, default_plane_layouts, parse_colorimetry,
-    parse_framerate, unpack_video_frame,
+    DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout, default_plane_layouts,
+    parse_colorimetry, parse_drm_format_caps, parse_framerate, unpack_video_frame,
 };
-use super::state::{format_gst_error, gst_ns_to_secs};
+use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -183,6 +185,11 @@ pub(super) struct GstSampleRef {
     ptr: *mut c_void,
 }
 
+// SAFETY: `GstSample` is a `GstMiniObject` with atomic reference counting; unreffing it from
+// another thread (such as Rune's dmabuf read-completion callback) safely returns its `GstBuffer`
+// to the upstream `GstBufferPool`.
+unsafe impl Send for GstSampleRef {}
+
 impl Drop for GstSampleRef {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -194,9 +201,46 @@ impl Drop for GstSampleRef {
 }
 
 impl GstSampleRef {
-    /// Extracts the decoded video frame, negotiated caps, and optional presentation timestamp
-    /// (in seconds) from this `GstSample`.
+    /// Extracts the decoded video frame as a zero-copy `Dmabuf` when the sample carries valid
+    /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` until
+    /// Vulkan finishes reading so the decoder's `GstBufferPool` cannot overwrite the surface.
+    ///
+    /// Falls back seamlessly to `gst_buffer_map` CPU `ByteFrame` unpacking whenever dmabuf
+    /// extraction is unavailable or rejects the buffer.
+    pub(super) fn unpack_frame(
+        self,
+        allowed_formats: &[(u32, u64)],
+    ) -> Result<(DecodedFrame, NegotiatedCaps, Option<f64>), String> {
+        let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
+        let (caps, drm) = parse_caps(self.api, caps_ptr)?;
+        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
+        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+
+        if let Some(drm) = drm
+            && !allowed_formats.is_empty()
+            && let Some(dmabuf) =
+                dmabuf::try_extract_dmabuf(self.api, buf_ptr, &caps, drm, allowed_formats)
+        {
+            let dmabuf = dmabuf.on_read(move |_| drop(self));
+            return Ok((DecodedFrame::Dmabuf(dmabuf), caps, pts));
+        }
+
+        let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
+        Ok((DecodedFrame::Bytes(frame), caps, pts))
+    }
+
+    /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
+    /// `StillDecoder`.
     pub(super) fn unpack(&self) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
+        let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
+        let (caps, _drm) = parse_caps(self.api, caps_ptr)?;
+        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
+        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
+        Ok((frame, caps, pts))
+    }
+
+    fn caps_and_buffer(&self) -> Result<(*const c_void, *mut c_void), String> {
         // SAFETY: `self.ptr` is a live `GstSample*`; caps and buffer are borrowed (transfer-none).
         let (caps_ptr, buf_ptr) = unsafe {
             (
@@ -210,43 +254,63 @@ impl GstSampleRef {
         if buf_ptr.is_null() {
             return Err("GStreamer video sample has no buffer".into());
         }
-
-        let caps = parse_caps(self.api, caps_ptr.cast_const())?;
-        // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
-
-        let mut map_info = GstMapInfo::zeroed();
-        // SAFETY: `buf_ptr` is a live `GstBuffer*` and `map_info` is zero-initialized.
-        if unsafe { (self.api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
-            return Err("failed to map GStreamer video buffer for reading".into());
-        }
-
-        struct UnmapGuard {
-            api: GstApi,
-            buf: *mut c_void,
-            info: GstMapInfo,
-        }
-        impl Drop for UnmapGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.buf` was successfully mapped into `self.info` above.
-                unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
-            }
-        }
-        let guard = UnmapGuard { api: self.api, buf: buf_ptr, info: map_info };
-
-        if guard.info.data.is_null() || guard.info.size == 0 {
-            return Err("mapped GStreamer video buffer is empty".into());
-        }
-        // SAFETY: `gst_buffer_map` guarantees `data` is valid for `size` readable bytes until
-        // `guard` drops.
-        let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
-        let (planes, n_planes) = read_plane_layouts(self.api, buf_ptr, &caps, data.len())?;
-        let frame = unpack_video_frame(&caps, data, &planes[..n_planes])?;
-        Ok((frame, caps, pts))
+        Ok((caps_ptr.cast_const(), buf_ptr))
     }
 }
 
-fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, String> {
+fn unpack_mapped_bytes(
+    api: GstApi,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+) -> Result<ByteFrame, String> {
+    let mut map_info = GstMapInfo::zeroed();
+    // SAFETY: `buf_ptr` is a live `GstBuffer*` and `map_info` is zero-initialized.
+    if unsafe { (api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
+        return Err("failed to map GStreamer video buffer for reading".into());
+    }
+
+    struct UnmapGuard {
+        api: GstApi,
+        buf: *mut c_void,
+        info: GstMapInfo,
+    }
+    impl Drop for UnmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.buf` was successfully mapped into `self.info` above.
+            unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
+        }
+    }
+    let guard = UnmapGuard { api, buf: buf_ptr, info: map_info };
+
+    if guard.info.data.is_null() || guard.info.size == 0 {
+        return Err("mapped GStreamer video buffer is empty".into());
+    }
+    // SAFETY: `gst_buffer_map` guarantees `data` is valid for `size` readable bytes until
+    // `guard` drops.
+    let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
+    let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, data.len())?;
+    unpack_video_frame(caps, data, &planes[..n_planes])
+}
+
+fn caps_has_dmabuf_feature(api: GstApi, caps_ptr: *const c_void) -> bool {
+    let (Some(get_features), Some(contains)) =
+        (api.gst_caps_get_features, api.gst_caps_features_contains)
+    else {
+        return false;
+    };
+    // SAFETY: `caps_ptr` is a live `GstCaps*` with size > 0; returned pointer is borrowed.
+    let features = unsafe { get_features(caps_ptr, 0) };
+    if features.is_null() {
+        return false;
+    }
+    // SAFETY: `features` is non-null and feature name is NUL-terminated.
+    unsafe { contains(features, c"memory:DMABuf".as_ptr()) != 0 }
+}
+
+fn parse_caps(
+    api: GstApi,
+    caps_ptr: *const c_void,
+) -> Result<(NegotiatedCaps, Option<DrmFormatCaps>), String> {
     // SAFETY: `caps_ptr` is a live `GstCaps*`.
     if unsafe { (api.gst_caps_get_size)(caps_ptr) } == 0 {
         return Err("GStreamer video caps are empty".into());
@@ -274,8 +338,23 @@ fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, St
     }
     // SAFETY: `fmt_ptr` is non-null and NUL-terminated.
     let fmt_name = unsafe { CStr::from_ptr(fmt_ptr) }.to_string_lossy();
-    let format = GstPixelFormat::parse(&fmt_name)
-        .ok_or_else(|| format!("unsupported GStreamer video format '{fmt_name}'"))?;
+
+    let has_dmabuf = caps_has_dmabuf_feature(api, caps_ptr);
+    // SAFETY: `st` is a live `GstStructure*`; returned `drm-format` string is borrowed if non-null.
+    let drm_ptr = unsafe { (api.gst_structure_get_string)(st, c"drm-format".as_ptr()) };
+    let drm_name = if drm_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `drm_ptr` is non-null and NUL-terminated.
+        Some(unsafe { CStr::from_ptr(drm_ptr) }.to_string_lossy())
+    };
+    let drm = if has_dmabuf { parse_drm_format_caps(&fmt_name, drm_name.as_deref()) } else { None };
+    let format = match drm {
+        Some(d) => GstPixelFormat::from_drm_fourcc(d.fourcc)
+            .ok_or_else(|| format!("unsupported DRM video format '{fmt_name}'"))?,
+        None => GstPixelFormat::parse(&fmt_name)
+            .ok_or_else(|| format!("unsupported GStreamer video format '{fmt_name}'"))?,
+    };
 
     let (mut fps_num, mut fps_den): (c_int, c_int) = (0, 1);
     // SAFETY: `st` is a live `GstStructure*`.
@@ -294,14 +373,17 @@ fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, St
     };
     let (full_range, color) = parse_colorimetry(colorimetry.as_deref(), format);
 
-    Ok(NegotiatedCaps {
-        width: w as u32,
-        height: h as u32,
-        format,
-        full_range,
-        color,
-        frame_duration,
-    })
+    Ok((
+        NegotiatedCaps {
+            width: w as u32,
+            height: h as u32,
+            format,
+            full_range,
+            color,
+            frame_duration,
+        },
+        drm,
+    ))
 }
 
 fn read_plane_layouts(
@@ -310,20 +392,7 @@ fn read_plane_layouts(
     caps: &NegotiatedCaps,
     buf_len: usize,
 ) -> Result<([PlaneLayout; 2], usize), String> {
-    let Some(video_meta_api_get_type) = api.gst_video_meta_api_get_type else {
-        return default_plane_layouts(caps, buf_len);
-    };
-    // SAFETY: `gst_video_meta_api_get_type` returns `GST_VIDEO_META_API_TYPE`, and `buf_ptr` is
-    // a live `GstBuffer*`; `gst_buffer_get_meta` returns NULL or a borrowed `GstVideoMeta*`
-    // whose first field is `GstMeta`.
-    let meta = unsafe {
-        let api_type = video_meta_api_get_type();
-        if api_type == 0 {
-            ptr::null_mut()
-        } else {
-            (api.gst_buffer_get_meta)(buf_ptr, api_type).cast::<GstVideoMeta>()
-        }
-    };
+    let meta = dmabuf::buffer_get_video_meta(api, buf_ptr);
     if meta.is_null() {
         return default_plane_layouts(caps, buf_len);
     }
@@ -331,8 +400,11 @@ fn read_plane_layouts(
     let (n_planes, offsets, strides) =
         unsafe { ((*meta).n_planes as usize, (*meta).offset, (*meta).stride) };
     let expected = match caps.format {
-        GstPixelFormat::Nv12 => 2,
-        GstPixelFormat::Bgra | GstPixelFormat::Rgba => 1,
+        GstPixelFormat::Nv12 | GstPixelFormat::P010 => 2,
+        GstPixelFormat::Bgra
+        | GstPixelFormat::Bgrx
+        | GstPixelFormat::Rgba
+        | GstPixelFormat::Rgbx => 1,
     };
     if n_planes < expected {
         return default_plane_layouts(caps, buf_len);

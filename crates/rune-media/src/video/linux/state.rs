@@ -292,6 +292,27 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
     }
 }
 
+/// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
+/// exercise both delivery variants on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub(super) struct StubDmabuf {
+    pub(super) size: [u32; 2],
+    pub(super) fourcc: u32,
+    pub(super) modifier: u64,
+}
+
+/// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
+pub(super) enum DecodedFrame {
+    /// System-memory frame unpacked on CPU (`push_bytes`).
+    Bytes(ByteFrame),
+    /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
+    #[cfg(target_os = "linux")]
+    Dmabuf(crate::native_surface::linux::Dmabuf),
+    /// Cross-platform stand-in for a dmabuf frame on non-Linux test hosts.
+    #[cfg(not(target_os = "linux"))]
+    Dmabuf(StubDmabuf),
+}
+
 /// Abstract host for one Linux GStreamer playback session, implemented by the live GStreamer
 /// worker wrapper on Linux and by a mock host in cross-platform unit tests.
 pub(super) trait LinuxMediaHost {
@@ -316,8 +337,8 @@ pub(super) trait LinuxMediaHost {
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
     fn note_pulled(&mut self, now: Instant);
-    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)>;
-    fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String>;
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)>;
+    fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String>;
 }
 
 /// Whether a seek targets the start of the clip (`pts ~ 0`) whose first frame must be held in

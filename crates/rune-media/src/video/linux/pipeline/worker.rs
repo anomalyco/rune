@@ -210,7 +210,7 @@ impl WorkerRun {
                     && let Some(sink) = &pipe.appsink
                     && let Some(sample) = sink.appsink_try_pull_preroll(0)
                 {
-                    match sample.unpack() {
+                    match sample.unpack_frame(&pipe.import_formats) {
                         Ok((frame, caps, pts)) => {
                             self.video_caps = Some(caps);
                             let p = pts.unwrap_or_else(|| {
@@ -621,7 +621,7 @@ pub(super) fn run_worker(
                 sink.appsink_try_pull_preroll(POLL_NS)
             };
             if let Some(sample) = sample {
-                match sample.unpack() {
+                match sample.unpack_frame(&p.import_formats) {
                     Ok((frame, caps, pts)) => {
                         let caps_changed = run.video_caps != Some(caps);
                         run.video_caps = Some(caps);

@@ -84,6 +84,14 @@ pub(super) struct GError {
 
 #[repr(C)]
 #[allow(dead_code)]
+pub(super) struct GList {
+    pub(super) data: *mut c_void,
+    pub(super) next: *mut GList,
+    pub(super) prev: *mut GList,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
 pub(super) struct GValue {
     pub(super) g_type: usize,
     pub(super) data: [u64; 2],
@@ -247,6 +255,10 @@ pub(super) struct GstApi {
     pub(super) gst_caps_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub(super) gst_caps_get_size: unsafe extern "C" fn(*const c_void) -> c_uint,
     pub(super) gst_caps_get_structure: unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void,
+    pub(super) gst_caps_get_features:
+        Option<unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void>,
+    pub(super) gst_caps_features_contains:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char) -> c_int>,
     pub(super) gst_structure_new_empty: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub(super) gst_structure_set_value:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue),
@@ -266,6 +278,29 @@ pub(super) struct GstApi {
     pub(super) gst_buffer_map: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo, c_int) -> c_int,
     pub(super) gst_buffer_unmap: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo),
     pub(super) gst_buffer_get_meta: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    pub(super) gst_buffer_n_memory: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_buffer_peek_memory:
+        Option<unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void>,
+    pub(super) gst_buffer_find_memory: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            usize,
+            usize,
+            *mut c_uint,
+            *mut c_uint,
+            *mut usize,
+        ) -> c_int,
+    >,
+    pub(super) gst_memory_get_sizes:
+        Option<unsafe extern "C" fn(*mut c_void, *mut usize, *mut usize) -> usize>,
+    pub(super) gst_registry_get: Option<unsafe extern "C" fn() -> *mut c_void>,
+    pub(super) gst_element_factory_get_type: Option<unsafe extern "C" fn() -> usize>,
+    pub(super) gst_registry_get_feature_list:
+        Option<unsafe extern "C" fn(*mut c_void, usize) -> *mut GList>,
+    pub(super) gst_object_get_name: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_char>,
+    pub(super) gst_plugin_feature_get_rank: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_plugin_feature_set_rank: Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
+    pub(super) gst_plugin_feature_list_free: Option<unsafe extern "C" fn(*mut GList)>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -281,6 +316,26 @@ pub(super) struct GstApi {
 
     // libgstvideo-1.0.so.0 (optional; falls back to default plane layouts when unavailable)
     pub(super) gst_video_meta_api_get_type: Option<unsafe extern "C" fn() -> usize>,
+
+    // libgstallocators-1.0.so.0 (optional; falls back to system memory when unavailable)
+    pub(super) gst_is_dmabuf_memory: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub(super) gst_dmabuf_memory_get_fd: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+}
+
+impl GstApi {
+    /// Whether all optional GStreamer dmabuf inspection symbols (`libgstallocators-1.0.so.0`,
+    /// `libgstvideo-1.0.so.0`, and buffer/caps feature queries) loaded cleanly.
+    pub(super) fn supports_dmabuf(&self) -> bool {
+        self.gst_is_dmabuf_memory.is_some()
+            && self.gst_dmabuf_memory_get_fd.is_some()
+            && self.gst_buffer_n_memory.is_some()
+            && self.gst_buffer_peek_memory.is_some()
+            && self.gst_buffer_find_memory.is_some()
+            && self.gst_memory_get_sizes.is_some()
+            && self.gst_caps_get_features.is_some()
+            && self.gst_caps_features_contains.is_some()
+            && self.gst_video_meta_api_get_type.is_some()
+    }
 }
 
 static GST_API: OnceLock<Result<GstApi, String>> = OnceLock::new();
@@ -353,6 +408,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
     let gst = dlopen_library(c"libgstreamer-1.0.so.0")?;
     let gstapp = dlopen_library(c"libgstapp-1.0.so.0")?;
     let gstvideo = dlopen_library(c"libgstvideo-1.0.so.0").ok();
+    let gstalloc = dlopen_library(c"libgstallocators-1.0.so.0").ok();
 
     // SAFETY: each handle was loaded from its matching soname above and every function pointer
     // signature matches the stable GLib 2.0 / GObject 2.0 / GStreamer 1.0 C ABI headers.
@@ -398,6 +454,8 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_caps_from_string: dlsym_fn(gst, c"gst_caps_from_string")?,
             gst_caps_get_size: dlsym_fn(gst, c"gst_caps_get_size")?,
             gst_caps_get_structure: dlsym_fn(gst, c"gst_caps_get_structure")?,
+            gst_caps_get_features: dlsym_opt(gst, c"gst_caps_get_features"),
+            gst_caps_features_contains: dlsym_opt(gst, c"gst_caps_features_contains"),
             gst_structure_new_empty: dlsym_fn(gst, c"gst_structure_new_empty")?,
             gst_structure_set_value: dlsym_fn(gst, c"gst_structure_set_value")?,
             gst_structure_free: dlsym_fn(gst, c"gst_structure_free")?,
@@ -411,6 +469,17 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_buffer_map: dlsym_fn(gst, c"gst_buffer_map")?,
             gst_buffer_unmap: dlsym_fn(gst, c"gst_buffer_unmap")?,
             gst_buffer_get_meta: dlsym_fn(gst, c"gst_buffer_get_meta")?,
+            gst_buffer_n_memory: dlsym_opt(gst, c"gst_buffer_n_memory"),
+            gst_buffer_peek_memory: dlsym_opt(gst, c"gst_buffer_peek_memory"),
+            gst_buffer_find_memory: dlsym_opt(gst, c"gst_buffer_find_memory"),
+            gst_memory_get_sizes: dlsym_opt(gst, c"gst_memory_get_sizes"),
+            gst_registry_get: dlsym_opt(gst, c"gst_registry_get"),
+            gst_element_factory_get_type: dlsym_opt(gst, c"gst_element_factory_get_type"),
+            gst_registry_get_feature_list: dlsym_opt(gst, c"gst_registry_get_feature_list"),
+            gst_object_get_name: dlsym_opt(gst, c"gst_object_get_name"),
+            gst_plugin_feature_get_rank: dlsym_opt(gst, c"gst_plugin_feature_get_rank"),
+            gst_plugin_feature_set_rank: dlsym_opt(gst, c"gst_plugin_feature_set_rank"),
+            gst_plugin_feature_list_free: dlsym_opt(gst, c"gst_plugin_feature_list_free"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,
@@ -425,6 +494,15 @@ fn load_and_init_api() -> Result<GstApi, String> {
 
             gst_video_meta_api_get_type: match gstvideo {
                 Some(h) => dlsym_opt(h, c"gst_video_meta_api_get_type"),
+                None => None,
+            },
+
+            gst_is_dmabuf_memory: match gstalloc {
+                Some(h) => dlsym_opt(h, c"gst_is_dmabuf_memory"),
+                None => None,
+            },
+            gst_dmabuf_memory_get_fd: match gstalloc {
+                Some(h) => dlsym_opt(h, c"gst_dmabuf_memory_get_fd"),
                 None => None,
             },
         }

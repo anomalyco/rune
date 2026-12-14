@@ -8,11 +8,11 @@ mod worker;
 use super::super::phases::Item;
 use super::super::{Kind, Meta, Shared};
 use super::abi::{GstApi, gst_api};
-use super::caps::VIDEO_APPSINK_CAPS;
-use super::ffi::{GstBusRef, GstCapsRef, GstElementRef};
-use super::state::{ResolvedSource, is_start_seek, sanitize_time};
+use super::caps::build_appsink_caps;
+use super::ffi::{GstBusRef, GstCapsRef, GstElementRef, sync_decoder_ranks};
+use super::state::{DecodedFrame, ResolvedSource, is_start_seek, sanitize_time};
 use crate::lock::lock;
-use crate::native_surface::ByteFrame;
+use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
 use std::ffi::CString;
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,6 +26,9 @@ pub(super) struct GstPipeline {
     pub(super) appsink: Option<GstElementRef>,
     pub(super) bus: GstBusRef,
     pub(super) playbin: GstElementRef,
+    /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
+    /// pipeline (empty for headless, audio-only, software renderer, or missing `libgstallocators`).
+    pub(super) import_formats: Vec<(u32, u64)>,
 }
 
 impl Drop for GstPipeline {
@@ -44,6 +47,11 @@ impl GstPipeline {
         kind: Kind,
         headless: bool,
     ) -> Result<Self, String> {
+        if !headless && kind == Kind::Video {
+            let gpu = ns_linux::render_gpu_info();
+            sync_decoder_ranks(api, gpu.as_ref());
+        }
+
         let playbin = GstElementRef::make(api, c"playbin3")
             .or_else(|_| GstElementRef::make(api, c"playbin"))?;
 
@@ -62,10 +70,17 @@ impl GstPipeline {
             }
         }
 
+        let mut import_formats = Vec::new();
         let appsink = match kind {
             Kind::Video => {
                 let sink = GstElementRef::make(api, c"appsink")?;
-                let c_caps = CString::new(VIDEO_APPSINK_CAPS)
+                let allow_dmabuf =
+                    !headless && api.supports_dmabuf() && ns_linux::import_target().is_some();
+                if allow_dmabuf {
+                    import_formats = ns_linux::import_formats();
+                }
+                let caps_str = build_appsink_caps(&import_formats, allow_dmabuf);
+                let c_caps = CString::new(caps_str)
                     .map_err(|_| "invalid appsink caps literal".to_owned())?;
                 let caps = GstCapsRef::from_str(api, &c_caps)?;
                 let max_buffers = if headless { 1 } else { 2 };
@@ -99,7 +114,7 @@ impl GstPipeline {
             .bus()
             .ok_or_else(|| "GStreamer pipeline did not provide a message bus".to_owned())?;
 
-        Ok(Self { appsink, bus, playbin })
+        Ok(Self { appsink, bus, playbin, import_formats })
     }
 
     pub(super) fn detect_has_audio(&self, kind: Kind, stream_has_audio: Option<bool>) -> bool {
@@ -151,7 +166,7 @@ struct WorkerState {
     held_frame_id: Option<u64>,
     position: f64,
     position_at: Option<Instant>,
-    latest_frame: Option<(ByteFrame, f64)>,
+    latest_frame: Option<(DecodedFrame, f64)>,
 }
 
 struct WorkerChannel {
@@ -381,18 +396,18 @@ impl WorkerHandle {
     pub(super) fn take_frame(
         &self,
         alloc_id: &mut dyn FnMut() -> u64,
-    ) -> Option<(ByteFrame, f64, u64)> {
+    ) -> Option<(DecodedFrame, f64, u64)> {
         let now = rune_core::time::now();
         let (frame, wake) = {
             let mut s = lock(&self.channel.state);
             s.last_pulled_at = now;
-            let frame = s.latest_frame.take().map(|(bytes, pts)| {
+            let frame = s.latest_frame.take().map(|(decoded, pts)| {
                 let id = alloc_id();
                 if s.hold_first_frame && s.first_frame_held_since.is_some() {
                     s.held_frame_id = Some(id);
                     s.first_frame_held_since = Some(now);
                 }
-                (bytes, pts, id)
+                (decoded, pts, id)
             });
             let mut wake = false;
             if s.undrawn_suppressed || s.undrawn_paused {
