@@ -118,17 +118,17 @@ fn is_safe_grapheme_break_between(left: char, right: char) -> bool {
         return true;
     }
 
-    // A fresh non-Indic `Other` or precomposed Hangul syllable (`LV` / `LVT`) never attaches to
-    // preceding `Other`, `Extend`, `SpacingMark`, `LV`, `LVT`, `V`, or `T` (none of which are
-    // `Prepend`, `ZWJ`, `RI`, or Hangul `L`), and carries zero lookbehind state across the cut.
-    let right_fresh = (gcb_right == GraphemeClusterBreak::Other
-        && !is_possible_indic_conjunct(right))
-        || matches!(
-            gcb_right,
-            GraphemeClusterBreak::LV | GraphemeClusterBreak::LVT
-        );
-    right_fresh
-        && matches!(
+    // Check unconditional zero-lookbehind cluster boundaries:
+    // - Hangul `L` / `LV` / `LVT` only join after `L` (GB6) or `Prepend` (GB9b), so
+    //   `(Other | Extend | SpacingMark | LV | LVT | V | T, L | LV | LVT)` always breaks cleanly
+    //   (keeping both precomposed and decomposed Hangul strictly O(1)).
+    // - `Other` never joins after `Other | LV | LVT | V | T` (none of which can be `Prepend`,
+    //   `ZWJ`, `RI`, or `InCB=Extend|Linker`), keeping ordinary CJK, Cyrillic, Greek, emoji, and
+    //   Devanagari/Indic letters strictly O(1) while preserving GB9c conjuncts across viramas.
+    // - Non-Indic `Other` also never joins after `Extend | SpacingMark`, keeping combining-mark
+    //   and skin-tone emoji runs strictly O(1).
+    match gcb_right {
+        GraphemeClusterBreak::L | GraphemeClusterBreak::LV | GraphemeClusterBreak::LVT => matches!(
             gcb_left,
             GraphemeClusterBreak::Other
                 | GraphemeClusterBreak::Extend
@@ -137,7 +137,20 @@ fn is_safe_grapheme_break_between(left: char, right: char) -> bool {
                 | GraphemeClusterBreak::LVT
                 | GraphemeClusterBreak::V
                 | GraphemeClusterBreak::T
-        )
+        ),
+        GraphemeClusterBreak::Other => match gcb_left {
+            GraphemeClusterBreak::Other
+            | GraphemeClusterBreak::LV
+            | GraphemeClusterBreak::LVT
+            | GraphemeClusterBreak::V
+            | GraphemeClusterBreak::T => true,
+            GraphemeClusterBreak::Extend | GraphemeClusterBreak::SpacingMark => {
+                !is_possible_indic_conjunct(right)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Finds a guaranteed zero-lookbehind grapheme boundary strictly before `pos` (or `0` when none

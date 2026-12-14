@@ -286,6 +286,46 @@ fn unicode_safe_anchors_stay_o1_on_cjk_hangul_and_emoji_runs() {
     let e_mid = skin_emoji.floor_char_boundary(skin_emoji.len() / 2);
     assert!(e_mid - local_grapheme_context_start(&skin_emoji, e_mid) <= 12);
     assert!(local_grapheme_context_end(&skin_emoji, e_mid) - e_mid <= 12);
+
+    // Decomposed Hangul (L + V jamo pairs, 6 bytes per syllable): V ÷ L anchors in O(1).
+    let jamo = "가".repeat(1000);
+    let j_mid = jamo.floor_char_boundary(jamo.len() / 2);
+    assert!(
+        j_mid - local_grapheme_context_start(&jamo, j_mid) <= 12,
+        "decomposed Hangul backward anchor scanned {} bytes",
+        j_mid - local_grapheme_context_start(&jamo, j_mid)
+    );
+    assert!(
+        local_grapheme_context_end(&jamo, j_mid) - j_mid <= 12,
+        "decomposed Hangul forward anchor scanned {} bytes",
+        local_grapheme_context_end(&jamo, j_mid) - j_mid
+    );
+
+    // Ordinary Devanagari letters without virama: Other ÷ Other anchors in O(1) while preserving GB9c.
+    let deva = "कखगघ".repeat(500);
+    let d_mid = deva.floor_char_boundary(deva.len() / 2);
+    assert!(
+        d_mid - local_grapheme_context_start(&deva, d_mid) <= 6,
+        "Devanagari backward anchor scanned {} bytes",
+        d_mid - local_grapheme_context_start(&deva, d_mid)
+    );
+    assert!(
+        local_grapheme_context_end(&deva, d_mid) - d_mid <= 6,
+        "Devanagari forward anchor scanned {} bytes",
+        local_grapheme_context_end(&deva, d_mid) - d_mid
+    );
+    // Verify GB9c conjuncts embedded in Devanagari text stay completely intact at every byte.
+    let conjunct = "कखनमस्तेगघ";
+    for byte in 0..=conjunct.len() {
+        assert_eq!(
+            ceil_grapheme_boundary(conjunct, byte),
+            ref_ceil(conjunct, byte)
+        );
+        assert_eq!(
+            floor_grapheme_boundary(conjunct, byte),
+            ref_floor(conjunct, byte)
+        );
+    }
 }
 
 #[test]
@@ -310,6 +350,7 @@ fn split_word_bound_indices_matches_uax29_including_cjk() {
         "日本語、カタカナとひらがな！123円",
         "שלום עולם \"בדיקה\" 'א'",
         "a\u{0301}b\u{0301} c\u{200D}d",
+        "\u{200D}ℹa",
         "foo.bar:baz 1.5 1,000",
     ];
     for sample in samples {
