@@ -1,7 +1,7 @@
 use std::env;
 
 fn feature(name: &str) -> bool {
-    env::var_os(name).is_some()
+    env::var(name).as_deref() == Ok("1")
 }
 
 fn emit(alias: &str, enabled: bool) {

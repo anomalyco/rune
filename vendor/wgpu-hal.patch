@@ -50,7 +50,7 @@ index 67f6541..0820d1b 100644
  default-features = false
  
 diff --git a/build.rs b/build.rs
-index 7430ccb..e529490 100644
+index 7430ccb..a0fec59 100644
 --- a/build.rs
 +++ b/build.rs
 @@ -1,36 +1,73 @@
@@ -98,7 +98,7 @@ index 7430ccb..e529490 100644
 +}
 +
 +fn feature(name: &str) -> bool {
-+    env::var_os(name).is_some()
++    env::var(name).as_deref() == Ok("1")
 +}
 +
 +fn emit(alias: &str, enabled: bool) {
