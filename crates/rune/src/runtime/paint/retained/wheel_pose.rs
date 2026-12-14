@@ -654,7 +654,7 @@ impl RuntimeCore {
     /// one trailing non-`view()` `build()` pass.
     #[inline]
     pub(super) fn schedule_rewind_resync_at(&mut self, due: f64) {
-        if self.motion.rewind().is_some_and(|r| !r.is_paused()) && !self.needs_commit() {
+        if self.motion.rewind_recording() && !self.needs_commit() {
             let now = self.now_clock();
             let target = self
                 .earliest_retained_scroll_hold_due(now)

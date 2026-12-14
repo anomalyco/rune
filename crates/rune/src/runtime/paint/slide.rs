@@ -130,6 +130,7 @@ impl Slide {
     }
 
     /// Appends node indices in this slide whose `paint.drawn` moved and that carry a `Rewind` tag.
+    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -706,6 +707,7 @@ impl paint_state::PaintState {
         let seen = &self.seen;
         let has_drawn = drawn.len() == nodes.len();
         let has_inh = inh_scratch.len() == nodes.len();
+        let mut drawn_changed = false;
         let c = &mut keep.cycles;
         for (sl, &pose) in c.slides.iter_mut().zip(&c.slide_poses) {
             match (pose, &mut sl.kind) {
@@ -744,12 +746,17 @@ impl paint_state::PaintState {
                             nodes[sl.window].local.w,
                             sl.s,
                         );
-                        drawn[sl.window][0] = dx0;
-                        drawn[sl.window][2] = dw;
+                        if drawn[sl.window][0].to_bits() != dx0.to_bits()
+                            || drawn[sl.window][2].to_bits() != dw.to_bits()
+                        {
+                            drawn[sl.window][0] = dx0;
+                            drawn[sl.window][2] = dw;
+                            drawn_changed = true;
+                        }
                     }
                 }
                 (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, scene_x, .. }) => {
-                    marquee::apply(
+                    drawn_changed |= marquee::apply(
                         sl.window..sl.end,
                         sl.instances.clone(),
                         sl.s,
@@ -770,6 +777,9 @@ impl paint_state::PaintState {
                 }
                 _ => {}
             }
+        }
+        if drawn_changed {
+            self.bump_drawn_gen();
         }
     }
 }

@@ -666,6 +666,7 @@ impl RuntimeCore {
     /// Delivers `false` to any already-notified `El::on_pressing_change` observer while the leaving
     /// playground stage's state is still alive, and discards any un-notified observer so queued
     /// `PressingChange` actions from the leaving stage cannot fire on the next stage.
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(in crate::runtime) fn finish_pressing_for_stage(&mut self, app: &mut dyn AppDriver) {
         let mut calls: Vec<(crate::el::WindowFocusFn, bool)> = Vec::new();
         let gone_list = self.pointer.take_all_pressing_gone();

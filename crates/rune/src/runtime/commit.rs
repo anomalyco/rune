@@ -169,6 +169,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -224,6 +225,7 @@ impl CommitState {
             layout: LayoutEngine::new(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
@@ -361,6 +363,7 @@ impl CommitState {
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -378,6 +381,7 @@ impl CommitState {
             .total_retained_bytes
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
+            .saturating_add(self.a11y_reused.heap_bytes())
     }
 
     /// Estimated retained CPU heap bytes across layout arenas and mounted/parked virtual lists.
@@ -715,6 +719,15 @@ impl RuntimeCore {
 
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
+    /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
+    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    #[inline]
+    pub(super) fn advance_measure_nodes_gen(&mut self) {
+        let before_gen = self.tree.nodes_gen();
+        self.tree.nodes_changed();
+        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+    }
+
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
         self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
@@ -723,7 +736,7 @@ impl RuntimeCore {
     #[inline]
     pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         self.commit.discard_measured(
             &mut self.tree.nodes,
             &mut self.tree.spare_nodes,

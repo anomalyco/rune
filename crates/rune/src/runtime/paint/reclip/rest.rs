@@ -310,7 +310,12 @@ impl PaintState {
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
             + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
-            + vb(&self.icon_aprons) + vb(&self.pixel_probes)
+            + vb(&self.icon_aprons) + {
+                #[cfg(any(feature = "devtools", debug_assertions, test))]
+                { vb(&self.pixel_probes) }
+                #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+                { 0 }
+            }
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
             + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
             + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
@@ -331,6 +336,7 @@ impl PaintState {
         self.inh_clips = Vec::new();
         self.inh_cold = Vec::new();
         self.drawn = Vec::new();
+        self.bump_drawn_gen();
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();
@@ -396,7 +402,8 @@ impl PaintState {
         self.material_fallbacks = Vec::new();
         self.paint_rank = None;
         self.icon_aprons = Vec::new();
-        self.pixel_probes = Vec::new();
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        { self.pixel_probes = Vec::new(); }
         self.sync_paint_gauge(0, 0);
     }
 }
@@ -476,6 +483,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.wayland_material_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.material_fallbacks, 16, idle_rest);
     shrink_live_vec(&mut ps.icon_aprons, 16, idle_rest);
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     shrink_live_vec(&mut ps.pixel_probes, 16, idle_rest);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_live_vec(&mut ps.windows_material_draws, 16, idle_rest);

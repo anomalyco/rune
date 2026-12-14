@@ -1,7 +1,7 @@
 //! Paired benchmark and differential harness for `rune-taffy` (`LayoutStore` vs `taffy::TaffyTree`).
 //!
 //! Run isolated A/B + runtime benchmark:
-//!   cargo build --profile perf -p rune --example taffy_adapter_bench --features frame-profile
+//!   cargo build --profile perf -p rune --example taffy_adapter_bench --features frame-profile,baseline-taffy
 //!   target/perf/examples/taffy_adapter_bench [--samples 25]
 
 use std::borrow::Cow;

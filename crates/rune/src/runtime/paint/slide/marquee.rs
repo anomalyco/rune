@@ -177,7 +177,8 @@ pub(super) fn apply(
     recs: &mut [PaintRec],
     drawn_ctx: Option<MarqueeDrawn<'_>>,
     patched: &mut Vec<u32>,
-) {
+) -> bool {
+    let mut drawn_changed = false;
     if scene_offset_current {
         *scene_x = ow_x;
     }
@@ -221,10 +222,14 @@ pub(super) fn apply(
                 nodes[j].local.w,
                 s,
             );
-            drawn[j][0] = dx0;
-            drawn[j][2] = dw;
+            if drawn[j][0].to_bits() != dx0.to_bits() || drawn[j][2].to_bits() != dw.to_bits() {
+                drawn[j][0] = dx0;
+                drawn[j][2] = dw;
+                drawn_changed = true;
+            }
         }
     }
+    drawn_changed
 }
 
 /// Verifies once per paint that every emitted instance of marquee `sl` shares the stationary

@@ -380,7 +380,7 @@ test('watchGpu returns a per-watch disposer that detaches only that watch withou
     disposeB();
 });
 
-function makeProbeHarness({ preferred = 'bgra8unorm', fail = () => null } = {}) {
+function makeProbeHarness({ preferred = 'bgra8unorm', fail = () => null, maxTextureDimension2D } = {}) {
     const canvases = [];
     const configures = [];
     const viewCalls = [];
@@ -390,6 +390,7 @@ function makeProbeHarness({ preferred = 'bgra8unorm', fail = () => null } = {}) 
     let poppedScopes = 0;
     let currentScopeError = null;
     const device = {
+        limits: maxTextureDimension2D !== undefined ? { maxTextureDimension2D } : undefined,
         pushErrorScope() { pushedScopes += 1; },
         popErrorScope() {
             poppedScopes += 1;
@@ -420,7 +421,7 @@ function makeProbeHarness({ preferred = 'bgra8unorm', fail = () => null } = {}) 
                     return {
                         configure(cfg) {
                             configures.push({ width: canvas.width, height: canvas.height, cfg });
-                            const res = fail(cfg);
+                            const res = fail(cfg, canvas);
                             if (res instanceof Error) throw res;
                             currentScopeError = res ?? null;
                         },
@@ -469,9 +470,9 @@ function withNavigatorPreferred(preferred, fn) {
     });
 }
 
-test('probeWebGpuCanvas fast-path passes candidate 1 on 96x260 detached canvas without touching host canvas', async () => {
+test('probeWebGpuCanvas fast-path passes candidate 1 at target dimensions, unconfigures, and zeroes probe canvas', async () => {
     const h = makeProbeHarness();
-    const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, true, false));
+    const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, 1600, 1000, true, false));
     assert.deepEqual(res, {
         ok: true,
         format: 'bgra8unorm',
@@ -480,9 +481,11 @@ test('probeWebGpuCanvas fast-path passes candidate 1 on 96x260 detached canvas w
         error: null,
     });
     assert.equal(h.canvases.length, 1);
-    assert.equal(h.canvases[0].width, 96);
-    assert.equal(h.canvases[0].height, 260);
     assert.equal(h.configures.length, 1);
+    assert.equal(h.configures[0].width, 1600);
+    assert.equal(h.configures[0].height, 1000);
+    assert.equal(h.canvases[0].width, 0);
+    assert.equal(h.canvases[0].height, 0);
     assert.equal(h.configures[0].cfg.format, 'bgra8unorm');
     assert.equal(h.configures[0].cfg.usage, 0x10 | 0x01 | 0x02);
     assert.equal(h.configures[0].cfg.alphaMode, 'opaque');
@@ -499,7 +502,7 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
     const hAlt = makeProbeHarness({
         fail: (cfg) => (cfg.format === 'bgra8unorm' ? new GPUValidationError('GOB mismatch') : null),
     });
-    const resAlt = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hAlt.device, hAlt.sourceCanvas, true, false));
+    const resAlt = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hAlt.device, hAlt.sourceCanvas, 1600, 1000, true, false));
     assert.deepEqual(resAlt, {
         ok: true,
         format: 'rgba8unorm',
@@ -514,7 +517,7 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
     const hNoCopy = makeProbeHarness({
         fail: (cfg) => ((cfg.usage & (0x01 | 0x02)) !== 0 ? new GPUValidationError('copy usage rejected') : null),
     });
-    const resNoCopy = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hNoCopy.device, hNoCopy.sourceCanvas, true, false));
+    const resNoCopy = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hNoCopy.device, hNoCopy.sourceCanvas, 1600, 1000, true, false));
     assert.deepEqual(resNoCopy, {
         ok: true,
         format: 'bgra8unorm',
@@ -534,7 +537,7 @@ test('probeWebGpuCanvas negotiates fallback format and RENDER_ATTACHMENT-only us
                 : null
         ),
     });
-    const resBoth = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hBoth.device, hBoth.sourceCanvas, true, false));
+    const resBoth = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hBoth.device, hBoth.sourceCanvas, 1600, 1000, true, false));
     assert.deepEqual(resBoth, {
         ok: true,
         format: 'rgba8unorm',
@@ -551,7 +554,7 @@ test('probeWebGpuCanvas rejects when all 4 candidates fail while keeping scopes 
     const h = makeProbeHarness({
         fail: () => new GPUValidationError('ImportMemory failed'),
     });
-    const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, true, false));
+    const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, 1200, 900, true, false));
     assert.deepEqual(res, {
         ok: false,
         format: null,
@@ -560,16 +563,77 @@ test('probeWebGpuCanvas rejects when all 4 candidates fail while keeping scopes 
         error: 'GPUValidationError: ImportMemory failed',
     });
     assert.equal(h.canvases.length, 4);
-    for (const c of h.canvases) {
-        assert.equal(c.width, 96);
-        assert.equal(c.height, 260);
+    for (let i = 0; i < 4; i += 1) {
+        assert.equal(h.configures[i].width, 1200);
+        assert.equal(h.configures[i].height, 900);
+        assert.equal(h.canvases[i].width, 0);
+        assert.equal(h.canvases[i].height, 0);
     }
     assert.deepEqual(h.stats(), { unconfigures: 4, pushedScopes: 12, poppedScopes: 12 });
 });
 
+test('probeWebGpuCanvas matches NVIDIA/Vulkan GOB alignment: healthy viewports pass, misaligned viewports fail closed, invalid dims use 128x128 and clamp', async () => {
+    class GPUValidationError { constructor(message) { this.message = message; } }
+    const alignUp = (n, a) => Math.ceil(n / a) * a;
+    const gobFail = (_cfg, canvas) => {
+        const pitch = alignUp(canvas.width * 4, 64);
+        const allocated = pitch * alignUp(canvas.height, 32);
+        const required = pitch * alignUp(canvas.height, 128);
+        return allocated < required
+            ? new GPUValidationError(`ImportMemory failed: allocated ${allocated} < required ${required} for ${canvas.width}x${canvas.height}`)
+            : null;
+    };
+
+    for (const [w, hDim] of [[1600, 1000], [1200, 880], [1200, 896], [1200, 1000], [1024, 768]]) {
+        const h = makeProbeHarness({ fail: gobFail, maxTextureDimension2D: 8192 });
+        const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, w, hDim, true, false));
+        assert.equal(res.ok, true, `expected ${w}x${hDim} to succeed under GOB mock`);
+        assert.equal(h.configures.length, 1);
+        assert.equal(h.configures[0].width, w);
+        assert.equal(h.configures[0].height, hDim);
+        assert.equal(h.canvases[0].width, 0);
+        assert.equal(h.canvases[0].height, 0);
+        assert.deepEqual(h.stats(), { unconfigures: 1, pushedScopes: 3, poppedScopes: 3 });
+    }
+
+    for (const [w, hDim] of [[96, 260], [1200, 900], [1200, 968], [1280, 960], [1000, 800]]) {
+        const h = makeProbeHarness({ fail: gobFail, maxTextureDimension2D: 8192 });
+        const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, w, hDim, true, false));
+        assert.equal(res.ok, false, `expected ${w}x${hDim} to fail closed under GOB mock`);
+        assert.equal(h.configures.length, 4);
+        for (let i = 0; i < 4; i += 1) {
+            assert.equal(h.configures[i].width, w);
+            assert.equal(h.configures[i].height, hDim);
+            assert.equal(h.canvases[i].width, 0);
+            assert.equal(h.canvases[i].height, 0);
+        }
+        assert.deepEqual(h.stats(), { unconfigures: 4, pushedScopes: 12, poppedScopes: 12 });
+    }
+
+    // Invalid / non-positive / NaN / omitted dimensions fall back to 128x128 (GOB-aligned).
+    for (const [w, hDim] of [[0, 0], [-10, Number.NaN], [Number.POSITIVE_INFINITY, undefined], [undefined, undefined]]) {
+        const h = makeProbeHarness({ fail: gobFail, maxTextureDimension2D: 8192 });
+        const res = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, w, hDim, true, false));
+        assert.equal(res.ok, true, `expected invalid (${w}, ${hDim}) to fall back to 128x128 and pass`);
+        assert.equal(h.configures[0].width, 128);
+        assert.equal(h.configures[0].height, 128);
+        assert.equal(h.canvases[0].width, 0);
+        assert.equal(h.canvases[0].height, 0);
+    }
+
+    // Fractional dimensions floor and oversized dimensions clamp to device.limits.maxTextureDimension2D.
+    const hClamp = makeProbeHarness({ maxTextureDimension2D: 4096 });
+    const resClamp = await withNavigatorPreferred('bgra8unorm', () => probeWebGpuCanvas(hClamp.device, hClamp.sourceCanvas, 16384.9, 1024.7, true, false));
+    assert.equal(resClamp.ok, true);
+    assert.equal(hClamp.configures[0].width, 4096);
+    assert.equal(hClamp.configures[0].height, 1024);
+    assert.equal(hClamp.canvases[0].width, 0);
+    assert.equal(hClamp.canvases[0].height, 0);
+});
+
 test('probeWebGpuCanvas configures srgb viewFormats when srgbBlend is false and premultiplied alpha when transparent', async () => {
     const h = makeProbeHarness();
-    const res = await withNavigatorPreferred('rgba8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, false, true));
+    const res = await withNavigatorPreferred('rgba8unorm', () => probeWebGpuCanvas(h.device, h.sourceCanvas, 1024, 768, false, true));
     assert.deepEqual(res, {
         ok: true,
         format: 'rgba8unorm',
@@ -578,6 +642,8 @@ test('probeWebGpuCanvas configures srgb viewFormats when srgbBlend is false and 
         error: null,
     });
     assert.equal(h.configures.length, 1);
+    assert.equal(h.configures[0].width, 1024);
+    assert.equal(h.configures[0].height, 768);
     assert.deepEqual(h.configures[0].cfg.viewFormats, ['rgba8unorm-srgb']);
     assert.equal(h.configures[0].cfg.alphaMode, 'premultiplied');
     assert.deepEqual(h.viewCalls, [{ format: 'rgba8unorm-srgb' }]);
@@ -589,12 +655,12 @@ test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation,
     };
 
     // 1. Missing device error-scope / submission APIs -> ok: false (fail closed).
-    const noDevice = await probeWebGpuCanvas(null, untouchedHost, true, false);
+    const noDevice = await probeWebGpuCanvas(null, untouchedHost, 1600, 1000, true, false);
     assert.equal(noDevice.ok, false);
     assert.equal(noDevice.allowCopyUsage, false);
     assert.ok(noDevice.error);
 
-    const partialDevice = await probeWebGpuCanvas({ pushErrorScope() {} }, untouchedHost, true, false);
+    const partialDevice = await probeWebGpuCanvas({ pushErrorScope() {} }, untouchedHost, 1600, 1000, true, false);
     assert.equal(partialDevice.ok, false);
     assert.ok(partialDevice.error);
 
@@ -603,7 +669,7 @@ test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation,
     delete globalThis.document;
     try {
         const h = makeProbeHarness();
-        const noDoc = await probeWebGpuCanvas(h.device, untouchedHost, true, false);
+        const noDoc = await probeWebGpuCanvas(h.device, untouchedHost, 1600, 1000, true, false);
         assert.equal(noDoc.ok, false);
         assert.equal(noDoc.allowCopyUsage, false);
         assert.ok(noDoc.error);
@@ -613,16 +679,23 @@ test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation,
 
     // 3. Detached canvas returns null from getContext('webgpu') -> ok: false.
     const hNullCtx = makeProbeHarness();
+    const createdNull = [];
     const nullCtxHost = {
         ownerDocument: {
             createElement() {
-                return { width: 0, height: 0, getContext: () => null };
+                const c = { width: 0, height: 0, getContext: () => null };
+                createdNull.push(c);
+                return c;
             },
         },
         getContext() { throw new Error('sourceCanvas.getContext must not be called'); },
     };
-    const noCtx = await probeWebGpuCanvas(hNullCtx.device, nullCtxHost, true, false);
+    const noCtx = await probeWebGpuCanvas(hNullCtx.device, nullCtxHost, 1600, 1000, true, false);
     assert.equal(noCtx.ok, false);
     assert.equal(noCtx.allowCopyUsage, false);
     assert.ok(noCtx.error);
+    for (const c of createdNull) {
+        assert.equal(c.width, 0);
+        assert.equal(c.height, 0);
+    }
 });

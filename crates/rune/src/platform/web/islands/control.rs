@@ -11,8 +11,16 @@ impl IslandManager {
     /// Only clears `shared_webgpu` when the lost device matches the shared WebGPU device, leaving it
     /// intact when an independent island loses its own dedicated device.
     pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<super::super::SharedWebGpu>) {
-        for slot in &self.slots {
+        let mut failed_ids = Vec::new();
+        for slot in &mut self.slots {
             let Some(loss) = slot.lost.borrow_mut().take() else { continue };
+            if let super::super::gpu::Loss::SwapchainError(why) = loss {
+                let message = format!("The WebGPU canvas swapchain failed ({why}).");
+                let on_gpu_fallback = slot.on_gpu_fallback.take();
+                slot.fail_gpu_init(&message, on_gpu_fallback);
+                failed_ids.push(slot.id);
+                continue;
+            }
             let (key, matches_shared) = {
                 let running = slot.running.borrow();
                 let key = running
@@ -38,6 +46,9 @@ impl IslandManager {
                 r.app.rt_mut().reset_shader_statuses();
             }
             loss.emit_diagnostic(key.as_deref());
+        }
+        for id in failed_ids {
+            self.unmount_island(id);
         }
     }
 

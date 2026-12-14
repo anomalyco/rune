@@ -290,6 +290,7 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
         self.rich_scroll_samples()

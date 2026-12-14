@@ -478,7 +478,7 @@ impl RuntimeCore {
 
     pub(super) fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
-        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.rewind().is_some()
+        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.has_rewind()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
@@ -776,6 +776,9 @@ impl RuntimeCore {
                             ]);
                         }
                     }
+                }
+                if node + 1 < end {
+                    self.paint.bump_drawn_gen();
                 }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {

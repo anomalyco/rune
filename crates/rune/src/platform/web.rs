@@ -575,11 +575,21 @@ impl Browser {
     /// Retires only the primary inline canvas when independent sibling islands are still alive,
     /// or exits the entire loop when no siblings remain.
     fn retire_primary_or_end(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, false);
+    }
+
+    /// Retires only the primary canvas (even when non-embedded) while healthy sibling islands are
+    /// mounted so `shared_webgpu` stays intact, exiting the event loop only if no siblings remain.
+    fn retire_primary_preserving_islands(&mut self, event_loop: &ActiveEventLoop) {
+        self.retire_primary_or_end_inner(event_loop, true);
+    }
+
+    fn retire_primary_or_end_inner(&mut self, event_loop: &ActiveEventLoop, preserve_non_embedded: bool) {
         let primary_group = self.running.borrow().as_ref().and_then(|r| r.app.state_group());
         if let Some(group) = primary_group {
             self.islands.unmount_group(group);
         }
-        if self.islands.is_empty() || !self.embedded {
+        if self.islands.is_empty() || (!preserve_non_embedded && !self.embedded) {
             self.end(event_loop);
             return;
         }

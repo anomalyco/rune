@@ -88,7 +88,7 @@ pub(crate) struct HostedWindow {
     pub(super) last_down: (f32, f32),
     pub(super) drag_target: Option<(f32, f32)>,
     pub(super) quit_hook_ran: bool,
-    #[cfg(not(target_arch = "wasm32"))] pub(super) inspect: super::inspect::WindowInspectState,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))] pub(super) inspect: super::inspect::WindowInspectState,
 }
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
@@ -266,7 +266,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
-            #[cfg(not(target_arch = "wasm32"))] inspect: Default::default(),
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))] inspect: Default::default(),
         })
     }
 
@@ -361,7 +361,7 @@ impl HostedWindow {
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))]
         if self.app.rt_mut().take_urgent_frame() || requests.woken || requests.urgent { self.inspect.woken = true; }
         if let Some(p) = requests.position {
             self.app.rt_mut().set_window_origin(desktop.to_points(p));

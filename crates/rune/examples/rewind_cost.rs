@@ -3,7 +3,7 @@
 //! transcript of keyed rows, each with keyed children, that streams a row in and grows the last
 //! one every frame, scrolls, and opens and closes a fold.
 //!
-//! cargo build --profile perf -p rune --example rewind_cost
+//! cargo build --profile perf -p rune --example rewind_cost --features devtools
 //! target/perf/examples/rewind_cost [--samples 9]
 //!
 //! Each sample runs every scenario with the recorder off and on, alternated. Prints

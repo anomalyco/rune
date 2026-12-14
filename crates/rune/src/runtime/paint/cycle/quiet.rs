@@ -173,6 +173,7 @@ impl RuntimeCore {
         if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
             return false;
         }
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return false;
@@ -205,7 +206,7 @@ impl RuntimeCore {
         let t = self.t;
         let has_icons = !self.paint.keep.cycles.icons.is_empty();
         let has_caret_pulse = self.edit.caret_blink.is_pulsing();
-        let rewind_active = self.motion.rewind().is_some_and(|r| !r.is_paused());
+        let rewind_active = self.motion.rewind_recording();
         // Validate every fallible pose and splice plan before mutating `self.instances` or any
         // runtime state.
         self.paint
@@ -265,6 +266,7 @@ impl RuntimeCore {
         }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if rewind_active {
             let empty_opacity = fast::OpacityPlan {
                 track_updates: Vec::new(),

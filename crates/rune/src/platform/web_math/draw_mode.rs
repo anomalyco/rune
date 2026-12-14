@@ -94,6 +94,9 @@ pub(crate) enum WebDrawEvent {
     /// Async WebGPU shader check failed on a CPU-fallback-eligible page; `has_cpu_canvas` is
     /// whether `CpuCanvas::under` succeeded when transitioning from `Gpu`.
     ShaderFailedFallback { has_cpu_canvas: bool },
+    /// Post-configure WebGPU swapchain acquisition failed on a CPU-fallback-eligible page;
+    /// `has_cpu_canvas` is whether `CpuCanvas::under` succeeded when transitioning from `Gpu`.
+    SwapchainFailedFallback { has_cpu_canvas: bool },
     /// `GpuLossPolicy::Terminal` latched (drops any GPU side and moves to `TerminalFailed`).
     TerminalLatch,
     /// `Browser::gpu_came` failed to build a `GpuSide` (`restoring` is `webgl_restoring`).
@@ -230,6 +233,14 @@ impl WebDrawMode {
                     clear_last_presented: true,
                 })
             }
+            (Self::Gpu, WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true })
+            | (Self::HandingOver, WebDrawEvent::SwapchainFailedFallback { .. }) => {
+                *self = Self::Cpu(CpuReason::InitFailed);
+                Effects::one(WebDrawEffect::EnterCpu {
+                    reason: CpuReason::InitFailed,
+                    clear_last_presented: true,
+                })
+            }
             (Self::Gpu, WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: true }) => {
                 *self = Self::Cpu(CpuReason::WebGpuRecovering);
                 Effects::one(WebDrawEffect::EnterCpu {
@@ -260,6 +271,7 @@ impl WebDrawMode {
                 Self::Gpu,
                 WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false }
                 | WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false }
+                | WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false }
                 | WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false }
                 | WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas: false },
             ) => Effects::one(WebDrawEffect::FatalNoCpuCanvas),

@@ -178,7 +178,8 @@ pub(super) fn step_child_inh(
         ..post
     };
     let p_role = (slots[post.slot].element == Some(p)).then_some(slots[post.slot].role);
-    scroll::enter(view, p, p_role, &mut cw);
+    let anc_exiting = up.flags.has(InhFlags::ANC_EXITING) || (has_exiting && view.is_exiting(pn.id));
+    scroll::enter_with_exiting(view, p, p_role, anc_exiting, &mut cw);
     let anc_a11y_disabled = up.flags.has(InhFlags::ANC_A11Y_DISABLED) || pn.a11y.disabled;
     let anc_secondary_press = view.allowed(p)
         && ((!(pn.input.is_some() && anc_a11y_disabled)
@@ -214,7 +215,7 @@ pub(super) fn step_child_inh(
     if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert() || pn.hidden() || pn.vis.opacity <= 0.0 {
         raw |= InhFlags::ANC_INVISIBLE;
     }
-    if up.flags.has(InhFlags::ANC_EXITING) || (has_exiting && view.is_exiting(pn.id)) {
+    if anc_exiting {
         raw |= InhFlags::ANC_EXITING;
     }
     if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only) {

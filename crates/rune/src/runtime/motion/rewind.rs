@@ -1,12 +1,15 @@
 //! Feeds an attached [`Rewind`](crate::rewind::Rewind) each frame: every keyed or trace-named
 //! element on screen, its drawn rect and opacity (ancestors included).
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 use std::mem::size_of;
 
 use super::*;
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 const UNRESOLVED_SLOT: u32 = u32::MAX;
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 #[derive(Clone, Copy)]
 struct RewindTargetSlot {
     node_idx: u32,
@@ -17,6 +20,7 @@ struct RewindTargetSlot {
     was_seen: bool,
 }
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 #[derive(Default)]
 pub(super) struct RewindTargetCache {
     valid: bool,
@@ -42,6 +46,7 @@ pub(super) struct RewindTargetCache {
     delta_fast_frames: u64,
 }
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 impl RewindTargetCache {
     #[inline]
     pub(super) fn invalidate(&mut self) {
@@ -138,6 +143,7 @@ impl RewindTargetCache {
     }
 }
 
+#[cfg(any(feature = "devtools", debug_assertions, test))]
 impl tracks::MotionState {
     #[cfg(test)]
     pub(in crate::runtime) fn rewind_cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -476,6 +482,74 @@ impl tracks::MotionState {
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> {
         self.rewind.as_ref()
     }
+
+    #[inline]
+    pub(crate) fn has_rewind(&self) -> bool {
+        self.rewind.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn rewind_recording(&self) -> bool {
+        self.rewind.as_ref().is_some_and(|r| !r.is_paused())
+    }
+
+    #[inline]
+    pub(crate) fn mark_rewind_needs_resync(&self) {
+        if let Some(rewind) = &self.rewind {
+            rewind.mark_needs_resync();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn rest_rewind(&self) {
+        if let Some(rewind) = &self.rewind {
+            rewind.rest();
+        }
+    }
+}
+
+#[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+impl tracks::MotionState {
+    #[inline(always)]
+    pub(crate) fn record_rewind(
+        &self,
+        _clock: f64,
+        _viewport: (f32, f32),
+        _nodes: &[Node],
+        _paint: &paint_state::PaintState,
+    ) {}
+
+    #[inline(always)]
+    pub(crate) fn rewind_can_record_unchanged(&self, _viewport: (f32, f32)) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_rewind_unchanged(
+        &self,
+        _clock: f64,
+        _viewport: (f32, f32),
+        _nodes: &[Node],
+        _paint: &paint_state::PaintState,
+    ) {}
+
+    #[inline(always)]
+    pub(crate) fn has_rewind(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn rewind_recording(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_rewind_needs_resync(&self) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn rest_rewind(&self) {}
 }
 
 #[cfg(test)]
