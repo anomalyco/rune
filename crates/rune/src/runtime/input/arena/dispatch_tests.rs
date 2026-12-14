@@ -784,3 +784,137 @@ fn commit_time_sole_survivor_promotion_cancels_legacy_drag_and_scroll() {
     );
     assert!(!rt_scroll.touching());
 }
+
+#[test]
+fn held_window_press_two_hands_off_to_pan_long_press_and_pinch_rotate() {
+    #[derive(Default)]
+    struct S {
+        events: Vec<RecognizerOutput>,
+        legacy_drag: Vec<(Phase, bool)>,
+    }
+
+    // 1. Tap 1 + Press 2 Pan within 350ms Held window commits Tap 1, streams Pan, and cancels legacy drag.
+    fn pan_view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad")
+            .size(200.0, 200.0)
+            .on_drag(|s: &mut S, d: &mut Drag, _| s.legacy_drag.push((d.phase, d.cancelled())))
+            .on_gesture_arena(
+                |arena| {
+                    arena.add(TapRecognizer::exclusive());
+                    arena.add(DoubleTapRecognizer::new());
+                    arena.add(PanRecognizer::new());
+                    arena.add(LongPressRecognizer::new());
+                },
+                |s: &mut S, out, _| s.events.push(out.output),
+            )
+    }
+    let mut rt = Runtime::new(S::default(), pan_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(50.0, 50.0);
+    rt.pointer_up(50.0, 50.0);
+    rt.frame(0.10);
+    assert!(rt.state.events.is_empty());
+
+    rt.pointer_down(52.0, 50.0);
+    rt.pointer_move(90.0, 50.0);
+    rt.pointer_move(120.0, 50.0);
+    rt.pointer_up(120.0, 50.0);
+    rt.frame(0.0);
+    assert!(matches!(rt.state.events.first(), Some(RecognizerOutput::Tap { .. })), "Tap 1 commits: {:?}", rt.state.events);
+    assert!(rt.state.events.iter().any(|o| matches!(o, RecognizerOutput::Pan { phase: GesturePhase::Began, .. })));
+    assert!(rt.state.events.iter().any(|o| matches!(o, RecognizerOutput::Pan { phase: GesturePhase::Moved, .. })));
+    assert!(matches!(rt.state.events.last(), Some(RecognizerOutput::Pan { phase: GesturePhase::Ended, cancelled: false, .. })));
+    assert!(!rt.state.events.iter().any(|o| matches!(o, RecognizerOutput::DoubleTap { .. })));
+    assert_eq!(rt.state.legacy_drag.last(), Some(&(Phase::Up, true)), "standby Pan cancels legacy drag");
+
+    // 2a. Tap 1 + Press 2 Hold (default 0.50s LongPress after 0.35s DoubleTap hold expiry) fires Tap 1 + LongPress.
+    let mut rt_lp = Runtime::new(S::default(), pan_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_lp.frame(0.0);
+    rt_lp.pointer_down(50.0, 50.0);
+    rt_lp.pointer_up(50.0, 50.0);
+    rt_lp.frame(0.10);
+    rt_lp.pointer_down(50.0, 50.0);
+    let wake1 = rt_lp.next_wake().expect("DoubleTap SecondDown deadline");
+    rt_lp.frame(wake1.as_secs_f64() + 1e-6);
+    assert!(matches!(rt_lp.state.events.as_slice(), [RecognizerOutput::Tap { .. }]), "Tap 1 commits on SecondDown expiry");
+    let wake2 = rt_lp.next_wake().expect("promoted standby LongPress deadline");
+    rt_lp.frame(wake2.as_secs_f64() + 1e-6);
+    assert!(
+        matches!(rt_lp.state.events.as_slice(), [RecognizerOutput::Tap { .. }, RecognizerOutput::LongPress { .. }]),
+        "standby LongPress fires after DoubleTap expiry: {:?}",
+        rt_lp.state.events
+    );
+    rt_lp.pointer_up(50.0, 50.0);
+    rt_lp.frame(0.0);
+
+    // 2b. Short standby LongPress (0.20s) winning while DoubleTap is still Pending rejects DoubleTap so Tap 1 + LongPress fire.
+    fn short_lp_view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad").size(200.0, 200.0).on_gesture_arena(
+            |arena| {
+                arena.add(TapRecognizer::exclusive());
+                arena.add(DoubleTapRecognizer::new().with_max_duration(None));
+                arena.add(LongPressRecognizer::new().with_delay(0.20));
+            },
+            |s: &mut S, out, _| s.events.push(out.output),
+        )
+    }
+    let mut rt_short = Runtime::new(S::default(), short_lp_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_short.frame(0.0);
+    rt_short.pointer_down(50.0, 50.0);
+    rt_short.pointer_up(50.0, 50.0);
+    rt_short.frame(0.10);
+    rt_short.pointer_down(50.0, 50.0);
+    let wake_lp = rt_short.next_wake().expect("standby LongPress deadline forwarded");
+    assert!((wake_lp.as_secs_f64() - 0.20).abs() < 1e-6);
+    rt_short.frame(wake_lp.as_secs_f64() + 1e-6);
+    assert!(
+        matches!(rt_short.state.events.as_slice(), [RecognizerOutput::Tap { .. }, RecognizerOutput::LongPress { .. }]),
+        "short standby LongPress must commit Tap 1 and fire LongPress: {:?}",
+        rt_short.state.events
+    );
+    rt_short.pointer_up(50.0, 50.0);
+    rt_short.frame(0.0);
+
+    // 3. Tap 1 + Press 2 two-finger PinchRotate within 350ms Held window commits Tap 1 and streams Pinch.
+    fn pinch_view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad").size(200.0, 200.0).on_gesture_arena(
+            |arena| {
+                arena.add(TapRecognizer::exclusive());
+                arena.add(DoubleTapRecognizer::new());
+                arena.add(PinchRotateRecognizer::pinch_only());
+            },
+            |s: &mut S, out, _| s.events.push(out.output),
+        )
+    }
+    let mut rt_pinch = Runtime::new(S::default(), pinch_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_pinch.frame(0.0);
+    rt_pinch.touch(1, TouchPhase::Started, 60.0, 100.0, 0.0);
+    rt_pinch.touch(1, TouchPhase::Ended, 60.0, 100.0, 0.04);
+    rt_pinch.frame(0.08);
+    rt_pinch.touch(2, TouchPhase::Started, 60.0, 100.0, 0.12);
+    rt_pinch.touch(3, TouchPhase::Started, 120.0, 100.0, 0.14);
+    rt_pinch.touch(3, TouchPhase::Moved, 160.0, 100.0, 0.16);
+    rt_pinch.touch(3, TouchPhase::Ended, 160.0, 100.0, 0.18);
+    rt_pinch.touch(2, TouchPhase::Ended, 60.0, 100.0, 0.19);
+    rt_pinch.frame(0.0);
+    assert!(matches!(rt_pinch.state.events.first(), Some(RecognizerOutput::Tap { .. })));
+    assert!(rt_pinch.state.events.iter().any(|o| matches!(o, RecognizerOutput::Pinch { phase: GesturePhase::Began, .. })));
+    assert!(rt_pinch.state.events.iter().any(|o| matches!(o, RecognizerOutput::Pinch { phase: GesturePhase::Moved, .. })));
+    assert!(matches!(rt_pinch.state.events.last(), Some(RecognizerOutput::Pinch { phase: GesturePhase::Ended, cancelled: false, .. })));
+
+    // 4. Normal double tap still emits ONLY DoubleTap (standby dropped with zero ghost outputs).
+    let mut rt_dbl = Runtime::new(S::default(), pan_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_dbl.frame(0.0);
+    rt_dbl.pointer_down(50.0, 50.0);
+    rt_dbl.pointer_up(50.0, 50.0);
+    rt_dbl.frame(0.10);
+    rt_dbl.pointer_down(52.0, 50.0);
+    rt_dbl.pointer_up(52.0, 50.0);
+    rt_dbl.frame(0.0);
+    assert!(
+        matches!(rt_dbl.state.events.as_slice(), [RecognizerOutput::DoubleTap { .. }]),
+        "normal double tap must emit only DoubleTap: {:?}",
+        rt_dbl.state.events
+    );
+    assert_eq!(rt_dbl.next_wake(), None);
+}

@@ -415,7 +415,7 @@ impl RuntimeCore {
             .and_then(|id| self.tree.node_index.get(&id).copied());
         let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
-            .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
+            .find(|&i| !self.node_disabled(i) && self.drags_with(i, crate::PointerButton::Secondary))
         else {
             return false;
         };
