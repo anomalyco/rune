@@ -503,12 +503,14 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
         let child = crate::memo("c40", (), || {
             el().key("c40").size(40.0, 20.0).fill(rgb(0.30, 0.60, 0.90))
         });
-        row()
-            .key("p101")
-            .size(101.0, 60.0)
-            .fill(rgb(0.16, 0.18, 0.22))
-            .child(el().key("pad").w(s.shift_x).h(20.0))
-            .child(child)
+        el().w_full().h_full().child(
+            row()
+                .key("p101")
+                .size(101.0, 60.0)
+                .fill(rgb(0.16, 0.18, 0.22))
+                .child(el().key("pad").w(s.shift_x).h(20.0))
+                .child(child),
+        )
     }
     let mut oc_rts = make_triple(
         LongGlideState { shift_x: 30.5 },
@@ -791,6 +793,7 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
             el().key("btn-140")
                 .size(140.0, 32.0)
                 .fill(rgb(0.22, 0.46, 0.86))
+                .motion(Spring::NONE)
                 .on_press(|_: &mut LongGlideState| {})
         });
         row()
@@ -807,7 +810,10 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
         false,
     );
     for r in &mut rts {
-        r.update(|s, _| s.shift_x = 193.0 / 1.5);
+        r.update(|s, tx| {
+            tx.instant();
+            s.shift_x = 193.0 / 1.5;
+        });
     }
     step_triple(&mut rts, 1.0 / 60.0);
     assert_triple_parity(&rts, "suite4-1.5x-140pt-hit-right-edge");
