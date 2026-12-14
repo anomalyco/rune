@@ -36,15 +36,26 @@ impl<S: 'static> Runtime<S> {
     /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
     /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
     /// clipped outside its ancestors' clips and the viewport.
-    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
-        const DT: f64 = 1.0 / 60.0;
+    const SYNTHETIC_ACTION_DT: f64 = 1.0 / 60.0;
+
+    #[inline]
+    fn settle_and_frame(&mut self) {
         self.settle_all();
-        self.frame(DT);
-        let (x, y) = self.core().find_click_point(key)?;
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    #[inline]
+    fn click_point(&mut self, x: f32, y: f32) {
         self.pointer_move(x, y);
         self.pointer_down(x, y);
         self.pointer_up(x, y);
-        self.frame(DT);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
+    }
+
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        self.settle_and_frame();
+        let (x, y) = self.core().find_click_point(key)?;
+        self.click_point(x, y);
         Ok(())
     }
 
@@ -114,14 +125,9 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), ClickError> {
-        const DT: f64 = 1.0 / 60.0;
-        self.settle_all();
-        self.frame(DT);
+        self.settle_and_frame();
         let (x, y) = self.core().find_click_point_by_role(within, role, name)?;
-        self.pointer_move(x, y);
-        self.pointer_down(x, y);
-        self.pointer_up(x, y);
-        self.frame(DT);
+        self.click_point(x, y);
         Ok(())
     }
 
@@ -170,11 +176,9 @@ impl<S: 'static> Runtime<S> {
         role: &str,
         name: &str,
     ) -> Result<(), RoleQueryError> {
-        const DT: f64 = 1.0 / 60.0;
-        self.settle_all();
-        self.frame(DT);
+        self.settle_and_frame();
         self.core_mut().queue_focus_by_role(within, role, name)?;
-        self.frame(DT);
+        self.frame(Self::SYNTHETIC_ACTION_DT);
         Ok(())
     }
 

@@ -1,0 +1,1 @@
+- Outlined non-generic `Runtime`, `App`, `Cx`, `WindowSpec`, and `HeadlessStepper` method bodies into `#[inline(never)]` helpers on `RuntimeCore`, `CxCore`, and non-generic stepper/app helpers, leaving thin `#[inline]` trampolines on generic `impl<S>` blocks to reduce monomorphized MIR and downstream codegen size with zero public API changes.

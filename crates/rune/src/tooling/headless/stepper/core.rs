@@ -1,0 +1,400 @@
+//! Non-generic setup, teardown, resize, and readback helpers for [`HeadlessStepper`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::frame::encoded::FrameReports;
+use crate::frame::stage::{HostObservability, StageRegistration, new_host_observability};
+use crate::render::surface_alpha::AlphaSurface;
+use crate::render::{Gpu, Offscreen, Renderer};
+use crate::runtime::RuntimeCore;
+use crate::tooling::FrameSink;
+use crate::tooling::headless::capture::clamped_dims_px;
+use crate::tooling::headless::gpu_sink::{GpuSinkDriver, make_headless_target_with_binding};
+use crate::tooling::headless::rgba::{
+    HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame, decode_raw_to_linear_f32,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tooling::headless::timings::GpuTimer;
+use crate::tooling::headless::timings::{PassTimings, StageAccumulator};
+use crate::tooling::record::decode_readback_to_srgb_rgba8;
+
+use super::{bad_resize, bad_viewport, resolve_stepper_capture_plan};
+
+pub(super) struct InitStepperCoreArgs<'a> {
+    pub(super) window_key: &'a str,
+    pub(super) chrome: crate::Chrome,
+    pub(super) titlebar: Option<crate::Titlebar>,
+    pub(super) borderless: bool,
+    pub(super) transparent: bool,
+    pub(super) fit_height: bool,
+    pub(super) color_scheme: crate::ColorScheme,
+    pub(super) resize_anchor: crate::ResizeAnchor,
+    pub(super) has_comp: bool,
+    pub(super) wp: u32,
+    pub(super) hp: u32,
+}
+
+pub(super) struct InitStepperGpu {
+    pub(super) renderer: Renderer,
+    pub(super) target: Offscreen,
+    pub(super) alpha: Option<AlphaSurface>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) gpu_timer: Option<GpuTimer>,
+    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) prev_layer_allocations: u64,
+}
+
+#[inline(never)]
+pub(super) fn take_gpu_sink_core(
+    sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+) -> Result<Option<GpuSinkDriver>, String> {
+    sink.map(|s| GpuSinkDriver::try_new(s, 1)).transpose()
+}
+
+#[inline(never)]
+pub(super) fn validate_existing_gpu(config: &HeadlessStepperConfig, gpu: &Gpu) -> Result<(), String> {
+    config.validate()?;
+    if gpu.is_lost() {
+        return Err("the provided GPU device was lost before headless stepping started".into());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn create_headless_gpu_and_renderer(
+    gpu_sink: Option<&GpuSinkDriver>,
+    config: &HeadlessStepperConfig,
+    comp_features: wgpu::Features,
+    has_comp: bool,
+) -> Result<(Arc<Gpu>, Renderer), String> {
+    let plan = resolve_stepper_capture_plan(gpu_sink, config.pixel_format, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let features = if config.gpu_timestamps && has_comp {
+        comp_features
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+    } else {
+        comp_features
+    };
+    #[cfg(target_arch = "wasm32")]
+    let features = {
+        let _ = has_comp;
+        comp_features
+    };
+    let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+        Renderer::try_new_classified(&gpu.device, plan.render_format)
+            .map_err(crate::render::SurfaceSetupError::from_shader)
+    })
+    .map_err(|e| e.message)?;
+    Ok((Arc::new(gpu), renderer))
+}
+
+#[inline(never)]
+pub(super) fn validated_dims_px(
+    size: (f32, f32),
+    scale: f32,
+    gpu: &Gpu,
+) -> Result<(u32, u32), String> {
+    if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
+        return Err(bad_viewport(size));
+    }
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    Ok(clamped_dims_px(size, scale, max_dim))
+}
+
+#[inline(never)]
+pub(super) fn setup_observability_core(
+    mut user_obs: crate::frame::stage::WindowObservability,
+    on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    window_key: &str,
+    fps: f64,
+) -> (Rc<RefCell<StageAccumulator>>, HostObservability, FrameReports) {
+    let stage_acc = Rc::new(RefCell::new(StageAccumulator::default()));
+    let acc_hook = Rc::clone(&stage_acc);
+    let mut prev_stage = user_obs.on_frame_stage.take();
+    user_obs.on_frame_stage = Some(StageRegistration {
+        gate: None,
+        hook: Box::new(move |ev| {
+            acc_hook.borrow_mut().observe(ev);
+            if let Some(prev) = prev_stage.as_mut()
+                && prev.gate.as_ref().is_none_or(crate::FrameGate::enabled)
+            {
+                (prev.hook)(ev);
+            }
+        }),
+    });
+    let observability = new_host_observability(user_obs, Some(window_key));
+    let mut reports = FrameReports::with_observability(
+        on_frame_encoded,
+        observability.wants_stages(),
+        observability.observation_slot(),
+        Some(window_key),
+    );
+    reports.set_refresh(Some(fps));
+    (stage_acc, observability, reports)
+}
+
+#[inline(never)]
+pub(super) fn init_gpu_stepper_core(
+    rt_core: &mut RuntimeCore,
+    gpu: &Gpu,
+    prebuilt_renderer: Option<Renderer>,
+    gpu_sink: Option<&GpuSinkDriver>,
+    has_frame_sink: bool,
+    config: &HeadlessStepperConfig,
+    args: InitStepperCoreArgs<'_>,
+) -> Result<InitStepperGpu, String> {
+    let plan = resolve_stepper_capture_plan(gpu_sink, config.pixel_format, None);
+    let target_format = plan.render_format;
+    let srgb_blend = plan.srgb_blend;
+    let hdr_encode = plan.needs_hdr_pass;
+    rt_core.set_window_key(Some(args.window_key));
+    rt_core.headless_chrome(args.chrome, args.titlebar, args.borderless);
+    rt_core.transparent = args.transparent;
+    rt_core.host.set_fit_height(args.fit_height);
+    rt_core.host.set_color_scheme(args.color_scheme);
+    rt_core.host.set_resize_anchor(args.resize_anchor);
+    rt_core.track_marks = args.has_comp;
+    rt_core.set_srgb_blend(srgb_blend);
+
+    let mut renderer = match prebuilt_renderer {
+        Some(r) => r,
+        None => Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?,
+    };
+    renderer.attach_gpu(gpu);
+    renderer.set_srgb_blend(srgb_blend);
+    renderer.attach_text(&mut rt_core.text.atlas);
+
+    let has_gpu_sink = gpu_sink.is_some();
+    let shutter_active = config
+        .shutter
+        .is_some_and(crate::tooling::headless::shutter::Shutter::is_active);
+    let target = make_headless_target_with_binding(
+        &gpu.device,
+        args.wp,
+        args.hp,
+        target_format,
+        has_gpu_sink,
+        !has_gpu_sink || has_frame_sink || hdr_encode || shutter_active,
+        hdr_encode,
+    );
+    let alpha = args
+        .transparent
+        .then(|| AlphaSurface::new(&gpu.device, target_format, (args.wp, args.hp)));
+    #[cfg(not(target_arch = "wasm32"))]
+    let gpu_timer = config.gpu_timestamps.then(|| GpuTimer::new(gpu)).flatten();
+    let prev_layer_allocations = renderer.layer_stats().allocations;
+
+    Ok(InitStepperGpu {
+        renderer,
+        target,
+        alpha,
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu_timer,
+        target_format,
+        prev_layer_allocations,
+    })
+}
+
+#[inline(never)]
+pub(super) fn drop_sinks_core(
+    sink_failed: bool,
+    gpu_sink: &mut Option<GpuSinkDriver>,
+    frame_sink: &mut Option<Box<dyn FrameSink>>,
+    frame_sink_used: bool,
+    device: &wgpu::Device,
+) {
+    if !sink_failed {
+        if let Some(driver) = gpu_sink.take() {
+            drop(driver.finish_all(device));
+        }
+        if let Some(mut sink) = frame_sink.take()
+            && frame_sink_used
+        {
+            drop(sink.finish());
+        }
+    }
+}
+
+#[inline(never)]
+pub(super) fn finish_sinks_core(
+    failed: bool,
+    gpu_sink: Option<GpuSinkDriver>,
+    frame_sink: Option<Box<dyn FrameSink>>,
+    frame_sink_used: bool,
+    device: &wgpu::Device,
+) -> Result<(), String> {
+    if failed {
+        return Ok(());
+    }
+    if let Some(driver) = gpu_sink {
+        driver.finish_all(device)?;
+    }
+    if let Some(mut sink) = frame_sink
+        && frame_sink_used
+    {
+        sink.finish()?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn decode_rgba_frame_core(
+    raw: &[u8],
+    format: wgpu::TextureFormat,
+    premultiplied: bool,
+    width: u32,
+    height: u32,
+) -> RgbaFrame {
+    let bytes = decode_readback_to_srgb_rgba8(raw.to_vec(), format, premultiplied);
+    RgbaFrame { width, height, bytes }
+}
+
+#[inline(never)]
+pub(super) fn decode_linear_rgba_frame_core(
+    raw: &[u8],
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> LinearRgbaFrame {
+    let raw_bytes = raw.to_vec();
+    let rgba = decode_raw_to_linear_f32(&raw_bytes, format);
+    LinearRgbaFrame { width, height, rgba, raw_bytes, format }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resize_stepper_core(
+    rt_core: &mut RuntimeCore,
+    gpu: &Gpu,
+    config: &mut HeadlessStepperConfig,
+    cur_size: &mut (f32, f32),
+    wp: &mut u32,
+    hp: &mut u32,
+    target: &mut Offscreen,
+    alpha: &mut Option<AlphaSurface>,
+    target_format: wgpu::TextureFormat,
+    gpu_sink: &mut Option<GpuSinkDriver>,
+    has_frame_sink: bool,
+    sink_failed: &mut bool,
+    shutter_accum: &mut crate::tooling::headless::shutter::ShutterAccumulator,
+    #[cfg(not(target_arch = "wasm32"))] target_has_readback_frame: &mut bool,
+    #[cfg(not(target_arch = "wasm32"))] cached_raw_readback: &mut Option<Vec<u8>>,
+    shutter_active: bool,
+    size: (f32, f32),
+    scale: f32,
+) -> Result<(), String> {
+    if !size.0.is_finite()
+        || !size.1.is_finite()
+        || size.0 <= 0.0
+        || size.1 <= 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return Err(bad_resize(size, scale));
+    }
+    config.scale = scale;
+    *cur_size = size;
+    rt_core.set_viewport(size, scale);
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    let (new_wp, new_hp) = clamped_dims_px(size, scale, max_dim);
+    if (new_wp, new_hp) != (*wp, *hp) {
+        if let Some(driver) = gpu_sink.as_mut()
+            && let Err(err) = driver.finish_in_flight(&gpu.device)
+        {
+            *sink_failed = true;
+            return Err(err);
+        }
+        *wp = new_wp;
+        *hp = new_hp;
+        *target = make_target_core(
+            &gpu.device,
+            target_format,
+            gpu_sink.as_ref(),
+            has_frame_sink,
+            shutter_active,
+            new_wp,
+            new_hp,
+        );
+        if alpha.is_some() {
+            *alpha = Some(AlphaSurface::new(&gpu.device, target_format, (new_wp, new_hp)));
+        }
+    }
+    shutter_accum.clear();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *target_has_readback_frame = false;
+        *cached_raw_readback = None;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn export_timings_json_core(
+    timings_history: &[PassTimings],
+    last_timings: Option<&PassTimings>,
+) -> String {
+    if !timings_history.is_empty() {
+        PassTimings::export_series_json(timings_history)
+    } else if let Some(last) = last_timings {
+        PassTimings::export_series_json(std::slice::from_ref(last))
+    } else {
+        "[]".to_owned()
+    }
+}
+
+#[inline(never)]
+pub(super) fn make_target_core(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    gpu_sink: Option<&GpuSinkDriver>,
+    has_frame_sink: bool,
+    shutter_active: bool,
+    width: u32,
+    height: u32,
+) -> Offscreen {
+    let has_gpu_sink = gpu_sink.is_some();
+    let hdr_encode = gpu_sink.is_some_and(|d| d.encode().is_hdr());
+    let with_readback = !has_gpu_sink || has_frame_sink || hdr_encode || shutter_active;
+    make_headless_target_with_binding(
+        device,
+        width,
+        height,
+        target_format,
+        has_gpu_sink,
+        with_readback,
+        hdr_encode,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+pub(super) fn read_raw_target_bytes_core<'a>(
+    rendered_any: bool,
+    target_has_readback_frame: bool,
+    target: &Offscreen,
+    gpu: &Gpu,
+    cached_raw_readback: &'a mut Option<Vec<u8>>,
+) -> Result<&'a [u8], String> {
+    if !rendered_any {
+        return Err("no frame has been rendered yet; call step_frame() or seek_to_time() first".into());
+    }
+    if cached_raw_readback.is_none() {
+        if !target_has_readback_frame || !target.has_readback() {
+            return Err(
+                "CPU pixel readback is unavailable when rendering directly into a zero-readback GpuFrameSink without a companion FrameSink, HDR encode pass, or shutter"
+                    .into(),
+            );
+        }
+        if gpu.is_lost() {
+            return Err("GPU device was lost before pixel readback".into());
+        }
+        let raw = target.read(&gpu.device);
+        *cached_raw_readback = Some(raw);
+    }
+    cached_raw_readback
+        .as_deref()
+        .ok_or_else(|| "missing cached readback buffer".into())
+}
