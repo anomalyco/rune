@@ -118,7 +118,7 @@ pub(crate) fn mip_chain_with_options(
         .expect("always alive")
 }
 
-/// Like [`mip_chain_with_options`], polling `alive` every 32–64 rows so cancelled decodes abort
+/// Like `mip_chain_with_options`, polling `alive` every 32–64 rows so cancelled decodes abort
 /// mid-build without finishing mip generation.
 pub(crate) fn mip_chain_with_options_alive(
     width: u32,

@@ -498,7 +498,7 @@ pub(crate) fn surface_config_with_present_mode(
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }
 
-/// Like [`surface_config_with_blend`], using an explicit `frame_latency` so both
+/// Like `surface_config_with_blend`, using an explicit `frame_latency` so both
 /// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]

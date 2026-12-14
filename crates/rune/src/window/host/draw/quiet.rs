@@ -50,7 +50,7 @@ pub(in crate::window) fn loop_step(
     Ok((patched, dt))
 }
 
-/// Zero-allocation steady-state variant of [`loop_step`] filling caller-owned `patched`.
+/// Zero-allocation steady-state variant of `loop_step` filling caller-owned `patched`.
 pub(super) fn loop_step_into(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
