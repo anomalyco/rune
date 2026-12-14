@@ -801,3 +801,118 @@ fn rtl_source_locale_never_injects_ltr_isolation_into_rtl_child() {
     assert_eq!(i18n.text(local), "مصري");
     assert_eq!(i18n.text(greeting), "مرحبا");
 }
+
+#[test]
+fn rtl_load_json_is_order_independent_for_child_before_parent_and_mixed_direction_chains() {
+    // Keys (sorted):
+    // 0 = docs.one, 1 = docs.other, 2 = farewell, 3 = files.one, 4 = files.other, 5 = local, 6 = save
+    static KEYS: [&str; 7] = [
+        "docs.one",
+        "docs.other",
+        "farewell",
+        "files.one",
+        "files.other",
+        "local",
+        "save",
+    ];
+    static PLURALS: [&str; 2] = ["docs", "files"];
+    // [Zero, One, Two, Few, Many, Other]
+    static FORMS: [[u32; 6]; 2] = [
+        [u32::MAX, 0, u32::MAX, u32::MAX, u32::MAX, 1],
+        [u32::MAX, 3, u32::MAX, u32::MAX, u32::MAX, 4],
+    ];
+    static LOCALES: [LocaleInfo; 7] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("ar", "ar", "العربية", true),
+        LocaleInfo::new("ar_eg", "ar-EG", "العربية (مصر)", true),
+        LocaleInfo::new("pa", "pa", "ਪੰਜਾਬੀ", false),
+        LocaleInfo::new("pa_arab", "pa-Arab", "پنجابی", true),
+        LocaleInfo::new("pa_arab_pk", "pa-Arab-PK", "پنجابی (پاکستان)", true),
+        LocaleInfo::new("ar_blob", "ar-SA", "العربية (السعودية)", true),
+    ];
+
+    static EN_TEXT: &str = "1 doc{{count}} docsGoodbye1 file{{count}} filesLocalSave";
+    static EN_SPANS: [[u8; 8]; 7] = [
+        span(0, 5),   // docs.one = "1 doc"
+        span(5, 14),  // docs.other = "{{count}} docs"
+        span(19, 7),  // farewell = "Goodbye"
+        span(26, 6),  // files.one = "1 file"
+        span(32, 15), // files.other = "{{count}} files"
+        span(47, 5),  // local = "Local"
+        span(52, 4),  // save = "Save"
+    ];
+    const BLOB_TEXT: &str = "\u{2066}Save\u{2069}";
+    static BLOB_SPANS: [[u8; 8]; 7] = [
+        MISSING,
+        MISSING,
+        MISSING,
+        MISSING,
+        MISSING,
+        MISSING,
+        span(0, BLOB_TEXT.len() as u32),
+    ];
+    static MESSAGES: [Messages; 7] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &PLURALS, &FORMS, &LOCALES, &MESSAGES);
+
+    let farewell = Key::named(&KEYS, "farewell");
+    let local = Key::named(&KEYS, "local");
+    let save = Key::named(&KEYS, "save");
+    let docs = PluralKey::named(&PLURALS, "docs");
+    let files = PluralKey::named(&PLURALS, "files");
+    let i18n = I18n::new(&CATALOG);
+
+    // Reverse order: load RTL child ar-EG BEFORE its RTL parent ar.
+    CATALOG.load_json(2, r#"{"local": "محلي"}"#).expect("load ar-EG first");
+    assert!(i18n.set_locale(2));
+    assert_eq!(i18n.text(local), "محلي");
+    assert_eq!(i18n.text(save), "\u{2066}Save\u{2069}");
+    assert_eq!(i18n.text(farewell), "\u{2066}Goodbye\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "\u{2066}1 file\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "\u{2066}{{count}} files\u{2069}");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::One), "\u{2066}1 doc\u{2069}");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::Other), "\u{2066}{{count}} docs\u{2069}");
+    assert_eq!(i18n.text_in(0, save), "Save");
+
+    // Once RTL parent ar loads, ar-EG must inherit ar immediately with no stale LRI/PDI shadow.
+    CATALOG
+        .load_json(1, r#"{"save": "حفظ", "files.other": "ملفات", "docs.one": "مستند واحد"}"#)
+        .expect("load ar second");
+    assert_eq!(i18n.text(local), "محلي");
+    assert_eq!(i18n.text(save), "حفظ");
+    assert_eq!(i18n.text(farewell), "\u{2066}Goodbye\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "ملفات");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "ملفات");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::One), "مستند واحد");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::Other), "\u{2066}{{count}} docs\u{2069}");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::Few), "\u{2066}{{count}} docs\u{2069}");
+
+    // Bottom-up mixed-direction chain: pa-Arab-PK (RTL) -> pa-Arab (RTL) -> pa (LTR) -> en (LTR).
+    CATALOG.load_json(5, r#"{}"#).expect("load pa-Arab-PK first");
+    assert!(i18n.set_locale(5));
+    assert_eq!(i18n.text(local), "\u{2066}Local\u{2069}");
+    assert_eq!(i18n.text(save), "\u{2066}Save\u{2069}");
+
+    CATALOG.load_json(4, r#"{"local": "pa-arab-local"}"#).expect("load pa-Arab second");
+    assert_eq!(i18n.text(local), "pa-arab-local");
+    assert_eq!(i18n.text(save), "\u{2066}Save\u{2069}");
+
+    CATALOG.load_json(3, r#"{"save": "pa-save", "files.other": "pa-files"}"#).expect("load pa last");
+    assert_eq!(i18n.text(local), "pa-arab-local");
+    assert_eq!(i18n.text(save), "\u{2066}pa-save\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "\u{2066}pa-files\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "\u{2066}pa-files\u{2069}");
+    assert_eq!(i18n.text(farewell), "\u{2066}Goodbye\u{2069}");
+    assert_eq!(i18n.text_in(3, save), "pa-save");
+
+    // Build-time RTL blob with pre-baked LRI/PDI is never double-wrapped.
+    CATALOG.load_blob(6, BLOB_TEXT, BLOB_SPANS.as_flattened()).expect("load ar_blob");
+    assert_eq!(i18n.text_in(6, save), "\u{2066}Save\u{2069}");
+}

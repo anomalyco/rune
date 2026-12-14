@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[cfg(feature = "runtime")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "codegen")]
 use crate::format::PluralCategory;
 
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
@@ -59,6 +60,7 @@ impl LocaleInfo {
 pub struct Messages {
     embedded: Option<(&'static str, &'static [u8])>,
     loaded: OnceLock<(&'static str, &'static [u8])>,
+    isolated: OnceLock<(&'static str, &'static [u8])>,
 }
 
 #[cfg(feature = "runtime")]
@@ -67,6 +69,7 @@ impl Messages {
         Self {
             embedded: Some((text, spans)),
             loaded: OnceLock::new(),
+            isolated: OnceLock::new(),
         }
     }
 
@@ -76,6 +79,7 @@ impl Messages {
         Self {
             embedded: None,
             loaded: OnceLock::new(),
+            isolated: OnceLock::new(),
         }
     }
 
@@ -84,9 +88,7 @@ impl Messages {
         self.embedded.is_some() || self.loaded.get().is_some()
     }
 
-    /// The message for key index `key`, or `None` when this locale lacks it.
-    pub fn get(&self, key: usize) -> Option<&'static str> {
-        let (text, spans) = self.embedded.or_else(|| self.loaded.get().copied())?;
+    fn slice_in((text, spans): (&'static str, &'static [u8]), key: usize) -> Option<&'static str> {
         let at = key.checked_mul(8)?;
         let end = at.checked_add(8)?;
         let span = spans.get(at..end)?;
@@ -98,6 +100,45 @@ impl Messages {
         let len = u32::from_le_bytes([span[4], span[5], span[6], span[7]]);
         let text_end = start.checked_add(len)?;
         text.get(start as usize..text_end as usize)
+    }
+
+    /// The message for key index `key`, or `None` when this locale lacks it.
+    pub fn get(&self, key: usize) -> Option<&'static str> {
+        let raw = self.embedded.or_else(|| self.loaded.get().copied())?;
+        Self::slice_in(raw, key)
+    }
+
+    /// The message for key index `key`, wrapped in LRI/PDI (`\u{2066}...\u{2069}`) so an LTR
+    /// fallback renders in order inside an RTL locale, or `None` when this locale lacks it.
+    ///
+    /// Verifies `key` is present before initializing the isolated table so missing keys on
+    /// intermediate LTR locales never allocate unnecessarily.
+    pub(crate) fn get_isolated(&self, key: usize) -> Option<&'static str> {
+        let raw = self.embedded.or_else(|| self.loaded.get().copied())?;
+        Self::slice_in(raw, key)?;
+        let iso = self.isolated.get_or_init(|| {
+            let count = raw.1.len() / 8;
+            let mut text =
+                String::with_capacity(raw.0.len().saturating_add(count.saturating_mul(6)));
+            let mut spans = Vec::with_capacity(count * 8);
+            for idx in 0..count {
+                let (start, len) = if let Some(msg) = Self::slice_in(raw, idx) {
+                    let start = text.len() as u32;
+                    text.push('\u{2066}');
+                    text.push_str(msg);
+                    text.push('\u{2069}');
+                    (start, (text.len() - start as usize) as u32)
+                } else {
+                    (u32::MAX, 0)
+                };
+                spans.extend_from_slice(&start.to_le_bytes());
+                spans.extend_from_slice(&len.to_le_bytes());
+            }
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            let spans: &'static [u8] = Box::leak(spans.into_boxed_slice());
+            (text, spans)
+        });
+        Self::slice_in(*iso, key)
     }
 
     /// Publishes an owned `(text, spans)` table at most once, giving the buffers `'static`
@@ -293,6 +334,7 @@ pub(crate) fn blob<'m, 's>(
 /// - an LTR ancestor covers a missing non-`other` plural category via `base.other` (handled by the
 ///   isolated `base.other` slot), or
 /// - no ancestor defines the key.
+#[cfg(feature = "codegen")]
 pub(crate) fn resolve_rtl_fallback<'m, 's>(
     key: &str,
     plurals: &[&str],
@@ -339,6 +381,7 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
     None
 }
 
+#[cfg(feature = "codegen")]
 fn plural_key<'a>(key: &'a str, plurals: &[&str]) -> Option<(&'a str, PluralCategory)> {
     let (base, suffix) = key.rsplit_once('.')?;
     let category = PluralCategory::ALL
@@ -349,6 +392,7 @@ fn plural_key<'a>(key: &'a str, plurals: &[&str]) -> Option<(&'a str, PluralCate
     Some((base, category))
 }
 
+#[cfg(feature = "codegen")]
 fn ancestor_has_any_plural_form<'s>(
     anc: usize,
     base: &str,
@@ -408,6 +452,10 @@ impl Catalog {
         self.messages.get(locale)
     }
 
+    pub(crate) fn is_rtl(&self, locale: usize) -> bool {
+        self.locales.get(locale).is_some_and(LocaleInfo::rtl)
+    }
+
     fn parents(&self) -> &[Option<usize>] {
         self.parents
             .get_or_init(|| fallback_parents(self.locales.iter().map(LocaleInfo::tag)))
@@ -435,34 +483,21 @@ impl Catalog {
         if messages.present() {
             return Ok(());
         }
-        let (text, spans) = self.parse_json(locale, json)?;
+        let (text, spans) = self.parse_json(json)?;
         messages.publish_owned(text, spans);
         Ok(())
     }
 
-    fn parse_json(&self, locale: usize, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
+    fn parse_json(&self, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
         let serde_json::Value::Object(map) =
             serde_json::from_str(json).map_err(|e| e.to_string())?
         else {
             return Err("not a JSON object".into());
         };
-        // As the build makes a right-to-left locale's blob: only isolate a missing key's fallback
-        // with LRI/PDI when the resolved ancestor in its BCP 47 parent chain is LTR.
+        // Store only the locale's own keys so load order across BCP 47 ancestors never freezes
+        // fallbacks; RTL -> LTR LRI/PDI isolation happens lazily on lookup.
         let own = |key: &str| map.get(key).and_then(serde_json::Value::as_str);
-        let is_rtl = self.locales.get(locale).is_some_and(LocaleInfo::rtl);
-        let (text, spans) = blob(self.keys, own, |key| {
-            if !is_rtl {
-                return None;
-            }
-            resolve_rtl_fallback(
-                key,
-                self.plurals,
-                &own,
-                self.fallback_chain(locale).skip(1),
-                |anc| self.locales.get(anc).is_some_and(LocaleInfo::rtl),
-                |anc, k| find(self.keys, k).and_then(|idx| self.messages.get(anc)?.get(idx)),
-            )
-        });
+        let (text, spans) = blob(self.keys, own, |_| None);
         Ok((text.into_boxed_str(), spans.into_boxed_slice()))
     }
 
