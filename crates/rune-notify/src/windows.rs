@@ -129,7 +129,9 @@ impl<F: FnOnce(T), T> CallbackGuard<F, T> {
 impl<F: FnOnce(T), T> Drop for CallbackGuard<F, T> {
     fn drop(&mut self) {
         if let Some((cb, fallback)) = self.0.take() {
-            cb(fallback);
+            // Catch panics in the fallback callback so an unwind during a WinRT query panic
+            // cannot trigger a double-panic process abort.
+            crate::caught("a Windows notification query fallback", (), || cb(fallback));
         }
     }
 }
