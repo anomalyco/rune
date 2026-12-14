@@ -116,12 +116,13 @@ impl RuntimeCore {
         path: String,
         at: (f32, f32),
         hit_at: Option<(f32, f32)>,
+        from_touch: bool,
         one: &mut Tx,
     ) -> bool {
         let Some(h) = edit() else {
             return false;
         };
-        (h.field_menu)(self, app, path, at, hit_at, one)
+        (h.field_menu)(self, app, path, at, hit_at, from_touch, one)
     }
 
     #[inline]
