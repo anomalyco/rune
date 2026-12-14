@@ -149,7 +149,7 @@ fn rest_forgets_unshown_live_slots_and_animation_starts_on_shared_pages() {
 
 #[test]
 fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
-    // 1. Burst past IMAGE_ATLAS_MAX_PAGES (10) and IMAGE_ATLAS_MAX_BYTES (40 MiB) in one frame,
+    // 1. Burst past IMAGE_ATLAS_MAX_PAGES (12) and IMAGE_ATLAS_MAX_BYTES (48 MiB) in one frame,
     //    then keep only the persistent icons while the large images stay live in memory.
     let mut atlas = ImageAtlas::default();
     let count = IMAGE_ATLAS_MAX_PAGES + 4;
@@ -202,7 +202,7 @@ fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
     let roff = ((ry * atlas.pages[returned.page].width + rx) * 4) as usize;
     assert_eq!(&atlas.pages[returned.page].data()[roff..roff + 4], &[0, 200, 10, 255]);
 
-    // 2. Live-handle streaming across IMAGE_ATLAS_MAX_PAGES (10) pinned shared pages stays within pages & bytes bounds.
+    // 2. Live-handle streaming across IMAGE_ATLAS_MAX_PAGES (12) pinned shared pages stays within pages & bytes bounds.
     let mut bounded = ImageAtlas::default();
     let pins: Vec<Pixels> = (0..IMAGE_ATLAS_MAX_PAGES)
         .map(|i| {
@@ -244,7 +244,7 @@ fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
         assert!(b <= IMAGE_ATLAS_MAX_BYTES, "round {round}: bytes={b}");
     }
 
-    // 3. Slot-count bound (IMAGE_ATLAS_MAX_SLOTS = 2560) with live 16x16 icons held in memory.
+    // 3. Slot-count bound (IMAGE_ATLAS_MAX_SLOTS = 3072) with live 16x16 icons held in memory.
     let mut slot_atlas = ImageAtlas::default();
     let anchor = Pixels::new();
     anchor.set(16, 16, [255, 255, 0, 255].repeat(16 * 16));
@@ -857,4 +857,56 @@ fn static_rgba_fast_path_invalidates_on_eviction_mutation_resize_gamut_and_reloc
         assert_eq!(atlas.place(&px, [32.0, 32.0]), None);
         assert_eq!(atlas.frame_locks, 11);
     }
+}
+
+#[test]
+fn shelf_working_set_stays_resident_without_eviction_and_rest_reclaims_cold_pages() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let tiles: Vec<Pixels> = (0..128usize)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(256, 256, [(i & 0xff) as u8, 64, 192, 255].repeat(256 * 256));
+            p
+        })
+        .collect();
+
+    // Forward scroll across 128 256x256 tiles (32 MiB across 8 pages): zero mid-scroll evictions.
+    let mut placed = Vec::with_capacity(tiles.len());
+    for chunk in tiles.chunks(16) {
+        for px in chunk {
+            placed.push(atlas.place(px, [256.0; 2]).expect("tile fits in shelf atlas"));
+        }
+        atlas.end_frame();
+    }
+    assert_eq!(atlas.active_pages(), 8);
+    assert!(atlas.active_pages() <= IMAGE_ATLAS_MAX_PAGES);
+    assert_eq!(atlas.total_bytes(), 32 * 1024 * 1024);
+    assert!(atlas.total_bytes() <= IMAGE_ATLAS_MAX_BYTES);
+    assert!(tiles.iter().all(|px| atlas.has_slot(px, 0)), "all 128 tiles stay resident during scroll");
+
+    // Simulate GPU upload clearing dirty flags, then scroll back across the full working set:
+    // every tile reuses its exact placement with zero evictions and zero page dirtying.
+    for page in &mut atlas.pages {
+        page.dirty = None;
+    }
+    for step in (0..8usize).rev() {
+        let start = step * 16;
+        for (offset, px) in tiles[start..start + 16].iter().enumerate() {
+            let got = atlas.place(px, [256.0; 2]).expect("warm tile stays placed");
+            assert_eq!(got, placed[start + offset], "tile {} must not relocate mid-scroll", start + offset);
+        }
+        atlas.end_frame();
+        assert!(
+            atlas.pages.iter().all(|p| p.dirty.is_none()),
+            "reverse scroll step {step} must dirty 0 pages",
+        );
+    }
+
+    // Idle rest after stopping on a 16-tile viewport evicts all 112 cold tiles and reclaims pages.
+    atlas.rest();
+    assert!(tiles[..16].iter().all(|px| atlas.has_slot(px, 0)), "visible tiles survive rest()");
+    assert!(tiles[16..].iter().all(|px| !atlas.has_slot(px, 0)), "cold tiles evict immediately on rest()");
+    assert!(atlas.active_pages() <= 2, "rest() must shrink active pages to <= 2, got {}", atlas.active_pages());
+    assert!(atlas.total_bytes() <= 8 * 1024 * 1024, "rest() must reclaim cold page bytes, got {}", atlas.total_bytes());
 }

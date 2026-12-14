@@ -26,12 +26,12 @@ pub use dirty::{DirtyAtlasRect, DirtyImages};
 pub use standalone::StandaloneUpload;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
-/// Maximum retained atlas pages when evicting unshown slots across frames (4 full 1024×1024 pages = 16 MiB).
-pub const IMAGE_ATLAS_MAX_PAGES: usize = 4;
-/// Maximum retained decoded pixel bytes across atlas pages (16 MiB: exact 4 × 4 MiB match).
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum retained slot entries in the atlas (256 64×64 slots per page × 4 pages).
-pub const IMAGE_ATLAS_MAX_SLOTS: usize = 1024;
+/// Maximum retained atlas pages when evicting unshown slots across frames (12 full 1024×1024 pages = 48 MiB).
+pub const IMAGE_ATLAS_MAX_PAGES: usize = 12;
+/// Maximum retained decoded pixel bytes across atlas pages (48 MiB: exact 12 × 4 MiB match).
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum retained slot entries in the atlas (256 64×64 slots per page × 12 pages).
+pub const IMAGE_ATLAS_MAX_SLOTS: usize = 3072;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
 static LIMIT: AtomicU32 = AtomicU32::new(crate::MAX_SIDE);
