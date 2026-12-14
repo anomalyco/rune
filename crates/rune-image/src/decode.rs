@@ -12,7 +12,7 @@ use crate::jxl;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod gif;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
-mod jpeg;
+pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
 mod png;

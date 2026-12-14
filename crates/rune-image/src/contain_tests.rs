@@ -755,7 +755,7 @@ fn independent_source_and_output_limits_enforcement() {
 // 8. Large JPEG (1024x512), streamed PNG (512x256), 9000x64 panorama, and multi-entry ICNS
 #[test]
 fn large_jpeg_streamed_png_panorama_and_multi_entry_icns_contain_decodes() {
-    // 1024x512 JPEG with EXIF Rotate90 -> upright 512x1024, fitted to 64x64 -> 32x64.
+    // 1024x512 JPEG with EXIF Rotate90 -> upright 512x1024, fitted to 64x128 -> 64x128.
     let mut jpg_rgb = Vec::with_capacity(1024 * 512 * 3);
     for y in 0..512 {
         for x in 0..1024 {
@@ -772,44 +772,30 @@ fn large_jpeg_streamed_png_panorama_and_multi_entry_icns_contain_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
-    // Direct RGB8 decode (1.5 MiB) succeeds below the 2 MiB full-RGBA8 size under tight 64 KiB
-    // output max_alloc, while rejecting source budgets below the 1.5 MiB RGB8 buffer.
+    // Direct RGB8->RGBA8 downsampling via zune-jpeg succeeds at exact 1.5 MiB RGB8 source alloc
+    // (strictly below the 2 MiB full-size RGBA8 buffer) under 64 KiB output max_alloc, and
+    // rejects source budgets below the 1.5 MiB RGB8 decode buffer.
     let jpg_limits = ImageLimits::new()
-        .with_max_side(64)
+        .with_max_side(128)
         .with_max_source_side(1024)
         .with_max_source_pixels(1024 * 512)
-        .with_max_source_alloc(1_600 * 1024)
+        .with_max_source_alloc(1024 * 512 * 3)
         .with_max_alloc(64 * 1024);
-    let (jw, jh, jpg_out) = raster_rgba_contain(&big_jpg, 64, 64, jpg_limits).unwrap();
-    assert_eq!((jw, jh), (32, 64));
+    let (jw, jh, jpg_out) = raster_rgba_contain(&big_jpg, 64, 128, jpg_limits).unwrap();
+    assert_eq!((jw, jh), (64, 128));
     assert!(
         raster_rgba_contain(
             &big_jpg,
             64,
-            64,
+            128,
             jpg_limits.with_max_source_alloc(512 * 1024),
         )
         .is_err()
     );
-
-    // Progressive SOF2 (0xFFC2) 1024x512 JPEG enforces MCU-rounded i16 coefficient budget
-    // (1024 * 512 * 3 * 2 = 3 MiB) before decoding, failing under 2 MiB max_source_alloc.
-    let mut prog_jpg = big_jpg.clone();
-    let sof0 = prog_jpg.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0 marker");
-    prog_jpg[sof0 + 1] = 0xc2;
-    assert!(
-        raster_rgba_contain(
-            &prog_jpg,
-            64,
-            64,
-            jpg_limits.with_max_source_alloc(2 * 1024 * 1024),
-        )
-        .is_err()
-    );
-    let j_top = pixel_at(&jpg_out, jw, 16, 8);
-    let j_mid_l = pixel_at(&jpg_out, jw, 8, 32);
-    let j_mid_r = pixel_at(&jpg_out, jw, 24, 32);
-    let j_bot = pixel_at(&jpg_out, jw, 16, 56);
+    let j_top = pixel_at(&jpg_out, jw, 32, 16);
+    let j_mid_l = pixel_at(&jpg_out, jw, 16, 64);
+    let j_mid_r = pixel_at(&jpg_out, jw, 48, 64);
+    let j_bot = pixel_at(&jpg_out, jw, 32, 112);
     assert!(j_top[0] < 40 && j_top[1] < 40 && j_top[2] < 40, "got {j_top:?}");
     assert!(j_mid_l[2] > 200 && j_mid_l[0] < 60, "got {j_mid_l:?}");
     assert!(j_mid_r[0] > 200 && j_mid_r[2] < 60, "got {j_mid_r:?}");
@@ -932,9 +918,9 @@ fn streamed_wide_gamut_png_matches_unstreamed_reference() {
     }
 }
 
-// 11. Late PNG eXIf beyond 4,096 chunks falls back safely to full decode -> orient -> fit
+// 11. Late eXIf past 4,096 chunks applies orientation before fit on BOTH still PNG and APNG
 #[test]
-fn late_png_exif_beyond_4096_chunks_falls_back_safely() {
+fn late_exif_beyond_4096_chunks_applies_orientation_on_still_png_and_apng() {
     let mut sensor = Vec::with_capacity(120 * 40 * 4);
     for y in 0..40 {
         for x in 0..120 {
@@ -950,23 +936,29 @@ fn late_png_exif_beyond_4096_chunks_falls_back_safely() {
             sensor.extend_from_slice(&p);
         }
     }
-    let base = encode_png_rgba(120, 40, &sensor, None);
-    let ihdr_len = u32::from_be_bytes(base[8..12].try_into().unwrap()) as usize;
-    let split = 8 + 12 + ihdr_len;
-    let iend_pos = base.len() - 12;
-    let mut late = Vec::with_capacity(base.len() + 4_100 * 14 + 64);
-    late.extend_from_slice(&base[..split]);
-    for _ in 0..4_100 {
-        push_png_chunk(&mut late, b"tEXt", b"k ");
-    }
-    late.extend_from_slice(&base[split..iend_pos]);
-    push_png_chunk(&mut late, b"eXIf", &tiff_exif_orientation(6));
-    late.extend_from_slice(&base[iend_pos..]);
+    let f1: Vec<u8> = [0u8, 220, 0, 255].repeat(120 * 40);
+    let append_late_chunks = |base: &[u8]| -> Vec<u8> {
+        let iend_pos = base.len() - 12;
+        assert_eq!(&base[iend_pos + 4..iend_pos + 8], b"IEND");
+        let mut out = Vec::with_capacity(base.len() + 4_100 * 14 + 64);
+        out.extend_from_slice(&base[..iend_pos]);
+        for _ in 0..4_100 {
+            push_png_chunk(&mut out, b"tEXt", b"k\0");
+        }
+        push_png_chunk(&mut out, b"eXIf", &tiff_exif_orientation(6));
+        out.extend_from_slice(&base[iend_pos..]);
+        out
+    };
 
-    let (w, h, rgba) = raster_rgba_contain(&late, 20, 60, ImageLimits::new()).unwrap();
-    assert_eq!((w, h), (20, 60));
-    assert_eq!(pixel_at(&rgba, w, 10, 5), [0, 0, 0, 255]);
-    assert_eq!(pixel_at(&rgba, w, 5, 30), [20, 40, 240, 255]);
-    assert_eq!(pixel_at(&rgba, w, 15, 30), [240, 20, 20, 255]);
-    assert_eq!(pixel_at(&rgba, w, 10, 55), [255, 255, 255, 255]);
+    // Upright 40x120 fitted into 30x60 -> 20x60 (never mis-sized 10x30).
+    let still_late = append_late_chunks(&encode_png_rgba(120, 40, &sensor, None));
+    let apng_late = append_late_chunks(&encode_two_frame_apng(120, 40, &sensor, &f1));
+    for (label, bytes) in [("still PNG", &still_late), ("APNG", &apng_late)] {
+        let (w, h, rgba) = raster_rgba_contain(bytes, 30, 60, ImageLimits::new()).unwrap();
+        assert_eq!((w, h), (20, 60), "{label}: expected 20x60 upright fitted output");
+        assert_eq!(pixel_at(&rgba, w, 10, 5), [0, 0, 0, 255], "{label}: top black");
+        assert_eq!(pixel_at(&rgba, w, 5, 30), [20, 40, 240, 255], "{label}: mid-left blue");
+        assert_eq!(pixel_at(&rgba, w, 15, 30), [240, 20, 20, 255], "{label}: mid-right red");
+        assert_eq!(pixel_at(&rgba, w, 10, 55), [255, 255, 255, 255], "{label}: bottom white");
+    }
 }

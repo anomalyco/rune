@@ -39,6 +39,12 @@ impl ResizeTarget {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn contain(width: u32, height: u32) -> Self {
+        Self { width, height, fit: crate::place::SurfaceFit::Fit, preserve_intrinsic: false }
+    }
+
+    #[inline]
     pub(crate) const fn exact(width: u32, height: u32, fit: crate::place::SurfaceFit) -> Self {
         Self { width, height, fit, preserve_intrinsic: true }
     }
@@ -722,7 +728,7 @@ pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
     convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
 }
 
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(feature = "png")]
 fn convert_rgb_gamut_to_srgb(rgb: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
     let srgb = &*SRGB;
     for p in rgb.as_chunks_mut::<3>().0 {
@@ -734,12 +740,12 @@ fn convert_rgb_gamut_to_srgb(rgb: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) 
     }
 }
 
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(feature = "png")]
 pub(super) fn convert_rgb_p3_to_srgb(rgb: &mut [u8]) {
     convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_p3_to_srgb);
 }
 
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(feature = "png")]
 pub(super) fn convert_rgb_bt2020_to_srgb(rgb: &mut [u8]) {
     convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_bt2020_to_srgb);
 }

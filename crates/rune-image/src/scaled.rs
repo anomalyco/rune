@@ -254,10 +254,12 @@ impl RowDownsampler {
     }
 }
 
-/// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
-/// chunk. Returns `Some(orientation)` when `eXIf` is found or `IEND` is reached cleanly within
-/// the cap, or `None` on malformed/truncated chunk framing or hitting the 4096-chunk cap before
-/// `IEND` (so pre-scaled paths fall back to full decode -> orient -> fit).
+/// Scans a PNG datastream's chunks (pre- or post-`IDAT`) for an `eXIf` chunk until `IEND`.
+///
+/// Each chunk advances `pos` by at least 12 bytes, so the loop is strictly bounded by
+/// `bytes.len()` and never misses late `eXIf` chunks in still PNG or APNG files. Returns
+/// `Some(orientation)` when `eXIf` is found or `IEND` is reached cleanly, or `None` on
+/// malformed or truncated chunk framing.
 #[cfg(any(
     feature = "png",
     all(
@@ -273,8 +275,7 @@ pub(crate) fn png_exif_orientation_checked(
         return None;
     }
     let mut pos = 8usize;
-    for _ in 0..4_096 {
-        let header = bytes.get(pos..pos + 12)?;
+    while let Some(header) = bytes.get(pos..pos + 12) {
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let kind = &header[4..8];
         let data_end = (pos + 8).checked_add(len)?;
