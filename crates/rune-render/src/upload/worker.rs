@@ -41,7 +41,7 @@ pub(crate) use counters::{
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub(super) use counters::lookup_half_write_hook;
+use counters::lookup_half_write_hook;
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].
