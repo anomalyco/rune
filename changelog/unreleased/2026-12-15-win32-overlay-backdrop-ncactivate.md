@@ -1,0 +1,1 @@
+- Windows: keep `WS_ACTIVECAPTION` asserted on overlays with an active `WindowBackdrop` (Mica, Mica Alt, Desktop Acrylic) via direct `DefWindowProcW(WM_NCACTIVATE)` synchronization so non-activating overlays render live DWM backdrop material instead of the flat grey unfocused fallback without stealing focus or desynchronizing winit activation state (#7282).

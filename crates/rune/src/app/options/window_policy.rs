@@ -74,10 +74,10 @@ impl<S: 'static> App<S> {
         /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
         /// to see whether the OS accepted the backdrop attribute.
         ///
-        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window
-        /// is the foreground window and shows its own solid neutral fallback when unfocused (so a
-        /// non-activating window or overlay that never takes focus never shows the live material, even
-        /// while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
+        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic on regular windows
+        /// only while the window is the foreground window and shows its own solid neutral fallback
+        /// when unfocused (so a non-activating regular window that never takes focus never shows the
+        /// live material, even while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
         /// [`App::on_focus`](Self::on_focus) or [`El::on_window_focus`](crate::El::on_window_focus)
         /// when a view needs to distinguish "backdrop active and focused" from "backdrop active".
         /// Update at runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop) or

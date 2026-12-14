@@ -53,6 +53,9 @@ impl OverlayCore {
         #[cfg(target_os = "windows")]
         {
             if self.cpu.is_some() {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 let inputs = cpu::cpu_backdrop_inputs(
                     self.window_backdrop,
                     crate::platform::win32::dark_mode::windows_build(),
@@ -66,14 +69,23 @@ impl OverlayCore {
                 return;
             }
             let Some(live) = self.surface.live() else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
             let Some(window) = live.backing.window() else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(window) else {
+                if let Some(native) = self.native.as_ref() {
+                    native.set_backdrop_active(false);
+                }
                 rt.clear_window_backdrop();
                 return;
             };
@@ -98,6 +110,9 @@ impl OverlayCore {
                 Some(self.dark),
                 &mut crate::platform::win32::backdrop::RealBackdropSeam,
             );
+            if let Some(native) = self.native.as_ref() {
+                native.set_backdrop_active(outcome.active.is_active());
+            }
             rt.set_window_backdrop(outcome.active);
             rt.set_window_backdrop_supported_mask(supported);
             if rt.stale() {

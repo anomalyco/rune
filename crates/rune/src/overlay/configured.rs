@@ -147,11 +147,12 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop), and read whether the OS
         /// accepted the backdrop attribute with [`Cx::window_backdrop`](crate::Cx::window_backdrop).
         ///
-        /// By Microsoft design, Windows 11 draws Mica, Mica Alt, and Desktop Acrylic only while the
-        /// window is the foreground window and shows its own flat solid fallback otherwise. A
-        /// non-activating overlay ([`KeyPolicy::None`]) never takes focus and therefore never shows
-        /// the live material—even while `cx.window_backdrop().is_active()` is `true`. Pair with
-        /// [`Self::on_focus`] (on a key-taking overlay) to tell "active and focused" from "active".
+        /// On Windows 11, Rune keeps the overlay's non-client frame marked active
+        /// (`WS_ACTIVECAPTION`) while a system backdrop is active so DWM draws live Mica, Mica
+        /// Alt, and Desktop Acrylic even on non-activating overlays ([`KeyPolicy::None`]) without
+        /// stealing foreground or keyboard focus. Windows still shows its own solid neutral
+        /// fallback under system policies such as Battery Saver, High Contrast, or disabled
+        /// Transparency Effects.
         ///
         /// ```no_run
         /// use rune::{OverlayOptions, OverlaySpec, WindowBackdrop, el};

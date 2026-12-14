@@ -36,13 +36,15 @@
 ///   zero DWM backdrop calls and existing windows, CPU-first launches, and headless renders stay
 ///   unchanged.
 /// - **Active state and system policies**: on Windows 11, `DWMWA_SYSTEMBACKDROP_TYPE` draws Mica,
-///   Mica Alt, and Desktop Acrylic only while the window is the foreground window and falls back
-///   to a solid neutral colour whenever the window is unfocused, in Battery Saver, in High
-///   Contrast mode, or when Transparency Effects are turned off in Windows Settings. Because this
+///   Mica Alt, and Desktop Acrylic on regular windows only while the window is the foreground
+///   window and falls back to a solid neutral colour whenever it is unfocused, in Battery Saver,
+///   in High Contrast mode, or when Transparency Effects are turned off in Windows Settings. For
+///   overlays, Rune keeps the non-client frame marked active (`WS_ACTIVECAPTION`) while a
+///   backdrop is active so non-activating overlays (`KeyPolicy::None`) render live material
+///   without stealing focus (system policies still show Windows' neutral fallback). Because this
 ///   is Windows' own rendering behaviour, [`Cx::window_backdrop`](crate::Cx::window_backdrop)
 ///   still reports the active variant (and `is_active()` stays `true`) once DWM accepts the
-///   attribute—including on a non-activating window or overlay (`KeyPolicy::None`) that never
-///   takes focus and therefore never shows the live material. Pair `cx.window_backdrop()` with
+///   attribute. On regular windows, pair `cx.window_backdrop()` with
 ///   [`App::on_focus`](crate::App::on_focus) or
 ///   [`El::on_window_focus`](crate::El::on_window_focus) if your view needs to tell "backdrop
 ///   active and window focused" from "backdrop active" and supply its own fill while unfocused.
@@ -126,10 +128,12 @@ impl WindowBackdrop {
     /// [`Self::MicaAlt`], [`Self::Acrylic`], or [`Self::Blur`]), and `false` for [`Self::None`].
     ///
     /// Note that on Windows 11, `cx.window_backdrop().is_active()` reports that DWM accepted the
-    /// backdrop attribute, not that the dynamic material is visibly drawn right now: Windows draws
-    /// Mica, Mica Alt, and Desktop Acrylic only while the window is the foreground window and
-    /// shows its own flat neutral fallback when unfocused (so a non-activating window or overlay
-    /// that never takes focus never shows the live material). Use
+    /// backdrop attribute, not that the dynamic material is visibly drawn right now: for regular
+    /// windows, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window is the
+    /// foreground window and shows its own flat neutral fallback when unfocused (overlays keep
+    /// `WS_ACTIVECAPTION` asserted while a backdrop is active so non-activating overlays still
+    /// render live material, subject to system policies such as Battery Saver, High Contrast, or
+    /// disabled Transparency Effects). Use
     /// [`App::on_focus`](crate::App::on_focus) or
     /// [`El::on_window_focus`](crate::El::on_window_focus) alongside `is_active()` if the view
     /// needs to distinguish focused from unfocused state. On Linux Wayland, `Blur` is
