@@ -536,6 +536,7 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
     struct App {
         rows: usize,
         viewport_h: f32,
+        live_h: rune::Live<f32>,
     }
     const ROW_H: f32 = 24.0;
     fn parity_view(s: &App, _: &mut Cx<App>) -> El {
@@ -556,7 +557,7 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
                             s.rows,
                             ROW_H,
                             |_: &App, i| format!("r{i:02}").into(),
-                            move |_, i| {
+                            move |s, i| {
                                 if i == 5 {
                                     // Collapsed zero-height clipping ancestor around an empty selectable text node:
                                     // must be excluded both when mounted and when walked offscreen.
@@ -568,11 +569,12 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
                                             .child(text("").key("hidden_empty").font(style).w_full().selectable(true)),
                                     )
                                 } else if i == 6 {
-                                    // `.max_h(0.0)` clamps even positive height to 0 -> collapsed both mounted and offscreen.
+                                    // `.max_h(0.0)` clamps even positive `.live_height(..)` and `.h(..)` to 0 -> collapsed both mounted and offscreen.
                                     col().w_full().h(ROW_H).child(
                                         col()
                                             .w_full()
                                             .h(ROW_H)
+                                            .live_height(&s.live_h)
                                             .max_h(0.0)
                                             .clip_rounded(0.0)
                                             .child(text("").key("max_h_zero").font(style).w_full().selectable(true)),
@@ -609,7 +611,7 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
 
     // All 11 rows mounted (viewport 360 >= 11 * 24 = 264).
     let mut rt_mounted = Runtime::new(
-        App { rows: 11, viewport_h: 360.0 },
+        App { rows: 11, viewport_h: 360.0, live_h: rune::Live::new(ROW_H) },
         parity_view,
         (360.0, 360.0),
         Env::new(true, 1.0),
@@ -621,12 +623,12 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
     assert_eq!(
         mounted_text,
         "line-00\nline-01\nline-02\nline-03\nline-04\nmin-floor-visible\n\nline-09\nline-10",
-        "mounted copy must skip .h(0.0) and .max_h(0.0) collapsed clips, keep .h(0.0).min_h(24.0), and preserve visible blank row"
+        "mounted copy must skip .h(0.0) and .live_height(+).max_h(0.0) collapsed clips, keep .h(0.0).min_h(24.0), and preserve visible blank row"
     );
 
     // Rows 5..10 unmounted (viewport 72 -> only first 3 rows mounted).
     let mut rt_offscreen = Runtime::new(
-        App { rows: 11, viewport_h: 72.0 },
+        App { rows: 11, viewport_h: 72.0, live_h: rune::Live::new(ROW_H) },
         parity_view,
         (360.0, 72.0),
         Env::new(true, 1.0),
@@ -637,7 +639,7 @@ fn offscreen_collapsed_clipping_ancestor_around_empty_text_matches_mounted_copy(
     assert_eq!(
         rt_offscreen.selected_text().as_deref(),
         Some(mounted_text.as_str()),
-        "offscreen copy must match mounted copy for .h(0.0), .max_h(0.0), and .h(0.0).min_h(24.0) clipping ancestors"
+        "offscreen copy must match mounted copy for .h(0.0), .live_height(+).max_h(0.0), and .h(0.0).min_h(24.0) clipping ancestors"
     );
     assert_eq!(finish_incremental_copy(&rt_offscreen, 2), mounted_text);
 }
