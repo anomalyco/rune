@@ -786,27 +786,31 @@ PY
 
 # Replaces wasm-bindgen's crate-disambiguator suffix on each `snippets/<crate>-<id>/` folder
 # with the 16-hex SHA-256 of its file contents and rewrites `./snippets/<old>/` imports in the
-# generated JS and `.d.ts` glue. Keeps Vite-clean static relative paths (no `?v=` on snippets)
-# while ensuring a CDN never serves a stale snippet when JS changes under the same crate hash.
+# generated JS, `.d.ts`, and `_bg.wasm` Import Section (`section id == 2`). Keeps Vite-clean
+# static relative paths (no `?v=` on snippets) while ensuring a CDN never serves a stale
+# snippet when JS changes under the same crate hash and keeping wasm import descriptors in sync.
 content_address_snippets() {
     local bindgen_dir=$1 out_name=$2
-    [[ -d "$bindgen_dir/snippets" || -L "$bindgen_dir/snippets" ]] || return 0
     python3 - "$bindgen_dir" "$out_name" <<'PY'
-import hashlib, os, pathlib, re, shutil, sys
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import sys
 
-bindgen_dir = pathlib.Path(sys.argv[1])
-out_name = sys.argv[2]
-snippets_dir = bindgen_dir / "snippets"
-if snippets_dir.is_symlink():
-    sys.exit(f"refusing symlink in wasm-bindgen snippets: {snippets_dir.relative_to(bindgen_dir).as_posix()}")
-if not snippets_dir.is_dir():
-    sys.exit(0)
+WASM_MAGIC = b"\x00asm"
+WASM_VERSION = b"\x01\x00\x00\x00"
+SNIPPET_SPEC_RE = re.compile(
+    r"'((?:\./)?snippets/)([^/'\r\n]+)/([^'\r\n]+)'"
+    r'|"((?:\./)?snippets/)([^/"\r\n]+)/([^"\r\n]+)"'
+)
 
-for dirpath, dirnames, filenames in os.walk(snippets_dir, followlinks=False):
-    for name in sorted(dirnames) + sorted(filenames):
-        p = pathlib.Path(dirpath) / name
-        if p.is_symlink():
-            sys.exit(f"refusing symlink in wasm-bindgen snippets: {p.relative_to(bindgen_dir).as_posix()}")
+
+def _unpack_snippet_match(match: re.Match[str]) -> tuple[str, str, str, str]:
+    if match.group(1) is not None:
+        return "'", match.group(1), match.group(2), match.group(3)
+    return '"', match.group(4), match.group(5), match.group(6)
 
 
 def hash_tree(root: pathlib.Path) -> str:
@@ -824,41 +828,368 @@ def hash_tree(root: pathlib.Path) -> str:
     return h.hexdigest()[:16]
 
 
-renames = {}
-entries = sorted(
-    (d for d in snippets_dir.iterdir() if d.is_dir()),
-    key=lambda d: d.name,
-)
-for d in entries:
-    digest = hash_tree(d)
-    prefix = re.sub(r"-[0-9a-f]{16}$", "", d.name)
-    new_name = f"{prefix}-{digest}"
-    if new_name == d.name:
-        continue
-    target = snippets_dir / new_name
-    if target.exists():
-        shutil.rmtree(d)
-    else:
-        d.rename(target)
-    renames[d.name] = new_name
+def encode_u32_leb128(value: int) -> bytes:
+    if value < 0 or value > 0xFFFFFFFF:
+        raise ValueError(f"wasm u32 value out of range: {value}")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
 
-if not renames:
-    sys.exit(0)
 
-pattern = re.compile(
-    r"(['\"])\./snippets/("
-    + "|".join(re.escape(old) for old in sorted(renames, key=len, reverse=True))
-    + r")/"
-)
+def read_u32_leb128(buf: bytes, pos: int, end: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    for _ in range(5):
+        if pos >= end:
+            raise ValueError("truncated wasm u32 LEB128")
+        byte = buf[pos]
+        pos += 1
+        if shift == 28 and (byte & 0xF0) != 0:
+            raise ValueError("wasm u32 LEB128 overflow")
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("wasm u32 LEB128 overflow")
 
-for fname in (f"{out_name}.js", f"{out_name}.d.ts"):
-    fpath = bindgen_dir / fname
-    if not fpath.is_file():
-        continue
-    text = fpath.read_text(encoding="utf-8")
-    updated = pattern.sub(lambda m: f"{m.group(1)}./snippets/{renames[m.group(2)]}/", text)
-    if updated != text:
-        fpath.write_text(updated, encoding="utf-8", newline="\n")
+
+def skip_u64_leb128(buf: bytes, pos: int, end: int) -> int:
+    shift = 0
+    for _ in range(10):
+        if pos >= end:
+            raise ValueError("truncated wasm u64 LEB128")
+        byte = buf[pos]
+        pos += 1
+        if shift == 63 and (byte & 0xFE) != 0:
+            raise ValueError("wasm u64 LEB128 overflow")
+        if (byte & 0x80) == 0:
+            return pos
+        shift += 7
+    raise ValueError("wasm u64 LEB128 overflow")
+
+
+def skip_s33_leb128(buf: bytes, pos: int, end: int) -> int:
+    shift = 0
+    for _ in range(5):
+        if pos >= end:
+            raise ValueError("truncated wasm s33 LEB128")
+        byte = buf[pos]
+        pos += 1
+        if shift == 28:
+            if (byte & 0x80) != 0:
+                raise ValueError("wasm s33 LEB128 overflow")
+            expected_hi = 0x60 if (byte & 0x10) != 0 else 0x00
+            if (byte & 0x60) != expected_hi:
+                raise ValueError("wasm s33 LEB128 overflow")
+            return pos
+        if (byte & 0x80) == 0:
+            return pos
+        shift += 7
+    raise ValueError("wasm s33 LEB128 overflow")
+
+
+def skip_ref_type(buf: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm reference type")
+    byte = buf[pos]
+    pos += 1
+    if 0x69 <= byte <= 0x74:
+        return pos
+    if byte in (0x63, 0x64):
+        return skip_s33_leb128(buf, pos, end)
+    raise ValueError(f"unsupported wasm reference type: 0x{byte:02x}")
+
+
+def skip_val_type(buf: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm value type")
+    byte = buf[pos]
+    if 0x7B <= byte <= 0x7F:
+        return pos + 1
+    return skip_ref_type(buf, pos, end)
+
+
+def skip_limits(buf: bytes, pos: int, end: int, *, is_memory: bool) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm limits")
+    flags = buf[pos]
+    pos += 1
+    allowed_mask = 0x0F if is_memory else 0x05
+    if flags & ~allowed_mask:
+        kind_label = "memory" if is_memory else "table"
+        raise ValueError(f"unsupported wasm {kind_label} limits flags: 0x{flags:02x}")
+    has_max = bool(flags & 0x01)
+    is_shared = bool(flags & 0x02)
+    is_64 = bool(flags & 0x04)
+    has_page_size = bool(flags & 0x08)
+    if is_shared and not has_max:
+        raise ValueError("invalid wasm shared limits without maximum")
+    pos = skip_u64_leb128(buf, pos, end) if is_64 else read_u32_leb128(buf, pos, end)[1]
+    if has_max:
+        pos = skip_u64_leb128(buf, pos, end) if is_64 else read_u32_leb128(buf, pos, end)[1]
+    if has_page_size:
+        page_size_log2, pos = read_u32_leb128(buf, pos, end)
+        if page_size_log2 not in (0, 16):
+            raise ValueError(f"unsupported wasm memory page size exponent: {page_size_log2}")
+    return pos
+
+
+def skip_import_desc(buf: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm import descriptor")
+    kind = buf[pos]
+    pos += 1
+    if kind == 0x00:
+        _, pos = read_u32_leb128(buf, pos, end)
+        return pos
+    if kind == 0x01:
+        pos = skip_ref_type(buf, pos, end)
+        return skip_limits(buf, pos, end, is_memory=False)
+    if kind == 0x02:
+        return skip_limits(buf, pos, end, is_memory=True)
+    if kind == 0x03:
+        pos = skip_val_type(buf, pos, end)
+        if pos >= end:
+            raise ValueError("truncated wasm global mutability")
+        mut = buf[pos]
+        if mut not in (0x00, 0x01):
+            raise ValueError(f"invalid wasm global mutability: 0x{mut:02x}")
+        return pos + 1
+    if kind == 0x04:
+        if pos >= end:
+            raise ValueError("truncated wasm tag attribute")
+        attr = buf[pos]
+        if attr != 0x00:
+            raise ValueError(f"unsupported wasm tag attribute: 0x{attr:02x}")
+        _, pos = read_u32_leb128(buf, pos + 1, end)
+        return pos
+    raise ValueError(f"unsupported wasm import kind: 0x{kind:02x}")
+
+
+def resolve_snippet_file(snippets_dir: pathlib.Path, folder: str, rel_path: str) -> pathlib.Path:
+    if not folder or folder in (".", "..") or "/" in folder or "\\" in folder:
+        raise ValueError(f"invalid snippet folder name: {folder!r}")
+    parts = pathlib.PurePosixPath(rel_path).parts
+    if not parts or rel_path.startswith("/") or "\\" in rel_path or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"invalid snippet relative path: {rel_path!r}")
+    target = (snippets_dir / folder).joinpath(*parts)
+    if not target.is_file():
+        raise ValueError(f"missing snippet file: snippets/{folder}/{rel_path}")
+    return target
+
+
+def rewrite_wasm_snippet_imports(
+    buf: bytes,
+    renames: dict[str, str],
+    valid_dirs: set[str] | None = None,
+    snippets_dir: pathlib.Path | None = None,
+) -> tuple[bytes, bool]:
+    if len(buf) < 8 or buf[:4] != WASM_MAGIC:
+        raise ValueError("invalid wasm module: bad magic header")
+    if buf[4:8] != WASM_VERSION:
+        raise ValueError("invalid wasm module: unsupported version")
+
+    out = bytearray(buf[:8])
+    pos = 8
+    total = len(buf)
+    seen_import_section = False
+    changed = False
+
+    while pos < total:
+        section_start = pos
+        sid = buf[pos]
+        if sid > 13:
+            raise ValueError(f"unsupported wasm section id: {sid}")
+        pos += 1
+        section_size, payload_start = read_u32_leb128(buf, pos, total)
+        payload_end = payload_start + section_size
+        if payload_end > total:
+            raise ValueError(f"truncated wasm section {sid}")
+
+        if sid != 2:
+            out.extend(buf[section_start:payload_end])
+            pos = payload_end
+            continue
+
+        if seen_import_section:
+            raise ValueError("duplicate wasm import section")
+        seen_import_section = True
+
+        import_count, q = read_u32_leb128(buf, payload_start, payload_end)
+        new_payload = bytearray(encode_u32_leb128(import_count))
+        section_changed = False
+
+        for _ in range(import_count):
+            mod_len, q = read_u32_leb128(buf, q, payload_end)
+            mod_end = q + mod_len
+            if mod_end > payload_end:
+                raise ValueError("truncated wasm import module name")
+            try:
+                mod_name = buf[q:mod_end].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("invalid UTF-8 in wasm import module name") from exc
+            q = mod_end
+
+            field_len_start = q
+            field_len, q = read_u32_leb128(buf, q, payload_end)
+            field_end = q + field_len
+            if field_end > payload_end:
+                raise ValueError("truncated wasm import field name")
+            try:
+                buf[q:field_end].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("invalid UTF-8 in wasm import field name") from exc
+            q = field_end
+
+            q = skip_import_desc(buf, q, payload_end)
+            rest_bytes = buf[field_len_start:q]
+
+            new_mod_name = mod_name
+            if mod_name.startswith("./snippets/") or mod_name.startswith("snippets/"):
+                prefix_slash = "./snippets/" if mod_name.startswith("./snippets/") else "snippets/"
+                tail = mod_name[len(prefix_slash):]
+                if "/" not in tail:
+                    raise ValueError(f"malformed wasm snippet import module: {mod_name!r}")
+                folder, rel = tail.split("/", 1)
+                if not folder or not rel:
+                    raise ValueError(f"malformed wasm snippet import module: {mod_name!r}")
+                new_folder = renames.get(folder, folder)
+                if valid_dirs is not None and new_folder not in valid_dirs:
+                    raise ValueError(f"unresolved wasm snippet import module: {mod_name!r} -> {new_folder!r}")
+                if snippets_dir is not None:
+                    resolve_snippet_file(snippets_dir, new_folder, rel)
+                if new_folder != folder:
+                    new_mod_name = f"{prefix_slash}{new_folder}/{rel}"
+                    section_changed = True
+
+            new_mod_raw = new_mod_name.encode("utf-8")
+            new_payload.extend(encode_u32_leb128(len(new_mod_raw)))
+            new_payload.extend(new_mod_raw)
+            new_payload.extend(rest_bytes)
+
+        if q != payload_end:
+            raise ValueError("trailing bytes in wasm import section")
+
+        if section_changed:
+            out.append(2)
+            out.extend(encode_u32_leb128(len(new_payload)))
+            out.extend(new_payload)
+            changed = True
+        else:
+            out.extend(buf[section_start:payload_end])
+
+        pos = payload_end
+
+    return (bytes(out) if changed else buf), changed
+
+
+def content_address_snippets_dir(bindgen_dir: pathlib.Path, out_name: str) -> dict[str, str]:
+    snippets_dir = bindgen_dir / "snippets"
+    if snippets_dir.is_symlink():
+        raise ValueError(
+            f"refusing symlink in wasm-bindgen snippets: {snippets_dir.relative_to(bindgen_dir).as_posix()}"
+        )
+    if snippets_dir.exists() and not snippets_dir.is_dir():
+        raise ValueError(
+            f"wasm-bindgen snippets path is not a directory: {snippets_dir.relative_to(bindgen_dir).as_posix()}"
+        )
+
+    renames: dict[str, str] = {}
+    valid_dirs: set[str] = set()
+
+    if snippets_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(snippets_dir, followlinks=False):
+            for name in sorted(dirnames) + sorted(filenames):
+                p = pathlib.Path(dirpath) / name
+                if p.is_symlink():
+                    raise ValueError(
+                        f"refusing symlink in wasm-bindgen snippets: {p.relative_to(bindgen_dir).as_posix()}"
+                    )
+
+        staged: list[tuple[pathlib.Path, str, str]] = []
+        entries = sorted(
+            (d for d in snippets_dir.iterdir() if d.is_dir()),
+            key=lambda d: d.name,
+        )
+        stage_idx = 0
+        for d in entries:
+            digest = hash_tree(d)
+            prefix = re.sub(r"-[0-9a-f]{16}$", "", d.name)
+            new_name = f"{prefix}-{digest}"
+            if new_name == d.name:
+                continue
+            while True:
+                stage_path = snippets_dir / f".stage-{stage_idx}"
+                stage_idx += 1
+                if not stage_path.exists() and not stage_path.is_symlink():
+                    break
+            d.rename(stage_path)
+            staged.append((stage_path, d.name, new_name))
+            renames[d.name] = new_name
+
+        for stage_path, _old_name, new_name in staged:
+            target = snippets_dir / new_name
+            if target.exists():
+                shutil.rmtree(stage_path)
+            else:
+                stage_path.rename(target)
+
+        valid_dirs = {d.name for d in snippets_dir.iterdir() if d.is_dir()}
+
+    def _replace_snippet(match: re.Match[str]) -> str:
+        quote, prefix, folder, rel = _unpack_snippet_match(match)
+        return f"{quote}{prefix}{renames.get(folder, folder)}/{rel}{quote}"
+
+    for fname in (f"{out_name}.js", f"{out_name}.d.ts"):
+        fpath = bindgen_dir / fname
+        if not fpath.is_file():
+            continue
+        text = fpath.read_text(encoding="utf-8")
+        updated = SNIPPET_SPEC_RE.sub(_replace_snippet, text) if renames else text
+        for m in SNIPPET_SPEC_RE.finditer(updated):
+            _quote, prefix, folder, rel = _unpack_snippet_match(m)
+            if folder not in valid_dirs:
+                raise ValueError(f"unresolved snippet import {prefix}{folder}/{rel!r} in {fname}")
+            resolve_snippet_file(snippets_dir, folder, rel)
+        if updated != text:
+            fpath.write_text(updated, encoding="utf-8", newline="\n")
+
+    wasm_path = bindgen_dir / f"{out_name}_bg.wasm"
+    if not wasm_path.is_file():
+        raise ValueError(f"missing wasm binary beside snippets: {wasm_path.name}")
+    wasm_bytes = wasm_path.read_bytes()
+    updated_wasm, wasm_changed = rewrite_wasm_snippet_imports(
+        wasm_bytes,
+        renames,
+        valid_dirs=valid_dirs,
+        snippets_dir=snippets_dir if snippets_dir.is_dir() else None,
+    )
+    if wasm_changed:
+        wasm_path.write_bytes(updated_wasm)
+
+    return renames
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        sys.stderr.write("usage: content_address_snippets <bindgen_dir> <out_name>\n")
+        return 2
+    try:
+        content_address_snippets_dir(pathlib.Path(argv[1]), argv[2])
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
 PY
 }
 

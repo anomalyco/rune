@@ -1,0 +1,1 @@
+- Web: `scripts/web-build.sh` now also rewrites `./snippets/...` and `snippets/...` module names inside `_bg.wasm`'s Import Section (`section id == 2`) when content-addressing `wasm-bindgen` snippet folders, fixing `WebAssembly.instantiate()` failures (`module is not an object or function`) introduced by `#7190`.
