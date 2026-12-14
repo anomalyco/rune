@@ -233,16 +233,4 @@ impl WrapGlide {
         let Path::Wrap(delta) = &self.path else { return [0.0; 2] };
         delta.get(at).filter(|d| d[0].is_finite()).map_or([0.0; 2], |d| [d[0] * self.ink[0], d[1] * self.ink[1]])
     }
-
-    pub(in crate::runtime) fn place(&self, quads: &mut [GlyphQuad], raster: f32) {
-        for q in quads {
-            let [dx, dy] = self.offset(q.byte as usize).map(|v| v * raster);
-            q.rect[0] += dx;
-            q.rect[1] += dy;
-            if let Some(outline) = &mut q.outline {
-                outline.pen[0] += dx;
-                outline.pen[1] += dy;
-            }
-        }
-    }
 }

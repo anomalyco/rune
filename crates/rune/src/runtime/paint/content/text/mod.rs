@@ -91,6 +91,7 @@ impl RuntimeCore {
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
         let has_path = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_path);
         let mut opening = None;
+        let mut rtl_opening = false;
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
@@ -126,7 +127,7 @@ impl RuntimeCore {
                 let [w, h] = b.raw_size;
                 let dw = (n.local.w - w) * s;
                 dx = self.motion.wrap_glides.get(&node_id).and_then(|g| g.line_shift()).unwrap_or(-dw * anchor);
-                if dw != 0.0 && tk == 1.0 && scale_motion == ScaleMotion::Still {
+                if snaps && dw != 0.0 && tk == 1.0 && scale_motion == ScaleMotion::Still {
                     // Follow the same exact sample as the width. The snapped box
                     // eases between two rounding corrections during reflow.
                     x0 = r_exact[0] + (b.rigid_shift[0] - b.rigid[0]);
@@ -136,6 +137,7 @@ impl RuntimeCore {
                     // relative to the translated ink, in layout pixels.
                     // A rounded mask can carry the rectangular cut on a layer.
                     let clip = self.paint.inh_clip_of(&self.paint.inh_scratch[p]);
+                    rtl_opening = flow.flow() == Flow::Rtl && dw + dx != 0.0;
                     opening = Some(Opening { gain: [-dx, dw + dx, (n.local.h - h) * s], clip, words: Vec::new() });
                 }
             }
@@ -160,7 +162,8 @@ impl RuntimeCore {
         let (glide, off) = if can_subpx_glide {
             // Resolve the moving alignment together with the box. Quantizing
             // its contribution into every resting pen would make the line wobble.
-            let x = if opening.is_some() { origin[0] } else { r[0] };
+            // The fractional resting bearing belongs to the font, not the spring.
+            let x = if opening.is_some() { origin[0] - exact_off[0] } else { r[0] };
             let ox = if gliding || rigid_gliding[0] || aligning { x - x.round() } else { 0.0 };
             let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
             let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
@@ -178,7 +181,7 @@ impl RuntimeCore {
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
                 || rotated
-                || (self.text.outline_gliding() && (subpx_glide || self.motion.wrap_glides.contains_key(&node_id))));
+                || (self.text.outline_gliding() && (subpx_glide || rtl_opening || self.motion.wrap_glides.contains_key(&node_id))));
         let place_masks = if has_grad || has_path {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false

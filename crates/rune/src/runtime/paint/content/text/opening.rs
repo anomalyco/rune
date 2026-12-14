@@ -11,12 +11,25 @@ pub(super) struct Opening {
 // Only decorated text needs the word windows after emitting its glyphs.
 pub(super) struct Word {
     line: u32,
-    window: [f32; 2],
+    ink: [f32; 2],
+    neighbors: [f32; 2],
     bytes: [u32; 2],
     dx: f32,
     alpha: f32,
 }
 
+impl Word {
+    // Only split a decoration *between* words that it actually covers.
+    // Otherwise a leading icon or pill padding belongs to the preceding word.
+    fn portion(&self, left: f32, right: f32) -> Option<(f32, f32)> {
+        let [x0, x1] = self.ink;
+        if x1 <= left || x0 >= right { return None; }
+        let [prev, next] = self.neighbors;
+        let lo = if prev > left { left.max(((prev + x0) * 0.5).round()) } else { left };
+        let hi = if next < right { right.min(((x1 + next) * 0.5).round()) } else { right };
+        (lo < hi).then_some((lo, hi))
+    }
+}
 pub(super) fn breakable_space(c: char) -> bool {
     // Non-breaking glue includes the narrow pads around inline code.
     c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
@@ -49,23 +62,24 @@ impl Opening {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn word(
-        &mut self, leaf: &TextLeaf, line: u32, shift: f32, [lo, hi]: [f32; 2],
+        &mut self, leaf: &TextLeaf, line: u32, shift: f32, neighbors: [f32; 2],
         mut ink: [f32; 3], alpha: f32, bytes: [u32; 2], decos: &[PaintedDeco], rich: bool,
     ) -> f32 {
         // Determine rest clipping from the union, not the narrowest piece.
         // A short strike on an overflowing word must not hide that word.
         let dx = shift * leaf.tk;
+        let mut word = Word { line, ink: [ink[0], ink[1]], neighbors, bytes, dx, alpha };
         let start = decos.partition_point(|d| d.line_index < line);
         for d in decos[start..].iter().take_while(|d| d.line_index == line) {
             let [x, y, w, h] = d.rect;
-            let (left, right) = ((x + dx).max(lo), (x + dx + w).min(hi));
-            if left < right {
+            if let Some((left, right)) = word.portion(x + dx, x + dx + w) {
                 ink = [ink[0].min(left), ink[1].max(right), ink[2].max(y + h)];
             }
         }
         let alpha = alpha.min(self.visible(leaf, shift, ink));
         if rich {
-            self.words.push(Word { line, window: [lo, hi], bytes, dx, alpha });
+            word.alpha = alpha;
+            self.words.push(word);
         }
         alpha
     }
@@ -78,9 +92,8 @@ impl Opening {
         let [x, y, w, h] = d.rect;
         let x = x + first.dx;
         let parts = line.iter().filter_map(|word| {
-            let left = x.max(word.window[0]);
-            let right = (x + w).min(word.window[1]);
-            if left >= right || word.alpha <= 0.0 { return None; }
+            if word.alpha <= 0.0 { return None; }
+            let (left, right) = word.portion(x, x + w)?;
             let a = word.alpha * reveal(d.byte.clamp(word.bytes[0], word.bytes[1]));
             (a > 0.0).then_some((left, right, a))
         });

@@ -386,14 +386,14 @@ fn aligned_overflow_uses_the_real_pen_phase_in_stationary_and_moving_columns() {
                 }).expect("missing leading digit");
                 if g.radii[3] > 0.0 {
                     assert!(outline);
-                    // Test active translation against the exact cell edge. At
-                    // rest a warming outline uses the atlas's quantized pen.
-                    if (cell.target[2] - w).abs() > 0.05 {
-                        let delta = g.radii[0] - 2.0 * (x + 12.0);
-                        assert!(delta.abs() < 0.025,
-                            "pen error {delta}px in {j} at {tick}: {:?}, cell {x} {w}", g.radii);
-                        if cell.target[2] - w > 10.0 { *count += 1; }
-                    }
+                    // Windfoil keeps the resting quarter-pixel pen through
+                    // the last sample, including the atlas handoff.
+                    let target = 2.0 * (cell.target[0] + 12.0);
+                    let pen = (target * 4.0).round() / 4.0 + 2.0 * (x - cell.target[0]);
+                    let delta = g.radii[0] - pen;
+                    assert!(delta.abs() < 0.025,
+                        "pen error {delta}px in {j} at {tick}: {:?}, cell {x} {w}", g.radii);
+                    if cell.target[2] - w > 10.0 { *count += 1; }
                 } else {
                     assert_eq!(g.rect[0].fract(), 0.0, "fractional atlas origin in {j} at {tick}: {:?}", g.rect);
                 }
@@ -423,9 +423,15 @@ fn code_padding_does_not_split_the_word_or_erase_an_overwide_partial_strike() {
 
 #[test]
 fn fading_pill_keeps_its_logo_outline_and_background_behind_its_ink() {
+    for prefix in ["", "See "] {
+        check_fading_pill(prefix);
+    }
+}
+
+fn check_fading_pill(prefix: &str) {
     use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_RECT};
     let mut rt = card("| A | B |\n|---|---|\n");
-    append(&mut rt, "| 11111111111111111111 | 2222222222 |\n| [cargo test](plugin:chip) | 1 |");
+    append(&mut rt, &format!("| 11111111111111111111 | 2222222222 |\n| {prefix}[cargo test](plugin:chip) | 1 |"));
     let mut fading = false;
     for tick in 0..140 {
         rt.frame(1.0 / 480.0);
@@ -437,7 +443,7 @@ fn fading_pill_keeps_its_logo_outline_and_background_behind_its_ink() {
                 && gw > 0.0 && gh > 0.0
         });
         let shapes: Vec<_> = row().filter(|(_, g)| g.params[1] == KIND_RECT && g.params[0] > 0.0 && g.border[3] > 0.0).collect();
-        let first = row().find(|(_, g)| g.params[1] == KIND_GLYPH && g.fill[3] > 0.0);
+        let first = row().filter(|(_, g)| g.params[1] == KIND_GLYPH && g.fill[3] > 0.0).nth(prefix.trim().len());
         let logo = row().find(|(_, g)| g.params[1] == KIND_IMAGE && g.fill[3] > 0.0);
         assert_eq!(first.is_some(), logo.is_some(), "detached logo at {tick}");
         assert_eq!(first.is_none(), shapes.is_empty(), "detached background at {tick}");
