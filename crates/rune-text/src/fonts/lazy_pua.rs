@@ -544,6 +544,21 @@ impl TextSystem {
         }
     }
 
+    /// Materialized lazy PUA family names currently active on this `TextSystem` (empty with zero
+    /// allocations when none have materialized yet).
+    pub(crate) fn active_lazy_pua_families(&self) -> Vec<String> {
+        if self.isolated {
+            self.local_lazy_pua
+                .as_deref()
+                .map(|s| s.families().to_vec())
+                .unwrap_or_default()
+        } else if has_families() {
+            materialized_families()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Returns PUA byte ranges in `text` alongside materialized lazy PUA family names active on
     /// this `TextSystem` (checks feature state first so opt-out apps pay zero text scans).
     pub(crate) fn lazy_pua_families_for(&self, text: &str) -> (Vec<Range<usize>>, Vec<String>) {

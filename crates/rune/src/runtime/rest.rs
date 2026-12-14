@@ -252,6 +252,7 @@ impl RuntimeCore {
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge(None);
+        self.tree.clear_seen_scratch();
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
         rune_core::shrink_tracked_slab();
@@ -343,9 +344,9 @@ impl RuntimeCore {
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
-        self.tree.rest(drop_spare, Some(&self.commit.memo));
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
+        self.tree.rest(drop_spare, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -369,8 +370,8 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
         self.prune_path_ids();
-        self.tree.rest(true, Some(&self.commit.memo));
         self.commit.trim_after_view_close();
+        self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
             self.paint.keep.cycles.bump_paint();
@@ -426,8 +427,8 @@ impl RuntimeCore {
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
-        self.tree.rest(true, Some(&self.commit.memo));
         self.commit.rest();
+        self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.rest() {
             self.paint.keep.cycles.bump_paint();

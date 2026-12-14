@@ -366,7 +366,9 @@ impl RuntimeCore {
         // so small views avoid `RawVec` 2× doubling, large scenes avoid `Malloc Large` VM-region
         // churn, and swaps never copy stale peak capacity.
         self.instances.clear();
-        reserve_twin_headroom(&mut self.instances, k.instances.len(), 64);
+        let prev_inst = k.instances.len();
+        reserve_twin_headroom(&mut self.instances, prev_inst.max(usize::from(!self.tree.nodes.is_empty())), 64);
+        reserve_twin_headroom(&mut k.instances, prev_inst, 64);
         use std::mem::swap;
         if self.track_marks {
             swap(&mut self.marks, &mut k.marks);

@@ -74,7 +74,8 @@ impl RuntimeCore {
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
-        let mut patched = Vec::new();
+        let mut patched = std::mem::take(&mut self.paint.keep.cycles.quiet_patched);
+        patched.clear();
         self.sample_cycle_slots(&mut patched);
         let spliced_shape = shape_plan.is_some();
         self.paint.keep.cycles.shape_spliced = spliced_shape;
@@ -95,8 +96,11 @@ impl RuntimeCore {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
+        patched.clear();
+        self.paint.keep.cycles.quiet_patched = patched;
         self.sync_idle_stamp_after_loop_step(stamp_snap, false, spliced_shape);
-        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) {
+        let ambient_dt = self.ambient.map(|a| self.paint.keep.cycles.ambient_period.unwrap_or_else(|| f64::from(a)));
+        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), ambient_dt) {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }
         if let Some((_, blink_due)) = self.edit.caret_blink.due() {

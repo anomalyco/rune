@@ -110,6 +110,8 @@ pub(crate) struct TreeState {
     pub(crate) tables: NodeTables,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
+    /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
+    seen_scratch: std::cell::RefCell<HashSet<usize>>,
 }
 
 /// Previous paint's hit/order/text-row metadata snapshot used by `update_hit_geom_gens`.
@@ -287,6 +289,7 @@ impl TreeState {
             exit_slots: HashMap::default(),
             tables: NodeTables::default(),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
+            seen_scratch: std::cell::RefCell::new(HashSet::default()),
         }
     }
 

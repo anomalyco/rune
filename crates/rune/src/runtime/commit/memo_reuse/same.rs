@@ -262,11 +262,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         focus,
         memo: _,
         input,
-        transition,
         a11y,
         label,
         help,
-        motion,
+        trace_name,
+        trace_namespace,
         time_scale,
         scroll,
         scroll_axes,
@@ -280,11 +280,11 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     crate::cold::Cold::ptr_eq(&a.focus, focus)
         && a.input.is_none()
         && input.is_none()
-        && opt_box_eq(&a.transition, transition)
         && a.a11y == *a11y
         && a.label == *label
         && a.help == *help
-        && a.motion == *motion
+        && a.trace_name == *trace_name
+        && a.trace_namespace == *trace_namespace
         && a.time_scale == *time_scale
         && a.scroll == *scroll
         && a.scroll_axes == *scroll_axes
@@ -302,8 +302,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
     let crate::el::ElRare {
         looping,
         loop_times,
-        trace_name,
-        trace_namespace,
+        transition,
+        motion,
         ride_bottom,
         role,
         live,
@@ -381,8 +381,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
     } = b;
     opt_box_eq(&a.looping, looping)
         && a.loop_times == *loop_times
-        && a.trace_name == *trace_name
-        && a.trace_namespace == *trace_namespace
+        && opt_box_eq(&a.transition, transition)
+        && a.motion == *motion
         && a.ride_bottom == *ride_bottom
         && a.role == *role
         && a.live.is_empty()

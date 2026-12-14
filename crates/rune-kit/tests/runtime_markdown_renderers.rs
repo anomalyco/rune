@@ -120,7 +120,7 @@ fn global_runtime_markdown_renderers_wake_and_redraw_open_document() {
     rt.frame(1.0 / 60.0);
 
     let after = rt.elements();
-    let after_keys: Vec<&str> = after.iter().filter_map(|e| e.key.as_deref()).collect();
+    let after_keys: Vec<&str> = after.iter().filter(|e| !e.exiting).filter_map(|e| e.key.as_deref()).collect();
     assert!(after_keys.contains(&"runtime-diagram"), "mermaid redrawn: {after_keys:?}");
     assert!(after_keys.contains(&"source"), "unsupported mermaid falls back to code: {after_keys:?}");
     assert!(after_keys.contains(&"runtime-math"), "math fence redrawn: {after_keys:?}");

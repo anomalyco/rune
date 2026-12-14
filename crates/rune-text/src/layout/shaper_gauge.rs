@@ -57,6 +57,7 @@ impl Drop for ShaperGaugeDrop {
 /// overhead on layout cache hits and when gauges are disabled.
 pub(crate) struct TrackedLayoutCx {
     cx: parley::LayoutContext<Ink>,
+    dirty: bool,
     _sync_on_drop: ShaperGaugeDrop,
 }
 
@@ -64,11 +65,15 @@ impl TrackedLayoutCx {
     /// Creates a fresh empty context (0 retained shaper bytes; skips syncing the gauge).
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { cx: parley::LayoutContext::new(), _sync_on_drop: ShaperGaugeDrop }
+        Self { cx: parley::LayoutContext::new(), dirty: false, _sync_on_drop: ShaperGaugeDrop }
     }
 
     #[inline]
     pub(crate) fn reset(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
         self.cx = parley::LayoutContext::new();
         sync_shaper_gauge();
     }
@@ -82,7 +87,10 @@ impl Deref for TrackedLayoutCx {
 
 impl DerefMut for TrackedLayoutCx {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.cx }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        &mut self.cx
+    }
 }
 
 #[cfg(test)]

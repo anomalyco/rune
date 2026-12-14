@@ -156,7 +156,7 @@ impl RuntimeCore {
         let now = self.t;
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let glyph_count = 0usize;
-        let ambient: Option<f32> = None;
+        let ambient: Option<f64> = None;
         // Retain scope capacity across frames. Records preserve absolute instance indices
         // for images, video insertions, retained springs and compositor list ranges.
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
@@ -215,7 +215,7 @@ impl RuntimeCore {
         mut active_cache: Option<ActiveCache>,
         mut glyph_count: usize,
         video_signature: u64,
-        mut ambient: Option<f32>,
+        mut ambient: Option<f64>,
     ) -> bool {
         if self.paint.is_masked_snapshot_pass() {
             self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
@@ -299,7 +299,8 @@ impl RuntimeCore {
         if self.track_marks { self.marks.resize(self.instances.len(), 0); }
         self.finish_upload_prefix_frame();
         self.stats.glyphs = glyph_count;
-        self.ambient = ambient;
+        self.paint.keep.cycles.ambient_period = ambient;
+        self.ambient = ambient.map(|dt| dt as f32);
         // A live transform can change hover paint with no handler and no running spring.
         // Retarget from the new geometry and schedule the frame that samples that paint. A
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to

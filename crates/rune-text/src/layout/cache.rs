@@ -6,9 +6,8 @@ mod pool;
 mod tracker;
 pub(crate) use fast::{KeyMap, L1Cache, ShapeIndex};
 use pool::LayoutPool;
-pub(crate) use tracker::{CacheValue, LayoutTracker, layout_heap_bytes};
+pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::{Ink, Layout};
@@ -49,7 +48,7 @@ pub(crate) struct Cache<T> {
     bytes: u64,
     direct_bytes: u64,
     gauge: procwatch::Lease,
-    tracker: Rc<RefCell<LayoutTracker>>,
+    tracker: LayoutTrackerHandle,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
@@ -58,7 +57,7 @@ pub(crate) struct Cache<T> {
 }
 
 impl<T> Cache<T> {
-    pub(crate) fn with_tracker(tracker: Rc<RefCell<LayoutTracker>>) -> Self {
+    pub(crate) fn with_tracker(tracker: LayoutTrackerHandle) -> Self {
         Self {
             hints: None,
             recycle: None,
@@ -150,13 +149,13 @@ impl<T> Cache<T> {
     pub(crate) fn gauge_bytes(&self) -> usize {
         self.gauge
             .bytes()
-            .saturating_add(self.tracker.borrow().active_gauge_bytes())
+            .saturating_add(self.tracker.with_or_default(LayoutTracker::active_gauge_bytes))
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn tracked_active_bytes(&self) -> usize {
-        self.tracker.borrow().active_gauge_bytes()
+        self.tracker.with_or_default(LayoutTracker::active_gauge_bytes)
     }
 
     #[inline]
@@ -188,26 +187,26 @@ impl<T> Cache<T> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_bytes(&self) -> usize {
-        self.tracker.borrow().detached_bytes()
+        self.tracker.with_or_default(LayoutTracker::detached_bytes)
     }
 
     /// Prunes evicted `Weak` layout handles whose last external `Rc` has dropped, releasing their
     /// `LAYOUTS_GAUGE` bytes promptly.
     #[inline]
     pub(crate) fn prune_detached(&mut self) {
-        self.tracker.borrow_mut().prune_detached();
+        self.tracker.with_mut(LayoutTracker::prune_detached);
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_count(&self) -> usize {
-        self.tracker.borrow().detached_len()
+        self.tracker.with_or_default(LayoutTracker::detached_len)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn detached_gauge_bytes(&self) -> usize {
-        self.tracker.borrow().detached_gauge_bytes()
+        self.tracker.with_or_default(LayoutTracker::detached_gauge_bytes)
     }
 
     #[inline]

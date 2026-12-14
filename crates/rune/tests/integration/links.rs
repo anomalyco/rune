@@ -331,6 +331,9 @@ fn text_input_link_click_opens_and_shows_pointer_cursor() {
     assert_ne!(rt.state.edit.anchor, rt.state.edit.focus, "shift-click selects");
     assert_eq!(rt.state.opened.len(), 2, "shift-click must not open the link");
 
+    // Collapse the Shift-click selection before checking non-handled link hover cursor, so
+    // selection-drag hover (`Cursor::Default` over selected text) does not mask `Cursor::Text`.
+    rt.state.edit.set_selection(0, 0);
     // Without on_link, hovering the link stays Cursor::Text.
     rt.state.handle_links = false;
     rt.invalidate();

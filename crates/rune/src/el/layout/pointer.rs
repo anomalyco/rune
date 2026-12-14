@@ -349,21 +349,17 @@ impl El {
         let mut outer = col().key(area.clone());
         outer.style = self.style.take_box_placement();
         if let Some(c) = self.cold.get_mut_if_some() {
-            let transition = c.transition.take();
-            let (fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
-                (std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
+            let (transition, fit, above, above_boundary) = if let Some(r) = c.rare.get_mut_if_some() {
+                (r.transition.take(), std::mem::take(&mut r.aspect_fit), r.above.take(), r.above_boundary.take())
             } else {
-                (0.0, None, None)
+                (None, 0.0, None, None)
             };
             if transition.is_some() || fit > 0.0 || above.is_some() || above_boundary.is_some() {
-                let o = outer.cold_mut();
-                o.transition = transition;
-                if fit > 0.0 || above.is_some() || above_boundary.is_some() {
-                    let r = &mut *o.rare;
-                    r.aspect_fit = fit;
-                    r.above = above;
-                    r.above_boundary = above_boundary;
-                }
+                let r = &mut *outer.cold_mut().rare;
+                r.transition = transition;
+                r.aspect_fit = fit;
+                r.above = above;
+                r.above_boundary = above_boundary;
             }
         }
         outer.vis.cold_mut().clip_to_content = true;

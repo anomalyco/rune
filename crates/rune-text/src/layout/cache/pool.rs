@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use rune_core::HashMap;
 
-use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, ShapeIndex, layout_heap_bytes};
+use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex, layout_heap_bytes};
 use crate::{Ink, Layout, ParagraphLayout};
 
 /// Maximum single-owner `parley::Layout<Ink>` buffers held in the recycle pool.
@@ -205,10 +205,7 @@ impl Cache<Rc<Layout<Ink>>> {
         self.sync_gauge();
         shapes.note_evicted(e.shape, *k);
         layout_ids.forget(&e.value);
-        {
-            let mut tr = self.tracker.borrow_mut();
-            e.value.tracker_release(&mut tr);
-        }
+        self.tracker.with_mut(|tr| e.value.tracker_release(tr));
         LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
         self.sync_recycled_gauge();
     }
@@ -221,19 +218,31 @@ impl Cache<Rc<Layout<Ink>>> {
         mut keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
     ) {
         let mut evicted = false;
-        {
-            let mut tr = self.tracker.borrow_mut();
-            for (k, e) in self.map.extract_if(|k, e| !keep(k, e)) {
-                self.bytes -= e.cost as u64;
+        let tracker = &self.tracker;
+        let map = &mut self.map;
+        let bytes = &mut self.bytes;
+        let pool = &mut self.recycle;
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
+            for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
+                *bytes -= e.cost as u64;
                 evicted = true;
                 shapes.note_evicted(e.shape, k);
                 layout_ids.forget(&e.value);
-                e.value.tracker_release(&mut tr);
+                if let Some(tr) = tr.as_deref_mut() {
+                    e.value.tracker_release(tr);
+                }
                 if recycle {
-                    LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
+                    LayoutPool::push_rc_deferred(pool, e.value, e.cost as usize);
                 }
             }
-            tr.prune_detached();
+            if let Some(tr) = tr {
+                tr.prune_detached();
+            }
+        };
+        if let Some(rc) = &tracker.0 {
+            release(Some(&mut *rc.borrow_mut()));
+        } else {
+            release(None);
         }
         if evicted {
             self.sync_gauge();
@@ -253,14 +262,25 @@ impl Cache<Rc<ParagraphLayout>> {
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
         let mut evicted = Vec::new();
-        {
-            let mut tr = self.tracker.borrow_mut();
-            for (_, e) in self.map.extract_if(|k, e| !keep(k, e)) {
-                self.bytes -= e.cost as u64;
-                e.value.tracker_release(&mut tr);
+        let tracker = &self.tracker;
+        let map = &mut self.map;
+        let bytes = &mut self.bytes;
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
+            for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
+                *bytes -= e.cost as u64;
+                if let Some(tr) = tr.as_deref_mut() {
+                    e.value.tracker_release(tr);
+                }
                 evicted.push(e.value);
             }
-            tr.prune_detached();
+            if let Some(tr) = tr {
+                tr.prune_detached();
+            }
+        };
+        if let Some(rc) = &tracker.0 {
+            release(Some(&mut *rc.borrow_mut()));
+        } else {
+            release(None);
         }
         if evicted.is_empty() {
             return;

@@ -210,8 +210,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
 }
 
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>()
-        .saturating_add(opt_box_bytes(&c.transition));
+    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
     if let Some(f) = c.focus.get() {
         bytes = bytes.saturating_add(std::mem::size_of_val(f));
     }
@@ -219,7 +218,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
         bytes = bytes.saturating_add(lbl.len());
     }
     if let Some(help) = &c.help {
-        bytes = bytes.saturating_add(help.capacity());
+        bytes = bytes.saturating_add(help.len());
     }
     if let Some(inp) = c.input.as_deref() {
         bytes = bytes
@@ -236,6 +235,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             .saturating_add(vec_cap_bytes(&r.help_icons))
             .saturating_add(vec_cap_bytes(&r.data))
             .saturating_add(opt_box_bytes(&r.looping))
+            .saturating_add(opt_box_bytes(&r.transition))
             .saturating_add(opt_box_bytes(&r.frame_motion))
             .saturating_add(opt_box_bytes(&r.opacity_motion))
             .saturating_add(opt_box_bytes(&r.transition_motion))

@@ -30,7 +30,7 @@ pub(crate) struct PaintCarry<'a> {
     native_views_len: usize,
     ca_dot_candidates_len: usize,
     host_dot_cycles_len: usize,
-    dot_cycle_ambient: Option<f32>,
+    dot_cycle_ambient: Option<f64>,
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,

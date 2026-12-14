@@ -113,21 +113,37 @@ impl TreeState {
         &self,
         memo: Option<&crate::memo::MemoCache>,
     ) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
         if let Some(cache) = memo
             && !cache.is_empty()
         {
             cache.seed_owned_rc_addrs(&mut seen);
         }
-        self.retained_bytes_inner(false, &mut seen)
+        let bytes = self.retained_bytes_inner(false, &mut seen);
+        let cap = seen.len().saturating_mul(2).max(64);
+        seen.clear();
+        if seen.capacity() > cap.saturating_mul(2).saturating_add(16) {
+            seen.shrink_to(cap);
+        }
+        bytes
+    }
+
+    /// Releases `seen_scratch` heap storage when the window hides (`release_hidden`).
+    #[inline]
+    pub(in crate::runtime) fn clear_seen_scratch(&mut self) {
+        *self.seen_scratch.get_mut() = HashSet::default();
     }
 
     /// Retained heap bytes with a boolean fallback (`memo_active`) for callers without a
     /// `MemoCache` reference; skips shared `Rc`s when `memo_active` is true.
     #[cfg(test)]
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
-        self.retained_bytes_inner(memo_active, &mut seen)
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
+        let bytes = self.retained_bytes_inner(memo_active, &mut seen);
+        seen.clear();
+        bytes
     }
 
     fn retained_bytes_inner(&self, skip_shared: bool, seen: &mut HashSet<usize>) -> usize {

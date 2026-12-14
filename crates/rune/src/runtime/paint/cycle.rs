@@ -51,6 +51,8 @@ pub(in crate::runtime) struct CyclePaint {
     /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
     /// the last paint's indices, but a retained texture still holds the old revision's pixels.
     pub(super) shape_spliced: bool,
+    pub(super) quiet_patched: Vec<u32>,
+    pub(in crate::runtime) ambient_period: Option<f64>,
     pub(super) rewind_changed: Vec<usize>,
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
@@ -450,6 +452,7 @@ impl CyclePaint {
         self.scroll_pool.shrink_to_fit();
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
+        shrink_vec(&mut self.quiet_patched, 16);
         shrink_vec(&mut self.rewind_changed, 16);
         shrink_vec(&mut self.rewind_deltas, 16);
         shrink_vec(&mut self.anchors, 16);
@@ -489,6 +492,7 @@ impl CyclePaint {
         self.has_keyed_cycle = false;
         self.has_inexact_rewind_cycle = false;
         self.shape_spliced = false;
+        self.quiet_patched.clear();
         self.rewind_changed.clear();
         self.rewind_deltas.clear();
         self.mixed = false;

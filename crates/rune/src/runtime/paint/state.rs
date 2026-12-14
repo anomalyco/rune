@@ -178,7 +178,7 @@ pub(crate) struct PaintState {
     /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
     pub(super) host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
-    pub(super) dot_cycle_ambient: Option<f32>,
+    pub(super) dot_cycle_ambient: Option<f64>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,

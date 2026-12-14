@@ -554,7 +554,7 @@ impl RuntimeCore {
     /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
     pub(super) fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         self.motion.clear_loop_wake();
-        if let Some(dt) = self.ambient.map(f64::from) {
+        if let Some(dt) = self.ambient.map(|a| self.paint.keep.cycles.ambient_period.unwrap_or_else(|| f64::from(a))) {
             self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {

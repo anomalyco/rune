@@ -457,6 +457,7 @@ impl FamilyStackCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_symbols(
     aliases: &crate::fonts::aliases::FamilyAliases,
     collection: &mut parley::fontique::Collection,
@@ -464,6 +465,7 @@ fn build_with_symbols(
     system: &[String],
     sans: &str,
     extra: &[&'static str],
+    lazy_pua: &[String],
     symbols: &[&'static str],
     math: &[&'static str],
     on_demand: &[String],
@@ -478,15 +480,30 @@ fn build_with_symbols(
     let had_alias = !raw_snapshot.is_empty()
         && resolved.iter().zip(&raw_snapshot).any(|(a, b)| a != b);
     let mut out = Vec::with_capacity(
-        resolved.len() + extra.len() + symbols.len() + math.len() + on_demand.len() + PLATFORM_FAMILY.len(),
+        resolved.len()
+            + extra.len()
+            + lazy_pua.len()
+            + symbols.len()
+            + math.len()
+            + on_demand.len()
+            + PLATFORM_FAMILY.len(),
     );
     out.extend(resolved.into_iter().map(into_owned_family));
     out.extend(
         extra
             .iter()
-            .chain(symbols.iter())
-            .chain(math)
             .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
+            .chain(
+                lazy_pua
+                    .iter()
+                    .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
+            )
+            .chain(
+                symbols
+                    .iter()
+                    .chain(math)
+                    .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+            )
             .chain(
                 on_demand
                     .iter()
@@ -525,6 +542,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let lazy_pua = ts.active_lazy_pua_families();
             let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
@@ -535,6 +553,7 @@ impl TextSystem {
                 system,
                 ts.sans.as_str(),
                 &[],
+                &lazy_pua,
                 &ts.symbol_families,
                 math,
                 &on_demand,
@@ -554,6 +573,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let lazy_pua = ts.active_lazy_pua_families();
             let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
@@ -565,6 +585,7 @@ impl TextSystem {
                 system,
                 ts.sans.as_str(),
                 mono_scripts,
+                &lazy_pua,
                 &ts.symbol_families,
                 math,
                 &on_demand,

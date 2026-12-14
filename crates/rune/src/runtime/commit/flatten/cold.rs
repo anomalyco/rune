@@ -39,14 +39,13 @@ fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
 
 #[inline]
 fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    if needs_node_rare_meta(meta) {
+    if needs_node_rare_meta(meta) || c.trace_name.is_some() {
         return true;
     }
     let Some(r) = c.rare.get() else {
         return false;
     };
-    let base = r.trace_name.is_some()
-        || r.ride_bottom.is_some()
+    let base = r.ride_bottom.is_some()
         || !r.live.is_empty()
         || r.looping.is_some()
         || r.loop_times.is_some()
@@ -172,8 +171,13 @@ macro_rules! take_field {
 }
 
 macro_rules! take_help {
-    (move, $e:expr) => { $e.map(String::into_boxed_str) };
-    (clone, $e:expr) => { $e.as_deref().map(Box::<str>::from) };
+    (move, $e:expr) => { $e };
+    (clone, $e:expr) => { $e.clone() };
+}
+
+macro_rules! take_rare_transition {
+    (move, $e:expr) => { if $e.is_empty() { None } else { $e.into_owned().transition } };
+    (clone, $e:expr) => { $e.transition.clone() };
 }
 
 macro_rules! take_portal {
@@ -189,7 +193,7 @@ macro_rules! take_rare {
 macro_rules! node_cold_from {
     ($mode:ident, $c:ident, $m:ident, $has_rare:ident) => {{
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
-        let rare = if $has_rare {
+        let (rare, transition) = if $has_rare {
             let r = take_rare!($mode, $c.rare);
             let mut above = take_field!($mode, r.above);
             if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
@@ -197,11 +201,12 @@ macro_rules! node_cold_from {
             if $m.mirror_shadows && let Some(st) = &mut sticky {
                 crate::el::mirror_shadows(&mut st.shadows);
             }
-            let matched = take_field!($mode, r.matched).map(|id| (id, $c.motion));
-            crate::cold::Cold::from_owned(NodeRare {
+            let matched = take_field!($mode, r.matched).map(|id| (id, r.motion));
+            let transition = take_field!($mode, r.transition);
+            (crate::cold::Cold::from_owned(NodeRare {
                 custom_role: $m.custom_role,
                 input: $m.input,
-                trace_name: r.trace_name,
+                trace_name: $c.trace_name,
                 trace_namespace: $m.trace_namespace,
                 ride_bottom: r.ride_bottom,
                 live: take_field!($mode, r.live),
@@ -252,9 +257,9 @@ macro_rules! node_cold_from {
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: r.scroll_source,
-            })
+            }), transition)
         } else {
-            crate::cold::Cold::NONE
+            (crate::cold::Cold::NONE, take_rare_transition!($mode, $c.rare))
         };
         NodeCold {
             rare,
@@ -264,7 +269,7 @@ macro_rules! node_cold_from {
             memo: $m.memo,
             help: take_help!($mode, $c.help),
             focus: $m.focus,
-            transition: take_field!($mode, $c.transition),
+            transition,
             static_scale: $m.static_scale,
             time_scale: $m.time_scale,
             scroll: $c.scroll,
