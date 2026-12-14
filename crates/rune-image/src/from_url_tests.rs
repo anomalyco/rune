@@ -132,12 +132,16 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let png_feature = feature_list(&rune_manifest, "png").expect("rune manifest must declare a png feature");
-    for forwarded in ["rune-image/png", "rune-text/png", "dep:image", "dep:png"] {
+    for forwarded in ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"] {
         assert!(
             png_feature.contains(&forwarded),
             "rune png feature must forward {forwarded}, got {png_feature:?}"
         );
     }
+    assert!(
+        !png_feature.contains(&"dep:image"),
+        "rune png feature must not pull in dep:image, got {png_feature:?}"
+    );
     assert!(
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"

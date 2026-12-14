@@ -69,6 +69,7 @@ impl BlockedDecoders {
                 }
             }
             if all_started {
+                crate::decode::reset_aging_if_empty_for_test();
                 return Self { _serial: serial, _handles: handles, releases };
             }
             for tx in releases {

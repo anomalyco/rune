@@ -37,6 +37,8 @@ pub(crate) struct State {
     pub(crate) source_url: Option<Arc<str>>,
     pub(crate) animation_id: Option<Arc<str>>,
     pub(crate) result: OnceLock<Result<Arc<LoadedLottie>, LottieError>>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) notified: OnceLock<()>,
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -52,9 +54,17 @@ impl State {
             source_url,
             animation_id,
             result: OnceLock::new(),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            notified: OnceLock::new(),
             #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    pub(crate) fn set_immediate_error(&self, err: LottieError) {
+        self.result.set(Err(err)).ok();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.notified.set(()).ok();
     }
 }
 
@@ -200,7 +210,10 @@ impl Lottie {
             }
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let res = self.0.result.wait();
+        let res = {
+            self.0.notified.wait();
+            self.0.result.wait()
+        };
         match res {
             Ok(loaded) => Ok(Arc::clone(&loaded.animation)),
             Err(err) => Err(err.clone()),
