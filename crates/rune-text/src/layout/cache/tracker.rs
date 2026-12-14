@@ -506,8 +506,19 @@ impl CacheValue for Rc<ParagraphLayout> {
         });
         for p in &self.paragraphs {
             if p.is_shaped() {
-                let line_pinned = para_pinned || Rc::strong_count(&p.layout) > 1;
-                tracker.release_ptr(Rc::as_ptr(&p.layout).addr(), || {
+                let addr = Rc::as_ptr(&p.layout).addr();
+                tracker.release_ptr(addr, || {
+                    let line_pinned = para_pinned || {
+                        let total = Rc::strong_count(&p.layout);
+                        total > 1
+                            && self
+                                .paragraphs
+                                .iter()
+                                .filter(|q| Rc::as_ptr(&q.layout).addr() == addr)
+                                .take(total)
+                                .count()
+                                < total
+                    };
                     line_pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
                 });
             }

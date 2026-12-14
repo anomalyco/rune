@@ -460,10 +460,24 @@ impl ParagraphLayout {
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
     /// per extra shaped paragraph plus the `Paragraph` vec and any boxed `ParagraphExtra` metadata.
     pub(super) fn cache_cost(&self) -> usize {
+        let mut shared_blank_addr = 0usize;
         let (bytes, n, extra_bytes) = self.paragraphs.iter().fold((0usize, 0usize, 0usize), |(b, n, ex), p| {
             let p_ex = p.extra_bytes();
             if p.is_shaped() {
-                (b + (p.end_byte() - p.start_byte()), n + 1, ex + p_ex)
+                let extra_layout = if p.start == p.end {
+                    let addr = Rc::as_ptr(&p.layout).addr();
+                    if addr == shared_blank_addr {
+                        0
+                    } else {
+                        if shared_blank_addr == 0 && p.flow() == Flow::Ltr && p.extra.is_none() && Rc::strong_count(&p.layout) > 1 {
+                            shared_blank_addr = addr;
+                        }
+                        1
+                    }
+                } else {
+                    1
+                };
+                (b + (p.end_byte() - p.start_byte()), n + extra_layout, ex + p_ex)
             } else {
                 (b, n, ex + p_ex)
             }
