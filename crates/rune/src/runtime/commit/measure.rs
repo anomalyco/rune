@@ -114,7 +114,7 @@ impl RuntimeCore {
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
         );
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         if summary_ok {
             self.commit.apply_scratch.prev_summary.advance_gen(self.tree.nodes_gen(), committing);
         } else {

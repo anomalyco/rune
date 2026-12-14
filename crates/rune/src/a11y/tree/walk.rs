@@ -440,7 +440,7 @@ pub(super) fn build(
     hold_words: bool,
     rels: &Relations<'_>,
 ) -> Vec<BuiltNode> {
-    build_with_reuse(view, found, changed, fallback_name, hold_words, rels, false, None)
+    build_with_reuse(view, found, changed, fallback_name, hold_words, rels, false)
 }
 
 /// Like [`build`], but when `reuse_sub_nodes` is true (`!full`), reuses previously sent
@@ -455,7 +455,6 @@ pub(super) fn build_with_reuse(
     hold_words: bool,
     rels: &Relations<'_>,
     reuse_sub_nodes: bool,
-    mut reused_sub_slots: Option<&mut Vec<AkId>>,
 ) -> Vec<BuiltNode> {
     let nodes = view.nodes();
     let vp = view.viewport();
@@ -646,9 +645,6 @@ pub(super) fn build_with_reuse(
                 text_sub_print: s.text_sub_print,
                 reused_subs: true,
             });
-            if let Some(reused) = reused_sub_slots.as_deref_mut() {
-                reused.push(s.id);
-            }
         } else {
             // Its text's lines and links come first, then its element children.
             let mut text_out = vec![(s.id, built)];

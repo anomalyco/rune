@@ -122,6 +122,9 @@ pub(crate) struct PaintState {
     pub(super) layer_paint_order: Vec<u32>,
     /// Bumped whenever `layer_paint_order` is recomputed or cleared, for `apply`'s skip guard.
     pub(super) layer_order_gen: u64,
+    /// Monotonic counter bumped whenever `drawn` or `drawn_scale` changes in `build()` or any
+    /// in-place paint fast path (starts at 1 so 0 stays an uninitialized sentinel).
+    pub(super) drawn_gen: u64,
     /// Sorted indices of anchored overlays lifted in `update_layer_paint_order` so they paint
     /// after (and above) a `.raise()` or flying subtree containing their anchor.
     pub(super) lifted_anchors: Vec<u32>,
@@ -275,6 +278,7 @@ impl PaintState {
             row_lifts: Vec::new(),
             layer_paint_order: Vec::new(),
             layer_order_gen: 0,
+            drawn_gen: 1,
             lifted_anchors: Vec::new(),
             order_first: Vec::new(),
             order_next: Vec::new(),
@@ -357,6 +361,19 @@ impl PaintState {
         );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
         if idle_rest { scratch::clear_range_pool(); }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drawn_gen(&self) -> u64 {
+        self.drawn_gen
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn bump_drawn_gen(&mut self) {
+        self.drawn_gen = self.drawn_gen.wrapping_add(1);
+        if self.drawn_gen == 0 {
+            self.drawn_gen = 1;
+        }
     }
 
     #[cfg(test)]

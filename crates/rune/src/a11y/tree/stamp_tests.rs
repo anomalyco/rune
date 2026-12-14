@@ -509,3 +509,164 @@ fn live_layout_tick_reuses_cached_urgent_props_without_recomputing() {
         urgent_a11y_props_hash(rt.core().semantic_view())
     );
 }
+#[test]
+fn part_b3_drawn_gen_and_stamp_parity_across_paint_live_scroll_prune_and_urgent_cache() {
+    struct S {
+        accent_on: bool,
+        show_exiting: bool,
+        expanded: bool,
+        off: Live<[f32; 2]>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let swatch_color = if s.accent_on {
+            crate::Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }
+        } else {
+            crate::Color { r: 0.9, g: 0.3, b: 0.2, a: 1.0 }
+        };
+        let mut scroller = col()
+            .key("scroller")
+            .scroll(ScrollSpec::default())
+            .size(220.0, 100.0);
+        for i in 0..12 {
+            scroller = scroller.child(
+                text(format!("Row {i}"))
+                    .key(format!("r-{i}"))
+                    .size(200.0, 24.0),
+            );
+        }
+        let mut root = col()
+            .key("root")
+            .size(320.0, 260.0)
+            .child(el().key("swatch").fill(swatch_color).size(40.0, 40.0))
+            .child(
+                el().key("mover")
+                    .live_offset(&s.off)
+                    .size(40.0, 20.0),
+            )
+            .child(scroller)
+            .child(
+                el().key("toggle")
+                    .role("button")
+                    .label("Details")
+                    .expanded(s.expanded)
+                    .size(100.0, 24.0),
+            );
+        if s.show_exiting {
+            root = root.child(
+                text("Leaving")
+                    .key("leaving")
+                    .transition(crate::Transition::opacity())
+                    .size(80.0, 18.0),
+            );
+        }
+        root
+    }
+
+    let off = Live::new([0.0f32, 0.0]);
+    let mut rt = Runtime::new(
+        S {
+            accent_on: false,
+            show_exiting: true,
+            expanded: false,
+            off: off.clone(),
+        },
+        view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.a11y_activate("PartB3");
+    let _ = rt.a11y_update().expect("initial TreeUpdate");
+
+    // 1. Paint-only color animation: while animating settles `true -> false`, `drawn_gen` stays
+    //    constant (matching `drawn_geometry_sig`) and `a11y_update()` returns `None` without a walk.
+    rt.update(|s, tx| {
+        s.accent_on = true;
+        tx.color_motion(crate::Spring::snappy(0.2, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().semantic_view().animating(), "color transition should be animating");
+    let _ = rt.a11y_update().expect("commit TreeUpdate");
+    let gen_before = rt.core().semantic_view().drawn_gen();
+    let sig_before = super::drawn_geometry_sig(rt.core().semantic_view());
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().semantic_view().animating() {
+            break;
+        }
+    }
+    assert!(!rt.core().semantic_view().animating(), "color animation should settle");
+    assert_eq!(rt.core().semantic_view().drawn_gen(), gen_before);
+    assert_eq!(super::drawn_geometry_sig(rt.core().semantic_view()), sig_before);
+    assert!(
+        rt.a11y_update().is_none(),
+        "animating true -> false with unchanged drawn_gen must short-circuit to None"
+    );
+
+    // 2. `Live` offset mutating `drawn` bumps `drawn_gen` in lockstep with `drawn_geometry_sig`.
+    off.set([18.0, 6.0]);
+    rt.frame(0.0);
+    let gen_after_live = rt.core().semantic_view().drawn_gen();
+    assert_ne!(gen_after_live, gen_before, "Live offset must bump drawn_gen");
+    assert_ne!(
+        super::drawn_geometry_sig(rt.core().semantic_view()),
+        sig_before,
+        "Live offset must change reference drawn_geometry_sig"
+    );
+
+    // 3. `PoseOnly` scroll mutating `drawn` bumps `drawn_gen` and preserves parity.
+    let gen_pre_scroll = rt.core().semantic_view().drawn_gen();
+    let sig_pre_scroll = super::drawn_geometry_sig(rt.core().semantic_view());
+    rt.wheel(110.0, 90.0, -40.0);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(
+        rt.core().semantic_view().drawn_gen(),
+        gen_pre_scroll,
+        "scroll moving drawn boxes must bump drawn_gen"
+    );
+    assert_ne!(
+        super::drawn_geometry_sig(rt.core().semantic_view()),
+        sig_pre_scroll
+    );
+    let _ = rt.a11y_update().expect("scroll TreeUpdate");
+
+    // 4. `prune_exited` invalidates `Stamp` via `nodes_gen` and `exiting_len`.
+    rt.update(|s, _| s.show_exiting = false);
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("exit start TreeUpdate");
+    let stamp_exiting = compute(&mut rt.core_mut().semantic_host());
+    assert!(stamp_exiting.exiting_len > 0, "expected active exiting node");
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+        if rt.core().semantic_view().exiting_len() == 0
+            && rt.core().semantic_view().is_preorder()
+        {
+            break;
+        }
+    }
+    let stamp_pruned = compute(&mut rt.core_mut().semantic_host());
+    assert_eq!(stamp_pruned.exiting_len, 0);
+    assert_ne!(stamp_pruned.nodes_gen, stamp_exiting.nodes_gen);
+    assert_ne!(stamp_pruned, stamp_exiting);
+    let _ = rt.a11y_update();
+
+    // 5. `dirty_state_for_turn` populates `urgent_cache` so the immediately following
+    //    `a11y_update()` (`update_with_revision` -> `stamp::compute`) reuses it without re-folding.
+    rt.update(|s, _| s.expanded = true);
+    rt.frame(0.0);
+    let dirty = super::super::dirty_state_for_turn(rt.core().semantic_view(), false);
+    assert!(
+        dirty.urgent_semantic_dirty,
+        "toggling expanded must classify as urgent_semantic_dirty"
+    );
+    let _ = rt.a11y_update().expect("expanded TreeUpdate");
+    assert!(
+        !last_stamp_stats().urgent_recomputed,
+        "stamp::compute must reuse urgent_cache populated by dirty_state_for_turn"
+    );
+    let stamp_final = compute(&mut rt.core_mut().semantic_host());
+    let view = rt.core().semantic_view();
+    assert_eq!(stamp_final.urgent_props, urgent_a11y_props_hash(view));
+    assert_eq!(stamp_final.semantic_content, super::semantic_content_hash(view));
+}

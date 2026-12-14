@@ -777,6 +777,9 @@ impl RuntimeCore {
                         }
                     }
                 }
+                if node + 1 < end {
+                    self.paint.bump_drawn_gen();
+                }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {
                     vh.dx = shift_offset(b.v_inh[0], step.total_ddx, s, false);
