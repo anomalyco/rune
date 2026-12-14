@@ -4,6 +4,8 @@ use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift}
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
+use crate::render::{KIND_LAYER, KIND_LAYER_END};
+#[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
@@ -121,9 +123,11 @@ impl RuntimeCore {
         }
         if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
+            k.recs[i].set_layout_vis(false);
             let mut cur = self.tree.nodes[i].parent();
             while let Some(p) = cur {
                 k.shift[p].flags &= !shift::SHIFT_VIS;
+                k.recs[p].set_layout_vis(false);
                 cur = self.tree.nodes[p].parent();
             }
         }
@@ -164,6 +168,10 @@ impl RuntimeCore {
         let o = self.paint.keep.verify[r] as usize;
         if let Some(plan) = self.paint.keep.verify_shift[r] {
             shift::check_shifted(self, r, o, plan);
+            return;
+        }
+        if let Some(plan) = self.paint.keep.verify_layout_shift.get(r).copied().flatten() {
+            super::layout_shift::check_layout_shifted(self, r, o, plan);
             return;
         }
         let k = &self.paint.keep;
@@ -210,6 +218,40 @@ impl RuntimeCore {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(shifted, path, differ);
         }
+    }
+
+    /// Debug builds: compares freshly painted instances byte-for-byte against a horizontally
+    /// layout-shifted subtree slice from `was`.
+    pub(in crate::runtime::paint::keep) fn instances_match_layout_shift(
+        &self,
+        o: usize,
+        len: usize,
+        now: PaintRec,
+        was: PaintRec,
+        sp: &shift::ShiftPlan,
+    ) -> bool {
+        let prev_inst = prev_paint_slices(&self.paint, was).instances;
+        let resampled = self.resampled_was_instances_for_shift(o, len, was.inst[0], prev_inst);
+        let kept = resampled.as_deref().unwrap_or(prev_inst);
+        let painted = &self.instances[now.inst[0] as usize..now.inst[1] as usize];
+        if painted.len() != kept.len() { return false; }
+        let has_inner = (sp.flags & shift::INNER_CLIP) != 0;
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        let mut depth = 0u32;
+        let ok = painted.iter().zip(kept).all(|(p, q)| {
+            let (mut exp, kind) = (*q, q.params[1]);
+            if kind == KIND_LAYER_END {
+                depth = depth.saturating_sub(1);
+            } else {
+                if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
+                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
+                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }
+                if kind == KIND_LAYER { depth += 1; }
+            }
+            bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
+        });
+        ok && depth == 0
     }
 
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
