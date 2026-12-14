@@ -765,26 +765,26 @@ fn resolve_ca_tick_exact_16_period_boundary_and_ancient_phase_alignment() {
     let step_dt = anc_1.target.unwrap().saturating_duration_since(anc_0.target.unwrap());
     assert!(step_dt.abs_diff(hw) <= Duration::from_micros(1));
 
-    // Real 120 Hz period at `media_now = 1000.0` (non-power-of-two f64 ULP boundary): exact
-    // 16-period deficit advances 16 periods (not 17) while `deficit == 0.0` still advances 1.
+    // Real 120 Hz period at both short (`1000.0 s`) and 28-day (`2_419_200.0 s`) macOS uptimes:
+    // exact 16-period deficit advances 16 periods (not 17) while `deficit == 0.0` still advances 1.
     let hw120 = Duration::from_nanos(1_000_000_000 / 120);
     let hw120_secs = hw120.as_secs_f64();
     let min120 = hw120 / 4;
     let min120_secs = min120.as_secs_f64();
-    let m1000 = 1_000.0_f64;
-    let fired1000 = (m1000 - 0.000_2).to_bits();
+    for m_now in [1_000.0_f64, 2_419_200.0_f64] {
+        let fired = (m_now - 0.000_2).to_bits();
+        let raw120_16 = m_now + min120_secs - 16.0 * hw120_secs;
+        let mut ps120 = false;
+        let r120_16 = resolve_ca_tick(t0, m_now, raw120_16.to_bits(), fired, hw120, false, false, &mut ps120);
+        assert!(r120_16.phase_shifted && !r120_16.stale);
+        assert!(r120_16.target.unwrap().saturating_duration_since(t0).abs_diff(min120) <= Duration::from_micros(1));
 
-    let raw120_16 = m1000 + min120_secs - 16.0 * hw120_secs;
-    let mut ps120 = false;
-    let r120_16 = resolve_ca_tick(t0, m1000, raw120_16.to_bits(), fired1000, hw120, false, false, &mut ps120);
-    assert!(r120_16.phase_shifted && !r120_16.stale);
-    assert!(r120_16.target.unwrap().saturating_duration_since(t0).abs_diff(min120) <= Duration::from_micros(1));
-
-    let raw120_zero = m1000 + min120_secs;
-    let r120_0 = resolve_ca_tick(t0, m1000, raw120_zero.to_bits(), fired1000, hw120, false, false, &mut ps120);
-    assert!(r120_0.phase_shifted && !r120_0.stale);
-    assert!(
-        r120_0.target.unwrap().saturating_duration_since(t0).abs_diff(min120 + hw120)
-            <= Duration::from_micros(1)
-    );
+        let raw120_zero = m_now + min120_secs;
+        let r120_0 = resolve_ca_tick(t0, m_now, raw120_zero.to_bits(), fired, hw120, false, false, &mut ps120);
+        assert!(r120_0.phase_shifted && !r120_0.stale);
+        assert!(
+            r120_0.target.unwrap().saturating_duration_since(t0).abs_diff(min120 + hw120)
+                <= Duration::from_micros(1)
+        );
+    }
 }
