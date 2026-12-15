@@ -203,4 +203,48 @@ fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_cop
     let problems = leak_problems(&lock_with(&registry_package("naga", "27.0.3")));
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("naga 27.0.3 resolves from crates.io"));
+
+    // Sparse crates.io index leaks are flagged the same way.
+    let sparse_naga = "\n[[package]]\nname = \"naga\"\nversion = \"27.0.3\"\nsource = \"sparse+https://index.crates.io/\"\n";
+    let problems = leak_problems(&lock_with(sparse_naga));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("naga 27.0.3 resolves from crates.io"));
+
+    // An unused patch with a newer compatible crates.io package suggests `--precise <patched>`.
+    let unused_naga = format!(
+        "{}\n[[patch.unused]]\nname = \"naga\"\nversion = \"27.0.1\"\nsource = \"git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}\"\n",
+        registry_package("naga", "27.0.2")
+    );
+    let problems = leak_problems(&lock_with(&unused_naga));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("naga 27.0.2 resolves from crates.io"));
+    assert!(
+        problems[0].contains("cargo update -p naga --precise 27.0.1"),
+        "{problems:?}"
+    );
+
+    // Inline `[patch]\nunused = [{ ... }]` syntax is handled identically.
+    let inline_unused = format!(
+        "{}\n[patch]\nunused = [{{ name = \"naga\", version = \"27.0.1\", source = \"git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}\" }}]\n",
+        registry_package("naga", "27.0.2")
+    );
+    let problems = leak_problems(&lock_with(&inline_unused));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("cargo update -p naga --precise 27.0.1"),
+        "{problems:?}"
+    );
+
+    // An unused patch for another major version does not flag an incompatible crates.io copy.
+    let other_major_unused = format!(
+        "{}\n[[patch.unused]]\nname = \"naga\"\nversion = \"27.0.1\"\nsource = \"git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}\"\n",
+        registry_package("naga", "26.0.0")
+    );
+    assert!(leak_problems(&lock_with(&other_major_unused)).is_empty());
+
+    // An unused patch with no matching crates.io package in the graph is allowed.
+    let unused_only = format!(
+        "\n[[patch.unused]]\nname = \"naga\"\nversion = \"27.0.1\"\nsource = \"git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}\"\n"
+    );
+    assert!(leak_problems(&lock_with(&unused_only)).is_empty());
 }

@@ -1,12 +1,21 @@
 """Regressions for check_rune_pins.py on small in-memory manifests and workspaces."""
 import contextlib
 import io
+import re
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from check_rune_pins import check, main
+
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+SPARSE_CRATES_IO = "sparse+https://index.crates.io/"
 
 URL = "https://github.com/anomalyco/rune"
 MIRROR = "https://ghe.example.com/mirrors/rune"
@@ -25,10 +34,16 @@ def app(rune_url=URL, rev=REV, patches=("winit", "naga"), patch_url=None, patch_
     return tomllib.loads("\n".join(lines))
 
 
-def lock(*sources):
-    packages = [f'[[package]]\nname = "{name}"\nversion = "{version}"\n' + (f'source = "{source}"\n' if source else "")
-                for name, version, source in sources]
-    return tomllib.loads("\n".join(packages))
+def lock(*sources, unused=()):
+    blocks = [
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\n' + (f'source = "{source}"\n' if source else "")
+        for name, version, source in sources
+    ]
+    blocks.extend(
+        f'[[patch.unused]]\nname = "{name}"\nversion = "{version}"\n' + (f'source = "{source}"\n' if source else "")
+        for name, version, source in unused
+    )
+    return tomllib.loads("\n".join(blocks))
 
 
 def git(url=URL, commit=REV):
@@ -229,6 +244,85 @@ source = "{git(MIRROR, REV)}"
                     "--lock", str(root / "Cargo.lock"),
                 ])
             self.assertEqual(code, 0, f"stdout={out.getvalue()!r} stderr={err.getvalue()!r}")
+
+    def test_unused_patch_with_active_registry_version_fails(self):
+        locked = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("naga", "27.0.2", CRATES_IO),
+            unused=[("naga", "27.0.1", git())],
+        )
+        problems = check(app(), RUNE, locked)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("naga 27.0.2 resolves from crates.io", problems[0])
+        self.assertIn("cargo update -p naga --precise 27.0.1", problems[0])
+
+    def test_registry_only_required_patch_without_unused_entry_fails(self):
+        for source in (CRATES_IO, SPARSE_CRATES_IO):
+            with self.subTest(source=source):
+                locked = lock(("rune", "0.0.0", git()), ("naga", "27.0.3", source))
+                problems = check(app(), RUNE, locked)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("naga 27.0.3 resolves from crates.io", problems[0])
+                self.assertNotIn("--precise", problems[0])
+
+    def test_compatible_registry_copy_beside_patched_copy_fails(self):
+        locked = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("winit", "0.30.5", CRATES_IO),
+        )
+        problems = check(app(), RUNE, locked)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("winit 0.30.5 resolves from crates.io", problems[0])
+
+    def test_incompatible_major_registry_copy_passes(self):
+        active_locked = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("winit", "0.29.15", CRATES_IO),
+        )
+        self.assertEqual(check(app(), RUNE, active_locked), [])
+
+        unused_locked = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            ("naga", "26.0.0", CRATES_IO),
+            unused=[("naga", "27.0.1", git())],
+        )
+        self.assertEqual(check(app(), RUNE, unused_locked), [])
+
+    def test_unused_patch_without_registry_package_passes(self):
+        locked = lock(
+            ("rune", "0.0.0", git()),
+            ("winit", "0.30.13", git()),
+            unused=[("naga", "27.0.1", git())],
+        )
+        self.assertEqual(check(app(), RUNE, locked), [])
+
+    def test_readme_patch_lists_match_root_cargo_toml(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        root_manifest = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+        expected = {
+            spec.get("package", key) if isinstance(spec, dict) else key
+            for key, spec in root_manifest.get("patch", {}).get("crates-io", {}).items()
+        }
+        self.assertTrue(expected, "root Cargo.toml must declare [patch.crates-io] entries")
+        toml_block_re = re.compile(r"```toml\r?\n(.*?)\r?\n```", re.DOTALL)
+        for rel in ("README.md", "crates/rune/README.md", "scripts/publish-crates-readme.md"):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            patch_blocks = [
+                tomllib.loads(match.group(1))
+                for match in toml_block_re.finditer(text)
+                if "[patch.crates-io]" in match.group(1)
+            ]
+            self.assertTrue(patch_blocks, f"{rel} has no ```toml block with [patch.crates-io]")
+            for parsed in patch_blocks:
+                actual = {
+                    spec.get("package", key) if isinstance(spec, dict) else key
+                    for key, spec in parsed.get("patch", {}).get("crates-io", {}).items()
+                }
+                self.assertEqual(actual, expected, f"{rel} [patch.crates-io] drifted from Cargo.toml")
 
 
 if __name__ == "__main__":
