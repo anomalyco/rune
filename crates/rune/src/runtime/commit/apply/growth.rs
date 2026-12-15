@@ -147,10 +147,12 @@ impl RuntimeCore {
             stack.prev_gap = 0.0;
             stack.pinned_scale = scale;
         }
-        let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+        let sticky_viewport = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
             .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
-            .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
+            .map(|p| nodes[p].id);
+        let pinned_budget = sticky_viewport
+            .and_then(|id| self.scroll.scrolls.get(&id))
             .filter(|st| st.pinned())
             .and_then(|st| st.prev_layout_overflow);
         let track_pinned_causal = pinned_budget.is_some()
@@ -444,7 +446,8 @@ impl RuntimeCore {
                     stack.pending_heights.insert(id, t);
                 } else {
                     stack.pending_heights.remove(&id);
-                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live && !streaming; }
+                    let retarget = (t - g.target).abs() > 1e-4;
+                    if retarget { g.duration = duration; g.linear_edge = live && !streaming; }
                     let shutting = t < g.target - 1e-4;
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
@@ -472,6 +475,11 @@ impl RuntimeCore {
                         g.observe_text(clock, t, clearance);
                     }
                     g.retarget(t);
+                    if retarget && !is_new && g.glide().is_some() && hidden.is_none()
+                        && let Some(st) = sticky_viewport.and_then(|vp| self.scroll.scrolls.get_mut(&vp))
+                    {
+                        st.retarget_fold_range(id, g);
+                    }
                     let shutting_fold = shutting && g.shutting_fold();
                     let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));

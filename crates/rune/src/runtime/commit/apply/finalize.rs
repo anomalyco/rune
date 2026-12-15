@@ -270,6 +270,11 @@ impl RuntimeCore {
                 true
             });
         }
+        let motion = &mut self.motion;
+        motion.wrap_glides.retain(|id, g| {
+            self.scene.store().is_animating(*id, prop::FRAME)
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+        });
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,
@@ -428,7 +433,8 @@ impl RuntimeCore {
         if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
             modal_cb |= self.sync_modals(app);
         }
-        modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
+        let space_cb = self.sync_armed_space(app);
+        modal_cb || step_cb || follows_cb || space_cb || self.kbd.focus_request.is_some()
     }
 }
 

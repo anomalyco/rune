@@ -234,6 +234,10 @@ impl<T: WindowHandle + HasDisplayHandle> DisplayAndWindowHandle for T {}
 pub enum SurfaceTarget<'window> {
     DisplayAndWindow(Box<dyn DisplayAndWindowHandle + 'window>),
     Window(Box<dyn WindowHandle + 'window>),
+    #[cfg(direct_webgpu)]
+    Canvas(web_sys::HtmlCanvasElement),
+    #[cfg(direct_webgpu)]
+    OffscreenCanvas(web_sys::OffscreenCanvas),
 }
 
 impl<'window> SurfaceTarget<'window> {
