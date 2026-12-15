@@ -337,6 +337,7 @@ pub(super) fn snap_moving_node(
     let snap_ctx = pixel_snap::RigidSnap {
         rigid: a.rigid,
         shift: a.eff_shift,
+        rigid_gliding: a.pcold.rigid_gliding,
         self_origin: a.self_origin_px,
         self_delta: a.self_delta_px,
         off_d_rest: a.off_d_rest,

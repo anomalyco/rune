@@ -270,6 +270,8 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) rigid: [f32; 2],
     /// Effective rigid translation (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
     pub(in crate::runtime) shift: [f32; 2],
+    /// Active ancestor `RigidGlide` per axis (including integer-aligned moving frames).
+    pub(in crate::runtime) rigid_gliding: [bool; 2],
     pub(in crate::runtime) self_origin: [f32; 2],
     pub(in crate::runtime) self_delta: [f32; 2],
     pub(in crate::runtime) off_d_rest: [f32; 2],
@@ -633,7 +635,7 @@ impl Glides {
         let (lr, ls) = (l.rigid, l.shift);
         let scaled_rigid: [f32; 2] = core::array::from_fn(|a| lr[a] + (rigid[a] - lr[a]) * sc);
         let layer_shift: [f32; 2] = core::array::from_fn(|a| {
-            if (ls[a] - round(lr[a])).abs() > RIGID_EPS || (eff_shift[a] - round(rigid[a])).abs() > RIGID_EPS {
+            if snap_ctx.rigid_gliding[a] || (ls[a] - round(lr[a])).abs() > RIGID_EPS || (eff_shift[a] - round(rigid[a])).abs() > RIGID_EPS {
                 ls[a] + (eff_shift[a] - ls[a]) * sc
             } else {
                 round(scaled_rigid[a])
@@ -659,7 +661,7 @@ impl Glides {
             }
         }
         let at = match motion {
-            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap { cap_thin, ..RigidSnap::with_shift(scaled_rigid, layer_shift) }, None).0,
+            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap { cap_thin, rigid_gliding: snap_ctx.rigid_gliding, ..RigidSnap::with_shift(scaled_rigid, layer_shift) }, None).0,
             _ if l.to > 0.0 => self.at_rest_shifted(id, r, scaled_rigid, layer_shift, None, cap_thin).0,
             // Moving: where holding still would take it, to know if it has anywhere to go.
             _ => snap_with_shift_cap(r, [0.0; 4], scaled_rigid, layer_shift, None, cap_thin, |_, c| c).0,
@@ -677,7 +679,7 @@ impl Glides {
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
+        let RigidSnap { rigid, shift: eff_shift, rigid_gliding, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -744,7 +746,7 @@ impl Glides {
                 Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, self_origin, off_d: off_d_rest, follow, parent: parent_rest }
             }
         };
-        let rigid_sub = [(eff_shift[0] - round(rigid[0])).abs() > RIGID_EPS, (eff_shift[1] - round(rigid[1])).abs() > RIGID_EPS];
+        let rigid_sub = [rigid_gliding[0] || (eff_shift[0] - round(rigid[0])).abs() > RIGID_EPS, rigid_gliding[1] || (eff_shift[1] - round(rigid[1])).abs() > RIGID_EPS];
         let (out, rest) = snap_with_shift_cap(r, m.by, rigid, eff_shift, parent.map(|p| p.rest), cap_thin, |k, c| {
             g.to[k] = c;
             if rigid_sub[k % 2] { g.from[k] = c; c } else { g.at(k, c, m.by[k], follow[k]) }
@@ -753,7 +755,7 @@ impl Glides {
         self.glides.insert(id, g);
         self.gliding |= glide_bit(id);
         let now = Rest { exact: free, at: core::array::from_fn(|k| out[k] - eff_shift[k % 2]) };
-        (out, Parent { rest, now, left: core::array::from_fn(|k| g.left(k, m.by[k], follow[k])) })
+        (out, Parent { rest, now, left: core::array::from_fn(|k| if rigid_sub[k % 2] { 0.0 } else { g.left(k, m.by[k], follow[k]) }) })
     }
 }
 
