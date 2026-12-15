@@ -586,6 +586,8 @@ impl VirtualList {
         let geom = (
             norm_f32_bits(self.viewport),
             norm_f64_bits(self.top),
+            norm_f64_bits(self.tail),
+            norm_f32_bits(self.viewport_end_inset),
             norm_f32_bits(self.pad_top),
             norm_f32_bits(self.pad_bottom),
         );

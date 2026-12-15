@@ -236,7 +236,7 @@ pub(crate) struct VirtualList {
     instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u64, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full

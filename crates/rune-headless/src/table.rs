@@ -3,22 +3,34 @@
 //! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `gridcell` / `cell` wiring.
 
 mod builder;
+mod edit;
+mod machine;
 mod state;
 mod treegrid;
+mod tsv;
 
 #[cfg(test)]
 #[path = "table/tests.rs"]
 mod builder_tests;
+#[cfg(test)]
+#[path = "table/edit_tests.rs"]
+mod edit_tests;
 
 pub use builder::{
     Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,
     TableRowNestingFn, TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
     table_cell_key, table_row_key,
 };
+pub use edit::{GridEditKeyAction, GridEditState, GridEditorKeyOutcome};
+pub use machine::{
+    GridCellEdit, GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditPhase,
+    GridMove, step_cell_coord, step_grid_edit,
+};
 pub use state::{TableColumnSpec, TableState};
 pub use treegrid::{
     TableRowNesting, TreeGridKeyAction, decide_treegrid_key, first_child_row, parent_row_of,
 };
+pub use tsv::{format_tsv, format_tsv_range, parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range};
 
 use std::cmp::Ordering;
 use std::collections::HashSet;

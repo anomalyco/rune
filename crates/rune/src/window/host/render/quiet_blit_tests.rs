@@ -447,7 +447,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         assert!(!renderer.core.has_retained_damage());
         assert!(matches!(renderer.core.lock_damage().retained, RetainedState::ColdUnfocused { .. }));
 
-        // Apple TBDR size cap (> 24 MiB) still rejects unfocused quiet blits without allocating.
+        // Apple TBDR size cap (> 8 MiB) still rejects unfocused quiet blits without allocating.
         renderer.core.lock_damage().policy = RetainedDamagePolicy::AppleTbdr;
         assert_eq!(
             prepare_unfocused_synthetic_quiet_blit(
@@ -464,7 +464,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         );
         assert!(!renderer.core.has_retained_damage());
 
-        // Apple TBDR within 24 MiB (e.g. 2560x1640 = 16.02 MiB Retina) primes in 2 frames for
+        // Apple TBDR within 8 MiB (e.g. 1800x1100 = 7.55 MiB) primes in 2 frames for
         // synthetic_present just like focused RetainedState::arm.
         assert_eq!(
             prepare_unfocused_synthetic_quiet_blit(
@@ -472,7 +472,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
                 &gpu.device,
                 &[[0, 0, 1, 1]],
                 clear,
-                (2560, 1640),
+                (1800, 1100),
                 OFFSCREEN_FORMAT,
                 copy_dst,
                 last_active + Duration::from_secs(6),

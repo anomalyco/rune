@@ -173,18 +173,18 @@ impl Member for Window {
         self.app.take_pending_shared_windows()
     }
     fn has_pending_overlays(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_defaults.is_some() && self.shared_core.has_overlays() }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
     fn take_pending_overlays(&mut self) -> Vec<crate::AnyWindowSpec> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let Some(defaults) = self.overlay_defaults.as_ref() else { return Vec::new() };
             self.shared_core.take_overlays().into_iter().filter_map(|b| b(defaults)).map(|p| crate::AnyWindowSpec::overlay(p.into_overlay_host())).collect()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         Vec::new()
     }
 

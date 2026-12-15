@@ -148,7 +148,7 @@ pub(crate) struct VirtualListDelta {
     overscan_fill: OverscanFill,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u64, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     row_reads: crate::memo::Reads,
     #[cfg(debug_assertions)]
     append_only_fast: bool,

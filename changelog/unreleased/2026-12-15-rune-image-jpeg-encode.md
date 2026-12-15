@@ -1,0 +1,1 @@
+- Add opt-in `encode_jpeg_rgb8` to `rune` and `rune-image` behind the off-by-default `jpeg-encode` feature to encode in-memory RGB8 pixels into baseline 4:4:4 JFIF/JPEG bytes with zero external codec dependencies.

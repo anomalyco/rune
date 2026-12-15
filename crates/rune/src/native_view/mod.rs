@@ -84,7 +84,7 @@ pub(crate) use self::draw::{
 };
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
-use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
 #[cfg(target_os = "ios")]
 use self::ios::Backend;

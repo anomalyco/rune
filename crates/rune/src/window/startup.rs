@@ -3,13 +3,13 @@
 
 use super::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod cleanup;
 
 /// Admits `spec` when its key is non-empty and not held by any live (`!finished`) host.
 /// Otherwise rejects it by closing its returned [`WindowHandle`] (and independent `AppHandle`
 /// queues) with a failure message naming the error.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
 fn reject_empty_window_key(spec: AnyWindowSpec) {
@@ -18,7 +18,7 @@ fn reject_empty_window_key(spec: AnyWindowSpec) {
     spec.reject(reason);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
 fn reject_duplicate_window_key(spec: AnyWindowSpec) {
@@ -27,7 +27,7 @@ fn reject_duplicate_window_key(spec: AnyWindowSpec) {
     spec.reject(reason);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn admit_open_spec<H: ?Sized>(
     hosts: &[Option<Box<H>>],
     spec: AnyWindowSpec,
@@ -51,7 +51,7 @@ pub(super) fn admit_open_spec<H: ?Sized>(
 /// drained specs when at least one loop-keeping host remains alive and the app is not quitting;
 /// otherwise rejects every drained spec with `"parent window is closed"` so no `WindowHandle`
 /// leaks unbound.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn drain_host_shared_windows(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     quitting: bool,
@@ -75,7 +75,7 @@ pub(super) fn drain_host_shared_windows(
 /// Drains and rejects pending host `pending_shared_windows` and `open_window` specs with
 /// `"parent window is closed"` when the event loop is exiting or quit cleanup is active so no
 /// returned `WindowHandle` leaks unbound.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn reject_pending_opens(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     opened: Vec<AnyWindowSpec>,
@@ -90,7 +90,7 @@ pub(super) fn reject_pending_opens(
 /// remains alive. When another loop-keeping host stays alive or one has already created a window,
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
 /// `startup_error` so `run` / `try_run` returns it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn collect_startup_errors(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     any_shown: &mut bool,
@@ -113,7 +113,7 @@ pub(super) fn collect_startup_errors(
 /// Drops parked `(Arc<Gpu>, Renderer)` holds across `hosts` whenever a parked device is lost or
 /// terminal-latched, `gpu_pool` is empty or rotated to another `Gpu`, or no non-parked live owner
 /// remains (`strong_count <= parked_count_for(gpu_id)`).
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn reconcile_parked_hosts<H: ?Sized>(
     hosts: &mut [Option<Box<H>>],
     pool_gpu_id: Option<usize>,
@@ -153,7 +153,7 @@ pub(in crate::window) fn reconcile_parked_hosts<H: ?Sized>(
 
 /// Builds every host, attaching its shortcut and menu guards, before any resumes: a window's
 /// first updates drain on resume and may register on a later window.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn start_all<T, H>(items: Vec<T>, mut build: impl FnMut(usize, T) -> Option<H>, resume: impl FnMut(&mut H)) -> Vec<Option<H>> {
     let mut hosts: Vec<_> = items.into_iter().enumerate().map(|(slot, item)| build(slot, item)).collect();
     hosts.iter_mut().flatten().for_each(resume);
@@ -164,7 +164,7 @@ pub(super) fn start_all<T, H>(items: Vec<T>, mut build: impl FnMut(usize, T) -> 
 /// taken and before it connects. A `lock_session` pushed before its lock overlays were queued
 /// (including while an earlier overlay batch was connecting) is then requested before any lock
 /// surface in the batch tries to attach.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn drain_overlay_batches<W, O>(
     state: &mut W,
     mut take: impl FnMut(&mut W) -> Vec<O>,
@@ -183,7 +183,7 @@ pub(super) fn drain_overlay_batches<W, O>(
 
 pub(super) type Factory = Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) struct Windows {
     pub(super) factory: Option<Factory>,
     pub(super) args: Args,
@@ -240,7 +240,7 @@ pub(super) struct Windows {
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect: Option<host::inspect::InspectBridge>,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Windows {
     /// On macOS, catches panics before they cross winit's `extern "C"` AppKit delegate or view
     /// boundary, skips subsequent callbacks, and requests loop exit so `run` re-raises the
@@ -402,7 +402,7 @@ impl Windows {
 }
 
 /// What a window needs from the shell to start, whatever its state type.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) struct Start<'a> {
     pub(super) proxy: EventLoopProxy<WakeEvent>,
     pub(super) slot: usize,
@@ -422,7 +422,7 @@ pub(crate) struct Start<'a> {
     pub(super) dev_states: &'a mut std::collections::HashMap<String, Vec<u8>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Start<'_> {
     fn inherit_args(&self, mut inherited: Args) -> Args {
         if inherited.native && !self.traced {
@@ -434,7 +434,7 @@ impl Start<'_> {
 }
 
 /// Starts one window's host, or renders it headless when its own arguments ask for that.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHandle>, keeps_loop: bool, inherited: Args, cx: Start<'_>) -> Option<Box<dyn AnyHost>> {
     let args = spec.app.resolve_args(cx.inherit_args(inherited));
     #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
@@ -450,7 +450,7 @@ pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHa
 }
 
 /// Starts a secondary native window sharing `shared_state` with its primary window.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn start_shared<S: 'static>(
     spec: crate::SharedWindowSpec<S>,
     shared_state: Rc<crate::runtime::SharedState<S>>,

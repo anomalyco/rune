@@ -163,7 +163,7 @@ pub struct App<S: 'static> {
     /// windows over `S` at startup.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) shared_state: Option<std::rc::Rc<crate::runtime::SharedState<S>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_overlays: Vec<crate::platform::web_math::in_canvas::PendingWebOverlay>,
@@ -329,7 +329,7 @@ impl<S: 'static> App<S> {
             single_instance_dbus: true,
             shared,
             shared_state: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             web_overlays: Vec::new(),
@@ -433,7 +433,7 @@ impl<S: 'static> App<S> {
     /// Headless runs host overlays under `spec.name` (listed by `--list-windows`,
     /// selectable with `--window` and script `"window"`, and composited on `--desktop`).
     pub fn overlay<T: 'static>(&mut self, spec: crate::OverlaySpec<T>, state: T) -> crate::overlay::OverlayHandle<T> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let mut spec = spec;
             if spec.runtime.emoji_family.is_none() {
@@ -469,6 +469,11 @@ impl<S: 'static> App<S> {
             self.web_overlays.push(pending);
             handle
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = (spec, state);
+            crate::overlay::OverlayHandle::disconnected()
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -490,9 +495,9 @@ impl<S: 'static> App<S> {
 
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn has_pending_headless_overlays(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { !self.overlays.is_empty() || self.shared.core.has_overlays() }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
 

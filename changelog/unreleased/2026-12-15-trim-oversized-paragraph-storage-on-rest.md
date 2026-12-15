@@ -1,0 +1,1 @@
+- **Text / Memory:** Shrink oversized `Vec<Paragraph>` allocations in place (above 4x `len.max(4_096)` down to `max(2 * len, 4_096)`) on idle rest (`Runtime::rest` and `TextSystem::rest`) while preserving `Rc` identities, layout IDs, SLRU cache entries, and `LAYOUTS_GAUGE` accounting (#7528).
