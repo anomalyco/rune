@@ -173,7 +173,7 @@ impl Analyzer {
         let data = UnicodeData::new();
         let mut needs_bidi = false;
         if text.is_ascii() {
-            out.info.reserve(text.len());
+            super::ascii_table::reserve_ascii_edit_headroom(&mut out.info, text.len());
             let mut prev_cr = false;
             for &b in text.as_bytes() {
                 let mut info = ascii_base_info(b);
@@ -203,7 +203,7 @@ impl Analyzer {
         out: &mut Analysis,
     ) -> bool {
         let bytes = text.as_bytes();
-        out.info.reserve(bytes.len());
+        super::ascii_table::reserve_ascii_edit_headroom(&mut out.info, bytes.len());
         let (mut pp_ch, mut p_ch) = (None, None);
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
         let (mut prev_cr, mut prev_mand) = (false, false);

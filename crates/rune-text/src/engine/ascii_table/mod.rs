@@ -373,6 +373,41 @@ fn build_inner(
     }))
 }
 
+/// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.
+pub(in crate::engine) const ASCII_EDIT_HEADROOM_MIN_LEN: usize = 4_096;
+
+/// Exact initial edit headroom reserved on cold large ASCII buffers (`> 4,096` elements).
+pub(in crate::engine) const ASCII_INITIAL_EDIT_HEADROOM: usize = 256;
+
+/// Upper bound on proportional (`12.5%`) burst-growth headroom for sustained large-buffer edits.
+const ASCII_MAX_BURST_HEADROOM: usize = 16_384;
+
+/// Reserves capacity in reusable large-ASCII buffers with bounded edit headroom so interactive
+/// single-byte edits avoid `Vec::reserve`'s `2x` doubling cliff while short text pays `0 B` extra.
+#[inline]
+pub(in crate::engine) fn reserve_ascii_edit_headroom<T>(vec: &mut Vec<T>, additional: usize) {
+    let Some(needed) = vec.len().checked_add(additional) else {
+        vec.reserve(additional);
+        return;
+    };
+    if needed <= vec.capacity() {
+        return;
+    }
+    if needed <= ASCII_EDIT_HEADROOM_MIN_LEN {
+        vec.reserve(additional);
+        return;
+    }
+    let cap = vec.capacity();
+    let extra = if cap <= ASCII_EDIT_HEADROOM_MIN_LEN
+        || needed > cap.saturating_add(cap / 8).saturating_add(ASCII_INITIAL_EDIT_HEADROOM)
+    {
+        ASCII_INITIAL_EDIT_HEADROOM
+    } else {
+        (needed / 8).clamp(ASCII_INITIAL_EDIT_HEADROOM, ASCII_MAX_BURST_HEADROOM)
+    };
+    vec.reserve_exact(needed.saturating_add(extra).saturating_sub(vec.len()));
+}
+
 #[allow(dead_code)]
 fn _gid_from_u16(g: GlyphId16) -> GlyphId {
     GlyphId::from(g)

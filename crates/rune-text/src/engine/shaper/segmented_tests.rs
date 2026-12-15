@@ -16,7 +16,10 @@ use crate::fonts::locale::{FontWeight, GenericFamily};
 use crate::layout::shaper_gauge::{SHAPER_GAUGE, sync_shaper_gauge};
 use crate::{Alignment, Keep, TextInput, TextStyle, TextSystem};
 
-use super::segmented::SEG_OVERSIZED_QUIET_LIMIT;
+use super::super::ascii_table::{
+    ASCII_EDIT_HEADROOM_MIN_LEN, ASCII_INITIAL_EDIT_HEADROOM, reserve_ascii_edit_headroom,
+};
+use super::segmented::{CACHED_SPAN_BYTES, SEG_OVERSIZED_QUIET_LIMIT, SEG_SCRATCH_SHRINK_CAP};
 use super::total_retained_bytes;
 
 const INTER_REG: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
@@ -476,4 +479,172 @@ fn guard_rollback_protect_hot_quiet_shrink_keep_secret_and_shaper_gauge() {
     drop(de);
     sync_shaper_gauge();
     assert!(SHAPER_GAUGE.get() >= 0, "SHAPER_GAUGE must never underflow");
+}
+
+#[test]
+fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_zero_overhead() {
+    // 1. Direct headroom policy unit invariants (small, cold-open, cold-jump, proportional burst).
+    let mut v: Vec<u8> = Vec::new();
+    reserve_ascii_edit_headroom(&mut v, ASCII_EDIT_HEADROOM_MIN_LEN);
+    assert_eq!(v.capacity(), ASCII_EDIT_HEADROOM_MIN_LEN);
+    let mut cold: Vec<u8> = Vec::new();
+    reserve_ascii_edit_headroom(&mut cold, ASCII_EDIT_HEADROOM_MIN_LEN + 1);
+    assert_eq!(cold.capacity(), ASCII_EDIT_HEADROOM_MIN_LEN + 1 + ASCII_INITIAL_EDIT_HEADROOM);
+    reserve_ascii_edit_headroom(&mut cold, 200_000);
+    assert_eq!(cold.capacity(), 200_000 + ASCII_INITIAL_EDIT_HEADROOM);
+    reserve_ascii_edit_headroom(&mut cold, 200_000 + ASCII_INITIAL_EDIT_HEADROOM + 1);
+    assert_eq!(cold.capacity(), 200_000 + ASCII_INITIAL_EDIT_HEADROOM + 1 + 16_384);
+    let mut mid: Vec<u8> = Vec::with_capacity(8_000);
+    mid.resize(8_000, 0);
+    reserve_ascii_edit_headroom(&mut mid, 1);
+    assert_eq!(mid.capacity(), 8_001 + (8_001 / 8));
+
+    // 2. Small-text (<= 4,096) zero extra headroom across Analyzer (wrap + no_wrap) & Shaper.
+    let small_4k = "a ".repeat(ASCII_EDIT_HEADROOM_MIN_LEN / 2);
+    assert_eq!(small_4k.len(), ASCII_EDIT_HEADROOM_MIN_LEN);
+    let mut small_analyzer = crate::engine::Analyzer::new();
+    let mut small_analysis = crate::engine::Analysis::default();
+    small_analyzer.analyze(
+        &small_4k, BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), &[], &mut small_analysis,
+    );
+    assert_eq!(small_analysis.info.capacity(), ASCII_EDIT_HEADROOM_MIN_LEN);
+    let mut no_wrap_analysis = crate::engine::Analysis::default();
+    let no_wrap = AnalysisMode { no_wrap: true, ..AnalysisMode::default() };
+    small_analyzer.analyze(
+        &small_4k, BaseDirection::Ltr, no_wrap,
+        LineBreakConfig::default(), &[], &mut no_wrap_analysis,
+    );
+    assert_eq!(no_wrap_analysis.info.capacity(), ASCII_EDIT_HEADROOM_MIN_LEN);
+    let mut small_de = DualEngine::new();
+    small_de.warm_inter();
+    let small_seg = segmented_paragraph(16, CLEAN_GAP);
+    assert!(small_seg.len() <= ASCII_EDIT_HEADROOM_MIN_LEN);
+    let (_, _, _, small_dirty) = small_de.check_inter(&small_seg, "small <= 4096 segmented");
+    assert!(small_dirty <= ASCII_EDIT_HEADROOM_MIN_LEN);
+    assert_eq!(small_de.warm.analysis.info.capacity(), small_seg.len());
+    assert_eq!(small_de.warm.shaper.seg_scratch.dirty_caps(), (small_dirty, small_dirty, small_dirty));
+
+    // 3. Cold ~206 KB 520-span plain-ASCII paragraph: exact +256 headroom (and 0 on Keep::Secret).
+    let mut de = DualEngine::new();
+    de.warm_inter();
+    let gap_206k = format!("{CLEAN_GAP_LONG}quiet harbor breeze ");
+    let mut current = segmented_paragraph(520, &gap_206k);
+    assert!(current.len() >= 204_000, "expected ~206 KB paragraph, got {} B", current.len());
+
+    let (hits, calls, reused, dirty_bytes) = de.check_inter(&current, "cold 206KB 520-span");
+    assert_eq!((hits, calls, reused), (1, 512, 0));
+    assert!(dirty_bytes > ASCII_EDIT_HEADROOM_MIN_LEN);
+    let cold_info_cap = de.warm.analysis.info.capacity();
+    let cold_retained = de.warm.shaper.retained_bytes();
+    let cold_dirty_cap = dirty_bytes + ASCII_INITIAL_EDIT_HEADROOM;
+    assert_eq!(cold_info_cap, current.len() + ASCII_INITIAL_EDIT_HEADROOM);
+    assert_eq!(de.warm.shaper.seg_scratch.dirty_caps(), (cold_dirty_cap, cold_dirty_cap, cold_dirty_cap));
+    // `no_reuse` (`set_ascii_segment_reuse_enabled(false)`, used by `Keep::Secret`) adds 0 headroom.
+    assert_eq!(de.no_reuse.shaper.seg_scratch.dirty_caps(), (dirty_bytes, dirty_bytes, 0));
+    let dirty_elem_bytes = std::mem::size_of::<harfrust::GlyphInfo>()
+        + std::mem::size_of::<harfrust::GlyphPosition>()
+        + 1;
+    assert_eq!(
+        de.warm.shaper.seg_scratch.retained_bytes(),
+        cold_dirty_cap * dirty_elem_bytes
+            + 512 * (std::mem::size_of::<(u32, u32, u32)>() + CACHED_SPAN_BYTES),
+    );
+    assert_eq!(
+        cold_retained - de.no_reuse.shaper.retained_bytes(),
+        ASCII_INITIAL_EDIT_HEADROOM * dirty_elem_bytes + dirty_bytes + 512 * CACHED_SPAN_BYTES,
+    );
+
+    // 4. 8 single-byte edits across clean & unmerged dirty spans: 0 growth + 511 reused + 0-ULP.
+    for (idx, span_id) in [50_usize, 150, 250, 350].into_iter().enumerate() {
+        let clean_tag = format!("[{span_id:06}] ");
+        let pos = current.find(&clean_tag).expect("clean tag") + clean_tag.len() + 120;
+        current.insert(pos, char::from(b'a' + idx as u8));
+        let (h, c, r, b) = de.check_inter(&current, &format!("clean 1B edit #{idx}"));
+        assert_eq!((h, c, r, b), (1, 0, 512, 0));
+        assert_eq!(de.warm.analysis.info.capacity(), cold_info_cap);
+        assert_eq!(de.warm.shaper.retained_bytes(), cold_retained);
+
+        let dirty_id = 100 + idx * 100;
+        let from = format!("[{dirty_id:06}]");
+        let to = format!("[00[0{dirty_id:03}]");
+        assert!(current.contains(&from));
+        current = current.replacen(&from, &to, 1);
+        let (h, c, r, _) = de.check_inter(&current, &format!("dirty 1B edit #{idx}"));
+        assert_eq!((h, c, r), (1, 1, 511));
+        assert_eq!(de.warm.analysis.info.capacity(), cold_info_cap);
+        assert_eq!(de.warm.shaper.retained_bytes(), cold_retained);
+    }
+
+    // 5. Continue past 260 single-byte dirty insertions: bounded <= 12.5% growth (never 2x) + 0-ULP.
+    let inter_span = SpanInput::plain(FamilyStack::from_slice(&[de.inter]), 14.0);
+    let mut dirty_inserted = 4_usize;
+    let mut next_span = 101_usize;
+    while dirty_inserted < 260 {
+        if matches!(next_span, 100 | 200 | 300 | 400) {
+            next_span += 1;
+            continue;
+        }
+        let from = format!("[{next_span:06}]");
+        let to = format!("[00[0{next_span:03}]");
+        assert!(current.contains(&from), "missing {from}");
+        current = current.replacen(&from, &to, 1);
+        dirty_inserted += 1;
+        next_span += 1;
+        if matches!(dirty_inserted, 252 | 253 | 256 | 257 | 260) {
+            let (h, c, r, _) = de.check_inter(&current, &format!("burst dirty #{dirty_inserted}"));
+            assert_eq!((h, c, r), (1, 1, 511));
+            if dirty_inserted == 252 {
+                assert_eq!(de.warm.analysis.info.capacity(), cold_info_cap);
+            }
+            if dirty_inserted == 256 {
+                assert_eq!(de.warm.shaper.retained_bytes(), cold_retained);
+            }
+        } else {
+            let calls_pre = de.warm.shaper.ascii_segmented_harf_calls();
+            let reused_pre = de.warm.shaper.ascii_segmented_reused_spans();
+            let _ = de.warm.shape_paragraph(
+                &current, &inter_span, &[], &[], &[],
+                BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+            );
+            assert_eq!(de.warm.shaper.ascii_segmented_harf_calls() - calls_pre, 1);
+            assert_eq!(de.warm.shaper.ascii_segmented_reused_spans() - reused_pre, 511);
+        }
+    }
+    let burst_info_cap = de.warm.analysis.info.capacity();
+    assert!(burst_info_cap > cold_info_cap && burst_info_cap - cold_info_cap <= (cold_info_cap + 1) / 8 + 1);
+    assert!(burst_info_cap < cold_info_cap * 2);
+    let (gi_cap, gp_cap, cb_cap) = de.warm.shaper.seg_scratch.dirty_caps();
+    assert!(gi_cap > cold_dirty_cap && gi_cap == gp_cap && gi_cap == cb_cap);
+    assert!(gi_cap - cold_dirty_cap <= (cold_dirty_cap + 1) / 8 + 1 && gi_cap < cold_dirty_cap * 2);
+    let burst_retained = de.warm.shaper.retained_bytes();
+    assert!(burst_retained > cold_retained);
+    assert!(burst_retained - cold_retained <= cold_retained / 8 + 2 * dirty_elem_bytes);
+
+    // 6. 32 quiet runs shrink oversized scratch, `clear_caches()` zeros bytes, `SHAPER_GAUGE` settles.
+    for _ in 0..(SEG_OVERSIZED_QUIET_LIMIT - 1) {
+        let _ = de.warm.shape_paragraph(
+            "quiet label", &inter_span, &[], &[], &[],
+            BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+        );
+    }
+    assert_eq!(de.warm.shaper.retained_bytes(), burst_retained);
+    let _ = de.warm.shape_paragraph(
+        "quiet label", &inter_span, &[], &[], &[],
+        BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), true, &de.col,
+    );
+    let (gi_s, gp_s, cb_s) = de.warm.shaper.seg_scratch.dirty_caps();
+    assert!(gi_s <= SEG_SCRATCH_SHRINK_CAP && gp_s <= SEG_SCRATCH_SHRINK_CAP && cb_s == 0);
+    assert!(de.warm.shaper.retained_bytes() < burst_retained);
+
+    de.warm.clear_caches();
+    de.no_reuse.clear_caches();
+    de.reference.clear_caches();
+    assert_eq!(de.warm.shaper.retained_bytes(), 0);
+    assert_eq!(de.warm.shaper.last_reported_bytes, 0);
+    assert_eq!(de.warm.shaper.seg_scratch.dirty_caps(), (0, 0, 0));
+    drop(small_de);
+    drop(de);
+    sync_shaper_gauge();
+    assert!(SHAPER_GAUGE.get() >= 0);
 }
