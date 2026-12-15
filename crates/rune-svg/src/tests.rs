@@ -608,21 +608,50 @@ fn text_tspan_whitespace_streaming_preserve_and_empty_lead_coord_carry() {
     );
     assert_eq!(joined(&trailing_default_after_preserve), "Hi");
 
-    // 4. Leading default whitespace collapsing to empty must carry pending x/y/dx/dy forward.
+    // 4. Leading default whitespace collapsing to empty must carry pending x/y/dx/dy into
+    // descendant text inside the same <tspan> subtree.
     let nested_lead = collect(
-        r#"<svg xmlns="http://www.w3.org/2000/svg"><text><tspan x="50" y="30" dx="4" dy="2">   <tspan>Hello</tspan></tspan></text></svg>"#,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><text><tspan x=\"50\" y=\"30\" dx=\"4\" dy=\"2\">\n <tspan>Hi</tspan></tspan></text></svg>",
     );
     assert_eq!(nested_lead.len(), 1);
-    assert_eq!(nested_lead[0].text, "Hello");
+    assert_eq!(nested_lead[0].text, "Hi");
     assert_eq!(nested_lead[0].new_x, Some(50.0));
     assert_eq!(nested_lead[0].new_y, Some(30.0));
     assert_eq!(nested_lead[0].dx, 4.0);
     assert_eq!(nested_lead[0].dy, 2.0);
 
-    let sibling_lead = collect(
+    // 5. Empty <tspan>, whitespace-only <tspan>, and unresolved <tref> must NOT leak pending
+    // coordinates into following sibling text outside that element.
+    let empty_tspan_sibling = collect(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><text>A<tspan x="80" dx="12"/>B</text></svg>"#,
+    );
+    assert_eq!(empty_tspan_sibling.len(), 2);
+    assert_eq!(empty_tspan_sibling[0].text, "A");
+    assert_eq!(empty_tspan_sibling[1].text, "B");
+    assert_eq!(empty_tspan_sibling[1].new_x, None);
+    assert_eq!(empty_tspan_sibling[1].dx, 0.0);
+
+    let ws_only_sibling = collect(
         r#"<svg xmlns="http://www.w3.org/2000/svg"><text><tspan x="50">   </tspan><tspan>World</tspan></text></svg>"#,
     );
-    assert_eq!(sibling_lead.len(), 1);
-    assert_eq!(sibling_lead[0].text, "World");
-    assert_eq!(sibling_lead[0].new_x, Some(50.0));
+    assert_eq!(ws_only_sibling.len(), 1);
+    assert_eq!(ws_only_sibling[0].text, "World");
+    assert_eq!(ws_only_sibling[0].new_x, None);
+
+    let unresolved_tref = collect(
+        r##"<svg xmlns="http://www.w3.org/2000/svg"><text>A<tref x="80" dx="12" href="#missing"/>B</text></svg>"##,
+    );
+    assert_eq!(unresolved_tref.len(), 2);
+    assert_eq!(unresolved_tref[0].text, "A");
+    assert_eq!(unresolved_tref[1].text, "B");
+    assert_eq!(unresolved_tref[1].new_x, None);
+    assert_eq!(unresolved_tref[1].dx, 0.0);
+
+    // Empty inner <tspan x="80"/> inside outer <tspan x="50"> restores outer pending x=50.
+    let nested_empty_restores_outer = collect(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><text><tspan x="50"><tspan x="80"/>Hi</tspan></text></svg>"#,
+    );
+    assert_eq!(nested_empty_restores_outer.len(), 1);
+    assert_eq!(nested_empty_restores_outer[0].text, "Hi");
+    assert_eq!(nested_empty_restores_outer[0].new_x, Some(50.0));
 }

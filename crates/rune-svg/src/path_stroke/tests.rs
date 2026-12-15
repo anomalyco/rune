@@ -331,6 +331,51 @@ fn leading_degenerate_line_to_matches_clean_segment_for_non_butt_caps() {
         );
     }
 
+    // Leading point-reduced quadratic, cubic, and conic curves before a real segment must also
+    // skip via tangent lookahead instead of locking in a bogus horizontal cap normal.
+    let mut pb_quad_degen = PathBuilder::new();
+    pb_quad_degen.move_to(10.0, 10.0);
+    pb_quad_degen.quad_to(10.0, 10.0, 10.0, 10.0);
+    pb_quad_degen.line_to(50.0, 10.0);
+    let quad_degen = pb_quad_degen.finish().unwrap();
+
+    let mut pb_cubic_degen = PathBuilder::new();
+    pb_cubic_degen.move_to(10.0, 10.0);
+    pb_cubic_degen.cubic_to(10.0, 10.0, 10.0, 10.0, 10.0, 10.0);
+    pb_cubic_degen.line_to(50.0, 10.0);
+    let cubic_degen = pb_cubic_degen.finish().unwrap();
+
+    let mut pb_conic_degen = PathBuilder::new();
+    pb_conic_degen.set_keep_conics(true);
+    pb_conic_degen.move_to(10.0, 10.0);
+    pb_conic_degen.conic_to(10.0, 10.0, 10.0, 10.0, SCALAR_ROOT_2_OVER_2);
+    pb_conic_degen.line_to(50.0, 10.0);
+    let conic_degen = pb_conic_degen.finish().unwrap();
+
+    for cap in [Cap::Round, Cap::Square] {
+        let stroke = Stroke {
+            width: 8.0,
+            cap,
+            ..Stroke::default()
+        };
+        let stroked_clean = PathStroker::new().stroke(&clean, &stroke, 1.0).unwrap();
+        assert_eq!(
+            PathStroker::new().stroke(&quad_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "M 10 10 Q 10 10 10 10 L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+        assert_eq!(
+            PathStroker::new().stroke(&cubic_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "M 10 10 C 10 10 10 10 10 10 L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+        assert_eq!(
+            PathStroker::new().stroke(&conic_degen, &stroke, 1.0).unwrap(),
+            stroked_clean,
+            "leading degenerate conic before L 50 10 must match M 10 10 L 50 10 for {cap:?}"
+        );
+    }
+
     // Standalone zero-length segment still emits a non-Butt cap dot when no valid tangent follows.
     let mut pb_dot = PathBuilder::new();
     pb_dot.move_to(10.0, 10.0);

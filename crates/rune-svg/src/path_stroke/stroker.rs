@@ -229,9 +229,9 @@ impl PathStroker {
             match segment {
                 Segment::MoveTo(p) => self.move_to(p),
                 Segment::LineTo(p) => self.line_to(p, Some(&iter)),
-                Segment::QuadTo(p1, p2) => self.quad_to(p1, p2),
-                Segment::CubicTo(p1, p2, p3) => self.cubic_to(p1, p2, p3),
-                Segment::ConicTo(p1, p2, w) => self.conic_to(p1, p2, w),
+                Segment::QuadTo(p1, p2) => self.quad_to(p1, p2, Some(&iter)),
+                Segment::CubicTo(p1, p2, p3) => self.cubic_to(p1, p2, p3, Some(&iter)),
+                Segment::ConicTo(p1, p2, w) => self.conic_to(p1, p2, w, Some(&iter)),
                 Segment::Close => {
                     if stroke.cap != Cap::Butt {
                         if self.has_only_move_to() {

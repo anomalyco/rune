@@ -155,7 +155,7 @@ struct WsStreamState {
     prev_was_ws: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PendingPos {
     x: Option<f32>,
     y: Option<f32>,
@@ -177,7 +177,10 @@ pub(crate) fn collect_text_runs(
 ) -> Result<(), SvgError> {
     enum Frame {
         Child(NodeId, InheritedStyle),
-        PopAncestor,
+        PopElement {
+            saved_pending: PendingPos,
+            runs_before: usize,
+        },
     }
 
     let mut ancestors: Vec<NodeId> = base_ancestors.to_vec();
@@ -192,8 +195,14 @@ pub(crate) fn collect_text_runs(
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::PopAncestor => {
+            Frame::PopElement {
+                saved_pending,
+                runs_before,
+            } => {
                 ancestors.pop();
+                if runs.len() == runs_before {
+                    pending = saved_pending;
+                }
             }
             Frame::Child(nid, mut style) => {
                 match &doc.node(nid).kind {
@@ -225,14 +234,10 @@ pub(crate) fn collect_text_runs(
                             ancestors.pop();
                             continue;
                         }
-                        if let Some(ex) = parse_first_coord(doc.attr(nid, "x"), vp[0], style.font_size) {
-                            pending.x = Some(ex);
-                        }
-                        if let Some(ey) = parse_first_coord(doc.attr(nid, "y"), vp[1], style.font_size) {
-                            pending.y = Some(ey);
-                        }
-                        pending.dx += parse_first_coord(doc.attr(nid, "dx"), vp[0], style.font_size).unwrap_or(0.0);
-                        pending.dy += parse_first_coord(doc.attr(nid, "dy"), vp[1], style.font_size).unwrap_or(0.0);
+                        let ex = parse_first_coord(doc.attr(nid, "x"), vp[0], style.font_size);
+                        let ey = parse_first_coord(doc.attr(nid, "y"), vp[1], style.font_size);
+                        let edx = parse_first_coord(doc.attr(nid, "dx"), vp[0], style.font_size).unwrap_or(0.0);
+                        let edy = parse_first_coord(doc.attr(nid, "dy"), vp[1], style.font_size).unwrap_or(0.0);
 
                         if t == "tref" {
                             if let Some(href) = doc.href(nid)
@@ -245,18 +250,33 @@ pub(crate) fn collect_text_runs(
                                     runs.push(TextSpanRun {
                                         text,
                                         style,
-                                        new_x: pending.x.take(),
-                                        new_y: pending.y.take(),
-                                        dx: std::mem::take(&mut pending.dx),
-                                        dy: std::mem::take(&mut pending.dy),
+                                        new_x: ex.or(pending.x),
+                                        new_y: ey.or(pending.y),
+                                        dx: pending.dx + edx,
+                                        dy: pending.dy + edy,
                                     });
+                                    pending = PendingPos::default();
                                 }
                             }
                             ancestors.pop();
                             continue;
                         }
 
-                        stack.push(Frame::PopAncestor);
+                        let saved_pending = pending;
+                        let runs_before = runs.len();
+                        if let Some(x) = ex {
+                            pending.x = Some(x);
+                        }
+                        if let Some(y) = ey {
+                            pending.y = Some(y);
+                        }
+                        pending.dx += edx;
+                        pending.dy += edy;
+
+                        stack.push(Frame::PopElement {
+                            saved_pending,
+                            runs_before,
+                        });
                         let sub: Vec<NodeId> = doc.children(nid).collect();
                         for cid in sub.into_iter().rev() {
                             stack.push(Frame::Child(cid, style.clone()));
