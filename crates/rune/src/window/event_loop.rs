@@ -268,13 +268,18 @@ fn run_configured(
         builder.with_init_before_finish_launching(true);
     }
     // A regular app's menu bar is made once its first window's first frame is on its way, in
-    // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
-    // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // the same turn of the launch (`native_menu::hooks::bar_ready`): winit's default menu, which
+    // it installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // When `NATIVE_MENU_HOOK` is unregistered (menu-free apps), `bar_waits()` returns `false` so
+    // winit keeps its built-in default menu without linking `native_menu::macos`.
     #[cfg(target_os = "macos")]
-    if !config.accessory && !activation.prohibited_policy && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory
+        && !activation.prohibited_policy
+        && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none()
+        && crate::native_menu::hooks::bar_waits()
+    {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
-        crate::native_menu::bar_waits();
     }
     // The desktop's light or dark preference, asked for on its own thread from here: the first
     // window waits for the answer, and by then has it (`portal_appearance::begin`).

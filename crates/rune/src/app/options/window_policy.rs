@@ -173,7 +173,7 @@ impl<S: 'static> App<S> {
         /// Installed once per process when the first window of an app with it starts. A regular
         /// (non-accessory) app whose menu bar is still winit's default gets these items without
         /// asking. No effect on other platforms.
-        standard_menus => standard_menus;
+        standard_menus => standard_menus, crate::native_menu::register_native_menu;
     }
 
     app_setters! { @map

@@ -90,3 +90,60 @@ fn menu_guard_has_native_menubar_requires_live_attached_bar() {
         "without an attached Win32 menu bar, only live macOS reports a native menubar",
     );
 }
+
+#[test]
+fn late_set_menu_after_attach_installs_dispatch_and_runs_actions() {
+    let app = crate::App::new(crate::AppSpec::new(
+        "LateMenu",
+        (200.0, 100.0),
+        || 0u32,
+        |_, _| el(),
+    ));
+    let handle = app.handle();
+    let mut guard = MenuGuard::attach(&app.shared, true);
+    handle
+        .set_menu([MenuItem::new("Bump", |s: &mut u32, _| *s += 7)
+            .id("bump")
+            .menu("File")])
+        .expect("late set_menu succeeds while guard is attached");
+    guard.drain();
+    guard
+        .fire("bump")
+        .expect("late-installed item fires through HubCore dispatch");
+    let mut state = 0u32;
+    for update in app.shared.take().updates {
+        update(&mut state, &mut crate::Tx::default());
+    }
+    assert_eq!(state, 7);
+    drop(guard);
+    let expected = if NATIVE_SUPPORTED {
+        MenuError::NotRunning
+    } else {
+        MenuError::Unsupported
+    };
+    assert_eq!(
+        handle.set_menu([MenuItem::new("AfterDrop", |_: &mut u32, _| {}).id("after")]),
+        Err(expected),
+        "dropping MenuGuard returns presence to Absent",
+    );
+    assert_eq!(
+        fire(&app.shared, "bump"),
+        Err(MenuError::NotRunning),
+        "fire reports NotRunning after MenuGuard drops",
+    );
+}
+
+#[test]
+fn standard_menus_builder_registers_native_menu_hook() {
+    let _app = crate::App::new(crate::AppSpec::new(
+        "StdMenus",
+        (200.0, 100.0),
+        || (),
+        |_, _| el(),
+    ))
+    .standard_menus();
+    assert!(
+        native_menu_hook_registered(),
+        "App::standard_menus must register NATIVE_MENU_HOOK"
+    );
+}

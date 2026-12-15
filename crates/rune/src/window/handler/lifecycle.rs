@@ -59,7 +59,7 @@ impl Windows {
             this.connect_overlays(overlays, event_loop);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
-            crate::native_menu::bar_ready();
+            crate::native_menu::hooks::bar_ready();
             #[cfg(target_os = "macos")]
             {
                 let proxy = this.proxy.clone();
@@ -137,7 +137,7 @@ impl Windows {
             }
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
-            crate::native_menu::settle_standard_menus();
+            crate::native_menu::hooks::settle_standard_menus();
             #[cfg(target_os = "macos")]
             crate::platform::macos::launch::settle();
             #[cfg(target_os = "macos")]
@@ -392,7 +392,7 @@ impl Windows {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     crate::tray::remove_all();
-                    crate::native_menu::shutdown();
+                    crate::native_menu::hooks::shutdown();
                 }
             },
             || {
