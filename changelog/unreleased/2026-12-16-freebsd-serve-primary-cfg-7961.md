@@ -1,0 +1,1 @@
+- Fixed FreeBSD (and other non-Linux Unix) builds by aligning `SelectionHooks::serve_primary`, `register_selection_cold`, and `RuntimeCore::serve_primary` `#[cfg]` gates in `crates/rune/src/runtime/hooks/selection.rs` to `#[cfg(any(target_os = "linux", test))]`, matching `RuntimeCore::serve_primary_impl` in `runtime::input::primary_selection` (Closes #7961).
