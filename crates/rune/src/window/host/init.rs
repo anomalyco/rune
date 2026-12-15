@@ -52,7 +52,7 @@ impl HostWaker {
         let crate::window::Start { proxy, slot, gpu: gpu_pool, wayland, .. } = cx;
         // Before the menu guard, so custom items in Edit or Window join these menus.
         #[cfg(target_os = "macos")]
-        crate::native_menu::install_standard_menus(standard_menus);
+        crate::native_menu::hooks::install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
@@ -84,6 +84,7 @@ pub(super) struct HostInit {
     pub(super) centered: bool,
     pub(super) macos_window: crate::MacWindowOptions,
     pub(super) windows_window: crate::WindowsWindowOptions,
+    pub(super) linux_window: crate::LinuxWindowOptions,
     pub(super) exclude_from_capture: Option<bool>,
     pub(super) keep_awake: bool,
     pub(super) system_chrome: crate::SystemChrome,
@@ -154,6 +155,7 @@ impl Host {
         options.apply_pending_extra(
             &mut app.macos_window,
             &mut app.windows_window,
+            &mut app.linux_window,
             &mut app.resize_edges,
             &mut app.transient,
         );
@@ -196,6 +198,7 @@ impl Host {
         let unfocused_period = app.unfocused_period;
         let macos_window = std::mem::take(&mut app.macos_window);
         let windows_window = std::mem::take(&mut app.windows_window);
+        let linux_window = std::mem::take(&mut app.linux_window);
         let exclude_from_capture = app.exclude_from_capture;
         let keep_awake = app.keep_awake;
         let system_chrome = app.system_chrome;
@@ -317,7 +320,7 @@ impl Host {
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
         let mut rt = match shared_state {
@@ -350,6 +353,7 @@ impl Host {
             centered,
             macos_window,
             windows_window,
+            linux_window,
             exclude_from_capture,
             keep_awake,
             system_chrome,
@@ -426,6 +430,7 @@ impl Host {
             centered,
             macos_window,
             windows_window,
+            linux_window,
             exclude_from_capture,
             keep_awake,
             system_chrome,
@@ -618,6 +623,7 @@ impl Host {
             placement: None,
             macos_window,
             windows_window,
+            linux_window,
             exclude_from_capture,
             color_scheme,
             window_backdrop,

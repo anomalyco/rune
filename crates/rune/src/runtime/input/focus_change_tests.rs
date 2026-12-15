@@ -243,9 +243,9 @@ fn assistive_technology_focus_fires_with_focus_visible_and_preserves_a11y_tree()
     // Non-focusable observer must not advertise Focus action in the accessibility tree.
     let tree = rt.accessibility_tree();
     let obs = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("observer")).unwrap().1;
-    assert!(!obs.supports_action(accesskit::Action::Focus), "observer container must stay non-focusable in a11y tree");
+    assert!(!obs.supports_action(rune_a11y::Action::Focus), "observer container must stay non-focusable in a11y tree");
 
-    assert!(rt.accessibility_action("btn", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("btn", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log, vec![("btn", true, true), ("obs-within", true, true)]);
 }

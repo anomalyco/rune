@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use accesskit::{Action, Affine, Node, NodeId, Rect, Role};
+use rune_a11y::{Action, Affine, Node, NodeId, Rect, Role};
 
 use super::super::semantics::{
     ActivePane, AndroidNodeSemantics, CollectionContext, custom_actions_for_node,
@@ -27,7 +27,7 @@ impl AndroidTreeIndex {
         let Some(root) = self.root else {
             return;
         };
-        let mut visited = rustc_hash::FxHashSet::default();
+        let mut visited = rune_core::fx::FxHashSet::default();
         let mut root_ordinal = 0i32;
         self.walk(
             root,
@@ -48,7 +48,7 @@ impl AndroidTreeIndex {
         is_root: bool,
         collection_ctx: Option<CollectionContext>,
         ordinal: &mut i32,
-        visited: &mut rustc_hash::FxHashSet<u64>,
+        visited: &mut rune_core::fx::FxHashSet<u64>,
     ) {
         if !visited.insert(id.0) {
             return;

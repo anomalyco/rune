@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 
 use super::slot::reserve_quarter_octave;
-use super::tables::{FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map};
+use super::tables::{
+    FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map,
+};
 use super::*;
 
 impl LayoutStore {
@@ -73,6 +75,7 @@ impl LayoutStore {
             boxes_clean_since_apply,
             cache_overflows,
             grid_infos,
+            uniform_grids,
             resolved_insets,
             ..
         } = self;
@@ -146,6 +149,8 @@ impl LayoutStore {
             }
         });
         remap_key_map(grid_infos, &remap_table, idle_rest, 8);
+        uniform_grids.clear();
+        shrink_key_map(uniform_grids, idle_rest, 4);
         remap_key_map(resolved_insets, &remap_table, idle_rest, 8);
         for slot in &mut new_slots {
             if slot.cache_overflow != NO_OVERFLOW {
@@ -157,8 +162,10 @@ impl LayoutStore {
                 );
             }
         }
-        cache_overflows
-            .compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
+        cache_overflows.compact_handles(
+            idle_rest,
+            new_slots.iter_mut().map(|s| &mut s.cache_overflow),
+        );
         *slots = new_slots;
         *node_idx = new_node_idx;
         *slot_keys = new_slot_keys;
@@ -204,6 +211,10 @@ impl LayoutStore {
         }
         if !already_remapped_aux {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
+            if idle_rest {
+                self.uniform_grids.clear();
+            }
+            shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
             shrink_key_map(&mut self.resolved_insets, idle_rest, 8);
             let Self {
                 slots,
@@ -230,10 +241,13 @@ impl LayoutStore {
                 .compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
         }
         self.child_scratch.clear();
+        self.dirty_child_positions.clear();
         if idle_rest {
             self.prev_children = Vec::new();
             self.prev_live_slots = Vec::new();
             self.child_scratch = Vec::new();
+            self.commit_dirty_slots = Vec::new();
+            self.dirty_child_positions = Vec::new();
             if self.curr_live_slots.is_empty() {
                 self.curr_live_slots = Vec::new();
             } else if self.curr_live_slots.capacity() > self.curr_live_slots.len() {
@@ -276,6 +290,12 @@ impl LayoutStore {
             }
             if self.child_scratch.capacity() > 64 {
                 self.child_scratch.shrink_to(64);
+            }
+            if self.commit_dirty_slots.capacity() > 64 {
+                self.commit_dirty_slots.shrink_to(64);
+            }
+            if self.dirty_child_positions.capacity() > 64 {
+                self.dirty_child_positions.shrink_to(64);
             }
             let mut_cap = self.mutated_slots.len().saturating_mul(2).max(64);
             if self.mutated_slots.capacity() > mut_cap {
@@ -338,6 +358,9 @@ impl LayoutStore {
         let live = self.live_count();
         if live == 0 {
             self.mutated_slots.clear();
+            self.commit_dirty_slots.clear();
+            self.dirty_child_positions.clear();
+            self.uniform_grids.clear();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
             self.zero_key_slot = None;
@@ -462,6 +485,8 @@ impl LayoutStore {
             + (self.prev_children.capacity()
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()
+                + self.commit_dirty_slots.capacity()
+                + self.dirty_child_positions.capacity()
                 + self.mutated_slots.capacity()
                 + self.curr_live_slots.capacity()
                 + self.prev_live_slots.capacity()
@@ -490,8 +515,15 @@ impl LayoutStore {
                 DetailedLayoutInfo::None => 0,
             })
             .sum();
+        let uniform_grid_payload_bytes: usize = self
+            .uniform_grids
+            .values()
+            .map(UniformGridCache::heap_bytes)
+            .sum();
         let cold_aux_bytes = key_map_bytes(&self.grid_infos)
             + grid_payload_bytes
+            + key_map_bytes(&self.uniform_grids)
+            + uniform_grid_payload_bytes
             + key_map_bytes(&self.resolved_insets);
         StorageStats {
             live_nodes: self.live_count(),

@@ -237,14 +237,51 @@ impl El {
         })
     }
 
+    #[inline(never)]
+    fn set_on_at_bottom_inner(mut self, f: AtBottomFn) -> Self {
+        self.handlers.on_at_bottom = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_growth_settled_inner(mut self, f: crate::el::PressFn) -> Self {
+        self.handlers.on_growth_settled = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_far_from_bottom_inner(
+        mut self,
+        min: f32,
+        frame: Option<&str>,
+        f: AtBottomFn,
+    ) -> Self {
+        let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
+            FarFromBottomBasis::Frame(Rc::from(k))
+        });
+        self.handlers.on_far_from_bottom = Some((min, basis, f));
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_scroll_tail_gap_inner(mut self, margin: f32, f: AtBottomFn) -> Self {
+        self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, f));
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_near_top_inner(mut self, threshold: f32, f: AtBottomFn) -> Self {
+        self.handlers.on_near_top = Some((threshold.max(0.0), f));
+        self
+    }
+
     /// Like [`Self::on_at_bottom`], but a report that returns false does not rebuild the view.
     /// The first report after mounting can confirm state the app already drew.
     pub fn on_at_bottom_if<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.handlers.on_at_bottom = Some(Rc::new(move |s, at| f(downcast::<S>(s), at)));
-        self
+        self.set_on_at_bottom_inner(Rc::new(move |s, at| f(downcast::<S>(s), at)))
     }
 
     /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
@@ -255,11 +292,10 @@ impl El {
 
     /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
     pub fn on_growth_settled_tx<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &mut crate::Tx) + 'static,
     ) -> Self {
-        self.handlers.on_growth_settled = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        self
+        self.set_on_growth_settled_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
 
     /// On a scroll viewport, called with whether it stands more than its own height, and at
@@ -302,17 +338,12 @@ impl El {
     /// For a fixed point threshold that is not clamped to the viewport or frame height, use
     /// [`Self::on_scroll_tail_gap_if`].
     pub fn on_far_from_bottom_if<S: 'static>(
-        mut self,
+        self,
         min: f32,
         frame: Option<&str>,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
-            FarFromBottomBasis::Frame(Rc::from(k))
-        });
-        self.handlers.on_far_from_bottom =
-            Some((min, basis, Rc::new(move |s, far| f(downcast::<S>(s), far))));
-        self
+        self.set_on_far_from_bottom_inner(min, frame, Rc::new(move |s, far| f(downcast::<S>(s), far)))
     }
 
     /// On a scroll viewport, called with whether its scroll offset stands strictly more than
@@ -365,16 +396,11 @@ impl El {
     /// # assert!(rt.state.show_jump);
     /// ```
     pub fn on_scroll_tail_gap_if<S: 'static>(
-        mut self,
+        self,
         margin: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.handlers.on_far_from_bottom = Some((
-            margin.max(0.0),
-            FarFromBottomBasis::Fixed,
-            Rc::new(move |s, far| f(downcast::<S>(s), far)),
-        ));
-        self
+        self.set_on_scroll_tail_gap_inner(margin, Rc::new(move |s, far| f(downcast::<S>(s), far)))
     }
 
     /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
@@ -395,15 +421,11 @@ impl El {
     /// Returning `false` triggers zero view rebuilds (including on the initial report after mount).
     /// Negative and `NaN` thresholds clamp to `0.0`.
     pub fn on_near_top_if<S: 'static>(
-        mut self,
+        self,
         threshold: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.handlers.on_near_top = Some((
-            threshold.max(0.0),
-            Rc::new(move |s, near| f(downcast::<S>(s), near)),
-        ));
-        self
+        self.set_on_near_top_inner(threshold, Rc::new(move |s, near| f(downcast::<S>(s), near)))
     }
 
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),

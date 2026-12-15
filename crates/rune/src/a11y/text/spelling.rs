@@ -1,5 +1,5 @@
 //! Active spellcheck range resolution and `TextRun` splitting for text fields in the accessibility
-//! tree, exposing misspelled words via `accesskit::Node::set_is_spelling_error` while respecting
+//! tree, exposing misspelled words via `rune_a11y::Node::set_is_spelling_error` while respecting
 //! `El::spellcheck_skip`, atomic `Mark::Pill` chips, typing-pause suppression, and `.secure()`.
 
 use crate::runtime::semantic::SemanticView;

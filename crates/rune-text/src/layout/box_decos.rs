@@ -494,6 +494,7 @@ pub fn span_box_decorations_in_lines(
                 corners,
                 byte,
             )
+            .with_text_range(fs as u32, fe as u32)
             .with_line(line_idx as u32);
             if let Some(sides) = ring_sides {
                 deco = deco.with_ring_sides(sides);

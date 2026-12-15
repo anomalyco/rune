@@ -121,7 +121,7 @@ impl GridLayoutCache {
             .len()
             .saturating_add(self.inner.len() >> 2)
             .max(floor);
-        if self.inner.capacity() > cap {
+        if self.inner.capacity() > crate::hash_usable_cap(cap) {
             self.inner.shrink_to(cap);
         }
     }

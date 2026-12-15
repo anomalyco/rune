@@ -108,8 +108,9 @@ impl RuntimeCore {
         };
         let (group_fill, group_border, group_radius, hover_radius) =
             n.vis.cold.get().map_or((None, None, None, None), |c| (c.group_fill, c.group_border, c.group_radius, c.hover_radius));
+        let pmod = *self.paint.inh_mod_of(pinh);
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pmod.group)
         } else { 0.0 };
         let radii = paint_tracks::resolve_radius(
             radii,
@@ -467,7 +468,7 @@ impl RuntimeCore {
                     && !self.motion.loop_held(n.id, self.reduced_motion) && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
-                    && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
+                    && pmod.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
                     && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none() && group_radius.is_none()
                     && self.instances.len() == primitive_start && n.text().is_none() && n.vis.icon.is_none()
@@ -480,10 +481,10 @@ impl RuntimeCore {
                     && n.sticky.is_none() && n.scroll.is_none()
                     && let Some((min_stop, _)) = paint_keep::cycle::valid_stops(curve)
                     && base_opacity * min_stop > 0.001
-                    && base_own * pinh.paint_opacity * min_stop > 0.001
-                    && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
+                    && base_own * pmod.paint_opacity * min_stop > 0.001
+                    && base[3] * (base_own * pmod.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
-                    let paint_scale = base_own * pinh.paint_opacity;
+                    let paint_scale = base_own * pmod.paint_opacity;
                     let ink = blend::flat_base(resolved_fill, srgb, true);
                     let ink_opaque = blend::flat_base(resolved_fill, srgb, false);
                     self.paint.keep.cycles.record(i, self.instances.len(), curve, (ink, ink_opaque, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
@@ -701,7 +702,7 @@ impl RuntimeCore {
                 draw,
                 clip: content_clip,
                 fade,
-                group: pinh.group,
+                group: pmod.group,
                 pressed,
                 press_to,
                 loop_value,
@@ -733,7 +734,7 @@ impl RuntimeCore {
                 o,
                 base_own,
                 base_opacity,
-                pinh_paint_opacity: pinh.paint_opacity,
+                pinh_paint_opacity: pmod.paint_opacity,
                 hairline_alpha,
                 loop_value,
                 has_area,

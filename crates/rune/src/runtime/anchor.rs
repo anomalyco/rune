@@ -397,7 +397,7 @@ impl RuntimeCore {
     /// Variant of [`Self::anchored_inh`] for isolated scaled paint passes where `drawn` holds
     /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
+    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> f32 {
         let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let inset_win = self.anchor_window_bounds(false);
@@ -428,6 +428,7 @@ impl RuntimeCore {
         };
         let k = (base_k * scale_ratio).max(MIN_ZOOM);
         self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+        k
     }
 
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.
@@ -455,7 +456,7 @@ impl RuntimeCore {
         }
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
-            (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);
+            (pcold.anchor, pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
             pcold.still = (1.0, [0.0; 2], [0.0; 2]);
             pcold.held = (1.0, [0.0; 2], [0.0; 2]);
             pinh.set_held_moving(false);
@@ -466,7 +467,7 @@ impl RuntimeCore {
         }
         pinh.dx = pivot[0] + (ax - pivot[0]) / k - world.x;
         pinh.dy = pivot[1] + (ay - pivot[1]) / k - world.y;
-        (pinh.scale, pcold.anchor, pcold.anchor_to) = (k, pivot, pivot);
+        (pcold.anchor, pcold.anchor_to) = (pivot, pivot);
         // Text rasterizes as the anchor's does: crisp at the zoom once it rests.
         pinh.scale_motion = pinh.scale_motion.max(motion);
         pcold.still = if pinh.scale_motion == ScaleMotion::Still { (k, pivot, pivot) } else { (1.0, [0.0; 2], [0.0; 2]) };

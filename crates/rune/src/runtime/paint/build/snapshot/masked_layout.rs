@@ -108,6 +108,8 @@ struct MaskedSnapshotGuard<'a> {
     saved_inh: Vec<Inh>,
     saved_inh_clips: Vec<([f32; 4], [f32; 4])>,
     saved_inh_cold: Vec<InhCold>,
+    saved_inh_mods: Vec<inh::InhMod>,
+    saved_inh_mods_anim_base: Option<usize>,
     saved_turn_scratch: Vec<Turn>,
     saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     saved_offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
@@ -159,6 +161,8 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.paint.inh_scratch = std::mem::take(&mut self.saved_inh);
         self.core.paint.inh_clips = std::mem::take(&mut self.saved_inh_clips);
         self.core.paint.inh_cold = std::mem::take(&mut self.saved_inh_cold);
+        self.core.paint.inh_mods = std::mem::take(&mut self.saved_inh_mods);
+        self.core.paint.inh_mods_anim_base = self.saved_inh_mods_anim_base;
         self.core.paint.turn_scratch = std::mem::take(&mut self.saved_turn_scratch);
         self.core.paint.self_origin_delta = std::mem::take(&mut self.saved_self_origin_delta);
         self.core.paint.offset_snap_now = std::mem::take(&mut self.saved_offset_snap_now);
@@ -357,6 +361,8 @@ impl RuntimeCore {
         let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
         let saved_inh_clips = std::mem::take(&mut self.paint.inh_clips);
         let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
+        let saved_inh_mods = std::mem::take(&mut self.paint.inh_mods);
+        let saved_inh_mods_anim_base = self.paint.inh_mods_anim_base.take();
         let saved_turn_scratch = std::mem::take(&mut self.paint.turn_scratch);
         let saved_self_origin_delta = std::mem::take(&mut self.paint.self_origin_delta);
         let saved_offset_snap_now = std::mem::take(&mut self.paint.offset_snap_now);
@@ -393,6 +399,8 @@ impl RuntimeCore {
             saved_inh,
             saved_inh_clips,
             saved_inh_cold,
+            saved_inh_mods,
+            saved_inh_mods_anim_base,
             saved_turn_scratch,
             saved_self_origin_delta,
             saved_offset_snap_now,

@@ -7,7 +7,7 @@
 //! app's state, as a [`crate::Tooltip`]'s `open` is: pass it back with `.hovered(i)` and update
 //! it from `.on_hover(|s, i| ..)`; the chart then draws a guide and a readout of that index.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -137,30 +137,64 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct PlotWidths(HashMap<Box<str>, f32>);
+pub(crate) struct PlotWidths(HashMap<Box<str>, Rc<Cell<Option<f32>>>>);
+
+fn update_plot_width(cell: &Cell<Option<f32>>, width: f32) -> bool {
+    if !width.is_finite() || width <= 0.0 || cell.get().is_some_and(|prev| (prev - width).abs() <= PLOT_WIDTH_EPS) {
+        return false;
+    }
+    cell.set(Some(width));
+    true
+}
 
 impl PlotWidths {
     fn rest(&mut self, _commit_gen: u64) {
-        self.0 = HashMap::new();
+        self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
+        if self.0.is_empty() {
+            self.0 = HashMap::new();
+        } else {
+            let cap = self.0.len().saturating_mul(2).max(8);
+            if self.0.capacity() > cap.saturating_mul(2) {
+                self.0.shrink_to(cap);
+            }
+        }
     }
 
+    pub(crate) fn cell(&mut self, key: &str) -> Rc<Cell<Option<f32>>> {
+        if let Some(cell) = self.0.get(key) {
+            return Rc::clone(cell);
+        }
+        if self.0.len() >= MAX_PLOT_WIDTHS {
+            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
+            if self.0.len() >= MAX_PLOT_WIDTHS {
+                return Rc::new(Cell::new(None));
+            }
+        }
+        let cell = Rc::new(Cell::new(None));
+        self.0.insert(key.into(), Rc::clone(&cell));
+        cell
+    }
+
+    #[cfg(test)]
     pub(crate) fn get(&self, key: &str) -> Option<f32> {
-        self.0.get(key).copied()
+        self.0.get(key).and_then(|cell| cell.get())
     }
 
+    #[cfg(test)]
     pub(crate) fn update(&mut self, key: &str, width: f32) -> bool {
         if !width.is_finite() || width <= 0.0 {
             return false;
         }
-        if let Some(prev) = self.0.get_mut(key) {
-            let moved = (*prev - width).abs() > PLOT_WIDTH_EPS;
-            *prev = if moved { width } else { *prev };
-            return moved;
+        if let Some(cell) = self.0.get(key) {
+            return update_plot_width(cell, width);
         }
         if self.0.len() >= MAX_PLOT_WIDTHS {
-            self.0.clear();
+            self.0.retain(|_, cell| Rc::strong_count(cell) > 1);
+            if self.0.len() >= MAX_PLOT_WIDTHS {
+                return false;
+            }
         }
-        self.0.insert(key.into(), width);
+        self.0.insert(key.into(), Rc::new(Cell::new(Some(width))));
         true
     }
 }
@@ -405,18 +439,16 @@ impl Frame<'_> {
         if self.auto_fit_x {
             let hide_strip = self.max_x_labels == Some(0);
             let widths = if hide_strip { Rc::from([]) } else { measure_x_labels(self.labels, self.bands, font) };
-            let widths_slot = widths.iter().any(Option::is_some).then(plot_widths_slot);
-            let plot_width = widths_slot.as_ref().and_then(|s| s.borrow().get(self.key));
+            let width_cell = (self.bands > 1 && !hide_strip && widths.iter().any(Option::is_some))
+                .then(|| plot_widths_slot().borrow_mut().cell(self.key));
+            let plot_width = width_cell.as_ref().and_then(|c| c.get());
             let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
-            if self.bands > 1
-                && let Some(widths_slot) = widths_slot
-                && !hide_strip
-            {
-                let (cache_key, rendered) = (self.key.to_owned(), placed.clone());
+            if let Some(width_cell) = width_cell {
+                let rendered = placed.clone();
                 let (bands, max_x) = (self.bands, self.max_x_labels);
                 plot = plot.on_layout_any(move |rect, tx| {
                     // Only a width change that moves the labels needs a rebuild.
-                    if !widths_slot.borrow_mut().update(&cache_key, rect[2])
+                    if !update_plot_width(&width_cell, rect[2])
                         || plan_x_labels(bands, &widths, Some(rect[2]), max_x, X_LABEL_MIN_GAP) == rendered
                     {
                         tx.live_only();

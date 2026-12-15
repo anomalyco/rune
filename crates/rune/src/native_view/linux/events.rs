@@ -4,7 +4,7 @@
 
 #![cfg_attr(not(any(test, x11)), allow(dead_code))]
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Upper bound on buffered `ChildAttached` events per sibling host so a hidden or unpolled window
 /// cannot grow unboundedly while another window actively pumps the shared X11 connection.

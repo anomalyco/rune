@@ -19,7 +19,7 @@ pub(in crate::video) enum Run {
     Playing { anchor: Option<(f64, f64)> },
     /// Reached the end without looping.
     Ended,
-    /// `drawn` once a video's placeholder is on its surface.
+    /// `drawn` once a failed video has been drawn and cleared from its surface.
     Failed { error: String, drawn: bool },
 }
 
@@ -227,8 +227,6 @@ pub(in crate::video) enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::video) enum Effect {
-    /// Draw the neutral placeholder.
-    Placeholder,
     /// Have the worker open the clip and decode this time, answering under this attempt.
     AskPoster(f64, Attempt),
     /// A finished poster may land on the surface.

@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
 
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FamilyId;
 
 use crate::TextSystem;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,14 +43,14 @@ impl TextSystem {
         self.record_system_cjk_ids(added)
     }
 
-    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<parley::fontique::FamilyId>) -> bool {
+    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<FamilyId>) -> bool {
         for &id in &added {
             if !self.fallbacks.system_cjk.contains(&id) {
                 self.fallbacks.system_cjk.push(id);
             }
         }
         let shared_primary = shared_primary_family_ids(
-            &mut self.font_cx.collection,
+            &self.fonts,
             &self.family_aliases,
             &self.families.0,
             &self.families.1,
@@ -104,20 +105,20 @@ pub(super) enum FallbackSlot {
     MonoScripts,
     /// The system monospace family list.
     SystemMono,
+    /// The system UI text family for an unresolved font slot (Apple).
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    SlotFallback,
 }
 
 impl FallbackSlot {
     /// How many slots `AsyncFallbacks` tracks.
-    pub(super) const COUNT: usize = 5;
+    pub(super) const COUNT: usize = 6;
 
     /// This slot's index in the load-state array.
     const fn index(self) -> usize {
         match self {
-            Self::Symbols => 0,
-            Self::Emoji => 1,
-            Self::Math => 2,
-            Self::MonoScripts => 3,
-            Self::SystemMono => 4,
+            Self::Symbols => 0, Self::Emoji => 1, Self::Math => 2,
+            Self::MonoScripts => 3, Self::SystemMono => 4, Self::SlotFallback => 5,
         }
     }
 }
@@ -169,13 +170,15 @@ pub(super) enum FallbackJob {
     Cjk(Box<CjkJob>),
     MissingChars(Box<MissingCharsJob>),
     SystemMono,
+    #[cfg(target_vendor = "apple")]
+    SlotFallback,
     InstalledFamily { name: String },
 }
 
 #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
 const _: () = assert!(std::mem::size_of::<FallbackJob>() <= 48);
 
-pub(crate) type PreloadedFont = (PathBuf, Blob<u8>);
+pub(crate) type PreloadedFont = (PathBuf, Blob);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct CjkResult {
@@ -218,6 +221,8 @@ pub(super) enum FallbackResult {
     Cjk(Box<CjkResult>),
     MissingChars(Box<MissingCharsResult>),
     SystemMono { preferred_family: Option<String>, entries: Vec<PreloadedFont> },
+    #[cfg(target_vendor = "apple")]
+    SlotFallback { entries: Vec<PreloadedFont> },
     InstalledFamily { name: String, entries: Vec<PreloadedFont> },
 }
 
@@ -313,39 +318,28 @@ impl AsyncFallbacks {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn mark_script_pending(&mut self, index: usize) {
-        if index < 64 {
-            self.scripts_pending |= 1u64 << index;
-        }
+        if index < 64 { self.scripts_pending |= 1u64 << index; }
     }
 
     /// Clears the in-flight bit for `SCRIPT_FONTS[index]` once its result arrives.
     #[inline]
     pub(super) fn clear_script_pending(&mut self, index: usize) {
-        if index < 64 {
-            self.scripts_pending &= !(1u64 << index);
-        }
+        if index < 64 { self.scripts_pending &= !(1u64 << index); }
     }
 
-    /// Marks `slot` pending unless its load is already in flight or done, so a frame that runs
-    /// again before the worker answers never enqueues the same job twice. True when the slot
-    /// moved out of `Idle`, which is when the caller enqueues.
+    /// Marks `slot` pending unless already in flight or done; true when it moved out of `Idle`.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn mark_pending(&mut self, slot: FallbackSlot) -> bool {
-        if self.slots[slot.index()] != SlotLoadState::Idle {
-            return false;
-        }
+        if self.slots[slot.index()] != SlotLoadState::Idle { return false; }
         self.slots[slot.index()] = SlotLoadState::Pending;
         true
     }
 
-    /// Resets `slot` back to `Idle` if an async job failed to enqueue or completed while system
-    /// fonts were disabled.
+    /// Resets `slot` back to `Idle` if enqueue failed or completed while system fonts were off.
     #[inline]
     pub(super) fn clear_pending(&mut self, slot: FallbackSlot) {
-        if self.slots[slot.index()] == SlotLoadState::Pending {
-            self.slots[slot.index()] = SlotLoadState::Idle;
-        }
+        if self.slots[slot.index()] == SlotLoadState::Pending { self.slots[slot.index()] = SlotLoadState::Idle; }
     }
 
     /// Clears pending slot/script/Windows fast-path bits for a drained notification skipped while
@@ -372,6 +366,8 @@ impl AsyncFallbacks {
                 }
             }
             FallbackResult::SystemMono { .. } => self.clear_pending(FallbackSlot::SystemMono),
+            #[cfg(target_vendor = "apple")]
+            FallbackResult::SlotFallback { .. } => self.clear_pending(FallbackSlot::SlotFallback),
             #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
             FallbackResult::Cjk(res) => windows_fast.msyh.clear_pending(res.msyh_weights),
             #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
@@ -611,6 +607,10 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             for path in fallback_paths { if !paths.contains(&path) { paths.push(path); } }
             FallbackResult::SystemMono { preferred_family, entries: blobs::preload_paths(paths) }
         }
+        #[cfg(target_vendor = "apple")]
+        FallbackJob::SlotFallback => FallbackResult::SlotFallback {
+            entries: blobs::preload_paths(platform::family_files(super::SLOT_FALLBACK_FAMILIES)),
+        },
         FallbackJob::InstalledFamily { name } => {
             let entries = blobs::preload_paths(platform::family_files(&[name.as_str()]));
             FallbackResult::InstalledFamily { name, entries }
@@ -770,6 +770,11 @@ impl TextSystem {
             }
             FallbackResult::SystemMono { preferred_family, entries } => {
                 self.finish_system_mono_preloaded(preferred_family, entries)
+                    || self.font_files.len() > files_before
+            }
+            #[cfg(target_vendor = "apple")]
+            FallbackResult::SlotFallback { entries } => {
+                self.finish_slot_fallback(FontSource::Preloaded(entries))
                     || self.font_files.len() > files_before
             }
             FallbackResult::InstalledFamily { name, entries } => {

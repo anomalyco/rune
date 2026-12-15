@@ -41,9 +41,17 @@ const REC_FLAG_FITS: u8 = 1 << 0;
 const REC_FLAG_OWN_HIT: u8 = 1 << 1;
 const REC_FLAG_KEPT_COPY: u8 = 1 << 2;
 const REC_FLAG_LAYOUT_VIS: u8 = 1 << 3;
+const REC_FLAG_KEEP: u8 = 1 << 4;
+const REC_FLAG_TEXT_ELIDED: u8 = 1 << 5;
 
-/// `PaintRec::range_mask` bits for non-empty secondary `[u32; 2]` ranges stored contiguously in
-/// `PaintKeep::rec_extras` (or `prev_rec_extras`) starting at `PaintRec::extra_base`.
+/// 24-bit `extra_base` sentinel when `range_mask == 0`, packed in `PaintRec::extra_base_and_slot`.
+pub(in crate::runtime::paint) const EXTRA_NONE: u32 = 0x00FF_FFFF;
+const EXTRA_BASE_MASK: u32 = 0x00FF_FFFF;
+const CAPTURE_SLOT_SHIFT: u32 = 24;
+/// `PaintRec::inst_len` sentinel when `inst_end - inst_start >= u16::MAX` (`inst_end` in `RANGE_GLYPHS`).
+pub(in crate::runtime::paint) const INST_LEN_OVERFLOW: u16 = u16::MAX;
+
+/// `PaintRec::range_mask` bits for secondary `[u32; 2]` entries in `rec_extras` / `prev_rec_extras`.
 pub(in crate::runtime::paint) const RANGE_HITS: u8 = 1 << 0;
 pub(in crate::runtime::paint) const RANGE_WHEEL: u8 = 1 << 1;
 pub(in crate::runtime::paint) const RANGE_OVERLAY: u8 = 1 << 2;
@@ -51,6 +59,9 @@ pub(in crate::runtime::paint) const RANGE_HELP: u8 = 1 << 3;
 pub(in crate::runtime::paint) const RANGE_DROP: u8 = 1 << 4;
 pub(in crate::runtime::paint) const RANGE_PAGES: u8 = 1 << 5;
 pub(in crate::runtime::paint) const RANGE_IMAGES: u8 = 1 << 6;
+/// Stores `[glyphs, inst_end]` when `glyphs > 0` or `inst_len == INST_LEN_OVERFLOW`.
+pub(in crate::runtime::paint) const RANGE_GLYPHS: u8 = 1 << 7;
+pub(in crate::runtime::paint) const RANGE_STD_MASK: u8 = !RANGE_GLYPHS;
 pub(in crate::runtime::paint) const RANGE_HIT_ANY: u8 =
     RANGE_HITS | RANGE_WHEEL | RANGE_OVERLAY | RANGE_HELP | RANGE_DROP;
 
@@ -60,24 +71,17 @@ pub(in crate::runtime) struct PaintRec {
     own: u64,
     pub(in crate::runtime::paint) inh: u64,
     epoch: u32,
-    /// Its index less its parent's (0 for a root).
     up: u32,
-    /// One past its subtree's last node.
     pub(in crate::runtime::paint) end: u32,
-    pub(in crate::runtime::paint) inst: [u32; 2],
-    /// Total glyphs emitted inside this subtree.
-    glyphs: u32,
-    /// Start index in `PaintKeep::rec_extras` / `prev_rec_extras` (`NONE` when `range_mask == 0`).
-    extra_base: u32,
-    /// Bitmask of secondary ranges present at `extra_base` in ascending `RANGE_*` bit order.
+    pub(in crate::runtime::paint) inst_start: u32,
+    /// Low 24 bits: `extra_base` (`EXTRA_NONE` when absent); high 8 bits: `capture_slot`.
+    extra_base_and_slot: u32,
+    /// Instance count (`inst_end - inst_start`), or `INST_LEN_OVERFLOW` when spilled to `RANGE_GLYPHS`.
+    inst_len: u16,
     pub(in crate::runtime::paint) range_mask: u8,
-    /// Bit 0: `fits` (`static_ok`), bit 1: `own_hit`, bit 2: `kept_copy` (unshifted `keep_copy`).
     flags: u8,
-    pub(in crate::runtime::paint) keep: bool,
-    /// 0 = base stream, 1..=254 = rebased retained capture slot, 255 = open eligible capture.
-    pub(in crate::runtime::paint) capture_slot: u8,
 }
-const _: () = assert!(std::mem::size_of::<PaintRec>() == 56);
+const _: () = assert!(std::mem::size_of::<PaintRec>() == 48);
 
 /// Output buffer start indices `[inst, hits, wheel, overlay, help, drop, pages, images]`
 /// captured before copying a kept subtree.
@@ -99,8 +103,8 @@ struct OpenRanges {
 impl Default for PaintRec {
     fn default() -> Self {
         PaintRec {
-            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, up: 0, end: 0, inst: [0; 2],
-            glyphs: 0, extra_base: NONE, range_mask: 0, flags: 0, keep: false, capture_slot: 0,
+            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, up: 0, end: 0, inst_start: 0,
+            extra_base_and_slot: EXTRA_NONE, inst_len: 0, range_mask: 0, flags: 0,
         }
     }
 }
@@ -114,6 +118,8 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) prev_rec_extras: Vec<[u32; 2]>,
     shift: Vec<shift::ShiftRec>,
     prev_shift: Vec<shift::ShiftRec>,
+    pub(in crate::runtime::paint) shift_origins: Vec<[f32; 4]>,
+    pub(in crate::runtime::paint) prev_shift_origins: Vec<[f32; 4]>,
     pub(in crate::runtime::paint) instances: Vec<Instance>,
     pub(in crate::runtime::paint) marks: Vec<u32>,
     /// Whether the swapped-in `marks` buffer may contain any non-zero entry (O(1) skip when false).
@@ -130,6 +136,7 @@ pub(in crate::runtime) struct PaintKeep {
     inh: Vec<Inh>,
     inh_clips: Vec<([f32; 4], [f32; 4])>,
     inh_cold: Vec<InhCold>,
+    pub(in crate::runtime::paint) inh_mods: Vec<inh::InhMod>,
     sticky_frame: inh::StickyFrameTable,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
@@ -183,6 +190,8 @@ pub(in crate::runtime) struct PaintKeep {
     /// Per-frame `prev -> cur` side-table handle remaps across sibling `keep_copy` calls.
     clip_remap: Vec<u16>,
     cold_remap: Vec<u32>,
+    mod_remap: Vec<u32>,
+    origin_remap: Vec<u32>,
     sticky_remap: Vec<u16>,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
@@ -222,6 +231,8 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime) last_same_topo_fast: bool,
     #[cfg(test)]
     pub(in crate::runtime) last_clean_span_fast: bool,
+    #[cfg(test)]
+    pub(in crate::runtime::paint) last_slack_text_hits: usize,
     /// Tests: suppress strict-mode panic in `record_mismatch` when intentionally probing a mismatch.
     #[cfg(test)]
     pub(in crate::runtime) allow_check_mismatch: bool,
@@ -273,9 +284,14 @@ pub(super) struct PrevHitGeom<'a> {
     pub(super) inh: &'a [Inh],
     pub(super) inh_clips: &'a [([f32; 4], [f32; 4])],
     pub(super) inh_cold: &'a [InhCold],
+    pub(super) inh_mods: &'a [inh::InhMod],
 }
 
 impl PrevHitGeom<'_> {
+    #[inline(always)]
+    pub(super) fn inh_turn_at(&self, i: usize) -> u32 {
+        inh::resolve_inh_mod(&self.inh[i], self.inh_mods).turn
+    }
     #[inline(always)]
     pub(super) fn drawn_scale_at(&self, i: usize) -> f32 {
         self.drawn_scale.get(i).copied().unwrap_or(1.0)
@@ -375,6 +391,18 @@ impl PaintKeep {
     pub(in crate::runtime::paint) fn prev_inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {
         inh::resolve_inh_clips(h, &self.inh_clips, &self.inh_cold)
     }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn prev_inh_mod_of(&self, h: &Inh) -> &inh::InhMod {
+        inh::resolve_inh_mod(h, &self.inh_mods)
+    }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn origin_of(&self, sr: shift::ShiftRec) -> [f32; 4] {
+        shift::resolve_shift_origin(&self.shift_origins, sr.origin_id)
+    }
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn prev_origin_of(&self, sr: shift::ShiftRec) -> [f32; 4] {
+        shift::resolve_shift_origin(&self.prev_shift_origins, sr.origin_id)
+    }
 
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
@@ -388,6 +416,7 @@ impl PaintKeep {
             inh: &self.inh,
             inh_clips: &self.inh_clips,
             inh_cold: &self.inh_cold,
+            inh_mods: &self.inh_mods,
         }
     }
 
@@ -473,16 +502,26 @@ impl RuntimeCore {
         swap_twin(&mut self.hit.drop_hits, &mut k.drop, false, 32);
         swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
+        swap_twin(&mut self.paint.inh_mods, &mut k.inh_mods, true, 32);
+        self.paint.inh_mods_anim_base = None;
+        swap_twin(&mut k.shift_origins, &mut k.prev_shift_origins, true, 32);
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
         swap_twin(&mut k.images, &mut k.prev_images, true, 64);
         swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true, 16);
         let n_nodes = self.tree.nodes.len();
-        k.recs.clear();
-        reserve_twin_headroom(&mut k.recs, n_nodes, 64);
-        k.recs.resize(n_nodes, PaintRec::default());
-        k.shift.clear();
-        reserve_twin_headroom(&mut k.shift, n_nodes, 64);
-        k.shift.resize(n_nodes, shift::ShiftRec::default());
+        #[cfg(test)]
+        let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
+        resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
+        resize_no_zerofill(&mut k.shift, n_nodes, shift::ShiftRec::default());
+        #[cfg(test)]
+        {
+            let poison_rec = PaintRec { id: NodeId(u64::MAX - 1), ..PaintRec::default() };
+            k.recs[..kept_recs].fill(poison_rec);
+            k.shift[..kept_shift].fill(shift::ShiftRec {
+                inh_base: u64::MAX,
+                ..shift::ShiftRec::default()
+            });
+        }
         k.open.clear();
         k.open_starts.clear();
         k.has_lifted = false;
@@ -492,6 +531,10 @@ impl RuntimeCore {
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
         k.cold_remap.resize(k.inh_cold.len(), 0);
+        k.mod_remap.clear();
+        k.mod_remap.resize(k.inh_mods.len(), 0);
+        k.origin_remap.clear();
+        k.origin_remap.resize(k.prev_shift_origins.len(), 0);
         k.sticky_remap.clear();
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
         k.prev_vp = k.vp;
@@ -501,6 +544,8 @@ impl RuntimeCore {
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        #[cfg(test)]
+        { k.last_slack_text_hits = 0; }
         k.base_cache = None;
         k.in_retry = false;
     }
@@ -545,7 +590,7 @@ impl RuntimeCore {
                 && prev_stamp.2 == atlas_stamp.2
                 && (!k.prev_has_outlines || prev_stamp.3 == atlas_stamp.3));
         let prev_hits_ok = k.prev.first().is_some_and(|r| {
-            r.capture_slot != super::retained::keep::BASE_CAPTURE_SLOT || {
+            r.capture_slot() != super::retained::keep::BASE_CAPTURE_SLOT || {
                 let ex = &k.prev_rec_extras;
                 r.hits(ex)[1] as usize <= k.hits.len()
                     && r.wheel(ex)[1] as usize <= k.wheel.len()
@@ -577,6 +622,15 @@ impl RuntimeCore {
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
+        }
+        #[cfg(test)]
+        debug_assert!(
+            k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
+            "paint keep: uninitialized PaintRec survived previous recorded paint"
+        );
+        if has_lifted || tree_order {
+            k.recs.fill(PaintRec::default());
+            k.shift.fill(shift::ShiftRec::default());
         }
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
@@ -734,9 +788,12 @@ impl RuntimeCore {
         }
         if self.paint.keep.in_lifted {
             let k = &mut self.paint.keep;
-            k.recs[i].id = self.tree.nodes[i].id;
-            k.recs[i].epoch = self.tree.nodes[i].epoch;
-            k.recs[i].set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
+            let mut rec = PaintRec::default();
+            rec.id = self.tree.nodes[i].id;
+            rec.epoch = self.tree.nodes[i].epoch;
+            rec.set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
+            k.recs[i] = rec;
+            k.shift[i] = shift::ShiftRec::default();
             return;
         }
         let k = &mut self.paint.keep;
@@ -768,20 +825,26 @@ impl RuntimeCore {
             epoch: self.tree.nodes[i].epoch,
             up: self.tree.nodes[i].parent().map_or(0, |p| (i - p) as u32),
             end: 0,
-            inst: [self.instances.len() as u32; 2],
-            glyphs: 0,
-            extra_base: NONE,
+            inst_start: self.instances.len() as u32,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
+            inst_len: 0,
             range_mask: 0,
-            flags: if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 },
-            keep,
-            capture_slot,
+            flags: (if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
+                | (if keep { REC_FLAG_KEEP } else { 0 }),
         };
         let k = &mut self.paint.keep;
         k.recs[i] = rec;
+        k.shift[i] = shift::ShiftRec::default();
         k.open.push(i);
         k.open_starts.push(starts);
         k.hi = k.hi.max(i + 1);
     }
+}
+
+#[inline]
+fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
+    reserve_twin_headroom(v, n, 64);
+    if v.len() > n { v.truncate(n); } else if v.len() < n { v.resize(n, default); }
 }
 
 mod close;
@@ -816,6 +879,8 @@ use layout_shift::swap_twin;
 
 #[cfg(test)]
 mod layout_shift_tests;
+#[cfg(test)]
+mod slack_text_tests;
 
 #[cfg(test)]
 #[path = "keep_tests.rs"]

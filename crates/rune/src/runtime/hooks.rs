@@ -14,15 +14,13 @@ use std::rc::Rc;
 #[cfg(all(target_os = "windows", feature = "media"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
-#[cfg(feature = "media")]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
 mod edit;
 mod grid;
 mod icon;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod overlay;
 mod selection;
 mod shader;
@@ -37,20 +35,22 @@ pub(crate) use edit::spell_refresh_user_replacements;
 pub(crate) use edit::edit;
 pub(crate) use edit::{
     a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
-    a11y_field_display_misspelled_in_bands, a11y_split_lines_for_spelling,
-    a11y_split_lines_for_spelling_with, register_edit, spell_revision,
+    a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
+    a11y_field_selection, a11y_focused_input_hash, a11y_hash_input_line_cache,
+    a11y_hash_input_node_print, a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text,
+    a11y_input_focus_hash, a11y_input_props, a11y_long_field_build_lines_box,
+    a11y_long_field_lines_box_print, a11y_split_lines_for_spelling,
+    a11y_split_lines_for_spelling_with, a11y_uses_long_field, register_edit, spell_revision,
 };
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(unused_imports)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use edit::{
     host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
     key_commands_from_macos_selectors, sync_ime,
 };
 pub(in crate::runtime) use edit::{
-    single_line_scroll, spell_misspelled_at, spell_pause_state_sig, spell_pause_tick,
-    spell_pause_waiting_for,
+    input_prep_flags, placeholder_measure_key, prepare_secure_input_text, single_line_scroll,
+    spell_misspelled_at, spell_pause_state_sig, spell_pause_tick, spell_pause_waiting_for,
 };
 #[cfg(test)]
 pub(crate) use grid::grid;
@@ -65,7 +65,7 @@ pub(in crate::runtime) use icon::{
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use overlay::overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use overlay::{
     connect_overlay_batch, has_pending_overlays, overlay_registered, register_overlay,
     take_pending_overlays,
@@ -89,7 +89,7 @@ pub(in crate::runtime) use selection::selection;
 pub(in crate::runtime) use selection::{apply_frozen_in_flatten, apply_frozen_offscreen};
 #[cfg(target_os = "macos")]
 pub(crate) use shell::share_forget_native;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use shell::share_show_in_window;
 #[cfg(test)]
 pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_registered};
@@ -395,8 +395,7 @@ impl RuntimeCore {
 }
 
 /// Dispatch table for `El::video` / `El::native_surface` media frame pulling, GPU surface
-/// preparation, inspection, windowed playback activation, and Windows DirectComposition video
-/// layers.
+/// preparation, inspection, and Windows DirectComposition video layers.
 #[cfg(feature = "media")]
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
@@ -422,7 +421,6 @@ pub(crate) struct VideoHooks {
         fn(&mut crate::render::Renderer, &wgpu::Device, &RuntimeCore),
     pub(in crate::runtime) prepare_gpu_surfaces:
         fn(&mut crate::render::Renderer, &wgpu::Device, &wgpu::Queue, &RuntimeCore, (u32, u32)),
-    pub(in crate::runtime) enable_playback: fn(),
     #[cfg(target_os = "windows")]
     pub(crate) video_layer:
         fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
@@ -434,11 +432,6 @@ pub(crate) struct VideoHooks {
 
 #[cfg(feature = "media")]
 static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
-
-/// Latched when a windowed shell (`window/host/init.rs` or `platform/web.rs`) enables live
-/// playback before the first `El::video` / `El::native_surface` element is built.
-#[cfg(feature = "media")]
-static WINDOWED_PLAYBACK: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "media")]
 fn build_gpu_surfaces_impl(
@@ -483,7 +476,6 @@ fn register_video_cold() {
         inspect_videos: paint::content::video::inspect_videos,
         build_gpu_surfaces: build_gpu_surfaces_impl,
         prepare_gpu_surfaces: prepare_gpu_surfaces_impl,
-        enable_playback: crate::video::enable_playback,
         #[cfg(target_os = "windows")]
         video_layer: crate::video::layer,
         #[cfg(target_os = "windows")]
@@ -491,9 +483,6 @@ fn register_video_cold() {
         #[cfg(target_os = "windows")]
         video_unlayer: crate::video::unlayer,
     });
-    if WINDOWED_PLAYBACK.load(Ordering::Acquire) {
-        crate::video::enable_playback();
-    }
 }
 
 /// Returns the registered video/native-surface hooks, or `None` if no video/surface element or
@@ -504,16 +493,18 @@ pub(crate) fn video() -> Option<&'static VideoHooks> {
     VIDEO_HOOK.get()
 }
 
-/// Notes that a windowed shell is running and enables `crate::video` playback immediately if the
-/// video hook is already registered (otherwise `register_video_cold` enables it on first use).
+/// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs` or
+/// `platform/web.rs`) without registering `VIDEO_HOOK`.
+///
+/// `crate::video::enable_playback()` flips the live-playback atomic and invokes the backend's
+/// `enable()` only through an internal `OnceLock` populated on first `Player` creation, so
+/// `Player`-free builds keep LTO dead-stripping while apps that create a `Player` before
+/// rendering any `El::video` surface never deadlock waiting on `VIDEO_HOOK`.
 #[cfg(feature = "media")]
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web-video")), allow(dead_code))]
 #[inline]
 pub(crate) fn enable_video_playback() {
-    WINDOWED_PLAYBACK.store(true, Ordering::Release);
-    if let Some(h) = video() {
-        (h.enable_playback)();
-    }
+    crate::video::enable_playback();
 }
 
 #[cfg(feature = "media")]

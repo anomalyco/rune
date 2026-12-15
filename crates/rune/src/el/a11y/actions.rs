@@ -1,5 +1,7 @@
 //! Accessible shortcut hints, composite container actions and custom actions (`El::shortcut_hint`, `El::on_a11y_action`, `El::a11y_action`).
 
+use crate::accesskit;
+
 use super::*;
 
 impl El {

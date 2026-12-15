@@ -1,6 +1,6 @@
 //! Accessibility tree walk, changed-node building, and virtual set/row numbering.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
 use super::cache::SpokenCache;
@@ -520,9 +520,9 @@ pub(super) fn build_with_reuse(
                 ann_node.set_label(words);
             }
             ann_node.set_live(if how == crate::LiveRegion::Assertive {
-                accesskit::Live::Assertive
+                rune_a11y::Live::Assertive
             } else {
-                accesskit::Live::Polite
+                rune_a11y::Live::Polite
             });
             ann_node.set_bounds(AkRect {
                 x0: 0.0,
@@ -568,14 +568,14 @@ pub(super) fn build_with_reuse(
                     .is_some_and(|m| m.list_start.is_some())
             })
         {
-            built.set_list_style(accesskit::ListStyle::Numeric);
+            built.set_list_style(rune_a11y::ListStyle::Numeric);
         }
         if let Some(list) = view.virtual_list(&n.path) {
             if let Some(size) = virtual_container_set_size(list, s.role) {
                 built.set_size_of_set(size);
             }
             if roles::table_container(s.role) && built.row_count().is_none() {
-                built.set_row_count(list.keys.len());
+                built.set_row_count(list.logical_item_count());
             }
         }
         // An app's own place in the set or table wins over the virtual list's index.
@@ -695,7 +695,7 @@ fn virtual_container_set_size(
     Some(
         list.eager_set_items
             .as_ref()
-            .map_or(list.keys.len(), |e| e.total(true)),
+            .map_or(list.logical_item_count(), |e| e.total(true)),
     )
 }
 
@@ -719,7 +719,7 @@ pub(crate) fn virtual_set_pos(
         let (ord, total) = eager.pos_of(index, roles::ordered_set(parent_role))?;
         return Some((ord + 1, Some(total), false));
     }
-    Some((index + 1, Some(list.keys.len()), false))
+    Some((index + 1, Some(list.logical_item_count()), false))
 }
 
 /// Per-item `size_of_set` for an ordered-set item: levelled items carry their level's explicit

@@ -194,9 +194,11 @@ impl IsolatedScaleMode {
     }
 
     #[inline]
-    pub(super) fn base_root_inh(self, mut root: Inh) -> Inh {
+    pub(super) fn base_root_inh(self, inh_mods: &mut Vec<inh::InhMod>, mut root: Inh) -> Inh {
         if let Self::Scaled { ratio, .. } = self {
-            root.scale = ratio;
+            let mut m = *inh::resolve_inh_mod(&root, inh_mods);
+            m.scale = ratio;
+            root.mod_id = inh::store_inh_mod_in(inh_mods, root.mod_id, m);
             root.scale_motion = ScaleMotion::Still;
         }
         root
@@ -209,6 +211,7 @@ impl IsolatedScaleMode {
         inherited: crate::el::ScreenScale,
         is_flight: bool,
         pinh: &Inh,
+        pinh_scale: f32,
         raw_own_sc: f32,
     ) -> (crate::el::ScreenScale, pose::ScreenFit, f32, f32, ScaleMotion) {
         let units = n.vis.resolve_screen_units(inherited);
@@ -217,7 +220,7 @@ impl IsolatedScaleMode {
             Self::Scaled { ratio, .. } => (ScaleMotion::Still, ratio),
         };
         let (fit, own_sc, sc, motion) = pose::resolve_screen_scale_at(
-            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, ScaleMotion::Still, target_ratio,
+            n, units, is_flight, pinh_scale, raw_own_sc, motion_in, ScaleMotion::Still, target_ratio,
         );
         (units, fit, own_sc, sc, motion)
     }
@@ -242,7 +245,7 @@ impl IsolatedScaleMode {
 
 pub(super) enum WalkScope<'a> {
     Window { origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4] },
-    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pcold: InhCold },
+    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pmod: inh::InhMod, root_pcold: InhCold },
 }
 
 /// Snapshot guard keeping every live-frame paint output, cache, per-node scratch entry, and font
@@ -519,12 +522,12 @@ impl RuntimeCore {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
         let ratio = validate_scale(scale, self.env.scale)?;
-        let (root_idx, order, mut root_pinh, mut root_pcold) = self.resolve_isolated_subtree(key)?;
-        root_pinh.scale *= ratio;
+        let (root_idx, order, mut root_pinh, mut root_pmod, mut root_pcold) = self.resolve_isolated_subtree(key)?;
+        root_pmod.scale *= ratio;
         root_pinh.scale_motion = ScaleMotion::Still;
         (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
 
-        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pcold })
+        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold })
     }
 
     fn run_scaled_walk(

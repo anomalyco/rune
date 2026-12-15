@@ -6,17 +6,17 @@ use super::*;
 type Planes = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 pub(super) struct Tex {
-    pub(super) tex: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) tex: rune_gpu::Texture,
+    pub(super) view: rune_gpu::TextureView,
 }
 
-fn tex(device: &wgpu::Device, label: &str, w: u32, h: u32, mips: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Tex {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn tex(device: &rune_gpu::Device, label: &str, w: u32, h: u32, mips: u32, format: rune_gpu::TextureFormat, usage: rune_gpu::TextureUsages) -> Tex {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: mips,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -27,7 +27,7 @@ fn tex(device: &wgpu::Device, label: &str, w: u32, h: u32, mips: u32, format: wg
 
 pub(super) struct Layer {
     pub(super) t: Tex,
-    pub(super) mips: Vec<wgpu::TextureView>,
+    pub(super) mips: Vec<rune_gpu::TextureView>,
 }
 
 #[repr(C)]
@@ -50,43 +50,43 @@ pub(super) struct VP {
 pub(super) const MAX_VP: usize = 64;
 
 pub(super) struct Viz {
-    pub(super) g: wgpu::Buffer,
-    pub(super) vp: wgpu::Buffer,
-    pub(super) bgl: wgpu::BindGroupLayout,
-    pub(super) field: wgpu::RenderPipeline,
-    pub(super) scene: wgpu::RenderPipeline,
-    pub(super) cascade: wgpu::RenderPipeline,
-    pub(super) fluence: wgpu::RenderPipeline,
-    pub(super) mip: wgpu::RenderPipeline,
-    pub(super) layer: wgpu::RenderPipeline,
-    pub(super) accum: wgpu::RenderPipeline,
-    pub(super) mean_bgl: wgpu::BindGroupLayout,
-    pub(super) mean: wgpu::ComputePipeline,
-    pub(super) mean_u: Vec<wgpu::Buffer>,
+    pub(super) g: rune_gpu::Buffer,
+    pub(super) vp: rune_gpu::Buffer,
+    pub(super) bgl: rune_gpu::BindGroupLayout,
+    pub(super) field: rune_gpu::RenderPipeline,
+    pub(super) scene: rune_gpu::RenderPipeline,
+    pub(super) cascade: rune_gpu::RenderPipeline,
+    pub(super) fluence: rune_gpu::RenderPipeline,
+    pub(super) mip: rune_gpu::RenderPipeline,
+    pub(super) layer: rune_gpu::RenderPipeline,
+    pub(super) accum: rune_gpu::RenderPipeline,
+    pub(super) mean_bgl: rune_gpu::BindGroupLayout,
+    pub(super) mean: rune_gpu::ComputePipeline,
+    pub(super) mean_u: Vec<rune_gpu::Buffer>,
     pub(super) means_own: Vec<Tex>,
     pub(super) means_mrg: Vec<Tex>,
-    pub(super) lin: wgpu::Sampler,
-    pub(super) aniso: wgpu::Sampler,
+    pub(super) lin: rune_gpu::Sampler,
+    pub(super) aniso: rune_gpu::Sampler,
     pub(super) dummy: Tex,
 }
 
 pub(super) struct Enc {
-    pub(super) u: wgpu::Buffer,
-    pub(super) bgl: wgpu::BindGroupLayout,
-    pub(super) yuv: wgpu::ComputePipeline,
-    pub(super) rgba: wgpu::ComputePipeline,
+    pub(super) u: rune_gpu::Buffer,
+    pub(super) bgl: rune_gpu::BindGroupLayout,
+    pub(super) yuv: rune_gpu::ComputePipeline,
+    pub(super) rgba: rune_gpu::ComputePipeline,
     pub(super) noise: Tex,
-    pub(super) y8: wgpu::Buffer,
-    pub(super) y10: wgpu::Buffer,
-    pub(super) rgba_buf: wgpu::Buffer,
-    pub(super) read8: wgpu::Buffer,
-    pub(super) read10: wgpu::Buffer,
-    pub(super) read_rgba: wgpu::Buffer,
+    pub(super) y8: rune_gpu::Buffer,
+    pub(super) y10: rune_gpu::Buffer,
+    pub(super) rgba_buf: rune_gpu::Buffer,
+    pub(super) read8: rune_gpu::Buffer,
+    pub(super) read10: rune_gpu::Buffer,
+    pub(super) read_rgba: rune_gpu::Buffer,
 }
 
 pub(super) struct Ctx {
-    pub(super) device: wgpu::Device,
-    pub(super) queue: wgpu::Queue,
+    pub(super) device: rune_gpu::Device,
+    pub(super) queue: rune_gpu::Queue,
     pub(super) rune: Renderer,
     pub(super) ts: TextSystem,
     pub(super) light: LightRenderer,
@@ -106,35 +106,35 @@ pub(super) struct Ctx {
     pub(super) bloom: Bloom,
     pub(super) layers: Vec<Layer>,
     pub(super) timestamps: bool,
-    pub(super) query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    pub(super) query: Option<(rune_gpu::QuerySet, rune_gpu::Buffer, rune_gpu::Buffer)>,
     pub(super) period: f32,
-    pub(super) noop: wgpu::ComputePipeline,
+    pub(super) noop: rune_gpu::ComputePipeline,
     pub(super) gpu: String,
 }
 
-fn bgl_entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility: vis, ty, count: None }
+fn bgl_entry(binding: u32, vis: rune_gpu::ShaderStages, ty: rune_gpu::BindingType) -> rune_gpu::BindGroupLayoutEntry {
+    rune_gpu::BindGroupLayoutEntry { binding, visibility: vis, ty, count: None }
 }
 
-fn ftex() -> wgpu::BindingType {
-    wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }
+fn ftex() -> rune_gpu::BindingType {
+    rune_gpu::BindingType::Texture { sample_type: rune_gpu::TextureSampleType::Float { filterable: true }, view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false }
 }
 
-fn ubuf() -> wgpu::BindingType {
-    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
+fn ubuf() -> rune_gpu::BindingType {
+    rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
 }
 
-fn sbuf(read_only: bool) -> wgpu::BindingType {
-    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }
+fn sbuf(read_only: bool) -> rune_gpu::BindingType {
+    rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }
 }
 
-fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindingResource<'_>]) -> wgpu::BindGroup {
-    let e: Vec<wgpu::BindGroupEntry> = entries.iter().enumerate().map(|(i, r)| wgpu::BindGroupEntry { binding: i as u32, resource: r.clone() }).collect();
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &e })
+fn bind(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, entries: &[rune_gpu::BindingResource<'_>]) -> rune_gpu::BindGroup {
+    let e: Vec<rune_gpu::BindGroupEntry> = entries.iter().enumerate().map(|(i, r)| rune_gpu::BindGroupEntry { binding: i as u32, resource: r.clone() }).collect();
+    device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout, entries: &e })
 }
 
-fn tv(v: &wgpu::TextureView) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::TextureView(v)
+fn tv(v: &rune_gpu::TextureView) -> rune_gpu::BindingResource<'_> {
+    rune_gpu::BindingResource::TextureView(v)
 }
 
 fn wgsl_part(name: &str) -> String {
@@ -229,9 +229,9 @@ fn blue_noise() -> Vec<u8> {
 impl Ctx {
     pub(super) fn new() -> Ctx {
         let rune::render::Gpu { adapter, device, queue, .. } = rune::render::Gpu::headless();
-        let ts_feat = device.features() & wgpu::Features::TIMESTAMP_QUERY;
+        let ts_feat = device.features() & rune_gpu::Features::TIMESTAMP_QUERY;
         eprintln!("adapter: {:?}, timestamps: {}", adapter.get_info().name, !ts_feat.is_empty());
-        use wgpu::TextureUsages as U;
+        use rune_gpu::TextureUsages as U;
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
         let full = |label: &str| tex(&device, label, W, H, 1, F16, rt | U::COPY_SRC | U::COPY_DST);
         let base = full("ui base");
@@ -248,7 +248,7 @@ impl Ctx {
             .map(|i| {
                 let t = tex(&device, &format!("layer {i}"), W, H, MIPS, F16, rt | U::COPY_DST);
                 let mips = (0..MIPS)
-                    .map(|m| t.tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
+                    .map(|m| t.tex.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
                     .collect();
                 Layer { t, mips }
             })
@@ -260,14 +260,14 @@ impl Ctx {
         let viz = Self::viz(&device, light.inspect().gi_size);
         let enc = Self::enc(&device, &queue);
         let query = (!ts_feat.is_empty()).then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("reel ts"), ty: wgpu::QueryType::Timestamp, count: 4 });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let qs = device.create_query_set(&rune_gpu::QuerySetDescriptor { label: Some("reel ts"), ty: rune_gpu::QueryType::Timestamp, count: 4 });
+            let resolve = device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 32, usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let read = device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size: 32, usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             (qs, resolve, read)
         });
         let period = queue.get_timestamp_period();
-        let nm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn noop() {}".into()) });
-        let noop = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let nm = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: None, source: rune_gpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn noop() {}".into()) });
+        let noop = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some("noop"),
             layout: None,
             module: &nm,
@@ -306,22 +306,22 @@ impl Ctx {
 
     /// An empty compute pass that writes a timestamp at its start or end (render-pass timestamps aren't ordered on
     /// tile GPUs, so render work is timed between two of these).
-    pub(super) fn marker(&self, enc: &mut wgpu::CommandEncoder, begin: Option<u32>, end: Option<u32>) {
+    pub(super) fn marker(&self, enc: &mut rune_gpu::CommandEncoder, begin: Option<u32>, end: Option<u32>) {
         if let Some((qs, _, _)) = &self.query {
-            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            let mut p = enc.begin_compute_pass(&rune_gpu::ComputePassDescriptor {
                 label: Some("ts marker"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: qs, beginning_of_pass_write_index: begin, end_of_pass_write_index: end }),
+                timestamp_writes: Some(rune_gpu::ComputePassTimestampWrites { query_set: qs, beginning_of_pass_write_index: begin, end_of_pass_write_index: end }),
             });
             p.set_pipeline(&self.noop);
             p.dispatch_workgroups(1, 1, 1);
         }
     }
 
-    pub(super) fn viz(device: &wgpu::Device, gs: (u32, u32)) -> Viz {
-        use wgpu::ShaderStages as Ss;
+    pub(super) fn viz(device: &rune_gpu::Device, gs: (u32, u32)) -> Viz {
+        use rune_gpu::ShaderStages as Ss;
         let vf = Ss::VERTEX_FRAGMENT;
         let f = Ss::FRAGMENT;
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("viz"),
             entries: &[
                 bgl_entry(0, vf, ubuf()),
@@ -334,29 +334,29 @@ impl Ctx {
                 bgl_entry(7, f, ftex()),
                 bgl_entry(8, f, ftex()),
                 bgl_entry(9, f, ftex()),
-                bgl_entry(10, f, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                bgl_entry(10, f, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering)),
                 bgl_entry(11, f, ftex()),
-                bgl_entry(12, f, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                bgl_entry(12, f, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering)),
             ],
         });
-        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("reel viz"), source: wgpu::ShaderSource::Wgsl(wgsl_part("viz").into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let pipe = |vs: &str, fs: &str, blend: Option<wgpu::BlendState>, strip: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("reel viz"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("viz").into()) });
+        let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipe = |vs: &str, fs: &str, blend: Option<rune_gpu::BlendState>, strip: bool| {
+            device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &m, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState {
-                    topology: if strip { wgpu::PrimitiveTopology::TriangleStrip } else { wgpu::PrimitiveTopology::TriangleList },
+                vertex: rune_gpu::VertexState { module: &m, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                primitive: rune_gpu::PrimitiveState {
+                    topology: if strip { rune_gpu::PrimitiveTopology::TriangleStrip } else { rune_gpu::PrimitiveTopology::TriangleList },
                     ..Default::default()
                 },
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &m,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: F16, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(rune_gpu::ColorTargetState { format: F16, blend, write_mask: rune_gpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -367,10 +367,10 @@ impl Ctx {
         let cascade = pipe("vs_full", "fs_cascade", None, false);
         let fluence = pipe("vs_full", "fs_fluence", None, false);
         let mip = pipe("vs_full", "fs_mip", None, false);
-        let layer = pipe("vs_layer", "fs_layer", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), true);
-        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-        let accum = pipe("vs_full", "fs_accum", Some(wgpu::BlendState { color: add, alpha: add }), false);
-        let mean_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layer = pipe("vs_layer", "fs_layer", Some(rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), true);
+        let add = rune_gpu::BlendComponent { src_factor: rune_gpu::BlendFactor::One, dst_factor: rune_gpu::BlendFactor::One, operation: rune_gpu::BlendOperation::Add };
+        let accum = pipe("vs_full", "fs_accum", Some(rune_gpu::BlendState { color: add, alpha: add }), false);
+        let mean_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("mean"),
             entries: &[
                 bgl_entry(0, Ss::COMPUTE, ubuf()),
@@ -378,13 +378,13 @@ impl Ctx {
                 bgl_entry(
                     2,
                     Ss::COMPUTE,
-                    wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: F16, view_dimension: wgpu::TextureViewDimension::D2 },
+                    rune_gpu::BindingType::StorageTexture { access: rune_gpu::StorageTextureAccess::WriteOnly, format: F16, view_dimension: rune_gpu::TextureViewDimension::D2 },
                 ),
             ],
         });
-        let mm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("reel mean"), source: wgpu::ShaderSource::Wgsl(wgsl_part("mean").into()) });
-        let mpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&mean_bgl)], immediate_size: 0 });
-        let mean = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let mm = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("reel mean"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("mean").into()) });
+        let mpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&mean_bgl)], immediate_size: 0 });
+        let mean = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some("mean"),
             layout: Some(&mpl),
             module: &mm,
@@ -394,43 +394,43 @@ impl Ctx {
         });
         let mean_u = (0..CASCADES)
             .map(|n| {
-                use wgpu::util::DeviceExt;
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[n, 0, 0, 0]), usage: wgpu::BufferUsages::UNIFORM })
+                use rune_gpu::util::DeviceExt;
+                device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[n, 0, 0, 0]), usage: rune_gpu::BufferUsages::UNIFORM })
             })
             .collect();
-        use wgpu::TextureUsages as U;
+        use rune_gpu::TextureUsages as U;
         let mk = |n: u32| tex(device, "mean", gs.0 >> n, gs.1 >> n, 1, F16, U::STORAGE_BINDING | U::TEXTURE_BINDING);
         let means_own = (0..CASCADES).map(mk).collect();
         let means_mrg = (0..CASCADES).map(mk).collect();
-        let lin = device.create_sampler(&wgpu::SamplerDescriptor {
+        let lin = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("viz lin"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
-        let aniso = device.create_sampler(&wgpu::SamplerDescriptor {
+        let aniso = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("viz aniso"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
+            mipmap_filter: rune_gpu::MipmapFilterMode::Linear,
             anisotropy_clamp: 16,
             ..Default::default()
         });
-        let g = device.create_buffer(&wgpu::BufferDescriptor { label: Some("viz g"), size: std::mem::size_of::<GU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let vp = device.create_buffer(&wgpu::BufferDescriptor {
+        let g = device.create_buffer(&rune_gpu::BufferDescriptor { label: Some("viz g"), size: std::mem::size_of::<GU>() as u64, usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let vp = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("viz vp"),
             size: (MAX_VP * std::mem::size_of::<VP>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let dummy = tex(device, "dummy", 1, 1, 1, F16, U::TEXTURE_BINDING);
         Viz { g, vp, bgl, field, scene, cascade, fluence, mip, layer, accum, mean_bgl, mean, mean_u, means_own, means_mrg, lin, aniso, dummy }
     }
 
-    pub(super) fn enc(device: &wgpu::Device, queue: &wgpu::Queue) -> Enc {
-        use wgpu::ShaderStages as Ss;
+    pub(super) fn enc(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Enc {
+        use rune_gpu::ShaderStages as Ss;
         let c = Ss::COMPUTE;
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("enc"),
             entries: &[
                 bgl_entry(0, c, ubuf()),
@@ -441,26 +441,26 @@ impl Ctx {
                 bgl_entry(5, c, sbuf(false)),
                 bgl_entry(6, c, sbuf(false)),
                 bgl_entry(7, c, ftex()),
-                bgl_entry(8, c, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                bgl_entry(8, c, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering)),
             ],
         });
-        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("reel enc"), source: wgpu::ShaderSource::Wgsl(wgsl_part("enc").into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("reel enc"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("enc").into()) });
+        let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let cp = |e: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &m, entry_point: Some(e), compilation_options: Default::default(), cache: None })
+            device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &m, entry_point: Some(e), compilation_options: Default::default(), cache: None })
         };
         let yuv = cp("cs_yuv");
         let rgba = cp("cs_rgba");
-        let noise = tex(device, "blue noise", 64, 64, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let noise = tex(device, "blue noise", 64, 64, 1, rune_gpu::TextureFormat::Rgba8Unorm, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &noise.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rune_gpu::TexelCopyTextureInfo { texture: &noise.tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
             &blue_noise(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) },
-            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) },
+            rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         );
         let n = (W * H) as u64;
-        let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-        use wgpu::BufferUsages as B;
+        let buf = |label: &str, size: u64, usage: rune_gpu::BufferUsages| device.create_buffer(&rune_gpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        use rune_gpu::BufferUsages as B;
         let y8 = buf("y8", n * 3 / 2, B::STORAGE | B::COPY_SRC);
         let y10 = buf("y10", n * 3, B::STORAGE | B::COPY_SRC);
         let rgba_buf = buf("rgba", n * 4, B::STORAGE | B::COPY_SRC);
@@ -471,21 +471,21 @@ impl Ctx {
         Enc { u, bgl, yuv, rgba, noise, y8, y10, rgba_buf, read8, read10, read_rgba }
     }
 
-    pub(super) fn draw_rune(&mut self, insts: &[Instance], target: &wgpu::TextureView, clear: [f32; 4]) {
+    pub(super) fn draw_rune(&mut self, insts: &[Instance], target: &rune_gpu::TextureView, clear: [f32; 4]) {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, insts, (W, H));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, target, clear);
         self.queue.submit([enc.finish()]);
     }
 
-    pub(super) fn pass<'a>(enc: &'a mut wgpu::CommandEncoder, view: &'a wgpu::TextureView, load: Option<[f32; 4]>) -> wgpu::RenderPass<'a> {
+    pub(super) fn pass<'a>(enc: &'a mut rune_gpu::CommandEncoder, view: &'a rune_gpu::TextureView, load: Option<[f32; 4]>) -> rune_gpu::RenderPass<'a> {
         let ops = match load {
-            Some(c) => wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 }),
-            None => wgpu::LoadOp::Load,
+            Some(c) => rune_gpu::LoadOp::Clear(rune_gpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 }),
+            None => rune_gpu::LoadOp::Load,
         };
-        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: ops, store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: rune_gpu::Operations { load: ops, store: rune_gpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -493,16 +493,16 @@ impl Ctx {
         })
     }
 
-    pub(super) fn copy(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture) {
+    pub(super) fn copy(&self, enc: &mut rune_gpu::CommandEncoder, src: &rune_gpu::Texture, dst: &rune_gpu::Texture) {
         enc.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyTextureInfo { texture: dst, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            rune_gpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+            rune_gpu::TexelCopyTextureInfo { texture: dst, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+            rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         );
     }
 
     /// Viz bind group with the GI buffers of `level` (or level 0) and `layer` as the sampled layer texture.
-    pub(super) fn viz_bg(&self, level: usize, layer: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+    pub(super) fn viz_bg(&self, level: usize, layer: Option<&rune_gpu::TextureView>) -> rune_gpu::BindGroup {
         let ins = self.light.inspect();
         let v = &self.viz;
         bind(
@@ -519,16 +519,16 @@ impl Ctx {
                 tv(&v.means_own[level].view),
                 tv(&v.means_mrg[level].view),
                 tv(ins.fluence),
-                wgpu::BindingResource::Sampler(&v.lin),
+                rune_gpu::BindingResource::Sampler(&v.lin),
                 tv(layer.unwrap_or(&v.dummy.view)),
-                wgpu::BindingResource::Sampler(&v.aniso),
+                rune_gpu::BindingResource::Sampler(&v.aniso),
             ],
         )
     }
 
-    pub(super) fn means(&self, enc: &mut wgpu::CommandEncoder) {
+    pub(super) fn means(&self, enc: &mut rune_gpu::CommandEncoder) {
         let ins = self.light.inspect();
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("means"), timestamp_writes: None });
+        let mut pass = enc.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some("means"), timestamp_writes: None });
         pass.set_pipeline(&self.viz.mean);
         for n in 0..CASCADES as usize {
             for (src, dst) in [(&ins.own[n], &self.viz.means_own[n]), (&ins.merged[n], &self.viz.means_mrg[n])] {
@@ -539,7 +539,7 @@ impl Ctx {
         }
     }
 
-    pub(super) fn build_mips(&self, enc: &mut wgpu::CommandEncoder, layer: usize) {
+    pub(super) fn build_mips(&self, enc: &mut rune_gpu::CommandEncoder, layer: usize) {
         for m in 1..MIPS as usize {
             let bg = self.viz_bg(0, Some(&self.layers[layer].mips[m - 1]));
             let mut pass = Self::pass(enc, &self.layers[layer].mips[m], Some([0.0; 4]));
@@ -550,7 +550,7 @@ impl Ctx {
     }
 
     /// Encode the final image (+ overlay) to yuv420p (8-bit) and yuv420p10le, and optionally RGBA8.
-    pub(super) fn encode(&mut self, frame: &wgpu::TextureView, rgba: bool, yuv: bool) -> Planes {
+    pub(super) fn encode(&mut self, frame: &rune_gpu::TextureView, rgba: bool, yuv: bool) -> Planes {
         let e = &self.enc;
         let bloom_mix = 0.045;
         self.queue.write_buffer(&e.u, 0, bytemuck::cast_slice(&[W as f32, H as f32, 1.0, 1.0, bloom_mix, 1.0 / BLOOM_LEVELS as f32, 0.0, 0.0]));
@@ -566,12 +566,12 @@ impl Ctx {
                 e.y10.as_entire_binding(),
                 e.rgba_buf.as_entire_binding(),
                 tv(&self.bloom.levels[0]),
-                wgpu::BindingResource::Sampler(&self.bloom.sampler),
+                rune_gpu::BindingResource::Sampler(&self.bloom.sampler),
             ],
         );
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("encode"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&rune_gpu::ComputePassDescriptor { label: Some("encode"), timestamp_writes: None });
             pass.set_bind_group(0, &bg, &[]);
             if yuv {
                 pass.set_pipeline(&e.yuv);
@@ -591,10 +591,10 @@ impl Ctx {
             enc.copy_buffer_to_buffer(&e.rgba_buf, 0, &e.read_rgba, 0, n * 4);
         }
         self.queue.submit([enc.finish()]);
-        let read = |b: &wgpu::Buffer| {
+        let read = |b: &rune_gpu::Buffer| {
             let s = b.slice(..);
-            s.map_async(wgpu::MapMode::Read, |_| {});
-            self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            s.map_async(rune_gpu::MapMode::Read, |_| {});
+            self.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
             let v = s.get_mapped_range().expect("range").to_vec();
             b.unmap();
             v
@@ -608,67 +608,67 @@ impl Ctx {
 const BLOOM_LEVELS: u32 = 7;
 
 pub(super) struct Bloom {
-    pub(super) levels: Vec<wgpu::TextureView>,
-    pub(super) bgl: wgpu::BindGroupLayout,
-    pub(super) down: wgpu::RenderPipeline,
-    pub(super) up: wgpu::RenderPipeline,
-    pub(super) karis: wgpu::Buffer,
-    pub(super) plain: wgpu::Buffer,
-    pub(super) sampler: wgpu::Sampler,
+    pub(super) levels: Vec<rune_gpu::TextureView>,
+    pub(super) bgl: rune_gpu::BindGroupLayout,
+    pub(super) down: rune_gpu::RenderPipeline,
+    pub(super) up: rune_gpu::RenderPipeline,
+    pub(super) karis: rune_gpu::Buffer,
+    pub(super) plain: rune_gpu::Buffer,
+    pub(super) sampler: rune_gpu::Sampler,
 }
 
 impl Bloom {
-    pub(super) fn new(device: &wgpu::Device) -> Bloom {
-        use wgpu::util::DeviceExt;
-        let f = wgpu::ShaderStages::FRAGMENT;
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub(super) fn new(device: &rune_gpu::Device) -> Bloom {
+        use rune_gpu::util::DeviceExt;
+        let f = rune_gpu::ShaderStages::FRAGMENT;
+        let bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("bloom"),
-            entries: &[bgl_entry(0, f, ubuf()), bgl_entry(1, f, ftex()), bgl_entry(2, f, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering))],
+            entries: &[bgl_entry(0, f, ubuf()), bgl_entry(1, f, ftex()), bgl_entry(2, f, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering))],
         });
-        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(wgsl_part("bloom").into()) });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let pipe = |fs: &str, blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("bloom"), source: rune_gpu::ShaderSource::Wgsl(wgsl_part("bloom").into()) });
+        let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipe = |fs: &str, blend: Option<rune_gpu::BlendState>| {
+            device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &m, entry_point: Some("vs_b"), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState::default(),
+                vertex: rune_gpu::VertexState { module: &m, entry_point: Some("vs_b"), compilation_options: Default::default(), buffers: &[] },
+                primitive: rune_gpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
+                fragment: Some(rune_gpu::FragmentState {
                     module: &m,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: F16, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(rune_gpu::ColorTargetState { format: F16, blend, write_mask: rune_gpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let add = rune_gpu::BlendComponent { src_factor: rune_gpu::BlendFactor::One, dst_factor: rune_gpu::BlendFactor::One, operation: rune_gpu::BlendOperation::Add };
         let down = pipe("fs_bdown", None);
-        let up = pipe("fs_bup", Some(wgpu::BlendState { color: add, alpha: add }));
-        let t = device.create_texture(&wgpu::TextureDescriptor {
+        let up = pipe("fs_bup", Some(rune_gpu::BlendState { color: add, alpha: add }));
+        let t = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("bloom"),
-            size: wgpu::Extent3d { width: W / 2, height: H / 2, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: W / 2, height: H / 2, depth_or_array_layers: 1 },
             mip_level_count: BLOOM_LEVELS,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: F16,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let levels = (0..BLOOM_LEVELS)
-            .map(|k| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: k, mip_level_count: Some(1), ..Default::default() }))
+            .map(|k| t.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: k, mip_level_count: Some(1), ..Default::default() }))
             .collect();
-        let karis = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]), usage: wgpu::BufferUsages::UNIFORM });
-        let plain = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 0.0]), usage: wgpu::BufferUsages::UNIFORM });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let karis = device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]), usage: rune_gpu::BufferUsages::UNIFORM });
+        let plain = device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 0.0]), usage: rune_gpu::BufferUsages::UNIFORM });
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("bloom"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
+            address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+            address_mode_v: rune_gpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
         Bloom { levels, bgl, down, up, karis, plain, sampler }
@@ -676,10 +676,10 @@ impl Bloom {
 }
 
 impl Ctx {
-    pub(super) fn bloom(&self, src: &wgpu::TextureView) {
+    pub(super) fn bloom(&self, src: &rune_gpu::TextureView) {
         let b = &self.bloom;
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let bg = |u: &wgpu::Buffer, v: &wgpu::TextureView| bind(&self.device, &b.bgl, &[u.as_entire_binding(), tv(v), wgpu::BindingResource::Sampler(&b.sampler)]);
+        let bg = |u: &rune_gpu::Buffer, v: &rune_gpu::TextureView| bind(&self.device, &b.bgl, &[u.as_entire_binding(), tv(v), rune_gpu::BindingResource::Sampler(&b.sampler)]);
         for k in 0..BLOOM_LEVELS as usize {
             let g = if k == 0 { bg(&b.karis, src) } else { bg(&b.plain, &b.levels[k - 1]) };
             let mut pass = Self::pass(&mut enc, &b.levels[k], Some([0.0; 4]));

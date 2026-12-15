@@ -1,0 +1,1 @@
+- `rune-edit`: promoted `SavedCaret`, `TextEdit::snapshot_carets`, `TextEdit::remove_collapsed_caret_at`, and `TextEdit::set_primary_with_saved_carets` to public APIs, added read-only `SavedCaret::anchor`/`focus`/`as_caret` accessors, and added `TextEdit::restore_carets` for lossless multi-caret state restoration.

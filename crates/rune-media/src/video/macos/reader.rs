@@ -29,8 +29,10 @@ use objc2_core_graphics::{
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_core_media::CMTimeRange;
+#[cfg(target_os = "macos")]
+use objc2_core_video::CVImageBufferGetColorSpace;
 use objc2_core_video::{
-    CVAttachmentMode, CVImageBufferCreateColorSpaceFromAttachments, CVImageBufferGetColorSpace,
+    CVAttachmentMode, CVImageBufferCreateColorSpaceFromAttachments,
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -438,6 +440,7 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
 }
 
 fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CFRetained<CGColorSpace>> {
+    #[cfg(target_os = "macos")]
     if let Some(space) = CVImageBufferGetColorSpace(buf) {
         return Some(space);
     }

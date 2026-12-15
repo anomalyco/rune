@@ -785,3 +785,178 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     assert!(!player.pip_native_captions());
 }
 
+#[test]
+fn video_played_before_surface_loads_and_attaches_cleanly() {
+    let source = MediaSource::Url("https://cdn.example.com/deferred.mp4".into());
+    let mut c = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    let t0 = rune_core::time::now();
+
+    // App calls play() while still rendering a loading spinner (no El::video surface yet).
+    step(&mut c, Event::Play);
+    assert_eq!(c.state(), PlayerState::Loading);
+    assert!(c.playing());
+
+    // First pre-surface drive (`push_video = false`) creates the detached <video>,
+    // sets src, and primes play() synchronously.
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.has_element());
+    assert!(host.commands.contains(&Command::Create {
+        url: "https://cdn.example.com/deferred.mp4".into(),
+        kind: Kind::Video,
+        muted: true,
+        volume: 1.0,
+    }));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+    assert_eq!(host.upload_count(), 0);
+    assert_eq!(c.state(), PlayerState::Loading);
+
+    // Browser delivers loadedmetadata + loadeddata while no surface exists yet -> clip leaves
+    // PlayerState::Loading and reports dimensions so the view can mount El::video.
+    host.load_metadata(12.0, (1920, 1080));
+    host.load_first_frame();
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(40), false));
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert_eq!(c.duration, Some(12.0));
+    assert_eq!(c.size, Some((1920, 1080)));
+    assert!(host.commands.contains(&Command::SetRate(1.0)));
+    assert!(!host.commands.iter().any(|cmd| matches!(cmd, Command::Create { .. })));
+    assert_eq!(host.upload_count(), 0);
+
+    // View now renders El::video -> first pull (`push_video = true`) reuses the live element,
+    // uploads the decoded frame, and arms rVFC without recreating <video>.
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(60), true));
+    assert!(!host.commands.iter().any(|cmd| matches!(cmd, Command::Create { .. })));
+    assert_eq!(host.upload_count(), 1);
+    assert!(host.commands.contains(&Command::ArmRvfc));
+    assert_eq!(c.presented, Some(0.0));
+    assert_eq!(c.state(), PlayerState::Playing);
+
+    // Subsequent rVFC frame advances presentation cleanly.
+    host.emit_rvfc(0.5);
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(100), true));
+    assert_eq!(host.upload_count(), 1);
+    assert_eq!(c.presented, Some(0.5));
+    assert_eq!(c.time, 0.5);
+}
+
+#[test]
+fn video_paused_before_metadata_transitions_to_ready_and_attaches_idle() {
+    let source = MediaSource::Url("https://cdn.example.com/paused-deferred.mp4".into());
+    let mut c = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    let t0 = rune_core::time::now();
+
+    step(&mut c, Event::Play);
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+
+    // Pausing while still loading cancels primed play without dropping the element.
+    step(&mut c, Event::Pause);
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(20), false));
+    assert!(host.commands.contains(&Command::CancelPrimePlay));
+    assert_eq!(c.state(), PlayerState::Loading);
+
+    // Metadata + first frame arrive before surface -> transitions to Ready.
+    host.load_metadata(8.0, (1280, 720));
+    host.load_first_frame();
+    host.commands.clear();
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(40), false));
+    assert_eq!(c.state(), PlayerState::Ready);
+    assert_eq!(c.size, Some((1280, 720)));
+    assert_eq!(host.upload_count(), 0);
+
+    // Mounting El::video later uploads the first frame once and stays idle.
+    host.commands.clear();
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(60), true));
+    assert_eq!(host.upload_count(), 1);
+    assert_eq!(c.presented, Some(0.0));
+    assert_eq!(c.state(), PlayerState::Ready);
+}
+
+#[test]
+fn pre_enable_video_queue_deduplicates_prunes_and_drains_on_enable() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    let make_shared = |kind: Kind, url: &str| {
+        Arc::new(crate::video::Shared {
+            source: MediaSource::Url(url.into()),
+            headers: Vec::new(),
+            kind,
+            ctl: Mutex::new(Control { muted: kind == Kind::Video, kind, ..Control::default() }),
+            wakes: Mutex::new(Vec::new()),
+            waker: crate::video::WakerSlot::default(),
+            notified: AtomicU64::new(0),
+            native: Mutex::new(crate::video::backend::Native::default()),
+            backend: &crate::video::BACKEND,
+        })
+    };
+
+    // Start from a clean queue.
+    crate::lock::lock(&super::PRE_ENABLE_VIDEO).clear();
+
+    let playing_video = make_shared(Kind::Video, "https://cdn.example.com/pre-enable.mp4");
+    let paused_later = make_shared(Kind::Video, "https://cdn.example.com/paused-later.mp4");
+    let has_elem_paused = make_shared(Kind::Video, "https://cdn.example.com/has-elem.mp4");
+    let unplayed_video = make_shared(Kind::Video, "https://cdn.example.com/unplayed.mp4");
+    let audio_clip = make_shared(Kind::Audio, "https://cdn.example.com/audio.m4a");
+    let dropped_early = make_shared(Kind::Video, "https://cdn.example.com/dropped-early.mp4");
+    let dropped_before_drain = make_shared(Kind::Video, "https://cdn.example.com/dropped-late.mp4");
+
+    for clip in [&playing_video, &paused_later, &has_elem_paused, &audio_clip, &dropped_early, &dropped_before_drain] {
+        step(&mut crate::lock::lock(&clip.ctl), Event::Play);
+    }
+
+    super::queue_pre_enable_video(&dropped_early);
+    drop(dropped_early);
+    // Repeated play/edits on the same clip deduplicate via Weak::ptr_eq and prune dead entries.
+    super::queue_pre_enable_video(&playing_video);
+    super::queue_pre_enable_video(&playing_video);
+    super::queue_pre_enable_video(&paused_later);
+    super::queue_pre_enable_video(&has_elem_paused);
+    super::queue_pre_enable_video(&unplayed_video);
+    super::queue_pre_enable_video(&audio_clip);
+    super::queue_pre_enable_video(&dropped_before_drain);
+    assert_eq!(crate::lock::lock(&super::PRE_ENABLE_VIDEO).len(), 4);
+
+    // Pause two clips and drop one before web::enable() drains the queue.
+    step(&mut crate::lock::lock(&paused_later.ctl), Event::Pause);
+    step(&mut crate::lock::lock(&has_elem_paused.ctl), Event::Pause);
+    drop(dropped_before_drain);
+
+    let mut driven: Vec<Arc<crate::video::Shared>> = Vec::new();
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    let t0 = rune_core::time::now();
+    super::drain_pre_enable_video(
+        |clip| std::ptr::eq(clip, Arc::as_ptr(&has_elem_paused)),
+        |clip| {
+            driven.push(Arc::clone(clip));
+            if Arc::ptr_eq(clip, &playing_video) {
+                let mut ctl = crate::lock::lock(&clip.ctl);
+                assert!(run_web_turn(&mut ctl, &clip.source, &clip.headers, &mut host, t0, false));
+            }
+        },
+    );
+
+    assert_eq!(driven.len(), 2, "only playing video and element-backed video must be driven");
+    assert!(Arc::ptr_eq(&driven[0], &playing_video));
+    assert!(Arc::ptr_eq(&driven[1], &has_elem_paused));
+    assert!(host.commands.contains(&Command::Create {
+        url: "https://cdn.example.com/pre-enable.mp4".into(),
+        kind: Kind::Video,
+        muted: true,
+        volume: 1.0,
+    }));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+
+    // Queue is completely emptied (zero steady-state retention) and repeat drains are no-ops.
+    assert!(crate::lock::lock(&super::PRE_ENABLE_VIDEO).is_empty());
+    let mut second_drain = 0usize;
+    super::drain_pre_enable_video(|_| false, |_| second_drain += 1);
+    assert_eq!(second_drain, 0);
+}

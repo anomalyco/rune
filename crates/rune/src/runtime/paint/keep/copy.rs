@@ -291,8 +291,9 @@ impl RuntimeCore {
             return PaintKeepMissReason::ClipChanged;
         }
         let s = self.env.scale;
-        let ddx_px = (pinh.dx - prev_sr.origin[0]) * s;
-        let ddy_px = (pinh.dy - prev_sr.origin[1]) * s;
+        let prev_origin = k.prev_origin_of(*prev_sr);
+        let ddx_px = (pinh.dx - prev_origin[0]) * s;
+        let ddy_px = (pinh.dy - prev_origin[1]) * s;
         if (ddx_px - ddx_px.round()).abs() > 1e-3 || (ddy_px - ddy_px.round()).abs() > 1e-3 {
             return PaintKeepMissReason::SubpixelShift;
         }
@@ -304,7 +305,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
-        if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep {
+        if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep() {
             if self.paint.keep.track_reasons && self.paint.keep.recording {
                 let reason = if self.paint.keep.in_lifted {
                     PaintKeepMissReason::EffectOrLayer
@@ -315,11 +316,13 @@ impl RuntimeCore {
             }
             return None;
         }
-        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
-        self.paint.keep.recs[i].inh = inh;
-        let sr = &mut self.paint.keep.shift[i];
+        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_mods, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
+        let k = &mut self.paint.keep;
+        k.recs[i].inh = inh;
+        let origin_id = shift::intern_shift_origin(&mut k.shift_origins, [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]]);
+        let sr = &mut k.shift[i];
         sr.inh_base = inh_base;
-        sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
+        sr.origin_id = origin_id;
         let atlas_stamp = self.keep_atlas_stamp();
         if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp {
             self.paint.keep.on = false;
@@ -348,9 +351,9 @@ impl RuntimeCore {
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
-        if !r.keep || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot) {
+        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) {
             if self.paint.keep.track_reasons {
-                let reason = if !self.retained_keep_slot_matches(r.capture_slot) {
+                let reason = if !self.retained_keep_slot_matches(r.capture_slot()) {
                     PaintKeepMissReason::EffectOrLayer
                 } else if r.end as usize - o != end - i {
                     PaintKeepMissReason::TreeChanged
@@ -367,7 +370,7 @@ impl RuntimeCore {
         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let layer = pcold.snap_layer;
-        let vp_changed = r.capture_slot == 0 && k.vp_changed();
+        let vp_changed = r.capture_slot() == 0 && k.vp_changed();
         let plan = if r.inh == inh {
             if layer != 0
                 && (pinh.scale_motion != ScaleMotion::Still
@@ -414,7 +417,7 @@ impl RuntimeCore {
                 }
             }
         };
-        if r.capture_slot != 0 {
+        if r.capture_slot() != 0 {
             if self.paint.keep.vp_changed()
                 && !self.paint.keep.prev_dot_cycles.is_empty()
                 && self.paint.keep.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i))
@@ -501,7 +504,7 @@ impl RuntimeCore {
         let k = &mut self.paint.keep;
         if let Some(p) = self.tree.nodes[i].parent() {
             let closed = k.recs[i];
-            k.recs[p].keep &= closed.keep;
+            if !closed.keep() { k.recs[p].set_keep(false); }
             if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
         }
@@ -513,7 +516,7 @@ impl RuntimeCore {
     #[inline]
     fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool {
         let k = &self.paint.keep;
-        if tree_order || !k.last_same_topo || o != i || r.capture_slot != 0 || layer != 0 || vp_changed || inh == 0
+        if tree_order || !k.last_same_topo || o != i || r.capture_slot() != 0 || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
             || k.has_lifted || !k.prev_dot_cycles.is_empty() || k.cycles.has_open_cycle()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.snapshot.is_some()
@@ -529,15 +532,31 @@ impl RuntimeCore {
 
     fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
         let paint = &mut self.paint;
-        let has_cold = !paint.keep.inh_cold.is_empty();
-        let has_clips = !paint.keep.inh_clips.is_empty();
-        if !has_cold && !has_clips {
+        let (has_cold, has_clips, has_mods) = (!paint.keep.inh_cold.is_empty(), !paint.keep.inh_clips.is_empty(), !paint.keep.inh_mods.is_empty());
+        if !has_cold && !has_clips && !has_mods {
             return;
         }
-        let mut last_cold = (0u32, 0u32);
-        let mut last_clip = (0u16, 0u16);
+        let (mut last_cold, mut last_clip, mut last_mod) = ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32));
         for d in 0..len {
             let idx = i + d;
+            if has_mods {
+                let old_m = paint.inh_scratch[idx].mod_id;
+                if old_m != 0 {
+                    let mapped = if old_m == last_mod.0 {
+                        last_mod.1
+                    } else if let Some(&cached) = paint.keep.mod_remap.get(old_m as usize - 1) && cached != 0 {
+                        last_mod = (old_m, cached);
+                        cached
+                    } else {
+                        let parent_mod = self.tree.nodes[idx].parent().map_or(0, |pr| paint.inh_scratch[pr].mod_id);
+                        let m = inh::store_inh_mod_in(&mut paint.inh_mods, parent_mod, paint.keep.inh_mods[old_m as usize - 1]);
+                        if let Some(slot) = paint.keep.mod_remap.get_mut(old_m as usize - 1) { *slot = m; }
+                        last_mod = (old_m, m);
+                        m
+                    };
+                    paint.inh_scratch[idx].mod_id = mapped;
+                }
+            }
             if has_cold {
                 let old = paint.inh_scratch[idx].cold;
                 if old != 0 {
@@ -599,13 +618,14 @@ impl RuntimeCore {
             let k = &self.paint.keep;
             let r0 = k.prev[i];
             let mut ranges = [[0u32; 2]; 7];
-            let mut rem = r0.range_mask;
+            let mut rem = r0.range_mask & RANGE_STD_MASK;
             while rem != 0 {
                 let idx = rem.trailing_zeros() as usize;
                 ranges[idx] = r0.range(&k.prev_rec_extras, 1u8 << idx);
                 rem &= rem - 1;
             }
-            (r0.inst[0], r0.inst[1], r0.glyphs as usize, ranges, first_end, 1usize)
+            let r0_inst = r0.inst(&k.prev_rec_extras);
+            (r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize, ranges, first_end, 1usize)
         };
         while end < n {
             let (next, node_next, k) = (end, &self.tree.nodes[end], &self.paint.keep);
@@ -614,13 +634,14 @@ impl RuntimeCore {
                 || node_next.virtual_list() || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
             { break; }
             let (r_next, next_end) = (k.prev[next], k.end[next] as usize);
-            if !r_next.keep || r_next.capture_slot != 0 || r_next.inh != inh
+            let r_next_inst = r_next.inst(&k.prev_rec_extras);
+            if !r_next.keep() || r_next.capture_slot() != 0 || r_next.inh != inh
                 || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
                 || (k.prev_shift[next].flags & shift::HAS_OUTLINE_GLYPH) != 0
                 || next_end <= next || next_end > n || r_next.end as usize != next_end
-                || r_next.inst[0] != inst_hi || self.scene.presented(node_next.id).is_none()
+                || r_next_inst[0] != inst_hi || self.scene.presented(node_next.id).is_none()
             { break; }
-            let (mut cand, mut rem, mut contiguous) = (merged_ranges, r_next.range_mask, true);
+            let (mut cand, mut rem, mut contiguous) = (merged_ranges, r_next.range_mask & RANGE_STD_MASK, true);
             while rem != 0 {
                 let idx = rem.trailing_zeros() as usize;
                 let pair = r_next.range(&k.prev_rec_extras, 1u8 << idx);
@@ -633,8 +654,8 @@ impl RuntimeCore {
             }
             if !contiguous { break; }
             merged_ranges = cand;
-            inst_hi = r_next.inst[1];
-            total_glyphs += r_next.glyphs as usize;
+            inst_hi = r_next_inst[1];
+            total_glyphs += r_next.glyphs(&k.prev_rec_extras) as usize;
             end = next_end;
             sib_count += 1;
         }
@@ -691,10 +712,12 @@ impl RuntimeCore {
         self.remap_kept_inh_range(i, i, len);
         let k = &mut self.paint.keep;
         k.shift[i..end].copy_from_slice(&k.prev_shift[i..end]);
+        k.remap_shift_origins_range(i, len);
         let root_starts = merged_ranges.map(|r| r[0]);
         let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, i, i);
         let prev_recs = &k.prev[i..end];
         let dst_recs = &mut k.recs[i..end];
+        debug_assert_eq!(dst_recs.len(), len);
         let prev_extras = &k.prev_rec_extras;
         let cur_extras = &mut k.rec_extras;
         for (dst, &p) in dst_recs.iter_mut().zip(prev_recs) {
@@ -703,7 +726,7 @@ impl RuntimeCore {
         let mut sib = i;
         while sib < end {
             let closed = k.recs[sib];
-            k.recs[parent].keep &= closed.keep;
+            if !closed.keep() { k.recs[parent].set_keep(false); }
             if !closed.layout_vis() {
                 k.recs[parent].set_layout_vis(false);
             }
@@ -742,9 +765,10 @@ impl RuntimeCore {
         // Records for the next paint, as if it had painted them here.
         let k = &mut self.paint.keep;
         k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);
+        k.remap_shift_origins_range(i, len);
         let root_up = self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
         let root_starts = r.extra_starts(&k.prev_rec_extras);
-        let deltas = reclip::RebaseDeltas::new(r.inst[0], root_starts, bases, o, i);
+        let deltas = reclip::RebaseDeltas::new(r.inst_start, root_starts, bases, o, i);
         let prev_recs = &k.prev[o..o + len];
         let dst_recs = &mut k.recs[i..end];
         let prev_extras = &k.prev_rec_extras;
@@ -761,7 +785,7 @@ impl RuntimeCore {
         }
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
-        self.finish_kept_copy(i, o, len, r.inst[0], bases[0], Some([0.0, 0.0]));
+        self.finish_kept_copy(i, o, len, r.inst_start, bases[0], Some([0.0, 0.0]));
     }
 }
 

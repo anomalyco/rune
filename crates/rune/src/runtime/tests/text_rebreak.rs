@@ -220,7 +220,7 @@ fn by_line_rich_log_with_underline_defers_offscreen_plain_lines() {
 
     // Accessibility tree builds cleanly over mixed shaped + waiting paragraphs.
     let tree = underlined.accessibility_tree();
-    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::TextRun).count();
+    let text_runs = tree.nodes.iter().filter(|(_, n)| n.role() == rune_a11y::Role::TextRun).count();
     assert!(text_runs >= 1000, "a11y tree exposes runs across shaped and waiting paragraphs (got {text_runs})");
 
     // Once the visible margin fills, the idle window asks for no frames and shapes nothing.

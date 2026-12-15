@@ -22,7 +22,7 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
-    url_wake: Option<winit::event_loop::EventLoopProxy<super::Wake>>,
+    url_wake: Option<rune_window::event_loop::EventLoopProxy<super::Wake>>,
     host: Option<ActiveHost>,
 }
 
@@ -142,7 +142,7 @@ pub(super) fn route(href: &str) -> bool {
 
 /// Installs the active browser event-loop proxy used to schedule deferred URL sync passes when a
 /// programmatic `push_url` / `replace_url` runs while a host's `Running` cell is borrowed.
-pub(super) fn set_url_wake(proxy: winit::event_loop::EventLoopProxy<super::Wake>) {
+pub(super) fn set_url_wake(proxy: rune_window::event_loop::EventLoopProxy<super::Wake>) {
     PAGE.with_borrow_mut(|page| {
         page.url_wake = Some(proxy);
     });

@@ -76,7 +76,7 @@ fn count_notdef(layout: &Layout<Ink>) -> usize {
 
 fn register_synthetic_cjk(ts: &mut TextSystem) {
     let blob = Blob::new(Arc::new(make_test_font("Test CJK Fallback", &['に', '漢', '字'], false)));
-    assert!(ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-fallback-7270.ttf"), blob)]));
+    assert!(ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-fallback-7270.ttf"), blob.into())]));
     ts.invalidate_for_system_fallback();
 }
 
@@ -92,7 +92,7 @@ fn register_synthetic_arabic(ts: &mut TextSystem) {
     )));
     assert!(ts.register_script_entries(
         arab_idx,
-        vec![(PathBuf::from("test-arab-fallback-7270.ttf"), blob)],
+        vec![(PathBuf::from("test-arab-fallback-7270.ttf"), blob.into())],
     ));
     ts.invalidate_for_system_fallback();
 }
@@ -103,7 +103,7 @@ fn register_synthetic_emoji(ts: &mut TextSystem) {
         &['😀', '🚀'],
         true,
     )));
-    ts.add_symbol_entries(vec![(PathBuf::from("test-emoji-fallback-7270.ttf"), blob)]);
+    ts.add_symbol_entries(vec![(PathBuf::from("test-emoji-fallback-7270.ttf"), blob.into())]);
     ts.invalidate_for_system_fallback();
 }
 
@@ -399,7 +399,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     )));
     ts_prio.push_installed_family_for_test(
         "RuneTestArrivingSans7270".to_owned(),
-        vec![(PathBuf::from("arriving-custom-sans-7270.ttf"), custom_blob)],
+        vec![(PathBuf::from("arriving-custom-sans-7270.ttf"), custom_blob.into())],
     );
     assert!(ts_prio.follow_async_fallbacks());
 
@@ -450,7 +450,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     let semi_blob = Blob::new(Arc::new(INTER_SEMI));
     ts_bold.push_installed_family_for_test(
         "Inter".to_owned(),
-        vec![(PathBuf::from("inter-semibold-7270.ttf"), semi_blob)],
+        vec![(PathBuf::from("inter-semibold-7270.ttf"), semi_blob.into())],
     );
     assert!(ts_bold.follow_async_fallbacks());
 

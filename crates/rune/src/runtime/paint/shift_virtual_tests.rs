@@ -771,13 +771,13 @@ fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh
 
 #[test]
 fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
-    use crate::runtime::paint::inh::{Inh, InhCold, inh_keys, quantize_rigid_y};
+    use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys, quantize_rigid_y};
     use crate::runtime::paint::pixel_snap::quantize_px;
 
     let inh = Inh { dy: -120.0, rigid: [0.0, -120.0], ..Inh::default() };
     let base_cold = InhCold { in_scroll: true, snap_phase: 0.25, snap_phase_err: -0.003, ..InhCold::DEFAULT };
     let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
-    let (full0, base0) = inh_keys(&inh, &base_cold, false, no_clips);
+    let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, false, no_clips);
 
     // Equal small scroll_dy_err and scroll_rigid_err keep inh_base invariant across scroll steps,
     // while inh_full differs so unshifted keep_copy never aliases sub-ULP residual mutations.
@@ -786,7 +786,7 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: 1.5e-5,
         ..base_cold
     };
-    let (shifted_full, shifted_base) = inh_keys(&inh, &shifted_cold, false, no_clips);
+    let (shifted_full, shifted_base) = inh_keys(&inh, &InhMod::DEFAULT, &shifted_cold, false, no_clips);
     assert_eq!(shifted_base, base0);
     assert_ne!(shifted_full, full0);
 
@@ -802,9 +802,9 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: -3.2e-5,
         ..base_cold
     };
-    assert_eq!(inh_keys(&inh, &sub1, false, no_clips).1, inh_keys(&inh, &sub2, false, no_clips).1);
-    assert_ne!(inh_keys(&inh, &sub1, false, no_clips).0, inh_keys(&inh, &sub2, false, no_clips).0);
-    assert_ne!(inh_keys(&inh, &sub1, false, no_clips).1, base0);
+    assert_eq!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).1);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).0, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, base0);
 
     // Large residuals (>= 1/1024 pt) still hash verbatim so sub-ULP steps at huge offsets never
     // alias in unshifted keep_copy.
@@ -813,11 +813,11 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: 1.0 / 256.0,
         ..base_cold
     };
-    assert_ne!(inh_keys(&inh, &large_cold, false, no_clips).1, base0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &large_cold, false, no_clips).1, base0);
 
     // Changing snap_phase_err still invalidates inh_base.
     let diff_phase = InhCold { snap_phase_err: -0.004, ..base_cold };
-    assert_ne!(inh_keys(&inh, &diff_phase, false, no_clips).1, base0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &diff_phase, false, no_clips).1, base0);
 
     // quantize_rigid_y matches legacy quantize_px when residuals are zero.
     for scale in [1.1_f32, 1.25, 1.5, 1.8, 2.0] {

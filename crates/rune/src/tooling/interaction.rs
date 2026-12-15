@@ -178,7 +178,7 @@ pub(crate) struct Tracker {
     rolled_since: Option<Instant>,
     frame: Frame,
     /// Signatures that were slow by the app's doing this session: the watchdog samples them sooner.
-    breached: rustc_hash::FxHashSet<u64>,
+    breached: rune_core::fx::FxHashSet<u64>,
     /// The last commit's memo-reused node ranges (start, len), while a frame is timed.
     pub reused: Vec<(usize, usize)>,
     sent: (Option<Instant>, u32),

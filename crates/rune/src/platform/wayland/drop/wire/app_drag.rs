@@ -5,7 +5,7 @@
 //! controller's active private MIME are accepted directly without `wl_data_offer.receive`, and
 //! any unexpected external `wl_data_source.send` immediately closes the pipe descriptor with EOF.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::ObjectId;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};

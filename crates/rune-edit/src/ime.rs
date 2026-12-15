@@ -69,16 +69,21 @@ impl Clause {
     }
 }
 
-/// A field's text around its selection, which the platform's input method reads to convert
-/// committed text again (reconversion) and to convert with the context around the caret
-/// (Windows' document feed). One paragraph, at most a KiB either side of the selection.
-#[doc(hidden)]
+/// A focused field's text window around its selection, exposed to platform input methods for
+/// reconversion and context-aware conversion (such as Windows' document feed and macOS
+/// reconversion).
+///
+/// Always retains the entire active selection (which may span multiple paragraphs), plus up to
+/// 1 KiB of surrounding context on each side clamped to paragraph boundaries (`'\n'`) when
+/// produced by `Runtime::ime_text` (or a multi-line byte-budgeted window on hosts that request
+/// cross-paragraph context).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImeText {
+    /// Context window around the selection.
     pub text: String,
-    /// Where `text` starts in the field's text, in bytes.
+    /// Byte offset where `text` starts in the field's full text.
     pub start: usize,
-    /// The selection, a byte range of `text`.
+    /// Active selection as a byte range within `text`.
     pub selection: Range<usize>,
 }
 
@@ -87,8 +92,9 @@ impl ImeText {
         Self { text: t[start..end].to_owned(), start, selection: a - start..b - start }
     }
 
-    /// The word (UAX #29) around byte `at` of `text`, for reconversion with no selection.
-    #[doc(hidden)]
+    /// Returns the UAX #29 word byte range within [`Self::text`] containing byte `at`, or
+    /// `at..at` when `at` does not fall inside a non-whitespace word (for reconversion with an
+    /// empty selection).
     pub fn word_at(&self, at: usize) -> Range<usize> {
         rune_text::segmenter::split_word_bound_indices(&self.text)
             .map(|(i, w)| i..i + w.len())
@@ -142,6 +148,17 @@ pub(super) enum Effect<'a> {
 }
 
 impl Composition {
+    /// Wipes any active preedit buffer in place and returns to `Idle` without routing through
+    /// `ime::step`, so `TextEdit::drop` never pulls the full IME state machine into binaries that
+    /// never construct editable fields.
+    #[inline]
+    pub(super) fn clear_for_drop(&mut self) {
+        if let Self::Composing(state) = self {
+            crate::wipe(&mut state.text);
+            *self = Self::Idle;
+        }
+    }
+
     pub(super) fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         match self {
             Composition::Idle => None,

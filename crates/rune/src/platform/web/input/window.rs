@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::window::Window;
+use rune_window::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
+use rune_window::window::Window;
 
 use super::{performance_now, sync_key, sync_secondary, sync_tab_exit, sync_wheel};
 use crate::platform::web::{Running, pointer_telemetry};
@@ -158,7 +158,7 @@ impl Running {
             }
             // A page's Tab is the browser's, through the mirror's links and buttons.
             WindowEvent::KeyboardInput { event, .. }
-                if self.input.document && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => return false,
+                if self.input.document && event.logical_key == rune_window::keyboard::Key::Named(rune_window::keyboard::NamedKey::Tab) => return false,
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 self.observability.report_key(
                     event.state == ElementState::Pressed,
@@ -214,8 +214,8 @@ impl Running {
                     window.scale_factor(),
                     self.app.rt().window_scale(),
                 );
-                let scaled_touch = winit::event::Touch {
-                    location: winit::dpi::PhysicalPosition::new(tx, ty),
+                let scaled_touch = rune_window::event::Touch {
+                    location: rune_window::dpi::PhysicalPosition::new(tx, ty),
                     ..*touch
                 };
                 self.app.touch_at_with(&scaled_touch, event_time, telemetry);

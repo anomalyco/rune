@@ -31,9 +31,20 @@ pub struct Release {
     /// Sibling folder name beside `root` (e.g. `.MyApp.ready-<sha>-<pid>-<seq>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 impl Release {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     /// Returns the staged directory path beside `root`, validating any recorded sibling name.
     pub fn staged_path(&self, root: &Path) -> PathBuf {
         let name = root
@@ -181,14 +192,44 @@ pub fn stage(
     sha256: &str,
     store: &dyn UpdateStore,
 ) -> Result<Release, String> {
+    stage_with_channel(
+        root,
+        path,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        None,
+        store,
+    )
+}
+
+/// Like [`stage`], also tagging both the store receipt and `.<folder>.stage-receipt.json` with
+/// the feed `channel`.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_with_channel(
+    root: &Path,
+    path: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+    store: &dyn UpdateStore,
+) -> Result<Release, String> {
     let id = bundle::identify(path, exe_name, companion_dll)
         .map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let clean_channel = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let rel = Release {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         bundle: id,
         dir: dir.clone(),
+        channel: clean_channel.clone(),
     };
     let value = serde_json::to_value(&rel)
         .map_err(|e| format!("could not serialize staged receipt: {e}"))?;
@@ -202,7 +243,12 @@ pub fn stage(
         .map_err(|e| format!("could not update updater store: {e}"))?;
     #[cfg(feature = "win-install")]
     if let Some(dir_name) = dir.as_deref() {
-        crate::win_install::ready::write_stage_receipt_unlocked(root, dir_name, version);
+        crate::win_install::ready::write_stage_receipt_with_channel_unlocked(
+            root,
+            dir_name,
+            version,
+            clean_channel.as_deref(),
+        );
     }
     Ok(rel)
 }
@@ -217,9 +263,34 @@ pub fn staged_dir_if_matches(
     sha256: &str,
     store: &dyn UpdateStore,
 ) -> Option<PathBuf> {
+    staged_dir_if_matches_channel(root, exe_name, companion_dll, version, sha256, None, store)
+}
+
+/// Like [`staged_dir_if_matches`], also rejecting receipts whose `Some(ch)` mismatches
+/// `active_channel`.
+pub fn staged_dir_if_matches_channel(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    active_channel: Option<&str>,
+    store: &dyn UpdateStore,
+) -> Option<PathBuf> {
     let r = staged(store)?;
     if r.version != version || r.sha256 != sha256 {
         return None;
+    }
+    if let Some(ch) = active_channel {
+        if !r.matches_channel(ch) {
+            return None;
+        }
+        #[cfg(feature = "win-install")]
+        if crate::win_install::read_stage_receipt(root)
+            .is_some_and(|disk| !disk.matches_channel(ch))
+        {
+            return None;
+        }
     }
     let path = r.staged_path(root);
     bundle::matches_id_for_version(&path, exe_name, companion_dll, &r.bundle, &r.version)
@@ -630,6 +701,7 @@ mod tests {
             sha256: sha_new,
             bundle: super::bundle::identify(&new_dir, exe, None).unwrap(),
             dir: Some(new_name.clone()),
+            channel: None,
         };
         let mut data = store.load().unwrap();
         data.staged_bundle = Some(serde_json::to_value(&new_rel).unwrap());

@@ -12,8 +12,8 @@
 //!    all invalidate accurately and produce identical AccessKit `TreeUpdate` nodes and focus to a
 //!    fresh full walk.
 
-use accesskit::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_a11y::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::ANNOUNCER;
 use crate::edit::{Key, TextEdit};

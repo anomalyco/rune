@@ -133,8 +133,10 @@ impl RuntimeCore {
             }
             // In DFS pre-order, the highest-index node whose base-stream instance span contains
             // `layer_idx` is the exact innermost owner that emitted that layer marker.
+            let extras = &self.paint.keep.rec_extras;
             let Some(owner) = recs.iter().enumerate().rev().find_map(|(i, rec)| {
-                (rec.capture_slot == 0 && rec.inst[0] <= layer_idx && layer_idx < rec.inst[1])
+                let inst = rec.inst(extras);
+                (rec.capture_slot() == 0 && inst[0] <= layer_idx && layer_idx < inst[1])
                     .then_some(i)
             }) else {
                 return true;

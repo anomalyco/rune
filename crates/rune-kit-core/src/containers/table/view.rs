@@ -317,10 +317,7 @@ impl TableCore {
     fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
         let layout = Layout::new(self.columns, state);
-        let plan = ColumnPlan::all(
-            &layout.columns,
-            self.virtual_columns || self.frozen_columns > 0 || self.frozen_trailing_columns > 0,
-        );
+        let plan = ColumnPlan::all(&layout.columns);
         header_row(k, state, &layout, &plan, &style, bind, custom_header)
     }
 
@@ -380,8 +377,8 @@ impl TableCore {
             col().key(state.key.clone()),
             role,
             None,
-            plan.grid_coords.then_some(count),
-            plan.grid_coords.then_some(col_count),
+            Some(count + 1),
+            Some(col_count),
         )
         .focusable(true)
         .w_full()

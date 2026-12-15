@@ -171,11 +171,11 @@ pub(crate) fn is_cached() -> bool {
 }
 
 /// Registers `window` to redraw whenever the OS broadcasts a live 12/24-hour clock-format change.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn follow(window: &std::sync::Arc<winit::window::Window>) {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "macos")]
     apple::follow(window);
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "macos"))]
     let _window = window;
 }
 

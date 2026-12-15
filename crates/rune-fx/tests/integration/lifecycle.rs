@@ -3,7 +3,7 @@
 use rune::render::{Gpu, Offscreen};
 use rune_fx::*;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 const SIZE: u32 = 96;
 
 fn frame(layers: &[FxLayer]) -> FxFrame<'_> {
@@ -34,7 +34,7 @@ fn the_blur_pyramid_lives_only_while_a_frame_has_a_frosted_layer() {
     assert!(!fx.has_blur_pyramid());
     fx.prepare(&gpu.device, &gpu.queue, &frame(&[frosted()]));
     assert!(fx.has_blur_pyramid(), "made again when frost comes back");
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 #[test]
@@ -63,13 +63,13 @@ fn draw(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], into_encoder: bool) 
     };
     assert_eq!(stats.drawn as usize, layers.len());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -103,31 +103,31 @@ fn uploads_recorded_into_the_frame_encoder_draw_the_same_without_a_submission_of
 }
 
 /// Vertical cyan and dark stripes, `cell` px a pair, for frost to smear.
-fn stripes(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn stripes(gpu: &Gpu, w: u32, h: u32, cell: u32) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("lifecycle stripes"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let row: Vec<u8> = (0..w).flat_map(|x| if x % cell < cell / 2 { [0u8, 229, 255, 255] } else { [20, 20, 20, 255] }).collect();
     let pixels: Vec<u8> = (0..h).flat_map(|_| row.iter().copied()).collect();
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        rune_gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
         &pixels,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&Default::default());
     (tex, view)
 }
 
 /// Frosts `layers` over `bd`, blurring each just before drawing it, or all before drawing any.
-fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &wgpu::TextureView, [w, h]: [u32; 2], blur_all_first: bool) -> Vec<u8> {
+fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &rune_gpu::TextureView, [w, h]: [u32; 2], blur_all_first: bool) -> Vec<u8> {
     let mut fx = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
     let target = Offscreen::with_format(&gpu.device, w, h, FORMAT);
     fx.prepare(&gpu.device, &gpu.queue, &FxFrame { viewport: [w, h], scale: 1.0, layers, backdrop: None, sources: &[] });
@@ -141,15 +141,15 @@ fn frost(gpu: &Gpu, layers: &[FxLayer], bd: &wgpu::TextureView, [w, h]: [u32; 2]
         if !blur_all_first {
             assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, bd, i));
         }
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if i == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: if i == 0 { rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK) } else { rune_gpu::LoadOp::Load },
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,

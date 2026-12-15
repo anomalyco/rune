@@ -449,7 +449,7 @@ fn nowrap_multiline_text_input_keeps_lines_unwrapped_at_natural_width_and_edits(
     // Accessibility exposes MultilineTextInput (not single-line TextInput).
     let tree = rt.accessibility_tree();
     let ak = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("field")).expect("a11y field").1;
-    assert_eq!(ak.role(), accesskit::Role::MultilineTextInput);
+    assert_eq!(ak.role(), rune_a11y::Role::MultilineTextInput);
 
     // Down moves to line 2, Enter inserts a newline via on_submit, Up returns to line 2.
     rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });

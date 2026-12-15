@@ -88,17 +88,19 @@ pub(super) fn collect_subtree_order(
 /// scaling flags, hover-group and press state, and layout offsets, while clearing ancestor clips,
 /// fades, blur, brightness, colour-matrix filters, opacity isolation, cache flags, and turns so
 /// the subtree renders cleanly on its own.
-fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
+fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, inh::InhMod, InhCold) {
     let mut pinh = core.tree.nodes[root_idx]
         .parent()
         .and_then(|pr| core.paint.inh_scratch.get(pr).copied())
         .unwrap_or_else(|| core.root_inh());
+    let mut pmod = *core.paint.inh_mod_of(&pinh);
     let mut pcold = *core.paint.inh_cold_of(&pinh);
-    (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip_id, pinh.turn) = (1.0, 1.0, 1.0, inh::CLIP_DEFAULT, 0);
+    (pinh.opacity, pinh.clip_id, pinh.mod_id) = (1.0, inh::CLIP_DEFAULT, 0);
+    (pmod.paint_opacity, pmod.hit_opacity, pmod.turn) = (1.0, 1.0, 0);
     pinh.set_in_cache(false); pinh.set_skip_paint(false); pinh.set_anchor_hidden(false);
     (pcold.first_fade, pcold.fade, pcold.fade_origin, pcold.paint_fade, pcold.paint_fade_origin) = (1.0, [0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
     (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.smart_invert_exempt, pcold.snap_parent, pcold.clip_spill) = (None, None, 0.0, 1.0, None, false, None, None);
-    (pinh, pcold)
+    (pinh, pmod, pcold)
 }
 
 /// Zero-allocation node traversal order for isolated scaled and subtree paint walks.
@@ -247,7 +249,7 @@ impl RuntimeCore {
     pub(super) fn resolve_isolated_subtree(
         &self,
         key: &str,
-    ) -> Result<(usize, Vec<usize>, Inh, InhCold), String> {
+    ) -> Result<(usize, Vec<usize>, Inh, inh::InhMod, InhCold), String> {
         let Some(root_idx) = self.live_named(None, key) else {
             return Err(no_mounted_element(key));
         };
@@ -255,8 +257,8 @@ impl RuntimeCore {
         if order.is_empty() {
             return Err(no_mounted_element(key));
         }
-        let (root_pinh, root_pcold) = isolated_root_inh(self, root_idx);
-        Ok((root_idx, order, root_pinh, root_pcold))
+        let (root_pinh, root_pmod, root_pcold) = isolated_root_inh(self, root_idx);
+        Ok((root_idx, order, root_pinh, root_pmod, root_pcold))
     }
 
     pub(super) fn run_isolated_paint_walk(
@@ -301,7 +303,7 @@ impl RuntimeCore {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before capturing".into());
         }
-        let (root_idx, order, root_pinh, root_pcold) = self.resolve_isolated_subtree(key)?;
+        let (root_idx, order, root_pinh, root_pmod, root_pcold) = self.resolve_isolated_subtree(key)?;
 
         // Save all mutable paint outputs touched during the isolated walk so the live frame stays
         // byte-for-byte untouched.
@@ -313,7 +315,7 @@ impl RuntimeCore {
         let walk_order = WalkOrder::Subtree(&order);
         let mut saved_nodes = save_node_scratch(&mut self.paint, walk_order, false);
 
-        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pcold };
+        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold };
         let walk_res = self.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope);
 
         let mut instances = std::mem::replace(&mut self.instances, saved_instances);

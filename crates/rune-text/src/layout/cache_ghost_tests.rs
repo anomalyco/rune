@@ -621,24 +621,62 @@ fn evict_shared_slru_skips_scan_stale_when_all_live_and_still_evicts_past_prob_a
     assert_eq!(take_stale_scans(), 0, "steady promoted live cache must skip scan_stale in O(1)");
     assert_eq!(layouts.len(), 20);
 
-    // Insert one new probationary entry at commit 6 and leave it untouched across commits 7..9:
-    // commits 6, 7, 8 keep it (`age <= PROB_MAX_AGE_COMMITS`); commit 9 (`age == 3`) evicts it!
+    // Insert one new probationary entry at commit 6 and leave it untouched: commits
+    // `6..=6 + PROB_MAX_AGE_COMMITS` keep it (`age <= PROB_MAX_AGE_COMMITS`); the next commit
+    // (`age == PROB_MAX_AGE_COMMITS + 1`) evicts it!
     layouts.insert(999, Entry::new(Rc::new(Layout::default()), 6, 100, 9999));
     shapes.insert(9999, 999);
-    for g in 6..=8u32 {
+    let last_keep = 6 + PROB_MAX_AGE_COMMITS;
+    for g in 6..=last_keep {
         for i in 0..20u64 {
             let _ = layouts.get_hit_rc(i + 1, g).expect("warm hit");
         }
         evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, g, budget, None, true);
         assert!(layouts.contains_key(&999), "probationary entry must survive at commit {g}");
     }
+    let evict_gen = last_keep + 1;
     for i in 0..20u64 {
-        let _ = layouts.get_hit_rc(i + 1, 9).expect("warm hit");
+        let _ = layouts.get_hit_rc(i + 1, evict_gen).expect("warm hit");
     }
-    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, 9, budget, None, true);
+    evict_shared_slru(&mut layouts, &mut paragraphs, &mut shapes, &mut layout_ids, &mut glyph_cache, evict_gen, budget, None, true);
     assert!(
         !layouts.contains_key(&999),
         "probationary entry must evict once age crosses PROB_MAX_AGE_COMMITS",
     );
     assert_eq!(layouts.len(), 20);
+}
+
+#[test]
+fn probationary_age_1_recycles_layout_pool_across_digit_tick() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(12.0, 400.0);
+
+    // Commit 0: shape a 9-char counter label (`"slot-0 #9"`).
+    let first = text.layout_rich("slot-0 #9", &[], style, 1.0, None);
+    let first_ptr = Rc::as_ptr(&first);
+    drop(first);
+    text.end_commit();
+
+    // Commit 1 (`age == 1 <= PROB_MAX_AGE_COMMITS`): still retained; commit 2 (`age == 2`)
+    // evicts the single-hit probationary entry into `LayoutPool` and records its shape ghost.
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 0);
+    text.end_commit();
+    assert_eq!(
+        text.layouts.recycled_count(),
+        1,
+        "PROB_MAX_AGE_COMMITS=1 must recycle single-hit probationary layouts after 1 unused commit",
+    );
+    assert!(text.layouts.ghost_len() >= 1);
+
+    // Commit 3: crossing `#9 -> #10` reuses the exact pooled `Rc<Layout<Ink>>` box and matches a
+    // cold shape bit-for-bit.
+    let second = text.layout_rich("slot-0 #10", &[], style, 1.0, None);
+    assert_eq!(text.layouts.recycled_count(), 0);
+    assert_eq!(Rc::as_ptr(&second), first_ptr);
+    let mut cold = TextSystem::default();
+    let reference = cold.layout_rich("slot-0 #10", &[], style, 1.0, None);
+    assert_eq!(second.width().to_bits(), reference.width().to_bits());
+    assert_eq!(second.height().to_bits(), reference.height().to_bits());
+    drop(second);
 }

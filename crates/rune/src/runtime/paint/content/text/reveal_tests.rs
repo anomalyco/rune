@@ -603,8 +603,15 @@ fn color_glyph_miss_in_settled_paragraph_matches_uncached_while_plain_sibling_hi
         text: "ready X done\nplain settled sibling".to_owned(),
     };
     let (mut cached, mut uncached) = make_pair(init.clone(), init, view, (320.0, 240.0), 2.0);
-    cached.add_font(colr_font.clone());
-    uncached.add_font(colr_font);
+    for rt in [&mut cached, &mut uncached] {
+        rt.text = crate::text::TextSystem::with_config(
+            crate::text::FontConfig::new()
+                .bundled_fonts(true)
+                .with_font(colr_font.clone()),
+        );
+        rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+        rt.commit.dirty = true;
+    }
 
     cached.frame(0.0);
     uncached.frame(0.0);

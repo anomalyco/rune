@@ -115,6 +115,11 @@ impl EagerScrollCullState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn viewports_mut(&mut self) -> &mut [EagerCullViewport] {
+        &mut self.viewports
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set(&mut self, viewports: Vec<EagerCullViewport>) {
         self.viewports = viewports;
     }

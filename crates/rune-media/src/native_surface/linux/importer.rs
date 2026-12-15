@@ -17,7 +17,7 @@ use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use wgpu::hal::api::Vulkan;
+use rune_gpu::hal::api::Vulkan;
 
 /// How many imported buffers an importer keeps per path, and how many of their bytes: a producer
 /// cycles a few buffers per stream.
@@ -31,20 +31,20 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct DirectOpened {
-    texture: wgpu::Texture,
+    texture: rune_gpu::Texture,
     raw_image: ash::vk::Image,
     aspects: BarrierAspects,
 }
 
 struct CopySlot {
-    textures: [wgpu::Texture; 2],
+    textures: [rune_gpu::Texture; 2],
     in_use: Weak<()>,
 }
 
 struct CopyPool {
     surface: usize,
     size: [u32; 2],
-    formats: [wgpu::TextureFormat; 2],
+    formats: [rune_gpu::TextureFormat; 2],
     needs_render_target: bool,
     slots: Vec<CopySlot>,
 }
@@ -52,23 +52,23 @@ struct CopyPool {
 struct PendingCopy {
     surface: usize,
     state: Arc<DmabufState>,
-    textures: [wgpu::Texture; 2],
+    textures: [rune_gpu::Texture; 2],
     lease: Option<Arc<()>>,
 }
 
 pub(crate) struct Importer {
-    reads: ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
-    device: wgpu::Device,
+    reads: ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
+    device: rune_gpu::Device,
     queue_family_index: u32,
     external_queue_family: ExternalQueueFamily,
     has_external_semaphore_fd: bool,
     modifiers: DeviceModifiers,
     direct_opened: DmabufSlotRing<DmabufBuffer, DirectOpened>,
-    opened: VecDeque<(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)>,
+    opened: VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, ash::vk::Image, BarrierAspects)>,
     copies: Vec<CopyPool>,
     post: PostProcess,
-    pending_copy: Option<wgpu::CommandEncoder>,
-    pending_sources: Vec<(wgpu::Texture, ash::vk::Image, BarrierAspects)>,
+    pending_copy: Option<rune_gpu::CommandEncoder>,
+    pending_sources: Vec<(rune_gpu::Texture, ash::vk::Image, BarrierAspects)>,
     pending_batch: Vec<PendingCopy>,
     pending_wait_sems: Vec<ash::vk::Semaphore>,
     raw_images: Vec<(ash::vk::Image, BarrierAspects)>,
@@ -87,8 +87,8 @@ impl Drop for Importer {
 
 impl Importer {
     #[allow(unsafe_code)]
-    pub(super) fn new(device: &wgpu::Device) -> Result<Self, String> {
-        if !device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
+    pub(super) fn new(device: &rune_gpu::Device) -> Result<Self, String> {
+        if !device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
             return Err("this GPU device doesn't import dmabufs".into());
         }
         let (queue_family_index, external_queue_family, has_external_semaphore_fd) = {
@@ -131,7 +131,7 @@ impl Importer {
         self.reads.stop();
     }
 
-    pub(crate) fn flush_batch(&mut self, queue: &wgpu::Queue) {
+    pub(crate) fn flush_batch(&mut self, queue: &rune_gpu::Queue) {
         let wait_sems = std::mem::take(&mut self.pending_wait_sems);
         let Some(encoder) = self.pending_copy.take() else {
             acquire::destroy_semaphores(&self.device, wait_sems);
@@ -182,11 +182,11 @@ impl Importer {
 
     pub(super) fn import(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: usize,
         frame: &Dmabuf,
         batch: bool,
-    ) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
+    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], bool)>, String> {
         if let Some(ds) = crate::lock::lock(&frame.state.direct).as_ref() {
             if ds.device == self.device {
                 return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.is_some())));
@@ -333,7 +333,7 @@ impl Importer {
         surface: usize,
         size: [u32; 2],
         spec: &DmabufFormatSpec,
-    ) -> ([wgpu::Texture; 2], Option<Arc<()>>) {
+    ) -> ([rune_gpu::Texture; 2], Option<Arc<()>>) {
         let formats = spec.copy_formats;
         let needs_render_target = spec.needs_render_target();
         let i = match self.copies.iter().position(|p| p.surface == surface) {
@@ -368,9 +368,9 @@ impl Importer {
             return (textures, Some(lease));
         }
         let extra = if needs_render_target {
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
-            wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::COPY_DST
         };
         let mut d0 = pipeline::descriptor(size[0], size[1], formats[0]);
         d0.usage |= extra;
@@ -378,7 +378,7 @@ impl Importer {
         let textures = if spec.logical_planes == 2 {
             let [cw, ch] = spec.plane_copy_extent(size, 1);
             let mut d1 = pipeline::descriptor(cw, ch, formats[1]);
-            d1.usage |= wgpu::TextureUsages::COPY_DST;
+            d1.usage |= rune_gpu::TextureUsages::COPY_DST;
             [t0, self.device.create_texture(&d1)]
         } else {
             [t0.clone(), t0]
@@ -398,35 +398,35 @@ impl Importer {
         surface: usize,
         buffer: &Arc<DmabufBuffer>,
         plan: ImportPlan,
-    ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+    ) -> Result<([rune_gpu::Texture; 2], Option<Arc<()>>), String> {
         let spec = buffer.spec;
         let (source, raw_image, aspects) = self.copy_source(buffer, plan)?;
         let (targets, lease) = self.acquire_copy(surface, buffer.size, spec);
         let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
             self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dmabuf copy") })
+                .create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("dmabuf copy") })
         });
         let full =
-            wgpu::Extent3d { width: buffer.size[0], height: buffer.size[1], depth_or_array_layers: 1 };
+            rune_gpu::Extent3d { width: buffer.size[0], height: buffer.size[1], depth_or_array_layers: 1 };
         if spec.logical_planes == 2 {
             let [cw, ch] = spec.plane_copy_extent(buffer.size, 1);
-            let chroma = wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 };
+            let chroma = rune_gpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: &source,
                     mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::Plane0,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::Plane0,
                 },
                 targets[0].as_image_copy(),
                 full,
             );
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: &source,
                     mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::Plane1,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::Plane1,
                 },
                 targets[1].as_image_copy(),
                 chroma,
@@ -469,15 +469,15 @@ impl Importer {
     ) -> Result<DirectOpened, String> {
         let [width, height] = buffer.size;
         let desc = pipeline::descriptor(width, height, buffer.spec.hal_format);
-        let hal_desc = wgpu::hal::TextureDescriptor {
+        let hal_desc = rune_gpu::hal::TextureDescriptor {
             label: Some("dmabuf direct sample"),
             size: desc.size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: desc.dimension,
             format: desc.format,
-            usage: wgpu::TextureUses::RESOURCE,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            usage: rune_gpu::TextureUses::RESOURCE,
+            memory_flags: rune_gpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
         // SAFETY: only the raw device is borrowed, for creating and wrapping the external VkImage.
@@ -493,7 +493,7 @@ impl Importer {
         // `plan_import` (`SAMPLED` + `SAMPLED_IMAGE_FILTER_LINEAR` importable), and
         // `prepare_direct_submit` brackets every sampling submission.
         let texture = unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, wgpu::TextureUses::RESOURCE)
+            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, rune_gpu::TextureUses::RESOURCE)
         };
         Ok(DirectOpened { texture, raw_image, aspects })
     }
@@ -503,7 +503,7 @@ impl Importer {
         &mut self,
         buffer: &Arc<DmabufBuffer>,
         plan: ImportPlan,
-    ) -> Result<(wgpu::Texture, ash::vk::Image, BarrierAspects), String> {
+    ) -> Result<(rune_gpu::Texture, ash::vk::Image, BarrierAspects), String> {
         self.opened.retain(|(live, _, _, _)| live.strong_count() > 0);
         if let Some((_, texture, raw_image, aspects)) =
             self.opened.iter().find(|(live, _, _, _)| std::ptr::eq(live.as_ptr(), Arc::as_ptr(buffer)))
@@ -514,16 +514,16 @@ impl Importer {
         let aspects = dmabuf_format::barrier_aspects(spec, plan.binding);
         let [width, height] = buffer.size;
         let mut desc = pipeline::descriptor(width, height, spec.hal_format);
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        let hal_desc = wgpu::hal::TextureDescriptor {
+        desc.usage = rune_gpu::TextureUsages::COPY_SRC;
+        let hal_desc = rune_gpu::hal::TextureDescriptor {
             label: Some("dmabuf"),
             size: desc.size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: desc.dimension,
             format: desc.format,
-            usage: wgpu::TextureUses::COPY_SRC,
-            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            usage: rune_gpu::TextureUses::COPY_SRC,
+            memory_flags: rune_gpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
         // SAFETY: only the raw device is borrowed, for creating and wrapping the external VkImage.
@@ -538,11 +538,11 @@ impl Importer {
         // SAFETY: `raw` was created on `self.device` matching `hal_desc`/`desc`, its required wgpu
         // format features passed `plan_import`, and `flush_batch` acquires it before copy.
         let texture = unsafe {
-            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, wgpu::TextureUses::COPY_SRC)
+            self.device.create_texture_from_hal::<Vulkan>(raw, &desc, rune_gpu::TextureUses::COPY_SRC)
         };
         self.opened.push_back((Arc::downgrade(buffer), texture.clone(), raw_image, aspects));
         let bytes =
-            |opened: &VecDeque<(Weak<DmabufBuffer>, wgpu::Texture, ash::vk::Image, BarrierAspects)>| {
+            |opened: &VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, ash::vk::Image, BarrierAspects)>| {
                 opened.iter().filter_map(|(b, _, _, _)| b.upgrade()).map(|b| b.bytes()).sum::<u64>()
             };
         while self.opened.len() > OPENED

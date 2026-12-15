@@ -653,7 +653,7 @@ fn pill_copy_text_exports_payload_on_keyboard_and_menu_and_round_trips_pill() {
 
 #[test]
 fn on_input_selection_fires_on_keys_clicks_drags_edits_and_a11y_same_frame() {
-    use accesskit::{Action as Ak, ActionData, TextPosition, TextSelection};
+    use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
     use crate::{ScrollSpec, TextStyle};
 
     struct SelState {
@@ -873,7 +873,7 @@ second line");
     let tree = rt.accessibility_tree();
     let (field_a11y_id, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("field")).unwrap();
     let line_id = tree.nodes.iter()
-        .find(|(_, n)| n.role() == accesskit::Role::TextRun && n.value().is_some_and(|v| v.contains("alpha")))
+        .find(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.contains("alpha")))
         .map(|(id, _)| *id)
         .unwrap_or(*field_a11y_id);
     assert!(rt.accessibility_action(

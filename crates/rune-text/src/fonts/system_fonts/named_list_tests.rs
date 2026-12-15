@@ -179,7 +179,7 @@ fn named_list_ui_monospace_shapes_resolves_and_matches_system_mono_extents() {
 fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     const PUA: char = '\u{E123}';
     let mut ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    let inter_id = ts.family_aliases.resolve_id(&mut ts.font_cx.collection, "Inter").expect("Inter id");
+    let inter_id = ts.family_aliases.resolve_id(&ts.fonts, "Inter").expect("Inter id");
     let mono_id = register_test_font(&mut ts, make_test_font("MockSysMono", &[' ', 'a', PUA], false));
     let color_id = register_test_font(&mut ts, make_test_font("MockColorMono", &['\u{1F680}'], true));
     ts.system_mono = Some(vec!["MockSysMono".to_owned(), "MockColorMono".to_owned()]);

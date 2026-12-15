@@ -14,7 +14,7 @@ use super::{Gfx, apply_opacity};
 
 enum TestGpu {
     Real(Gpu),
-    Noop(wgpu::Device, wgpu::Queue),
+    Noop(rune_gpu::Device, rune_gpu::Queue),
 }
 
 impl TestGpu {
@@ -22,23 +22,23 @@ impl TestGpu {
         if let Some(gpu) = Gpu::test_headless() {
             return Some(Self::Real(gpu));
         }
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::NOOP;
+        let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = rune_gpu::Backends::NOOP;
         desc.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = poll_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?.ok()?;
-        let (device, queue) = poll_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))?.ok()?;
+        let instance = rune_gpu::Instance::new(desc);
+        let adapter = poll_ready(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))?.ok()?;
+        let (device, queue) = poll_ready(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))?.ok()?;
         Some(Self::Noop(device, queue))
     }
 
-    fn device(&self) -> &wgpu::Device {
+    fn device(&self) -> &rune_gpu::Device {
         match self {
             Self::Real(gpu) => &gpu.device,
             Self::Noop(device, _) => device,
         }
     }
 
-    fn queue(&self) -> &wgpu::Queue {
+    fn queue(&self) -> &rune_gpu::Queue {
         match self {
             Self::Real(gpu) => &gpu.queue,
             Self::Noop(_, queue) => queue,
@@ -55,7 +55,7 @@ fn poll_ready<F: Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-fn draw_with_device(gfx: &mut Gfx, rt: &mut Runtime<Cursed>, device: &wgpu::Device, queue: &wgpu::Queue, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) {
+fn draw_with_device(gfx: &mut Gfx, rt: &mut Runtime<Cursed>, device: &rune_gpu::Device, queue: &rune_gpu::Queue, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) {
     rt.frame(dt);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut frame = Frame {
@@ -72,7 +72,7 @@ fn draw_with_device(gfx: &mut Gfx, rt: &mut Runtime<Cursed>, device: &wgpu::Devi
     };
     gfx.render(&mut frame);
     ui_ren.submit(queue, encoder);
-    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 }
 
 fn draw_on(gfx: &mut Gfx, rt: &mut Runtime<Cursed>, gpu: &Gpu, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) {
@@ -106,7 +106,7 @@ fn cursed_gfx_rebuilds_resources_and_hdr_format_when_device_key_changes() {
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     {
         let errors = errors.clone();
-        gpu2.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        gpu2.device.on_uncaptured_error(Arc::new(move |e: rune_gpu::Error| {
             errors.lock().unwrap().push(e.to_string());
         }));
     }
