@@ -5,17 +5,18 @@ use super::*;
 
 /// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
 ///
-/// For `1..=7`, `hashbrown` uses at most 8 buckets (`7` usable entries) regardless of entry size
-/// (`size_of::<T>() <= 8` vs `> 8`); for `>= 8`, `buckets = (cap * 8 / 7).next_power_of_two()`
-/// with `7/8` load factor. Gating `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)`
-/// keeps repeated idle trims idempotent with zero reallocations across all entry sizes.
+/// For `1..=14`, `hashbrown` uses up to 16 buckets (`14` usable entries) on 16-byte SIMD groups
+/// (x86_64 SSE2 / aarch64 NEON) for small entries (`size_of::<T>() <= 8`); for `>= 15`,
+/// `buckets = (cap * 8 / 7).next_power_of_two()` with `7/8` load factor. Gating
+/// `m.shrink_to(cap)` on `m.capacity() > hash_usable_cap(cap)` keeps repeated idle trims
+/// idempotent with zero reallocations across all entry sizes and architectures.
 #[inline]
 pub(crate) const fn hash_usable_cap(cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    if cap < 8 {
-        return 7;
+    if cap <= 14 {
+        return 14;
     }
     let Some(scaled) = cap.checked_mul(8) else {
         return usize::MAX;

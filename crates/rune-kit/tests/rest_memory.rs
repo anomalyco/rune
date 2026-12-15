@@ -289,8 +289,8 @@ fn guarded_shrink_to_performs_zero_allocations_on_repeat() {
     let hash_usable_cap = |cap: usize| -> usize {
         if cap == 0 {
             0
-        } else if cap < 8 {
-            7
+        } else if cap <= 14 {
+            14
         } else {
             ((cap * 8 / 7).next_power_of_two() / 8) * 7
         }
