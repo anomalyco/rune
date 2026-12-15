@@ -43,6 +43,9 @@ pub(crate) enum SelectBudget<'a> {
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
     /// [`OverscanFill::Deferred`] until `start == full_start`.
     PinnedFill(&'a HashSet<RowKey>),
+    /// Stationary non-fresh `VirtualFill::Lazy` overscan promotion: keep already-visible rows
+    /// mounted without expanding offscreen guard rows until scrolling starts.
+    LazyStationary(&'a HashSet<RowKey>),
     /// Per-list instant programmatic scroll remount: mount the full target overscan in one pass
     /// when `<= MAX_INSTANT_POSE_ROWS` rows are unmounted, settling immediately when row heights
     /// are exact or entering [`OverscanFill::Verifying`] until layout confirms coverage.
@@ -79,6 +82,13 @@ impl<'a> SelectBudget<'a> {
             if !no_anchor || fill_mode == VirtualFill::Lazy {
                 return Self::UnpinnedFirst(shown);
             }
+        }
+        if fill_mode == VirtualFill::Lazy && !pinned && committing && (spreads || budgets_fresh_retry) {
+            return if deferred_overscan_fill || !lands {
+                Self::Scroll(shown)
+            } else {
+                Self::LazyStationary(shown)
+            };
         }
         if !spreads || (!fresh_window && relayout_resize) {
             Self::None
@@ -159,7 +169,6 @@ impl VirtualList {
     pub(crate) fn fits_instant_pose_overscan(&self, offset: f64, pinned: bool) -> bool {
         self.indexed
             && !pinned
-            && self.fill_mode != VirtualFill::Lazy
             && self.viewport > 0.0
             && !self.keys.is_empty()
             && self.unfilled(offset, false) <= MAX_INSTANT_POSE_ROWS
@@ -291,7 +300,7 @@ impl VirtualList {
                 }
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
-                self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)
+                self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown, false)
             }
             SelectBudget::UnpinnedFirst(shown) if !pinned => {
                 let exact = self.exact_heights_in(full_start, full_end);
@@ -303,8 +312,11 @@ impl VirtualList {
                     verify_pose_fill = !exact;
                     (full_start, full_end)
                 } else {
-                    self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown)
+                    self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown, false)
                 }
+            }
+            SelectBudget::LazyStationary(shown) if !pinned => {
+                self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown, true)
             }
             SelectBudget::PinnedFill(shown) if pinned => {
                 if self.pinned_rows() == 0 && fill_cap >= overscan_vp {
@@ -349,7 +361,7 @@ impl VirtualList {
             let scroll_filling = matches!(budget, SelectBudget::Scroll(_) | SelectBudget::InstantPose(_))
                 && (continuing_fill || scroll_fill);
             let unpinned_first_deferred =
-                matches!(budget, SelectBudget::UnpinnedFirst(_)) && !instant_unpinned_first;
+                matches!(budget, SelectBudget::UnpinnedFirst(_) | SelectBudget::LazyStationary(_)) && !instant_unpinned_first;
             let in_fill = pinned || unpinned_first_deferred || scroll_filling;
             let has_more = start > full_start || end < full_end;
             let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
@@ -375,6 +387,7 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn select_viewport_first(
         &self,
         offset: f64,
@@ -386,6 +399,7 @@ impl VirtualList {
         vp: f64,
         est: f64,
         shown: &HashSet<RowKey>,
+        stationary_lazy: bool,
     ) -> (usize, usize) {
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
@@ -397,7 +411,11 @@ impl VirtualList {
         if any_visible && self.fill_mode != VirtualFill::Lazy {
             (full_start, full_end)
         } else {
-            let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
+            let budget_px = if any_visible && stationary_lazy {
+                0.0
+            } else {
+                vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()))
+            };
             let picked = self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px);
             self.expand_for_undershoot(offset, pinned, pad, gap, vp, est, picked)
         }

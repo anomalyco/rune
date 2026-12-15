@@ -566,6 +566,7 @@ impl TextSystem {
             .saturating_add(self.color_icons.estimated_bytes())
             .saturating_add(self.animated_icons.estimated_bytes())
             .saturating_add(self.dynamic_icons.bytes())
+            .saturating_add(self.apple.heap_bytes())
             .saturating_add(self.private_font_metadata_bytes());
         if self.shared_fonts.is_none() {
             bytes = bytes.saturating_add(fonts::collection_heap_bytes(&self.fonts));

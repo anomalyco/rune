@@ -969,3 +969,40 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     assert!(!atlas.has_slot(&reloadable, 0), "budgeted rest() must evict unshown reloadable slot");
     assert_eq!(reloads.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn rest_with_moves_pinned_quiet_reloads_compacted_gpu_only_without_notifying_live_waker() {
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wake_count);
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let spacer = Pixels::from_rgba(IMAGE_ATLAS_SIZE, 128, filled_rgba(IMAGE_ATLAS_SIZE, 128, [1, 2, 3, 255]));
+    let survivor = Pixels::from_rgba_gpu_only(64, 32, filled_rgba(64, 32, [10, 20, 30, 255]));
+    let _sub = survivor.source.subscribe(&wake);
+    survivor.on_reload(|px| px.set_gpu_only(64, 32, filled_rgba(64, 32, [40, 50, 60, 255])));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let _ = atlas.place(&spacer, [IMAGE_ATLAS_SIZE as f32, 128.0]).unwrap();
+    let p_su = atlas.place(&survivor, [64.0, 32.0]).unwrap();
+    atlas.drain_page_uploads(p_su.page, false, |_, _, _, _, _| {});
+    atlas.end_frame();
+
+    let _ = atlas.place(&survivor, [64.0, 32.0]).unwrap();
+    atlas.end_frame();
+    let wakes_before = wake_count.load(Ordering::SeqCst);
+    let moved = atlas.rest_with_moves_pinned_quiet(|_, _| false);
+    assert!(!moved.is_empty(), "quiet rest must still compact shelf page");
+    assert_eq!(
+        wake_count.load(Ordering::SeqCst),
+        wakes_before,
+        "quiet at-rest compaction must not fire live_wake"
+    );
+    assert!(!survivor.needs_reload(), "synchronous on_reload populated pixels silently");
+
+    // Normal post-rest set_gpu_only resumes notifying live subscribers.
+    survivor.set_gpu_only(64, 32, filled_rgba(64, 32, [70, 80, 90, 255]));
+    assert_eq!(wake_count.load(Ordering::SeqCst), wakes_before + 1);
+}

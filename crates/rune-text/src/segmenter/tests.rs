@@ -213,6 +213,24 @@ fn word_ends_cross_platform_tailoring() {
 }
 
 #[test]
+fn word_ends_public_reexport_matches_module_path() {
+    let text = "can't foo.bar 1.5 1,000.50 a:b";
+    let via_root = crate::word_ends(text);
+    let via_mod = crate::segmenter::word_ends(text);
+    assert_eq!(via_root, via_mod);
+    assert_eq!(
+        slices(text, &via_root),
+        vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "1,000.50", " ", "a", ":", "b"]
+    );
+    assert!(crate::word_ends("").is_empty());
+    assert!(crate::segmenter::word_ends("").is_empty());
+    assert_eq!(
+        slices("hello world", &crate::segmenter::words("hello world")),
+        vec!["hello", " ", "world"]
+    );
+}
+
+#[test]
 fn mixed_script_digits_preserve_wb8_boundaries() {
     let mut calls = 0usize;
     for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b", "1\u{0E31}2"] {

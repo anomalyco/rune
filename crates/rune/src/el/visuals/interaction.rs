@@ -151,17 +151,45 @@ impl El {
         self
     }
 
-    /// Shrink to `scale` about the centre while a press on this element is held, as iOS tiles
-    /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves
-    /// (override the down/up curves with [`Self::press_motion`]).
+    /// Shrink to `scale` about the centre (or [`Self::origin`]) while a press on this element is
+    /// held, as iOS tiles and buttons do (0.96 to 0.97), springing back on release or when the
+    /// pointer leaves (override the down/up curves with [`Self::press_motion`]).
     /// Put it on the element with `on_press`. Layout and hit testing keep the resting size, and
-    /// Reduce Motion turns it off. `1.0` (or anything not positive) removes it.
-    pub fn press_scale(mut self, scale: f32) -> Self {
-        let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() {
+    /// Reduce Motion turns it off. `1.0` (or anything not positive) removes it. For non-uniform
+    /// squash and stretch, see [`Self::press_scale_xy`].
+    pub fn press_scale(self, scale: f32) -> Self {
+        self.press_scale_xy(scale, scale)
+    }
+
+    /// Squash or stretch non-uniformly by `(sx, sy)` about the centre (or [`Self::origin`]) while a
+    /// press on this element is held, springing back to `(1.0, 1.0)` on release or when the pointer
+    /// leaves (override the down/up curves with [`Self::press_motion`]).
+    ///
+    /// Uniform factors (`sx == sy`) stay on the zero-layer crisp scale path used by
+    /// [`Self::press_scale`]; non-uniform factors (`sx != sy`) compose as a 2D affine subtree
+    /// transform about [`Self::origin`]. Put it on the element with `on_press`. Layout and hit
+    /// testing keep the resting bounds, and Reduce Motion turns it off. `(1.0, 1.0)` (or anything
+    /// not finite or not positive) removes it.
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// let button = el().size(120.0, 40.0).press_scale_xy(1.06, 0.94);
+    /// # drop(button);
+    /// ```
+    pub fn press_scale_xy(mut self, sx: f32, sy: f32) -> Self {
+        let s = if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && (sx != 1.0 || sy != 1.0) {
+            [sx, sy]
+        } else {
+            [1.0, 1.0]
+        };
+        if s != [1.0, 1.0] {
             rune_render::layers::register_layer_effects();
+            if s[0] != s[1] {
+                rune_render::effect_warm::register_effect_warm();
+            }
         }
-        if s.is_some() || !self.handlers.is_empty() {
+        if s != [1.0, 1.0] || !self.handlers.is_empty() {
             self.handlers.press_scale = s;
         }
         self

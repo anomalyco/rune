@@ -677,11 +677,7 @@ impl Measurement<'_> {
                 });
                 v.after_f64 += tail_extent;
                 v.after = v.after_f64 as f32;
-                (v.layout_origin, v.tail_omitted) = if v.should_rebase() {
-                    (v.before_f64, v.after_f64)
-                } else {
-                    (0.0, 0.0)
-                };
+                (v.layout_origin, v.tail_omitted) = v.rebase_omissions();
                 if self.committing {
                     v.set_overscan_fill(crate::el::virtual_list::OverscanFill::Deferred {
                         pinned: false,

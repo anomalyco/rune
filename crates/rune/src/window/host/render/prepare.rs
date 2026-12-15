@@ -73,6 +73,30 @@ pub(in crate::window::host) fn prepare_window_render(
             encoded_present_frame_id,
             pose_only: true,
             ui_prepared: false,
+            unchanged_present_blit: false,
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::can_prepare_unchanged_present_blit(
+        host.app.as_ref(), !host.after_presented.is_empty(), l, gpu, renderer, &drawable.texture, corners, has_alpha, looped, target_format, size,
+    ) {
+        l.damage.synthetic_present = true;
+        profile.mark_uploaded();
+        let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
+        return RenderPrep::Ready(PreparedWindowFrame {
+            frame: drawable,
+            view,
+            encoder,
+            target_format,
+            size,
+            part: Some(damage::RectList::single([0, 0, 1, 1])),
+            whole_why: None,
+            present_rect: None,
+            capture: None,
+            encoded_present_frame_id,
+            pose_only: false,
+            ui_prepared: false,
+            unchanged_present_blit: true,
         });
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
@@ -435,6 +459,7 @@ pub(in crate::window::host) fn prepare_window_render(
         encoded_present_frame_id,
         pose_only: false,
         ui_prepared,
+        unchanged_present_blit: false,
     })
 }
 
