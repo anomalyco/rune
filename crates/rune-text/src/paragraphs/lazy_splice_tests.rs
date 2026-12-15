@@ -8,6 +8,10 @@ fn local_text_system() -> TextSystem {
     TextSystem::new_local(&[INTER, INTER_SEMI, PLEX], ("Inter", "IBM Plex Mono"))
 }
 
+fn expect_pl(tl: TextLayout, label: &str) -> Rc<ParagraphLayout> {
+    match tl { TextLayout::Paragraphs(pl) => pl, _ => panic!("{label}: expected ParagraphLayout") }
+}
+
 fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> TextInput<'a> {
     TextInput {
         by_paragraph: true,
@@ -439,16 +443,7 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     let mut ts = local_text_system();
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-    let TextLayout::Paragraphs(pl0) = ts.layout_text_owned(
-        &editor_input(&doc0, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "pl0");
     assert!(pl0.waiting(), "400-line doc must start waiting");
 
     // Apply a reported 1-byte insert on visible line 2 AND an unreported 1-byte same-length flip
@@ -477,35 +472,12 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     // Uncertified `EditHint` carrying `fx_hash_bytes(doc1)` (no `certify_edit_hint_shape`!)
     // must be rejected before committing stale waiting runs, producing a layout bit-exact to cold.
     let _h1 = note_splice_edit(&doc1, model, 1, h0, edit_at, 0, 1);
-    let TextLayout::Paragraphs(pl1) = ts.layout_text_owned(
-        &editor_input(&doc1, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl0)),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "pl1");
     if let Some(lz) = pl1.lazy.as_deref() {
         assert!(lz.content.eq_str(&doc1), "resulting LazyContent must match doc1 byte-for-byte");
     }
 
-    let mut verify_inc_ts = local_text_system();
-    let filled_inc = finish_fill(&mut verify_inc_ts, pl1);
-    let mut cold_ts = local_text_system();
-    let TextLayout::Paragraphs(cold_raw) = cold_ts.layout_text(
-        &editor_input(&doc1, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected cold ParagraphLayout");
-    };
-    let filled_cold = finish_fill(&mut cold_ts, cold_raw);
-    assert_layouts_bit_exact(&filled_inc, &filled_cold, "uncertified-deep-suffix-rejection");
+    assert_pending_parity(&pl1, &doc1, style, scale, max_w, "uncertified-deep-suffix-rejection");
 
     // 2. Uncertified hint with an unreported 1-byte same-length mutation inside an ALREADY-SHAPED
     //    retained paragraph (trailing eager line 398) AND a certified hint with a corrupted
@@ -514,16 +486,7 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     let mut ts2 = local_text_system();
     let h0_b = keying::fx_hash_bytes(doc0.as_bytes());
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model + 1, 1, h0_b, None);
-    let TextLayout::Paragraphs(pl_base) = ts2.layout_text_owned(
-        &editor_input(&doc0, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let pl_base = expect_pl(ts2.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "pl_base");
     let tail_shaped = pl_base.paragraphs.iter().rev().nth(1).expect("trailing eager line 398");
     assert!(tail_shaped.is_shaped(), "line 398 must be eagerly shaped");
     let old_line398_key = tail_shaped.key;
@@ -535,31 +498,11 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     let b398 = doc_shaped_tamper.as_bytes()[line398_idx];
     doc_shaped_tamper.replace_range(line398_idx..line398_idx + 1, if b398 == b'Z' { "M" } else { "Z" });
     let _ = note_splice_edit(&doc_shaped_tamper, model + 1, 1, h0_b, edit_at, 0, 1);
-    let TextLayout::Paragraphs(pl_shaped_fixed) = ts2.layout_text_owned(
-        &editor_input(&doc_shaped_tamper, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_base.clone())),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
-    let mut v_inc = local_text_system();
-    let filled_shaped_inc = finish_fill(&mut v_inc, pl_shaped_fixed);
+    let pl_shaped_fixed = expect_pl(ts2.layout_text_owned(&editor_input(&doc_shaped_tamper, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_base.clone()))), "pl_shaped_fixed");
+    let filled_shaped_inc = finish_fill(&mut local_text_system(), pl_shaped_fixed);
     let mut v_cold = local_text_system();
-    let TextLayout::Paragraphs(cold_shaped_raw) = v_cold.layout_text(
-        &editor_input(&doc_shaped_tamper, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected cold ParagraphLayout");
-    };
-    let filled_shaped_cold = finish_fill(&mut v_cold, cold_shaped_raw);
-    assert_layouts_bit_exact(&filled_shaped_inc, &filled_shaped_cold, "uncertified-shaped-retained-rejection");
+    let cold_shaped_raw = expect_pl(v_cold.layout_text(&editor_input(&doc_shaped_tamper, &[], style), true, scale, max_w, Alignment::Start, None), "cold_shaped");
+    assert_layouts_bit_exact(&filled_shaped_inc, &finish_fill(&mut v_cold, cold_shaped_raw), "uncertified-shaped-retained-rejection");
     assert_ne!(
         filled_shaped_inc.paragraphs[398].key, old_line398_key,
         "stale shaped retained paragraph must not be reused"
@@ -575,31 +518,11 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     ParagraphLayout::certify_edit_hint_shape(doc_cert_tamper.as_ptr().addr(), doc_cert_tamper.len(), cert_hash, forged_sk);
     let mut cert_input = editor_input(&doc_cert_tamper, &[], style);
     cert_input.shape_key = Some(forged_sk);
-    let TextLayout::Paragraphs(pl_cert_fixed) = ts2.layout_text_owned(
-        &cert_input,
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_base.clone())),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
-    let mut v_cert_inc = local_text_system();
-    let filled_cert_inc = finish_fill(&mut v_cert_inc, pl_cert_fixed);
+    let pl_cert_fixed = expect_pl(ts2.layout_text_owned(&cert_input, true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_base.clone()))), "pl_cert_fixed");
+    let filled_cert_inc = finish_fill(&mut local_text_system(), pl_cert_fixed);
     let mut v_cert_cold = local_text_system();
-    let TextLayout::Paragraphs(cold_cert_raw) = v_cert_cold.layout_text(
-        &editor_input(&doc_cert_tamper, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected cold ParagraphLayout");
-    };
-    let filled_cert_cold = finish_fill(&mut v_cert_cold, cold_cert_raw);
-    assert_layouts_bit_exact(&filled_cert_inc, &filled_cert_cold, "certified-reject-bounds");
+    let cold_cert_raw = expect_pl(v_cert_cold.layout_text(&editor_input(&doc_cert_tamper, &[], style), true, scale, max_w, Alignment::Start, None), "cold_cert");
+    assert_layouts_bit_exact(&filled_cert_inc, &finish_fill(&mut v_cert_cold, cold_cert_raw), "certified-reject-bounds");
     assert_ne!(
         filled_cert_inc.paragraphs[0].key, old_line0_key,
         "RejectBounds must invalidate ReuseBounds so line 0 is rebuilt fresh"
@@ -608,34 +531,14 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     // 4. Changed-width (`rebreak == true`) certified stale-hint mismatch bypasses `try_splice_paragraphs`;
     //    `reuse_bounds` itself must reject via O(1) `boundary_windows_match` so line 0 rebuilds fresh.
     let rebreak_w = Some(300.0);
-    let TextLayout::Paragraphs(pl_cert_rebreak) = ts2.layout_text_owned(
-        &cert_input,
-        true,
-        scale,
-        rebreak_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_base)),
-    ) else {
-        panic!("expected rebroken ParagraphLayout");
-    };
+    let pl_cert_rebreak = expect_pl(ts2.layout_text_owned(&cert_input, true, scale, rebreak_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_base))), "pl_cert_rebreak");
     if let Some(lz) = pl_cert_rebreak.lazy.as_deref() {
         assert!(lz.content.eq_str(&doc_cert_tamper), "rebreak LazyContent must match doc_cert_tamper");
     }
-    let mut v_reb_inc = local_text_system();
-    let filled_reb_inc = finish_fill(&mut v_reb_inc, pl_cert_rebreak);
+    let filled_reb_inc = finish_fill(&mut local_text_system(), pl_cert_rebreak);
     let mut v_reb_cold = local_text_system();
-    let TextLayout::Paragraphs(cold_reb_raw) = v_reb_cold.layout_text(
-        &editor_input(&doc_cert_tamper, &[], style),
-        true,
-        scale,
-        rebreak_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected cold rebroken ParagraphLayout");
-    };
-    let filled_reb_cold = finish_fill(&mut v_reb_cold, cold_reb_raw);
-    assert_layouts_bit_exact(&filled_reb_inc, &filled_reb_cold, "certified-rebreak-boundary-rejection");
+    let cold_reb_raw = expect_pl(v_reb_cold.layout_text(&editor_input(&doc_cert_tamper, &[], style), true, scale, rebreak_w, Alignment::Start, None), "cold_reb");
+    assert_layouts_bit_exact(&filled_reb_inc, &finish_fill(&mut v_reb_cold, cold_reb_raw), "certified-rebreak-boundary-rejection");
     assert_ne!(
         filled_reb_inc.paragraphs[0].key, old_line0_key,
         "changed-width certified boundary mismatch must invalidate reuse_bounds and rebuild line 0"
@@ -660,16 +563,7 @@ fn single_owner_inplace_reuse_snapshot_immutability_competing_widths_epoch_and_t
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
     ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
 
-    let TextLayout::Paragraphs(mut pl) = ts.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let mut pl = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "pl");
     assert!(pl.waiting());
 
     // 1. Single-owner `fill_paragraphs_in_place` mutates the same `Rc<ParagraphLayout>` allocation
@@ -714,16 +608,7 @@ fn single_owner_inplace_reuse_snapshot_immutability_competing_widths_epoch_and_t
     doc.replace_range(edit_at..edit_at + 1, "Z");
     hash = note_splice_edit(&doc, model, rev, hash, edit_at, 1, 1);
     rev += 1;
-    let TextLayout::Paragraphs(pl_edited) = ts.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl)),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let pl_edited = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl))), "pl_edited");
     assert_eq!(
         pl_edited.paragraphs.as_ptr(),
         vec_ptr_before,
@@ -734,29 +619,11 @@ fn single_owner_inplace_reuse_snapshot_immutability_competing_widths_epoch_and_t
     // 4. Held `Rc` snapshot stays immutable during `layout_text_owned` AND competing widths coexist cleanly.
     let snap2 = pl_edited.clone();
     let snap2_para1_key = snap2.paragraphs[1].key;
-    let TextLayout::Paragraphs(narrow_pl) = ts.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        Some(180.0),
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_edited.clone())),
-    ) else {
-        panic!("expected narrow ParagraphLayout");
-    };
+    let narrow_pl = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, Some(180.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_edited.clone()))), "narrow_pl");
     assert_ne!(Rc::as_ptr(&narrow_pl), Rc::as_ptr(&snap2));
     doc.replace_range(edit_at..edit_at + 1, "Q");
     let _hash2 = note_splice_edit(&doc, model, rev, hash, edit_at, 1, 1);
-    let TextLayout::Paragraphs(mut pl_after_snap) = ts.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_edited)),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let mut pl_after_snap = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_edited))), "pl_after_snap");
     assert_eq!(snap2.paragraphs[1].key, snap2_para1_key, "held snapshot must stay immutable across layout_text_owned");
     drop(snap2);
     drop(narrow_pl);
@@ -779,31 +646,13 @@ fn single_owner_inplace_reuse_snapshot_immutability_competing_widths_epoch_and_t
     let (mut doc_c, ranges_c) = build_doc_with_sep(220, "\n", |i| format!("tracker line {i:03} ok"));
     let h_c0 = keying::fx_hash_bytes(doc_c.as_bytes());
     ParagraphLayout::note_edit_hint(doc_c.as_ptr().addr(), doc_c.len(), 9901, 1, h_c0, None);
-    let TextLayout::Paragraphs(mut pl_c) = ts_clean.layout_text_owned(
-        &editor_input(&doc_c, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let mut pl_c = expect_pl(ts_clean.layout_text_owned(&editor_input(&doc_c, &[], style), true, scale, max_w, Alignment::Start, None), "pl_c");
     let lh_c = pl_c.waiting_ascii().expect("ascii").height;
     let _ = ts_clean.fill_paragraphs_in_place(&mut pl_c, std::time::Duration::MAX, (60.0 * lh_c, 80.0 * lh_c), 0.0);
     let at_c = ranges_c[0].0 + 4;
     doc_c.replace_range(at_c..at_c + 1, "X");
     let _ = note_splice_edit(&doc_c, 9901, 1, h_c0, at_c, 1, 1);
-    let TextLayout::Paragraphs(pl_c2) = ts_clean.layout_text_owned(
-        &editor_input(&doc_c, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        Some(TextLayout::Paragraphs(pl_c)),
-    ) else {
-        panic!("expected ParagraphLayout");
-    };
+    let pl_c2 = expect_pl(ts_clean.layout_text_owned(&editor_input(&doc_c, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_c))), "pl_c2");
     drop(pl_c2);
     ts_clean.last_paragraphs = None;
     ts_clean.paragraphs.clear();
@@ -986,4 +835,155 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
         if expect_inplace { assert_eq!(pl_last1.paragraphs.as_ptr(), ptr_last, "<=512 last waiting must splice in place"); }
         assert_pending_parity(&pl_last1, &last_doc, style, scale, max_w, &format!("last-waiting-{count}"));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Group 6: Eager edit newline cap (8..=27 newlines splice, >=28 defer, exclusions, BiDi fallback)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn eager_edit_newline_cap_unit_and_exclusions() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mono_style = TextStyle::new(14.0, 400.0).mono();
+    let mut ts = local_text_system();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("ascii");
+    let plain = editor_input("hello", &[], style);
+    let wrap_any = TextInput { wrap_anywhere: true, ..plain };
+    let by_line = TextInput { by_line: true, ..editor_input("hello", &[], mono_style) };
+
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(320.0), Some(ascii.as_ref())), EAGER_START + EAGER_END);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(320.0), None), EAGER_START + EAGER_END);
+    assert_eq!(splice::eager_edit_newline_cap(&wrap_any, true, Some(320.0), Some(ascii.as_ref())), EAGER_START + EAGER_END);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, false, Some(320.0), Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&by_line, true, Some(320.0), Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, None, Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(0.0), Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&wrap_any, true, Some(0.0), Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(-1.0), Some(ascii.as_ref())), LAZY_MIN);
+    assert_eq!(splice::eager_edit_newline_cap(&plain, true, Some(f32::NAN), Some(ascii.as_ref())), LAZY_MIN);
+
+    let paste8: String = (0..8).map(|i| format!("paste {i:02} ascii\n")).collect();
+    // 1. `by_line`, 2. indefinite width (`None`), 3. narrow min-content (`Some(0.0)`) keep `LAZY_MIN` (8).
+    for (label, is_by_line, st, max_w, edit_line) in [
+        ("by-line", true, mono_style, Some(460.0), 1usize),
+        ("indefinite", false, style, None, 1usize),
+        ("narrow-0.0", false, style, Some(0.0), 0usize),
+    ] {
+        let (mut doc, ranges) = build_doc_with_sep(60, "\n", |i| {
+            if i == 0 && max_w == Some(0.0) { "café head line 00".into() } else { format!("line {i:03} payload") }
+        });
+        let mut ts_c = local_text_system();
+        let (model, h0) = (73220 + edit_line as u64 + u64::from(is_by_line) * 10, keying::fx_hash_bytes(doc.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);
+        let mk = |d: &str| TextInput { by_line: is_by_line, ..editor_input(d, &[], st) };
+        let pl0 = expect_pl(ts_c.layout_text_owned(&mk(&doc), true, 1.0, max_w, Alignment::Start, None), label);
+        assert!(pl0.waiting() && pl0.paragraphs[edit_line].is_shaped(), "{label}: target line must be shaped");
+        let at = ranges[edit_line].0 + 5;
+        doc.insert_str(at, &paste8);
+        let _ = note_splice_edit(&doc, model, 1, h0, at, 0, paste8.len());
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts_c.layout_text_owned(&mk(&doc), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
+        assert!(layout::take_staged_found_stats().0 > 0, "{label}: 8-newline paste must fall back at LAZY_MIN");
+        let filled_inc = finish_fill(&mut local_text_system(), pl1);
+        let mut cold_ts = local_text_system();
+        let cold_raw = expect_pl(cold_ts.layout_text(&mk(&doc), true, 1.0, max_w, Alignment::Start, None), label);
+        assert_layouts_bit_exact(&filled_inc, &finish_fill(&mut cold_ts, cold_raw), label);
+    }
+}
+
+#[test]
+fn eager_paste_8_to_27_newlines_splices_and_28_newlines_defers() {
+    let style = TextStyle::new(14.0, 400.0);
+    let (scale, max_w) = (1.0f32, Some(460.0));
+
+    // 1. Waiting 300-line doc: 8-, 20- (~2 KiB), and 27-newline pastes stay on O(dirty) splice.
+    for newlines in [8usize, 20, 27] {
+        let (mut doc, ranges) = build_doc_with_sep(300, "\n", |i| format!("line {i:04} base payload"));
+        let mut ts = local_text_system();
+        let (model, h0) = (73221 + newlines as u64, keying::fx_hash_bytes(doc.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);
+        let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "waiting-base");
+        assert!(pl0.waiting());
+        let (head_rc, tail_rc) = (pl0.paragraphs[0].layout.clone(), pl0.paragraphs.last().unwrap().layout.clone());
+        let pad = "abcd ".repeat(16);
+        let paste: String = (0..newlines).map(|i| format!("pasted {i:02} {pad}\n")).collect();
+        if newlines == 20 { assert!(paste.len() >= 1800, "20-newline paste should be ~2 KiB"); }
+        let at = ranges[2].0 + 5;
+        doc.insert_str(at, &paste);
+        let _ = note_splice_edit(&doc, model, 1, h0, at, 0, paste.len());
+        let shaped_before = ts.shaped;
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "waiting-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "waiting {newlines}-newline paste must stay on O(dirty) splice");
+        assert!(ts.shaped - shaped_before <= newlines as u32 + 1, "must shape only dirty lines");
+        assert!(pl1.waiting() && Rc::ptr_eq(&pl1.paragraphs[0].layout, &head_rc) && Rc::ptr_eq(&pl1.paragraphs.last().unwrap().layout, &tail_rc));
+        assert_pending_parity(&pl1, &doc, style, scale, max_w, &format!("waiting-paste-{newlines}"));
+    }
+
+    // 2. Settled doc boundary: 27 newlines splices eagerly; 28 newlines falls back & defers line j=4.
+    for (newlines, expect_fallback) in [(27usize, false), (28usize, true)] {
+        let (mut doc, ranges) = build_doc_with_sep(40, "\n", |i| format!("café settled line {i:02}"));
+        let mut ts = local_text_system();
+        let (model, h0) = (732250 + newlines as u64, keying::fx_hash_bytes(doc.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);
+        let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "settled-base");
+        assert!(!pl0.waiting() && pl0.lazy.is_none());
+        let (head_rc, tail_rc) = (pl0.paragraphs[0].layout.clone(), pl0.paragraphs.last().unwrap().layout.clone());
+        let paste: String = (0..newlines).map(|i| format!("pasted line {i:02} ascii payload\n")).collect();
+        let at = ranges[10].0 + "café settled ".len();
+        doc.insert_str(at, &paste);
+        let _ = note_splice_edit(&doc, model, 1, h0, at, 0, paste.len());
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "settled-paste");
+        let staged = layout::take_staged_found_stats().0;
+        assert_eq!(staged > 0, expect_fallback, "settled {newlines}-newline fallback mismatch (staged={staged})");
+        assert_eq!(pl1.waiting(), expect_fallback, "settled {newlines}-newline deferral mismatch");
+        assert!(Rc::ptr_eq(&pl1.paragraphs[0].layout, &head_rc) && Rc::ptr_eq(&pl1.paragraphs.last().unwrap().layout, &tail_rc));
+        assert_pending_parity(&pl1, &doc, style, scale, max_w, &format!("settled-paste-{newlines}"));
+    }
+}
+
+#[test]
+fn eager_paste_8_to_27_newlines_bidi_flip_into_waiting_tail_falls_back() {
+    let style = TextStyle::new(14.0, 400.0);
+    let (scale, max_w) = (1.0f32, Some(460.0));
+
+    // 1. 12-newline paste ending with strong RTL into a neutral waiting tail immediately falls back
+    //    so `lay_out_paragraphs` defers the neutral tail runs in `Flow::Rtl`.
+    let (mut doc, _) = build_doc_with_sep(160, "\n", |i| if i == 0 { "hello head".into() } else { format!("12345 {i:04} 67890") });
+    let mut ts = local_text_system();
+    let h0 = keying::fx_hash_bytes(doc.as_bytes());
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 732290, 1, h0, None);
+    let pl0 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, None), "bidi-base");
+    assert!(pl0.waiting() && pl0.paragraphs.iter().all(|p| p.flow() == Flow::Ltr));
+
+    let mut paste: String = (0..12).map(|i| format!("paste ltr line {i:02}\n")).collect();
+    paste.push_str("مرحبا بالعالم ");
+    doc.replace_range(0.."hello".len(), &paste);
+    let _ = note_splice_edit(&doc, 732290, 1, h0, 0, "hello".len(), paste.len());
+    let shaped_before = ts.shaped;
+    let _ = layout::take_staged_found_stats();
+    let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "bidi-flip");
+    assert!(layout::take_staged_found_stats().0 > 0, "BiDi flip on 12-newline paste into waiting tail must fall back");
+    assert!(pl1.waiting(), "neutral tail after BiDi flip must keep waiting runs");
+    assert!(ts.shaped - shaped_before < 50, "neutral tail must defer instead of shaping all 160 lines");
+    assert!(pl1.paragraphs[12..].iter().all(|p| p.flow() == Flow::Rtl), "RTL paste + neutral tail must inherit Flow::Rtl");
+    assert_pending_parity(&pl1, &doc, style, scale, max_w, "bidi-flip-12-newline-paste");
+
+    // 2. Same 12-newline RTL paste at EOF (`tail_start == ps.len()`) has no tail and stays on splice.
+    let (mut eof_doc, _) = build_doc_with_sep(160, "\n", |i| format!("line {i:04} ltr tail"));
+    let mut ts_eof = local_text_system();
+    let h_eof = keying::fx_hash_bytes(eof_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(eof_doc.as_ptr().addr(), eof_doc.len(), 732291, 1, h_eof, None);
+    let pl_eof0 = expect_pl(ts_eof.layout_text_owned(&editor_input(&eof_doc, &[], style), true, scale, max_w, Alignment::Start, None), "eof-base");
+    assert!(pl_eof0.waiting());
+    let at_eof = eof_doc.len();
+    let eof_paste = format!("\n{}مرحبا", (0..11).map(|i| format!("eof ltr line {i:02}\n")).collect::<String>());
+    eof_doc.push_str(&eof_paste);
+    let _ = note_splice_edit(&eof_doc, 732291, 1, h_eof, at_eof, 0, eof_paste.len());
+    let _ = layout::take_staged_found_stats();
+    let pl_eof1 = expect_pl(ts_eof.layout_text_owned(&editor_input(&eof_doc, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl_eof0))), "eof-rtl");
+    assert_eq!(layout::take_staged_found_stats().0, 0, "EOF 12-newline RTL paste has no tail and must stay on splice");
+    assert!(pl_eof1.waiting() && pl_eof1.paragraphs.last().unwrap().flow() == Flow::Rtl);
+    assert_pending_parity(&pl_eof1, &eof_doc, style, scale, max_w, "eof-rtl-12-newline-paste");
 }
