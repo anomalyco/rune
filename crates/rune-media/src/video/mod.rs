@@ -5,7 +5,7 @@
 //!
 //! Video: each frame that draws the element reconciles that intent with the platform player on
 //! the UI thread and pulls the frame for the frame's presentation time, so a paused or hidden
-//! video costs nothing per frame. On macOS, AVPlayer + AVPlayerItemVideoOutput pull
+//! video costs nothing per frame. On macOS and iOS, AVPlayer + AVPlayerItemVideoOutput pull
 //! IOSurface-backed `CVPixelBuffer`s for the display link's target time, zero-copy. Until a
 //! video first plays, and after its player is parked, it shows a poster frame decoded on a
 //! worker thread, with no player or decoder session held.
@@ -48,16 +48,16 @@ mod android;
 #[cfg(target_os = "android")]
 use self::android as backend;
 mod control;
-#[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
+#[cfg(all(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")), feature = "ogg-audio"))]
 mod foreign;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
 #[cfg(target_os = "linux")]
 use self::linux as backend;
-#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 mod macos;
-#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 use macos as backend;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 pub(crate) mod nv12;
@@ -66,19 +66,20 @@ mod pcm;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 #[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
 mod playout;
-#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 mod phases;
 mod player;
 mod probe;
 mod source;
 mod thumbnails;
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
-#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), test))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 mod turn;
-#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 mod virtual_plan;
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
     target_os = "android",
@@ -87,6 +88,7 @@ mod virtual_plan;
 mod unsupported;
 #[cfg(not(any(
     all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
     target_os = "android",
@@ -175,7 +177,7 @@ pub use self::android::bridge as android_bridge;
 pub use self::windows::{LayerStatus, LayerSurface};
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::release_removed_device;
-#[cfg(all(test, target_os = "macos", feature = "macos-media"))]
+#[cfg(all(test, any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
 pub(crate) use macos::test_frames;
 
 use crate::native_surface::{ByteFrame, NativeSurface};
@@ -193,7 +195,7 @@ pub const WAKE_MIN: f64 = 0.002;
 
 /// Parameters for one virtual-clock video frame decode.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 pub(crate) struct VirtualFrameRequest {
     /// Target presentation timestamp in seconds (the middle of the requested frame).
     pub at: f64,
@@ -207,6 +209,7 @@ pub(crate) struct VirtualFrameRequest {
 #[cfg_attr(
     not(any(
         all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
         all(target_os = "windows", feature = "windows-media"),
         target_os = "linux",
         target_os = "android"
@@ -218,7 +221,7 @@ pub(crate) enum VirtualPicture {
         frame: ByteFrame,
         orient: crate::native_surface::Orient,
     },
-    #[cfg(all(target_os = "macos", feature = "macos-media"))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
     PixelBuffer {
         buffer: crate::native_surface::macos::PixelBuffer,
         orient: crate::native_surface::Orient,
@@ -229,7 +232,7 @@ impl VirtualPicture {
     pub(crate) fn max_side(&self) -> u32 {
         match self {
             Self::Bytes { frame, .. } => frame.width.max(frame.height),
-            #[cfg(all(target_os = "macos", feature = "macos-media"))]
+            #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
             Self::PixelBuffer { buffer, .. } => buffer.size().map_or(0, |[w, h]| w.max(h)),
         }
     }
@@ -237,7 +240,7 @@ impl VirtualPicture {
     pub(crate) fn push_to(self, surface: &NativeSurface, id: u64) -> Result<(), String> {
         match self {
             Self::Bytes { frame, orient } => surface.push_bytes_oriented(frame, id, orient),
-            #[cfg(all(target_os = "macos", feature = "macos-media"))]
+            #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
             Self::PixelBuffer { buffer, orient } => surface.push_oriented(buffer, id, orient),
         }
     }
@@ -432,12 +435,12 @@ mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
 #[cfg(test)]
-#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
 #[path = "macos/pip_state.rs"]
 #[allow(dead_code)]
 mod mac_pip_state;
 #[cfg(test)]
-#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
 #[path = "macos/playback.rs"]
 #[allow(dead_code)]
 mod mac_playback;

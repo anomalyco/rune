@@ -15,6 +15,21 @@ const LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios.meta
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 const LIBRARY: &[u8] = include_bytes!("../../shaders/metal/video_native_ios_sim.metallib");
 
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+pub(super) const fn active_library() -> &'static [u8] {
+    LIBRARY
+}
+
+#[cfg(test)]
+pub(super) fn library_for_target(target_os: &str, target_abi: &str) -> Option<&'static str> {
+    match (target_os, target_abi) {
+        ("macos", _) => Some("video_native.metallib"),
+        ("ios", "sim") => Some("video_native_ios_sim.metallib"),
+        ("ios", _) => Some("video_native_ios.metallib"),
+        _ => None,
+    }
+}
+
 /// Registers `rune-media`'s precompiled native Metal shader library (`video.wgsl`) with
 /// `rune-gpu`.
 ///
