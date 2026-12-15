@@ -28,7 +28,42 @@ pub(crate) use rune_transfer::clipboard::Notify;
 #[cfg(target_os = "windows")]
 pub(crate) use rune_transfer::clipboard::decode_utf16_nul;
 #[cfg(target_os = "macos")]
-pub(crate) use rune_transfer::clipboard::tiff_to_png;
+static TIFF_TO_PNG_HOOK: crate::runtime::hooks::HookSlot<fn(&[u8]) -> Option<ClipboardImage>> =
+    crate::runtime::hooks::HookSlot::new();
+
+/// Registers the macOS TIFF-to-PNG transcoder hook on first file-drop target or clipboard use so
+/// plain apps without drop targets or clipboard usage dead-strip ImageIO TIFF transcoding.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn register_tiff_to_png() {
+    if TIFF_TO_PNG_HOOK.get().is_some() {
+        return;
+    }
+    register_tiff_to_png_cold();
+}
+
+#[cfg(target_os = "macos")]
+#[cold]
+#[inline(never)]
+fn register_tiff_to_png_cold() {
+    TIFF_TO_PNG_HOOK.register(rune_transfer::clipboard::tiff_to_png);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tiff_to_png_via_hook(tiff: &[u8]) -> Option<ClipboardImage> {
+    if let Some(&convert) = TIFF_TO_PNG_HOOK.get() {
+        convert(tiff)
+    } else {
+        #[cfg(test)]
+        {
+            rune_transfer::clipboard::tiff_to_png(tiff)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+}
 pub use rune_transfer::clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
@@ -145,6 +180,8 @@ pub(crate) fn register_clipboard() {
 #[cold]
 #[inline(never)]
 fn register_clipboard_cold() {
+    #[cfg(target_os = "macos")]
+    register_tiff_to_png();
     CLIPBOARD_HOOK.register(ClipboardHooks {
         flush_memory: flush_memory_impl,
         #[cfg(not(target_arch = "wasm32"))]

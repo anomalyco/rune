@@ -40,28 +40,6 @@ fn rejected(args: fmt::Arguments<'_>) -> String {
     fmt::format(args)
 }
 
-/// Builds a macOS `codesign --verify -R` designated requirement matching `bundle_id`, Developer ID
-/// anchor, one or more allowed Team IDs, and optional Apple notarization.
-fn update_requirement(bundle_id: &str, teams: &[&str], notarized: bool) -> String {
-    let team_clause = if teams.len() == 1 {
-        format!("certificate leaf[subject.OU] = \"{}\"", teams[0])
-    } else {
-        let parts: Vec<String> = teams
-            .iter()
-            .map(|t| format!("certificate leaf[subject.OU] = \"{t}\""))
-            .collect();
-        format!("({})", parts.join(" or "))
-    };
-    let base = format!(
-        "anchor apple generic and identifier \"{bundle_id}\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and {team_clause}"
-    );
-    if notarized {
-        format!("{base} and notarized")
-    } else {
-        base
-    }
-}
-
 /// Resolves `<bundle>.app` from an executable path `<bundle>.app/Contents/MacOS/<exe>`.
 pub fn bundle_root_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
@@ -309,6 +287,8 @@ pub fn verify_bundle(
     team_policy: &MacTeamPolicy,
     check_gatekeeper: bool,
 ) -> Result<(), String> {
+    let plan = team_policy.codesign_plan(expected_id, check_gatekeeper)?;
+
     let plist = app.join("Contents/Info.plist");
     let id = plist_field(&plist, "CFBundleIdentifier")?;
     if id != expected_id {
@@ -317,20 +297,8 @@ pub fn verify_bundle(
         )));
     }
 
-    let allowed_teams: Vec<&str> = match team_policy {
-        MacTeamPolicy::Disabled => Vec::new(),
-        MacTeamPolicy::TeamId(t) => vec![t.as_str()],
-        MacTeamPolicy::AnyOf(ts) => ts.iter().map(String::as_str).collect(),
-    };
-
     let mut codesign = Command::new("/usr/bin/codesign");
-    codesign.args(["--verify", "--strict", "--deep"]);
-    if !allowed_teams.is_empty() {
-        codesign.arg(format!(
-            "-R={}",
-            update_requirement(expected_id, &allowed_teams, check_gatekeeper)
-        ));
-    }
+    codesign.args(plan.codesign_verify_args());
     let cs = codesign
         .arg(app)
         .output()
@@ -342,14 +310,9 @@ pub fn verify_bundle(
         )));
     }
 
-    if !allowed_teams.is_empty() {
+    if !plan.allowed_teams.is_empty() {
         let team = team_of(app);
-        let team_ok = team.as_deref().is_some_and(|t| allowed_teams.contains(&t));
-        if !team_ok {
-            return Err(rejected(format_args!(
-                "update signing team {team:?} did not match policy {allowed_teams:?}"
-            )));
-        }
+        plan.check_team_membership(team.as_deref())?;
     }
 
     if check_gatekeeper {

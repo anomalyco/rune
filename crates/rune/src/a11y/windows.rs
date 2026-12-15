@@ -209,7 +209,7 @@ fn raise_events(events: accesskit_windows::QueuedEvents) {
 
 struct State {
     adapter: accesskit_windows::Adapter,
-    activation: Activation,
+    activation: rune_a11y::ak_compat::CompatActivation<Activation>,
     focus: HostFocus,
     idle_probe: IdleProbe,
 }
@@ -226,21 +226,35 @@ impl SharedState {
         let focus = HostFocus::from_native(native);
         let scroll_shared = std::sync::Arc::clone(&actions.0);
         let batch_shared = std::sync::Arc::clone(&actions.0);
-        let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions)
+        let adapter = accesskit_windows::Adapter::new(
+            HWND(hwnd as *mut _),
+            focus.is_focused(),
+            rune_a11y::ak_compat::CompatActions(actions),
+        )
             .with_scroll_offset_handler(move |offset| {
                 scroll_shared.push(|i| {
-                    i.push_partial_scroll_offset(offset.target_tree, offset.target_node, offset.x, offset.y);
+                    i.push_partial_scroll_offset(
+                        rune_a11y::ak_compat::from_ak_tree_id(offset.target_tree),
+                        rune_a11y::ak_compat::from_ak_node_id(offset.target_node),
+                        offset.x,
+                        offset.y,
+                    );
                 });
             })
             .with_action_batch_handler(move |requests| {
                 batch_shared.push(|i| {
                     for request in requests {
-                        i.push_action(request);
+                        i.push_action(rune_a11y::ak_compat::from_ak_action_request(request));
                     }
                 });
             });
         Self {
-            state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
+            state: RefCell::new(State {
+                adapter,
+                activation: rune_a11y::ak_compat::CompatActivation(activation),
+                focus,
+                idle_probe: IdleProbe::Inactive,
+            }),
             reconcile_pending: Cell::new(false),
         }
     }
@@ -310,7 +324,7 @@ fn handle_focus_message(
 fn update_with(
     shared: &SharedState,
     hwnd: isize,
-    update: accesskit::TreeUpdate,
+    update: rune_a11y::TreeUpdate,
     sample: &impl Fn(isize) -> NativeFocus,
     raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
 ) {
@@ -325,7 +339,7 @@ fn update_with(
         if update.tree.is_none() && s.adapter.is_placeholder() {
             return None;
         }
-        s.adapter.update_if_active(|| update)
+        s.adapter.update_if_active(|| rune_a11y::ak_compat::to_ak_tree_update(update))
     });
     if let Some(events) = events { raise(events); }
     flush_pending_focus(shared, hwnd, sample, raise);
@@ -359,7 +373,7 @@ where
             match probe(&mut s.adapter) {
                 Some(disconnect) => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
-                    Some((s.activation.0.clone(), disconnect))
+                    Some((s.activation.0.0.clone(), disconnect))
                 }
                 None => {
                     let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
@@ -513,7 +527,7 @@ unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, m
         // Reduced motion, a contrast theme or the system colours changed: the runtime reads them
         // again, without waiting for the window's next activation.
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-            if let Ok(s) = shared.state.try_borrow() { s.activation.0.push(|i| i.settings = true); }
+            if let Ok(s) = shared.state.try_borrow() { s.activation.0.0.push(|i| i.settings = true); }
         }
         WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATEAPP | WM_ACTIVATE => {
             handle_focus_message(&shared, hwnd as isize, message, wparam, &sample_focus, &mut raise_events);
@@ -586,7 +600,7 @@ impl Adapter {
         self.win_events.set(RootWinEventState::default());
     }
 
-    pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
+    pub(super) fn update(&mut self, update: rune_a11y::TreeUpdate) {
         update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
     }
 

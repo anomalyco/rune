@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use accesskit::Role;
+use rune_a11y::Role;
 use serde_json::Value;
 
 use crate::runtime::ElementInfo;

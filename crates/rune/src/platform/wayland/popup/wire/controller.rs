@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;

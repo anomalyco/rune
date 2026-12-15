@@ -3,7 +3,7 @@
 //! announcements while reusing scratch `Vec` buffers and maintaining bit-exact parity with a fresh
 //! full-tree [`super::walk::walk`].
 
-use accesskit::NodeId as AkId;
+use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;
@@ -19,6 +19,7 @@ mod skip;
 
 pub(super) use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
+pub(crate) use hash::input_focus_hash_impl;
 pub(super) use hash::{A11yGauge, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
 

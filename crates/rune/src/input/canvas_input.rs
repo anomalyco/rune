@@ -483,6 +483,13 @@ impl El {
         /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
         /// keep both fingers pinned to their world points.
         ///
+        /// Consumed continuous [`GesturePhase::Moved`] updates
+        /// (`(WheelEvent::precise || WheelEvent::touch) && !WheelEvent::notch`) snap layout commits
+        /// by default (matching [`El::on_drag`] `Move`); call [`Tx::animated`] to animate on a
+        /// spring. Discrete notched steps (`WheelEvent::notch`) and `Began` / `Ended` phases
+        /// animate by default unless the handler calls [`Tx::instant`], and declining (`false`)
+        /// never alters commit motion.
+        ///
         /// ```no_run
         /// # use rune::{El, MagnifyEvent, RotateEvent, WheelEvent, el};
         /// # struct Chart;
@@ -533,6 +540,12 @@ impl El {
         /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
         /// `dy / 200` for pixel-precise deltas.
         ///
+        /// Consumed continuous pinch [`GesturePhase::Moved`] updates (`!MagnifyEvent::wheel`) snap
+        /// layout commits by default (matching [`El::on_drag`] `Move`); call [`Tx::animated`] to
+        /// animate on a spring. Ctrl + wheel zooms (`MagnifyEvent::wheel`) and `Began` / `Ended`
+        /// phases animate by default unless the handler calls [`Tx::instant`], and declining
+        /// (`false`) never alters commit motion.
+        ///
         /// ```
         /// # use rune::{Cx, El, Env, MagnifyEvent, Runtime, TouchPhase, el};
         /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
@@ -580,6 +593,11 @@ impl El {
         /// `Ended`) lock the accepting `Began` handler until `Ended` even if the pointer or midpoint
         /// leaves its bounds; touchscreen rotation activates after an 8° angular slop with at least
         /// 16 pt between the fingers (slop subtracted on activation).
+        ///
+        /// Consumed [`GesturePhase::Moved`] updates snap layout commits by default (matching
+        /// [`El::on_drag`] `Move`); call [`Tx::animated`] to animate on a spring. `Began` /
+        /// `Ended` phases animate by default unless the handler calls [`Tx::instant`], and
+        /// declining (`false`) never alters commit motion.
         ///
         /// ```
         /// # use rune::{Cx, El, Env, GesturePhase, RotateEvent, Runtime, TouchPhase, el};

@@ -370,7 +370,7 @@ impl RuntimeCore {
                 || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some()
                 || !slot.emit.cover_is_none
-                || inh.turn != 0
+                || self.paint.inh_mod_of(&inh).turn != 0
                 || inh.in_cache()
                 || inh.skip_paint()
                 || inh.anchor_hidden()

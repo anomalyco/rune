@@ -11,7 +11,9 @@ use std::rc::Rc;
 use rune_taffy::MIN_SCROLL_CULL_ROWS;
 
 use super::super::*;
-use super::eligibility::{PinContext, child_row_style_eligible, node_pins_row};
+use super::eligibility::{
+    PinContext, child_row_style_eligible, node_pins_row, row_contains_live_focus_target,
+};
 use super::{EagerCullViewport, subtree_end};
 
 const EMPTY_LAYOUT_READS: layout_read::LayoutReads = Vec::new();
@@ -161,10 +163,7 @@ fn row_has_static_pin(nodes: &[Node], start: usize, end: usize, web_focus: bool)
         layout_reads: &EMPTY_LAYOUT_READS,
         external_targets: &[],
     };
-    node_pins_row(&nodes[start], true, &static_ctx)
-        || nodes[(start + 1)..end]
-            .iter()
-            .any(|d| node_pins_row(d, false, &static_ctx))
+    (start..end).any(|j| node_pins_row(nodes, start, j, &static_ctx))
 }
 
 #[inline]
@@ -192,7 +191,11 @@ fn merge_dynamic_pins(
         };
         let mut pinned = static_pinned.to_vec();
         for (ord, row) in rows.iter().enumerate().skip(1) {
-            if path_matches_focus(nodes[row.start as usize].path.as_str(), fp) {
+            let start = row.start as usize;
+            let end = row.end as usize;
+            if path_matches_focus(nodes[start].path.as_str(), fp)
+                && row_contains_live_focus_target(nodes, start, end, fp, pin_ctx.web_focus)
+            {
                 let ord_u32 = ord as u32;
                 if let Err(pos) = pinned.binary_search(&ord_u32) {
                     pinned.insert(pos, ord_u32);
@@ -211,10 +214,7 @@ fn merge_dynamic_pins(
         }
         let start = row.start as usize;
         let end = row.end as usize;
-        let dyn_pin = node_pins_row(&nodes[start], true, pin_ctx)
-            || nodes[(start + 1)..end]
-                .iter()
-                .any(|d| node_pins_row(d, false, pin_ctx));
+        let dyn_pin = (start..end).any(|j| node_pins_row(nodes, start, j, pin_ctx));
         if dyn_pin {
             pinned.push(ord_u32);
             added = true;
@@ -333,7 +333,7 @@ fn try_incremental_rows(
         let was_pinned = pin_cursor < prev_pins.len() && prev_pins[pin_cursor] == ord_u32;
 
         if row_rebuilt {
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             let now_pinned =
@@ -367,7 +367,7 @@ fn try_incremental_rows(
         for (ord, span) in rows.iter().enumerate() {
             let start = span.start as usize;
             let end = span.end as usize;
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             if ord != 0 && row_has_static_pin(nodes, start, end, pin_ctx.web_focus) {
@@ -437,7 +437,7 @@ pub(super) fn resolve_list_rows(
             return None;
         }
         let row_end = subtree_end(nodes, cur);
-        if !child_row_style_eligible(taffy.style(nodes[cur].taffy), list_align) {
+        if !child_row_style_eligible(nodes, taffy, cur, row_end, list_align) {
             return None;
         }
         cur_hash = mix_row_id(cur_hash, nodes[cur].id.0);

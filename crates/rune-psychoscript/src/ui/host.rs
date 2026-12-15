@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use crate::handle::PinGuard;
 use rune::{Color, El};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::atoms::PropName;
 use super::nodes::{is_props_obj, take_children};

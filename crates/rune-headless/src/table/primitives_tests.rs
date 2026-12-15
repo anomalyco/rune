@@ -343,3 +343,134 @@ fn cell_selection_handle_key_accepts_real_cmd_ctrl_home_end_and_rejects_unrelate
     }
     assert_eq!(cells, snapshot);
 }
+
+#[test]
+fn aria_row_header_emits_role_name_and_column_index_across_table_roles() {
+    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+        v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let table_row = aria_row(row().key("tbl-r"), None, Some(1), None)
+            .child(
+                aria_row_header(row().key("rh-table").size(80.0, 24.0), "Messages", Some(1))
+                    .child(text("Msgs")),
+            )
+            .child(aria_cell(row().key("c-table").size(80.0, 24.0), false, Some(2), None).child(text("12")));
+        let grid_row = aria_row(row().key("grid-r"), Some(false), Some(1), None)
+            .child(
+                aria_row_header(row().key("rh-grid").size(80.0, 24.0), "Messages", Some(1))
+                    .child(text("Msgs")),
+            )
+            .child(aria_cell(row().key("c-grid").size(80.0, 24.0), true, Some(2), None).child(text("12")));
+        let tree_row = aria_row(
+            row().key("tg-r"),
+            Some(false),
+            Some(1),
+            Some(TableRowNesting::leaf(0)),
+        )
+        .child(
+            aria_row_header(row().key("rh-treegrid").size(80.0, 24.0), "Messages", Some(1))
+                .child(text("Msgs")),
+        )
+        .child(aria_cell(row().key("c-treegrid").size(80.0, 24.0), true, Some(2), None).child(text("12")));
+        col()
+            .child(
+                aria_table(col().key("t"), TableRole::Table, Some("Static"), Some(1), Some(2))
+                    .child(table_row),
+            )
+            .child(
+                aria_table(col().key("g"), TableRole::Grid, Some("Grid"), Some(1), Some(2))
+                    .child(grid_row),
+            )
+            .child(
+                aria_table(col().key("tg"), TableRole::TreeGrid, Some("Tree"), Some(1), Some(2))
+                    .child(tree_row),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    for key in ["rh-table", "rh-grid", "rh-treegrid"] {
+        let rh = find_a11y(&tree, key).expect(key);
+        assert_eq!(rh["role"], "row-header");
+        assert_eq!(rh["name"], "Messages");
+        assert_eq!(rh["columnIndex"], 1);
+        assert!(rh.get("sort").is_none());
+        assert!(!has_state(rh, "selected"));
+        assert!(!has_state(rh, "unselected"));
+    }
+}
+
+#[test]
+fn aria_row_header_blank_label_derives_name_and_preserves_optional_index_and_spans() {
+    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+        v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let empty_row = aria_row(row().key("r-empty"), None, Some(1), None).child(
+            aria_row_header(row().key("rh-empty").size(80.0, 24.0), "", Some(1))
+                .child(text("Revenue")),
+        );
+        let spaces_row = aria_row(row().key("r-spaces"), None, Some(2), None).child(
+            aria_row_header(row().key("rh-spaces").size(80.0, 24.0), "   ", Some(1))
+                .child(text("Revenue")),
+        );
+        let no_col_row = aria_row(row().key("r-nocol"), None, Some(3), None).child(
+            aria_row_header(row().key("rh-nocol").size(80.0, 24.0), "Totals", None)
+                .child(text("Totals")),
+        );
+        let span_row = aria_row(row().key("r-span"), None, Some(4), None)
+            .child(
+                aria_row_header(row().key("rh-span").size(80.0, 48.0), "Merged", Some(1))
+                    .row_span(2)
+                    .column_span(2)
+                    .child(text("Merged")),
+            )
+            .child(
+                aria_cell(row().key("c-sibling").size(80.0, 24.0), false, Some(3), None)
+                    .child(text("220")),
+            );
+        aria_table(col().key("tbl"), TableRole::Table, Some("Financials"), Some(4), Some(3))
+            .child(empty_row)
+            .child(spaces_row)
+            .child(no_col_row)
+            .child(span_row)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    for key in ["rh-empty", "rh-spaces"] {
+        let rh = find_a11y(&tree, key).expect(key);
+        assert_eq!(rh["role"], "row-header");
+        assert_eq!(rh["name"], "Revenue");
+        assert_eq!(rh["columnIndex"], 1);
+        assert!(rh.get("sort").is_none());
+        assert!(!has_state(rh, "selected"));
+        assert!(!has_state(rh, "unselected"));
+    }
+
+    let no_col = find_a11y(&tree, "rh-nocol").expect("rh-nocol");
+    assert_eq!(no_col["role"], "row-header");
+    assert_eq!(no_col["name"], "Totals");
+    assert!(no_col.get("columnIndex").is_none());
+
+    let span = find_a11y(&tree, "rh-span").expect("rh-span");
+    assert_eq!(span["role"], "row-header");
+    assert_eq!(span["name"], "Merged");
+    assert_eq!(span["columnIndex"], 1);
+    assert_eq!(span["rowSpan"], 2);
+    assert_eq!(span["columnSpan"], 2);
+
+    let sibling = find_a11y(&tree, "c-sibling").expect("c-sibling");
+    assert_eq!(sibling["role"], "cell");
+    assert_eq!(sibling["name"], "220");
+    assert_eq!(sibling["columnIndex"], 3);
+    assert!(sibling.get("rowSpan").is_none());
+    assert!(sibling.get("columnSpan").is_none());
+}

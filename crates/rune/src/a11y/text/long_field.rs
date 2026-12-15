@@ -2,7 +2,7 @@
 //! the drawn visual lines inside the clip band (plus an off-screen focused caret line), with IME
 //! preedit folded back into model coordinates so scrolling updates only that container.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
 use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;
@@ -98,7 +98,12 @@ fn fold_line_preedit(
 /// through the on-demand long-field path: past `RUN_MAX_BYTES`, waiting lazy paragraphs,
 /// elided (`truncate` / `max_lines`), or laid-out lines whose end byte does not cover the
 /// drawn text.
+#[inline]
 pub(crate) fn uses_long_field(view: SemanticView<'_>, i: usize) -> bool {
+    crate::runtime::hooks::a11y_uses_long_field(view, i)
+}
+
+pub(crate) fn uses_long_field_impl(view: SemanticView<'_>, i: usize) -> bool {
     let n = &view.nodes()[i];
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return false;
@@ -126,9 +131,14 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
 }
 
 /// Lightweight O(1) fingerprint for long field `i`'s `lines_box_id` container (zero text hashing).
+#[inline]
 pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
+    crate::runtime::hooks::a11y_long_field_lines_box_print(view, i, w)
+}
+
+pub(crate) fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
     let n = &view.nodes()[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
     n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
@@ -166,7 +176,12 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
 }
 
 /// Builds `(lines_box_id, box_node)` followed by its drawn `(drawn_line_id, line_node)`s.
+#[inline]
 pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Walk) -> Vec<(AkId, AkNode)> {
+    crate::runtime::hooks::a11y_long_field_build_lines_box(view, i, w)
+}
+
+pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> Vec<(AkId, AkNode)> {
     let n = &view.nodes()[i];
     let box_id = lines_box_id(n.id);
     let mut box_node = AkNode::new(Role::GenericContainer);

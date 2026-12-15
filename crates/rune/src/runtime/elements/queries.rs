@@ -132,7 +132,7 @@ impl RuntimeCore {
             return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| no_element_err(key));
         };
         let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else { return Err(no_element_err(key)) };
-        if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+        if self.paint.inh_scratch.get(i).is_some_and(|h| self.paint.inh_mod_of(h).turn != 0) {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
@@ -187,7 +187,7 @@ impl RuntimeCore {
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
         if shown[2] > shown[0] && shown[3] > shown[1] {
-            if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+            if self.paint.inh_scratch.get(i).is_some_and(|h| self.paint.inh_mod_of(h).turn != 0) {
                 return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
             }
             let cx = (shown[0] + shown[2]) * 0.5;

@@ -56,19 +56,13 @@ impl TextEdit {
     /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
     fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
         if &self.text[at..at + len] != with {
-            let prefix_aligned = at & !7;
-            let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
-            let prev_hash = secure::fx_hash_from_prefix(
-                h_prefix,
-                &self.text.as_bytes()[prefix_aligned..],
-                self.text.len(),
+            let (prev_hash, new_hash) = crate::replace::fx_hash_splice_pair(
+                self.text.as_bytes(),
+                at,
+                at + len,
+                with.as_bytes(),
             );
             self.text.replace_range(at..at + len, with);
-            let new_hash = secure::fx_hash_from_prefix(
-                h_prefix,
-                &self.text.as_bytes()[prefix_aligned..],
-                self.text.len(),
-            );
             self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
         }
         self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
@@ -124,7 +118,7 @@ impl TextEdit {
         Some(Ranged {
             meta: (!join_in_place).then(|| self.meta_now()),
             at: a,
-            removed: Wiped(self.text[a..b].to_owned()),
+            removed: RangedBytes::from_str(&self.text[a..b]),
             len: self.text.len(),
             prior,
         })

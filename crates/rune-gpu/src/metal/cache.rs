@@ -132,7 +132,8 @@ impl ArchiveInner {
 
 #[derive(Debug)]
 pub(crate) struct PipelineCache {
-    /// `None` if the device lacks `MTLBinaryArchive` / non-nil `architecture` support, if Metal
+    /// `None` if the device lacks physical Apple-family `MTLBinaryArchive` / non-empty
+    /// `architecture.name` support (such as Intel/AMD or paravirtualized macOS GPUs), if Metal
     /// refused even an empty archive, or if this handle is an epoch probe.
     inner: Option<Arc<ArchiveInner>>,
     backing: ArchiveBacking,

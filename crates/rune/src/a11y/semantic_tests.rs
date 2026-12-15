@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionRequest, Node as AkNode, NodeId as AkId, ScrollUnit, TreeId,
     TreeUpdate,
 };

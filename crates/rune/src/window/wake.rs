@@ -5,7 +5,7 @@ use super::*;
 
 // Slot indices on shared headless/desktop variants are only read by the native event loop;
 // wasm32's virtual_desktop matches by variant.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     DisplayTick(usize),
@@ -152,7 +152,7 @@ pub(crate) enum WakeEvent {
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) trait AnyHost {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}
     fn wake_deadline(&self) -> Option<Instant> { None }
@@ -340,7 +340,7 @@ pub(crate) trait AnyHost {
 }
 
 /// Snapshot of a host's parked `(Arc<Gpu>, Renderer)` slot for multi-window reconciliation.
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ParkedGpuInfo {
     /// Raw pointer identity of the parked `Arc<Gpu>`.
@@ -371,7 +371,7 @@ impl WakeGate {
     }
 
     /// Returns whether a coalesced wake is currently in flight (sent and not yet cleared).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire)
     }

@@ -18,7 +18,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -33,7 +33,7 @@ impl RuntimeCore {
         for &c in growth_indices.iter().rev() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, unseen_ids,
+                c, nodes, taffy, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -48,7 +48,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -219,7 +219,18 @@ impl RuntimeCore {
             let old_g = self.motion.grows.get(&old).map(|g| {
                 ((f64::from(g.h) - prev_d).max(0.0) as f32, g.glide().is_some())
             });
-            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !is_mounted_out_of_flow(old) && !(is_virtual && unseen_ids.contains(&old)) {
+            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01)
+                && existed
+                && (!cut || live_rows.is_some())
+                && !replaced
+                && !is_mounted_out_of_flow(old)
+                && !(is_virtual
+                    && !drew_nothing.is_empty()
+                    && scratch
+                        .old_finder
+                        .find(&self.tree.nodes, old)
+                        .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false)))
+            {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has

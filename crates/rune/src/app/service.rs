@@ -56,52 +56,52 @@ pub(crate) type OnService<S> = Box<dyn FnMut(&mut S, &ServiceInput, &mut Tx)>;
 
 /// Per-window registry of [`App::on_service`] callbacks keyed by validated `NSMessage` name.
 pub(crate) struct ServiceHandlers<S> {
-    entries: Vec<(String, OnService<S>)>,
+    messages: Vec<String>,
+    handlers: Vec<OnService<S>>,
 }
 
 impl<S> Default for ServiceHandlers<S> {
     fn default() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            messages: Vec::new(),
+            handlers: Vec::new(),
+        }
     }
 }
 
 impl<S> ServiceHandlers<S> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool { self.messages.is_empty() }
 
     pub(crate) fn insert(&mut self, message: String, handler: OnService<S>) {
-        if let Some((_, slot)) = self.entries.iter_mut().find(|(m, _)| m == &message) {
-            *slot = handler;
+        if let Some(idx) = find_service_index(&self.messages, &message) {
+            self.handlers[idx] = handler;
         } else {
-            self.entries.push((message, handler));
+            self.messages.push(message);
+            self.handlers.push(handler);
         }
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn messages(&self) -> Vec<String> {
-        self.entries.iter().map(|(m, _)| m.clone()).collect()
+        self.messages.clone()
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn collect_messages(&self, out: &mut Vec<String>) {
-        for (msg, _) in &self.entries {
-            if !out.iter().any(|existing| existing == msg) {
-                out.push(msg.clone());
-            }
-        }
+        collect_unique_service_messages(&self.messages, out);
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has(&self, message: &str) -> bool {
-        self.entries.iter().any(|(m, _)| m == message)
+        find_service_index(&self.messages, message).is_some()
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn dispatch(&mut self, message: &str, state: &mut S, input: &ServiceInput, tx: &mut Tx) {
-        if let Some((_, handler)) = self.entries.iter_mut().find(|(m, _)| m == message) {
-            handler(state, input, tx);
+        if let Some(idx) = find_service_index(&self.messages, message) {
+            (self.handlers[idx])(state, input, tx);
         }
     }
 }
@@ -159,27 +159,64 @@ impl<S: 'static> App<S> {
         message: impl Into<String>,
         handler: impl FnMut(&mut S, &ServiceInput, &mut Tx) + 'static,
     ) -> Self {
-        let message = message.into();
-        if !is_valid_service_message(&message) {
-            eprintln!("rune: ignoring invalid App::on_service message {message:?}");
-            return self;
-        }
-        self.on_services.insert(message, Box::new(handler));
+        self.on_service_boxed(message.into(), Box::new(handler));
         self
+    }
+
+    #[inline(never)]
+    fn on_service_boxed(&mut self, message: String, handler: OnService<S>) {
+        if let Some(message) = validate_service_message_core(message) {
+            self.on_services.insert(message, handler);
+        }
     }
 
     /// Collects all unique validated service message names declared on this app and its attached
     /// secondary windows, preserving first-seen order.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[inline]
     pub(crate) fn collect_service_messages(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        self.on_services.collect_messages(&mut out);
-        for win in &self.windows {
-            win.collect_service_messages(&mut out);
-        }
-        out
+        collect_app_service_messages(&self.on_services.messages, &self.windows)
     }
+}
+
+#[inline(never)]
+fn find_service_index(messages: &[String], message: &str) -> Option<usize> {
+    messages.iter().position(|m| m == message)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(never)]
+fn collect_unique_service_messages(messages: &[String], out: &mut Vec<String>) {
+    for msg in messages {
+        if !out.iter().any(|existing| existing == msg) {
+            out.push(msg.clone());
+        }
+    }
+}
+
+#[inline(never)]
+fn validate_service_message_core(message: String) -> Option<String> {
+    if !is_valid_service_message(&message) {
+        eprintln!("rune: ignoring invalid App::on_service message {message:?}");
+        return None;
+    }
+    Some(message)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+#[inline(never)]
+fn collect_app_service_messages(
+    own: &[String],
+    windows: &[crate::AnyWindowSpec],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_unique_service_messages(own, &mut out);
+    for win in windows {
+        win.collect_service_messages(&mut out);
+    }
+    out
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -333,12 +370,26 @@ impl ServiceInbox {
 
     /// Routes matching service invocations into `app`'s shared update queue while the guard lives.
     #[inline]
-    pub(crate) fn listen<S: 'static>(&'static self, app: &App<S>, glue: &dyn ServiceGlue) -> Option<ServiceListening> {
-        if app.on_services.is_empty() {
+    pub(crate) fn listen<S: 'static>(
+        &'static self,
+        app: &App<S>,
+        glue: &dyn ServiceGlue,
+    ) -> Option<ServiceListening> {
+        self.listen_core(&app.on_services.messages, &app.shared.core, glue)
+    }
+
+    #[inline(never)]
+    fn listen_core(
+        &'static self,
+        messages: &[String],
+        core: &Arc<crate::app::SharedCore>,
+        glue: &dyn ServiceGlue,
+    ) -> Option<ServiceListening> {
+        if messages.is_empty() {
             return None;
         }
-        let messages = app.on_services.messages();
-        let core = Arc::clone(&app.shared.core);
+        let messages = messages.to_vec();
+        let core = Arc::clone(core);
         self.listen_sink(messages, glue, Arc::new(move |req| core.push_service(req)))
     }
 

@@ -196,14 +196,14 @@ fn make_list_items(count: usize) -> Vec<ListItem> {
         .collect()
 }
 
-fn build_list_row(item: &ListItem, detail_text: String, bg: Color) -> El {
+fn build_list_row(item: &ListItem, meta: El, bg: Color) -> El {
     let title = text(item.title.as_str())
         .font(TextStyle::new(13.0, 500.0))
         .color(Color::WHITE)
         .grow(1.0)
         .shrink()
         .truncate();
-    let meta = text(detail_text)
+    let meta = meta
         .font(TextStyle::new(12.0, 400.0))
         .color(Color::WHITE.alpha(0.65));
     row()
@@ -225,12 +225,12 @@ fn list_row_for(s: &ListState, i: usize) -> El {
     } else {
         Color::WHITE.alpha(0.03)
     };
-    let detail = if s.versioned {
-        item.detail.clone()
+    let meta = if s.versioned {
+        text(item.detail.as_str())
     } else {
-        format!("{} #{}", item.detail, s.tick)
+        el::text_fmt(format_args!("{} #{}", item.detail, s.tick))
     };
-    build_list_row(item, detail, bg)
+    build_list_row(item, meta, bg)
 }
 
 fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
@@ -370,7 +370,7 @@ fn churn_view(s: &ChurnState, _: &mut Cx<ChurnState>) -> El {
                     .grow(1.0)
                     .shrink()
                     .truncate();
-                let rev = text(format!("r{}", item.rev))
+                let rev = el::text_fmt(format_args!("r{}", item.rev))
                     .font(TextStyle::new(12.0, 500.0))
                     .color(ACCENT);
                 row()

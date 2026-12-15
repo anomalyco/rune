@@ -20,9 +20,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle};
+use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle};
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rune_core::fx::{FxBuildHasher, FxHashMap};
 
 use super::cutout::{ClipMask, MaskPlan};
 use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-ray-query", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -15,7 +15,7 @@ default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fon
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, `dbus`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
+json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -25,10 +25,16 @@ json = ["dep:serde_json", "rune-core/json", "rune-edit/json", "rune-image/json"]
 # when this feature is off.
 cpu-boot = []
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
-# to when the app registers none. Native Inter faces are DEFLATE-packed at build time (~0.57 MiB
-# compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when AppSpec::fonts
-# supplies the app's own fonts to omit the bytes completely.
-embedded-fonts = ["rune-text/embedded-fonts"]
+# to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
+# `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
+# with `default-features = false`.
+embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
+# Bundle Inter (Regular, Medium, SemiBold) without bundling IBM Plex Mono on web.
+embedded-sans = ["rune-text/embedded-sans"]
+# Alias for `embedded-sans`.
+embedded-inter = ["embedded-sans"]
+# Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
+embedded-mono = ["rune-text/embedded-mono"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
 # `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
@@ -77,6 +83,12 @@ hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
 # reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
 # cursor shows only while its app is frontmost.
 macos-background-cursor = []
+# macOS: opt-in tunable behind-window blur (`SystemMaterial::Backdrop`) via runtime-probed
+# QuartzCore `CABackdropLayer` and `CAFilter` classes for explicit blur radius, saturation,
+# brightness, lift, and highlight/shadow shaping. Private API: App Store review may reject an app
+# built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
+# `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
+macos-backdrop = []
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
@@ -111,6 +123,16 @@ audio-decode = ["media", "rune-media?/audio-decode"]
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["media", "rune-media?/macos-media"]
+# macOS: automatically install Rune's standard Edit (Undo/Redo/Cut/Copy/Paste/Select All,
+# Dictation, Emoji) and Window (Minimize ⌘M, Zoom, Close ⌘W, Bring All to Front) menus on regular
+# (non-accessory) apps without calling `App::standard_menus`. On by default; disable with
+# `default-features = false` so lean menu-free macOS binaries keep `NATIVE_MENU_HOOK`
+# unregistered and dead-strip `native_menu::macos` while retaining winit's built-in Application
+# menu (`⌘Q`, `⌘H`, About, Services). Apps with `default-features = false` still get full native
+# and standard menus whenever they call `App::standard_menus`, `App::menu_item`, `MenuItem`,
+# `AppHandle::set_menu`, `AboutPanel::new`, `set_jump_list`, or `AppHandle::set_dock_icon(true)`.
+# No effect off macOS.
+macos-standard-menus = []
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
 # recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
@@ -149,6 +171,10 @@ png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
 # Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
+# Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
+# (`encode_jpeg_rgb8`). Off by default (and not implied by `jpeg`); when off, `encode_jpeg_rgb8`
+# returns an `ImageError` naming `jpeg-encode`.
+jpeg-encode = ["rune-image/jpeg-encode"]
 # Native GIF (still and animated) decoding (`image/gif`). Off on native targets, GIF bytes
 # resolve to `Image::error` naming `gif`. No effect on web, where the browser decodes GIF.
 gif = ["rune-image/gif"]
@@ -205,6 +231,10 @@ heif = ["rune-image/heif"]
 # browser `wasm32`, and deterministic `FakeSpeech` everywhere. Off by default so apps
 # that do not synthesize speech pay zero compile and link overhead.
 speech = ["dep:rune-speech"]
+# Opt-in `#[rune::split]` attribute proc-macro (`rune-split-macro`) for lazy WebAssembly
+# code-splitting boundaries. Off by default so default builds compile zero proc-macros;
+# `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
+split = ["dep:rune-split-macro"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -212,23 +242,14 @@ speech = ["dep:rune-speech"]
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
 hunspell = ["rune-spell/hunspell"]
-# Linux/Wayland: draw Adwaita client-side window frames and buttons on compositors without
-# server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita-notitle` (`sctk-adwaita`
-# and `tiny-skia`). On by default and implied by `wayland-csd-title`. Disable with
-# `default-features = false` to omit `sctk-adwaita` in custom-chrome (`App::titlebar` / borderless)
-# Linux builds, or re-enable without `wayland-csd-title` for size-minimal system-decorated builds
-# that want titleless Adwaita frames without `ab_glyph`. No effect on other platforms or
-# compositors that draw server-side decorations.
-wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]
-# Linux/Wayland: render window titles in `sctk-adwaita`'s client-side headerbar on compositors
-# without server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita` (`ab_glyph`,
-# `ttf-parser`, and a 31 KB fallback Cantarell font). On by default so plain system-decorated
-# windows show their `AppSpec` / `Window::set_title` title out of the box; implies
-# `wayland-csd-frame`. Disable with `default-features = false` (optionally re-enabling
-# `wayland-csd-frame` alone for titleless Adwaita frames without `ab_glyph`) for custom-chrome or
-# size-minimal Linux builds. No effect on other platforms or compositors that draw server-side
-# decorations.
-wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]
+# Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
+# headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
+# absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
+# naming this feature keep building with zero changes.
+wayland-csd-frame = []
+# Linux/Wayland compatibility feature (no-op, implies `wayland-csd-frame`). Rune's GPU Linux
+# system headerbar always renders the window title without `sctk-adwaita` or `ab_glyph`.
+wayland-csd-title = ["wayland-csd-frame"]
 # Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
 # GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
@@ -275,7 +296,7 @@ wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_macos", "dep:accesskit_unix"]
+accessibility = ["rune-a11y/macos", "dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_unix"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
@@ -290,8 +311,8 @@ test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 text-compare = ["png", "json"]
 
 [dependencies]
-# The accessibility tree's types; the platform adapters below come with `accessibility`.
-accesskit = "0.25.2"
+# Rune's owned accessibility tree, text/long-text model, and native macOS bridge.
+rune-a11y = { workspace = true }
 procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
@@ -307,21 +328,19 @@ rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
+rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
+raw-window-handle = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "wgsl"] }
-# Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
-# `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
-# omit `sctk-adwaita`.
-winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 png = { workspace = true, optional = true }
 
@@ -329,9 +348,16 @@ png = { workspace = true, optional = true }
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = { workspace = true }
 
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")))'.dependencies]
+# Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
+# absent, so `winit` never enables its built-in Adwaita CSD features. macOS and Web use
+# first-party `rune-window`; iOS and Android host directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
+winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
@@ -352,32 +378,18 @@ objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "o
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
-# as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
-# VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll
-# views reach it as AppKit's `AXScrollArea` instead of `AXUnknown`; `aria_current` as
-# WebKit/Chromium's `AXARIACurrent`; custom actions as `NSAccessibilityCustomAction` in
-# VoiceOver's Actions rotor; the accessibility children, focused element and hit test leave the
-# adapter alone off the main thread, which AppKit calls them on while the process queries itself,
-# and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
-# past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
-# value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
-# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
-# `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
-# AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
-accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
+rune-window = { workspace = true, features = ["macos"] }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`), gated behind `devtools`.
 rustc-demangle = { version = "0.1", optional = true }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSNotification", "NSOperation", "block2", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }
-objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSTrackingArea", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSVisualEffectView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-app-kit = { workspace = true, features = ["std", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext", "NSAppearance", "NSApplication", "NSButton", "NSCell", "NSColorSpace", "NSControl", "NSCursor", "NSDockTile", "NSEvent", "NSFont", "NSFontDescriptor", "NSHapticFeedback", "NSImageView", "NSLayoutConstraint", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScroller", "NSSharingService", "NSStackView", "NSText", "NSTextField", "NSTextStorage", "NSTextView", "NSTrackingArea", "NSUserInterfaceLayout", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSVisualEffectView", "NSWindow", "NSWindowRestoration", "NSWorkspace", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVDisplayLink", "CVHostTime", "CVReturn", "objc2-core-graphics"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGColor", "CGColorSpace", "CGDataProvider", "CGImage", "objc2"] }
 objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 libloading = "0.8"
-raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
@@ -385,6 +397,11 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
+
+# Temporary M4-1..M4-3 compatibility bridge for platforms still using AccessKit adapters;
+# macOS, iOS, and wasm32 omit `accesskit` and `uuid` completely.
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))'.dependencies]
+rune-a11y = { workspace = true, features = ["accesskit-compat"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
@@ -407,7 +424,7 @@ wgpu = { workspace = true, features = ["dx12"] }
 # and `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
 # disconnects all cached UIA COM providers on window teardown; and table cells and tables have
 # UIA's GridItem and Grid patterns (a merged cell's span). Renamed to `rune-accesskit-windows`
-# and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
+# and depended on by path, not patched, so an app that builds Rune
 # patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
 # AccessKit is bumped.
 accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
@@ -418,13 +435,11 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Wind
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.
 accesskit_android = { version = "0.10", optional = true }
-# Raw JNI and Android NDK bindings for `platform::android` (already in the dependency graph via `winit`).
+# Raw JNI and Android NDK bindings for `platform::android`.
 jni-sys = "0.3"
 ndk-sys = "0.6"
 # Android emulators and older drivers may expose GLES without Vulkan.
 wgpu = { workspace = true, features = ["gles"] }
-# `winit` pulls `android-activity` on Android, which requires choosing an activity backend.
-winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
@@ -432,7 +447,7 @@ winit = { workspace = true, features = ["android-native-activity"] }
 # accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
 # column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
 # cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
-# path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
+# path, not patched, so an app that builds Rune patches nothing of
 # AccessKit; on Linux its own manifest points at `vendor/accesskit_atspi_common`
 # (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
 # this one serves (without it, Linux readers are told of an interface nobody answers).
@@ -443,7 +458,6 @@ async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", default-features = false, features = ["std"], optional = true }
 libc = { workspace = true }
-serde = { workspace = true, optional = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).

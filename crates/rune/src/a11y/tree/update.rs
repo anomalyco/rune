@@ -1,7 +1,7 @@
 //! Incremental AccessKit updates: the scrolled-only, focus-only and full-walk paths that turn
 //! a turn's changes into one [`TreeUpdate`] and its [`SemanticRevision`].
 
-use accesskit::{NodeId as AkId, TreeId, TreeUpdate};
+use rune_a11y::{NodeId as AkId, TreeId, TreeUpdate, UpdateKind};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
@@ -120,6 +120,7 @@ pub(in crate::a11y) fn update_with_revision(
                 tree: None,
                 tree_id: TreeId::ROOT,
                 focus,
+                kind: UpdateKind::FocusOnly,
             },
             revision,
         )
@@ -487,7 +488,16 @@ pub(in crate::a11y) fn update_with_revision(
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
         tree.hash_nids_scratch = hash_nids;
-        (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
+        (
+            TreeUpdate {
+                nodes: out,
+                tree: full.then(tree_info),
+                tree_id: TreeId::ROOT,
+                focus,
+                kind: if full { UpdateKind::Full } else { UpdateKind::Incremental },
+            },
+            revision,
+        )
     };
     host.clear_a11y_commit_why();
     if !focus_only && !scrolled_only {

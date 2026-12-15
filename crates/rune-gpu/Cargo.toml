@@ -25,7 +25,6 @@ metal-backend = [
     "dep:objc2-foundation",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
-    "dep:raw-window-metal",
 ]
 # macOS and iOS: runtime WGSL->MSL translation and derived pipeline layouts via `naga` for
 # custom shaders (`ElementShader`, custom `Compositor` WGSL, or unprecompiled shaders) on
@@ -52,11 +51,11 @@ wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler"]
 test-gpu-counters = ["wgpu/counters"]
 
 [dependencies]
+bitflags = "2"
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
+raw-window-handle = { version = "0.6", default-features = false, features = ["alloc"] }
 rune-core = { workspace = true }
-# `health::poll` lives there, below every crate that waits on the GPU.
-rune-staging = { workspace = true }
 wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -69,10 +68,9 @@ naga = { version = "~30.0.1", default-features = false, features = ["msl-out", "
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGColorSpace"] }
-objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSURL"] }
+objc2-foundation = { workspace = true, optional = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSKeyValueObserving", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation"] }
 objc2-metal = { workspace = true, optional = true, features = ["std", "MTLArgument", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CAEDRMetadata", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
-raw-window-metal = { version = "1.1", optional = true }
 wgpu-naga-bridge = { workspace = true, optional = true }
 # `custom` backend (`metal-backend` plugs into it), on Apple targets alone.
 # `wgpu/metal` fallback is gated behind the default `wgpu-metal-fallback` feature above.
@@ -100,6 +98,9 @@ wgpu = { workspace = true, features = ["gles"] }
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
+
+[dev-dependencies]
+rune-staging = { workspace = true }
 
 # `CFString`'s `Display`, which a surface test reads a color space's name with.
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]

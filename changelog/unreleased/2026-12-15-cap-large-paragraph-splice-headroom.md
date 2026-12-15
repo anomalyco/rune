@@ -1,0 +1,1 @@
+- Cap `Vec<Paragraph>` growth above 4,096 records during in-place multiline paragraph splices and lazy run splits to ~12.5% page-aligned headroom instead of 2x doubling, and bypass the warm `<= 4,096`-record thread-local pool for oversized allocations.

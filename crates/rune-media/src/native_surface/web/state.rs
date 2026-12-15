@@ -85,7 +85,7 @@ impl WebExternalImageKind {
 /// GPU upload strategy chosen for a [`WebExternalImageKind`] on the active web backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebGpuUploadPath {
-    /// Upload directly via `wgpu::Queue::copy_external_image_to_texture`.
+    /// Upload directly via `rune_gpu::Queue::copy_external_image_to_texture`.
     DirectCopy,
     /// Blit onto a reusable hidden `HTMLCanvasElement` via `drawImage` and upload that canvas via
     /// `Queue::copy_external_image_to_texture` (zero WASM linear-memory copy).
@@ -146,7 +146,7 @@ pub fn validate_web_external_size(size: [u32; 2]) -> Result<[u32; 2], String> {
 
 /// Validates external image dimensions `[width, height]` against both
 /// [`MAX_WEB_EXTERNAL_IMAGE_DIM`] and the active GPU device's `max_texture_dimension_2d` before
-/// allocating any backing `wgpu::Texture`.
+/// allocating any backing `rune_gpu::Texture`.
 pub fn validate_web_gpu_size(
     size: [u32; 2],
     max_texture_dimension_2d: u32,
@@ -180,7 +180,7 @@ pub const fn clamp_web_external_size(
     Some([w, h])
 }
 
-/// Reason a backing `wgpu::Texture` could not be reused and must be allocated.
+/// Reason a backing `rune_gpu::Texture` could not be reused and must be allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureAllocReason {
     /// First external frame imported for this surface (or after reset/clear).

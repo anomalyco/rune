@@ -455,6 +455,7 @@ impl Select {
         let anchor_key = trigger_key(&self.key);
         let current_label = self.resolve_current_label();
         let name = self.accessible_name();
+        let open = self.open && !self.disabled;
         let mut trigger = self
             .trigger
             .take()
@@ -462,7 +463,7 @@ impl Select {
             .key(anchor_key)
             .role("combobox")
             .label(name)
-            .expanded(self.open)
+            .expanded(open)
             .disabled(self.disabled)
             .focusable(!self.disabled);
         apply_opt!(trigger; current_label => a11y_value);
@@ -474,7 +475,7 @@ impl Select {
         if !self.disabled {
             apply_opt!(trigger; compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle) => on_press);
             if self.step_closed
-                && !self.open
+                && !open
                 && let Some(step) = self.choose.clone()
             {
                 let options: Vec<(String, bool)> = self
@@ -519,20 +520,21 @@ impl Select {
     /// `wrap_rows` closure (for wrapping in a scroll viewport using a borrowed theme handle).
     #[inline]
     pub fn build_overlay_with(mut self, layer: &mut Vec<El>, wrap_rows: impl FnOnce(El) -> El) {
-        let Some((active_key, name, rows)) = self.build_overlay_rows() else {
+        let Some((reveal_key, active_key, name, rows)) = self.build_overlay_rows() else {
             return;
         };
         let wrapped = wrap_rows(rows);
-        self.finish_overlay(layer, active_key, name, wrapped);
+        self.finish_overlay(layer, reveal_key, active_key, name, wrapped);
     }
 
-    fn build_overlay_rows(&mut self) -> Option<(Option<String>, String, El)> {
+    fn build_overlay_rows(&mut self) -> Option<(Option<String>, Option<String>, String, El)> {
         if self.disabled || !self.open {
             return None;
         }
+        let reveal_key = self.resolve_active_key();
         let active_key = self
             .emit_active_descendant
-            .then(|| self.resolve_active_key())
+            .then(|| reveal_key.clone())
             .flatten();
         let name = self.accessible_name();
         let count = self.options.len();
@@ -604,18 +606,36 @@ impl Select {
             Some(w) => w(rows),
             None => rows,
         };
-        Some((active_key, name, rows))
+        Some((reveal_key, active_key, name, rows))
     }
 
     fn finish_overlay(
         self,
         layer: &mut Vec<El>,
+        reveal_key: Option<String>,
         active_key: Option<String>,
         name: String,
         rows: El,
     ) {
         let mut surface = self.surface.unwrap_or_else(col).label(name).focus_group();
         apply_opt!(surface; active_key => active_descendant);
+        if let Some(target_key) = reveal_key {
+            let scope_key = content_key(&self.key);
+            surface = surface.child(
+                rune::el()
+                    .key("reveal")
+                    .role("none")
+                    .size(0.0, 0.0)
+                    .pin(Some(0.0), None, None, Some(0.0))
+                    .transition(Transition::none())
+                    .inert()
+                    .a11y_hidden()
+                    .on_mount_handler(TxHandler::any(move |tx| {
+                        tx.scroll_into_view_in(scope_key.clone(), target_key.clone());
+                        tx.live_only();
+                    })),
+            );
+        }
         surface = surface.child(rows);
 
         let mut pop = Popover::new(&self.key)

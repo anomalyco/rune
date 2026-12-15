@@ -22,85 +22,85 @@
 //!   one is made without `WS_EX_NOACTIVATE`, so a click or `request_keys` activates it.
 //! - With `release_gpu_when_hidden`, hidden means destroyed on Windows and macOS too.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::cell::RefCell;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::dpi::LogicalSize;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event::{StartCause, WindowEvent};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::{Window, WindowId, WindowLevel};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::el::El;
 use crate::el::{Align, Tx};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::frame::clock::FrameClock;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::render::{Gpu, Renderer};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::runtime::Cx;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::RuntimeCore;
 use crate::runtime::Waker;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::time::Instant;
 #[cfg(target_os = "windows")]
 use crate::window::slot::{Slot, SlotWake, Take};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::{AnyHost, WakeEvent};
 use crate::{DisplayTarget, OverlayInput, OverlayPlacement, OverlaySupport};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::{KeyPolicy, OverlayOptions};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/after_hidden.rs"]
 mod after_hidden;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/after_presented.rs"]
 mod after_presented;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/any_host.rs"]
 mod any_host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/app.rs"]
 mod app;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/backdrop.rs"]
 mod backdrop;
 #[path = "overlay/committed.rs"]
 mod committed;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/cpu.rs"]
 mod cpu;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/draw/mod.rs"]
 mod draw;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/file_dialog.rs"]
 mod file_dialog;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/frame.rs"]
 mod frame;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/geometry.rs"]
 mod geometry;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/gpu_loss.rs"]
 mod gpu_loss;
 mod handle;
 #[cfg(all(
-    not(target_arch = "wasm32"),
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
     any(
         feature = "tooling",
         feature = "devtools",
@@ -110,46 +110,46 @@ mod handle;
     )
 ))]
 #[cfg_attr(
-    not(any(feature = "tooling", all(debug_assertions, feature = "json"))),
+    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
     allow(dead_code, unused_imports)
 )]
 #[path = "overlay/headless.rs"]
 pub(crate) mod headless;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/init.rs"]
 mod init;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/input/mod.rs"]
 mod input;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) mod keys;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/layer_configure.rs"]
 mod layer_configure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/lifetime.rs"]
 mod lifetime;
 pub(crate) mod options;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/placement.rs"]
 mod placement;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/pointer_inject.rs"]
 mod pointer_inject;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod presence;
 mod requests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
 pub(crate) mod sizing;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/surface.rs"]
 pub(crate) mod surface;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/toplevel.rs"]
 mod toplevel;
 pub(crate) mod wayland_layer;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[path = "overlay/xwayland.rs"]
 pub(crate) mod xwayland;
 
@@ -157,30 +157,30 @@ pub(crate) mod xwayland;
 use crate::compose::{Compositor, Frame};
 #[cfg(test)]
 use crate::tooling::AppSpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::window::retire::Retire;
 #[cfg(test)]
 use app::Overlay;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use app::OverlayApp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use app::{
     AppOverlayDefaults, OverlayBuilder, OverlayDefaults, OverlayHost, make_pending_overlay,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use frame::{OverlayRenderArgs, idle_after, render_frame};
 pub use committed::CommittedOutcome;
 pub use handle::OverlayHandle;
 #[allow(unused_imports)]
 pub(crate) use handle::{Shared, SharedCore};
 pub use options::OverlaySpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use placement::{monitor, position};
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use placement::{monitor_at, pointer_in_work_area};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use presence::{Presence, Release};
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+#[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test)), allow(unused_imports))]
 pub(crate) use requests::{AfterPresented, KeyRequest, Requests, Visibility};
 
 /// The screen edge an overlay sits on.
@@ -217,7 +217,7 @@ pub(crate) struct Placement {
 }
 
 /// An overlay before the event loop runs: the shell gives it a wake-up and the GPU pool.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) trait PendingOverlay: AnyHost {
     fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
     fn set_virtual_file_dialogs(&mut self, enabled: bool);
@@ -241,7 +241,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn into_overlay_host(self: Box<Self>) -> OverlayHost;
     #[cfg(test)]
     fn font_smoothing(&self) -> crate::FontSmoothing;
@@ -261,12 +261,12 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>>;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl OverlayHost {
     /// This overlay's key (`OverlaySpec::name`).
     #[inline]
     #[cfg_attr(
-        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
         allow(dead_code)
     )]
     pub(crate) fn name(&self) -> &'static str {
@@ -275,7 +275,7 @@ impl OverlayHost {
 
     /// Permanently rejects an unstarted headless overlay (for example on a duplicate key).
     #[cfg_attr(
-        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
         allow(dead_code)
     )]
     pub(crate) fn reject_headless(mut self, reason: String) {
@@ -291,7 +291,7 @@ impl OverlayHost {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(
@@ -306,7 +306,7 @@ enum Backing {
     Xwayland(Box<crate::platform::x11::xwayland::XwaylandSurface>),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Backing {
     fn window(&self) -> Option<&Arc<Window>> {
         match self {
@@ -323,7 +323,7 @@ impl Backing {
 }
 
 /// A shown overlay. The wgpu surface drops before what it draws into.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct Live {
     /// The OS accessibility adapter for this surface.
     a11y: Option<crate::a11y::Adapter>,
@@ -404,7 +404,7 @@ struct Live {
 }
 
 /// All non-generic state of an overlay host, compiled once.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::overlay) struct OverlayCore {
     on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
     pending_input: Option<OverlayInput>,

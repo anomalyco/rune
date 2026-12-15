@@ -306,6 +306,7 @@ impl RuntimeCore {
                     id: cid,
                     horizontal: false,
                     touch_origin: true,
+                    ..
                 }) if cid == id
             );
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {

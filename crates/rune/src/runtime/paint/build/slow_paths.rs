@@ -37,7 +37,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     pub(super) fn apply_sticky_first_fade_cold(
-        &self,
+        &mut self,
         i: usize,
         node_parent: Option<usize>,
         pinh: &mut Inh,
@@ -46,7 +46,7 @@ impl RuntimeCore {
         let mut c = *self.paint.inh_cold_of(pinh);
         if node_parent.is_some_and(|pr| pr + 1 == i) {
             pinh.opacity *= c.first_fade;
-            pinh.paint_opacity *= c.first_fade;
+            self.paint.update_inh_mod(pinh, |m| m.paint_opacity *= c.first_fade);
         }
         c.first_fade = 1.0;
         *pcold_buf = Some(c);
@@ -54,7 +54,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn apply_sticky_reveal_cold(&self, pr: usize, span: f32, pinh: &mut Inh) {
+    pub(super) fn apply_sticky_reveal_cold(&mut self, pr: usize, span: f32, pinh: &mut Inh) {
         let held = if self.tree.has_sticky {
             self.scroll
                 .stuck
@@ -65,7 +65,7 @@ impl RuntimeCore {
         };
         let shown = (held / span).clamp(0.0, 1.0);
         pinh.opacity *= shown;
-        pinh.paint_opacity *= shown;
+        self.paint.update_inh_mod(pinh, |m| m.paint_opacity *= shown);
     }
 
     /// Resolves an anchored overlay (`El::above`), returning `false` when unresolved and suppressed.
@@ -91,7 +91,9 @@ impl RuntimeCore {
             ) {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
                 let saved = self.anchored_inh(i, j, a, p, pinh, &mut pc);
+                let new_scale = saved.1;
                 *pcold_buf = Some(pc);
+                self.paint.update_inh_mod(pinh, |m| m.scale = new_scale);
                 self.paint.last_anchor_targets.insert(node_id, saved);
             } else if self.subtree_exiting(i)
                 && let Some((target, k, bounds)) =
@@ -110,6 +112,7 @@ impl RuntimeCore {
                     &mut pc,
                 );
                 *pcold_buf = Some(pc);
+                self.paint.update_inh_mod(pinh, |m| m.scale = k);
             } else {
                 // Never draw an anchored overlay at (0, 0) when its anchor cannot be resolved.
                 self.suppress_unresolved_anchor_cold(i, parent_cold, *pinh, *pcold_buf);
@@ -154,7 +157,7 @@ impl RuntimeCore {
         let root_dy = self.root_y_offset();
         let dest = self.motion.flight_inh(
             &self.tree.nodes,
-            &self.paint,
+            &mut self.paint,
             &self.scene,
             self.commit.commit_gen(),
             node_id,
@@ -208,9 +211,10 @@ impl RuntimeCore {
         if let Some((mask, _)) = *rounded {
             outer_clip = intersect(outer_clip, mask);
         }
+        let pmod = *self.paint.inh_mod_of(pinh);
         let (node_turn, turn_index) = compose_turn_scaled(
             &mut self.paint.turn_scratch,
-            pinh.turn,
+            pmod.turn,
             own_turn,
             ([r[0], r[1], w, h], outer_clip),
             gpu_presence_k.unwrap_or(1.0),
@@ -239,7 +243,7 @@ impl RuntimeCore {
         let direct_shape_turn = direct_turn.map(|(a, pv, _)| (a, pv));
         if matches!(direct_turn, Some((_, _, DirectTurn::Box { overlap: true })))
             && effective_opacity > 0.001
-            && (paint_own * pinh.paint_opacity < 0.999 || rounded.is_some() || *fade != [0.0; 4])
+            && (paint_own * pmod.paint_opacity < 0.999 || rounded.is_some() || *fade != [0.0; 4])
         {
             *isolate = true;
         }

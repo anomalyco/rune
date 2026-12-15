@@ -232,6 +232,7 @@ pub(super) fn render_window(
         let opacity = win.app.overlay_opacity();
         let rt = win.app.rt_mut();
         let clear = rt.clear_color_for([surf.wp as f32, surf.hp as f32]);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if opacity < 1.0 - 1e-4 {
             crate::overlay::headless::draw_ui_faded(
                 &mut surf.renderer,
@@ -244,6 +245,19 @@ pub(super) fn render_window(
                 opacity,
             );
         } else {
+            draw_ui(
+                &mut surf.renderer,
+                gpu,
+                &mut encoder,
+                view,
+                rt,
+                (surf.wp, surf.hp),
+                clear,
+            );
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = opacity;
             draw_ui(
                 &mut surf.renderer,
                 gpu,

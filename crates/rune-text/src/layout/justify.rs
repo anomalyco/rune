@@ -11,7 +11,7 @@
 //! testing, selection and decorations all come from Parley's justified layout as before.
 
 use parley::{Layout, PositionedLayoutItem};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::Ink;
 use rune_core::tok::{Family, TextStyle};

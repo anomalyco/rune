@@ -14,6 +14,11 @@ mod blocks;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
 mod bmp;
 mod cache;
+#[cfg(any(
+    not(feature = "icc"),
+    not(any(test, all(target_os = "macos", feature = "pdf-preview")))
+))]
+mod codec_stubs;
 #[doc(hidden)]
 pub mod color_info;
 mod contain;
@@ -37,10 +42,14 @@ mod gpu_upload;
 mod gpu_upload_tests;
 #[cfg(any(test, feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 mod gzip;
-#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "native-svg")), allow(dead_code))]
 mod header;
 mod heif;
+#[cfg(feature = "icc")]
 mod icc;
+#[cfg(not(feature = "icc"))]
+#[allow(unused_imports)]
+pub(crate) use codec_stubs::icc;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
@@ -48,6 +57,7 @@ mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
 mod image;
+mod jpeg_encode;
 mod jxl;
 pub(crate) mod ktx2;
 mod limits;
@@ -55,7 +65,10 @@ mod lottie;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
 mod mips;
+#[cfg(any(test, all(target_os = "macos", feature = "pdf-preview")))]
 mod pdf;
+#[cfg(not(any(test, all(target_os = "macos", feature = "pdf-preview"))))]
+pub(crate) use codec_stubs::pdf;
 #[doc(hidden)]
 pub mod pixels;
 #[doc(hidden)]
@@ -72,10 +85,134 @@ mod scaled;
 mod scaled_tests;
 mod shelf;
 mod slots;
+#[cfg(any(feature = "svg", feature = "native-svg"))]
 mod svg;
+#[cfg(not(any(feature = "svg", feature = "native-svg")))]
+mod svg {
+    use std::sync::Arc;
+
+    use crate::{ImageError, ImageLimits};
+
+    #[cfg(any(
+        test,
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
+    ))]
+    pub(crate) mod header;
+    pub(crate) mod sanitize;
+
+    /// Options for rasterizing an SVG or SVGZ document with [`crate::svg_rgba_with_options`].
+    #[derive(Clone, Debug)]
+    #[allow(dead_code)]
+    pub struct SvgRasterOptions {
+        max_side: u32,
+        limits: ImageLimits,
+        fonts: Vec<Arc<[u8]>>,
+        fallback_family: Option<Box<str>>,
+    }
+
+    impl SvgRasterOptions {
+        pub fn new(max_side: u32) -> Self {
+            Self {
+                max_side,
+                limits: ImageLimits::new(),
+                fonts: Vec::new(),
+                fallback_family: None,
+            }
+        }
+
+        pub fn font_bytes(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
+            self.fonts.push(bytes.into());
+            self
+        }
+
+        pub fn fallback_family(mut self, family: impl AsRef<str>) -> Self {
+            let trimmed = family.as_ref().trim();
+            if !trimmed.is_empty() {
+                self.fallback_family = Some(trimmed.into());
+            }
+            self
+        }
+
+        pub fn limits(mut self, limits: ImageLimits) -> Self {
+            self.limits = limits;
+            self
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn svg_disabled_error() -> ImageError {
+        ImageError("SVG images need rune's `svg` feature".into())
+    }
+
+    pub fn svg_rgba(_: &[u8], _: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn svg_rgba_with_size(
+        _: &[u8],
+        _: u32,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+    #[allow(dead_code)]
+    pub(crate) fn svg_preflight_dimensions(
+        bytes: &[u8],
+        limits: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        header::probe_dimensions(bytes, limits)
+    }
+
+    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+    #[allow(dead_code)]
+    pub(crate) fn svg_preflight_dimensions(
+        _: &[u8],
+        _: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn svg_rgba_with_size_and_limits(
+        _: &[u8],
+        _: u32,
+        _: ImageLimits,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    pub fn svg_rgba_with_options(
+        _: &[u8],
+        _: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+}
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+#[cfg(feature = "webp")]
 mod webp;
+#[cfg(not(feature = "webp"))]
+mod webp {
+    use crate::ImageError;
+
+    #[cold]
+    #[inline(never)]
+    pub fn encode_webp_lossless(
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<Vec<u8>, ImageError> {
+        Err(ImageError("WebP encoding needs rune's `webp` feature".into()))
+    }
+}
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
@@ -120,6 +257,7 @@ pub use heif::HeifError;
 pub use heif::heif_available;
 pub use heif::heif_release;
 pub use image::Image;
+pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
 pub use mips::downsample_rgba;
@@ -165,6 +303,9 @@ pub use svg::{SvgRasterOptions, svg_rgba_with_options};
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+#[cfg(feature = "native-svg")]
+#[doc(hidden)]
+pub use svg::native as native_svg;
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.

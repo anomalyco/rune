@@ -69,7 +69,7 @@ impl RuntimeCore {
                 (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
             });
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, self.paint.inh_mod_of(pinh).group)
         } else {
             0.0
         };
@@ -167,7 +167,9 @@ impl RuntimeCore {
                     shape,
                     color: base_c,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -211,7 +213,9 @@ impl RuntimeCore {
                     shape,
                     color: unpremul_to_color(ov, srgb),
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         } else if has_area {
@@ -231,7 +235,9 @@ impl RuntimeCore {
                     shape,
                     color: final_fill,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         }
@@ -402,7 +408,7 @@ impl RuntimeCore {
             i, r, exact_off, sc, cover, scale_motion, pcold.still.0, moving_to_one, gliding, shown,
         );
 
-        let group = group_lit(&self.scene, &self.tree.nodes[i], pinh.group);
+        let group = group_lit(&self.scene, &self.tree.nodes[i], self.paint.inh_mod_of(pinh).group);
 
         // Vector Shape -> diagnostic.
         if self.tree.nodes[i]
@@ -752,7 +758,9 @@ impl RuntimeCore {
                 shape,
                 color,
                 text_line_index: None,
+                text_bytes: None,
                 decoration_style: None,
+                composition_target: false,
             });
         }
         if needs_content_clip {

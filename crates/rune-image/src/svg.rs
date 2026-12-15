@@ -17,6 +17,9 @@ mod color;
 mod css;
 #[cfg(feature = "svg")]
 mod depth;
+#[cfg(feature = "native-svg")]
+#[doc(hidden)]
+pub mod native;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg"))))]
 pub(crate) mod header;
 mod options;
@@ -668,3 +671,7 @@ mod tests;
 #[cfg(all(test, feature = "svg-text"))]
 #[path = "svg_text_tests.rs"]
 mod text_tests;
+
+#[cfg(all(test, feature = "svg", feature = "native-svg"))]
+#[path = "svg/diff_tests.rs"]
+mod diff_tests;

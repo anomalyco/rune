@@ -22,7 +22,7 @@
 
 mod index;
 
-use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
+use rune_a11y::{ActionRequest, Node, NodeId, Role, TreeUpdate};
 
 use super::semantics::{
     ActivePane, AndroidNodeSemantics, CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT,

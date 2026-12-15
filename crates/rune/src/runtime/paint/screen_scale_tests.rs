@@ -4,7 +4,7 @@
 
 use std::mem::size_of;
 
-use super::{Inh, InhCold, inh_keys};
+use super::{Inh, InhCold, InhMod, inh_keys};
 use crate::el::{ScreenUnitOverride, Visual};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, KIND_DASHED, KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
@@ -779,7 +779,7 @@ fn paint_keep_inh_key_and_toggle_match_fresh_runtime() {
         .map(|&m| {
             let mut c = InhCold::DEFAULT;
             c.screen_units = m;
-            inh_keys(&base_inh, &c, false, (crate::render::NO_CLIP, crate::render::NO_CLIP))
+            inh_keys(&base_inh, &InhMod::DEFAULT, &c, false, (crate::render::NO_CLIP, crate::render::NO_CLIP))
         })
         .collect();
     for i in 0..keys.len() {

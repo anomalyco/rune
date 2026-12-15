@@ -34,6 +34,11 @@ pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
     record(|| Read::KeyboardResizesViewport(resizes));
 }
 
+/// Records a `Cx::window_focused` read for the memo building, if any.
+pub(crate) fn read_window_focused(focused: bool) {
+    record(|| Read::WindowFocused(focused));
+}
+
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
 /// building, if any.
 pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {

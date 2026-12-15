@@ -280,6 +280,7 @@ pub struct FindBar {
     max_len: Option<usize>,
     input_budget: Option<InputBudget>,
     dir: Option<Direction>,
+    input_trailing: Option<El>,
     options: Vec<El>,
     labels: Labels,
     hooks: Hooks,
@@ -301,6 +302,7 @@ impl FindBar {
             max_len: None,
             input_budget: None,
             dir: None,
+            input_trailing: None,
             options: Vec::new(),
             labels: Labels::default(),
             hooks: Hooks::default(),
@@ -365,6 +367,38 @@ impl FindBar {
         [some_into] close_shortcut(shortcut: impl Into<String>) => labels.close_shortcut;
         /// Whether to show the leading `k.glyph.search` icon inside the query input (default `true`).
         [set] show_search_icon(show: bool) => show_search_icon;
+        /// Trailing accessory placed inside the query [`TextInput`] via [`TextInput::trailing`]
+        /// (for example, a localized Clear [`IconButton`] shown while the query is non-empty).
+        ///
+        /// Unlike [`Self::option`], which appends controls outside the query input box alongside
+        /// the match status and Previous/Next buttons, `input_trailing` sits at the trailing edge
+        /// of the query input (`{input_key}/trailing`). When the bar is disabled, the control is
+        /// marked [`El::disabled`] automatically.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, Tx};
+        /// # use rune_kit_core::{ControlSize, FindBar, IconButton, IconButtonVariant, Kit};
+        /// # struct App { query: TextEdit }
+        /// # let s = App { query: TextEdit::new("rust") };
+        /// # let kit = Kit::neutral(true);
+        /// let mut bar = FindBar::new(&s.query).on_edit(|s: &mut App| &mut s.query);
+        /// if !s.query.text.is_empty() {
+        ///     bar = bar.input_trailing(
+        ///         IconButton::new(kit.glyph.clear)
+        ///             .variant(IconButtonVariant::GhostMuted)
+        ///             .control_size(ControlSize::Regular)
+        ///             .label("Clear search")
+        ///             .on_press(|s: &mut App, tx: &mut Tx| {
+        ///                 s.query.replace_text("");
+        ///                 tx.focus("query", false);
+        ///             })
+        ///             .build(&kit)
+        ///             .key("clear"),
+        ///     );
+        /// }
+        /// # drop(bar.build(&kit));
+        /// ```
+        [some] input_trailing(control: El) => input_trailing;
         /// Key for the inner query [`TextInput`] wrapper (default `"query"`).
         [some_into] input_key(key: impl Into<String>) => input_key;
         /// Marks the inner query input with [`TextInput::autofocus`].
@@ -450,6 +484,12 @@ impl FindBar {
         field = apply_opt(field, self.max_len, TextInput::max_len);
         field = apply_opt(field, self.input_budget, TextInput::input_budget);
         field = apply_opt(field, self.dir, TextInput::dir);
+        if let Some(mut trailing) = self.input_trailing {
+            if disabled {
+                trailing = trailing.disabled(true);
+            }
+            field = field.trailing(trailing);
+        }
 
         let btn = |glyph, label: Option<String>, fallback, shortcut: Option<String>, off| {
             let b = IconButton::new(glyph)
@@ -564,7 +604,8 @@ impl FindBar {
 
         if !disabled {
             // When focus is on a non-input control inside the bar (Previous/Next/Close/option
-            // toggle), bare Escape closes the bar while Enter stays on the focused button.
+            // toggle/input_trailing accessory), bare Escape closes the bar while Enter stays on
+            // the focused button.
             if let (Some(close_cb), Some(key_gate)) = (hooks.on_close, gate.clone()) {
                 bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if is_plain_escape(ev) {

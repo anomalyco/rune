@@ -1,9 +1,9 @@
-//! Presented-frame element picking, text hit-testing, line queries and virtual-list scroll anchor reads on [`Tx`].
+//! Presented-frame element picking, text hit-testing, line queries, virtual-list scroll anchor reads, and scroll-offset snapshots on [`Tx`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{AnchorReadFn, PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
+use crate::el::{AnchorReadFn, PickFn, PickRead, PickStackFn, ScrollOffsetReadFn, TextLineFn, TextOffsetFn};
 use crate::states::StateAccess;
 use crate::Tx;
 
@@ -59,16 +59,44 @@ impl Tx {
         self.pick_read_erased(Some(within.into()), x, y, pick, f);
     }
 
-    fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
-        let f: PickFn = Box::new(move |s, picked, tx| {
-            if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
-        });
+    #[inline(never)]
+    fn push_pick_element(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: PickFn) {
         self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
     }
 
+    #[inline(never)]
+    fn push_pick_stack(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: PickStackFn) {
+        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_text_offset(&mut self, key: String, x: f32, y: f32, f: TextOffsetFn) {
+        self.cold_mut().pick_reads.push(PickRead::TextOffset { key, x, y, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_text_line(&mut self, key: String, byte: usize, f: TextLineFn) {
+        self.cold_mut().pick_reads.push(PickRead::TextLine { key, byte, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_read_anchor(&mut self, key: String, f: AnchorReadFn) {
+        self.cold_mut().pick_reads.push(PickRead::Anchor { key, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    #[inline(never)]
+    fn push_read_scroll_offset(&mut self, key: String, f: ScrollOffsetReadFn) {
+        self.cold_mut().pick_reads.push(PickRead::ScrollOffset { key, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.push_pick_element(within, x, y, pick, Box::new(move |s, picked, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
+        }));
+    }
+
     fn pick_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
-        let f: PickFn = Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx));
-        self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+        self.push_pick_element(within, x, y, pick, Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx)));
     }
 
     /// Pick every element at window point (`x`, `y`) from the last presented frame, topmost first,
@@ -141,10 +169,9 @@ impl Tx {
     }
 
     fn pick_stack_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
-        let f: PickStackFn = Box::new(move |s, picked, tx| {
+        self.push_pick_stack(within, x, y, pick, Box::new(move |s, picked, tx| {
             if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
-        });
-        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+        }));
     }
 
     /// [`Self::elements_at`] delivering the active state via [`StateAccess`] so non-generic
@@ -171,13 +198,11 @@ impl Tx {
     }
 
     fn pick_stack_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
-        let f: PickStackFn = Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx));
-        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+        self.push_pick_stack(within, x, y, pick, Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx)));
     }
 
     fn pick_stack_read_any(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
-        let f: PickStackFn = Box::new(move |_, picked, tx| f(picked, tx));
-        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+        self.push_pick_stack(within, x, y, pick, Box::new(move |_, picked, tx| f(picked, tx)));
     }
 
     /// Hit-test window point (`x`, `y`) in points to a UTF-8 byte offset in the text or text
@@ -220,15 +245,9 @@ impl Tx {
         y: f32,
         f: impl FnOnce(&mut S, Option<usize>, &mut Tx) + 'static,
     ) {
-        let f: TextOffsetFn = Box::new(move |s, offset, tx| {
+        self.push_text_offset(key.into(), x, y, Box::new(move |s, offset, tx| {
             if let Some(s) = s.cast::<S>() { f(s, offset, tx); }
-        });
-        self.cold_mut().pick_reads.push(PickRead::TextOffset {
-            key: key.into(),
-            x,
-            y,
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        }));
     }
 
     /// [`Self::text_offset_at`] delivering the active state via [`StateAccess`] so non-generic
@@ -242,13 +261,7 @@ impl Tx {
         y: f32,
         f: impl FnOnce(StateAccess<'_>, Option<usize>, &mut Tx) + 'static,
     ) {
-        let f: TextOffsetFn = Box::new(move |s, offset, tx| f(StateAccess::new(s), offset, tx));
-        self.cold_mut().pick_reads.push(PickRead::TextOffset {
-            key: key.into(),
-            x,
-            y,
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        self.push_text_offset(key.into(), x, y, Box::new(move |s, offset, tx| f(StateAccess::new(s), offset, tx)));
     }
 
     /// The visual line holding byte `byte` of the text field named `key` (focused or not), as
@@ -285,14 +298,9 @@ impl Tx {
         byte: usize,
         f: impl FnOnce(&mut S, Option<crate::TextLine>, &mut Tx) + 'static,
     ) {
-        let f: TextLineFn = Box::new(move |s, line, tx| {
+        self.push_text_line(key.into(), byte, Box::new(move |s, line, tx| {
             if let Some(s) = s.cast::<S>() { f(s, line, tx); }
-        });
-        self.cold_mut().pick_reads.push(PickRead::TextLine {
-            key: key.into(),
-            byte,
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        }));
     }
 
     /// [`Self::text_line`] delivering the active state via [`StateAccess`] so non-generic
@@ -305,12 +313,7 @@ impl Tx {
         byte: usize,
         f: impl FnOnce(StateAccess<'_>, Option<crate::TextLine>, &mut Tx) + 'static,
     ) {
-        let f: TextLineFn = Box::new(move |s, line, tx| f(StateAccess::new(s), line, tx));
-        self.cold_mut().pick_reads.push(PickRead::TextLine {
-            key: key.into(),
-            byte,
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        self.push_text_line(key.into(), byte, Box::new(move |s, line, tx| f(StateAccess::new(s), line, tx)));
     }
 
     /// Read the current scroll anchor `(raw_row_key, offset)` of the live virtual list named
@@ -367,13 +370,9 @@ impl Tx {
         list_key: impl Into<String>,
         f: impl FnOnce(&mut S, Option<(String, f32)>, &mut Tx) + 'static,
     ) {
-        let f: AnchorReadFn = Box::new(move |s, anchor, tx| {
+        self.push_read_anchor(list_key.into(), Box::new(move |s, anchor, tx| {
             if let Some(s) = s.cast::<S>() { f(s, anchor, tx); }
-        });
-        self.cold_mut().pick_reads.push(PickRead::Anchor {
-            key: list_key.into(),
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        }));
     }
 
     /// [`Self::read_anchor`] delivering the active state via [`StateAccess`] so non-generic
@@ -385,11 +384,63 @@ impl Tx {
         list_key: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<(String, f32)>, &mut Tx) + 'static,
     ) {
-        let f: AnchorReadFn = Box::new(move |s, anchor, tx| f(StateAccess::new(s), anchor, tx));
-        self.cold_mut().pick_reads.push(PickRead::Anchor {
-            key: list_key.into(),
-            f: Rc::new(Cell::new(Some(f))),
-        });
+        self.push_read_anchor(list_key.into(), Box::new(move |s, anchor, tx| f(StateAccess::new(s), anchor, tx)));
+    }
+
+    /// Read the current scroll position ([`crate::ScrollPos`]) of the live scroll viewport named
+    /// `key` (a bare key, scoped key path, or a descendant inside one, symmetric with
+    /// [`Tx::scroll_to_y`](crate::Tx::scroll_to_y)).
+    ///
+    /// Runs `f` after this handler, before its view commit, with zero per-frame scroll cost and
+    /// without blocking `PoseOnly` retained-layer scrolling, so it captures an outgoing viewport's
+    /// scroll position before a tab or view switch unmounts it and runs synchronously inside
+    /// [`App::on_close`](crate::App::on_close) and [`App::on_quit`](crate::App::on_quit). The
+    /// snapshot carries `source: ScrollSource::None` (`offset`, `max`, `viewport`, `drawn`, and
+    /// `direction` match [`El::on_scroll_offset`](crate::El::on_scroll_offset)). `f` receives
+    /// `None` when `key` is missing, unmounted, exiting, or has no enclosing scroll viewport.
+    /// Call [`Tx::live_only`] inside `f` when nothing the view reads changed so the read does not
+    /// trigger a view commit. Queries queued by `f` itself wait until the next frame.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, ScrollPos, ScrollSpec, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { pos: Option<ScrollPos> }
+    ///
+    /// fn view(_: &State, _: &mut Cx<State>) -> El {
+    ///     col().key("scroll").size(120.0, 100.0).scroll(ScrollSpec { stick_bottom: false })
+    ///         .child(el().w_full().h(400.0))
+    /// }
+    ///
+    /// let mut rt = Runtime::new(State::default(), view, (120.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.read_scroll_offset("scroll", |s: &mut State, pos, _| s.pos = pos);
+    /// });
+    /// assert_eq!(rt.state.pos.unwrap().offset, [0.0, 55.0]);
+    /// ```
+    pub fn read_scroll_offset<S: 'static>(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<crate::ScrollPos>, &mut Tx) + 'static,
+    ) {
+        self.push_read_scroll_offset(key.into(), Box::new(move |s, pos, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, pos, tx); }
+        }));
+    }
+
+    /// [`Self::read_scroll_offset`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can read a scroll viewport's position without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_scroll_offset_erased(
+        &mut self,
+        key: impl Into<String>,
+        f: impl FnOnce(StateAccess<'_>, Option<crate::ScrollPos>, &mut Tx) + 'static,
+    ) {
+        self.push_read_scroll_offset(key.into(), Box::new(move |s, pos, tx| f(StateAccess::new(s), pos, tx)));
     }
 }
 

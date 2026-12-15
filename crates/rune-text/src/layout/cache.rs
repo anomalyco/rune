@@ -61,6 +61,7 @@ pub(crate) struct Cache<T> {
     used_gen_bytes: u64,
     oldest_prob_gen: u32,
     prob_bytes: u64,
+    last_global_epoch: u64,
 }
 
 impl<T> Cache<T> {
@@ -76,6 +77,7 @@ impl<T> Cache<T> {
             used_gen_bytes: 0,
             oldest_prob_gen: 0,
             prob_bytes: 0,
+            last_global_epoch: 0,
             map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
@@ -148,6 +150,12 @@ impl<T> Cache<T> {
         self.l1 = None;
         self.l1_len = self.map.len();
     }
+
+    #[inline(always)]
+    pub(crate) fn last_global_epoch(&self) -> u64 { self.last_global_epoch }
+
+    #[inline]
+    pub(crate) fn set_last_global_epoch(&mut self, epoch: u64) { self.last_global_epoch = epoch; }
 
     #[inline]
     pub(crate) fn total_bytes(&self) -> u64 {

@@ -1,0 +1,1 @@
+- Fixed macOS trackpad overscroll stretching excessively and staying stretched through AppKit momentum by adding a dedicated host-momentum desktop elastic overscroll curve (`10 pt` dead zone, `over / 20` stretch, exponential `(s0 + 0.31 * v * t) * e^(-12.5 * t)` rebound, and ignored AppKit momentum tail after bounce launch) while keeping in-bounds AppKit momentum 1:1. (#7496)

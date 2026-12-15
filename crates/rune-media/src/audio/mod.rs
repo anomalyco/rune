@@ -7,11 +7,17 @@
 //!
 //! Callers normally reach these types through `rune`, which re-exports them.
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple;
 mod buffer;
 pub(crate) mod clip;
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) mod coreaudio;
+#[cfg(target_os = "macos")]
+mod coreaudio_hal;
 pub(crate) mod input;
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(target_os = "linux")]
 mod linux;
 mod machine;
@@ -26,6 +32,7 @@ mod types;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     all(target_os = "windows", feature = "windows-media")
 )))]
 mod unsupported;
@@ -61,7 +68,7 @@ pub use waveform::{
     WaveformLevel, WaveformMipmap, WaveformProgress, WaveformState,
 };
 
-pub(crate) use spec::{OpenedSink, ReopenSpec, SinkDevice, SinkError, ValidatedSpec};
+pub(crate) use spec::{OpenedSink, ReopenSpec, SinkDevice, SinkError, SinkWaker, ValidatedSpec};
 
 use buffer::PcmBuffer;
 use machine::{Event, step};
@@ -72,6 +79,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use worker::{Inner, Shared, apply_event};
 
+#[cfg(target_os = "ios")]
+use ios as backend;
 #[cfg(target_os = "linux")]
 use linux as backend;
 #[cfg(target_os = "macos")]
@@ -79,6 +88,7 @@ use macos as backend;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "ios",
     all(target_os = "windows", feature = "windows-media")
 )))]
 use unsupported as backend;
@@ -337,13 +347,34 @@ impl AudioOutput {
 
     /// Starts or resumes playback without blocking.
     pub fn play(&self) {
-        self.apply_control(|_, now| Event::Play { now });
+        self.shared.sync_inline();
+        let now = (self.shared.clock)();
+        let rate = self.shared.sample_rate();
+        let outcome = {
+            let mut g = self.shared.lock_inner();
+            let mut outcome = apply_event(&mut g, rate, Event::Play { now });
+            if matches!(
+                g.phase,
+                machine::Phase::Playing { .. }
+                    | machine::Phase::Draining { .. }
+                    | machine::Phase::Interrupted { .. }
+            ) {
+                g.resume_requested = true;
+                outcome.wake_worker = true;
+            }
+            outcome
+        };
+        self.shared.finish_outcome(outcome);
+        self.shared.sync_inline();
     }
 
     /// Pauses playback without dropping queued audio: flushes the device immediately and rewinds
     /// unheard device-buffered frames (or rolls the pull callback cursor back to the heard frame).
     pub fn pause(&self) {
-        self.apply_control(|_, now| Event::Pause { now });
+        self.apply_control(|g, now| {
+            g.resume_requested = false;
+            Event::Pause { now }
+        });
     }
 
     /// Discards all queued and device-buffered audio and resets the playback clock (and pull
@@ -400,6 +431,19 @@ impl AudioOutput {
         self.shared.lock_inner().phase.is_playing()
     }
 
+    /// Whether playback is currently suspended by an operating-system audio-session interruption.
+    pub fn is_interrupted(&self) -> bool {
+        self.shared.sync_inline();
+        self.shared.lock_inner().phase.is_interrupted()
+    }
+
+    /// Whether a paused or interrupted stream was draining (`finish()` was called) and will
+    /// resume draining rather than normal playback.
+    pub(super) fn is_resume_draining(&self) -> bool {
+        self.shared.sync_inline();
+        self.shared.lock_inner().phase.is_resume_draining()
+    }
+
     /// Monotonic playback position snapshot (heard frames, accepted frames, heard duration,
     /// queued frames, and device latency).
     pub fn position(&self) -> AudioPosition {
@@ -453,7 +497,11 @@ impl AudioOutput {
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
+mod coreaudio_pool_tests;
+#[cfg(test)]
 mod coreaudio_tests;
+#[cfg(test)]
+mod interruption_tests;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]

@@ -8,7 +8,7 @@ mod read;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{

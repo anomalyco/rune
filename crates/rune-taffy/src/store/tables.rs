@@ -11,6 +11,7 @@ use taffy::tree::DetailedLayoutInfo;
 
 use super::UNMOUNTED;
 use super::slot::{INSET_INLINE_PAD, INSET_SIDE, INSET_ZERO, RetainedSlot};
+use super::uniform_grid::UniformGridCache;
 use crate::cache::{CacheOverflowPool, NO_OVERFLOW};
 use crate::style::CompactStyle;
 
@@ -54,7 +55,9 @@ pub(super) fn preserve_inline_inset(
 ) {
     if slot.inset_mode() == INSET_INLINE_PAD
         && let Some(old_pad) = slot.style.inline_length_padding()
-        && new_style.inline_length_padding().map(|p| p.map(f32::to_bits))
+        && new_style
+            .inline_length_padding()
+            .map(|p| p.map(f32::to_bits))
             != Some(old_pad.map(f32::to_bits))
     {
         resolved_insets.insert(slot_id as u64, old_pad);
@@ -96,6 +99,7 @@ pub(super) fn clear_slot_resources(
     slot_id: u32,
     cache_overflows: &mut CacheOverflowPool,
     grid_infos: &mut KeyMap<DetailedLayoutInfo>,
+    uniform_grids: &mut KeyMap<UniformGridCache>,
     resolved_insets: &mut KeyMap<[f32; 4]>,
 ) {
     if slot.cache_overflow != NO_OVERFLOW {
@@ -106,6 +110,9 @@ pub(super) fn clear_slot_resources(
     }
     if !grid_infos.is_empty() {
         grid_infos.remove(&(slot_id as u64));
+    }
+    if !uniform_grids.is_empty() {
+        uniform_grids.remove(&(slot_id as u64));
     }
     *slot = RetainedSlot::empty();
 }

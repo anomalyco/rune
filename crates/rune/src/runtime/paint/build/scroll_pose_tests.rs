@@ -32,12 +32,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
         for origin in [None, Some([0.5, 0.25])] {
             let a = resolve_scroll_pose_y(
                 &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             let b = resolve_scroll_pose_y(
                 &scene, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
-                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+                [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             assert_eq!(a.r_paint_exact.map(f32::to_bits), b.r_paint_exact.map(f32::to_bits));
@@ -52,12 +52,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
     // Verify custom scene anchor (y = 0.8) actually drives `pivot_y_px` when `origin` is None.
     let sp_custom = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     let sp_mid = resolve_scroll_pose_y(
         &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
-        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, &pcold_scroll, -24.75,
+        [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     assert_ne!(sp_custom.pivot_y_px, sp_mid.pivot_y_px, "custom scene anchor_frac.y must be preserved");

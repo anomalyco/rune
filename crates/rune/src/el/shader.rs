@@ -322,7 +322,7 @@ impl ElementShader {
     /// (`t_tex0`..`t_tex3`, up to [`MAX_SHADER_TEXTURES`]), stretched across the element's `0..1`
     /// UV space like [`El::pixels`]. Slots pushed past capacity are ignored.
     pub fn texture(mut self, pixels: &Pixels) -> Self {
-        if self.textures.len() < MAX_SHADER_TEXTURES {
+        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
             self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: None });
         }
         self
@@ -335,7 +335,7 @@ impl ElementShader {
     /// and respecting the element's [`El::surface_anchor`], [`El::surface_unscaled`], and
     /// [`El::image_filter`]. Slots pushed past capacity are ignored.
     pub fn texture_fit(mut self, pixels: &Pixels, fit: SurfaceFit) -> Self {
-        if self.textures.len() < MAX_SHADER_TEXTURES {
+        rune_render::upload::register_block_image(); if self.textures.len() < MAX_SHADER_TEXTURES {
             self.textures.push(ShaderTexture { pixels: pixels.clone(), fit: Some(fit) });
         }
         self

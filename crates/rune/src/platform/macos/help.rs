@@ -9,7 +9,7 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 struct Region {
     rect: [f32; 4],

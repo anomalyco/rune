@@ -317,12 +317,7 @@ impl RuntimeCore {
         None
     }
 
-    /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
-    /// starts (`Self::chain_start`: the topmost hit, or a scroll view inside it) up its ancestors,
-    /// the first that can still move that way, as Chromium chains a wheel's scroll. One at its end
-    /// passes the run to the one around it, so a short region inside a page never traps the wheel;
-    /// a viewport that only lies beneath (the timeline under an open menu, with or without a list
-    /// of its own, or under a raised panel) never takes it. A wheel's ease counts from where it heads.
+    /// Innermost vertical viewport in the hit chain that still has room to scroll along `dy`.
     pub(in crate::runtime) fn wheel_target(
         &self,
         x: f32,
@@ -397,6 +392,11 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
         snap_rigid: bool,
     ) {
+        if phased && !snap_rigid && self.uses_host_trackpad()
+            && self.host_trackpad_wheel_y(x, y, dy, mods, momentum, start)
+        {
+            return;
+        }
         self.wheel_input_begins();
         let Some(WheelPick {
             now,

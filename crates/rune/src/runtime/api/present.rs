@@ -226,7 +226,7 @@ impl RuntimeCore {
         self.paint
             .present
             .as_deref()
-            .map_or(crate::present::PoseFastPathState::Full, |p| *p.pose_state())
+            .map_or(crate::present::PoseFastPathState::Full, |p| p.pose_state().clone())
     }
 
     #[inline(never)]

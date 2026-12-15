@@ -2,7 +2,7 @@
 //! ASTC LDR and BC7 images loaded from KTX2 or supplied directly in memory via
 //! [`ImageCache::blocks`](crate::ImageCache::blocks).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::place::ImageFilter;
 use crate::{ColorGamut, Decoded, IMAGE_CACHES_GAUGE, ImageError, ImageLimits, MAX_ALLOC, MAX_SIDE};
@@ -184,6 +184,35 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32, max_alloc: u64) -> Res
     usize::try_from(bytes).map_err(|_| ImageError("image exceeds pixel budget".into()))
 }
 
+/// Lazy `OnceLock` hook for software ASTC/BC7 block decoding and straight-RGBA readback so
+/// binaries that never construct a [`BlockMipChain`] dead-strip `ktx2::astc` / `ktx2::bc7`.
+#[allow(clippy::type_complexity)]
+struct BlockDecodeHooks {
+    decode_raw: fn(BlockFormat, u32, u32, &[u8], bool, u64) -> Result<Vec<u8>, ImageError>,
+    decode_straight: fn(&BlockMipChain, usize, ColorGamut, bool) -> Option<(u32, u32, Vec<u8>)>,
+}
+
+static BLOCK_DECODE_HOOK: OnceLock<BlockDecodeHooks> = OnceLock::new();
+
+#[inline]
+fn register_block_decode_hooks() {
+    if BLOCK_DECODE_HOOK.get().is_some() {
+        return;
+    }
+    register_block_decode_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_block_decode_hooks_cold() {
+    BLOCK_DECODE_HOOK
+        .set(BlockDecodeHooks {
+            decode_raw: crate::ktx2::decode_blocks_to_rgba,
+            decode_straight: BlockMipChain::decode_level_straight_rgba_impl,
+        })
+        .ok();
+}
+
 /// Retained CPU block-compressed mip chain held inside `Decoded` without expanding to RGBA.
 pub(crate) struct BlockMipChain {
     pub(crate) format: BlockFormat,
@@ -200,6 +229,7 @@ impl BlockMipChain {
     /// Validates `blocks` against `limits` and wraps it into a block-backed [`Decoded`] without
     /// expanding any compressed block to RGBA.
     pub(crate) fn from_blocks(blocks: Blocks, limits: ImageLimits) -> Result<Decoded, ImageError> {
+        register_block_decode_hooks();
         if !blocks.format.is_valid() {
             return Err(ImageError(format!("unsupported block format: {:?}", blocks.format)));
         }
@@ -316,7 +346,10 @@ impl BlockMipChain {
         let bytes = self
             .level_bytes(level)
             .ok_or_else(|| ImageError("block mip level out of bounds".into()))?;
-        let rgba = crate::ktx2::decode_blocks_to_rgba(self.format, w, h, bytes, self.srgb, self.max_alloc)?;
+        let Some(hooks) = BLOCK_DECODE_HOOK.get() else {
+            return Err(ImageError("block decoder hook unregistered".into()));
+        };
+        let rgba = (hooks.decode_raw)(self.format, w, h, bytes, self.srgb, self.max_alloc)?;
         Ok((w, h, rgba))
     }
 
@@ -331,6 +364,16 @@ impl BlockMipChain {
     /// `Image::frame_rgba`) or converted to clamped sRGB (when `convert_to_srgb` is true, for
     /// `Image::to_rgba` and `Image::mip_to_rgba`).
     pub(crate) fn decode_level_straight_rgba(
+        &self,
+        level: usize,
+        gamut: ColorGamut,
+        convert_to_srgb: bool,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let hooks = BLOCK_DECODE_HOOK.get()?;
+        (hooks.decode_straight)(self, level, gamut, convert_to_srgb)
+    }
+
+    fn decode_level_straight_rgba_impl(
         &self,
         level: usize,
         gamut: ColorGamut,

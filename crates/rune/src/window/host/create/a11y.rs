@@ -3,9 +3,40 @@
 
 use super::*;
 
+/// Whether host window accessibility adapter creation is enabled for this process.
+pub(super) const fn a11y_adapter_allowed(env_disabled: bool) -> bool {
+    !env_disabled
+}
+
+/// Initial deferred/eager accessibility start state when a native window is created.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(super) const fn initial_a11y_start(assistive_active: bool, env_disabled: bool) -> native::A11yStart {
+    if env_disabled || assistive_active {
+        native::A11yStart::Made
+    } else {
+        native::A11yStart::AfterFirstFrame
+    }
+}
+
+/// Whether a deferred Windows/Linux accessibility adapter is still owed after the first frame.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[cfg_attr(any(target_os = "macos", not(feature = "accessibility")), allow(dead_code))]
+pub(super) fn a11y_owed_for(start: native::A11yStart, first_frame_ready: bool, env_disabled: bool) -> bool {
+    !env_disabled && start.owed(first_frame_ready)
+}
+
+/// Whether macOS post-frame setup should create the deferred accessibility adapter.
+#[cfg(any(target_os = "macos", all(test, any(target_os = "windows", target_os = "linux"))))]
+pub(super) fn macos_post_frame_needs_a11y(start: native::A11yStart, has_adapter: bool, env_disabled: bool) -> bool {
+    !env_disabled && start == native::A11yStart::AfterFirstFrame && !has_adapter
+}
+
 impl Host {
     /// UI Automation's (or AT-SPI's) accessibility adapter for the window.
     pub(in crate::window) fn a11y_adapter(&self, window: &Window) -> Option<crate::a11y::Adapter> {
+        if !a11y_adapter_allowed(crate::a11y::env_a11y_disabled()) {
+            return None;
+        }
         let handle = self.native_handle.clone();
         crate::a11y::Adapter::new(window, Arc::new(move || handle.send(WakeEvent::A11y)))
     }
@@ -14,7 +45,8 @@ impl Host {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
     pub(in crate::window) fn a11y_owed(&self) -> bool {
-        self.win.as_ref().is_some_and(|w| w.native.a11y_start.owed(w.first_frame.ready()))
+        let disabled = crate::a11y::env_a11y_disabled();
+        self.win.as_ref().is_some_and(|w| a11y_owed_for(w.native.a11y_start, w.first_frame.ready(), disabled))
     }
 
     /// The accessibility adapter a window opened without, in the first turn after its first frame
@@ -52,8 +84,9 @@ impl Host {
         if self.life.finished() {
             return;
         }
+        let disabled = crate::a11y::env_a11y_disabled();
         let need_a11y = self.win.as_ref().is_some_and(|w| {
-            w.native.a11y_start == native::A11yStart::AfterFirstFrame && w.a11y.is_none()
+            macos_post_frame_needs_a11y(w.native.a11y_start, w.a11y.is_some(), disabled)
         });
         if need_a11y {
             let adapter = self.win.as_ref().and_then(|w| self.a11y_adapter(&w.window));

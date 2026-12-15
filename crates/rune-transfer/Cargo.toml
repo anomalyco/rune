@@ -22,7 +22,6 @@ png = { workspace = true, optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true }
 rune-image = { workspace = true }
-rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

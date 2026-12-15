@@ -9,9 +9,10 @@ use crate::el::{
 };
 use crate::input::canvas_input::{MagnifyFn, TouchFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
+use crate::states::StateAccess;
 
 use super::{
-    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
+    A11yActionHandler, AnimCompleteFn, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
     MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
     WheelHandler, merge_chain_flags, take_chain_flags,
 };
@@ -480,6 +481,16 @@ impl El {
         self
     }
 
+    /// [`El::on_mount`] for a component that doesn't read the app's state, so it works in any app.
+    ///
+    /// Runs once when this element mounts into the tree, in the same frame before drawing. Call
+    /// [`Tx::live_only`] when the handler only updates [`Live`](crate::Live) values or schedules
+    /// work without changing what the view renders.
+    #[inline]
+    pub fn on_mount_any(self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.on_mount_handler(TxHandler::any(f))
+    }
+
     /// Runs `f` when an animation on this element started with
     /// [`AnimExt::completion`](crate::AnimExt::completion) settles (`finished == true`) or is
     /// interrupted, retargeted, or cancelled (`finished == false`).
@@ -489,12 +500,43 @@ impl El {
     /// without a completion token (`token == 0`) incur zero overhead, and unmounting this element
     /// drops the handler cleanly.
     pub fn on_anim_complete<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, u64, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.on_anim_complete = Some(Rc::new(move |s, token, finished, tx| {
+        self.set_on_anim_complete_inner(Rc::new(move |s, token, finished, tx| {
             f(crate::el::downcast::<S>(s), token, finished, tx);
-        }));
+        }))
+    }
+
+    /// [`El::on_anim_complete`] delivering the active state via [`StateAccess`] so non-generic
+    /// component builders can observe animation completions without naming the app's state type
+    /// `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped, or
+    /// [`StateAccess::downcast`] when `S` is required.
+    pub fn on_anim_complete_handler(
+        self,
+        f: impl Fn(StateAccess<'_>, u64, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_anim_complete_inner(Rc::new(move |s, token, finished, tx| {
+            f(StateAccess::new(s), token, finished, tx);
+        }))
+    }
+
+    /// [`El::on_anim_complete`] for a component that doesn't read the app's state, so it works in
+    /// any app.
+    pub fn on_anim_complete_any(
+        self,
+        f: impl Fn(u64, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_anim_complete_inner(Rc::new(move |_, token, finished, tx| {
+            f(token, finished, tx);
+        }))
+    }
+
+    #[inline(never)]
+    fn set_on_anim_complete_inner(mut self, f: AnimCompleteFn) -> Self {
+        self.handlers.on_anim_complete = Some(f);
         self
     }
 }

@@ -150,6 +150,7 @@ fn rapid_sequential_same_direction_fling_boosts_vertical_horizontal_ltr_and_rtl(
         id: list,
         horizontal: false,
         touch_origin: true,
+        curve: scroll_touch::StretchCurve::Touch,
     });
     fling_y(&mut rt, 3, 120.0, 260.0, -240.0, 0.20); // -6000 + (-3500) -> clamped to -8000
     assert!((rt.scroll.scrolls[&list].coast() - MAX_FLING_VELOCITY).abs() < 1e-3);

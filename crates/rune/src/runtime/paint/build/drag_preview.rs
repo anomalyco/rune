@@ -652,9 +652,10 @@ impl RuntimeCore {
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh_clips.1, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
+            let pmod = *self.paint.inh_mod_of(&pinh);
             let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let (screen_fit, own_sc, sc, _) = pose::resolve_screen_scale(
-                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still, ScaleMotion::Still,
+                n, screen_units, false, pmod.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still, ScaleMotion::Still,
             );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
@@ -662,11 +663,11 @@ impl RuntimeCore {
             };
             let centre = [pivot[0] + pinh.dx, pivot[1] + pinh.dy];
             let centre_to = [
-                pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pinh.scale,
-                pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pinh.scale,
+                pcold.anchor_to[0] + (centre[0] - pcold.anchor[0]) * pmod.scale,
+                pcold.anchor_to[1] + (centre[1] - pcold.anchor[1]) * pmod.scale,
             ];
             let (anchor, anchor_to) = if screen_fit == pose::ScreenFit::Box {
-                pose::rebase_screen_box(&mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
+                pose::rebase_screen_box(&mut self.paint.inh_mods, &mut pinh, &mut pcold, centre, centre_to, sc, 1.0)
             } else if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
@@ -698,12 +699,12 @@ impl RuntimeCore {
 
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
             let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s);
-            let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
+            let (node_turn, turn_index) = if pmod.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
                 let mut outer_clip = intersect(pinh_clips.0, clip);
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
-                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
+                compose_turn(&mut self.paint.turn_scratch, pmod.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
             let mut screen_r = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
             if let Some(t) = node_turn { screen_r = t.bbox(screen_r); }
@@ -781,12 +782,13 @@ impl RuntimeCore {
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) = (rounded, anchor, anchor_to, blur, screen_units, eff_brightness, eff_color_matrix, smart_invert_exempt);
             let clip_id = self.paint.store_inh_clips(if is_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
+            let mod_id = self.paint.store_inh_mod(if is_root { 0 } else { pinh.mod_id }, inh::InhMod {
+                paint_opacity: o, hit_opacity: 0.0, scale: sc, group: 0.0, mark: 0, turn: turn_index,
+            });
             self.paint.inh_scratch[i] = Inh {
-                opacity: effective_opacity, paint_opacity: o, hit_opacity: 0.0, scale: sc,
-                dx: pinh.dx, dy: pinh.dy, group: 0.0, mark: 0,
-                turn: turn_index, cold: cold_idx, rigid: pinh.rigid, scale_motion: ScaleMotion::Still,
+                opacity: effective_opacity, dx: pinh.dx, dy: pinh.dy, rigid: pinh.rigid,
+                cold: cold_idx, mod_id, clip_id, scale_motion: ScaleMotion::Still,
                 flags: Inh::pack_flags(false, false, false, skip_paint, false, snap_disabled || turn_index != 0, false, false),
-                clip_id,
             };
         }
 

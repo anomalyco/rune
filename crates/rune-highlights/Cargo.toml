@@ -13,7 +13,7 @@ unicode-ident = "1"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
-rustc-hash = { workspace = true }
+rune-core = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["RequestInit", "RequestMode", "Response", "Window"] }

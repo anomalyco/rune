@@ -383,6 +383,7 @@ impl BackdropFilterGpu {
         uber: &wgpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout, Option<crate::dxbc::Shaders>, bool) {
+        super::hooks::register_backdrop_blur();
         use crate::pipelines::cache;
         let device_cache = cache::for_device(device);
         let precompiled_flag = cache::pass_precompiled();

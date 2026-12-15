@@ -33,7 +33,7 @@ use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Val};
 use rune::{Color, El};
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::handle::PinGuard;
 use crate::script::Inner;
