@@ -43,6 +43,7 @@ const REC_FLAG_KEPT_COPY: u8 = 1 << 2;
 const REC_FLAG_LAYOUT_VIS: u8 = 1 << 3;
 const REC_FLAG_KEEP: u8 = 1 << 4;
 const REC_FLAG_TEXT_ELIDED: u8 = 1 << 5;
+const REC_FLAG_HAS_MARKER: u8 = 1 << 6;
 
 /// 24-bit `extra_base` sentinel when `range_mask == 0`, packed in `PaintRec::extra_base_and_slot`.
 pub(in crate::runtime::paint) const EXTRA_NONE: u32 = 0x00FF_FFFF;

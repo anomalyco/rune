@@ -410,8 +410,8 @@ fn layout_has_zero_notdef(ts: &mut TextSystem, sample: &str, expected_ptr: *cons
     let mut saw_ptr = false;
     for line in layout.lines() {
         for item in line.items() {
-            if let rune::text::parley::PositionedLayoutItem::GlyphRun(gr) = item {
-                if std::ptr::eq(gr.run().font().data.as_ref().as_ptr(), expected_ptr) {
+            if let rune::text::PositionedItem::GlyphRun(gr) = item {
+                if std::ptr::eq(gr.run().font().blob.as_ref().as_ptr(), expected_ptr) {
                     saw_ptr = true;
                 }
                 for g in gr.glyphs() {

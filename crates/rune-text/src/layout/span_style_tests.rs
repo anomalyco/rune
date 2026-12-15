@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::{Alignment, PositionedLayoutItem};
+use crate::{Alignment, PositionedItem};
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -13,8 +13,8 @@ use crate::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/web/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -26,11 +26,11 @@ fn font_name_of(font: &parley::FontData) -> String {
 }
 
 /// Returns `(text_range, family_name, glyph_ids)` for every shaped glyph run in `layout`.
-fn shaped_runs(layout: &parley::Layout<Ink>) -> Vec<(Range<usize>, String, Vec<u32>)> {
+fn shaped_runs(layout: &crate::BrokenParagraph) -> Vec<(Range<usize>, String, Vec<u32>)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let name = font_name_of(run.font());
             let gids: Vec<u32> = gr.glyphs().map(|g| g.id).collect();
@@ -40,11 +40,11 @@ fn shaped_runs(layout: &parley::Layout<Ink>) -> Vec<(Range<usize>, String, Vec<u
     out
 }
 
-fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -60,7 +60,7 @@ fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
     ids
 }
 
-fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+fn families_covering(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for (r, fam, _) in shaped_runs(layout) {
         if r.start < range.end && range.start < r.end && !out.contains(&fam) {
@@ -70,11 +70,11 @@ fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<S
     out
 }
 
-fn advance_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
+fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     let mut adv = 0.0f32;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -528,11 +528,11 @@ fn span_named_system_family_loads_lazily_when_installed() {
     assert_eq!(families_covering(&span, 3..6), elem_fams);
 }
 
-fn run_baselines(layout: &parley::Layout<Ink>) -> Vec<(f32, f32, f32)> {
+fn run_baselines(layout: &crate::BrokenParagraph) -> Vec<(f32, f32, f32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 out.push((gr.offset(), gr.advance(), gr.baseline()));
             }
         }
@@ -801,7 +801,7 @@ fn decorations_boxes_and_hit_testing_follow_shifted_baselines() {
     let flow = TextFlow::Single(&layout);
     let ib_a = flow.inline_range_boxes(0, 1);
     let ib_b = flow.inline_range_boxes(1, 2);
-    assert!(((ib_a[0].y0 - ib_b[0].y0) as f32 - shift).abs() <= 1.0);
+    assert!(((ib_a[0].y0 - ib_b[0].y0) - shift).abs() <= 1.0);
 
     // 5. Continuous selection `range_boxes` and hit-testing across shifted text.
     let sel = range_boxes(&layout, 0, 2, false);

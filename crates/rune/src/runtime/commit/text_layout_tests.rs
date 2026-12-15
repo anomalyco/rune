@@ -78,11 +78,11 @@ fn elision_inline_boxes_shift_after_empty_cut_before_content_end() {
     let mut inline_buf = Vec::new();
     e.spans_into(&spec.spans, &mut span_buf);
     e.inline_boxes_into(&spec.cold.inline_boxes, content.len(), &mut inline_buf);
-    let laid = ts.layout_cut_inline(&input, &drawn, &span_buf, &inline_buf, 2.0, None, parley::Alignment::Start, true);
+    let laid = ts.layout_cut_inline(&input, &drawn, &span_buf, &inline_buf, 2.0, None, crate::text::Alignment::Start, true);
     let placed_boxes = laid
         .lines()
         .flat_map(|l| l.items())
-        .filter(|it| matches!(it, parley::PositionedLayoutItem::InlineBox(_)))
+        .filter(|it| matches!(it, crate::text::PositionedItem::InlineBox(_)))
         .count();
     assert_eq!(placed_boxes, 5);
 }

@@ -215,6 +215,17 @@ impl RuntimeCore {
         // `El::matched` elements of this tree: (id, index, newly mounted).
         let mut arrivals = apply_scratch::take_cleared(&mut scratch.arrivals);
         let mut mounted = apply_scratch::take_cleared(&mut scratch.mounted);
+        let mut whole_mounted = apply_scratch::take_cleared(&mut scratch.whole_mounted);
+        if !next_summary.mount_whole.is_empty() && !first && !concealing && !tx.commit.lands() {
+            apply_scratch::mark_mounting_whole_subtrees(
+                &nodes,
+                &next_summary.mount_whole,
+                &next_summary.flags.portal_roots,
+                next_summary.flags.has_non_preorder(),
+                &self.scene,
+                &mut whole_mounted,
+            );
+        }
         // A flight this commit would re-aim that has as good as landed lands instead and rides
         // its parent, rather than set off again on a path that doesn't.
         let landing = if self.motion.flying.is_empty() { Vec::new() } else { self.motion.landing_flights(&self.scene, self.env.scale) };
@@ -334,6 +345,7 @@ impl RuntimeCore {
             if !nodes[i].hidden() && let Some((key, _)) = &nodes[i].matched {
                 arrivals.push((key.clone(), i, !was_present || was_exiting));
             }
+            let mount_whole_now = whole_mounted.get(i).copied().unwrap_or(false);
             if !was_present || was_exiting {
                 // Growth carries a row's entrance; an explicit transition adds to it. Under
                 // `animate_layout`, contents new to a row already in place enter on their own.
@@ -345,10 +357,10 @@ impl RuntimeCore {
                 let quiet_row = rides_row
                     && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting && !self.reduced_motion;
-                let already_initial = enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row;
+                let already_initial = enters_at_once || nodes[i].instant_entrances() || mount_whole_now || nodes[i].virtual_mount() || quiet_row;
                 let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
-                if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
+                if tracing && !first && (enters_unseen || instant_child_enter || mount_whole_now) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 // An instant entrance can still need a frame spring to follow a moving sibling.
                 let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount();
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
@@ -671,6 +683,7 @@ impl RuntimeCore {
                 instant,
                 riding,
                 hidden_snap,
+                mount_whole_enter: mount_whole_now && (!was_present || was_exiting),
                 first,
                 concealing,
                 keeps_flights,
@@ -705,8 +718,9 @@ impl RuntimeCore {
         live_by_id.clear();
         unseen_ids.clear();
         parent_slots.clear();
+        whole_mounted.clear();
         (scratch.concealed, scratch.arrivals, scratch.mounted, scratch.unseen_ids, scratch.parent_slots) = (concealed, arrivals, mounted, unseen_ids, parent_slots);
-        (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
+        (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh, scratch.whole_mounted) = (slid, top_moved, rides_y, parent_dh, whole_mounted);
         (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
         self.finalize_apply(
             app,

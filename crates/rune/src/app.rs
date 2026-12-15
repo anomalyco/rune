@@ -216,6 +216,7 @@ pub struct App<S: 'static> {
     pub(crate) window_backdrop: crate::WindowBackdrop,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) frame_latency: Option<u32>,
+    pub(crate) rest_after: std::time::Duration,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -281,6 +282,9 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
+        if spec.on_key.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
         let shared: Arc<Shared<S>> = Arc::default();
         shared.shortcuts.named(spec.title);
         App {
@@ -370,6 +374,7 @@ impl<S: 'static> App<S> {
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
+            rest_after: crate::window::rest::REST_AFTER,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,

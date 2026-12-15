@@ -193,6 +193,7 @@ impl Browser {
         let confirm_leave = pending.confirm_leave;
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
+        let rest_after = pending.rest_after;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -517,6 +518,7 @@ impl Browser {
                 doc_focused,
             ),
             rest: crate::window::Rest::default(),
+            rest_after,
             suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),

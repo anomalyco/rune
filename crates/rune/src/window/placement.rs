@@ -494,8 +494,8 @@ pub(in crate::window) fn sample_native_placement(
         .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
     #[cfg(x11)]
     let wayland = {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+        use winit::platform::wayland::WindowExtWayland;
+        window.is_wayland()
     };
     #[cfg(not(x11))]
     let wayland = false;

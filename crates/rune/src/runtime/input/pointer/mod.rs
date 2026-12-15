@@ -9,6 +9,7 @@ pub(crate) use telemetry::PointerTarget;
 mod drag;
 mod map;
 mod press;
+mod pressing;
 mod telemetry;
 pub(in crate::runtime) use telemetry::TelemetryState;
 pub(in crate::runtime) mod velocity;

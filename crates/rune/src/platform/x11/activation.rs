@@ -103,102 +103,15 @@ pub(crate) fn remove_message_chunks(token: &str) -> Option<Vec<StartupChunk>> {
 /// the window has no X11 handle, or the X server cannot be reached.
 #[cfg(x11)]
 pub(crate) fn activate(window: &winit::window::Window, token: &str) -> bool {
-    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::{
-        ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, WindowClass,
-        WindowWrapper,
-    };
+    use winit::platform::x11::WindowExtX11;
 
     let Some(chunks) = remove_message_chunks(token) else { return false };
-    let xwindow = match window.window_handle().ok().map(|h| h.as_raw()) {
-        Some(RawWindowHandle::Xlib(w)) => match u32::try_from(w.window) {
-            Ok(id) => id,
-            Err(_) => return false,
-        },
-        Some(RawWindowHandle::Xcb(w)) => w.window.get(),
-        _ => return false,
-    };
-    let screen_index = match window.display_handle().ok().map(|h| h.as_raw()) {
-        Some(RawDisplayHandle::Xlib(d)) => usize::try_from(d.screen).ok(),
-        Some(RawDisplayHandle::Xcb(d)) => usize::try_from(d.screen).ok(),
-        _ => None,
-    };
     let active_data = active_window_data(token);
-
-    super::query::with_connection(|q| {
-        super::query::classify_reply_or_id((|| -> Result<Option<()>, x11rb::errors::ReplyOrIdError> {
-            let Some(screen) = q.screen_info(screen_index) else { return Ok(None) };
-            let conn = &q.connection;
-
-            // Pipeline all three atom lookups into one round-trip.
-            let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
-            let begin_atom = conn.intern_atom(false, b"_NET_STARTUP_INFO_BEGIN")?;
-            let cont_atom = conn.intern_atom(false, b"_NET_STARTUP_INFO")?;
-            let active_atom = active_atom.reply()?.atom;
-            let begin_atom = begin_atom.reply()?.atom;
-            let cont_atom = cont_atom.reply()?.atom;
-
-            // EWMH `_NET_ACTIVE_WINDOW` ClientMessage:
-            // - destination: screen root window, propagate = false
-            // - event_mask: SubstructureRedirectMask | SubstructureNotifyMask
-            // - format: 32
-            // - window: the client window to activate (`xwindow`)
-            // - type_: `_NET_ACTIVE_WINDOW`
-            // - data.l[0]: source indication (1 = normal application)
-            // - data.l[1]: timestamp from `_TIME<ts>` (or 0 = CurrentTime)
-            // - data.l[2]: requestor's currently active window (0 = none)
-            // - data.l[3..5]: 0
-            let active_event = ClientMessageEvent::new(32, xwindow, active_atom, active_data);
-            conn.send_event(
-                false,
-                screen.root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                active_event,
-            )?
-            .ignore_error();
-
-            // Startup Notification Specification ("Sending a startup notification message"):
-            // create an unmapped override-redirect window whose XID identifies this broadcast
-            // sequence (no event_mask so destroying it does not queue unread DestroyNotify events
-            // on the shared connection), send 20-byte format-8 ClientMessages to the root window
-            // with PropertyChangeMask, then destroy the temporary window.
-            let sender = WindowWrapper::create_window(
-                conn,
-                screen.root_depth,
-                screen.root,
-                -100,
-                -100,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                screen.root_visual,
-                &CreateWindowAux::new().override_redirect(1),
-            )?;
-            for chunk in &chunks {
-                let message_type = match chunk.kind {
-                    StartupChunkKind::Begin => begin_atom,
-                    StartupChunkKind::Continue => cont_atom,
-                };
-                // Startup Notification ClientMessage:
-                // - destination: screen root window, propagate = false
-                // - event_mask: PropertyChangeMask
-                // - format: 8
-                // - window: temporary sender window XID
-                // - type_: `_NET_STARTUP_INFO_BEGIN` (first chunk) or `_NET_STARTUP_INFO` (rest)
-                // - data.b[0..20]: 20-byte chunk of the NUL-terminated UTF-8 message
-                let event = ClientMessageEvent::new(8, sender.window(), message_type, chunk.data);
-                conn.send_event(false, screen.root, EventMask::PROPERTY_CHANGE, event)?
-                    .ignore_error();
-            }
-            // Destroy the temporary window before flushing so DestroyWindow goes out immediately.
-            drop(sender);
-            conn.flush()?;
-            Ok(Some(()))
-        })())
-    })
-    .is_some()
+    let encoded: Vec<(bool, [u8; 20])> = chunks
+        .iter()
+        .map(|c| (matches!(c.kind, StartupChunkKind::Begin), c.data))
+        .collect();
+    window.activate_x11_startup(active_data, &encoded)
 }
 
 #[cfg(test)]

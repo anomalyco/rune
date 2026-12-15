@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use crate::fonts::blob::FontBlob as Blob;
 use rune_core::tok::{Family, TextStyle};
 
@@ -153,9 +153,9 @@ fn shaped_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextS
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
-            let family = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+            let family = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| {
                     use skrifa::MetadataProvider;

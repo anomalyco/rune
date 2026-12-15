@@ -135,18 +135,25 @@ pub(super) fn run_shuttered_frame(
             break;
         }
         if state.cpu.is_some() {
-            let paint_res = state.cpu.as_mut().unwrap().paint_runtime(win.app.rt_mut());
-            if let Err(hard) = paint_res {
-                state.record_error(format!("headless CPU renderer could not paint subframe ({})", hard.name()));
-                break;
-            }
+            let comp_anim = match state
+                .cpu
+                .as_mut()
+                .unwrap()
+                .paint_app(win.app.as_mut(), sub_dt, sub_update_ms)
+            {
+                Ok(anim) => anim,
+                Err(hard) => {
+                    state.record_error(format!("headless CPU renderer could not paint subframe ({})", hard.name()));
+                    break;
+                }
+            };
             #[cfg(test)]
             crate::tooling::headless::run_pool::note_headless_raster_frame();
             state.target_rendered_frame = Some(ctx.k);
             if is_last_sub {
                 state.cpu.as_ref().unwrap().answer_captures(win.app.rt_mut(), state.scale);
             }
-            any_animating |= animating;
+            any_animating |= animating || comp_anim;
             if is_first_sub && !state.crop_locked && ctx.k >= state.start_frame {
                 match crop::clip_rect_for(win.app.rt(), state.args, state.scale, (state.wp, state.hp), state.has_sink) {
                     Ok(rect) => {

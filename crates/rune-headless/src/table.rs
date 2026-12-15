@@ -16,6 +16,9 @@ mod builder_tests;
 #[cfg(test)]
 #[path = "table/edit_tests.rs"]
 mod edit_tests;
+#[cfg(test)]
+#[path = "table/selection_tests.rs"]
+mod selection_tests;
 
 pub use builder::{
     Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,

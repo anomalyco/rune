@@ -8,7 +8,7 @@ use rune::machine::Effects;
 use rune::{El, HasPopup};
 
 use super::calendar::DateConstraints;
-use super::value::{DateOrder, DateTimeValue, HourCycle, TimeValue};
+use super::value::{DateFieldFormat, DateOrder, DateTimeValue, HourCycle, TimeValue};
 
 static NEXT_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -490,7 +490,7 @@ impl TimeSpec {
 /// Sanitized configuration shared by [`DateField`](super::DateField) handlers.
 #[derive(Clone)]
 pub(crate) struct DateSpec {
-    pub order: DateOrder,
+    pub format: DateFieldFormat,
     pub constraints: DateConstraints,
     pub allow_empty: bool,
 }
@@ -498,7 +498,7 @@ pub(crate) struct DateSpec {
 /// Sanitized configuration shared by [`DateTimeField`](super::DateTimeField) handlers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DateTimeSpec {
-    pub order: DateOrder,
+    pub format: DateFieldFormat,
     pub time: TimeSpec,
     pub min: Option<DateTimeValue>,
     pub max: Option<DateTimeValue>,
@@ -507,7 +507,7 @@ pub(crate) struct DateTimeSpec {
 
 impl DateTimeSpec {
     pub(crate) fn normalized(
-        order: DateOrder,
+        format: DateFieldFormat,
         time: TimeSpec,
         min: Option<DateTimeValue>,
         max: Option<DateTimeValue>,
@@ -517,7 +517,7 @@ impl DateTimeSpec {
             other => other,
         };
         let allow_empty = time.allow_empty;
-        DateTimeSpec { order, time, min, max, allow_empty }
+        DateTimeSpec { format, time, min, max, allow_empty }
     }
 
     pub(crate) fn is_bounded(&self) -> bool {

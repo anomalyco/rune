@@ -96,6 +96,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) ime_purpose: ImePurpose,
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     pub(crate) ime_config_dirty: bool,
+    pub(crate) ime_reset_pending: bool,
     pub(crate) ime_cursor_dirty: bool,
 }
 

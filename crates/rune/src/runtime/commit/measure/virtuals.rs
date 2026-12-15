@@ -346,9 +346,9 @@ impl Measurement<'_> {
                     let key_diagnostics = &mut *self.key_diagnostics;
                     let splice_undo = &mut self.splice_undo;
                     let mut repair_path = String::new();
+                    let list_seed = crate::memo::virtual_list_seed(path);
                     let mut build = |i: usize, key: &str| {
-                        let tag = crate::memo::virtual_row_tag(path, key);
-                        let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+                        let mut row = crate::memo::in_virtual_row_lazy(list_seed, key, || rows.build_row(state, i));
                         // Memo rows already carry their key. Keep that allocation when it agrees
                         // with the source; the source still wins over any different builder key.
                         if row.key.as_deref() != Some(key) { row.set_key(key); }

@@ -227,8 +227,8 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     let n = &nodes[i];
     let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
-    (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
-        n.a11y.live, n.a11y.explicit_group).hash(&mut h);
+    (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
+        view.has_image_menu(i), n.a11y.live, n.a11y.explicit_group).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
         (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
@@ -701,6 +701,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
                 node.add_action(Ak::ScrollRight);
             }
         }
+    } else if !n.inert()
+        && view.allowed(i)
+        && !view.node_press_disabled(i)
+        && handlers.is_some_and(|h| h.on_press.is_some())
+    {
+        node.add_action(Ak::Click);
     }
     if w.scrolled && view.allowed(i) { node.add_action(Ak::ScrollIntoView); }
     node

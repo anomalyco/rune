@@ -26,7 +26,40 @@ impl Renderer {
         label: &str,
         blend: Option<rune_gpu::BlendState>,
     ) -> rune_gpu::RenderPipeline {
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, true)
+    }
+
+    /// Like [`Self::pipeline_with_blend`], routing to the auxiliary Vulkan disk cache (`vk-*.bin`)
+    /// so background pinned-kind shaders never bloat or desynchronize the uber cache (`vku-*.bin`).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) fn pipeline_with_aux_blend(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_with_blend_tier(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+        use_uber_cache: bool,
+    ) -> rune_gpu::RenderPipeline {
+        let pipeline_cache = if use_uber_cache {
+            cache::borrow_uber_pipeline_cache(device)
+        } else {
+            cache::borrow_pipeline_cache(device)
+        };
         let pipeline = shader.create_render_pipeline(
             device,
             &dxbc::RenderPipelineSpec {
@@ -46,7 +79,11 @@ impl Renderer {
             },
         );
         if pipeline_cache.is_some() {
-            cache::note_pipeline_compiled(device);
+            if use_uber_cache {
+                cache::note_uber_pipeline_compiled(device);
+            } else {
+                cache::note_pipeline_compiled(device);
+            }
         }
         pipeline
     }

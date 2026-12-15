@@ -358,9 +358,20 @@ fn dead_key_compose_emits_composed_text_and_suppresses_composing_and_cancelled()
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some(String::new())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some("\x07".into())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
 
-    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) and Escape (which only
-    // cancels the pending dead key), while still delivering other named keys such as Backspace.
-    assert_eq!(key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)), None);
+    // Cancelled compose suppresses Escape (which only cancels the pending dead key) while
+    // falling back to key_event_from for all other keys (e.g. "q", "/", Backspace).
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)),
+        Some(KeyEvent { key: Key::Text("q".into()), mods: none })
+    );
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, '/' as u32, "/".into(), none, Some(PhysicalKeyCode::IntlRo)),
+        Some(KeyEvent { key: Key::Text("/".into()), mods: none })
+    );
+    assert_eq!(
+        key_event_with_compose(ComposeOutcome::Cancelled, None, 0, String::new(), none, Some(PhysicalKeyCode::Semicolon)),
+        None
+    );
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Escape), 0x1b, "\x1b".into(), none, Some(PhysicalKeyCode::Escape)),
         None
@@ -455,11 +466,18 @@ fn physical_text_matches_window_host_for_chords_control_keys_and_compose() {
         Some(KeyEvent { key: Key::Command('v'), mods: ctrl })
     );
 
-    // Dead-key compose: Composing and Cancelled produce None; Composed carries the composed string.
+    // Dead-key compose: Composing and Cancelled-by-Escape produce None; non-Escape Cancelled
+    // falls back to the cancelling key's own text; Composed carries the composed string.
     assert_eq!(physical_text(true, &ComposeOutcome::Composing, "", ""), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composing, "a", "a"), None);
-    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "q", "q"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "q", "q").as_deref(), Some("q"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "/", "/").as_deref(), Some("/"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{8}", "\u{8}").as_deref(), Some("\u{8}"));
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "", ""), None);
+    assert_eq!(physical_text(false, &ComposeOutcome::Cancelled, "/", "/"), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{1b}", "\u{1b}"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "", "\u{1b}"), None);
+    assert_eq!(physical_text(true, &ComposeOutcome::Cancelled, "\u{1b}", ""), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composed(None), "a", "a"), None);
     assert_eq!(physical_text(true, &ComposeOutcome::Composed(Some(String::new())), "a", "a"), None);
     let composed = physical_text(true, &ComposeOutcome::Composed(Some("é".into())), "e", "e");

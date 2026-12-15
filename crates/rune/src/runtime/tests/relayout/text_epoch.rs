@@ -210,7 +210,7 @@ fn node_notdef_count<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
     let mut notdef = 0usize;
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::text::PositionedItem::GlyphRun(gr) = item {
                 for g in gr.glyphs() {
                     total += 1;
                     if g.id == 0 {

@@ -574,8 +574,8 @@ fn same(
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
     // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
     // not live in the `LayerEnd` marker bytes.
-    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some())
-        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some())) { return false; }
+    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some() || bins.layers[p as usize].cpu_effect)
+        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some() || prev.bins.layers[q as usize].cpu_effect)) { return false; }
     if marker {
         let new_ic = bins.scope.get(&n).and_then(|&p| match bins.layers[p as usize].show {
             Show::InlineCutout(slot) => Some((&bins.layers[p as usize], slot)),

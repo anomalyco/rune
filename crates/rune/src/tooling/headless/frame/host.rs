@@ -182,7 +182,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
         }
         if self.state.gpu.is_none() && self.state.cpu.is_none() {
-            let res = if self.state.has_comp {
+            let res = if self.state.has_comp && !self.app.compositor_supports_cpu() {
                 self.state
                     .ensure_gpu_with_policy(self.app, None, None, true)
                     .map_err(super::HeadlessGpuInitError::into_message)
@@ -259,17 +259,16 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 return false;
             }
             PreparedHeadlessFrame::Cpu(prepared) => {
-                let res = {
-                    let c = s.cpu.as_mut().unwrap();
-                    c.paint_runtime(self.app.rt_mut())
+                let comp_animating = match s.cpu.as_mut().unwrap().paint_app(self.app, info.dt, info.update_ms) {
+                    Ok(anim) => anim,
+                    Err(hard) => {
+                        s.record_error(format!(
+                            "headless CPU renderer could not paint frame ({})",
+                            hard.name()
+                        ));
+                        return false;
+                    }
                 };
-                if let Err(hard) = res {
-                    s.record_error(format!(
-                        "headless CPU renderer could not paint frame ({})",
-                        hard.name()
-                    ));
-                    return false;
-                }
                 #[cfg(test)]
                 super::super::run_pool::note_headless_raster_frame();
                 s.target_rendered_frame = Some(self.k);
@@ -293,7 +292,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         Err(err) => s.record_error(err),
                     }
                 }
-                return false;
+                return comp_animating;
             }
             PreparedHeadlessFrame::Gpu(prepared) => prepared,
         };

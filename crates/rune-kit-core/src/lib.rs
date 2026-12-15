@@ -72,8 +72,8 @@ pub use chart::{BarChart, LineChart};
 #[cfg(feature = "code-editor")]
 pub use code_editor::{
     CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
-    FoldLabel, FoldMap, FoldRange, GutterEvent, GutterPhase, IndentStyle, LineNumberGutter, SourceAnchor,
-    VisibleLineMetrics, VisualRow,
+    FoldLabel, FoldMap, FoldRange, GutterEvent, GutterLineFill, GutterPhase, IndentStyle, LineNumberGutter,
+    SourceAnchor, VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
@@ -98,6 +98,7 @@ pub use containers::list::ListItem;
 pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
+pub use containers::table::ColumnFit;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;
@@ -145,6 +146,7 @@ pub use controls::link::Link;
 pub use controls::link::LinkUnderline;
 pub use controls::link::LinkVariant;
 pub use controls::number_field::CodecDraft;
+pub use controls::number_field::DecimalSymbols;
 pub use controls::number_field::FixedDecimalCodec;
 pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
@@ -170,7 +172,9 @@ pub use controls::switch::Switch;
 pub use controls::text_input::TextArea;
 pub use controls::text_input::TextField;
 pub use controls::text_input::TextInput;
+pub use controls::time_field::DateFieldFormat;
 pub use controls::time_field::DateOrder;
+pub use controls::time_field::DateSep;
 pub use controls::time_field::DateTimeField;
 pub use controls::time_field::DateTimeFieldState;
 pub use controls::time_field::DateTimeValue;
@@ -364,7 +368,8 @@ pub use shell::WindowTitlebar;
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
     SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
-    SortableItemLayout, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove,
+    SortableItemLayout, SortableItemRole, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList,
+    SortableMove,
     SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
     watch_scroll_viewport,
 };

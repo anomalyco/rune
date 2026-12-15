@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, Layout, PositionedLayoutItem};
+use parley::FontFamilyName;
+use crate::{BrokenParagraph, PositionedItem};
 
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
@@ -11,7 +12,7 @@ use rune_core::tok::TextStyle;
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::fallback::Route;
 use crate::fonts::system_fonts::emoji_family_list;
-use crate::{Ink, Span};
+use crate::{Span};
 
 use super::{FetchStatus, OnDemandState};
 
@@ -50,11 +51,19 @@ fn family_covers_char(
     };
     let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
     let attributes = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
-    fonts.matching_faces(id, attributes).into_iter().any(|face| {
-        face.charmap_index()
-            .charmap(face.blob().as_ref())
-            .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
-    })
+    fonts
+        .for_each_matching_face(id, attributes, |face| {
+            if face
+                .charmap_index()
+                .charmap(face.blob().as_ref())
+                .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
+            {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .is_break()
 }
 
 fn match_uncovered(
@@ -84,7 +93,7 @@ pub(super) fn collect_matching_urls(
     state: &mut OnDemandState,
     aliases: &FamilyAliases,
     fonts: &FontCollection,
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     text: &str,
     style: TextStyle,
     spans: &[Span],
@@ -219,7 +228,7 @@ pub(super) fn collect_matching_urls(
     if state.has_idle_fallback_rules() {
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else {
+                let PositionedItem::GlyphRun(gr) = item else {
                     continue;
                 };
                 let run = gr.run();
@@ -227,7 +236,7 @@ pub(super) fn collect_matching_urls(
                     continue;
                 }
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                let is_platform = crate::fonts::platform_face::is(run.font());
+                let is_platform = crate::fonts::platform_face::is_blob(run.font().blob.id());
                 #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
                 let is_platform = false;
 

@@ -12654,3 +12654,43 @@ test('focusA11y updates geometry-only moves in place without flipping focusTurn 
         bridge.destroy(h);
     }
 });
+
+test('syncA11y allows click on aria-disabled mirror button only when dp is true and never on custom actions', () => {
+    const { events, h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/upgrade', r: [0, 0, 120, 32], t: 'Upgrade', dis: true, dp: true },
+            { k: 'button', p: '#0/locked', r: [0, 36, 120, 32], t: 'Locked', dis: true },
+            { k: 'button', p: '#0/custom', r: [0, 72, 120, 32], t: 'Extra', ca: 'extra', dis: true, dp: true },
+        ]));
+
+        const upgrade = h.a11yNodes.get('button:#0/upgrade');
+        const locked = h.a11yNodes.get('button:#0/locked');
+        const custom = h.a11yNodes.get('button:#0/custom\x1fextra');
+
+        assert.equal(upgrade.getAttribute('aria-disabled'), 'true');
+        assert.equal(locked.getAttribute('aria-disabled'), 'true');
+        assert.equal(custom.getAttribute('aria-disabled'), 'true');
+
+        events.length = 0;
+        upgrade.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'a11y_press', path: '#0/upgrade' }]);
+
+        events.length = 0;
+        locked.dispatchEvent({ type: 'click', preventDefault() {} });
+        custom.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [], 'non-pressable aria-disabled and custom-action buttons must not fire');
+
+        // Clearing dp in-place immediately blocks clicks again while keeping aria-disabled="true".
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/upgrade', r: [0, 0, 120, 32], t: 'Upgrade', dis: true },
+        ]));
+        assert.equal(h.a11yNodes.get('button:#0/upgrade'), upgrade);
+        assert.equal(upgrade.getAttribute('aria-disabled'), 'true');
+        events.length = 0;
+        upgrade.dispatchEvent({ type: 'click', preventDefault() {} });
+        assert.deepEqual(events, [], 'clearing dp must stop firing a11y_press');
+    } finally {
+        bridge.destroy(h);
+    }
+});

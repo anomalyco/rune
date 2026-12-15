@@ -39,9 +39,9 @@ pub(super) struct Counts {
 
 pub(crate) struct BindGroupLayout {
     /// Sorted by binding.
-    entries: Arc<[wgpu::BindGroupLayoutEntry]>,
+    pub(super) entries: Arc<[wgpu::BindGroupLayoutEntry]>,
     /// `false` when validation failed or returned from an out-of-bounds `get_bind_group_layout`.
-    valid: bool,
+    pub(super) valid: bool,
 }
 
 pub(crate) struct PipelineLayout {
@@ -95,6 +95,16 @@ impl LayoutRaw {
 
 pub(crate) struct BindGroup {
     pub(super) raw: Arc<GroupRaw>,
+}
+
+impl GroupRaw {
+    pub(super) fn new_for_device(device_id: usize, live: Live) -> Self {
+        Self {
+            device_id,
+            live: Some(live),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -157,7 +167,7 @@ send_sync!(GroupRaw);
 super::shader::debug_stub!(BindGroupLayout, PipelineLayout, LayoutRaw, BindGroup, GroupRaw);
 
 /// The bind target an entry takes in a stage, advancing `counts` with overflow checks.
-fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<BindTarget, String> {
+pub(super) fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<BindTarget, String> {
     let mut target = BindTarget::default();
     if entry.count.is_some() {
         let Some(next) = counts.buffers.checked_add(1) else {

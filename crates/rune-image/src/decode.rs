@@ -9,9 +9,9 @@ use crate::animated;
 use crate::avif;
 use crate::heif;
 use crate::jxl;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
 mod gif;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "jpeg"))]
 pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
@@ -19,7 +19,7 @@ mod png;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod queue;
 mod raster;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
 mod webp;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use queue::{
@@ -29,6 +29,8 @@ pub(crate) use queue::{
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
 pub(crate) use png::png_buffer_to_rgba8;
+#[cfg(feature = "svg-raster")]
+pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(
     feature = "png",
     all(
@@ -430,6 +432,7 @@ pub(crate) fn hash_limits(hash: &mut rune_core::blake3::Hasher, limits: ImageLim
         u8::from(limits.mips()),
         u8::from(limits.gpu_only()),
     ]);
+    hash.update(&limits.max_encoded_bytes().to_le_bytes());
 }
 
 #[cfg(test)]

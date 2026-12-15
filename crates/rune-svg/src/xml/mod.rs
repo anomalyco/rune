@@ -189,8 +189,12 @@ impl XmlDoc {
             prev_sibling: None,
             next_sibling: None,
         }];
-        let mut stack: Vec<(NodeId, Box<str>, Box<str>, Vec<(Box<str>, NsKind)>)> =
-            vec![(0, "".into(), "svg".into(), Vec::new())];
+        let mut stack: Vec<(NodeId, Box<str>, Box<str>, Vec<(Box<str>, NsKind)>)> = vec![(
+            0,
+            "".into(),
+            "svg".into(),
+            vec![("xlink".into(), NsKind::Xlink)],
+        )];
 
         while let Some(tok) = scanner.next_token()? {
             match tok {
@@ -284,6 +288,29 @@ impl XmlDoc {
             return Err(SvgError::new("SVG: unclosed XML element"));
         }
         Ok(Self { nodes, root: 0 })
+    }
+
+    /// When a fragment consists solely of a single root `<svg ...>...</svg>` element (ignoring
+    /// surrounding whitespace text), promotes that element to `self.root` so root attributes
+    /// inherit cleanly without triggering nested-`<svg>` double viewport transforms.
+    pub(crate) fn unwrap_single_svg_root(&mut self) {
+        let mut only_svg: Option<NodeId> = None;
+        for cid in self.children(self.root) {
+            match &self.nodes[cid as usize].kind {
+                NodeKind::Element { ns: NsKind::Svg, tag, .. } if tag.as_ref() == "svg" => {
+                    if only_svg.is_some() {
+                        return;
+                    }
+                    only_svg = Some(cid);
+                }
+                NodeKind::Text(t) if t.trim().is_empty() => {}
+                _ => return,
+            }
+        }
+        if let Some(svg_id) = only_svg {
+            self.root = svg_id;
+            self.nodes[svg_id as usize].parent = None;
+        }
     }
 
     #[inline]

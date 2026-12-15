@@ -681,6 +681,7 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
                 frame_reports,
                 observability: None,
                 rest,
+                rest_after: crate::window::state::rest::REST_AFTER,
                 damage,
                 trace,
                 trace_start: Some(now),

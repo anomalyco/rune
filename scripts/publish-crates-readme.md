@@ -19,6 +19,7 @@ Because Cargo does not inherit `[patch.crates-io]` from dependencies, add `rune-
 rune-ui = "={{VERSION}}"
 
 [patch.crates-io]
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }

@@ -373,16 +373,16 @@ pub(crate) fn push_highlight_boxes(
     out: &mut Vec<PaintedDeco>,
 ) {
     for (bb, _, line_idx) in custom.range_boxes_with_lines(range.start, range.end) {
-        let w = (bb.x1 - bb.x0) as f32;
+        let w = bb.x1 - bb.x0;
         if w <= 0.0 {
             continue;
         }
-        if (bb.y1 as f32) < rows.start || (bb.y0 as f32) > rows.end {
+        if (bb.y1) < rows.start || (bb.y0) > rows.end {
             continue;
         }
-        let x0 = origin[0] + bb.x0 as f32;
-        let top = (origin[1] + bb.y0 as f32 - vpad).round();
-        let bot = (origin[1] + bb.y1 as f32 + vpad).round();
+        let x0 = origin[0] + bb.x0;
+        let top = (origin[1] + bb.y0 - vpad).round();
+        let bot = (origin[1] + bb.y1 + vpad).round();
         let rect = [x0 - pad, top, w + 2.0 * pad, (bot - top).max(0.0)];
         out.push(
             PaintedDeco::new(Deco { rect, color, radius }, ring, byte)

@@ -52,40 +52,14 @@ pub(crate) fn encode_x11_aspect_ratio(ratio: (f32, f32)) -> Option<(i32, i32)> {
 
 #[cfg(x11)]
 mod native {
-    use x11rb::errors::ReplyError;
-    use x11rb::properties::{AspectRatio, WmSizeHints};
-    use x11rb::protocol::xproto::AtomEnum;
+    use winit::platform::x11::WindowExtX11;
 
     use super::encode_x11_aspect_ratio;
 
-    fn x11_window_id(window: &winit::window::Window) -> Option<u32> {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok(),
-            RawWindowHandle::Xcb(w) => Some(w.window.get()),
-            _ => None,
-        }
-    }
-
-    /// Updates `WM_NORMAL_HINTS` `PAspect` (`min_aspect = max_aspect`) for an X11 window,
-    /// preserving all other size hints (min/max size, increments, gravity). No-op off X11.
+    /// Updates `WM_NORMAL_HINTS` `PAspect` (`min_aspect = max_aspect`) on `rune-window`'s
+    /// primary X11 connection and persists it across future `WM_NORMAL_HINTS` rewrites.
     pub(crate) fn set_aspect_ratio(window: &winit::window::Window, ratio: Option<(f32, f32)>) {
-        let Some(xwindow) = x11_window_id(window) else { return };
-        let aspect = ratio.and_then(encode_x11_aspect_ratio).map(|(numerator, denominator)| {
-            let pair = AspectRatio { numerator, denominator };
-            (pair, pair)
-        });
-        super::super::query::with_connection(|q| {
-            super::super::query::classify_reply((|| -> Result<Option<()>, ReplyError> {
-                let conn = &q.connection;
-                let mut hints = WmSizeHints::get(conn, xwindow, AtomEnum::WM_NORMAL_HINTS)?
-                    .reply()?
-                    .unwrap_or_default();
-                hints.aspect = aspect;
-                hints.set(conn, xwindow, AtomEnum::WM_NORMAL_HINTS)?.check()?;
-                Ok(Some(()))
-            })())
-        });
+        window.set_x11_aspect_ratio(ratio.and_then(encode_x11_aspect_ratio));
     }
 }
 

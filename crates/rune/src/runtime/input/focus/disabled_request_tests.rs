@@ -182,3 +182,144 @@ fn editable_text_input_keeps_focus_across_commits_via_locally_focusable() {
     );
     assert!(!rt.state.edit.focused);
 }
+#[test]
+fn unbound_focusable_text_input_keeps_focus_across_commits() {
+    #[derive(Default)]
+    struct State {
+        readonly: TextEdit,
+        aria_ro: TextEdit,
+        tick: u32,
+    }
+
+    fn ro_view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .key("root")
+            .size(240.0, 140.0)
+            .child(
+                text_input(&s.readonly, style)
+                    .key("readonly")
+                    .size(200.0, 36.0)
+                    .focusable(true),
+            )
+            .child(
+                text_input(&s.aria_ro, style)
+                    .key("aria-ro")
+                    .size(200.0, 36.0)
+                    .focusable(true)
+                    .aria_disabled(true),
+            )
+            .child(
+                el().key(format!("other-{}", s.tick))
+                    .size(80.0, 28.0)
+                    .focusable(true)
+                    .role("button"),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), ro_view, (240.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Tab into an unbound `.focusable(true)` input must survive subsequent view commits.
+    rt.key(KeyEvent { key: Key::Tab, mods: crate::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("readonly"));
+    assert!(!rt.state.readonly.focused, "unbound input has no on_edit accessor");
+
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("readonly"),
+        "unbound .focusable(true) input focused via Tab must retain focus across commits"
+    );
+
+    // 2. Explicit `tx.focus` on an unbound `.focusable(true)` input must survive commits.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(3.0 / 60.0);
+    assert_eq!(focused_key(&rt), None);
+
+    rt.update(|_, tx| tx.focus("readonly", true));
+    rt.frame(4.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("readonly"));
+
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(5.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("readonly"),
+        "unbound .focusable(true) input focused via tx.focus must retain focus across commits"
+    );
+
+    // 3. Clicking an unbound `.focusable(true).aria_disabled(true)` input must survive commits.
+    rt.pointer_down(40.0, 54.0);
+    rt.pointer_up(40.0, 54.0);
+    rt.frame(6.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aria-ro"));
+    assert!(!rt.state.aria_ro.focused);
+
+    rt.update(|s, _| s.tick = 3);
+    rt.frame(7.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("aria-ro"),
+        "unbound .focusable(true) input focused via click must retain focus across commits"
+    );
+}
+
+#[test]
+fn dropping_on_edit_without_focusable_evicts_focus_immediately() {
+    struct State {
+        edit: TextEdit,
+        bound: bool,
+        tick: u32,
+    }
+
+    fn toggle_view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let mut field = text_input(&s.edit, style).key("field").size(200.0, 36.0);
+        if s.bound {
+            field = field.on_edit(|st: &mut State| &mut st.edit);
+        }
+        col()
+            .key("root")
+            .size(240.0, 100.0)
+            .child(field)
+            .child(el().key(format!("tick-{}", s.tick)).size(10.0, 10.0))
+    }
+
+    let mut rt = Runtime::new(
+        State { edit: TextEdit::new("hello"), bound: true, tick: 0 },
+        toggle_view,
+        (240.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.edit.focused);
+
+    // Dropping `.on_edit` without `.focusable(true)` leaves `s.edit.focused == true` in model
+    // state, yet the unbound non-focusable node must lose focus immediately and not re-pin it.
+    rt.update(|s, _| {
+        s.bound = false;
+        s.tick = 1;
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.edit.focused, "model bit stays true once accessor is removed");
+    assert_eq!(
+        focused_key(&rt),
+        None,
+        "dropping .on_edit without .focusable(true) must evict focus immediately"
+    );
+
+    // A follow-up commit while `s.edit.focused` is still true must not re-pin focus either.
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        focused_key(&rt),
+        None,
+        "unbound non-focusable input with stale edit.focused == true must not re-acquire focus"
+    );
+}

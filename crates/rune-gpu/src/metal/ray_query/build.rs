@@ -415,9 +415,7 @@ pub(in super::super) fn encode_build<'a>(
     let device_id = shared.device_id();
     let error = encoder.with_rec(|rec| -> Option<(wgpu::ErrorFilter, String)> {
         // Ensure a live command buffer first so `Shared::recording > 0` freezes in-place Store writes.
-        if rec.pass_buffer().is_none() {
-            return None;
-        }
+        rec.pass_buffer()?;
         let mut scratch_cursor = 0u64;
         let mut blas_plans = Vec::with_capacity(blas_list.len());
         let mut building_blases =
@@ -460,7 +458,7 @@ pub(in super::super) fn encode_build<'a>(
 
         let use_residency_set = shared.use_residency_set();
         if !blas_plans.is_empty() {
-            let Some(cb) = rec.pass_buffer() else { return None };
+            let cb = rec.pass_buffer()?;
             let Some(as_enc) = shared.accel_encoder(cb) else {
                 rec.poison("Metal could not create an acceleration structure command encoder");
                 return None;
@@ -494,7 +492,7 @@ pub(in super::super) fn encode_build<'a>(
         }
 
         if !tlas_plans.is_empty() {
-            let Some(cb) = rec.pass_buffer() else { return None };
+            let cb = rec.pass_buffer()?;
             let Some(as_enc) = shared.accel_encoder(cb) else {
                 rec.poison("Metal could not create an acceleration structure command encoder");
                 return None;

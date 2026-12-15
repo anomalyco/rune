@@ -4,7 +4,7 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(all(test, wgpu_backend), direct_dx12), allow(dead_code, unused_imports))]
+#![cfg_attr(any(wgpu_backend, direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
 
 mod accel;
 mod caps;
@@ -35,6 +35,32 @@ pub use options::*;
 pub use pipeline::*;
 pub use surface::*;
 pub use texture::*;
+
+static NEXT_DEVICE_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Process-unique monotonic non-zero device identity shared across all direct backends.
+///
+/// Replaces `as_hal` pointer-address casts so renderer caches distinguish two logical devices even
+/// when created from separate instances on the same physical GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKey(pub core::num::NonZeroU64);
+
+impl DeviceKey {
+    /// Allocates the next process-unique non-zero [`DeviceKey`].
+    #[inline]
+    #[must_use]
+    pub fn next() -> Self {
+        let id = NEXT_DEVICE_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self(core::num::NonZeroU64::new(id.max(1)).expect("non-zero DeviceKey"))
+    }
+
+    /// Returns the raw non-zero numeric identifier.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+}
 
 /// Byte offset into a GPU buffer.
 pub type BufferAddress = u64;

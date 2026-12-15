@@ -94,8 +94,7 @@ pub mod windfoil_metallib;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod owned_residency_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod webgl_shader_tests;
+
 
 use draw::RunKind;
 #[cfg(feature = "frame-profile")]
@@ -197,7 +196,7 @@ pub use residency::{
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
 pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub use uber_wgsl::vulkan_shader_fingerprint;
+pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -516,7 +515,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, cfg!(target_os = "macos"))
+        Self::try_create(device, format, cfg!(any(target_os = "macos", target_os = "android")))
     }
 
     pub fn set_srgb_blend(&mut self, enabled: bool) {

@@ -46,6 +46,7 @@ pub(super) struct PendingApp {
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -119,10 +120,20 @@ pub(super) trait WebApp {
     }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
+    fn compositor_supports_cpu(&self) -> bool { false }
     fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn render_cpu_compositor(
+        &mut self,
+        _args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        crate::frame::compositor::CpuCompositorOutcome {
+            painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+            animating: false,
+        }
+    }
     fn release_compositor_gpu(&mut self);
     fn inspect_frame(&mut self);
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>);
@@ -534,6 +545,7 @@ impl<S: 'static> TypedWebApp<S> {
         let confirm_leave = app.confirm_leave;
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
+        let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -579,6 +591,7 @@ impl<S: 'static> TypedWebApp<S> {
             confirm_leave,
             ambient_period,
             unfocused_period,
+            rest_after,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -631,6 +644,10 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
+    fn compositor_supports_cpu(&self) -> bool {
+        self.compositor.as_ref().is_some_and(|c| c.supports_cpu())
+    }
+
     fn compositor_features(&self) -> rune_gpu::Features {
         self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
@@ -646,6 +663,15 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
         let compositor = self.compositor.as_deref_mut();
         self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
+    }
+
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let compositor = self.compositor.as_deref_mut();
+        self.rt
+            .in_turn_scope(|rt| crate::frame::compositor::render_cpu(compositor, rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {

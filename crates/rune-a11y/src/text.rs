@@ -550,6 +550,21 @@ impl<'a> TextPosition<'a> {
     }
 
     #[inline]
+    pub fn forward_to_page_start(&self) -> Self {
+        self.document_end()
+    }
+
+    #[inline]
+    pub fn forward_to_page_end(&self) -> Self {
+        self.document_end()
+    }
+
+    #[inline]
+    pub fn backward_to_page_start(&self) -> Self {
+        self.document_start()
+    }
+
+    #[inline]
     pub fn document_start(&self) -> Self {
         self.root_node.document_start()
     }

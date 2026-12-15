@@ -56,6 +56,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "alpha-kick", threshold: 0.01, means: "a watched element's effective opacity stepped off its active fade curve by more than max(this, 1/255) on an unchanged target or jumped by >= 0.25 in one frame" },
     Rule { kind: "ink-gap", threshold: 2.0, means: "visible ink dropped to near-zero across a watched track or rekeyed replacement before fading back in, or a clip edge stepped by more than this many pt" },
     Rule { kind: "exclusive-ink", threshold: 0.05, means: "two or more non-ancestor owners painted the same declared content above this effective opacity outside a conserved coincident crossfade, or a promised landing target was absent" },
+    Rule { kind: "handoff-jump", threshold: 0.5, means: "a continuous ink token changed owners more than this many pt off its path after accounting for scroll and shared ancestor motion" },
     Rule { kind: "premature-reveal", threshold: 0.02, means: "dependent content rose above this effective opacity before its prerequisite owner retired or settled at rest" },
     Rule { kind: "raster-seam", threshold: 0.125, means: "a retained text cell collapsed wrapped lines before its widening column arrived, or a promoted surface stepped regional luma by more than this fraction (32/255) in one frame" },
     Rule { kind: "detached-edge", threshold: 1.0, means: "a witnessed connector or graph edge endpoint drifted more than this many physical device px off its moving source or target node" },

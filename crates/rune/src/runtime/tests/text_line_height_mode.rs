@@ -1,7 +1,7 @@
 //! Headless Runtime tests for `LineHeightMode`, `El::line_height_mode`, `El::set_line_height_mode`,
 //! and `El::span_line_height_mode` / `SpanStyle::line_height_mode` (#3589).
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 
 use super::*;
 use crate::el::{col, rich, text, text_input};
@@ -181,7 +181,7 @@ fn el_line_height_modes_measure_layout_invalidate_and_cut() {
     let mut baselines = Vec::new();
     for line in top_layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 baselines.push(gr.baseline());
             }
         }
@@ -207,7 +207,7 @@ fn el_line_height_modes_measure_layout_invalidate_and_cut() {
         .line_height_mode(LineHeightMode::FontMetrics)
         .truncate();
     let cut_in = trunc_el.text.as_ref().unwrap().as_text_input(1.0, false);
-    let cut_l = rt.text.layout_cut(&cut_in, "comp…", &[], 1.0, None, parley::Alignment::Start, true);
+    let cut_l = rt.text.layout_cut(&cut_in, "comp…", &[], 1.0, None, crate::text::Alignment::Start, true);
     assert!(cut_l.height() < 28.0, "truncated FontMetrics height={}", cut_l.height());
 }
 

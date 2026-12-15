@@ -241,6 +241,7 @@ impl RuntimeCore {
                     last_seg: path.rsplit('/').next(),
                 }
             });
+            let menu_held = self.menu_held_input();
             let store = self.scene.store();
             for i in (0..n_nodes).rev() {
                 if !self.paint.cache_inside_scratch[i] { continue; }
@@ -289,7 +290,7 @@ impl RuntimeCore {
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
-                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
+                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || menu_held == Some(i) || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
                     || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());

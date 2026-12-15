@@ -3,9 +3,6 @@
 
 use super::*;
 
-/// Bitmask for `Ink(u32)` horizontal monospace-cell centering shift (`rune-text::mono_cells`).
-const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
-
 /// Verifies that a single glyph pen `at_x = (p + rel) + gx` (matching `glyph_emit.rs:186`)
 /// lands in the exact same 1/256-pixel quantization bin on `p_prev` and `p_cur` (`d256 = d_int * 256.0`).
 /// Never short-circuits on matching `f32` exponents, because upstream `p_prev -> p_cur` rounding
@@ -57,8 +54,8 @@ fn outline_glyph_bins_invariant(
         for li in piece.line_range() {
             let Some(line) = piece.layout.get(li) else { break };
             for item in line.items() {
-                let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-                if (gr.style().brush.0 & MONO_SHIFT_MASK) != 0 {
+                let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
+                if gr.mono_shift_px() != 0.0 {
                     return false;
                 }
                 let mut rel = gr.offset();

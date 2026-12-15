@@ -197,11 +197,42 @@ impl Default for BreakParams<'_> {
     }
 }
 
+/// Per-line constraint returned by a caller-supplied callback during [`BrokenParagraph::rebreak_into_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct LineConstraint {
+    pub line_x: f32,
+    pub break_max: f32,
+    pub align_width: Option<f32>,
+    pub indent: f32,
+    pub char_cap: Option<u32>,
+}
+
+impl Default for LineConstraint {
+    fn default() -> Self {
+        Self {
+            line_x: 0.0,
+            break_max: f32::MAX,
+            align_width: None,
+            indent: 0.0,
+            char_cap: None,
+        }
+    }
+}
+
 /// Reusable scratch buffer for Stage-2 breaking.
 #[derive(Default)]
 pub struct BreakerScratch {
     raw_items: Vec<PendingItem>,
     sub_slices: Vec<(u32, u32, u32)>,
+}
+
+impl BreakerScratch {
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.raw_items.clear();
+        self.raw_items.shrink_to(0);
+        self.sub_slices.clear();
+        self.sub_slices.shrink_to(0);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +242,7 @@ pub(super) enum PendingItem {
 }
 
 /// Stage-2 broken paragraph sharing an immutable [`Arc<ShapedParagraph>`] with zero copies.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BrokenParagraph {
     pub shaped: Arc<ShapedParagraph>,
     pub lines: Vec<LineRecord>,
@@ -229,9 +260,65 @@ pub struct BrokenParagraph {
     pub max_width: Option<f32>,
 }
 
+impl Default for BrokenParagraph {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl BrokenParagraph {
+    /// Creates an empty [`BrokenParagraph`] backed by the shared empty [`ShapedParagraph`].
+    pub fn empty() -> Self {
+        Self {
+            shaped: ShapedParagraph::empty(),
+            lines: Vec::new(),
+            line_byte_ranges: Vec::new(),
+            items: Vec::new(),
+            glyph_slices: Vec::new(),
+            line_extras: Vec::new(),
+            large_line_item_lens: Vec::new(),
+            width: 0.0,
+            full_width: 0.0,
+            height: 0.0,
+            alignment: Alignment::Start,
+            max_width: None,
+        }
+    }
+
+    /// Clears all Stage-2 arrays while preserving `Vec` capacities and releasing the Stage-1 `Arc`.
+    pub fn clear(&mut self) {
+        self.shaped = ShapedParagraph::empty();
+        self.lines.clear();
+        self.line_byte_ranges.clear();
+        self.items.clear();
+        self.glyph_slices.clear();
+        self.line_extras.clear();
+        self.large_line_item_lens.clear();
+        self.width = 0.0;
+        self.full_width = 0.0;
+        self.height = 0.0;
+        self.alignment = Alignment::Start;
+        self.max_width = None;
+    }
+
     #[inline] pub fn is_rtl(&self) -> bool { self.shaped.base_level.is_rtl() }
     #[inline] pub fn line_count(&self) -> usize { self.lines.len() }
+    #[inline] pub fn len(&self) -> usize { self.lines.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.lines.is_empty() }
+    #[inline] pub fn width(&self) -> f32 { self.width }
+    #[inline] pub fn full_width(&self) -> f32 { self.full_width }
+    #[inline] pub fn height(&self) -> f32 { self.height }
+    #[inline] pub fn text_len(&self) -> usize { self.shaped.text_len as usize }
+    #[inline] pub fn layout_max_advance(&self) -> f32 { self.max_width.unwrap_or(f32::MAX) }
+    #[inline] pub fn alignment(&self) -> Alignment { self.alignment }
+    #[inline] pub fn shaped(&self) -> &Arc<ShapedParagraph> { &self.shaped }
+    #[inline] pub fn has_styles_or_lines(&self) -> bool {
+        !self.lines.is_empty() || !self.shaped.span_metrics.is_empty() || self.shaped.text_len > 0
+    }
+    #[inline]
+    pub fn inline_boxes(&self) -> impl ExactSizeIterator<Item = &super::InlineBox> + '_ {
+        self.shaped.inline_boxes.iter().map(|b| &b.inline_box)
+    }
 
     /// Lossless item range in `self.items` for line `line_idx`.
     #[inline]
@@ -266,6 +353,28 @@ impl BrokenParagraph {
         params: &BreakParams<'_>,
         scratch: &mut BreakerScratch,
     ) {
+        self.rebreak_inner(shaped, params, scratch, None::<fn(usize, usize) -> LineConstraint>);
+    }
+
+    /// Re-breaks `shaped` directly into `self` with per-line constraints (for indented blocks,
+    /// `LineLayout`, pretty wrapping, and multi-pass pill/span-box fixup).
+    pub fn rebreak_into_with(
+        &mut self,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+        scratch: &mut BreakerScratch,
+        constraint_for: impl FnMut(usize, usize) -> LineConstraint,
+    ) {
+        self.rebreak_inner(shaped, params, scratch, Some(constraint_for));
+    }
+
+    fn rebreak_inner<F: FnMut(usize, usize) -> LineConstraint>(
+        &mut self,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+        scratch: &mut BreakerScratch,
+        constraint_for: Option<F>,
+    ) {
         self.shaped = shaped;
         self.lines.clear();
         self.line_byte_ranges.clear();
@@ -274,18 +383,10 @@ impl BrokenParagraph {
         self.line_extras.clear();
         self.large_line_item_lens.clear();
         break_into_vecs(
-            &self.shaped,
-            params,
-            scratch,
-            &mut self.lines,
-            &mut self.line_byte_ranges,
-            &mut self.items,
-            &mut self.glyph_slices,
-            &mut self.line_extras,
-            &mut self.large_line_item_lens,
-            &mut self.width,
-            &mut self.full_width,
-            &mut self.height,
+            &self.shaped, params, scratch, &mut self.lines, &mut self.line_byte_ranges,
+            &mut self.items, &mut self.glyph_slices, &mut self.line_extras,
+            &mut self.large_line_item_lens, &mut self.width, &mut self.full_width,
+            &mut self.height, constraint_for,
         );
         self.alignment = params.alignment;
         self.max_width = params.max_width;
@@ -298,34 +399,8 @@ pub fn break_paragraph(
     params: &BreakParams<'_>,
     scratch: &mut BreakerScratch,
 ) -> Rc<BrokenParagraph> {
-    let mut bp = BrokenParagraph {
-        shaped,
-        lines: Vec::new(),
-        line_byte_ranges: Vec::new(),
-        items: Vec::new(),
-        glyph_slices: Vec::new(),
-        line_extras: Vec::new(),
-        large_line_item_lens: Vec::new(),
-        width: 0.0,
-        full_width: 0.0,
-        height: 0.0,
-        alignment: params.alignment,
-        max_width: params.max_width,
-    };
-    break_into_vecs(
-        &bp.shaped,
-        params,
-        scratch,
-        &mut bp.lines,
-        &mut bp.line_byte_ranges,
-        &mut bp.items,
-        &mut bp.glyph_slices,
-        &mut bp.line_extras,
-        &mut bp.large_line_item_lens,
-        &mut bp.width,
-        &mut bp.full_width,
-        &mut bp.height,
-    );
+    let mut bp = BrokenParagraph::empty();
+    bp.rebreak_into(shaped, params, scratch);
     Rc::new(bp)
 }
 
@@ -340,6 +415,7 @@ struct LineSink<'a> {
     line_y: f64,
     gap_cursor: usize,
     line_gaps: &'a [(usize, f64)],
+    isolate_cursor: align::IsolateCursor,
 }
 
 impl<'a> LineSink<'a> {
@@ -389,7 +465,7 @@ impl<'a> LineSink<'a> {
         let para_level = self.shaped.paragraph_level_at_byte(line_range.0);
 
         // Apply line-local UAX #9 Rule L1 BEFORE hanging whitespace & L2 visual reorder.
-        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level);
+        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level, matches!(reason, BreakReason::Regular | BreakReason::Emergency), &mut self.isolate_cursor);
 
         let overflow = match reason {
             BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
@@ -502,7 +578,7 @@ impl<'a> LineSink<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn break_into_vecs(
+fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     shaped: &ShapedParagraph,
     params: &BreakParams<'_>,
     scratch: &mut BreakerScratch,
@@ -515,6 +591,7 @@ fn break_into_vecs(
     out_width: &mut f32,
     out_full_width: &mut f32,
     out_height: &mut f32,
+    mut constraint_for: Option<F>,
 ) {
     let fit_plan = params.total_fit.as_ref().map(|(text, cfg)| {
         align::plan_total_fit(shaped, text, cfg, |para_idx, is_first| {
@@ -527,6 +604,7 @@ fn break_into_vecs(
     let mut sink = LineSink {
         shaped, lines, line_byte_ranges, items, glyph_slices, line_extras, large_line_item_lens,
         line_y: params.y_frac, gap_cursor: 0, line_gaps: params.line_gaps,
+        isolate_cursor: align::IsolateCursor::default(),
     };
     let mut cur = BreakerCursor::default();
     cur.reset_for_line(shaped);
@@ -536,7 +614,10 @@ fn break_into_vecs(
     let is_empty_layout = shaped.text_len == 0 && shaped.inline_boxes.is_empty();
     let (mut soft_break, mut emerg_break) = (None::<BreakerCursor>, None::<BreakerCursor>);
 
-    let constraints = |p_idx: usize, l_in_p: usize| -> (f32, f32, f32, Option<f32>) {
+    let mut constraints = |p_idx: usize, l_in_p: usize| -> LineConstraint {
+        if let Some(cb) = constraint_for.as_mut() {
+            return cb(p_idx, l_in_p);
+        }
         let indent = if p_idx == 0 && l_in_p == 0 { params.first_indent } else if l_in_p > 0 { params.hanging_indent } else { 0.0 };
         let (lx, mut lm) = params.line_boxes.iter().find(|&&(p, l, _, _)| p == p_idx && l == l_in_p)
             .map_or((0.0, params.max_width.unwrap_or(f32::MAX)), |&(_, _, x, w)| (x, w));
@@ -545,10 +626,11 @@ fn break_into_vecs(
             lm = fit.cap + indent;
             ao = Some(fit.width + indent);
         }
-        (lx, lm, indent, ao)
+        LineConstraint { line_x: lx, break_max: lm, align_width: ao, indent, char_cap: None }
     };
-    let (mut line_x, mut line_max, mut line_indent, mut align_ov) = constraints(0, 0);
-    let mut avail = if is_empty_layout { f32::MAX } else { line_max - line_indent };
+    let mut lc = constraints(0, 0);
+    let mut avail = if is_empty_layout { f32::MAX } else { lc.break_max - lc.indent };
+    let mut line_chars = 0_u32;
 
     while cur.item_idx < item_count {
         match shaped.logical_items[cur.item_idx as usize] {
@@ -556,14 +638,23 @@ fn break_into_vecs(
                 let sb = shaped.inline_boxes[bi as usize];
                 if sb.inline_box.kind == InlineBoxKind::OutOfFlow { cur.item_idx += 1; continue; }
                 let next_x = cur.x + sb.inline_box.width;
-                if next_x <= avail || !cur.text_wrap() {
+                let char_ok = lc.char_cap.is_none_or(|cap| line_chars < cap);
+                if (lc.char_cap.is_some() && char_ok) || (lc.char_cap.is_none() && (next_x <= avail || !cur.text_wrap())) {
                     cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
                     cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
                     cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
                     cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
                     cur.content_under = cur.content_under.max(sb.descent - sb.baseline_offset);
                     cur.item_idx += 1;
-                    if cur.text_wrap() { soft_break = Some(cur); }
+                    line_chars += 1;
+                    if lc.char_cap.is_some_and(|cap| line_chars >= cap) {
+                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                        soft_break = None; emerg_break = None; line_in_para += 1; line_chars = 0;
+                        lc = constraints(para_idx, line_in_para);
+                        avail = lc.break_max - lc.indent;
+                    } else if cur.text_wrap() {
+                        soft_break = Some(cur);
+                    }
                 } else {
                     let reason = if cur.x == 0.0 {
                         cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
@@ -572,10 +663,10 @@ fn break_into_vecs(
                         cur.item_idx += 1;
                         BreakReason::Emergency
                     } else { BreakReason::Regular };
-                    sink.commit(&mut cur, &mut start_item, &mut start_cluster, reason, line_x, line_max, line_indent, align_ov, scratch);
-                    soft_break = None; emerg_break = None; line_in_para += 1;
-                    (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                    avail = line_max - line_indent;
+                    sink.commit(&mut cur, &mut start_item, &mut start_cluster, reason, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                    soft_break = None; emerg_break = None; line_in_para += 1; line_chars = 0;
+                    lc = constraints(para_idx, line_in_para);
+                    avail = lc.break_max - lc.indent;
                 }
             }
             LogicalItem::TextRun(ri) => {
@@ -586,6 +677,7 @@ fn break_into_vecs(
                     let ci = cur.cluster_idx as usize;
                     let mut atom_end = ci + 1;
                     while atom_end < run.cluster_end as usize && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
+                    let atom_clusters = (atom_end - ci) as u32;
                     let c = shaped.clusters[ci];
                     let ws = c.whitespace();
                     let style_idx = shaped.cluster_style_index(ri as usize, ci);
@@ -598,11 +690,28 @@ fn break_into_vecs(
                         cur.flags |= BC_HAS_CONTENT;
                         cur.cluster_idx = atom_end as u32;
                         if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Explicit, line_x, line_max, line_indent, align_ov, scratch);
-                        soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
+                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Explicit, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                        soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0; line_chars = 0;
+                        lc = constraints(para_idx, line_in_para);
+                        avail = lc.break_max - lc.indent;
                         broke = true; break;
+                    }
+                    if let Some(cap) = lc.char_cap {
+                        cur.x += shaped.atom_raw_advance(ci, atom_end);
+                        cur.flags |= BC_HAS_CONTENT;
+                        if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
+                        if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
+                        cur.cluster_idx = atom_end as u32;
+                        line_chars += atom_clusters;
+                        if line_chars >= cap {
+                            if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
+                            sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                            soft_break = None; emerg_break = None; line_in_para += 1; line_chars = 0;
+                            lc = constraints(para_idx, line_in_para);
+                            avail = lc.break_max - lc.indent;
+                            broke = true; break;
+                        }
+                        continue;
                     }
                     if c.is_soft_wrap_before() && prev_wrap && cur.x != 0.0 { soft_break = Some(cur); }
                     else if overflow_wrap && prev_wrap && cur.x != 0.0 { emerg_break = Some(cur); }
@@ -616,17 +725,17 @@ fn break_into_vecs(
                         cur.cluster_idx = atom_end as u32;
                     } else if let Some(prev) = soft_break.take() {
                         cur = prev; emerg_break = None;
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, line_x, line_max, line_indent, align_ov, scratch);
-                        line_in_para += 1;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
+                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                        line_in_para += 1; line_chars = 0;
+                        lc = constraints(para_idx, line_in_para);
+                        avail = lc.break_max - lc.indent;
                         broke = true; break;
                     } else if let Some(prev) = emerg_break.take() {
                         cur = prev;
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, line_x, line_max, line_indent, align_ov, scratch);
-                        line_in_para += 1;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
+                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                        line_in_para += 1; line_chars = 0;
+                        lc = constraints(para_idx, line_in_para);
+                        avail = lc.break_max - lc.indent;
                         broke = true; break;
                     } else {
                         cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
@@ -642,8 +751,10 @@ fn break_into_vecs(
 
     let trailing_after_nl = sink.lines.last().is_some_and(|l| l.break_reason() == BreakReason::Explicit);
     if cur.has_content() || sink.lines.is_empty() || trailing_after_nl {
-        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, line_x, line_max, line_indent, align_ov, scratch);
+        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
     }
+    #[cfg(test)]
+    align::record_last_isolate_visits(sink.isolate_cursor.visits);
 
     let (mut width, mut full_width) = (0.0_f32, 0.0_f32);
     for (idx, line) in sink.lines.iter().enumerate() {

@@ -217,14 +217,24 @@ pub fn blur_atlas_composite() -> &'static str {
     )
 }
 
-/// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
-/// rotate automatically when any built-in shader changes.
-#[cfg(any(target_os = "android", target_os = "linux"))]
+/// Build-time digest covering only the Classic and Windfoil uber shaders so the startup-critical
+/// Vulkan uber pipeline cache (`vku-*.bin`) stays small and survives unrelated auxiliary shader edits.
+#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+pub fn vulkan_uber_shader_fingerprint() -> String {
+    let mut h = rune_core::blake3::Hasher::new();
+    for part in [CLASSIC_BLAKE3, WINDFOIL_BLAKE3] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Build-time digest covering Rune's 14 non-uber built-in WGSL shaders so the auxiliary Vulkan
+/// pipeline cache (`vk-*.bin`) rotates automatically when any secondary or effect shader changes.
+#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     for part in [
-        WINDFOIL_BLAKE3,
-        CLASSIC_BLAKE3,
         IMAGE_FAST,
         RECT_OPAQUE,
         RECT_FAST,

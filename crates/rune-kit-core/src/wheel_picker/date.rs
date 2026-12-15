@@ -287,6 +287,13 @@ impl<'a> DateWheel<'a> {
         self
     }
 
+    /// Derives the column display order from a BCP 47 or POSIX locale tag via
+    /// [`DateOrder::from_locale`].
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.order = DateOrder::from_locale(locale);
+        self
+    }
+
     /// Overrides the 12 month display names (for localization).
     pub fn month_names(mut self, names: [String; 12]) -> Self {
         self.month_names = Some(names);

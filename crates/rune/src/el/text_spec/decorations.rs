@@ -155,6 +155,26 @@ impl LineFill {
         self.start as usize..self.end as usize
     }
 
+    /// Background fill colour set by [`Self::bg`], if any.
+    pub const fn bg_color(&self) -> Option<Color> {
+        self.bg
+    }
+
+    /// Left vertical bar `(width, color)` set by [`Self::left_bar`], if any.
+    pub const fn left_bar_spec(&self) -> Option<(f32, Color)> {
+        self.left_bar
+    }
+
+    /// Corner radius in points for [`Self::bg`] (`6.0` by default).
+    pub const fn corner_radius(&self) -> f32 {
+        self.radius
+    }
+
+    /// Horizontal and vertical visual outsets `(outset_x, outset_y)` in logical points.
+    pub const fn outsets(&self) -> (f32, f32) {
+        (self.outset_x, self.outset_y)
+    }
+
     pub(crate) const fn is_visible(&self) -> bool {
         self.start < self.end && (self.bg.is_some() || self.left_bar.is_some())
     }

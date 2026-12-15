@@ -1,0 +1,1 @@
+- **Expose `MagnifyEvent::ticks` for Ctrl + wheel zoom (#7724):** `MagnifyEvent` now carries `pub ticks: Option<f32>` (and matching `.ticks(...)` builder), preserving raw vertical line/page notches (`Some(t)`) from notched Ctrl + mouse wheel zoom while reporting `None` for pixel-precise Ctrl + scroll and native trackpad/touchscreen pinches.

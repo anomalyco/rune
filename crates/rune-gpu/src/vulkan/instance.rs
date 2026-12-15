@@ -17,7 +17,8 @@ use super::device::VulkanDevice;
 use super::sync::VulkanQueue;
 use super::surface::VulkanSurface;
 use crate::types::{
-    Backend, DeviceDescriptor, Label, DeviceType, Features, InstanceFlags, Limits, PowerPreference,
+    AdapterInfo, Backend, DeviceDescriptor, DeviceType, Features, InstanceFlags, Label, Limits,
+    PowerPreference, PresentationTimestamp, TextureFormat, TextureFormatFeatures,
 };
 
 #[cfg(target_os = "linux")]
@@ -326,6 +327,14 @@ impl VulkanInstance {
         self.shared.enabled_extensions.contains(&name)
     }
 
+    /// Whether this instance was created via `VK_LUNARG_direct_driver_loading` exclusive mode.
+    #[must_use]
+    pub fn is_direct_driver_instance(&self) -> bool {
+        self.shared
+            .enabled_extensions
+            .contains(&vk::LUNARG_DIRECT_DRIVER_LOADING_NAME)
+    }
+
     /// Enumerates all Vulkan physical devices exposing a graphics-capable queue family.
     pub fn enumerate_adapters(&self) -> Result<Vec<VulkanAdapter>, VulkanError> {
         // SAFETY: `self.shared.raw` is a live `VkInstance`.
@@ -540,6 +549,7 @@ impl VulkanAdapter {
         limits.max_compute_workgroup_size_z = props.limits.max_compute_work_group_size[2];
         limits.max_compute_invocations_per_workgroup =
             props.limits.max_compute_work_group_invocations;
+        limits.max_immediate_size = props.limits.max_push_constants_size;
 
         // SAFETY: `physical_device` is valid on `instance.raw`.
         let vk_features = unsafe { instance.raw.get_physical_device_features(physical_device) };
@@ -581,6 +591,42 @@ impl VulkanAdapter {
     #[must_use]
     pub fn info(&self) -> &VulkanAdapterInfo {
         &self.info
+    }
+
+    /// Full `types::AdapterInfo` matching the unified backend facade.
+    #[must_use]
+    pub fn get_info(&self) -> AdapterInfo {
+        let mut info = AdapterInfo::new(self.info.device_type, Backend::Vulkan);
+        info.name = self.info.name.clone();
+        info.vendor = self.info.vendor;
+        info.device = self.info.device;
+        info.driver = "Vulkan".to_owned();
+        info
+    }
+
+    /// Returns `(vendor_id, device_id, pipeline_cache_uuid)` for disk pipeline-cache keying.
+    #[must_use]
+    pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
+        (
+            self.physical_properties.vendor_id,
+            self.physical_properties.device_id,
+            self.physical_properties.pipeline_cache_uuid,
+        )
+    }
+
+    #[must_use]
+    pub fn is_surface_supported(&self, surface: &VulkanSurface) -> bool {
+        surface.is_adapter_supported(self)
+    }
+
+    #[must_use]
+    pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        format.guaranteed_format_features(self.features)
+    }
+
+    #[must_use]
+    pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+        PresentationTimestamp::INVALID_TIMESTAMP
     }
 
     #[must_use]

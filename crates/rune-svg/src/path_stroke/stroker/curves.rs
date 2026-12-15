@@ -17,6 +17,7 @@ use super::reduce::{
     sharp_angle,
 };
 use super::{PathStroker, StrokeType, set_normal_unit_normal, set_normal_unit_normal2};
+use crate::path_stroke::SegmentsIter;
 use crate::path_stroke::geom::{
     NormalizedF32, NormalizedF32Exclusive, chop_cubic_at2, eval_cubic_pos_at,
     eval_cubic_tangent_at, eval_quad_at, eval_quad_tangent_at, find_cubic_cusp,
@@ -30,11 +31,11 @@ const CONIC_RECURSIVE_LIMIT: usize = 2;
 const RECURSIVE_LIMITS: [i32; 4] = [5 * 3, 26 * 3, 11 * 3, 11 * 3];
 
 impl PathStroker {
-    pub(super) fn quad_to(&mut self, p1: Point, p2: Point) {
+    pub(super) fn quad_to(&mut self, p1: Point, p2: Point, iter: Option<&SegmentsIter<'_>>) {
         let quad = [self.prev_pt, p1, p2];
         let (reduction, reduction_type) = check_quad_linear(&quad);
         if reduction_type == ReductionType::Point || reduction_type == ReductionType::Line {
-            self.line_to(p2, None);
+            self.line_to(p2, iter);
             return;
         }
         if reduction_type == ReductionType::Degenerate {
@@ -51,7 +52,7 @@ impl PathStroker {
         let mut normal_bc = Point::ZERO;
         let mut unit_bc = Point::ZERO;
         if !self.pre_join_to(p1, false, &mut normal_ab, &mut unit_ab) {
-            self.line_to(p2, None);
+            self.line_to(p2, iter);
             return;
         }
 
@@ -85,11 +86,17 @@ impl PathStroker {
         self.post_join_to(p2, normal_bc, unit_bc);
     }
 
-    pub(super) fn conic_to(&mut self, p1: Point, p2: Point, weight: f32) {
+    pub(super) fn conic_to(
+        &mut self,
+        p1: Point,
+        p2: Point,
+        weight: f32,
+        iter: Option<&SegmentsIter<'_>>,
+    ) {
         let conic = [self.prev_pt, p1, p2];
         let (reduction, reduction_type) = check_conic_linear(&conic, weight);
         if reduction_type == ReductionType::Point || reduction_type == ReductionType::Line {
-            self.line_to(p2, None);
+            self.line_to(p2, iter);
             return;
         }
         if reduction_type == ReductionType::Degenerate {
@@ -106,7 +113,7 @@ impl PathStroker {
         let mut normal_bc = Point::ZERO;
         let mut unit_bc = Point::ZERO;
         if !self.pre_join_to(p1, false, &mut normal_ab, &mut unit_ab) {
-            self.line_to(p2, None);
+            self.line_to(p2, iter);
             return;
         }
 
@@ -140,13 +147,19 @@ impl PathStroker {
         self.post_join_to(p2, normal_bc, unit_bc);
     }
 
-    pub(super) fn cubic_to(&mut self, pt1: Point, pt2: Point, pt3: Point) {
+    pub(super) fn cubic_to(
+        &mut self,
+        pt1: Point,
+        pt2: Point,
+        pt3: Point,
+        iter: Option<&SegmentsIter<'_>>,
+    ) {
         let cubic = [self.prev_pt, pt1, pt2, pt3];
         let mut reduction = [Point::ZERO; 3];
         let mut tangent_pt = Point::ZERO;
         let reduction_type = check_cubic_linear(&cubic, &mut reduction, Some(&mut tangent_pt));
         if reduction_type == ReductionType::Point || reduction_type == ReductionType::Line {
-            self.line_to(pt3, None);
+            self.line_to(pt3, iter);
             return;
         }
         if ReductionType::Degenerate <= reduction_type
@@ -171,7 +184,7 @@ impl PathStroker {
         let mut normal_cd = Point::ZERO;
         let mut unit_cd = Point::ZERO;
         if !self.pre_join_to(tangent_pt, false, &mut normal_ab, &mut unit_ab) {
-            self.line_to(pt3, None);
+            self.line_to(pt3, iter);
             return;
         }
 

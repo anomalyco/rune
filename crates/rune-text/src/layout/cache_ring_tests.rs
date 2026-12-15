@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use crate::{Ink, Layout, TextStyle, TextSystem};
+use crate::{BrokenParagraph, TextStyle, TextSystem};
 
 const MULTI_WIDTH_PARA: &str = "These words wrap across several lines at every width from narrow to wide, exercising multi-width flex and grid layout passes cleanly.";
 
@@ -11,7 +11,7 @@ fn spare_width_ring_reuses_32_distinct_widths_in_place_across_commits() {
     let style = TextStyle::new(14.0, 400.0);
 
     // Commit 0: populate 32 distinct wrapping widths of the same shape_key.
-    let mut ptrs0: HashSet<*const Layout<Ink>> = HashSet::with_capacity(32);
+    let mut ptrs0: HashSet<*const BrokenParagraph> = HashSet::with_capacity(32);
     for i in 0..32usize {
         let w = 100.0 + (i as f32) * 3.0;
         let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
@@ -25,7 +25,7 @@ fn spare_width_ring_reuses_32_distinct_widths_in_place_across_commits() {
 
     // Subsequent commits with 32 fresh widths must reuse every single Rc in place (0 clones, 0 shapes).
     for commit in 1..=3usize {
-        let mut ptrs: HashSet<*const Layout<Ink>> = HashSet::with_capacity(32);
+        let mut ptrs: HashSet<*const BrokenParagraph> = HashSet::with_capacity(32);
         for i in 0..32usize {
             let w = 100.5 + (commit as f32) * 0.25 + (i as f32) * 3.0;
             let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
@@ -59,9 +59,9 @@ fn spare_width_ring_never_steals_pinned_entries_and_reuses_remaining_unpinned() 
     let style = TextStyle::new(14.0, 400.0);
 
     // Commit 0: create 32 distinct widths, pinning 4 of them across the commit boundary.
-    let mut pinned: Vec<(Rc<Layout<Ink>>, Option<crate::LayoutId>, usize)> = Vec::new();
-    let mut pinned_ptrs: HashSet<*const Layout<Ink>> = HashSet::new();
-    let mut unpinned_ptrs: HashSet<*const Layout<Ink>> = HashSet::new();
+    let mut pinned: Vec<(Rc<BrokenParagraph>, Option<crate::LayoutId>, usize)> = Vec::new();
+    let mut pinned_ptrs: HashSet<*const BrokenParagraph> = HashSet::new();
+    let mut unpinned_ptrs: HashSet<*const BrokenParagraph> = HashSet::new();
     for i in 0..32usize {
         let w = 100.0 + (i as f32) * 3.0;
         let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));

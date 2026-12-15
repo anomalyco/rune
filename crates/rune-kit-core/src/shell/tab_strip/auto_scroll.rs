@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Anim, Drag, El, Live, ScrollPos, Tx};
+use rune::{Anim, Direction, Drag, El, Live, ScrollPos, Tx};
 
 /// Points a frame at the very end (dnd-kit's `acceleration`).
 const ACCELERATION: f32 = 8.0;
@@ -103,7 +103,15 @@ pub(super) fn offset(v: &View, vertical: bool) -> f32 {
 /// Whether the strip's scroll viewport has reported right-to-left layout direction, or `None`
 /// before the first `on_scroll_offset` callback runs.
 pub(super) fn reported_rtl(v: &View) -> Option<bool> {
-    v.reported_dir.get().map(|d| d == rune::Direction::Rtl)
+    v.reported_dir.get().map(|d| d == Direction::Rtl)
+}
+
+/// Logical distance along the strip's axis (from tab 0) corresponding to window `point`.
+pub(super) fn along_at_point(v: &View, point: [f32; 2], vertical: bool, rtl_x: bool) -> f32 {
+    let vp = v.rect.get();
+    let a = usize::from(vertical);
+    let local = if !vertical && rtl_x { vp[0] + vp[2] - point[0] } else { point[a] - vp[a] };
+    local + offset(v, vertical)
 }
 
 /// Publishes the latest strip drop-onto snapshot for held drag handlers.
@@ -153,7 +161,8 @@ pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) -
     let (start, len, across, side) = if vertical { (y, h, p[0], (x, w)) } else { (x, w, p[1], (y, h)) };
     let within = (side.0 - TOLERANCE..=side.0 + side.1 + TOLERANCE).contains(&across);
     let band = len * THRESHOLD;
-    let pos = p[a] - start;
+    let rtl_x = !vertical && (at.direction == Direction::Rtl || d.direction() == Direction::Rtl);
+    let pos = if rtl_x { start + len - p[0] } else { p[a] - start };
     let speed = match () {
         _ if !within || band <= 0.0 => 0.0,
         _ if pos <= band && at.offset[a] > 0.0 => -ACCELERATION * ((band - pos) / band),

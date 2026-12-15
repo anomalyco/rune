@@ -4,62 +4,35 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, c_void};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{ClassType, MainThreadMarker, Message, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEvent, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSObject, NSString, NSUserDefaults};
+use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
-use crate::platform::macos::{content_view, has_subclass, is_panel, is_panel_object, kvo_observed, ns_window};
+use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
 
 #[cfg(test)]
 #[path = "mac_tests.rs"]
 mod tests;
 
-unsafe extern "C" fn cannot_move_window(_: &AnyObject, _: Sel) -> Bool {
-    Bool::NO
-}
-
 /// The content view stops AppKit from moving the window when the titlebar band is pressed;
-/// only `.window_drag()` regions move it. Install an equal-sized subclass on this instance,
-/// never a method on winit's shared class. Other windows keep their original class.
+/// only `.window_drag()` regions move it. Handled directly by `RuneView::mouseDownCanMoveWindow`
+/// without dynamic Obj-C subclassing.
 pub fn own_window_dragging(window: &Window) {
-    let Some(view) = content_view(window) else { return };
-    let Some(win) = view.window() else { return };
+    let Some(win) = ns_window(window) else { return };
     let panel = is_panel_object(&win);
     let full_size = win.styleMask().contains(NSWindowStyleMask::FullSizeContentView);
     let borderless = !win.styleMask().contains(NSWindowStyleMask::Titled);
     let chrome = crate::Chrome { full_size_content: full_size, drag_regions: true, ..crate::Chrome::DEFAULT };
     if !super::uses_drag_regions(chrome, borderless, panel) { return; }
-    // SAFETY: `view` is a live winit content view on the main thread, as `scope_drag_regions` requires.
-    unsafe { scope_drag_regions(&view) };
-}
-
-/// Main-thread native views only. The subclass adds no ivars, preserving winit's layout,
-/// methods and deallocation. Registered classes live for the process lifetime.
-/// Skips views already observed with KVO so Rune never places a subclass above KVO's.
-unsafe fn scope_drag_regions(view: &AnyObject) {
-    if has_subclass(view, b"RuneDragRegions_") { return; }
-    // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
-    if unsafe { kvo_observed(view) } { return; }
-    let base = view.class();
-    let Ok(name) = CString::new(format!("RuneDragRegions_{}", base.name().to_string_lossy())) else { return };
-    let class = match ClassBuilder::new(&name, base) {
-        Some(mut builder) => {
-            // SAFETY: the signature matches -[NSView mouseDownCanMoveWindow].
-            unsafe { builder.add_method(sel!(mouseDownCanMoveWindow), cannot_move_window as unsafe extern "C" fn(_, _) -> _) };
-            builder.register()
-        }
-        None => AnyClass::get(&name).expect("register Rune drag-region view"),
-    };
-    // SAFETY: called on a live view on the main thread. Only its isa changes, to a subclass
-    // without ivars; the original class is never modified.
-    unsafe { AnyObject::set_class(view, class) };
+    window.set_mouse_down_can_move_window(false);
 }
 
 /// Whether AppKit's `NSWindowStyleMask::FullScreen` bit is set on `window`.
@@ -634,7 +607,7 @@ pub fn native_titlebar_band(window: &Window) -> f32 {
     if !mask.contains(NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView) || mask.contains(NSWindowStyleMask::FullScreen) {
         return 0.0;
     }
-    if content_view(window).is_some_and(|v| has_subclass(&v, b"RuneDragRegions_")) { return 0.0; }
+    if !window.mouse_down_can_move_window() { return 0.0; }
     let content = win.contentLayoutRect();
     (win.frame().size.height - content.size.height).max(0.0) as f32
 }

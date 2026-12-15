@@ -20,7 +20,7 @@ pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tiny-skia = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -99,7 +99,7 @@ math = [
     "markdown",
     "dep:rune-core",
     "dep:skrifa",
-    "dep:tiny-skia",
+    "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",

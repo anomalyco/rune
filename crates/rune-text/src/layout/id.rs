@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::HashMap;
 
-use crate::{Ink, Layout, TextSystem};
+use crate::{BrokenParagraph, TextSystem};
 
 /// A layout's identity, from [`LayoutIds`].
 #[doc(hidden)]
@@ -26,7 +26,7 @@ const MAX_STAMPED: usize = 8 << 10;
 /// replaced, so its id can't match a quad the old system drew.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn address_of(layout: &Layout<Ink>) -> usize {
+fn address_of(layout: &BrokenParagraph) -> usize {
     // Strict provenance: the address alone, never a pointer-to-integer round trip.
     std::ptr::from_ref(layout).addr()
 }
@@ -39,13 +39,13 @@ pub(crate) struct LayoutIds {
 
 impl LayoutIds {
     /// A new id for `layout`, which is what the address holds from now on.
-    pub(crate) fn build(&mut self, layout: &Layout<Ink>) -> LayoutId {
+    pub(crate) fn build(&mut self, layout: &BrokenParagraph) -> LayoutId {
         self.stamp(address_of(layout))
     }
 
     /// Removes `layout`'s address stamp so scratch or unstamped layouts never churn `by_address`
     /// or inherit a freed layout's stale id when the allocator reuses its slot.
-    pub(crate) fn forget(&mut self, layout: &Layout<Ink>) {
+    pub(crate) fn forget(&mut self, layout: &BrokenParagraph) {
         if !self.by_address.is_empty() {
             self.by_address.remove(&address_of(layout));
         }
@@ -60,7 +60,7 @@ impl LayoutIds {
     ///
     /// A lookup never stamps: a layout whose stamp went misses its copy until it is built or
     /// re-broken again, and no lookup can push another live layout's id out.
-    pub(crate) fn of(&self, layout: &Layout<Ink>) -> Option<LayoutId> {
+    pub(crate) fn of(&self, layout: &BrokenParagraph) -> Option<LayoutId> {
         self.of_at(address_of(layout))
     }
 
@@ -96,20 +96,20 @@ impl LayoutIds {
 /// The id of the layout a cache can key on without holding it.
 impl TextSystem {
     #[doc(hidden)]
-    pub fn layout_id(&self, layout: &Rc<Layout<Ink>>) -> Option<LayoutId> {
+    pub fn layout_id(&self, layout: &Rc<BrokenParagraph>) -> Option<LayoutId> {
         self.layout_ids.of(layout)
     }
 
     /// Stamps `layout`'s address again, as a build there would, for a test that gives a freed
     /// layout's address to a new one.
     #[doc(hidden)]
-    pub fn restamp_for_test(&mut self, layout: &Rc<Layout<Ink>>) {
+    pub fn restamp_for_test(&mut self, layout: &Rc<BrokenParagraph>) {
         self.layout_ids.stamp(address_of(layout));
     }
 
     /// Drops `layout`'s id, as the table's bound does to the oldest stamps.
     #[doc(hidden)]
-    pub fn forget_stamp_for_test(&mut self, layout: &Rc<Layout<Ink>>) {
+    pub fn forget_stamp_for_test(&mut self, layout: &Rc<BrokenParagraph>) {
         self.layout_ids.by_address.remove(&address_of(layout));
     }
 }

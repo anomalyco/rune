@@ -1,7 +1,7 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use rune_text::parley::Layout;
-use rune_text::{Flow, Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{Flow, TextFlow};
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
@@ -145,7 +145,7 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.key_in(ev, layout.map(TextFlow::Single))
     }
 
@@ -203,6 +203,10 @@ impl TextEdit {
                     self.break_history_group();
                     if self.is_hidden_multiline() && self.is_pristine() {
                         self.insert("");
+                        return out;
+                    }
+                    if !self.secondary.is_empty() {
+                        self.multi_delete_to_end(layout, false);
                         return out;
                     }
                     let (a, b) = self.range();
@@ -302,7 +306,7 @@ impl TextEdit {
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
-                        self.replace(self.range(), "\t", EditKind::Text);
+                        self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
                         self.outdent_list();
                     } else {

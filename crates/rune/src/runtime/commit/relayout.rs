@@ -712,7 +712,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             &spec.as_text_input(scale, false),
             scale,
             None,
-            parley::Alignment::Start,
+            crate::text::Alignment::Start,
         );
         return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
     }

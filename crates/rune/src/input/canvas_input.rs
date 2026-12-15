@@ -243,6 +243,10 @@ pub struct MagnifyEvent {
     /// notch, independent of OS scroll-lines settings, matching Chromium); for pixel-precise
     /// deltas, `delta` is `dy / 200`.
     pub wheel: bool,
+    /// Raw vertical wheel line-delta notches (positive zooms in) when [`Self::wheel`] came from a
+    /// notched mouse wheel (`delta = 1.2^ticks - 1`); `None` for pixel-precise Ctrl + scroll and
+    /// native trackpad/touchscreen pinches.
+    pub ticks: Option<f32>,
 }
 
 impl MagnifyEvent {
@@ -262,6 +266,16 @@ impl MagnifyEvent {
         /// assert!(!MagnifyEvent::new(0.2).wheel);
         /// ```
         wheel: bool;
+        /// Sets raw vertical line-delta notches (`MagnifyEvent::ticks`).
+        ///
+        /// ```
+        /// use rune::MagnifyEvent;
+        ///
+        /// let ev = MagnifyEvent::new(0.2).wheel(true).ticks(Some(1.0));
+        /// assert_eq!(ev.ticks, Some(1.0));
+        /// assert_eq!(MagnifyEvent::new(0.2).ticks, None);
+        /// ```
+        ticks: Option<f32>;
     }
 }
 
@@ -456,7 +470,7 @@ fn state<S: 'static>(s: crate::states::States<'_>) -> &mut S {
 }
 
 impl El {
-    fn canvas_input(&mut self) -> &mut CanvasInput { self.handlers.gestures.get_or_insert_with(Default::default) }
+    fn canvas_input(&mut self) -> &mut CanvasInput { rune_render::layers::register_layer_effects(); self.handlers.gestures.get_or_insert_with(Default::default) }
 
     fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
         self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(setup), handler }));
@@ -537,8 +551,8 @@ impl El {
         /// non-wheel pinches (`Began` / `Moved` / `Ended` from macOS trackpads and touchscreens, with
         /// `MagnifyEvent::wheel == false`) lock the accepting `Began` handler until `Ended` even if
         /// the pointer or midpoint drifts outside its bounds. Ctrl + wheel also reaches `on_magnify`
-        /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
-        /// `dy / 200` for pixel-precise deltas.
+        /// (with `MagnifyEvent::wheel == true`), setting [`MagnifyEvent::ticks`] to `Some(t)` with
+        /// `1.2^t - 1` for line-delta notches and `None` with `dy / 200` for pixel-precise deltas.
         ///
         /// Consumed continuous pinch [`GesturePhase::Moved`] updates (`!MagnifyEvent::wheel`) snap
         /// layout commits by default (matching [`El::on_drag`] `Move`); call [`Tx::animated`] to
@@ -768,7 +782,7 @@ impl El {
     /// logical, as `on_key` sees it: Space is `Key::Text(" ")`. A canvas that pans while Space
     /// is held starts on Space's press in `on_key` and stops here.
     pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+        rune_render::layers::register_layer_effects(); self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
         self
     }
 }

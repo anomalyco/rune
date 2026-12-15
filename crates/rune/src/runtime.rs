@@ -13,9 +13,9 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::Layout;
+use crate::text::BrokenParagraph;
 #[cfg(test)]
-use parley::editing::Cursor;
+use crate::text::Cursor;
 use parley::layout::Affinity;
 use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
@@ -32,7 +32,7 @@ use crate::overlay::options::contains;
 use crate::flight::{TextFlight, transformed};
 use crate::render::{Instance, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
 use crate::shape::{LineCap, Op, Shape};
-use crate::text::{Deco, PaintedDeco, GlyphQuad, Ink, TextFlow, TextLayout, TextSystem};
+use crate::text::{Deco, PaintedDeco, GlyphQuad, TextFlow, TextLayout, TextSystem};
 use event_log::log_event;
 
 #[inline(always)]
@@ -514,6 +514,7 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        rune_render::layers::register_layer_effects();
         let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
         rt.core_mut().host.foreground_lease.arm();
         rt

@@ -25,6 +25,7 @@ use super::spec::NumberFieldSpec;
 /// pointer-scrub handlers onto caller-arranged [`El`] slots.
 pub struct NumberFieldWiring {
     pub(super) spec: NumberFieldSpec,
+    pub(super) grouping_separator: Option<char>,
     pub(super) codec: Option<Rc<dyn NumberFieldCodec>>,
     pub(super) display_edit: TextEdit,
     pub(super) controlled: Option<Controlled>,
@@ -69,6 +70,11 @@ impl NumberFieldWiring {
     /// Returns the normalized [`NumberFieldSpec`].
     pub fn spec(&self) -> NumberFieldSpec {
         self.spec
+    }
+
+    /// Returns the configured optional thousands-grouping separator.
+    pub fn grouping_separator(&self) -> Option<char> {
+        self.grouping_separator
     }
 
     /// Resolved [`TextEdit`] snapshot to pass into `text_input(...)` (reflects
@@ -166,8 +172,13 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let synced =
-            controlled::synced_lens(lens, self.controlled.as_ref(), self.spec, self.codec.as_ref());
+        let synced = controlled::synced_lens(
+            lens,
+            self.controlled.as_ref(),
+            self.spec,
+            self.grouping_separator,
+            self.codec.as_ref(),
+        );
         e = e.on_edit_handler(synced.to_edit_lens());
         if self.read_only {
             return e;
@@ -176,7 +187,7 @@ impl NumberFieldWiring {
         if let Some(codec) = &self.codec {
             return bind_codec_input(e, lens, &synced, codec, &cbs);
         }
-        bind_f64_input(e, lens, &synced, self.spec, &cbs)
+        bind_f64_input(e, lens, &synced, self.spec, self.grouping_separator, &cbs)
     }
 
     /// Decorates a decrement stepper button (`delta = -1`, accessible label `"Decrement"`).
@@ -204,8 +215,13 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let synced =
-            controlled::synced_lens(lens, self.controlled.as_ref(), self.spec, self.codec.as_ref());
+        let synced = controlled::synced_lens(
+            lens,
+            self.controlled.as_ref(),
+            self.spec,
+            self.grouping_separator,
+            self.codec.as_ref(),
+        );
         let cbs = self.callbacks(lens);
         if let Some(codec) = &self.codec {
             let (lens, codec) = (synced, Rc::clone(codec));
@@ -224,13 +240,13 @@ impl NumberFieldWiring {
                 cbs.emit_commit(s, approx, committed.as_deref(), tx);
             }));
         }
-        let (lens, spec) = (synced, self.spec);
+        let (lens, spec, group) = (synced, self.spec, self.grouping_separator);
         e.on_press(TxHandler::from_erased(move |mut s, tx| {
             let (changed, committed, text) = {
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                let (ch, com) = spec.step_by(nf, delta);
+                let (ch, com) = spec.step_by_with_grouping(nf, delta, group);
                 (ch, com, nf.committed_text.clone())
             };
             if let Some(v) = changed
@@ -271,7 +287,7 @@ impl NumberFieldWiring {
                     if matches!(d.phase, Phase::Down)
                         && let Some(c) = &ctrl
                     {
-                        controlled::sync_if_idle(nf, c, spec, Some(codec.as_ref()));
+                        controlled::sync_if_idle(nf, c, spec, None, Some(codec.as_ref()));
                     }
                     let ctx = CodecScrubContext {
                         codec: codec.as_ref(),
@@ -285,17 +301,20 @@ impl NumberFieldWiring {
                 apply_codec_scrub_effects(s, tx, &lens, codec.as_ref(), &cbs, effects);
             }));
         }
-        let (lens, spec, ctrl) = (lens.clone(), self.spec, self.controlled.clone());
+        let (lens, spec, group, ctrl) =
+            (lens.clone(), self.spec, self.grouping_separator, self.controlled.clone());
         base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             let event = drag_to_scrub_event(d, tx);
             let effects = {
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                if matches!(d.phase, Phase::Down)
-                    && let Some(c) = &ctrl
-                {
-                    controlled::sync_if_idle(nf, c, spec, None);
+                if matches!(d.phase, Phase::Down) {
+                    if let Some(c) = &ctrl {
+                        controlled::sync_if_idle(nf, c, spec, group, None);
+                    } else {
+                        spec.sync_pristine_with_grouping(nf, group);
+                    }
                 }
                 let ctx = ScrubContext {
                     spec,
@@ -303,9 +322,9 @@ impl NumberFieldWiring {
                     current_value: nf.value,
                     current_text: &nf.edit.text,
                 };
-                scrub::step(&mut nf.scrub, event, ctx)
+                scrub::step_with_grouping(&mut nf.scrub, event, ctx, group)
             };
-            apply_scrub_effects(s, tx, &lens, spec, &cbs, effects);
+            apply_scrub_effects(s, tx, &lens, spec, group, &cbs, effects);
         }))
     }
 
@@ -345,7 +364,7 @@ impl NumberFieldWiring {
                 },
             ));
         }
-        let (lens, spec) = (lens.clone(), self.spec);
+        let (lens, spec, group) = (lens.clone(), self.spec, self.grouping_separator);
         e.on_pointer_move_local_handler(PointerHandler::from_erased(move |mut s, p, tx| {
             let effects = {
                 let Some(nf) = lens.try_call(s.reborrow()) else {
@@ -357,13 +376,14 @@ impl NumberFieldWiring {
                     current_value: nf.value,
                     current_text: &nf.edit.text,
                 };
-                scrub::step(
+                scrub::step_with_grouping(
                     &mut nf.scrub,
                     ScrubEvent::PointerMoved { point: [p.window_x, p.window_y] },
                     ctx,
+                    group,
                 )
             };
-            apply_scrub_effects(s, tx, &lens, spec, &cbs, effects);
+            apply_scrub_effects(s, tx, &lens, spec, group, &cbs, effects);
         }))
     }
 }
@@ -383,6 +403,7 @@ fn bind_f64_input(
     lens: &NumberFieldLens,
     synced: &NumberFieldLens,
     spec: NumberFieldSpec,
+    group: Option<char>,
     cbs: &Callbacks,
 ) -> El {
     {
@@ -392,7 +413,8 @@ fn bind_f64_input(
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                spec.apply_input_change(nf).map(|next| (next, nf.committed_text.clone()))
+                spec.apply_input_change_with_grouping(nf, group)
+                    .map(|next| (next, nf.committed_text.clone()))
             };
             if let Some((next, text)) = changed {
                 cbs.emit_change(s, next, text.as_deref(), tx);
@@ -406,7 +428,7 @@ fn bind_f64_input(
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                let out = spec.commit(nf, force);
+                let out = spec.commit_with_grouping(nf, force, group);
                 (out, nf.committed_text.clone())
             };
             if let Some(v) = out.changed
@@ -427,7 +449,7 @@ fn bind_f64_input(
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                let (ch, com) = spec.step_by(nf, delta);
+                let (ch, com) = spec.step_by_with_grouping(nf, delta, group);
                 (ch, com, nf.committed_text.clone())
             };
             if let Some(v) = changed
@@ -445,7 +467,8 @@ fn bind_f64_input(
                 let Some(nf) = lens.try_call(s.reborrow()) else {
                     return;
                 };
-                spec.set_numeric(nf, target).map(|(ch, com)| (ch, com, nf.committed_text.clone()))
+                spec.set_numeric_with_grouping(nf, target, group)
+                    .map(|(ch, com)| (ch, com, nf.committed_text.clone()))
             };
             if let Some((changed, committed, text)) = applied {
                 if let Some(v) = changed
@@ -568,6 +591,7 @@ fn apply_scrub_effects(
     tx: &mut Tx,
     lens: &NumberFieldLens,
     spec: NumberFieldSpec,
+    group: Option<char>,
     cbs: &Callbacks,
     effects: Effects<ScrubEffect>,
 ) {
@@ -579,7 +603,7 @@ fn apply_scrub_effects(
         match effect {
             ScrubEffect::Began(start) => {
                 if cbs.has_scrub() {
-                    let start_text = spec.format(start);
+                    let start_text = spec.format_with_grouping(start, group);
                     cbs.emit_scrub(
                         state.reborrow(),
                         Some(start),
@@ -594,7 +618,7 @@ fn apply_scrub_effects(
                     let Some(nf) = lens.try_call(state.reborrow()) else {
                         return;
                     };
-                    spec.apply_scrub(nf, value);
+                    spec.apply_scrub_with_grouping(nf, value, group);
                     nf.committed_text.clone()
                 };
                 if cbs.has_scrub() {
@@ -621,7 +645,7 @@ fn apply_scrub_effects(
                     let t = match text.as_deref() {
                         Some(s) => Some(s),
                         None => {
-                            fallback = spec.format(value);
+                            fallback = spec.format_with_grouping(value, group);
                             Some(fallback.as_str())
                         }
                     };
@@ -635,7 +659,7 @@ fn apply_scrub_effects(
                     let Some(nf) = lens.try_call(state.reborrow()) else {
                         return;
                     };
-                    spec.restore_scrub(nf, restore_value, restore_text);
+                    spec.restore_scrub_with_grouping(nf, restore_value, restore_text, group);
                     nf.committed_text.clone()
                 };
                 if cbs.has_scrub() {

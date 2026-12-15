@@ -312,7 +312,7 @@ pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orien
 
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
 /// orientation, or `NoTransforms` when absent or malformed.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
 pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
     use crate::decode::orient::Orientation;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {

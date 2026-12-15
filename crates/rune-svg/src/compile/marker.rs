@@ -155,8 +155,9 @@ pub(crate) fn path_marker_placements(path: &PathBuf) -> Vec<MarkerPlacement> {
     out
 }
 
-/// Computes the local-to-parent transform for a `<marker>` instance at `placement`, plus optional
-/// viewport clip rect `(0, 0, mw, mh)` when `overflow != visible`.
+/// Computes the local-to-parent transform for a `<marker>` instance at `placement`, optional
+/// viewport clip `((0, 0, mw, mh), vp_tf)` when `overflow != visible`, and inner marker viewport
+/// dimensions for resolving percentage lengths on marker children.
 pub(crate) fn marker_transform(
     doc: &XmlDoc,
     marker_node: NodeId,
@@ -164,7 +165,7 @@ pub(crate) fn marker_transform(
     stroke_width: f32,
     vp: [f32; 2],
     font_size: f32,
-) -> Option<(Transform, Option<[f32; 4]>)> {
+) -> Option<(Transform, Option<([f32; 4], Transform)>, [f32; 2])> {
     let mw = doc
         .attr(marker_node, "markerWidth")
         .and_then(Length::parse)
@@ -218,12 +219,14 @@ pub(crate) fn marker_transform(
     };
     let (rx, ry) = super::shapes::map_pt(vb_tf, ref_x, ref_y);
 
-    // Marker placement: translate(pt) * rotate(angle) * scale(scale) * translate(-rx, -ry) * vb_tf
+    // Marker placement: vp_tf = translate(pt) * rotate(angle) * scale(scale) * translate(-rx, -ry);
+    // child transform = vp_tf * vb_tf, while viewport clip (0, 0, mw, mh) lives in vp_tf space.
     let place = Transform::new(1.0, 0.0, 0.0, 1.0, placement.point.x, placement.point.y);
     let rot = Transform::new(c, s, -s, c, 0.0, 0.0);
     let sc = Transform::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
     let ref_shift = Transform::new(1.0, 0.0, 0.0, 1.0, -rx, -ry);
-    let tf = concat_tf(concat_tf(concat_tf(concat_tf(place, rot), sc), ref_shift), vb_tf);
+    let vp_tf = concat_tf(concat_tf(concat_tf(place, rot), sc), ref_shift);
+    let tf = concat_tf(vp_tf, vb_tf);
 
     let overflow_visible = doc
         .attr(marker_node, "overflow")
@@ -231,9 +234,10 @@ pub(crate) fn marker_transform(
     let clip = if overflow_visible {
         None
     } else {
-        Some([0.0, 0.0, mw, mh])
+        Some(([0.0, 0.0, mw, mh], vp_tf))
     };
-    Some((tf, clip))
+    let marker_vp = vb.map_or([mw, mh], |v| [v.w, v.h]);
+    Some((tf, clip, marker_vp))
 }
 
 fn parse_orient(raw: Option<&str>) -> MarkerOrient {

@@ -6,11 +6,14 @@
 
 #[cfg(all(test, wgpu_backend))]
 mod api_parity_tests;
+#[cfg(test)]
+mod facade_parity_tests;
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod binding_array;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
+pub mod builtin_dxbc;
 pub mod builtin_spv;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
@@ -23,6 +26,7 @@ pub mod direct;
 #[cfg(direct_dx12)]
 pub mod dx12;
 pub mod dx12_compiler;
+pub mod error_hub;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod external_texture;
@@ -60,19 +64,22 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(any(direct_dx12, direct_vulkan))]
+pub mod noop;
 pub mod types;
-#[cfg(all(not(any(direct_dx12, direct_vulkan)), any(test, direct_metal, direct_webgpu, apple_stub)))]
-pub(crate) mod types;
 #[cfg(direct_vulkan)]
 pub mod vulkan;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
+pub mod wgsl;
 #[cfg(wgpu_backend)]
 mod wgpu_backend;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
+pub use builtin_dxbc::{
+    BuiltinDxbcEntry, lookup_builtin_dxbc, lookup_builtin_dxbc_with_constants,
+    register_builtin_dxbc_library, register_effects_dxbc_library,
+};
 pub use builtin_spv::{
     AlignedSpv, BuiltinSpvEntry, lookup_builtin_spv, lookup_builtin_spv_with_constants,
     register_builtin_spv_library, register_effects_spv_library,
@@ -135,6 +142,8 @@ pub fn register_builtin_metal_library(
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_effects_metallib();
+    #[cfg(target_os = "windows")]
+    builtin_dxbc::register_effects_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_effects_spv_library();
 }
@@ -151,6 +160,17 @@ pub fn register_effects_metallib() {
 pub fn register_metal_wgsl_compiler() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_wgsl_compiler();
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = wgsl::register_runtime_hooks();
+}
+
+/// Registers the lazy runtime WGSL compiler hook across all native backends
+/// (Metal on Apple, `rune_gpu::wgsl` on DX12/Vulkan). Lean apps using only precompiled
+/// built-in shaders never call this so Thin LTO strips the runtime translator.
+#[inline]
+pub fn register_wgsl_compiler() {
+    register_metal_wgsl_compiler();
+    let _ = wgsl::register_runtime_hooks();
 }
 
 /// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures

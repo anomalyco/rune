@@ -205,13 +205,13 @@ pub(in super::super) fn resolve_incoming_band_index(
     point: [f32; 2],
     auto: &auto_scroll::View,
     vertical: bool,
+    rtl_x: bool,
 ) -> Option<usize> {
     let vp = auto_scroll::rect(auto);
     if !cross_axis_contains(vp, point, vertical) {
         return None;
     }
-    let a = usize::from(vertical);
-    let along = point[a] - vp[a] + auto_scroll::offset(auto, vertical);
+    let along = auto_scroll::along_at_point(auto, point, vertical, rtl_x);
     if !along.is_finite() {
         return None;
     }
@@ -236,6 +236,7 @@ pub(in super::super) fn resolve_incoming_band_index(
 
 /// Resolves whether an incoming drag at window `point` falls inside the middle 50% band
 /// (`[0.25, 0.75)`) of a visible, drop-onto-eligible tab using resting (`N`-tab) pitches.
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn resolve_incoming_drop_onto(
     pitches: &[f32],
     room: &[f32],
@@ -244,11 +245,12 @@ pub(in super::super) fn resolve_incoming_drop_onto(
     point: [f32; 2],
     auto: &auto_scroll::View,
     vertical: bool,
+    rtl_x: bool,
 ) -> Option<usize> {
     if drop_onto.is_empty() {
         return None;
     }
-    resolve_incoming_band_index(pitches, room, gap, point, auto, vertical)
+    resolve_incoming_band_index(pitches, room, gap, point, auto, vertical, rtl_x)
         .filter(|&i| drop_onto.get(i).copied().unwrap_or(false))
 }
 

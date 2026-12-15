@@ -502,12 +502,11 @@ impl Renderer {
     /// quads or bypass `fill_masks` until handover commits.
     #[inline]
     pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
-        let support = self.uber.support();
-        if retain_cpu && support.draws_outlines() {
-            rune_text::outline::Support::MasksOnly
-        } else {
-            support
-        }
+        variant::windfoil_warm::effective_outline_support_for(
+            self.uber.support(),
+            cfg!(target_os = "android") && matches!(self.uber, variant::Uber::Classic),
+            retain_cpu,
+        )
     }
 }
 

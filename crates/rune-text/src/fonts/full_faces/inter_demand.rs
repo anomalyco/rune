@@ -125,7 +125,7 @@ impl TextSystem {
     ))]
     pub(crate) fn check_embedded_inter_demand(
         &self,
-        layout: &parley::Layout<crate::Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         style: rune_core::tok::TextStyle,
         spans: &[crate::Span],
@@ -165,7 +165,7 @@ impl TextSystem {
     #[inline]
     pub(crate) fn check_embedded_inter_demand(
         &self,
-        _layout: &parley::Layout<crate::Ink>,
+        _layout: &crate::BrokenParagraph,
         _text: &str,
         _style: rune_core::tok::TextStyle,
         _spans: &[crate::Span],
@@ -179,7 +179,7 @@ impl TextSystem {
     ))]
     fn layout_demands_embedded_inter(
         &self,
-        layout: &parley::Layout<crate::Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         style: rune_core::tok::TextStyle,
         spans: &[crate::Span],
@@ -190,7 +190,7 @@ impl TextSystem {
         }
         for line in layout.lines() {
             for item in line.items() {
-                let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
+                let crate::PositionedItem::GlyphRun(gr) = item else {
                     continue;
                 };
                 let run = gr.run();
