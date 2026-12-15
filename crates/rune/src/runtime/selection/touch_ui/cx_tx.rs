@@ -10,6 +10,7 @@
 use super::*;
 use crate::runtime::commit::inline::is_elided_inline_child;
 use crate::runtime::layout_read::SelectedRange;
+use crate::runtime::selectable::virtual_selection::{OrderStep, TreeOrder, VirtualEnd};
 use crate::runtime::selection::positioned::PositionedTransform;
 
 /// The layout-read key [`Cx::touch_selection_snapshot`] reads under (no element key starts with
@@ -332,48 +333,22 @@ impl RuntimeCore {
                         if a >= b {
                             return None;
                         }
-                        let j = nodes.iter().position(|n| n.path == sel.path);
-                        if j.is_none() && ranges.is_empty() && sel.anchor_end.is_none() {
-                            return None;
-                        }
+                        let (j, _) = self.resolve_end_in(nodes, &sel.path, sel.anchor_end.as_ref())?;
                         ((j, a), (j, b))
                     }
                     Some(far) => {
-                        let ai = nodes.iter().position(|n| n.path == sel.path);
-                        let fi = nodes.iter().position(|n| n.path == far.path);
-                        if ai.is_none()
-                            && fi.is_none()
-                            && ranges.is_empty()
-                            && sel.anchor_end.is_none()
-                            && far.end.is_none()
-                        {
-                            return None;
-                        }
-                        match (ai, fi) {
-                            (Some(a), Some(f)) if a == f => {
+                        let (ai, a_ord) = self.resolve_end_in(nodes, &sel.path, sel.anchor_end.as_ref())?;
+                        let (fi, f_ord) = self.resolve_end_in(nodes, &far.path, far.end.as_ref())?;
+                        match a_ord.cmp(&f_ord) {
+                            std::cmp::Ordering::Equal => {
                                 let (sa, sb) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
                                 if sa >= sb {
                                     return None;
                                 }
-                                ((Some(a), sa), (Some(a), sb))
+                                ((ai, sa), (ai, sb))
                             }
-                            (Some(a), Some(f)) if a < f => ((Some(a), sel.anchor), (Some(f), sel.focus)),
-                            (Some(a), Some(f)) => ((Some(f), sel.focus), (Some(a), sel.anchor)),
-                            (Some(a), None) => {
-                                if ranges.first().is_some_and(|(p, _, _)| p == &sel.path) {
-                                    ((Some(a), sel.anchor), (None, 0))
-                                } else {
-                                    ((None, 0), (Some(a), sel.anchor))
-                                }
-                            }
-                            (None, Some(f)) => {
-                                if ranges.last().is_some_and(|(p, _, _)| p == &far.path) {
-                                    ((None, 0), (Some(f), sel.focus))
-                                } else {
-                                    ((Some(f), sel.focus), (None, 0))
-                                }
-                            }
-                            (None, None) => ((None, 0), (None, 0)),
+                            std::cmp::Ordering::Less => ((ai, sel.anchor), (fi, sel.focus)),
+                            std::cmp::Ordering::Greater => ((fi, sel.focus), (ai, sel.anchor)),
                         }
                     }
                 };
@@ -406,6 +381,60 @@ impl RuntimeCore {
             can_select_all: false,
             revision: self.edit.touch_selection_rev,
         })
+    }
+
+    /// Resolves a selectable endpoint against `nodes` and computes its canonical `TreeOrder`
+    /// (matching `RuntimeCore::tree_order`) so start/end orientation stays exact even when one end
+    /// is offscreen and the mounted end sits at byte `0` or `len` with no nonempty `SelectedRange`.
+    fn resolve_end_in(
+        &self,
+        nodes: &[Node],
+        path: &str,
+        v_end: Option<&VirtualEnd>,
+    ) -> Option<(Option<usize>, TreeOrder)> {
+        if let Some(end) = v_end
+            && let Some(v) = self.commit.virtuals.get(&end.list_path)
+        {
+            let row_idx = v.index_of(&end.row_key)?;
+            let full = end.full_path();
+            if let Some(i) = nodes.iter().position(|n| n.path == full) {
+                let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
+                return Some((Some(i), ord));
+            }
+            let list_node = nodes.iter().position(|n| n.path == end.list_path)?;
+            let order_in_row = v
+                .selection
+                .pins
+                .texts()
+                .iter()
+                .find(|t| t.row_key == end.row_key && t.rel_path == end.rel_path)
+                .map_or(0, |t| t.order_in_row);
+            let ord = self.build_tree_order_in(
+                nodes,
+                list_node,
+                OrderStep::virtual_row(list_node, row_idx),
+                Some(OrderStep::offscreen_leaf(order_in_row)),
+            );
+            return Some((None, ord));
+        }
+        if let Some(i) = nodes.iter().position(|n| n.path == path) {
+            let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
+            return Some((Some(i), ord));
+        }
+        for (list_path, v) in &self.commit.virtuals {
+            if let Some(t) = v.selection.pins.texts().iter().find(|t| t.path == path) {
+                let list_node = nodes.iter().position(|n| n.path == *list_path)?;
+                let row_idx = v.index_of(&t.row_key).unwrap_or(t.row_index);
+                let ord = self.build_tree_order_in(
+                    nodes,
+                    list_node,
+                    OrderStep::virtual_row(list_node, row_idx),
+                    Some(OrderStep::offscreen_leaf(t.order_in_row)),
+                );
+                return Some((None, ord));
+            }
+        }
+        None
     }
 
     fn selectable_end_anchor_in(

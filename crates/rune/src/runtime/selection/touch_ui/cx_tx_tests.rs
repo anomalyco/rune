@@ -406,3 +406,117 @@ fn touch_selection_moved_checks_tolerance_and_exact_metadata() {
     no_end.end = None;
     assert!(touch_selection_moved(Some(&base), Some(&no_end)));
 }
+
+#[test]
+fn offscreen_anchor_with_mounted_focus_at_zero_keeps_canonical_handle_order() {
+    use crate::GrowthSpec;
+
+    const ROWS: usize = 40;
+    const ROW_H: f32 = 40.0;
+
+    #[derive(Default)]
+    struct State {
+        tick: u32,
+        seen: RefCell<Option<TouchSelectionSnapshot>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        let _ = s.tick;
+        *s.seen.borrow_mut() = cx.touch_selection_snapshot();
+        col().key("root").size(300.0, 120.0).child(
+            col().key("scroll").w_full().h(120.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true).virtual_rows(
+                    ROWS,
+                    ROW_H,
+                    |_: &State, i| format!("r{i}").into(),
+                    |_: &State, i| {
+                        text(format!("row {i:02}"))
+                            .font(TextStyle::new(14.0, 400.0))
+                            .w_full()
+                            .h(ROW_H)
+                            .selectable(true)
+                    },
+                ),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Forward selection: anchor in row 0 (scrolled offscreen above), focus mounted at byte 0.
+    rt.pointer_down(2.0, 20.0);
+    rt.pointer_move(296.0, 100.0);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 10_000.0));
+    rt.frame(0.0);
+    rt.pointer_move(0.5, 20.0);
+    rt.pointer_up(0.5, 20.0);
+    rt.frame(0.0);
+
+    let (focus_path, focus_byte) = {
+        let sel = rt.core().edit.selectable.phase.selection().expect("virtual selection active");
+        let far = sel.far.as_ref().expect("cross-row virtual selection");
+        (far.path.clone(), sel.focus)
+    };
+    assert_eq!(focus_byte, 0, "mounted focus must sit at byte 0 so it contributes no nonempty range");
+    let ranges = rt.core().selection_by_path();
+    assert!(
+        !ranges.iter().any(|(p, _, _)| p == &focus_path),
+        "byte-0 focus row must be absent from nonempty SelectedRanges"
+    );
+
+    // Force a full commit so Pass-1/Pass-2 settle runs `touch_selection_snapshot_in(nodes, Some(ranges))`.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+
+    let host_snap = rt.touch_selection_snapshot().expect("host snapshot");
+    let view_snap = rt.state.seen.borrow().expect("view snapshot");
+    let settle_snap = rt
+        .core()
+        .touch_selection_snapshot_in(&rt.core().tree.nodes, Some(&ranges))
+        .expect("settle snapshot");
+
+    for (label, snap) in [("host", host_snap), ("view", view_snap), ("settle", settle_snap)] {
+        assert_eq!(snap.kind, TouchSelectionKind::SelectableRange, "{label}");
+        assert!(!snap.start.visible, "{label}: offscreen anchor must stay Start (hidden)");
+        assert!(snap.end.expect("end anchor").visible, "{label}: mounted byte-0 focus must stay End (visible)");
+    }
+    assert!((settle_snap.end.unwrap().x - host_snap.end.unwrap().x).abs() < 0.2);
+    assert!((settle_snap.end.unwrap().top - host_snap.end.unwrap().top).abs() < 0.2);
+
+    // 2. Reverse selection: anchor offscreen below (row 39), focus mounted near top at byte len.
+    rt.pointer_down(296.0, 100.0);
+    rt.pointer_move(2.0, 20.0);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.pointer_move(296.0, 100.0);
+    rt.pointer_up(296.0, 100.0);
+    rt.frame(0.0);
+
+    let (rev_focus_path, rev_focus_byte, rev_focus_len) = {
+        let sel = rt.core().edit.selectable.phase.selection().expect("reverse virtual selection");
+        let far = sel.far.as_ref().expect("cross-row reverse selection");
+        (far.path.clone(), sel.focus, far.content.len())
+    };
+    assert_eq!(rev_focus_byte, rev_focus_len, "mounted focus sits at byte len (empty tail range)");
+    let rev_ranges = rt.core().selection_by_path();
+    assert!(!rev_ranges.iter().any(|(p, _, _)| p == &rev_focus_path));
+
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+
+    let rev_host = rt.touch_selection_snapshot().expect("reverse host snapshot");
+    let rev_view = rt.state.seen.borrow().expect("reverse view snapshot");
+    let rev_settle = rt
+        .core()
+        .touch_selection_snapshot_in(&rt.core().tree.nodes, Some(&rev_ranges))
+        .expect("reverse settle snapshot");
+
+    for (label, snap) in [("host", rev_host), ("view", rev_view), ("settle", rev_settle)] {
+        assert_eq!(snap.kind, TouchSelectionKind::SelectableRange, "{label}");
+        assert!(snap.start.visible, "{label}: mounted byte-len focus must stay Start (visible)");
+        assert!(!snap.end.expect("end anchor").visible, "{label}: offscreen bottom anchor must stay End (hidden)");
+    }
+}
