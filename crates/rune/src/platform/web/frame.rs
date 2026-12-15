@@ -26,7 +26,13 @@ enum PreparedWeb {
 }
 
 impl<'a> WebFrameHost<'a> {
-    fn new(r: &'a mut Running, window: &'a Arc<Window>, proxy: &'a EventLoopProxy<Wake>) -> Self {
+    fn new(
+        r: &'a mut Running,
+        window: &'a Arc<Window>,
+        proxy: &'a EventLoopProxy<Wake>,
+        reclaimed_in_raf: bool,
+        reclaim_was_untouched: bool,
+    ) -> Self {
         let frame_scope = r.observability.enter_frame(&mut r.frame_reports);
         Self {
             r, window, proxy, frame_scope, first_presented_at: None, non_ambient_drawn_at: None,
@@ -35,6 +41,7 @@ impl<'a> WebFrameHost<'a> {
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
             drawn: false, flip_synced_gpu: false, handover_gpu_error: false, retry_handover: false,
+            reclaimed_in_raf, reclaim_was_untouched, gpu_presented_gen: None,
             cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
         }
     }
@@ -67,6 +74,9 @@ struct WebFrameHost<'a> {
     flip_synced_gpu: bool,
     handover_gpu_error: bool,
     retry_handover: bool,
+    reclaimed_in_raf: bool,
+    reclaim_was_untouched: bool,
+    gpu_presented_gen: Option<u64>,
     cpu_needs_gpu_at: Option<Instant>,
     fatal_error: Option<String>,
     should_end: bool,
@@ -89,6 +99,7 @@ impl FrameHost for WebFrameHost<'_> {
         if let Draw::Gpu(side) = &mut self.r.draw {
             gpu::reblend(side, self.r.app.rt_mut());
             self.r.last_presented = None;
+            self.r.reset_idle_surface();
         }
         true
     }
@@ -448,6 +459,9 @@ impl FrameHost for WebFrameHost<'_> {
                     };
                     gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
                     if !gpu_failed && submitted.present_ok {
+                        if side.backend == rune_gpu::Backend::BrowserWebGpu {
+                            self.gpu_presented_gen = Some(side.surface_generation());
+                        }
                         let mut copy = submitted.copy;
                         let checking_gpu = side.renderer.checking_gpu();
                         let effects = state.step(seq, HandoverEvent::GpuSubmitted {
@@ -496,6 +510,9 @@ impl FrameHost for WebFrameHost<'_> {
                 let window = self.window;
                 let submitted = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 if submitted.present_ok {
+                    if side.backend == rune_gpu::Backend::BrowserWebGpu {
+                        self.gpu_presented_gen = Some(side.surface_generation());
+                    }
                     self.drawn = true;
                     self.pose_only_drawn = submitted.pose_only;
                     let rt = self.r.app.rt_mut();
@@ -613,11 +630,22 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
+        let pure_reclaim = self.reclaimed_in_raf
+            && self.reclaim_was_untouched
+            && !self.had_input
+            && !info.animating
+            && !comp_animating
+            && self.r.app.rt().stats.commits == self.commits;
+        if let Some(configure_gen) = self.gpu_presented_gen.take() {
+            self.r.note_idle_surface_presented(now, configure_gen);
+        }
         let mut rest_redraw = false;
         if self.drawn {
-            self.r.frame_cap.note_presented(now, submitted);
-            rest_redraw |= self.r.step_rest(crate::window::RestEvent::Woke { now });
-            rest_redraw |= self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
+            if !pure_reclaim {
+                self.r.frame_cap.note_presented(now, submitted);
+                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Woke { now });
+                rest_redraw |= self.r.step_rest(crate::window::RestEvent::Drew { now, low: false });
+            }
             self.r.finish_in_canvas_present();
             let rt = self.r.app.rt_mut();
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
@@ -651,8 +679,10 @@ pub(super) fn redraw_island(
         r.ensure_webgpu_surface_configured();
         if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
             r.last_presented = None;
+            r.reset_idle_surface();
         }
-        let mut host = WebFrameHost::new(r, window, proxy);
+        let (reclaimed_in_raf, reclaim_was_untouched) = r.prepare_idle_surface_reclaim_in_raf();
+        let mut host = WebFrameHost::new(r, window, proxy, reclaimed_in_raf, reclaim_was_untouched);
         let saved = host.frame_scope.saved_attempt();
         let _ = host_step::run(&mut host);
         host.frame_scope.end();
@@ -679,8 +709,10 @@ impl Browser {
                 r.ensure_webgpu_surface_configured();
                 if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
                     r.last_presented = None;
+                    r.reset_idle_surface();
                 }
-                let mut host = WebFrameHost::new(r, window, &self.proxy);
+                let (reclaimed_in_raf, reclaim_was_untouched) = r.prepare_idle_surface_reclaim_in_raf();
+                let mut host = WebFrameHost::new(r, window, &self.proxy, reclaimed_in_raf, reclaim_was_untouched);
                 let saved = host.frame_scope.saved_attempt();
                 let _ = host_step::run(&mut host);
                 host.frame_scope.end();

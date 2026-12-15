@@ -12,6 +12,8 @@ use crate::gpu::health::{ErrorLog, Note};
 extern "C" {
     #[wasm_bindgen(js_name = hasNavigatorGpu)]
     fn has_navigator_gpu_js() -> bool;
+    #[wasm_bindgen(js_name = isChromiumBrowser)]
+    fn is_chromium_browser_js(nav: &JsValue) -> bool;
     #[wasm_bindgen(js_name = gpuSummary)]
     fn gpu_summary(device: &JsValue) -> String;
     #[wasm_bindgen(js_name = isSoftwareDevice)]
@@ -67,6 +69,12 @@ extern "C" {
 /// Whether `navigator.gpu` is exposed on this page.
 pub(super) fn has_navigator_gpu() -> bool {
     has_navigator_gpu_js()
+}
+
+/// Whether the current browser runs Blink/Chromium (and therefore uses Chromium's multi-buffer
+/// `WebGPUSwapBufferProvider` pool).
+pub(super) fn is_chromium_browser() -> bool {
+    is_chromium_browser_js(&JsValue::UNDEFINED)
 }
 
 /// The JS `GPUDevice` under `device`; none on WebGL2.

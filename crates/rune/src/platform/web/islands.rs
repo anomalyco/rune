@@ -464,7 +464,10 @@ impl IslandManager {
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 if !covered {
                     r.reset_covered_trim();
-                    if r.step_rest(crate::window::RestEvent::Woke { now }) {
+                    let rest_redraw = r.step_rest(crate::window::RestEvent::Woke { now });
+                    let idle_reclaim = r.step_idle_surface_tick(now);
+                    if rest_redraw || idle_reclaim {
+                        if idle_reclaim { r.frame_cap.clear_deferred(); }
                         r.note_redraw_requested();
                         needs_redraw = true;
                     }

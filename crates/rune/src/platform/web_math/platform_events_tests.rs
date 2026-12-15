@@ -590,3 +590,60 @@ fn narrow_320px_viewport_200_percent_text_scale_and_pinch_zoom_propagate_cleanly
     assert_eq!(rt.system_text_scale(), 1.5);
     assert_eq!(seen.borrow().as_slice(), &[((320.0, 568.0), 2.0, 0.0), ((320.0, 568.0), 1.5, 0.0)]);
 }
+
+#[test]
+fn multi_island_shared_core_page_hide_and_show_delivers_transitions_to_all_siblings() {
+    // Primary and sibling island share one `Arc<SharedCore>` (as `App::web_island` does).
+    // Once both have committed frames, hiding the document must deliver `VisibilityAction::Hide`
+    // to BOTH runtimes (even though primary flips `shared.is_visible()` to `false` first) so
+    // sibling canvases also release swap buffers, and showing must deliver `Show` to both.
+    let (mut primary, shared, _) = test_runtime();
+    let (mut sibling, _, _) = test_runtime();
+
+    primary.frame(0.0);
+    sibling.frame(0.0);
+    assert!(primary.core().stats.commits > 0 && sibling.core().stats.commits > 0);
+    assert!(shared.is_visible());
+    assert!(primary.live_visible() && sibling.live_visible());
+
+    let hide = json!({ "kind": "visibility", "visible": false, "focused": false });
+    let primary_hide = {
+        let (core, mut app) = primary.split_mut();
+        apply_visibility(core, &mut app, &shared, &hide)
+    };
+    assert_eq!(primary_hide, VisibilityAction::Hide);
+    assert!(!shared.is_visible());
+    assert!(!primary.live_visible());
+
+    // Sibling still has `live_visible() == true` even though `shared.is_visible()` is already false.
+    let sibling_hide = {
+        let (core, mut app) = sibling.split_mut();
+        apply_visibility(core, &mut app, &shared, &hide)
+    };
+    assert_eq!(sibling_hide, VisibilityAction::Hide);
+    assert!(!sibling.live_visible());
+
+    // Duplicate hide is a NoOp for both.
+    let sibling_hide_again = {
+        let (core, mut app) = sibling.split_mut();
+        apply_visibility(core, &mut app, &shared, &hide)
+    };
+    assert_eq!(sibling_hide_again, VisibilityAction::NoOp);
+
+    // Returning to visible delivers `Show` to both primary and sibling.
+    let show = json!({ "kind": "visibility", "visible": true, "focused": true });
+    let primary_show = {
+        let (core, mut app) = primary.split_mut();
+        apply_visibility(core, &mut app, &shared, &show)
+    };
+    assert_eq!(primary_show, VisibilityAction::Show);
+    assert!(shared.is_visible());
+    assert!(primary.live_visible());
+
+    let sibling_show = {
+        let (core, mut app) = sibling.split_mut();
+        apply_visibility(core, &mut app, &shared, &show)
+    };
+    assert_eq!(sibling_show, VisibilityAction::Show);
+    assert!(sibling.live_visible());
+}

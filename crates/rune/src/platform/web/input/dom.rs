@@ -378,6 +378,7 @@ impl Running {
                 self.last_presented = None;
             }
         }
+        self.reset_idle_surface();
         self.in_canvas.give_back_cpu();
         self.in_canvas.give_back_gpu();
     }
@@ -579,7 +580,12 @@ impl Running {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return cap_wake; }
+                let blur_reclaim = !focus.focused && self.on_window_blurred();
+                if blur_reclaim {
+                    self.frame_cap.clear_deferred();
+                    self.note_redraw_requested();
+                }
+                if !focus.changed { return blur_reclaim || cap_wake; }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,

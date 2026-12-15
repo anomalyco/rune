@@ -193,6 +193,7 @@ impl Browser {
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
         let rest_after = pending.rest_after;
+        let idle_surface_after = pending.web_idle_surface_reconfigure;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -515,6 +516,9 @@ impl Browser {
             ),
             rest: crate::window::Rest::default(),
             rest_after,
+            idle_surface_after,
+            idle_surface_config: Default::default(),
+            idle_surface: Default::default(),
             suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),
