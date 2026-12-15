@@ -525,6 +525,7 @@ impl TextSystem {
                     }
                 }
             } else {
+                types::reserve_paragraph_growth(&mut vec, dirty_len.saturating_sub(old_mid_len));
                 for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end && old_p.is_shaped() {
                         if old_p.start < old_p.end && Rc::strong_count(&old_p.layout) == 1 {
