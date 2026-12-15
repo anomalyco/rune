@@ -304,7 +304,7 @@ fn overlay_idle_after_stays_false_during_tooltip_fade_and_rests_on_landing() {
     assert!(rt.core().tooltip_fading());
     assert!(!super::idle_after(rt.core(), false, None), "idle_after must be false mid-fade with next_tick = None");
     let (timer_wants0, idle_120hz0) = check_120hz(&mut rt);
-    assert!(!timer_wants0, "120 Hz mid-vblank precedes 16.67 ms fade wake");
+    assert!(!timer_wants0, "120 Hz mid-vblank precedes 8.33 ms RESUME_STEP fade wake");
     assert!(!idle_120hz0, "idle_after must be false mid-fade under 120 Hz next_tick");
 
     // Intermediate overlay-only fade tick stays non-idle under both None and 120 Hz next_tick.
@@ -323,7 +323,7 @@ fn overlay_idle_after_stays_false_during_tooltip_fade_and_rests_on_landing() {
     assert!(!rt.frame(0.12));
     assert_eq!(rt.tree.build_gen, build_gen0);
     assert!(!rt.core().tooltip_fading());
-    assert_eq!(rt.core().motion.loop_wake(), None);
+    assert_eq!(rt.core().motion_wake_deadline(), None);
     assert!(super::idle_after(rt.core(), false, None), "idle_after must return true on landing");
     let (timer_wants_land, idle_120hz_land) = check_120hz(&mut rt);
     assert!(!timer_wants_land);

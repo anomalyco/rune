@@ -31,7 +31,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         col().key("root").size(400.0, 200.0).child(
             el().key("btn")
                 .size(160.0, 32.0)
-                .fill(Color::rgb(0.2, 0.3, 0.4))
+                .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
                 .help("Fading tooltip"),
         )
     }
@@ -106,7 +106,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         assert!(!p.unchanged_tick_surface_with(rt.core(), &cfg, ps, false));
     }
     let (timer_wants_open, idle_120hz_open) = check_idle_120hz(&mut rt, false);
-    assert!(!timer_wants_open, "120 Hz mid-vblank (now + 6 ms) precedes 16.67 ms fade wake");
+    assert!(!timer_wants_open, "120 Hz mid-vblank (now + 6 ms) precedes 8.33 ms RESUME_STEP fade wake");
     assert!(!idle_120hz_open, "runtime_idle must be false mid-fade under 120 Hz next_tick");
     assert!(!Presented::runtime_idle(rt.core(), false, None));
     assert!(!Presented::settle_with_policy(
@@ -186,7 +186,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     // 4. Landing frame: alpha reaches 1.0, both unchanged checks still return false so the final
     //    opaque frame presents, then tooltip_fading() clears and settle returns idle == true.
     let paint_before_land = rt.core().paint_count();
-    assert!(!rt.frame(0.02));
+    assert!(!rt.frame(0.01));
     assert_eq!(rt.tree.build_gen, build_gen_open, "landing frame stays overlay-only");
     assert_eq!(rt.core().paint_count(), paint_before_land + 1);
     let landed_alpha = card_alpha(&rt, base_len).expect("landed tooltip card rect");
@@ -197,7 +197,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         assert!(!p.unchanged_tick_surface_with(rt.core(), &cfg, ps, false));
     }
     assert!(!rt.core().tooltip_fading(), "landing frame clears tooltip_fading()");
-    assert_eq!(rt.core().motion.loop_wake(), None, "landing frame leaves zero stale loop_wake");
+    assert_eq!(rt.core().motion_wake_deadline(), None, "landing frame leaves zero stale motion wake");
     assert_eq!(rt.wake_deadline(), None);
     let (timer_wants_land, idle_120hz_land) = check_idle_120hz(&mut rt, false);
     assert!(!timer_wants_land);
@@ -256,9 +256,9 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
     let build_gen_exit = rt.tree.build_gen;
     let mut prev_exit_alpha = card_alpha(&rt, base_len).expect("leaving tooltip card rect");
 
-    for step in 1..=5u64 {
+    for step in 1..=11u64 {
         let paint_before = rt.core().paint_count();
-        assert!(!rt.frame(1.0 / 60.0));
+        assert!(!rt.frame(1.0 / 120.0));
         assert_eq!(rt.tree.build_gen, build_gen_exit, "exit step {step}: stays overlay-only");
         assert_eq!(rt.core().paint_count(), paint_before + 1);
         assert!(rt.core().tooltip_fading(), "exit step {step}: still fading out");
@@ -291,7 +291,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
 
     // Final clear frame: leaving tooltip disappears, unchanged == false, then idle == true.
     let paint_before_clear = rt.core().paint_count();
-    assert!(!rt.frame(0.03));
+    assert!(!rt.frame(0.01));
     assert_eq!(rt.tree.build_gen, build_gen_exit, "exit clear frame stays overlay-only");
     assert_eq!(rt.core().paint_count(), paint_before_clear + 1);
     assert_eq!(rt.instances.len(), base_len);
@@ -302,7 +302,7 @@ fn presented_quiet_timer_tooltip_fade_enter_settle_rest_and_exit() {
         assert!(!p.unchanged_tick_surface_with(rt.core(), &cfg, ps, false));
     }
     assert!(!rt.core().tooltip_fading());
-    assert_eq!(rt.core().motion.loop_wake(), None);
+    assert_eq!(rt.core().motion_wake_deadline(), None);
     assert_eq!(rt.wake_deadline(), None);
     assert!(check_idle_120hz(&mut rt, false).1);
     assert!(Presented::settle_with_policy(

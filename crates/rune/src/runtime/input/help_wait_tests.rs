@@ -576,7 +576,7 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
     let mut prev_key = cross.core().instances_digest_key();
     for step in 1..=4u64 {
         let paint_before = cross.core().paint_count();
-        assert!(!cross.frame(1.0 / 60.0));
+        assert!(!cross.frame(1.0 / 120.0));
         assert_eq!(cross.instances.len(), cross_len, "step {step}: cross-fade keeps constant instances.len()");
         assert_eq!(cross.tree.build_gen, cross_build_gen, "step {step}: cross-fade stays overlay-only");
         assert_eq!(cross.core().paint_count(), paint_before + 1);
@@ -585,7 +585,7 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
         prev_key = key;
         assert!(cross.core().tooltip_fading());
     }
-    cross.frame(0.05);
+    cross.frame(0.08);
     assert_eq!(cross.tree.build_gen, cross_build_gen);
     assert!(!cross.core().tooltip_fading());
     assert_eq!(cross.core().motion.loop_wake(), None, "settled cross-fade leaves zero stale loop_wake");
@@ -612,13 +612,13 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
     let focus_build_gen = focused.tree.build_gen;
     let focus_paint0 = focused.core().paint_count();
     let focus_key0 = focused.core().instances_digest_key();
-    assert!(!focused.frame(0.04));
+    assert!(!focused.frame(1.0 / 120.0));
     assert_eq!(focused.tree.build_gen, focus_build_gen);
     assert_eq!(focused.core().paint_count(), focus_paint0 + 1);
     assert_ne!(focused.core().instances_digest_key(), focus_key0);
     assert!(focused.core().tooltip_fading());
 
-    assert!(!focused.frame(0.08));
+    assert!(!focused.frame(0.11));
     assert_eq!(focused.tree.build_gen, focus_build_gen);
     assert!(!focused.core().tooltip_fading());
     assert_eq!(focused.core().motion.loop_wake(), None);
@@ -644,12 +644,12 @@ fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_
 
     let paused_build_gen = paused.tree.build_gen;
     let paused_paint0 = paused.core().paint_count();
-    assert!(!paused.frame(0.04));
+    assert!(!paused.frame(1.0 / 120.0));
     assert_eq!(paused.tree.build_gen, paused_build_gen);
     assert_eq!(paused.core().paint_count(), paused_paint0 + 1);
     assert!(paused.core().tooltip_fading());
 
-    assert!(!paused.frame(0.08));
+    assert!(!paused.frame(0.11));
     assert_eq!(paused.tree.build_gen, paused_build_gen);
     assert!(!paused.core().tooltip_fading());
     assert_eq!(paused.core().motion.loop_wake(), None);
