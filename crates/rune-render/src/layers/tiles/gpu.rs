@@ -519,10 +519,12 @@ impl Renderer {
                 let mut t = if let Some(mut r) = take_exact_bucket(&mut recycled, tp.bucket) {
                     self.layers.slabs.reset_slot(r.slab_slot.index());
                     self.rebind_if_stale(device, &mut r);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, r.texture.format(), true);
                     r
                 } else if let Some(mut s) = take_exact_bucket(&mut self.layers.spare, tp.bucket) {
                     self.layers.slabs.reset_slot(s.slab_slot.index());
                     self.rebind_if_stale(device, &mut s);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, s.texture.format(), true);
                     s
                 } else {
                     let rest_self = &cur.missing[mi + 1..];

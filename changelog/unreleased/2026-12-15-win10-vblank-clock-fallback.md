@@ -1,0 +1,1 @@
+- Add a lazy, per-`HMONITOR` Windows 10 DXGI `WaitForVBlank` fallback clock behind `RUNE_WIN32_COMPOSITOR_CLOCK=1` / DX12 `Mailbox` (keeping default Windows 10 presentation on `AutoVsync`), guarded with a QPC + DWM period floor against 0 µs hot-spins and forcing whole-frame `NonPreserving` presents for `FLIP_SEQUENTIAL` safety.

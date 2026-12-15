@@ -50,7 +50,7 @@ pub enum AudioBackend {
     Alsa,
     /// Windows Audio Session API (shared-mode WASAPI).
     Wasapi,
-    /// macOS Core Audio (`AudioToolbox` / `CoreAudio`).
+    /// macOS and iOS Core Audio (`AudioToolbox` / `CoreAudio`).
     CoreAudio,
     /// Silent clock-paced virtual sink (no OS audio device).
     Silent,

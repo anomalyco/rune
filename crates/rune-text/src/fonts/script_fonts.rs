@@ -185,6 +185,7 @@ pub fn choose_script_fallback(script: ScriptTag, family: Option<&str>) {
         };
         if changed {
             chosen.epoch += 1;
+            super::families::bump_global_font_epoch();
             Some(chosen.map.clone())
         } else {
             None
@@ -204,6 +205,7 @@ pub fn choose_script_fallbacks(map: ScriptFallbackMap) {
         }
         chosen.epoch += 1;
         chosen.map = map;
+        super::families::bump_global_font_epoch();
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
@@ -215,6 +217,7 @@ pub(crate) fn chosen_snapshot() -> (u64, ScriptFallbackMap) {
     CHOSEN_SCRIPTS.with_borrow(|c| (c.epoch, c.map.clone()))
 }
 
+#[inline]
 pub(crate) fn chosen_epoch() -> u64 {
     CHOSEN_SCRIPTS.with_borrow(|c| c.epoch)
 }

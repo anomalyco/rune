@@ -77,15 +77,16 @@ fn single_glyph_ascii_and_utf8_shaping_leaves_glyphs_unreserved_and_runs_exact()
             char_count,
             "character count for {text:?}"
         );
+        let expected_cap = char_count.next_multiple_of(16);
         assert_eq!(
             shaped.characters_capacity(),
-            char_count,
-            "exact character capacity for {text:?}"
+            expected_cap,
+            "quantized 16-entry character capacity for {text:?}"
         );
         assert_eq!(
             shaped.shaped_clusters_capacity(),
-            char_count,
-            "exact cluster capacity for {text:?}",
+            expected_cap,
+            "quantized 16-entry cluster capacity for {text:?}",
         );
         assert!(
             shaped.glyphs().is_empty(),
@@ -113,7 +114,7 @@ fn single_glyph_ascii_and_utf8_shaping_leaves_glyphs_unreserved_and_runs_exact()
     // A multi-glyph combining-mark cluster still allocates `glyphs` on demand.
     let multi = shape_with_shaper(&mut shaper, "a\u{0301}\u{0302}\u{0303}", &font);
     assert_eq!(multi.characters().len(), 4);
-    assert_eq!(multi.characters_capacity(), 4);
+    assert_eq!(multi.characters_capacity(), 16);
     assert!(
         !multi.glyphs().is_empty(),
         "multi-glyph cluster pushes out-of-line glyphs"
@@ -131,10 +132,54 @@ fn cjk_shaping_reserves_char_count_not_utf8_byte_len() {
     assert_eq!(char_count, 10);
 
     let shaped = shape_with_shaper(&mut shaper, text, &font);
+    let expected_cap = char_count.next_multiple_of(16);
     assert_eq!(shaped.characters().len(), char_count);
-    assert_eq!(shaped.characters_capacity(), char_count);
+    assert_eq!(shaped.characters_capacity(), expected_cap);
     assert!(shaped.characters_capacity() < text.len());
-    assert_eq!(shaped.shaped_clusters_capacity(), char_count);
+    assert_eq!(shaped.shaped_clusters_capacity(), expected_cap);
+
+    // Reusing `ShapedText` across a +1-char counter tick (`#9 -> #10`, 9 -> 10 chars) must not
+    // reallocate its quantized 16-entry character/cluster buffers.
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::new();
+    let mut reused = ShapedText::new();
+    let mut shape_into = |s: &str, out: &mut ShapedText| {
+        out.clear();
+        analyzer.analyze(s, &AnalysisOptions::default(), &mut analysis);
+        let n = s.chars().count();
+        let styles = vec![0u16; n];
+        shaper.shape_text(
+            s,
+            &analysis,
+            &styles,
+            [Item {
+                char_end: n as u32,
+                options: ShapeOptions {
+                    font_size: 12.0,
+                    language: None,
+                    features: &[],
+                    variations: &[],
+                },
+            }],
+            SingleFont(font.clone()),
+            out,
+        );
+    };
+    shape_into("slot-0 #9", &mut reused);
+    assert_eq!(reused.characters_capacity(), 16);
+    assert_eq!(reused.shaped_clusters_capacity(), 16);
+    let chars_ptr = reused.characters().as_ptr();
+    shape_into("slot-0 #10", &mut reused);
+    assert_eq!(reused.characters_capacity(), 16);
+    assert_eq!(reused.shaped_clusters_capacity(), 16);
+    assert_eq!(
+        reused.characters().as_ptr(),
+        chars_ptr,
+        "quantized 16-entry reserve must absorb 9 -> 10 char tick with zero realloc",
+    );
+    shape_into("slot-99 #12345678", &mut reused); // 17 chars -> grows to 32 bucket
+    assert_eq!(reused.characters_capacity(), 32);
+    assert_eq!(reused.shaped_clusters_capacity(), 32);
     assert!(shaped.glyphs().is_empty());
     assert_eq!(shaped.glyphs_capacity(), 0);
     assert_eq!(shaped.runs_capacity(), 1);

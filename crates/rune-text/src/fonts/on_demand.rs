@@ -428,6 +428,9 @@ fn apply_global_mirrors(state: &OnDemandState, bump_reg: bool, bump_fallback: bo
     if bump_fallback {
         FALLBACK_EPOCH.fetch_add(1, Ordering::Release);
     }
+    if bump_reg || bump_fallback {
+        super::families::bump_global_font_epoch();
+    }
 }
 
 /// Registers `(family, url)` for on-demand fetching without downloading at startup or after

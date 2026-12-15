@@ -41,7 +41,7 @@ fn current_epoch_and_choice() -> (u64, Option<Language>) {
             return pair;
         }
     }
-    let epoch = EPOCH.load(Ordering::Relaxed);
+    let epoch = EPOCH.load(Ordering::Acquire);
     let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     (epoch, chosen)
 }
@@ -53,14 +53,21 @@ fn current_epoch_and_choice() -> (u64, Option<Language>) {
 pub struct ThreadLanguageGuard {
     prev_active: bool,
     prev_chosen: Option<Language>,
+    /// Marks this guard `!Send` and `!Sync` so it always drops on the thread whose TLS it overrode.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl ThreadLanguageGuard {
     /// Installs a thread-local language override initially set to `None` until dropped.
     pub fn new() -> Self {
         LOCAL_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        super::families::enter_tls_font_override();
         LOCAL.with_borrow_mut(|l| {
-            let prev = Self { prev_active: l.active, prev_chosen: l.chosen };
+            let prev = Self {
+                prev_active: l.active,
+                prev_chosen: l.chosen,
+                _not_send: std::marker::PhantomData,
+            };
             l.active = true;
             l.epoch = l.epoch.wrapping_add(1);
             l.chosen = None;
@@ -96,6 +103,7 @@ impl Drop for ThreadLanguageGuard {
             }
         });
         LOCAL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        super::families::exit_tls_font_override();
     }
 }
 
@@ -110,7 +118,8 @@ pub fn set_language(tag: Option<&str>) {
     let mut chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     if *chosen != language {
         *chosen = language;
-        EPOCH.fetch_add(1, Ordering::Relaxed);
+        EPOCH.fetch_add(1, Ordering::Release);
+        super::families::bump_global_font_epoch();
     }
 }
 
@@ -120,6 +129,7 @@ pub(super) fn chosen_tag() -> Option<String> {
 }
 
 /// Changes with every new interface language.
+#[inline]
 pub(super) fn epoch() -> u64 {
     if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
         let local = LOCAL.with_borrow(|l| l.active.then_some(LOCAL_EPOCH_BIT | l.epoch));
@@ -127,7 +137,7 @@ pub(super) fn epoch() -> u64 {
             return ep;
         }
     }
-    EPOCH.load(Ordering::Relaxed)
+    EPOCH.load(Ordering::Acquire)
 }
 
 /// The language `text` shapes and falls back in: Japanese when it has kana, Korean when it has
