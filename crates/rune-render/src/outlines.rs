@@ -2,9 +2,133 @@
 //! changed rows go up with each frame's uploads, and when the store outgrows it a taller one
 //! replaces it and every bind group is made again.
 
+use std::sync::OnceLock;
+
 use rune_staging::Staging;
 
 use super::*;
+
+/// Lazy `OnceLock` dispatch table for Windfoil outline adoption, outline-store GPU upload,
+/// idle outline texture shrinking, and `FillPass` atlas-mask rasterization.
+#[allow(clippy::type_complexity)]
+pub(crate) struct WindfoilRenderHooks {
+    pub(crate) adopt_windfoil_for_atlas:
+        fn(&mut Renderer, &wgpu::Device, &mut Atlas) -> (bool, bool, bool),
+    pub(crate) upload_outlines: fn(&mut Renderer, &wgpu::Device, &Staging, &mut Atlas) -> bool,
+    pub(crate) shrink_idle_outlines: fn(&mut Renderer) -> bool,
+    pub(crate) fill_atlas:
+        fn(&mut Renderer, &wgpu::Device, &wgpu::Queue, &Staging, &mut Atlas) -> bool,
+    pub(crate) rebind_windfoil_fill: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) shrink_fill_if_oversized: fn(&mut Renderer, &wgpu::Device) -> bool,
+    pub(crate) clear_last_fill_instances: fn(&mut Renderer),
+}
+
+static WINDFOIL_RENDER_HOOK: OnceLock<WindfoilRenderHooks> = OnceLock::new();
+
+/// Registers the Windfoil outline-rendering and `FillPass` hooks once on first Windfoil use.
+#[inline]
+pub fn register_windfoil_render() {
+    if WINDFOIL_RENDER_HOOK.get().is_some() {
+        return;
+    }
+    register_windfoil_render_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_windfoil_render_cold() {
+    WINDFOIL_RENDER_HOOK
+        .set(WindfoilRenderHooks {
+            adopt_windfoil_for_atlas: Renderer::adopt_windfoil_for_atlas_impl,
+            upload_outlines: Renderer::upload_outlines_impl,
+            shrink_idle_outlines: Renderer::shrink_idle_outlines_impl,
+            fill_atlas: Renderer::fill_atlas,
+            rebind_windfoil_fill: rebind_windfoil_fill_impl,
+            shrink_fill_if_oversized: shrink_fill_if_oversized_impl,
+            clear_last_fill_instances: clear_last_fill_instances_impl,
+        })
+        .ok();
+}
+
+#[inline(always)]
+pub(crate) fn windfoil_hooks() -> Option<&'static WindfoilRenderHooks> {
+    WINDFOIL_RENDER_HOOK.get()
+}
+
+/// Test-only inspection of whether `WINDFOIL_RENDER_HOOK` has been registered.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub fn windfoil_render_registered() -> bool {
+    WINDFOIL_RENDER_HOOK.get().is_some()
+}
+
+#[inline]
+pub(crate) fn fill_atlas_hooked(
+    renderer: &mut Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    staging: &Staging,
+    atlas: &mut Atlas,
+) -> bool {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return false;
+    }
+    match windfoil_hooks() {
+        Some(h) => (h.fill_atlas)(renderer, device, queue, staging, atlas),
+        None => false,
+    }
+}
+
+#[inline]
+pub(crate) fn shrink_fill_if_oversized(renderer: &mut Renderer, device: &wgpu::Device) -> bool {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return false;
+    }
+    match windfoil_hooks() {
+        Some(h) => (h.shrink_fill_if_oversized)(renderer, device),
+        None => false,
+    }
+}
+
+#[inline]
+pub(crate) fn clear_last_fill_instances(renderer: &mut Renderer) {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return;
+    }
+    if let Some(h) = windfoil_hooks() {
+        (h.clear_last_fill_instances)(renderer);
+    }
+}
+
+fn rebind_windfoil_fill_impl(renderer: &mut Renderer, device: &wgpu::Device) {
+    if let variant::Uber::Windfoil { outlines, fill, .. } = &mut renderer.uber {
+        fill.rebind(
+            device,
+            fill::FillBindings {
+                layout: &renderer.bind_layout,
+                globals: &renderer.globals,
+                outlines,
+                stand_in: &renderer.stand_in,
+                image_sampler: &renderer.image_sampler,
+            },
+        );
+    }
+}
+
+fn shrink_fill_if_oversized_impl(renderer: &mut Renderer, device: &wgpu::Device) -> bool {
+    renderer.submit_fills();
+    if let variant::Uber::Windfoil { fill, .. } = &mut renderer.uber {
+        fill.shrink_if_oversized(device)
+    } else {
+        false
+    }
+}
+
+fn clear_last_fill_instances_impl(renderer: &mut Renderer) {
+    if let variant::Uber::Windfoil { fill, .. } = &mut renderer.uber {
+        fill.clear_last_fill_instances();
+    }
+}
 
 
 /// Rows the texture starts with (64 KiB), matching [`rune_text::outline::OutlineStore::MIN_ROWS`].
@@ -113,6 +237,16 @@ impl Renderer {
     /// shrinking it when emptied / below `height / 4` (4× hysteresis). Returns `true` when the
     /// outline texture resized or received dirty texels.
     pub fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) -> bool {
+        if self.uber.outlines().is_none() {
+            return false;
+        }
+        match windfoil_hooks() {
+            Some(h) => (h.upload_outlines)(self, device, staging, atlas),
+            None => false,
+        }
+    }
+
+    fn upload_outlines_impl(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) -> bool {
         let store = &mut atlas.outlines;
         let max_rows = self.max_texture_dim;
         let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else { return false };
@@ -189,6 +323,16 @@ impl Renderer {
     /// `COPY_SRC`) or below `height / 4` (non-Apple `GPU_OUTLINE_BACKING`, copying live rows
     /// `0..used_rows` GPU-to-GPU before rebinding).
     pub(crate) fn shrink_idle_outlines(&mut self) -> bool {
+        if self.uber.outlines().is_none() {
+            return false;
+        }
+        match windfoil_hooks() {
+            Some(h) => (h.shrink_idle_outlines)(self),
+            None => false,
+        }
+    }
+
+    fn shrink_idle_outlines_impl(&mut self) -> bool {
         let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
             return false;
         };
@@ -287,8 +431,10 @@ impl Renderer {
         }
         self.disarm_pose();
         self.rebind_layers(device);
-        if let variant::Uber::Windfoil { outlines, fill, .. } = &mut self.uber {
-            fill.rebind(device, fill::FillBindings { layout: &self.bind_layout, globals: &self.globals, outlines, stand_in: &self.stand_in, image_sampler: &self.image_sampler });
+        if self.uber.outlines().is_some()
+            && let Some(h) = windfoil_hooks()
+        {
+            (h.rebind_windfoil_fill)(self, device);
         }
     }
 }

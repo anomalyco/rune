@@ -14,11 +14,13 @@ use crate::bundle::config::{
     resolve_bundle_config_with_env, validate_bundle_id, validate_url_scheme, validate_xml_text,
 };
 use crate::bundle::linux::{
-    build_appimagetool_command, render_deb_control, render_desktop_entry, semver_to_debian_version,
+    DEFAULT_APPIMAGE_ICON_PNG, build_appimagetool_command, render_deb_control,
+    render_desktop_entry, semver_to_debian_version, stage_appdir,
 };
 use crate::bundle::macos::{
-    MacSignMode, NotaryAuth, build_codesign_command, build_ditto_zip_command,
-    build_hdiutil_command, build_notarytool_command, build_stapler_command, render_info_plist,
+    MacSignMode, NotaryAuth, assemble_app_bundle_for_host, build_actool_command,
+    build_codesign_command, build_ditto_zip_command, build_hdiutil_command,
+    build_notarytool_command, build_stapler_command, icon_composer_stem, render_info_plist,
     resolve_notary_auth, resolve_sign_mode,
 };
 use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
@@ -694,4 +696,280 @@ id = "com.example.myapp"
         )
         .is_err()
     );
+}
+
+#[test]
+fn icon_composer_plist_actool_spec_validation_and_dry_run() {
+    assert_eq!(icon_composer_stem(Path::new("assets/AppIcon.icon")), Some("AppIcon"));
+    assert_eq!(icon_composer_stem(Path::new("assets/AppIcon.ICON")), Some("AppIcon"));
+    assert_eq!(icon_composer_stem(Path::new("assets/AppIcon.icns")), None);
+    assert_eq!(icon_composer_stem(Path::new(".icon")), None);
+    assert!(help_text(Some("bundle")).contains(".icon"));
+
+    let td = TempDir::new("icon-composer");
+    write_test_project(td.path(), "[package]\nname = \"prism\"\nversion = \"1.0.0\"\n", None);
+    let fake_bin = td.path().join("prism");
+    fs::write(&fake_bin, b"FAKE-BIN").unwrap();
+    let resolve = |args: BundleArgs| {
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).unwrap()
+    };
+
+    // Info.plist emits both CFBundleIconFile and CFBundleIconName (stem) for `.icon`.
+    let icon_cfg = resolve(BundleArgs {
+        target: Some("aarch64-apple-darwin".to_string()),
+        icon: Some(PathBuf::from("assets/AppIcon.icon")),
+        ..BundleArgs::default()
+    });
+    let icon_plist = render_info_plist(&icon_cfg).unwrap();
+    assert!(icon_plist.contains("<key>CFBundleIconFile</key>\n  <string>AppIcon</string>"));
+    assert!(icon_plist.contains("<key>CFBundleIconName</key>\n  <string>AppIcon</string>"));
+    assert!(!icon_plist.contains("AppIcon.icon"));
+
+    // Legacy `.icns` keeps CFBundleIconFile file_name and omits CFBundleIconName.
+    let icns_cfg = resolve(BundleArgs {
+        target: Some("aarch64-apple-darwin".to_string()),
+        icon: Some(PathBuf::from("assets/AppIcon.icns")),
+        ..BundleArgs::default()
+    });
+    let icns_plist = render_info_plist(&icns_cfg).unwrap();
+    assert!(icns_plist.contains("<key>CFBundleIconFile</key>\n  <string>AppIcon.icns</string>"));
+    assert!(!icns_plist.contains("CFBundleIconName"));
+
+    // Exact `xcrun actool` command-spec verification.
+    let actool = build_actool_command(
+        Path::new("/tmp/AppIcon.icon"),
+        Path::new("/tmp/Prism.app/Contents/Resources"),
+        "AppIcon",
+        "14.0",
+        Path::new("/tmp/partial.plist"),
+    );
+    assert_eq!(actool.program, "xcrun");
+    assert_eq!(
+        actool.args,
+        vec![
+            "actool",
+            "/tmp/AppIcon.icon",
+            "--compile",
+            "/tmp/Prism.app/Contents/Resources",
+            "--platform",
+            "macosx",
+            "--minimum-deployment-target",
+            "14.0",
+            "--app-icon",
+            "AppIcon",
+            "--include-all-app-icons",
+            "--output-partial-info-plist",
+            "/tmp/partial.plist",
+        ]
+    );
+
+    // Validation: missing `.icon` dir, non-dir `.icon` file, and missing `icon.json`.
+    let not_a_dir = td.path().join("NotADir.icon");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let empty_icon = td.path().join("Empty.icon");
+    fs::create_dir_all(&empty_icon).unwrap();
+    for (tag, icon, expected) in [
+        ("out-missing", td.path().join("Missing.icon"), ".icon"),
+        ("out-file", not_a_dir, ".icon"),
+        ("out-empty", empty_icon, "icon.json"),
+    ] {
+        let cfg = resolve(BundleArgs {
+            target: Some("aarch64-apple-darwin".to_string()),
+            bin_path: Some(fake_bin.clone()),
+            out_dir: Some(td.path().join(tag)),
+            icon: Some(icon),
+            ..BundleArgs::default()
+        });
+        let err = assemble_app_bundle_for_host(&cfg, &fake_bin, BundleTargetOs::MacOs).unwrap_err();
+        assert!(err.message.contains(expected), "unexpected ({tag}): {}", err.message);
+    }
+
+    // Validation: valid `.icon` bundle on non-macOS host returns a clear error.
+    let valid_icon = td.path().join("AppIcon.icon");
+    fs::create_dir_all(&valid_icon).unwrap();
+    fs::write(valid_icon.join("icon.json"), "{}\n").unwrap();
+    let host_cfg = resolve(BundleArgs {
+        target: Some("aarch64-apple-darwin".to_string()),
+        bin_path: Some(fake_bin.clone()),
+        out_dir: Some(td.path().join("out-host")),
+        icon: Some(valid_icon.clone()),
+        ..BundleArgs::default()
+    });
+    for host in [BundleTargetOs::Linux, BundleTargetOs::Windows] {
+        let err = assemble_app_bundle_for_host(&host_cfg, &fake_bin, host).unwrap_err();
+        assert!(err.message.contains("xcrun actool"), "unexpected: {}", err.message);
+    }
+
+    // Dry-run succeeds on non-macOS hosts without invoking `actool` or creating output.
+    let dry_out = td.path().join("out-dry");
+    let dry_cfg = resolve(BundleArgs {
+        target: Some("aarch64-apple-darwin".to_string()),
+        out_dir: Some(dry_out.clone()),
+        icon: Some(valid_icon),
+        dry_run: true,
+        ..BundleArgs::default()
+    });
+    let dry_receipt = execute_bundle_for_host(&dry_cfg, BundleTargetOs::Linux).unwrap();
+    assert_eq!(dry_receipt.artifacts.len(), 2);
+    assert!(!dry_out.exists());
+}
+
+#[test]
+fn icon_composer_bundle_is_safely_ignored_on_windows_and_linux_targets() {
+    let td = TempDir::new("icon-cross-target");
+    write_test_project(td.path(), "[package]\nname = \"prism\"\nversion = \"1.0.0\"\n", None);
+    let fake_bin = td.path().join("prism");
+    fs::write(&fake_bin, b"FAKE-BIN").unwrap();
+    let icon_dir = td.path().join("AppIcon.icon");
+    fs::create_dir_all(&icon_dir).unwrap();
+    fs::write(icon_dir.join("icon.json"), "{}\n").unwrap();
+    let resolve = |args: BundleArgs| {
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).unwrap()
+    };
+
+    // Windows portable + MSIX fall back cleanly to DEFAULT_MSIX_ICON_PNG.
+    let win_cfg = resolve(BundleArgs {
+        target: Some("x86_64-pc-windows-msvc".to_string()),
+        bin_path: Some(fake_bin.clone()),
+        out_dir: Some(td.path().join("out-win")),
+        icon: Some(icon_dir.clone()),
+        formats: vec![BundleFormat::WinDir, BundleFormat::Msix],
+        ..BundleArgs::default()
+    });
+    let win_dir = assemble_win_dir(&win_cfg, &fake_bin).unwrap();
+    assert!(!win_dir.join("Assets/AppIcon.icon").exists());
+
+    let staging = td.path().join("msix-stage");
+    stage_msix_dir(&win_cfg, &win_dir, &staging).unwrap();
+    assert!(!staging.join("Assets/AppIcon.icon").exists());
+    assert_eq!(fs::read(staging.join("Assets/AppIcon.png")).unwrap(), DEFAULT_MSIX_ICON_PNG);
+    let manifest = fs::read_to_string(staging.join("AppxManifest.xml")).unwrap();
+    assert!(manifest.contains("<Logo>Assets\\AppIcon.png</Logo>"));
+    assert!(!manifest.contains("AppIcon.icon"));
+
+    // Linux FHS & AppDir treat `.icon` identically to `icon: None`.
+    let lin_out = td.path().join("out-linux");
+    let lin_cfg = resolve(BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        bin_path: Some(fake_bin.clone()),
+        out_dir: Some(lin_out.clone()),
+        id: Some("com.example.prism".to_string()),
+        icon: Some(icon_dir),
+        formats: vec![BundleFormat::LinuxDir],
+        ..BundleArgs::default()
+    });
+    let iconless_lin = resolve(BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        bin_path: Some(fake_bin),
+        out_dir: Some(td.path().join("out-linux-none")),
+        id: Some("com.example.prism".to_string()),
+        formats: vec![BundleFormat::LinuxDir],
+        ..BundleArgs::default()
+    });
+    let fhs_desktop = render_desktop_entry(&lin_cfg).unwrap();
+    assert_eq!(fhs_desktop, render_desktop_entry(&iconless_lin).unwrap());
+    assert!(!fhs_desktop.contains("Icon="));
+    execute_bundle_for_host(&lin_cfg, BundleTargetOs::Linux).unwrap();
+    let linux_dir = lin_out.join("prism-linux-x86_64");
+    assert!(!linux_dir.join("usr/share/icons").exists());
+
+    let appdir = td.path().join("prism.AppDir");
+    stage_appdir(&lin_cfg, &linux_dir, &appdir).unwrap();
+    assert!(!appdir.join("com.example.prism.icon").exists());
+    assert_eq!(fs::read(appdir.join("com.example.prism.png")).unwrap(), DEFAULT_APPIMAGE_ICON_PNG);
+    assert!(
+        fs::read_to_string(appdir.join("com.example.prism.desktop"))
+            .unwrap()
+            .contains("Icon=com.example.prism\n")
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn parse_actool_major_version(stdout: &str) -> Option<u32> {
+    stdout
+        .split("<key>short-bundle-version</key>")
+        .nth(1)?
+        .split("<string>")
+        .nth(1)?
+        .split("</string>")
+        .next()?
+        .trim()
+        .split('.')
+        .next()?
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn actool_supports_icon_composer() -> bool {
+    let Ok(out) = std::process::Command::new("xcrun").args(["actool", "--version"]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let major = parse_actool_major_version(&stdout).unwrap_or_else(|| {
+        panic!("xcrun actool --version exited 0 with unrecognized output format:\n{stdout}")
+    });
+    major >= 26
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_compiles_icon_composer_bundle_with_actool() {
+    if !actool_supports_icon_composer() {
+        return;
+    }
+
+    let td = TempDir::new("macos-actool");
+    write_test_project(td.path(), "[package]\nname = \"prism\"\nversion = \"1.0.0\"\n", None);
+    let fake_bin = td.path().join("prism");
+    fs::write(&fake_bin, b"FAKE-MACHO").unwrap();
+
+    let icon_dir = td.path().join("AppIcon.icon");
+    let assets_dir = icon_dir.join("Assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    fs::write(
+        assets_dir.join("layer.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024"><rect width="1024" height="1024" fill="#3366cc"/></svg>"##,
+    )
+    .unwrap();
+    fs::write(
+        icon_dir.join("icon.json"),
+        concat!(
+            r#"{"fill":{"solid":"srgb:0.20000,0.40000,0.80000,1.00000"},"#,
+            r#""groups":[{"layers":[{"image-name":"layer.svg","name":"layer"}],"#,
+            r#""shadow":{"kind":"neutral","opacity":0.5},"#,
+            r#""translucency":{"enabled":true,"value":0.5}}],"#,
+            r#""supported-platforms":{"squares":"shared"}}"#,
+        ),
+    )
+    .unwrap();
+
+    let custom_icns = td.path().join("custom.icns");
+    fs::write(&custom_icns, b"CUSTOM-ICNS-OVERRIDE").unwrap();
+    let cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("aarch64-apple-darwin".to_string()),
+            bin_path: Some(fake_bin.clone()),
+            out_dir: Some(td.path().join("out")),
+            name: Some("Prism".to_string()),
+            icon: Some(icon_dir),
+            resources: vec![format!("{}:AppIcon.icns", custom_icns.display())],
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &BundleEnv::default(),
+    )
+    .unwrap();
+
+    let app_dir = assemble_app_bundle_for_host(&cfg, &fake_bin, BundleTargetOs::MacOs).unwrap();
+    let res_dir = app_dir.join("Contents/Resources");
+    assert!(res_dir.join("Assets.car").is_file(), "actool must produce Assets.car");
+    assert!(!res_dir.join("AppIcon.icon").exists(), "raw .icon dir must not be copied");
+    assert_eq!(fs::read(res_dir.join("AppIcon.icns")).unwrap(), b"CUSTOM-ICNS-OVERRIDE");
+    let plist = fs::read_to_string(app_dir.join("Contents/Info.plist")).unwrap();
+    assert!(plist.contains("<key>CFBundleIconFile</key>\n  <string>AppIcon</string>"));
+    assert!(plist.contains("<key>CFBundleIconName</key>\n  <string>AppIcon</string>"));
 }

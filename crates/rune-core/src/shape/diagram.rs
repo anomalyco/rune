@@ -179,7 +179,7 @@ impl PartialEq for DiagramPathSpec {
 }
 
 fn hash_and_bound(commands: &[PathCommand]) -> (u64, Option<[f32; 4]>, bool) {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = crate::fx::FxHasher::default();
     commands.len().hash(&mut hasher);
     let mut finite = true;
     let mut bounds: Option<[f32; 4]> = None;

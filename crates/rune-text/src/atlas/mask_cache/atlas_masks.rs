@@ -92,9 +92,13 @@ impl TextSystem {
         self.masks.trim(idle_rest);
         self.masks.retain_icons(&self.atlas.icons);
         if self.masks.fonts.is_empty() {
+            if idle_rest && self.masks.live_fonts_scratch.capacity() > 0 {
+                self.masks.live_fonts_scratch = FxHashSet::default();
+            }
             return;
         }
-        let mut live = FxHashSet::default();
+        let mut live = std::mem::take(&mut self.masks.live_fonts_scratch);
+        live.clear();
         for key in self.atlas.map.keys() {
             live.insert(key.font);
         }
@@ -102,7 +106,18 @@ impl TextSystem {
             live.insert(key.font);
         }
         self.atlas.outlines.live_font_ids(&mut live);
+        let observed = live.len();
         self.masks.retain_fonts(&live);
+        if idle_rest && self.masks.fonts.is_empty() {
+            self.masks.live_fonts_scratch = FxHashSet::default();
+        } else {
+            live.clear();
+            let keep_cap = observed.saturating_mul(2).max(16);
+            if live.capacity() > crate::hash_usable_cap(keep_cap) {
+                live.shrink_to(keep_cap);
+            }
+            self.masks.live_fonts_scratch = live;
+        }
     }
 
     /// `face`'s font's identity, worked out once.

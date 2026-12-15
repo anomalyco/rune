@@ -323,10 +323,11 @@ pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
 ) -> PrevPaintSlices<'a> {
     let k = &paint.keep;
     let ex = &k.prev_rec_extras;
-    if was.capture_slot == BASE_CAPTURE_SLOT {
+    let was_inst = was.inst(ex);
+    if was.capture_slot() == BASE_CAPTURE_SLOT {
         return PrevPaintSlices {
-            instances: &k.instances[range_of(was.inst)],
-            marks: k.marks.get(range_of(was.inst)),
+            instances: &k.instances[range_of(was_inst)],
+            marks: k.marks.get(range_of(was_inst)),
             hits: &k.hits[range_of(was.hits(ex))],
             wheel: &k.wheel[range_of(was.wheel(ex))],
             overlay: &k.overlay[range_of(was.overlay(ex))],
@@ -334,14 +335,14 @@ pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
             drop: &k.drop[range_of(was.drop_hits(ex))],
         };
     }
-    let slot = &k.retained.prev_slots[(was.capture_slot - 1) as usize];
+    let slot = &k.retained.prev_slots[(was.capture_slot() - 1) as usize];
     let content = &paint.present.as_deref().unwrap().contents[slot.content_idx];
     PrevPaintSlices {
-        instances: &content.instances[range_of(was.inst)],
+        instances: &content.instances[range_of(was_inst)],
         marks: content
             .marks
             .as_deref()
-            .and_then(|m| m.get(range_of(was.inst))),
+            .and_then(|m| m.get(range_of(was_inst))),
         hits: &k.retained.prev_hits[offset_range(was.hits(ex), slot.hits_base)],
         wheel: &k.retained.prev_wheel[offset_range(was.wheel(ex), slot.wheel_base)],
         overlay: &k.retained.prev_overlay[offset_range(was.overlay(ex), slot.overlay_base)],
@@ -382,7 +383,7 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             rt.hit.wheel_hits.extend_from_slice(prev.wheel);
             rt.hit.overlay_hits.extend_from_slice(prev.overlay);
         }
-        if r.capture_slot == BASE_CAPTURE_SLOT {
+        if r.capture_slot() == BASE_CAPTURE_SLOT {
             let prev_range = range_of(r.hits(&rt.paint.keep.prev_rec_extras));
             rt.hit.copy_kept_packed_hits(prev_range, rt.paint.keep.hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
         } else if !prev.hits.is_empty() {
@@ -399,8 +400,8 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
     if found_marker {
         rt.paint.has_compositor_markers = true;
     }
-    if r.capture_slot != BASE_CAPTURE_SLOT && shift_pt.is_none() {
-        let slot = rt.paint.keep.retained.prev_slots[(r.capture_slot - 1) as usize];
+    if r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
+        let slot = rt.paint.keep.retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)
         {
@@ -512,7 +513,7 @@ impl RuntimeCore {
         {
             return ACTIVE_CAPTURE_SLOT;
         }
-        self.paint.keep.recs[owner].capture_slot
+        self.paint.keep.recs[owner].capture_slot()
     }
 
     /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
@@ -562,7 +563,7 @@ impl RuntimeCore {
     ) -> bool {
         let (i, o, end) = span;
         let (any_seen, bounds, cull, shift_px) = geom;
-        let Some(slot) = self.paint.keep.retained.prev_slots.get((r.capture_slot - 1) as usize) else {
+        let Some(slot) = self.paint.keep.retained.prev_slots.get((r.capture_slot() - 1) as usize) else {
             return false;
         };
         let Some(bridge) = self.paint.present.as_deref() else { return false };
@@ -575,10 +576,11 @@ impl RuntimeCore {
             return false;
         };
         let ex = &self.paint.keep.prev_rec_extras;
+        let r_inst = r.inst(ex);
         let (r_hits, r_wheel, r_help, r_overlay, r_drop) =
             (r.hits(ex), r.wheel(ex), r.help(ex), r.overlay(ex), r.drop_hits(ex));
-        if r.inst[1] < r.inst[0]
-            || (r.inst[1] as usize) > content.instances.len()
+        if r_inst[1] < r_inst[0]
+            || (r_inst[1] as usize) > content.instances.len()
             || r_hits[1] < r_hits[0]
             || (r_hits[1] as usize) > slot.hits_len
             || r_wheel[1] < r_wheel[0]
@@ -595,12 +597,12 @@ impl RuntimeCore {
             && content
                 .marks
                 .as_deref()
-                .is_none_or(|m| (r.inst[1] as usize) > m.len())
+                .is_none_or(|m| (r_inst[1] as usize) > m.len())
         {
             return false;
         }
         if cap.spec.scroll.is_some() {
-            let add = (r.inst[1] - r.inst[0]) as usize;
+            let add = (r_inst[1] - r_inst[0]) as usize;
             if self
                 .instances
                 .len()
@@ -681,7 +683,7 @@ impl RuntimeCore {
                 shift_px,
             )
         } else {
-            r.inst[0] == r.inst[1]
+            r_inst[0] == r_inst[1]
                 && (cull[0] > cull[2] || box_strictly_outside(shifted(cull), cap.cull_rect_px))
         }
     }
@@ -750,18 +752,18 @@ impl RuntimeCore {
             let is0 = inst_start as u32;
             let k = &mut self.paint.keep;
             for rec in &mut k.recs[start_node..hi] {
-                if rec.capture_slot != ACTIVE_CAPTURE_SLOT { continue; }
-                rec.inst = [rec.inst[0].saturating_sub(is0), rec.inst[1].saturating_sub(is0)];
+                if rec.capture_slot() != ACTIVE_CAPTURE_SLOT { continue; }
+                rec.sub_inst_base(&mut k.rec_extras, is0);
                 rec.rebase_retained_hit_ranges(&mut k.rec_extras, hit_bases);
-                rec.capture_slot = slot_tag;
+                rec.set_capture_slot(slot_tag);
             }
             Self::rebase_retained_dot_cycles(&mut self.paint.keep, start_node, hi, inst_start, slot_tag);
         }
         let k = &mut self.paint.keep;
         if let Some(root_rec) = k.recs.get_mut(cap.node_index) {
-            root_rec.inst[1] = root_rec.inst[1].min(inst_start as u32);
+            root_rec.clamp_inst_end(&mut k.rec_extras, inst_start as u32);
             root_rec.clamp_retained_hit_ends(&mut k.rec_extras, hit_bases);
-            root_rec.keep = false;
+            root_rec.set_keep(false);
         }
     }
 
@@ -783,9 +785,9 @@ impl RuntimeCore {
         let start_node = cap.node_index.saturating_add(1);
         if start_node < hi {
             for rec in &mut self.paint.keep.recs[start_node..hi] {
-                if rec.capture_slot == ACTIVE_CAPTURE_SLOT {
-                    rec.keep = false;
-                    rec.capture_slot = BASE_CAPTURE_SLOT;
+                if rec.capture_slot() == ACTIVE_CAPTURE_SLOT {
+                    rec.set_keep(false);
+                    rec.set_capture_slot(BASE_CAPTURE_SLOT);
                 }
             }
         }

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;

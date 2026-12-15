@@ -250,7 +250,7 @@ impl RuntimeCore {
         let Ok(node_idx) = u32::try_from(i) else {
             return (u32::MAX, 0, 0);
         };
-        let raw_turn = self.paint.inh_scratch.get(i).map_or(0u32, |h| h.turn);
+        let raw_turn = self.paint.inh_scratch.get(i).map_or(0u32, |h| self.paint.inh_mod_of(h).turn);
         let turn_plus_one = if raw_turn == 0 {
             0u16
         } else if raw_turn < u16::MAX as u32 {

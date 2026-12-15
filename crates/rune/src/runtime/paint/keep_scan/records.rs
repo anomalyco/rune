@@ -18,15 +18,14 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 pub(in crate::runtime::paint::keep) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
-        if rec.capture_slot != owner_slot { continue; }
-        for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
-        if rec.inst[0] < rec.inst[1] && (rec.inst[1] as usize) > start { rec.keep = false; }
+        if rec.capture_slot() != owner_slot { continue; }
+        rec.unmark_inst_after(&mut k.rec_extras, start);
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
-    assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
+    assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
 impl PaintKeep {
@@ -42,13 +41,13 @@ impl PaintKeep {
 
     #[inline]
     pub(in crate::runtime::paint) fn recording_header(&self, i: usize) -> Option<(u32, u64)> {
-        self.recording.then(|| self.recs.get(i).map(|r| (r.inst[0], r.inh))).flatten()
+        self.recording.then(|| self.recs.get(i).map(|r| (r.inst_start, r.inh))).flatten()
     }
 
     #[inline]
     pub(in crate::runtime::paint) fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
         let r = self.recs.get(i)?;
-        Some((r.id, r.end, r.inst, r.inh, r.keep))
+        Some((r.id, r.end, r.inst(&self.rec_extras), r.inh, r.keep()))
     }
 
     /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
@@ -65,8 +64,8 @@ impl PaintKeep {
         let target = u32::try_from(instance_index).ok()?;
         let mut best: Option<(usize, u32)> = None;
         for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
-            if rec.id != node.id || rec.capture_slot != 0 { continue; }
-            let [start, end] = rec.inst;
+            if rec.id != node.id || rec.capture_slot() != 0 { continue; }
+            let [start, end] = rec.inst(&self.rec_extras);
             if start <= target && target < end {
                 let span = end - start;
                 if best.is_none_or(|(best_i, best_span)| span < best_span || (span == best_span && i > best_i)) {
@@ -93,16 +92,17 @@ impl RuntimeCore {
         let k = &mut self.paint.keep;
         if delta != 0 {
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
-                if rec.capture_slot != 0 { continue; }
+                if rec.capture_slot() != 0 { continue; }
                 if r_idx < i {
                     if rec.end as usize > i {
-                        rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                        let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
+                        rec.set_inst_end(&mut k.rec_extras, new_end);
                     }
                 } else if r_idx == i {
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                    let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
+                    rec.set_inst_end(&mut k.rec_extras, new_end);
                 } else {
-                    rec.inst[0] = (rec.inst[0] as isize + delta) as u32;
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                    rec.shift_inst(&mut k.rec_extras, delta);
                 }
             }
         }
@@ -179,11 +179,11 @@ impl RuntimeCore {
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
-        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst[0], &self.instances[range(now.inst)], prev.instances) { differ.push("instances"); }
+        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         let len = k.end[r] as usize - r;
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
-        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
+        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
         if self.tree.has_sticky && (0..len).any(|d| self.scroll.sticky_frame[r + d] != k.sticky_frame[o + d]) { differ.push("sticky frames"); }
         if self.hit.overlay_hits[range(now.overlay(&k.rec_extras))] != *prev.overlay { differ.push("overlay hits"); }
         self.check_kept_common_tails(r, now, was, &mut differ, false, true);
@@ -208,9 +208,9 @@ impl RuntimeCore {
     /// `keep_check` and `shift::check_shifted`, then records any mismatch.
     pub(in crate::runtime::paint::keep) fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        if self.track_marks && self.marks.get(range(now.inst)) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
         let k = &self.paint.keep;
-        if now.glyphs != was.glyphs { differ.push("glyph count"); }
+        if self.track_marks && self.marks.get(range(now.inst(&k.rec_extras))) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
+        if now.glyphs(&k.rec_extras) != was.glyphs(&k.prev_rec_extras) { differ.push("glyph count"); }
         if k.pages[range(now.pages(&k.rec_extras))] != k.prev_pages[range(was.pages(&k.prev_rec_extras))] { differ.push("atlas pages"); }
         let was_images = was.images(&k.prev_rec_extras);
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
@@ -229,11 +229,13 @@ impl RuntimeCore {
         now: PaintRec,
         was: PaintRec,
         sp: &shift::ShiftPlan,
+        outline_x_rebase: Option<(f32, f32, f32)>,
     ) -> bool {
         let prev_inst = prev_paint_slices(&self.paint, was).instances;
-        let resampled = self.resampled_was_instances_for_shift(o, len, was.inst[0], prev_inst);
+        let resampled = self.resampled_was_instances_for_shift(o, len, was.inst_start, prev_inst);
         let kept = resampled.as_deref().unwrap_or(prev_inst);
-        let painted = &self.instances[now.inst[0] as usize..now.inst[1] as usize];
+        let now_inst = now.inst(&self.paint.keep.rec_extras);
+        let painted = &self.instances[now_inst[0] as usize..now_inst[1] as usize];
         if painted.len() != kept.len() { return false; }
         let has_inner = (sp.flags & shift::INNER_CLIP) != 0;
         let bytes = bytemuck::cast_slice::<Instance, u8>;
@@ -244,6 +246,9 @@ impl RuntimeCore {
                 depth = depth.saturating_sub(1);
             } else {
                 if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
+                    super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
+                }
                 if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
                 else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
                 else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }

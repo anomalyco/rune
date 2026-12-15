@@ -70,7 +70,7 @@ pub(super) fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &Inh
             let active_self = info.can_snap
                 && !info.gliding
                 && n.above.is_none()
-                && (rt.paint.inh_scratch[i].scale - 1.0).abs() <= 1e-5
+                && (rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).scale - 1.0).abs() <= 1e-5
                 && c.snap_layer == 0
                 && live_delta == [0.0; 2]
                 && rest_o[0].is_finite()
@@ -129,6 +129,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
 pub(super) fn verify_shift(
     rt: &RuntimeCore,
     sr: ShiftRec,
+    sr_origin: [f32; 4],
     pinh: &Inh,
     pcold: &InhCold,
     old_entering_cold: &InhCold,
@@ -154,7 +155,7 @@ pub(super) fn verify_shift(
             && (!ddx_px.is_finite()
                 || ddx_px != ddx_px.trunc()
                 || shift_x != ddx_px
-                || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s))
+                || !rigid_quant_x_shift_ok(sr_origin[2], pinh.rigid[0], ddx_px, s))
         {
             return None;
         }
@@ -179,7 +180,7 @@ pub(super) fn verify_shift(
         || old_entering_cold.rigid_gliding[0]
         || pcold.rigid_corr[0] != 0.0
         || old_entering_cold.rigid_corr[0] != 0.0
-        || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s)
+        || !rigid_quant_x_shift_ok(sr_origin[2], pinh.rigid[0], ddx_px, s)
         || !rigid_quant_x_shift_ok(old_out_rigid_x, shift_offset(old_out_rigid_x, ddx, s, pow2), ddx_px, s)
     {
         return None;

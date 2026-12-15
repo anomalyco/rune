@@ -154,10 +154,6 @@ wgsl = ["wgpu-core?/wgsl"]
 name = "wgpu"
 path = "src/lib.rs"
 
-[dependencies.arrayvec]
-version = "0.7.1"
-default-features = false
-
 [dependencies.bitflags]
 version = "2.9"
 
@@ -167,9 +163,6 @@ features = [
     "extern_crate_alloc",
     "min_const_generics",
 ]
-
-[dependencies.cfg-if]
-version = "1"
 
 [dependencies.hashbrown]
 version = "0.17"

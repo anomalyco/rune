@@ -7,12 +7,12 @@ use rune_ref::blend::{Separable, composite};
 fn render(
     gpu: &Gpu,
     fx: &mut FxRenderer,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     clear: [f32; 4],
     layers: &[FxLayer],
     mode: FxBlend,
     srgb: bool,
-    backdrop: Option<&wgpu::TextureView>,
+    backdrop: Option<&rune_gpu::TextureView>,
 ) -> Vec<u8> {
     let target = Offscreen::with_format(&gpu.device, 96, 96, format);
     fx.prepare_with_slots(
@@ -29,20 +29,20 @@ fn render(
     );
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                         r: clear[0] as f64,
                         g: clear[1] as f64,
                         b: clear[2] as f64,
                         a: clear[3] as f64,
                     }),
-                    store: wgpu::StoreOp::Store,
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,
@@ -68,9 +68,9 @@ fn soft_glow_coverage_matches_reference_blending_in_both_spaces() {
     ];
     for srgb in [false, true] {
         let format = if srgb {
-            wgpu::TextureFormat::Rgba8Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
         } else {
-            wgpu::TextureFormat::Rgba8UnormSrgb
+            rune_gpu::TextureFormat::Rgba8UnormSrgb
         };
         let mut fx = FxRenderer::new(&gpu.device, format, FxOptions::default());
         fx.set_srgb_blend(srgb);
@@ -117,18 +117,18 @@ fn soft_glow_coverage_matches_reference_blending_in_both_spaces() {
                         (if srgb { rgb[c] } else { srgb_decode(rgb[c]) }) * alpha
                     }
                 });
-                let backdrop = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                let backdrop = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                     label: None,
-                    size: wgpu::Extent3d {
+                    size: rune_gpu::Extent3d {
                         width: 96,
                         height: 96,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: rune_gpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
                 let backdrop_view = backdrop.create_view(&Default::default());
@@ -144,19 +144,19 @@ fn soft_glow_coverage_matches_reference_blending_in_both_spaces() {
                 );
                 // Upload exactly the quantized pixels used by the destination.
                 gpu.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
+                    rune_gpu::TexelCopyTextureInfo {
                         texture: &backdrop,
                         mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
+                        origin: rune_gpu::Origin3d::ZERO,
+                        aspect: rune_gpu::TextureAspect::All,
                     },
                     &bytes,
-                    wgpu::TexelCopyBufferLayout {
+                    rune_gpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(96 * 4),
                         rows_per_image: Some(96),
                     },
-                    wgpu::Extent3d {
+                    rune_gpu::Extent3d {
                         width: 96,
                         height: 96,
                         depth_or_array_layers: 1,

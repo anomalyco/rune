@@ -403,7 +403,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(root_rec) = self.paint.keep.recs.get_mut(node_index) {
-                root_rec.keep = false;
+                root_rec.set_keep(false);
             }
             let start_node = node_index.saturating_add(1);
             if start_node < hi {
@@ -413,15 +413,16 @@ impl RuntimeCore {
                 // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
                 for j in (start_node..hi).rev() {
                     let rec = self.paint.keep.recs[j];
-                    if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
+                    if rec.capture_slot() != ACTIVE_CAPTURE_SLOT {
                         continue;
                     }
+                    let rec_inst = rec.inst(&self.paint.keep.rec_extras);
                     let mut keep_ok = intact
-                        && rec.keep
+                        && rec.keep()
                         && (rec.range_mask & dropped_mask) == 0
                         && self.paint.seen.get(j).copied().unwrap_or(false)
-                        && rec.inst[0] <= rec.inst[1]
-                        && (rec.inst[1] as usize) <= self.instances.len();
+                        && rec_inst[0] <= rec_inst[1]
+                        && (rec_inst[1] as usize) <= self.instances.len();
                     if keep_ok {
                         let n = &self.tree.nodes[j];
                         let has_dot = n
@@ -455,7 +456,7 @@ impl RuntimeCore {
                         }
                     }
                     if keep_ok {
-                        for q in &self.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+                        for q in &self.instances[rec_inst[0] as usize..rec_inst[1] as usize] {
                             if matches!(
                                 q.kind(),
                                 Some(
@@ -480,13 +481,13 @@ impl RuntimeCore {
                         }
                     }
                     let slot_rec = &mut self.paint.keep.recs[j];
-                    slot_rec.capture_slot = BASE_CAPTURE_SLOT;
-                    slot_rec.keep = keep_ok;
+                    slot_rec.set_capture_slot(BASE_CAPTURE_SLOT);
+                    slot_rec.set_keep(keep_ok);
                     if !keep_ok
                         && let Some(p) = self.tree.nodes[j].parent()
                         && p >= start_node
                     {
-                        self.paint.keep.recs[p].keep = false;
+                        self.paint.keep.recs[p].set_keep(false);
                     }
                 }
             }

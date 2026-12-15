@@ -109,7 +109,7 @@ impl Host {
         shared.core.connect(prepared.waker.clone());
         let shared_core = shared.core.clone();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, false);
+        let menus = crate::native_menu::hooks::attach(&shared, false);
 
         let SharedFrameConfig {
             vsync,
@@ -156,6 +156,7 @@ impl Host {
             open_as,
             macos_window,
             windows_window,
+            linux_window,
             transient,
             chrome,
             titlebar,
@@ -257,6 +258,7 @@ impl Host {
                 centered,
                 macos_window,
                 windows_window,
+                linux_window,
                 exclude_from_capture: None,
                 keep_awake: false,
                 system_chrome: crate::SystemChrome::default(),

@@ -705,7 +705,7 @@ fn help_look_side_and_arrow_update_a11y_tooltip_on_keyboard_focus() {
     assert_eq!(rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count(), 1);
 
     let update = rt.a11y_update().expect("a11y tree updated for tooltip");
-    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Tooltip).expect("Tooltip role in a11y tree");
+    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::Tooltip).expect("Tooltip role in a11y tree");
     let bounds = tip_node.1.bounds().expect("Tooltip bounds");
     assert!(bounds.y1 <= anchor[1] as f64, "a11y tooltip bounds reflect Top placement: {bounds:?}");
 }
@@ -759,7 +759,7 @@ fn an_inline_icons_help_is_its_own_over_its_elements() {
 
 #[test]
 fn a_named_inline_icon_is_an_image_in_the_accessibility_tree_where_it_draws() {
-    use accesskit::Role;
+    use rune_a11y::Role;
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let font = crate::TextStyle::new(16.0, 400.0);
         crate::col().w_full().gap(8.0)

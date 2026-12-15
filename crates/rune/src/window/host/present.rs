@@ -8,6 +8,7 @@
 //! platform feedback probes, and zero wakes.
 
 use super::Host;
+use crate::window::driver_bridge::DriverBridge;
 use crate::PresentedOutcome;
 use crate::compose::precheck_pose_arm_stream;
 use crate::present::{FrameId, PosePlan, PoseRejectReason};
@@ -94,9 +95,9 @@ impl Host {
                 .invalidate_armed_pose_from_host(PoseRejectReason::AtlasOrBindingChanged);
             return Err(PoseRejectReason::AtlasOrBindingChanged);
         }
-        self.app
-            .rt_mut()
-            .step_retained_pose_only(target_size, atlas_epoch, binding_epoch)
+        self.app.driver(|rt, drv| {
+            rt.step_retained_pose_only_with_driver(drv, target_size, atlas_epoch, binding_epoch)
+        })
     }
 
     /// Flushes strictly disjoint offscreen image shelf uploads ahead of a `PoseOnly` pass without
@@ -274,7 +275,17 @@ impl Host {
                 && let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut()
             {
                 bridge.record_pose_rejection(reason);
-                bridge.note_arm_deferred_for_current_rev();
+                if matches!(
+                    reason,
+                    PoseRejectReason::OutsidePaintedCoverage
+                        | PoseRejectReason::NoArmedLayer
+                        | PoseRejectReason::AtlasOrBindingChanged
+                        | PoseRejectReason::GenerationMismatch
+                ) {
+                    bridge.note_arm_deferred_for_current_rev();
+                } else {
+                    bridge.note_arm_failed_for_current_rev();
+                }
             }
             return false;
         };

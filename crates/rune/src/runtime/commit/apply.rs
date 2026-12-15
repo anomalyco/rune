@@ -28,7 +28,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -37,6 +37,7 @@ impl RuntimeCore {
         self.edit.caret_watch = caret_read;
         if let Some(read) = window_size_read { self.commit.set_window_size_read(read); }
         if let Some(read) = wm_state_read { self.host.wm_state_read = read; }
+        if let Some(read) = window_focused_read { self.host.window_focused_read = read; }
         if let Some(read) = primary_pointer_read { self.host.primary_pointer_read = read; }
         if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
         if let Some(reads) = shader_status_reads { self.host.shader_status_reads = reads; }
@@ -156,7 +157,7 @@ impl RuntimeCore {
         if any_gone || any_replaced { self.drew_nothing_into(&mut drew_nothing); }
         let mut unseen_ids = std::mem::take(&mut scratch.unseen_ids);
         unseen_ids.clear();
-        if !self.commit.virtuals.is_empty() && !drew_nothing.is_empty() {
+        if any_replaced && !drew_nothing.is_empty() {
             unseen_ids.extend(self.tree.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id));
         }
 
@@ -165,7 +166,7 @@ impl RuntimeCore {
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if !next_summary.growth.is_empty() {
             self.apply_growth_stacks(
-                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
+                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &drew_nothing,
                 first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
@@ -183,12 +184,12 @@ impl RuntimeCore {
         if !scratch.entering_ids.is_empty() {
             scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
         }
-        // Every node in `0..old_present_len` was inserted by the previous `apply`, and matching
+        // Every node in `0..old_present_len` was inserted by the previous `apply` (exiting nodes
+        // live strictly at `old_present_len..self.tree.nodes.len()`), and matching
         // `last_apply_scene_gen` proves no presence-mutating `Scene` call (including external
         // mutations through `Runtime::scene`) occurred since then.
         let assume_old_present = prev_summary_valid
             && !culled_any
-            && self.scene.exiting().is_empty()
             && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans_with_summary(

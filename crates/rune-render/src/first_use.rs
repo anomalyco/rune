@@ -55,6 +55,7 @@ impl Renderer {
     /// `regen_dxbc` and `builtin_shaders`.
     #[doc(hidden)]
     pub fn make_blur_atlas(&self, device: &wgpu::Device) {
+        rune_gpu::register_effects_metallib();
         let mut p = BlurAtlasPipelines::new(device, &self.bind_layout);
         p.ensure_blur(device, self.layer_format());
         p.ensure_for_format(device, self.format);

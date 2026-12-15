@@ -3,8 +3,8 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::Role;
-use rustc_hash::FxHasher;
+use rune_a11y::Role;
+use rune_core::fx::FxHasher;
 
 use super::super::super::node::A11yModalMask;
 use super::super::{Slot, Walk, scroll};
@@ -247,6 +247,10 @@ pub(super) fn step_child_inh(
 
 #[inline]
 pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
+    crate::runtime::hooks::a11y_input_focus_hash(view, n)
+}
+
+pub(crate) fn input_focus_hash_impl(view: SemanticView<'_>, n: &Node) -> u64 {
     let Some(input) = n.input.as_deref() else {
         return 0;
     };

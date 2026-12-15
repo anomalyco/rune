@@ -858,3 +858,101 @@ fn text_input_and_text_area_forward_multi_caret_click_and_default_off() {
     click_at(&mut rt, "/ta/input", 48.0, 42.0, ctrl);
     assert_eq!(rt.state.ta.carets().len(), 2);
 }
+
+#[test]
+fn text_input_on_key_preview_intercepts_before_editor_and_skips_when_disabled() {
+    struct PreviewApp {
+        active: TextEdit,
+        disabled: TextEdit,
+        intercepted: Vec<&'static str>,
+        submitted: usize,
+        bubbled_keys: usize,
+    }
+
+    fn view(s: &PreviewApp, _: &mut Cx<PreviewApp>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(320.0, 120.0)
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.active)
+                    .label("Active")
+                    .on_edit(|s: &mut PreviewApp| &mut s.active)
+                    .on_key_preview(|s: &mut PreviewApp, ev, _| match ev.key {
+                        Key::Tab => {
+                            s.intercepted.push("tab");
+                            true
+                        }
+                        Key::Enter => {
+                            s.intercepted.push("enter");
+                            true
+                        }
+                        Key::Escape => {
+                            s.intercepted.push("escape");
+                            true
+                        }
+                        _ => false,
+                    })
+                    .on_key(|s: &mut PreviewApp, _, _| {
+                        s.bubbled_keys += 1;
+                        false
+                    })
+                    .on_submit(|s: &mut PreviewApp, _| s.submitted += 1)
+                    .build(&k)
+                    .key("active"),
+            )
+            .child(
+                TextInput::new(&s.disabled)
+                    .label("Disabled")
+                    .disabled(true)
+                    .on_edit(|s: &mut PreviewApp| &mut s.disabled)
+                    .on_key_preview(|s: &mut PreviewApp, _, _| {
+                        s.intercepted.push("disabled");
+                        true
+                    })
+                    .build(&k)
+                    .key("disabled"),
+            )
+    }
+
+    let mut active = TextEdit::new("cell");
+    active.focused = true;
+    let mut rt = Runtime::new(
+        PreviewApp {
+            active,
+            disabled: TextEdit::new("locked"),
+            intercepted: Vec::new(),
+            submitted: 0,
+            bubbled_keys: 0,
+        },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Tab, Enter, and Escape are consumed before focus traversal, on_submit, on_key, and editing.
+    rt.key(KeyEvent::from(Key::Tab));
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert_eq!(rt.state.intercepted, vec!["tab", "enter", "escape"]);
+    assert_eq!(rt.state.submitted, 0, "preview-consumed Enter must not fire on_submit");
+    assert_eq!(rt.state.bubbled_keys, 0, "preview-consumed keys must not reach on_key");
+    assert!(rt.state.active.focused, "preview-consumed Tab must keep focus in the editor");
+
+    // Non-consumed printable text falls through to the inner editor normally.
+    rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.active.text, "cell!");
+
+    // Disabled TextInput skips its key_preview handler even if focused state is toggled in model.
+    rt.update(|s, _| {
+        s.active.focused = false;
+        s.disabled.focused = true;
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert!(!rt.state.intercepted.contains(&"disabled"));
+}

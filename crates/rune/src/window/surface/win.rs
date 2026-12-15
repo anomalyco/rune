@@ -273,7 +273,8 @@ impl Win {
         #[cfg(target_os = "windows")]
         {
             let hz = self.cached_display_hz();
-            self.native.compositor_pace.on_display_changed(hz);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+            self.native.compositor_pace.on_display_changed(hz, monitor);
         }
     }
 
@@ -431,7 +432,10 @@ impl Win {
         {
             self.native.slot.reconfigured(configured.is_ok());
             let hz = self.cached_display_hz();
-            self.native.compositor_pace.on_surface_reconfigured(hz);
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+            self.native
+                .compositor_pace
+                .on_surface_reconfigured(hz, monitor);
         }
         #[cfg(target_os = "macos")]
         if configured.is_ok() {

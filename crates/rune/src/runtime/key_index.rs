@@ -49,7 +49,7 @@ impl NodesId {
 }
 
 fn hash(key: &str) -> u64 {
-    rustc_hash::FxBuildHasher.hash_one(key)
+    rune_core::fx::FxBuildHasher.hash_one(key)
 }
 
 /// `selector` and each tail of it after a `/`: the keys a node or highlight it picks can have.

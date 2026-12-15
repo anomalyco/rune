@@ -1,0 +1,1 @@
+- Reuse pass-local shaped `Rc<Layout<Ink>>` layouts across identical single-line plain ASCII paragraphs (`<= 256` B) during deferred `fill_paragraphs` / `fill_paragraphs_in_place`, generalizing `ParagraphLayout` cache cost, incremental splice retirement, and `LayoutTracker` accounting to pointer-deduplicate any shared shaped paragraph layout.

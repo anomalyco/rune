@@ -54,6 +54,8 @@ pub(crate) struct PaintCarry<'a> {
     icon_anim_wake: Option<f64>,
     inh_clips_len: usize,
     inh_cold_len: usize,
+    inh_mods_len: usize,
+    inh_mods_anim_base: Option<usize>,
     turn_scratch_len: usize,
     offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
@@ -124,6 +126,8 @@ impl Drop for PaintCarry<'_> {
         paint.icon_anim_wake = self.icon_anim_wake;
         paint.inh_clips.truncate(self.inh_clips_len);
         paint.inh_cold.truncate(self.inh_cold_len);
+        paint.inh_mods.truncate(self.inh_mods_len);
+        paint.inh_mods_anim_base = self.inh_mods_anim_base;
         paint.turn_scratch.truncate(self.turn_scratch_len);
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
@@ -181,6 +185,8 @@ impl RuntimeCore {
             icon_anim_wake: self.paint.icon_anim_wake,
             inh_clips_len: self.paint.inh_clips.len(),
             inh_cold_len: self.paint.inh_cold.len(),
+            inh_mods_len: self.paint.inh_mods.len(),
+            inh_mods_anim_base: self.paint.inh_mods_anim_base,
             turn_scratch_len: self.paint.turn_scratch.len(),
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
             unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),

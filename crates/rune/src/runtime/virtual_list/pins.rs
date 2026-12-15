@@ -2,7 +2,7 @@
 //! their selectable texts, and the source every unbuilt row is built from. They change together
 //! in [`Pins::sync`], so a commit and a selection change can't leave them disagreeing.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::el::{El, SelectionCopy, TextSpec};
 

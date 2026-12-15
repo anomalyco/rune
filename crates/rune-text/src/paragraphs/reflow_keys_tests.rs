@@ -676,3 +676,166 @@ fn prepending_crlf_to_blank_note_during_resize_matches_keys_in_o_mid() {
         assert_prefill_parity(&pl2, &cold2, &format!("{mode}/delete-crlf"));
     }
 }
+
+#[test]
+fn unchanged_resize_across_end_commit_reuses_snapshot_and_unshares_on_edit() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 1.0;
+    let (doc, ranges) = build_doc_sep(120, "\n", |i| {
+        if i == 0 {
+            "paragraph 000 with enough words to wrap cleanly across resized widths 420 400 450 380 360".to_string()
+        } else {
+            format!("line {i:03} alpha beta")
+        }
+    });
+    let spans = [Span::new(ranges[0].0, ranges[0].0 + 9).bold()];
+    let samples = [0, ranges[0].0 + 1, ranges[0].1, ranges[10].0, ranges[60].0, ranges[119].0, ranges[119].1];
+    let spec = editor_input(&doc, &spans, style);
+
+    let mut edited_doc = doc.clone();
+    let edit_pos = ranges[0].0;
+    assert_eq!(edited_doc.as_bytes()[edit_pos], b'p');
+    edited_doc.replace_range(edit_pos..edit_pos + 1, "P");
+    assert_eq!(edited_doc.len(), doc.len(), "1-byte edit must preserve byte length");
+    let edited_spec = editor_input(&edited_doc, &spans, style);
+    let cold_edited = cold_drained(&edited_spec, true, scale, Some(379.0), Alignment::Start);
+
+    for drained in [false, true] {
+        for use_owned in [false, true] {
+            let mode = format!("{}/{}", if drained { "drained" } else { "pending" }, if use_owned { "owned" } else { "borrowed" });
+            let mut ts = local_text_system();
+            let TextLayout::Paragraphs(mut cur) = ts.layout_text(&spec, true, scale, Some(420.0), Alignment::Start, None) else {
+                panic!("{mode}: expected initial ParagraphLayout");
+            };
+            assert!(cur.waiting(), "{mode}: initial layout must leave interior lines waiting");
+            if drained {
+                let _ = ts.fill_paragraphs_in_place(&mut cur, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+                assert!(!cur.waiting(), "{mode}: drained mode must finish all waiting paragraphs");
+            }
+            let init_keyed = cur.keyed.as_ref().expect("initial layout must carry Keyed");
+            let init_content = init_keyed.content.as_ref().expect("initial layout must retain keyed.content").clone();
+            let init_spans = init_keyed.spans.as_ref().expect("initial layout must retain keyed.spans").clone();
+
+            for width in [400.0f32, 450.0, 380.0, 360.0] {
+                ts.end_commit();
+                let label = format!("{mode}/w{width}");
+                let next = relayout(&mut ts, &spec, true, scale, Some(width), Alignment::Start, cur, use_owned, &label);
+                assert_eq!(next.waiting(), !drained, "{label}: waiting state must match mode");
+                let k = next.keyed.as_ref().expect("resized layout must carry Keyed");
+                let c = k.content.as_ref().expect("resized layout must retain keyed.content");
+                let s = k.spans.as_ref().expect("resized layout must retain keyed.spans");
+                assert!(Rc::ptr_eq(c, &init_content), "{label}: keyed.content must share initial Rc<str>");
+                assert!(Rc::ptr_eq(s, &init_spans), "{label}: keyed.spans must share initial Rc<[Span]>");
+                if !drained {
+                    let lz = next.lazy.as_deref().expect("pending layout must carry Lazy");
+                    let whole_rc = lz.content.as_whole_rc().expect("unchanged pending LazyContent must expose whole Rc<str>");
+                    assert!(Rc::ptr_eq(whole_rc, &init_content), "{label}: lazy.content must share initial Rc<str>");
+                }
+                cur = next;
+            }
+
+            ts.end_commit();
+            let edit_label = format!("{mode}/edit-w379");
+            let edited = relayout(&mut ts, &edited_spec, true, scale, Some(379.0), Alignment::Start, cur, use_owned, &edit_label);
+            let ek = edited.keyed.as_ref().expect("edited layout must carry Keyed");
+            let ec = ek.content.as_ref().expect("edited layout must retain keyed.content");
+            assert!(!Rc::ptr_eq(ec, &init_content), "{edit_label}: 1-byte same-length edit must immediately unshare keyed.content");
+            assert_eq!(&**ec, edited_doc.as_str(), "{edit_label}: keyed.content must match edited bytes");
+            assert_full_parity(&drain_isolated(&edited), &cold_edited, &samples, &edit_label);
+        }
+    }
+}
+
+#[test]
+fn two_distinct_fields_resized_in_same_commit_preserve_respective_snapshots() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 1.0;
+    let (doc_a, _) = build_doc_sep(120, "\n", |i| format!("field A line {i:03} alpha beta gamma delta"));
+    let (doc_b, _) = build_doc_sep(120, "\n", |i| format!("field B line {i:03} epsilon zeta eta theta"));
+    let spans_a = [Span::new(0, 7).bold()];
+    let spans_b = [Span::new(0, 9).bold()];
+    let spec_a = editor_input(&doc_a, &spans_a, style);
+    let spec_b = editor_input(&doc_b, &spans_b, style);
+
+    for use_owned in [false, true] {
+        let mode = if use_owned { "owned" } else { "borrowed" };
+        let mut ts = local_text_system();
+        let TextLayout::Paragraphs(mut a) = ts.layout_text(&spec_a, true, scale, Some(420.0), Alignment::Start, None) else {
+            panic!("{mode}: expected field A ParagraphLayout");
+        };
+        let TextLayout::Paragraphs(mut b) = ts.layout_text(&spec_b, true, scale, Some(420.0), Alignment::Start, None) else {
+            panic!("{mode}: expected field B ParagraphLayout");
+        };
+        let rc_a0 = a.keyed.as_ref().and_then(|k| k.content.clone()).expect("field A keyed.content");
+        let sp_a0 = a.keyed.as_ref().and_then(|k| k.spans.clone()).expect("field A keyed.spans");
+        let rc_b0 = b.keyed.as_ref().and_then(|k| k.content.clone()).expect("field B keyed.content");
+        let sp_b0 = b.keyed.as_ref().and_then(|k| k.spans.clone()).expect("field B keyed.spans");
+        assert!(!Rc::ptr_eq(&rc_a0, &rc_b0));
+        assert!(!Rc::ptr_eq(&sp_a0, &sp_b0));
+
+        for (step, end_commit_first, width) in [("same-commit-400", false, 400.0f32), ("after-end-commit-380", true, 380.0)] {
+            if end_commit_first {
+                ts.end_commit();
+            }
+            a = relayout(&mut ts, &spec_a, true, scale, Some(width), Alignment::Start, a, use_owned, &format!("{mode}/{step}/a"));
+            b = relayout(&mut ts, &spec_b, true, scale, Some(width), Alignment::Start, b, use_owned, &format!("{mode}/{step}/b"));
+            let ka = a.keyed.as_ref().expect("field A Keyed");
+            let kb = b.keyed.as_ref().expect("field B Keyed");
+            assert!(Rc::ptr_eq(ka.content.as_ref().expect("field A content"), &rc_a0), "{mode}/{step}: field A must preserve prev keyed.content");
+            assert!(Rc::ptr_eq(ka.spans.as_ref().expect("field A spans"), &sp_a0), "{mode}/{step}: field A must preserve prev keyed.spans");
+            assert!(Rc::ptr_eq(kb.content.as_ref().expect("field B content"), &rc_b0), "{mode}/{step}: field B must preserve prev keyed.content");
+            assert!(Rc::ptr_eq(kb.spans.as_ref().expect("field B spans"), &sp_b0), "{mode}/{step}: field B must preserve prev keyed.spans");
+        }
+    }
+}
+
+#[test]
+fn lazy_content_as_whole_rc_rejects_sliced_and_multi_piece_and_bridges_hint_fallback() {
+    let big = "a".repeat(5_000);
+    let big_rc: Rc<str> = Rc::from(big.as_str());
+    let whole = lazy::LazyContent::whole(big_rc.clone());
+    assert!(Rc::ptr_eq(whole.as_whole_rc().expect("whole LazyContent must expose Rc<str>"), &big_rc));
+
+    let sliced = whole
+        .splice_checked(big.len(), 0, 1, "", &big[1..], true)
+        .expect("single-byte prefix delete must produce sliced LazyContent");
+    assert!(sliced.as_whole_rc().is_none(), "sliced single-piece LazyContent must not expose backing Rc<str>");
+
+    let big2 = "a".repeat(10_000);
+    let mut inserted = big2.clone();
+    inserted.insert(5_000, 'X');
+    let multi = lazy::LazyContent::whole(Rc::from(big2.as_str()))
+        .splice_checked(big2.len(), 5_000, 5_000, "X", &inserted, true)
+        .expect("mid-document insert must produce multi-piece LazyContent");
+    assert!(multi.piece_count() > 1, "expected multi-piece LazyContent");
+    assert!(multi.as_whole_rc().is_none(), "multi-piece LazyContent must not expose backing Rc<str>");
+
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let (doc, _) = build_doc_sep(260, "\n", |i| format!("hint line {i:03} alpha beta"));
+    assert!(doc.len() > 4096, "fixture must exceed 4 KiB coalescing threshold");
+    let spec = editor_input(&doc, &[], style);
+    keying::clear_edit_hints();
+    let hash = keying::fx_hash_bytes(doc.as_bytes());
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 7468, 1, hash, None);
+    let mut ts = local_text_system();
+    let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec, true, 1.0, Some(420.0), Alignment::Start, None) else {
+        panic!("expected hinted ParagraphLayout");
+    };
+    assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none()), "hinted layout must omit keyed.content");
+    let lazy_rc = pl0.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("pending hinted layout must retain whole lazy.content").clone();
+
+    ts.end_commit();
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 7468, 1, hash, None);
+    let pl_hint = relayout(&mut ts, &spec, true, 1.0, Some(410.0), Alignment::Start, pl0, false, "hint-resize-410");
+    assert!(pl_hint.keyed.as_ref().is_some_and(|k| k.content.is_none()), "hinted resize must still omit keyed.content");
+    let hint_lazy_rc = pl_hint.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("hinted resize must keep whole lazy.content");
+    assert!(Rc::ptr_eq(hint_lazy_rc, &lazy_rc), "hinted >=4 KiB resize must reuse whole Rc<str> without splicing");
+
+    ts.end_commit();
+    keying::clear_edit_hints();
+    let pl1 = relayout(&mut ts, &spec, true, 1.0, Some(400.0), Alignment::Start, pl_hint, false, "hint-to-unhinted-400");
+    let c1 = pl1.keyed.as_ref().and_then(|k| k.content.as_ref()).expect("unhinted resize must populate keyed.content");
+    let l1 = pl1.lazy.as_deref().and_then(|lz| lz.content.as_whole_rc()).expect("unhinted >=4 KiB resize must keep whole lazy.content");
+    assert!(Rc::ptr_eq(c1, &lazy_rc), "unhinted resize must reuse whole Rc<str> from prev.lazy.content");
+    assert!(Rc::ptr_eq(l1, &lazy_rc), "unhinted >=4 KiB resize must reuse whole Rc<str> in lazy.content");
+}

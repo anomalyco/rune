@@ -207,18 +207,75 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
         let prev_prefix_version = v.keys_prefix_version;
+        let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+        let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
+        let is_rtl = flow == crate::el::Flow::Rtl
+            || scroll_ctx.rtl
+            || matches!(
+                el.style.flex_direction(),
+                taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse
+            );
+        let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
+            || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
+            || tx.cold().is_some_and(|c| c.scrolls());
+        let frame0_prefix_cap = source.and_then(|rows| {
+            let allow_pass = self.pass.spreads_rows()
+                || (matches!(self.pass, Pass::Retry { n: ..=4 })
+                    && !v.keys.is_empty()
+                    && v.keys.len() < rows.count
+                    && v.grid_cols == target_grid_cols
+                    && !v.viewport_uncovered(offset, pinned));
+            let eligible = self.commits == 0
+                && self.committing
+                && allow_pass
+                && !restored
+                && v.shown.is_empty()
+                && !pinned
+                && !held
+                && offset == 0.0
+                && raw_scroll_offset == 0.0
+                && !force_all
+                && !eager_fill
+                && !is_rtl
+                && !scroll_ctx.resize_proportion
+                && !has_pending_scroll_request
+                && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
+                && el.cold.virtual_row_heights.is_none()
+                && el.cold.virtual_row_estimates.is_none()
+                && v.sticky_headers.is_none()
+                && target_full_rows.is_none()
+                && self.focused.is_none()
+                && v.selection.pins.rows().is_empty()
+                && el.cold.focus.selected_row.is_none();
+            if !eligible {
+                return None;
+            }
+            let cap = crate::el::virtual_rows::frame0_prefix_cap(
+                rows.count,
+                v.viewport,
+                v.overscan_vp(),
+                estimate,
+                v.gap_val(),
+                target_grid_cols,
+            )?;
+            if !self.pass.spreads_rows() {
+                return (cap <= v.keys.len()).then_some(v.keys.len());
+            }
+            Some(cap)
+        });
         let mut probed_prefix: Option<usize> = None;
         let same = match source {
             Some(rows) => {
-                if rows.count != v.keys.len() {
+                let target_count = frame0_prefix_cap.unwrap_or(rows.count);
+                if target_count != v.keys.len() {
                     false
                 } else if (!restored && self.state_unchanged)
                     || (version.is_some() && version == prev_version)
                 {
                     true
                 } else {
-                    let prefix = rows.common_prefix_len(state, &v.keys);
-                    if prefix == rows.count {
+                    let prefix = rows.common_prefix_len(state, &v.keys).min(target_count);
+                    if prefix == target_count {
                         true
                     } else {
                         probed_prefix = Some(prefix);
@@ -235,7 +292,7 @@ impl Measurement<'_> {
         let prefix_invariant = version == prev_version
             || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
-            .filter(|_| el.cold.virtual_rows_append_only && prefix_invariant)
+            .filter(|_| frame0_prefix_cap.is_none() && el.cold.virtual_rows_append_only && prefix_invariant)
             .and_then(|rows| {
                 if v.grid_cols > 0
                     && let Some(undo) = self.splice_undo.as_mut()
@@ -247,6 +304,7 @@ impl Measurement<'_> {
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let spliced = if !same
+            && frame0_prefix_cap.is_none()
             && appended.is_none()
             && (!el.cold.virtual_rows_append_only || prefix_invariant)
             && v.grid_cols == 0
@@ -304,7 +362,10 @@ impl Measurement<'_> {
         } else {
             let mut had_unkeyed = false;
             let keys: Vec<crate::el::virtual_list::RowKey> = match source {
-                Some(rows) => rows.collect_keys(state),
+                Some(rows) => match frame0_prefix_cap {
+                    Some(cap) => rows.collect_keys_range(state, 0..cap),
+                    None => rows.collect_keys(state),
+                },
                 None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
                     Some(k) => crate::el::virtual_list::RowKey::from(k),
                     None => {
@@ -390,9 +451,6 @@ impl Measurement<'_> {
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
-        let is_rtl = flow == crate::el::Flow::Rtl
-            || scroll_ctx.rtl
-            || matches!(el.style.flex_direction(), taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse);
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
         let estimates_key = crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key };
         if let Some(undo) = self.splice_undo.as_mut()
@@ -426,6 +484,8 @@ impl Measurement<'_> {
                 exact_need,
             },
         );
+        let prefix_bootstrapped =
+            frame0_prefix_cap.is_some() && source.is_some_and(|rows| v.keys.len() < rows.count);
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
             self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
@@ -468,8 +528,6 @@ impl Measurement<'_> {
         let shown = std::mem::take(&mut v.shown);
         // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
         // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
-        let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-        let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
         let self_covered_retry = matches!(self.pass, Pass::Retry { .. })
             && !v.range.is_empty()
             && !v.viewport_uncovered(offset, pinned);
@@ -491,10 +549,39 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
+        v.prefix_bootstrap = None;
         if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
+        }
+        if prefix_bootstrapped && !force_all && let Some(rows) = source {
+            let full_rows = if v.grid_cols > 0 {
+                rows.count.div_ceil(v.grid_cols)
+            } else {
+                rows.count
+            };
+            let tail_rows = full_rows.saturating_sub(v.row_count());
+            if tail_rows > 0 {
+                let tail_extent =
+                    (tail_rows as f64) * (f64::from(estimate) + f64::from(v.gap_val()));
+                v.prefix_bootstrap = Some(crate::el::virtual_list::PrefixBootstrap {
+                    total_items: rows.count,
+                    tail_extent,
+                });
+                v.after_f64 += tail_extent;
+                v.after = v.after_f64 as f32;
+                (v.layout_origin, v.tail_omitted) = if v.should_rebase() {
+                    (v.before_f64, v.after_f64)
+                } else {
+                    (0.0, 0.0)
+                };
+                if self.committing {
+                    v.set_overscan_fill(crate::el::virtual_list::OverscanFill::Deferred {
+                        pinned: false,
+                    });
+                }
+            }
         }
         if held || !can_anchor {
             v.anchor = None;
@@ -516,3 +603,7 @@ impl Measurement<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "window_tests.rs"]
+mod tests;

@@ -1,7 +1,7 @@
 //! `ink-overlap`: two non-ancestor visible ink leaves (text or leaf buttons) occupying the same
 //! screen area at once, such as an unequal-width crossfade smear or a row sliding through another.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::paint::Paint;
 use super::painted::meet;

@@ -6,7 +6,7 @@ mod shaped;
 
 use crate::text::TextFlow;
 pub(super) use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
-use shaped::{finish_piece_newline, push_piece_runs};
+use shaped::{A11Y_MAX_CHARS, RawCluster, finish_piece_newline, push_piece_runs};
 
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
 pub(crate) struct Line {
@@ -34,7 +34,14 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     if let TextFlow::Custom(c) = layout {
         return custom_lines(c, content, s, origin);
     }
-    let mut out = Vec::new();
+    let line_hint = match layout {
+        TextFlow::Single(l) => l.len(),
+        TextFlow::Columns(c) => c.layout.len(),
+        TextFlow::Paragraphs(pl) => pl.paragraphs.len(),
+        TextFlow::Custom(_) => 0,
+    };
+    let mut out = Vec::with_capacity(line_hint.min(A11Y_MAX_CHARS * 16));
+    let mut raw_clusters: Vec<RawCluster> = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
         TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
@@ -57,7 +64,7 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
             if !ok { break; }
         } else {
             let blank_dx = layout.blank_line_layout_x(&p) / s;
-            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut out);
+            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut raw_clusters, &mut out);
             y_acc += f64::from(p.height);
         }
     }
@@ -232,6 +239,8 @@ fn push_span_chunks_in(
     }
 }
 
+type VisualCluster = (std::ops::Range<usize>, f32, f32, bool);
+
 pub(super) fn build_visual_line(
     p: &crate::text::Piece<'_>,
     line: parley::layout::Line<'_, crate::text::Ink>,
@@ -239,10 +248,23 @@ pub(super) fn build_visual_line(
     s: f32,
     origin: [f32; 2],
 ) -> Option<Line> {
+    let mut raw_clusters = Vec::new();
+    build_visual_line_with(p, line, content, s, origin, &mut raw_clusters)
+}
+
+fn build_visual_line_with(
+    p: &crate::text::Piece<'_>,
+    line: parley::layout::Line<'_, crate::text::Ink>,
+    content: DrawnText<'_>,
+    s: f32,
+    origin: [f32; 2],
+    raw_clusters: &mut Vec<VisualCluster>,
+) -> Option<Line> {
     let m = line.metrics();
     let range = p.content(line.text_range().start)..p.content(line.text_range().end);
     if range.end > content.len() { return None; }
-    let mut raw_clusters = Vec::new();
+    raw_clusters.clear();
+    raw_clusters.reserve(range.len().min(A11Y_MAX_CHARS));
     let line_rtl = p.flow == crate::el::Flow::Rtl;
     let line_start = m.inline_min_coord + m.offset;
     let mut max_right = line_start;
@@ -261,10 +283,15 @@ pub(super) fn build_visual_line(
         }
     }
     raw_clusters.sort_by_key(|(r, _, _, _)| r.start);
-    let (mut lengths, mut positions, mut widths, mut word_starts) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let cap = (raw_clusters.len() + 1).min(A11Y_MAX_CHARS);
+    let (mut lengths, mut positions, mut widths, mut word_starts) = (
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
+        Vec::new(),
+    );
     let mut at = range.start;
-    for (r, vis_pos, vis_w, wb) in raw_clusters {
+    for (r, vis_pos, vis_w, wb) in raw_clusters.drain(..) {
         if r.end <= at { continue; }
         let start = r.start.max(at);
         if start > at {
@@ -352,6 +379,8 @@ pub(super) fn push_piece_lines_in(
         }
         None => start,
     };
+    out.reserve(total.saturating_sub(lo).min(max_out.saturating_sub(out.len())));
+    let mut raw_clusters = Vec::new();
     let mut last_built = None;
     for li in lo..total {
         if out.len() >= max_out { break; }
@@ -361,7 +390,7 @@ pub(super) fn push_piece_lines_in(
         {
             break;
         }
-        if let Some(built) = build_visual_line(&p, ln, content, s, origin) {
+        if let Some(built) = build_visual_line_with(&p, ln, content, s, origin, &mut raw_clusters) {
             out.push(built);
             last_built = Some(li);
         } else {

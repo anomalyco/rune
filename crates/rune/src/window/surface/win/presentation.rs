@@ -106,6 +106,9 @@ impl Win {
             return;
         };
         self.window.set_visible(true);
+        if pending.window_level != winit::window::WindowLevel::Normal {
+            self.window.set_window_level(pending.window_level);
+        }
         let maximize_first = pending.open_as.maximizes() && !pending.open_as.full_screens();
         if maximize_first {
             self.window.set_maximized(true);

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use parley::{BreakReason, Layout, Line, PositionedLayoutItem};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::Ink;
 

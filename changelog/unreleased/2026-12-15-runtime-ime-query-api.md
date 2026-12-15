@@ -1,0 +1,1 @@
+- **Runtime IME queries (`Runtime` / `rune-edit`):** Expose public `Runtime::ime_area`, `Runtime::window_ime_area`, `Runtime::ime_text`, and `Runtime::focused_preedit` query methods alongside a publicly documented `rune::edit::ImeText` type, and suppress IME query output for focused fields inside `El::secure` subtrees.

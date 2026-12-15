@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Weakly caches one shared value per foreign display pointer (`usize`) so every layer surface
 /// and overlay on the same connection reuses one registry and one bound set of globals, and drops

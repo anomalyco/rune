@@ -141,12 +141,12 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
             ctx.queue.submit([enc.finish()]);
         };
         one(ctx);
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         let t0 = rune::time::now();
         for _ in 0..120 {
             one(ctx);
         }
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        ctx.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         t0.elapsed().as_secs_f64() * 1000.0 / 120.0
     };
     let col = |f: &dyn Fn(&(Timings, f64)) -> f64| median(&mut runs.iter().map(f).collect::<Vec<_>>());

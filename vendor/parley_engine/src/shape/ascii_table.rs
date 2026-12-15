@@ -32,9 +32,9 @@ const TOTAL_SLOTS: usize = 97;
 const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
 /// Number of disjoint contextual/ligature dirty spans stored inline in [`SegmentPlan`].
-const INLINE_DIRTY_SPANS: usize = 8;
+pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
 /// Upper bound on disjoint contextual/ligature dirty spans shaped separately in one run.
-const MAX_DIRTY_SPANS: usize = 512;
+pub(crate) const MAX_DIRTY_SPANS: usize = 512;
 /// Upper bound on raw disjoint dirty spans collected before coalescing to [`MAX_DIRTY_SPANS`].
 const MAX_RAW_DIRTY_SPANS: usize = 8_192;
 /// Plain-ASCII bytes required per additional dirty-span slot above [`INLINE_DIRTY_SPANS`].

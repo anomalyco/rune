@@ -12,7 +12,7 @@ use std::time::Duration;
 /// Generous bound on test channels that should only ever fail on a genuine deadlock.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Drop witness representing the worker's `wgpu::Device` clone: records the instant the worker
+/// Drop witness representing the worker's `rune_gpu::Device` clone: records the instant the worker
 /// releases it so tests can assert the device is dropped before `CompletionWorker::drop` returns.
 #[derive(Debug)]
 struct DeviceWitness(Arc<AtomicBool>);
@@ -43,7 +43,7 @@ fn idle_worker_joins_and_releases_device_on_drop() {
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
         polls_for.fetch_add(1, Ordering::SeqCst);
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     assert!(!released.load(Ordering::SeqCst));
     drop(worker);
@@ -72,7 +72,7 @@ fn drop_waits_for_in_flight_poll_then_exits_without_polling_again() {
         entered_tx.send(()).ok();
         release_rx.recv().ok();
         // Report work still pending; shutdown must still exit without another poll.
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
 
     let waker = worker.waker();
@@ -120,7 +120,7 @@ fn drop_wakes_worker_sleeping_between_polls() {
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
         polled_tx.send(()).ok();
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
 
     worker.wake();
@@ -135,7 +135,7 @@ fn external_waker_clone_does_not_block_shutdown() {
     let witness = DeviceWitness(released.clone());
     let worker = CompletionWorker::spawn_with(move || {
         let _ = &witness;
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     // Simulates an unfired on_submitted_work_done closure still holding a waker clone.
     let lingering_waker = worker.waker();
@@ -199,7 +199,7 @@ fn caller_unwind_joins_worker_without_aborting() {
         let _ = &witness;
         entered_tx.send(()).ok();
         release_rx.recv().ok();
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
 
     let waker = worker.waker();
@@ -238,7 +238,7 @@ fn dropping_worker_from_inside_poll_callback_does_not_self_join_deadlock() {
         polls_for.fetch_add(1, Ordering::SeqCst);
         // Drop the worker on the worker thread itself (e.g. from a FrameObserver).
         slot_for.lock().unwrap().take();
-        Ok(wgpu::PollStatus::Poll)
+        Ok(rune_gpu::PollStatus::Poll)
     });
     let waker = worker.waker();
     *slot.lock().unwrap() = Some(worker);
@@ -273,7 +273,7 @@ fn rewake_during_active_poll_runs_another_poll_before_parking() {
         } else if n == 2 {
             second_tx.send(()).ok();
         }
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
 
     worker.wake();
@@ -320,14 +320,14 @@ fn drop_joins_completion_thread(with_timestamps: bool) {
         let timestamp_writes = with_timestamps
             .then(|| renderer.timestamp_writes())
             .flatten();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             timestamp_writes,
@@ -417,9 +417,9 @@ fn worker_over(
             work.into_iter().for_each(|w| submitted.send(w).unwrap())
         });
         Ok(if flushed {
-            wgpu::PollStatus::QueueEmpty
+            rune_gpu::PollStatus::QueueEmpty
         } else {
-            wgpu::PollStatus::Poll
+            rune_gpu::PollStatus::Poll
         })
     })
 }
@@ -457,7 +457,7 @@ fn timed_frame_resolves(configure_meanwhile: bool) {
     if !gpu
         .device
         .features()
-        .contains(wgpu::Features::TIMESTAMP_QUERY)
+        .contains(rune_gpu::Features::TIMESTAMP_QUERY)
     {
         eprintln!(
             "adapter has no timestamp queries: {:?}",
@@ -483,14 +483,14 @@ fn timed_frame_resolves(configure_meanwhile: bool) {
     let target = Offscreen::new(&gpu.device, 16, 16);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             timestamp_writes: renderer.timestamp_writes(),
@@ -504,7 +504,7 @@ fn timed_frame_resolves(configure_meanwhile: bool) {
         rune_gpu::configure::configuring(|| {
             renderer.submit(&gpu.queue, encoder);
             gpu.device
-                .poll(wgpu::PollType::wait_indefinitely())
+                .poll(rune_gpu::PollType::wait_indefinitely())
                 .unwrap();
             // The frame is done and its callback has run, here or on the completion thread: the
             // resolve it has to submit stays parked, so nothing lands in the queue wgpu is
@@ -597,9 +597,9 @@ fn completion_worker_backs_off_busy_polls_rewakes_promptly_and_stops() {
             sixth_tx.send(rune_core::time::now()).ok();
         }
         if done_for.load(Ordering::Acquire) {
-            Ok(wgpu::PollStatus::QueueEmpty)
+            Ok(rune_gpu::PollStatus::QueueEmpty)
         } else {
-            Ok(wgpu::PollStatus::Poll)
+            Ok(rune_gpu::PollStatus::Poll)
         }
     });
 
@@ -625,7 +625,7 @@ fn completion_worker_request_exit_when_idle_stops_idle_and_drains_in_flight_poll
     let witness_idle = DeviceWitness(released_idle.clone());
     let mut idle_worker = CompletionWorker::spawn_with(move || {
         let _ = &witness_idle;
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     assert!(
         idle_worker.request_exit_when_idle(),
@@ -643,7 +643,7 @@ fn completion_worker_request_exit_when_idle_stops_idle_and_drains_in_flight_poll
         let _ = &witness_busy;
         entered_tx.send(()).ok();
         release_rx.recv().ok();
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
     let waker = busy_worker.waker();
     busy_worker.wake();
@@ -698,14 +698,14 @@ fn surface_renderer_spawns_completion_lazily_and_stops_on_idle_trim_and_drop() {
     let target = Offscreen::new(&gpu.device, 16, 16);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -743,14 +743,14 @@ fn surface_renderer_spawns_completion_lazily_and_stops_on_idle_trim_and_drop() {
     );
     let mut encoder2 = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder2.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder2.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -782,7 +782,7 @@ fn callback_wake_after_retire_when_idle_drains_rewake_then_exits() {
             entered_tx.send(()).ok();
             release_rx.recv().ok();
         }
-        Ok(wgpu::PollStatus::QueueEmpty)
+        Ok(rune_gpu::PollStatus::QueueEmpty)
     });
 
     let waker = worker.waker();

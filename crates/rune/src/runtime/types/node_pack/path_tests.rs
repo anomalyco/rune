@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 use super::NodePath;
 

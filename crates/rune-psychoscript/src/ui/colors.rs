@@ -1,7 +1,7 @@
 //! Generation-stamped O(1) colour lookup cache reused across renders on a VM.
 
 use rune::Color;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Upper bound on cached colour entries per VM so dynamic `#rrggbb` strings stay bounded.
 pub(crate) const COLOR_CACHE_CAP: usize = 512;

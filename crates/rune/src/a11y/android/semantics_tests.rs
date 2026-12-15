@@ -1,7 +1,7 @@
 //! Host-side unit tests for Android TalkBack custom actions, collection/item info, and pane
 //! titles (`a11y::android::semantics` + `AndroidTreeIndex`).
 
-use accesskit::{
+use rune_a11y::{
     Action, ActionData, CustomAction, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo,
     TreeUpdate,
 };
@@ -28,6 +28,7 @@ fn tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus,
+        kind: rune_a11y::UpdateKind::Full,
     }
 }
 
@@ -50,7 +51,7 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
         0x0102_0036, 0x0102_003d, 0x0102_005e, 0x7F00_0001, -1, i32::MIN, i32::MAX,
     ];
     let mut id_map = CustomActionIdMap::new();
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = rune_core::fx::FxHashSet::default();
     for ak_id in samples {
         let android_id = id_map.get_or_assign(ak_id).expect("custom action id assigned");
         assert!(seen.insert(android_id), "distinct AccessKit IDs must get distinct Android IDs");
@@ -662,6 +663,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(ev1.len(), 1);
     assert_eq!(ev1[0].change_type, CONTENT_CHANGE_TYPE_PANE_APPEARED);
@@ -693,6 +695,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(ev2.len(), 1);
     assert_eq!(ev2[0].virtual_view_id, 15);

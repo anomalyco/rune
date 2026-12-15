@@ -508,12 +508,14 @@ impl RuntimeCore {
             if secure || !has_selection {
                 return EditOutcome::default();
             }
+            let before_writes = tx.copy_write_count();
             let custom = copy_hook
                 .as_ref()
                 .and_then(|hook| hook(state.reborrow(), cut, tx));
+            let took_via_tx = tx.copy_write_count() != before_writes && tx.has_pending_copy();
             if let Some(content) = custom {
                 tx.copy_rich(content);
-            } else {
+            } else if !took_via_tx {
                 let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 if focused_secure || edit.is_secure() {

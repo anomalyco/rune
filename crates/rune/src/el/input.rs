@@ -133,12 +133,26 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
 /// Fits a multi-line [`text_input`] to its text: `min_lines` tall at least, growing with each
 /// wrapped line up to `max_lines`, then scrolling inside with the caret kept in view. The height
 /// springs on the element's motion. Returns `field` inside a scroll viewport keyed `"scroll"`, so
-/// key the field and attach its handlers first. A smaller `.max_h(..)` caps it in points.
+/// key the field and attach its handlers first; any [`El::on_scroll_offset`] attached to `field`
+/// is lifted onto the outer `"scroll"` viewport. A smaller `.max_h(..)` caps it in points.
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
+pub fn auto_grow(mut field: El, min_lines: usize, max_lines: usize) -> El {
     let line = field.text.as_ref().map_or(0.0, |t| t.style.line_px());
     let (min, max) = (min_lines.max(1), max_lines.max(min_lines.max(1)));
-    col()
+    let on_scroll_offset = field
+        .handlers
+        .get()
+        .and_then(|h| h.rare.get())
+        .is_some_and(|r| r.on_scroll_offset.is_some())
+        .then(|| {
+            field
+                .handlers
+                .get_mut_if_some()
+                .and_then(|h| h.rare.get_mut_if_some())
+                .and_then(|r| r.on_scroll_offset.take())
+        })
+        .flatten();
+    let mut scroll = col()
         .key("scroll")
         .w_full()
         .shrink()
@@ -146,8 +160,11 @@ pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
         .max_h(max as f32 * line)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(field.animate_edit_layout())
+        });
+    if let Some(f) = on_scroll_offset {
+        scroll.handlers.on_scroll_offset = Some(f);
+    }
+    scroll.child(field.animate_edit_layout())
 }
 
 /// Pins a closure to the signature [`El::on_edit`] needs, so Rust ties the returned borrow to
@@ -302,10 +319,10 @@ impl El {
         /// (`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu. The `bool` argument is `true`
         /// for Cut and `false` for Copy.
         ///
-        /// Return `Some(content)` to write that [`ClipboardContent`](crate::ClipboardContent) via
-        /// [`Tx::copy_rich`] (on Cut, the editor still deletes the selection and records undo after
-        /// the hook returns); return `None` to fall back to the default plain/rich copy. Never
-        /// invoked for secure fields or empty selections.
+        /// Return `Some(content)` to write it via [`Tx::copy_rich`], or queue a clipboard write on
+        /// `tx` (such as [`Tx::copy_secret`] or [`Tx::copy_formats`]) and return `None` to suppress
+        /// the default copy (Cut still deletes the selection and records undo); returning `None` with
+        /// no queued write falls back to default copy. Skipped for secure fields and empty selections.
         ///
         /// ```no_run
         /// # use rune::{ClipboardContent, TextEdit, TextStyle, text_input};
@@ -606,173 +623,7 @@ impl El {
     }
 }
 
-const INPUT_SPEC_POOL_SLOTS: usize = 4;
-const MAX_INPUT_SPEC_POOL_TEXT_CAP: usize = 512 * 1024;
-const MAX_INPUT_SPEC_POOL_TOTAL_BYTES: usize = 1024 * 1024;
-
-static INPUT_SPEC_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.input_pool");
-
-struct InputSpecPool {
-    slots: [Option<(u64, Box<InputSpec>)>; INPUT_SPEC_POOL_SLOTS],
-    next_evict: usize,
-    lease: procwatch::Lease,
-}
-
-impl InputSpecPool {
-    const fn new() -> Self {
-        Self {
-            slots: [None, None, None, None],
-            next_evict: 0,
-            lease: procwatch::Lease::empty(&INPUT_SPEC_POOL_GAUGE),
-        }
-    }
-
-    #[inline]
-    fn text_cap_bytes(&self) -> usize {
-        self.slots.iter().flatten().map(|(_, s)| s.edit.text.capacity()).sum()
-    }
-
-    #[inline]
-    fn sync_lease(&mut self) {
-        let bytes = self
-            .slots
-            .iter()
-            .flatten()
-            .map(|(_, s)| std::mem::size_of::<InputSpec>().saturating_add(s.edit.text.capacity()))
-            .sum();
-        self.lease.set(bytes);
-    }
-}
-
-thread_local! {
-    static INPUT_SPEC_POOL: std::cell::RefCell<InputSpecPool> =
-        const { std::cell::RefCell::new(InputSpecPool::new()) };
-    static INPUT_POOL_HOOKS_REGISTERED: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    #[cfg(test)]
-    static INPUT_POOL_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    #[cfg(test)]
-    static INPUT_POOL_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-fn ensure_input_pool_hooks_registered() {
-    let registered = INPUT_POOL_HOOKS_REGISTERED
-        .try_with(|c| c.replace(true))
-        .unwrap_or(true);
-    if !registered {
-        crate::register_thread_rest_hook(InputSpec::clear_pool);
-        crate::register_thread_trim_hook(InputSpec::clear_pool);
-    }
-}
-
-impl InputSpec {
-    fn take_pooled_raw(model_id: u64) -> Option<Box<Self>> {
-        INPUT_SPEC_POOL
-            .try_with(|cell| {
-                let Ok(mut pool) = cell.try_borrow_mut() else { return None };
-                let slot = pool.slots.iter_mut().find(|s| s.as_ref().is_some_and(|(id, _)| *id == model_id))?;
-                let (_, spec) = slot.take()?;
-                pool.sync_lease();
-                Some(spec)
-            })
-            .ok()
-            .flatten()
-    }
-
-    pub(crate) fn take_pooled(model_id: u64) -> Option<Box<Self>> {
-        let taken = Self::take_pooled_raw(model_id);
-        #[cfg(test)]
-        if taken.is_some() {
-            INPUT_POOL_HITS.try_with(|c| c.set(c.get() + 1)).ok();
-        } else {
-            INPUT_POOL_MISSES.try_with(|c| c.set(c.get() + 1)).ok();
-        }
-        taken
-    }
-
-    pub(crate) fn evict_model_from_pool(model_id: u64) {
-        drop(Self::take_pooled_raw(model_id));
-    }
-
-    pub(crate) fn recycle_box(model_id: u64, mut spec: Box<Self>) {
-        if spec.edit.is_secure() || spec.edit.text.capacity() > MAX_INPUT_SPEC_POOL_TEXT_CAP || !spec.reset_for_pool() {
-            return;
-        }
-        ensure_input_pool_hooks_registered();
-        let evicted = INPUT_SPEC_POOL.try_with(|cell| {
-            let mut out: [Option<Box<Self>>; INPUT_SPEC_POOL_SLOTS] = [None, None, None, None];
-            let Ok(mut pool) = cell.try_borrow_mut() else {
-                out[0] = Some(spec);
-                return out;
-            };
-            let mut n = 0usize;
-            if let Some(slot) = pool.slots.iter_mut().find(|s| s.as_ref().is_some_and(|(id, _)| *id == model_id)) {
-                if let Some((_, old)) = slot.replace((model_id, spec)) {
-                    out[n] = Some(old);
-                    n += 1;
-                }
-            } else if let Some(slot) = pool.slots.iter_mut().find(|s| s.is_none()) {
-                *slot = Some((model_id, spec));
-            } else {
-                let idx = pool.next_evict % INPUT_SPEC_POOL_SLOTS;
-                pool.next_evict = (idx + 1) % INPUT_SPEC_POOL_SLOTS;
-                if let Some((_, old)) = pool.slots[idx].replace((model_id, spec)) {
-                    out[n] = Some(old);
-                    n += 1;
-                }
-            }
-            while pool.text_cap_bytes() > MAX_INPUT_SPEC_POOL_TOTAL_BYTES && n < out.len() {
-                let Some(drop_idx) = pool
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| s.as_ref().filter(|(id, _)| *id != model_id).map(|(_, sp)| (i, sp.edit.text.capacity())))
-                    .max_by_key(|&(_, cap)| cap)
-                    .map(|(i, _)| i)
-                else {
-                    break;
-                };
-                if let Some((_, old)) = pool.slots[drop_idx].take() {
-                    out[n] = Some(old);
-                    n += 1;
-                }
-            }
-            pool.sync_lease();
-            out
-        });
-        drop(evicted);
-    }
-
-    pub(crate) fn clear_pool() {
-        let drained = INPUT_SPEC_POOL.try_with(|cell| {
-            if let Ok(mut pool) = cell.try_borrow_mut() {
-                let slots = std::mem::take(&mut pool.slots);
-                pool.next_evict = 0;
-                pool.lease.set(0);
-                slots
-            } else {
-                [None, None, None, None]
-            }
-        });
-        drop(drained);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pool_len() -> usize {
-        INPUT_SPEC_POOL.try_with(|cell| cell.try_borrow().map_or(0, |p| p.slots.iter().flatten().count())).unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pool_stats() -> (u64, u64) {
-        (INPUT_POOL_HITS.try_with(std::cell::Cell::get).unwrap_or(0), INPUT_POOL_MISSES.try_with(std::cell::Cell::get).unwrap_or(0))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_pool_stats() {
-        INPUT_POOL_HITS.try_with(|c| c.set(0)).ok();
-        INPUT_POOL_MISSES.try_with(|c| c.set(0)).ok();
-    }
-}
+mod pool;
 
 #[cfg(test)]
 #[path = "input/pool_tests.rs"]

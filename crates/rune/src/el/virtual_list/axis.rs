@@ -504,4 +504,49 @@ impl super::VirtualList {
         }
         self.finish_reconcile_if_clean();
     }
+
+    /// Highest `born` commit among currently mounted items, or `None` when no items are mounted.
+    #[inline]
+    pub(crate) fn max_mounted_born(&self) -> Option<u64> {
+        self.mounted_indices()
+            .filter_map(|i| self.born.get(i).copied())
+            .max()
+    }
+
+    /// Whether every currently mounted item is guaranteed to mount quietly at `commit`
+    /// (born strictly before `commit` and not in a view-replacing filter commit).
+    #[inline]
+    pub(crate) fn has_quiet_mounts_at(&self, commit: u64) -> bool {
+        !self.replaced_view() && self.max_mounted_born().is_none_or(|b| b < commit)
+    }
+
+    /// Updates `self.anchor` to the first anchor-eligible visible row at `offset`, reusing any
+    /// existing key `String` buffer so steady-state resize relayouts perform zero allocations.
+    pub(crate) fn update_first_visible_anchor(&mut self, offset: f64) {
+        if self.no_anchor {
+            self.anchor = None;
+            return;
+        }
+        let pad = self.pad_start_f64();
+        let rows = self.row_count();
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
+        for r in first_row..rows {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i)) {
+                let row_start = pad + self.prefix(r);
+                let key = self.keys[i].as_str();
+                match &mut self.anchor {
+                    Some((buf, pos)) => {
+                        if buf.as_str() != key {
+                            buf.clear();
+                            buf.push_str(key);
+                        }
+                        *pos = row_start;
+                    }
+                    slot => *slot = Some((key.to_owned(), row_start)),
+                }
+                return;
+            }
+        }
+        self.anchor = None;
+    }
 }

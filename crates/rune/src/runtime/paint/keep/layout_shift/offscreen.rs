@@ -52,7 +52,7 @@ pub(super) fn offscreen_still_hidden_x(
 ) -> bool {
     if (sr.flags & shift::SHIFT_OFF) == 0
         || (fade_changed && (sr.flags & shift::INNER_CLIP) != 0)
-        || r.inst[0] != r.inst[1]
+        || !r.inst_empty()
         || (r.range_mask & (RANGE_IMAGES | RANGE_HIT_ANY)) != 0
     {
         return false;
@@ -157,7 +157,7 @@ impl RuntimeCore {
             || !k.recording
             || !k.on
             || k.in_lifted
-            || !k.recs[i].keep
+            || !k.recs[i].keep()
             || self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
             || self.tree.has_sticky
@@ -175,14 +175,9 @@ impl RuntimeCore {
             || pcold_buf.is_some()
             || parent_clip_id == inh::CLIP_OVERFLOW
             || pinh.flags != 0
-            || pinh.turn != 0
-            || pinh.mark != 0
-            || pinh.scale != 1.0
+            || pinh.mod_id != 0
             || pinh.scale_motion != ScaleMotion::Still
             || pinh.opacity != 1.0
-            || pinh.paint_opacity != 1.0
-            || pinh.hit_opacity != 1.0
-            || pinh.group != 0.0
             || pinh.cold != parent_cold
             || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
@@ -345,6 +340,7 @@ impl RuntimeCore {
                 && !self.scene.store().is_node_animating(n.id)
                 && !(n.vis.tracks_press() && self.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             let k = &mut self.paint.keep;
+            let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
             k.recs[j] = PaintRec {
                 id: n.id,
                 own: k.own_at[j],
@@ -352,17 +348,15 @@ impl RuntimeCore {
                 epoch: n.epoch,
                 up: n.parent().map_or(0, |pr| (j - pr) as u32),
                 end: k.end[j],
-                inst: [inst_pos, inst_pos],
-                glyphs: 0,
-                extra_base: NONE,
+                inst_start: inst_pos,
+                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, 0),
+                inst_len: 0,
                 range_mask: 0,
-                flags: REC_FLAG_FITS | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
-                keep: true,
-                capture_slot: 0,
+                flags: REC_FLAG_FITS | REC_FLAG_KEEP | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
             };
             k.shift[j] = shift::ShiftRec {
                 inh_base: inh_base_i,
-                origin,
+                origin_id,
                 bounds,
                 cull,
                 flags,

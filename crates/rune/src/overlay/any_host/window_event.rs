@@ -21,6 +21,17 @@ impl OverlayCore {
                     let (area, _) = core.target_metrics(event_loop);
                     if area.is_some() { core.last_work_area = area; }
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(live) = core.surface.live_mut()
+                    && let Some(w) = live.backing.window()
+                {
+                    let hz = w
+                        .current_monitor()
+                        .and_then(|m| m.refresh_rate_millihertz())
+                        .map(|mhz| mhz as f64 / 1000.0);
+                    let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
+                    live.compositor_pace.on_display_changed(hz, monitor);
+                }
                 if let Some(live) = core.surface.live() && let Some(w) = live.backing.window() {
                     let scale = crate::window::backing_scale(w);
                     if (scale - live.scale).abs() > f32::EPSILON && let Some(gpu) = core.gpu.clone() {

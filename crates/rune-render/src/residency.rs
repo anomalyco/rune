@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rune_image::pixels::ImageAtlas;
 use rune_text::Atlas;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 mod accounting;
 pub mod gpu_resources;

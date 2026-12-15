@@ -224,7 +224,7 @@ fn tabular_live_text_handles_fallback_transitions_selectable_a11y_and_font_switc
         // Selectable tabular LiveText must expose identical AccessKit TextRun geometry & value.
         let a11y_live = rt.accessibility_tree();
         let a11y_ref = fresh.accessibility_tree();
-        let run_of = |tree: &accesskit::TreeUpdate| {
+        let run_of = |tree: &rune_a11y::TreeUpdate| {
             let sel = &tree.nodes.iter().find(|(_, n)| n.author_id() == Some("sel")).unwrap().1;
             let child_id = sel.children()[0];
             let run = &tree.nodes.iter().find(|(id, _)| *id == child_id).unwrap().1;

@@ -208,7 +208,7 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     //    must keep `sys_id` in `cjk_families` and on every CJK FallbackKey script.
     let mut all = Vec::new();
     register_system_cjk_ids(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &ts.family_aliases,
         vec![sys_id],
         ("System CJK", "IBM Plex Mono"),
@@ -217,17 +217,15 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     assert_eq!(all, vec![sys_id], "sans-only system CJK family must remain in cjk_families");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = ts
-            .font_cx
-            .collection
-            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None))
-            .collect();
+            .fonts
+            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![sys_id]);
     }
 
     // 2. Only when a family is in *both* `sans` and `mono` is it excluded from `cjk_families`.
     let mut both = Vec::new();
     register_system_cjk_ids(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &ts.family_aliases,
         vec![sys_id],
         ("System CJK", "System CJK"),

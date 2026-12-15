@@ -67,7 +67,7 @@ pub(super) fn configure_child_runtime<S: 'static>(
     let mut text = crate::text::TextSystem::for_child_surface();
     #[cfg(test)]
     text.set_respect_user_font_smoothing(false);
-    let mut rt = Runtime::with_text(state, view, size, Env::new(system_dark, scale), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::new(system_dark, scale), text);
     rt.set_srgb_blend(srgb_blend);
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     // Apply discrete wheel notches immediately during `poll_events()` without an idle timer.

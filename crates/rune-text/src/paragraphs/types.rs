@@ -4,9 +4,9 @@ use super::*;
 
 mod piece;
 mod pool;
-pub(super) use piece::{inside, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
+pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
 pub(crate) use pool::clear_paragraph_vec_pool;
-pub(super) use pool::{recycle_paragraph_vec, take_paragraph_vec};
+pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -341,6 +341,9 @@ impl ParagraphLayout {
     /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
     #[inline] #[doc(hidden)] pub const fn max_width(&self) -> Option<f32> { self.max_width }
 
+    /// Alignment this layout was broken at, for verifying cached or measured paragraph reuse.
+    #[inline] #[doc(hidden)] pub const fn align(&self) -> Alignment { self.align }
+
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()
@@ -418,30 +421,87 @@ impl ParagraphLayout {
     #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }
     #[inline] pub(crate) fn set_tracked_bytes(&self, bytes: u32) { if let Some(k) = self.keyed.as_ref() { k.tracked_bytes.set(bytes); } }
 
+    /// Target `Vec<Paragraph>` capacity when idle-trimming an oversized paragraph table.
+    #[doc(hidden)]
+    #[inline]
+    pub fn idle_trim_target(&self) -> Option<usize> {
+        pool::idle_paragraph_trim_target(self.paragraphs.len(), self.paragraphs.capacity())
+    }
+
+    #[inline]
+    pub(crate) fn cache_key_hint(&self) -> Option<u64> {
+        self.lazy.as_deref().map(|lz| lz.cache_key)
+    }
+
     #[inline]
     pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
         shaped_bytes + shaped_count.saturating_sub(1) * 32 + (para_len * size_of::<Paragraph>()).div_ceil(64)
     }
 
-    /// O(1) cache cost when `self.lazy` tracks exact `cost_stats` for `self.id`.
+    /// Computes the exact updated settled cache cost in O(1) after replacing `old_mid` with
+    /// `new_mid`, returning `None` when `prev_cost` is unseeded/saturated, `new_mid_count == 0`,
+    /// any arithmetic overflows/underflows, or the result falls outside `1..u32::MAX`.
+    pub(super) fn try_settled_splice_cache_cost(
+        prev_cost: u32,
+        old_para_len: usize,
+        new_para_len: usize,
+        old_mid_bytes: usize,
+        old_mid_count: usize,
+        new_mid_bytes: usize,
+        new_mid_count: usize,
+    ) -> Option<usize> {
+        if prev_cost == 0 || prev_cost == u32::MAX || new_mid_count == 0 {
+            return None;
+        }
+        let para_size = size_of::<Paragraph>() as u64;
+        let old_meta = u64::try_from(old_para_len).ok()?.checked_mul(para_size)?.div_ceil(64);
+        let new_meta = u64::try_from(new_para_len).ok()?.checked_mul(para_size)?.div_ceil(64);
+        let old_charge = u64::try_from(old_mid_bytes)
+            .ok()?
+            .checked_add(u64::try_from(old_mid_count).ok()?.checked_mul(32)?)?
+            .checked_add(old_meta)?;
+        let new_charge = u64::try_from(new_mid_bytes)
+            .ok()?
+            .checked_add(u64::try_from(new_mid_count).ok()?.checked_mul(32)?)?
+            .checked_add(new_meta)?;
+        let cost = u64::from(prev_cost).checked_add(new_charge)?.checked_sub(old_charge)?;
+        let cost = usize::try_from(cost).ok()?;
+        (cost > 0 && cost < u32::MAX as usize).then_some(cost)
+    }
+
+    /// O(1) cache cost when `self.lazy` tracks exact `cost_stats` for `self.id`, or when a settled
+    /// layout carries a verified non-saturated `Keyed::cost_units`.
     pub(super) fn cache_cost_fast(&self) -> usize {
-        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
-            let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+        if let Some(lazy) = self.lazy.as_deref() {
+            if lazy.cost_stats.0 == self.id {
+                let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+                #[cfg(debug_assertions)]
+                if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
+                return cost;
+            }
+        } else if let Some(cost) = self.keyed.as_ref().map(|k| k.cost_units.get()).filter(|&c| c > 0 && c < u32::MAX) {
             #[cfg(debug_assertions)]
-            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
-            return cost;
+            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost as usize, self.cache_cost_parts_uncounted().0); }
+            return cost as usize;
         }
         self.cache_cost()
     }
 
-    /// O(1) cache cost when `self.lazy` already tracks exact `cost_stats` for `self.id`; otherwise
-    /// computes exact parts once and seeds `self.lazy.cost_stats` when `extra_bytes == 0`.
+    /// O(1) cache cost when `self.lazy` already tracks exact `cost_stats` for `self.id` or a
+    /// settled layout carries a verified non-saturated `Keyed::cost_units`; otherwise computes
+    /// exact parts once and seeds `self.lazy.cost_stats` when `extra_bytes == 0`.
     pub(super) fn resolve_and_seed_cache_cost(&mut self) -> usize {
-        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
-            let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+        if let Some(lazy) = self.lazy.as_deref() {
+            if self.keyed.as_ref().is_some_and(|k| k.cost_units.get() != 0) && lazy.cost_stats.0 == self.id {
+                let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+                #[cfg(debug_assertions)]
+                if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
+                return cost;
+            }
+        } else if let Some(cost) = self.keyed.as_ref().map(|k| k.cost_units.get()).filter(|&c| c > 0 && c < u32::MAX) {
             #[cfg(debug_assertions)]
-            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
-            return cost;
+            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost as usize, self.cache_cost_parts_uncounted().0); }
+            return cost as usize;
         }
         let (cost, bytes, distinct_n, extra_bytes) = self.cache_cost_parts();
         if extra_bytes == 0 && let Some(lz) = self.lazy.as_mut() && let Some(lz_mut) = Rc::get_mut(lz) {
@@ -452,18 +512,18 @@ impl ParagraphLayout {
 
     pub(super) fn cache_cost_parts_uncounted(&self) -> (usize, usize, usize, usize) {
         let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
-        let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
+        let mut seen_overflow: Option<rune_core::fx::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
         for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
             if !p.is_shaped() { continue; }
-            bytes += p.end_byte() - p.start_byte();
-            if p.start == p.end {
+            if Rc::strong_count(&p.layout) > 1 {
                 let addr = Rc::as_ptr(&p.layout).addr();
                 if seen_buf[..seen_len].contains(&addr) { continue; }
                 if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
-                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
+                else if !seen_overflow.get_or_insert_with(rune_core::fx::FxHashSet::default).insert(addr) { continue; }
             }
+            bytes += p.end_byte() - p.start_byte();
             n += 1;
         }
         let meta_bytes = self.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
@@ -656,23 +716,6 @@ pub struct Pieces<'a> {
     pub(super) bottom: f32,
 }
 
-impl<'a> Iterator for Pieces<'a> {
-    type Item = Piece<'a>;
-    fn next(&mut self) -> Option<Piece<'a>> {
-        if let Some(w) = self.whole.take() { return Some(w); }
-        if let Some((cl, ref mut cols)) = self.columns {
-            for (k, col) in cols.by_ref() {
-                if col.height >= self.top && 0.0 <= self.bottom {
-                    return Some(Piece::of_column(k, cl, col));
-                }
-            }
-            return None;
-        }
-        let (k, p) = self.paragraphs.next()?;
-        (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans, self.nowrap_width))
-    }
-}
-
 /// A text's layout, borrowed: one paragraph's, multi-column slices of one layout, or a field's
 /// paragraphs. Bytes are the text's content bytes; positions are device px from the text's top-left.
 #[derive(Clone, Copy)]
@@ -681,79 +724,6 @@ pub enum TextFlow<'a> {
     Columns(&'a crate::ColumnLayout),
     Paragraphs(&'a ParagraphLayout),
     Custom(&'a crate::CustomTextLayout),
-}
-
-pub(super) fn move_line_columns(
-    cl: &crate::ColumnLayout,
-    at: usize,
-    side: parley::layout::Affinity,
-    down: bool,
-    goal: Option<f32>,
-    strict: bool,
-) -> Option<(usize, parley::layout::Affinity, f32)> {
-    let total = cl.columns.last().map_or(0, |c| c.lines.end);
-    if total == 0 {
-        return None;
-    }
-    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
-    let idx = idx.min(total - 1);
-    let src_col = cl.column_for_line(idx)?;
-    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
-    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
-    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
-    let next_idx = if down {
-        if idx + 1 >= total {
-            return None;
-        }
-        idx + 1
-    } else if idx == 0 {
-        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
-    } else {
-        idx - 1
-    };
-    let dst_col = cl.column_for_line(next_idx)?;
-    let m = *cl.layout.get(next_idx)?.metrics();
-    let hit = cursor::cursor_from_point_in_lines(
-        &cl.layout,
-        dst_col.lines.clone(),
-        local_x,
-        (m.block_min_coord + m.block_max_coord) * 0.5,
-    );
-    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
-}
-
-impl TextFlow<'_> {
-    /// Proven span classification when backed by a [`ParagraphLayout`].
-    pub fn span_proof(self) -> Option<SpanProof> {
-        match self {
-            TextFlow::Paragraphs(p) => Some(p.span_proof),
-            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
-        }
-    }
-
-    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
-    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
-    #[doc(hidden)]
-    pub fn first_baseline(self) -> Option<f32> {
-        let b = match self {
-            TextFlow::Custom(c) => c.first_baseline(),
-            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
-            TextFlow::Columns(c) => match c.columns.first() {
-                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
-                None => c.layout.get(0).map(|line| line.metrics().baseline),
-            },
-            TextFlow::Paragraphs(p) => {
-                let first = p.paragraphs.first()?;
-                let base = if !first.is_shaped() || first.start == first.end {
-                    p.blank_box[0]
-                } else {
-                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
-                };
-                Some(first.y + base)
-            }
-        }?;
-        b.is_finite().then_some(b)
-    }
 }
 
 /// Where a point lands in a text.

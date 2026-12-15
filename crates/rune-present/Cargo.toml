@@ -11,7 +11,6 @@ procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
-rustc-hash = { workspace = true }
 
 [lints]
 workspace = true

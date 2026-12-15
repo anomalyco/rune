@@ -158,49 +158,111 @@ fn main() {
 
     let classic_hash = &uber.classic_hash;
     let windfoil_hash = &uber.windfoil_hash;
+    let b3 = |src: &str| format!("b3:{}", precompiled_check::blake3_hex(src.as_bytes()));
+    let classic_b3 = format!("b3:{classic_hash}");
+    let windfoil_b3 = format!("b3:{windfoil_hash}");
+    let layer_blur_b3 = b3(&wgsl.layer_blur);
+    let blur_atlas_b3 = b3(&wgsl.blur_atlas);
+    let blur_atlas_composite_b3 = b3(&format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite));
+    let backdrop_blur_b3 = b3(&wgsl.backdrop_blur);
+    let surface_alpha_b3 = b3(&wgsl.surface_alpha);
+    let glyph_compact_b3 = b3(&format!("{}\n{}", wgsl.clip, wgsl.glyph_compact));
+    let glyph_compact_unfaded_b3 = b3(&wgsl.glyph_compact_unfaded);
+    let glyph_compact_lcd_b3 =
+        b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd));
+    let glyph_compact_lcd_unfaded_b3 =
+        b3(&format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded));
+    let glyph_lcd_atlas_b3 =
+        b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas));
+
+    // WGSL-compiler-free Apple builds resolve built-in shaders strictly from precompiled
+    // `.metallib` libraries keyed by BLAKE3, so omit raw WGSL text for standalone/assembled
+    // shaders and emit `"b3:<64-hex>"` sentinels instead (keeping `CLIP` and
+    // `BACKDROP_COMPOSITE` raw for external runtime concatenations and `CLIP_WGSL`; Thin LTO
+    // strips them whenever unused).
+    const LEAN_APPLE_CFG: &str = r#"all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgpu-metal-fallback"), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))"#;
+
     write(
         "uber_wgsl.rs",
         &format!(
             "/// Shared clip helpers (`clip.wgsl`), embedded once.\n\
          pub(crate) const CLIP: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/clip.wgsl\"));\n\
-         /// Uber shader body (`shader.wgsl`), embedded once.\n\
-         pub(crate) const SHADER: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/shader.wgsl\"));\n\
-         /// Windfoil outline glyph shader (`outline.wgsl`), embedded once.\n\
-         pub(crate) const OUTLINE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/outline.wgsl\"));\n\
-         /// Layer blur shader (`layer_blur.wgsl`), embedded once.\n\
-         pub(crate) const LAYER_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/layer_blur.wgsl\"));\n\
-         /// Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once.\n\
-         pub(crate) const BLUR_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas.wgsl\"));\n\
-         /// Batched blur atlas composite shader body (`blur_atlas_composite.wgsl`), embedded once.\n\
-         pub(crate) const BLUR_ATLAS_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas_composite.wgsl\"));\n\
-         /// Backdrop blur shader (`backdrop_blur.wgsl`), embedded once.\n\
-         pub(crate) const BACKDROP_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur.wgsl\"));\n\
-         /// Backdrop composite shader (`backdrop_composite.wgsl`), embedded once.\n\
+         /// Backdrop composite shader body (`backdrop_composite.wgsl`), embedded once.\n\
          pub(crate) const BACKDROP_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_composite.wgsl\"));\n\
-         /// Surface alpha shader (`surface_alpha.wgsl`), embedded once.\n\
+         /// Uber shader body (`shader.wgsl`), embedded once when runtime WGSL compilation is enabled.\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const SHADER: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/shader.wgsl\"));\n\
+         /// Windfoil outline glyph shader (`outline.wgsl`), embedded once when runtime WGSL compilation is enabled.\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const OUTLINE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/outline.wgsl\"));\n\
+         /// Layer blur shader (`layer_blur.wgsl`), embedded once (or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const LAYER_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/layer_blur.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const LAYER_BLUR: &str = \"{layer_blur_b3}\";\n\
+         /// Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once (or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const BLUR_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const BLUR_ATLAS: &str = \"{blur_atlas_b3}\";\n\
+         /// Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/blur_atlas_composite.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const BLUR_ATLAS_COMPOSITE: &str = \"{blur_atlas_composite_b3}\";\n\
+         /// Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
+         pub(crate) const BACKDROP_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const BACKDROP_BLUR: &str = \"{backdrop_blur_b3}\";\n\
+         /// Surface alpha shader (`surface_alpha.wgsl`), embedded once (or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const SURFACE_ALPHA: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/surface_alpha.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const SURFACE_ALPHA: &str = \"{surface_alpha_b3}\";\n\
          /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
-         /// Specialized 24 B compact gray-glyph shader body (`glyph_compact.wgsl`), embedded on all targets.\n\
+         /// Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`, or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact.wgsl\"));\n\
-         /// Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`), embedded on all targets.\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT: &str = \"{glyph_compact_b3}\";\n\
+         /// Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_unfaded.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT_UNFADED: &str = \"{glyph_compact_unfaded_b3}\";\n\
          /// Write-only flat opaque `Kind::Rect` shader (`rect_opaque.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const RECT_OPAQUE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_opaque.wgsl\"));\n\
          /// Fast solid/circular-rounded `Kind::Rect` shader (`rect_fast.wgsl`), embedded on pinned-pipeline and test targets.\n\
          #[cfg(any(target_os = \"windows\", target_os = \"android\", target_os = \"linux\", test, feature = \"test-hooks\"))]\n\
          pub(crate) const RECT_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/rect_fast.wgsl\"));\n\
-         /// Specialized 24 B compact LCD-glyph shader body (`glyph_compact_lcd.wgsl`), embedded on all targets.\n\
+         /// Specialized 24 B compact LCD-glyph shader (`glyph_compact_lcd.wgsl`, or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_LCD: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd.wgsl\"));\n\
-         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader body (`glyph_compact_lcd_unfaded.wgsl`), embedded on all targets.\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT_LCD: &str = \"{glyph_compact_lcd_b3}\";\n\
+         /// Standalone SIMD32 unfaded 24 B compact LCD-glyph shader (`glyph_compact_lcd_unfaded.wgsl`, or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_compact_lcd_unfaded.wgsl\"));\n\
-         /// Specialized outline-free dual-source LCD atlas shader body (`glyph_lcd_atlas.wgsl`), embedded on all targets.\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_COMPACT_LCD_UNFADED: &str = \"{glyph_compact_lcd_unfaded_b3}\";\n\
+         /// Specialized outline-free dual-source LCD atlas shader (`glyph_lcd_atlas.wgsl`, or pre-hashed sentinel on lean Apple).\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_LCD_ATLAS: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/glyph_lcd_atlas.wgsl\"));\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const GLYPH_LCD_ATLAS: &str = \"{glyph_lcd_atlas_b3}\";\n\
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
+         #[cfg(not({LEAN_APPLE_CFG}))]\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const CLASSIC_B3: &str = \"{classic_b3}\";\n\
+         #[cfg({LEAN_APPLE_CFG})]\n\
+         pub(crate) const WINDFOIL_B3: &str = \"{windfoil_b3}\";\n\
          /// BLAKE3 of raw Classic WGSL, which only macOS ships a library for.\n\
          #[doc(hidden)]\n\
          pub const CLASSIC_BLAKE3: &str = \"{classic_hash}\";\n\

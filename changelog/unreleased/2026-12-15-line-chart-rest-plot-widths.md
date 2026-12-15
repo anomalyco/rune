@@ -1,0 +1,1 @@
+- **Kit (`LineChart`):** Retain cached plot widths for mounted charts across window rest (`Runtime::rest()`) while still evicting unmounted charts and releasing backing capacity, so x-axis labels stay fitted and non-overlapping on subsequent hover or series updates without a resize.

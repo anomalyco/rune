@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, GrowthSpec, col};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
 use super::view::{

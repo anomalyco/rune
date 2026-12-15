@@ -4,7 +4,7 @@
 //! `present_event_time_s()`, yielding to higher-z normal UI, popovers, portals, and modals.
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::grid::{GridKind, RevCursor};
 use super::presented_cursor::{HitRun, resolve_content_idx, valid_run_entries};

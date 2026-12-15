@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use accesskit::{Live, TreeUpdate};
+use rune_a11y::{Live, TreeUpdate};
 
 use super::throttle::State as ThrottleState;
 use super::tree::ANNOUNCER;
@@ -496,6 +496,7 @@ fn runtime_window_title_lifecycle_and_panic_rollback() {
     rt.pointer_move(20.0, 20.0);
     rt.pointer_down(20.0, 20.0);
     rt.pointer_up(20.0, 20.0);
+    rt.frame(1.0 / 60.0);
     assert!(rt.panic_report().is_some(), "panic caught by recover_panics");
     assert_eq!(
         rt.window_title(),

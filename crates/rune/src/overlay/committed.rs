@@ -43,18 +43,18 @@ impl CommittedOutcome {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::collections::VecDeque;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::*;
 
 /// Maximum pending `after_committed` batches tracked per overlay, matching
 /// [`crate::frame::after_presented::MAX_PENDING`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) const MAX_PENDING: usize = 64;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Batch {
     /// Overlay was already shown, clean, and committed when queued; delivers `Committed` on the
@@ -69,13 +69,13 @@ pub(super) enum Batch {
 /// Host-owned state machine tracking pending [`OverlayHandle::after_committed`] callback batches.
 ///
 /// Empty by default with zero heap allocation when no callbacks are registered.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(in crate::overlay) struct AfterCommittedState {
     batches: VecDeque<Batch>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl AfterCommittedState {
     #[inline]
     pub(in crate::overlay) fn is_empty(&self) -> bool {
@@ -238,7 +238,7 @@ impl AfterCommittedState {
 
     /// Drains all `WaitingCommit` callback IDs for headless frame delivery.
     #[cfg_attr(
-        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
         allow(dead_code)
     )]
     pub(super) fn take_waiting_ids(&mut self) -> Vec<u64> {
@@ -263,7 +263,7 @@ impl AfterCommittedState {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl OverlayCore {
     /// True when new state, input, live values, font fallbacks, or pending Wayland configure
     /// work arrived since the last committed frame (does not include steady-state animation

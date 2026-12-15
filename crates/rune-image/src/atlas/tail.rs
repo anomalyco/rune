@@ -170,6 +170,7 @@ impl ImageAtlas {
                     relocate: false,
                     gamut: tail.gamut,
                     static_rgba: false,
+                    gpu_only_reloadable: false,
                 },
             );
         } else if mark_drawn {
@@ -318,6 +319,7 @@ impl ImageAtlas {
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];
@@ -449,6 +451,7 @@ impl ImageAtlas {
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];

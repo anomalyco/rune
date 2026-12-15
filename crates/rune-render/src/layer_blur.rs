@@ -302,6 +302,7 @@ impl Pipeline {
     /// The pipelines for layers of `format` (`Renderer::layer_format`), reusing the per-device cache
     /// when available.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        super::layers::register_layer_effects();
         let precompiled = super::pipelines::cache::pass_precompiled();
         let cache = (format != wgpu::TextureFormat::Rgba8Snorm)
             .then(|| super::pipelines::cache::for_device(device))
@@ -309,7 +310,7 @@ impl Pipeline {
         if let Some(cached) = cache.as_ref().and_then(|c| c.get_layer_blur(format, precompiled)) {
             return cached;
         }
-        let built = Self::new_uncached(device, format);
+        let built = Self::new_uncached_inner(device, format);
         if let Some(c) = &cache {
             c.put_layer_blur(format, precompiled, built.clone());
         }
@@ -319,6 +320,12 @@ impl Pipeline {
     /// Builds fresh layer-blur pipelines for `format` without consulting or updating the cache.
     pub fn new_uncached(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         super::layers::register_layer_effects();
+        Self::new_uncached_inner(device, format)
+    }
+
+    /// Internal non-registering builder wired behind `LAYER_EFFECTS_HOOK` so `breaker.rs` never
+    /// statically references `register_layer_effects()` in binaries without layer effects.
+    pub(crate) fn new_uncached_inner(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,

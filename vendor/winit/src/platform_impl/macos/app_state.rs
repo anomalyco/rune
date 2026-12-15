@@ -497,18 +497,28 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 #[inline]
 fn should_activate_window_on_launch(
     visible: bool,
+    already_key: bool,
     can_become_key: bool,
     wants_initial_activation: bool,
 ) -> bool {
-    visible && can_become_key && wants_initial_activation
+    visible && !already_key && can_become_key && wants_initial_activation
 }
 
 fn window_activation_hack(app: &NSApplication) {
     // TODO: Proper ordering of the windows
     app.windows().into_iter().for_each(|window| {
-        // Call `makeKeyAndOrderFront` only if the window is visible, can become key, and did not
-        // opt out of initial focus (`WindowAttributes::with_active(false)`), so non-activating
-        // panels and windows opened inactive via `orderFront:` stay inactive.
+        let visible = window.isVisible();
+        let already_key = visible && window.isKeyWindow();
+        let can_become_key = visible && !already_key && window.canBecomeKeyWindow();
+        if !can_become_key {
+            crate::tracing::trace!(
+                "Skipping activating invisible, already-key, or non-key window"
+            );
+            return;
+        }
+        // Call `makeKeyAndOrderFront` only if the window is visible, not already key, can become
+        // key, and did not opt out of initial focus (`WindowAttributes::with_active(false)`), so
+        // non-activating panels and windows opened inactive via `orderFront:` stay inactive.
         let wants_initial_activation = window.delegate().is_none_or(|delegate| {
             if delegate.isKindOfClass(super::window_delegate::WindowDelegate::class()) {
                 // SAFETY: Just checked that `delegate` is an instance of `WindowDelegate`.
@@ -520,8 +530,9 @@ fn window_activation_hack(app: &NSApplication) {
             }
         });
         if should_activate_window_on_launch(
-            window.isVisible(),
-            window.canBecomeKeyWindow(),
+            visible,
+            already_key,
+            can_become_key,
             wants_initial_activation,
         ) {
             crate::tracing::trace!("Activating visible window");
@@ -550,10 +561,11 @@ mod tests {
 
     #[test]
     fn window_activation_hack_respects_visibility_key_capability_and_active_intent() {
-        assert!(should_activate_window_on_launch(true, true, true));
-        assert!(!should_activate_window_on_launch(false, true, true));
-        assert!(!should_activate_window_on_launch(true, false, true));
-        assert!(!should_activate_window_on_launch(true, true, false));
-        assert!(!should_activate_window_on_launch(false, false, false));
+        assert!(should_activate_window_on_launch(true, false, true, true));
+        assert!(!should_activate_window_on_launch(true, true, true, true));
+        assert!(!should_activate_window_on_launch(false, false, true, true));
+        assert!(!should_activate_window_on_launch(true, false, false, true));
+        assert!(!should_activate_window_on_launch(true, false, true, false));
+        assert!(!should_activate_window_on_launch(false, false, false, false));
     }
 }

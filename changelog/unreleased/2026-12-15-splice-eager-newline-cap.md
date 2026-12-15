@@ -1,0 +1,1 @@
+- Kept 8–27-newline pastes into definite-width editable text fields on the incremental paragraph splice path instead of rebuilding the full paragraph list when zero lines would defer.
