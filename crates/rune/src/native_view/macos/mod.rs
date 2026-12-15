@@ -207,7 +207,7 @@ impl NativeViewsInner {
         draws: &[NativeViewDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if !self.active {
             if draws.is_empty() {

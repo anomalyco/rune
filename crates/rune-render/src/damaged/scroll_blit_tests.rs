@@ -108,29 +108,29 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
         Retained, RetainedDamagePolicy, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
     };
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
 
     let size = (64u32, 64u32);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let policy = RetainedDamagePolicy::Standard;
 
     let make_retained = |sz: (u32, u32)| -> Retained {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("scroll-back-lifecycle-kept"),
-            size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -178,14 +178,14 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
     //    ScrollBack resident (2x DamageCopy) without reallocating, then release_damage_retained drops it.
     let mut renderer = crate::Renderer::new(&device, format);
     let mut atlas = rune_text::Atlas::new();
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("scroll-back-dst"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
@@ -286,40 +286,40 @@ fn pack_render_pass_offset_packs_signed_src_minus_dst_and_rejects_overflow() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_false() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
     else {
         return;
     };
     let has_base_vertex = adapter
         .get_downlevel_capabilities()
         .flags
-        .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        .contains(rune_gpu::DownlevelFlags::BASE_VERTEX);
     let Ok((device, queue)) =
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     else {
         return;
     };
 
     let size = (64u32, 64u32);
-    let tex_fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let view_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let tex_fmt = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+    let view_fmt = rune_gpu::TextureFormat::Rgba8Unorm;
     let blit_pipe = super::super::Blit::new(&device, view_fmt);
     let offset_pipe = super::super::OffsetBlit::new(&device, view_fmt);
-    let kept_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let kept_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("scroll-back-rp-kept"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: tex_fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[view_fmt],
     });
-    let kept_view = kept_tex.create_view(&wgpu::TextureViewDescriptor {
+    let kept_view = kept_tex.create_view(&rune_gpu::TextureViewDescriptor {
         format: Some(view_fmt),
         ..Default::default()
     });
@@ -332,8 +332,8 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
     assert!(copy_back.blit_bind.is_none());
     assert!(copy_back.offset_blit_bind.is_none());
     assert!(copy_back.kept_offset_blit_bind.is_none());
-    assert!(copy_back.texture.usage().contains(wgpu::TextureUsages::COPY_DST));
-    assert!(!copy_back.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+    assert!(copy_back.texture.usage().contains(rune_gpu::TextureUsages::COPY_DST));
+    assert!(!copy_back.texture.usage().contains(rune_gpu::TextureUsages::TEXTURE_BINDING));
 
     let rp_back = ScrollBack::allocate(
         &device,
@@ -351,8 +351,8 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
     assert!(rp_back.blit_bind.is_some());
     assert!(rp_back.offset_blit_bind.is_some());
     assert!(rp_back.kept_offset_blit_bind.is_some());
-    assert!(rp_back.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
-    assert!(!rp_back.texture.usage().contains(wgpu::TextureUsages::COPY_DST));
+    assert!(rp_back.texture.usage().contains(rune_gpu::TextureUsages::TEXTURE_BINDING));
+    assert!(!rp_back.texture.usage().contains(rune_gpu::TextureUsages::COPY_DST));
 
     // 2. Fail-closed when !supports_first_instance or non-float view_format.
     let mut renderer = crate::Renderer::new(&device, view_fmt);
@@ -377,7 +377,7 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
 
     renderer.set_supports_first_instance(true);
     let saved_fmt = renderer.format;
-    renderer.format = wgpu::TextureFormat::Rgba8Uint;
+    renderer.format = rune_gpu::TextureFormat::Rgba8Uint;
     assert!(!renderer.arm_damage_scroll_culled(
         &device, &queue, &insts, blit, &strip, clear, size, view_fmt, false,
     ));
@@ -390,14 +390,14 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
 
     // 3. Live render-pass ScrollBlit on copy_dst = false allocates 2 textures, then retires 2 -> 1
     //    after SCROLL_BACK_IDLE_FRAMES non-scroll partial frames.
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("scroll-back-rp-dst"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: view_fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
@@ -447,35 +447,35 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
     else {
         return;
     };
     let has_base_vertex = adapter
         .get_downlevel_capabilities()
         .flags
-        .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        .contains(rune_gpu::DownlevelFlags::BASE_VERTEX);
     let Ok((device, queue)) =
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     else {
         return;
     };
 
     let size = (64u32, 64u32);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let blit_pipe = super::super::Blit::new(&device, format);
-    let tb_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let tb_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("scroll-transition-tb-only"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let tb_view = tb_tex.create_view(&Default::default());
@@ -502,16 +502,16 @@ fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path(
 
     let mut renderer = crate::Renderer::new(&device, format);
     let mut atlas = rune_text::Atlas::new();
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("scroll-transition-dst"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());

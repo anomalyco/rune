@@ -26,11 +26,11 @@ use crate::runtime::RuntimeCore;
 ///   `xcb_connection` (passing `display_dead = true` if the X server connection has already died).
 #[allow(unsafe_code)]
 unsafe fn create_xcb_wgpu_surface(
-    instance: &wgpu::Instance,
+    instance: &rune_gpu::Instance,
     xcb_connection: NonNull<c_void>,
     screen: i32,
     xwindow: NonZeroU32,
-) -> Option<wgpu::Surface<'static>> {
+) -> Option<rune_gpu::Surface<'static>> {
     let raw_display_handle =
         RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(xcb_connection), screen));
     let raw_window_handle = RawWindowHandle::Xcb(XcbWindowHandle::new(xwindow));
@@ -38,7 +38,7 @@ unsafe fn create_xcb_wgpu_surface(
     // and `X11PopupBackend::teardown_popup` guarantees `X11PopupSurface::teardown` executes
     // strictly before `destroy_window` and before `XCBConnection` drops.
     unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+        instance.create_surface_unsafe(rune_gpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_display_handle),
             raw_window_handle,
         })

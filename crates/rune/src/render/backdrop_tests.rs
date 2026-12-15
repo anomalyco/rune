@@ -85,18 +85,18 @@ fn backdrop_slot_degrades_when_the_target_cannot_be_copied() {
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
     slot.clip = [0.0, 0.0, 16.0, 16.0];
     renderer.prepare(device, queue, &mut text.atlas, &[slot], (32, 32));
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("no copy src"),
-        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut draws = 0;
     renderer.draw_with(&mut encoder, &view, [0.0; 4], &mut |_, site| {
@@ -301,28 +301,28 @@ fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
     renderer.prepare(device, queue, &mut rt.text.atlas, &rt.instances, (64, 64));
 
     let target = Offscreen::with_format(device, 64, 64, OFFSCREEN_FORMAT);
-    let main_cache = device.create_texture(&wgpu::TextureDescriptor {
+    let main_cache = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("main backdrop cache"),
-        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    let layer_cache = device.create_texture(&wgpu::TextureDescriptor {
+    let layer_cache = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("layer backdrop cache"),
-        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: renderer.layer_format(),
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
 
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut seen = Vec::new();
     renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
@@ -330,25 +330,25 @@ fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
             let backdrop = site.backdrop.expect("effect_backdrop(true) must supply a backdrop view");
             let tex = backdrop.texture();
             assert!(
-                tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+                tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC),
                 "backdrop texture for format {:?} (in_layer={}) must include COPY_SRC",
                 site.format,
                 site.in_layer,
             );
             let (src_origin, dst_tex) = if site.in_layer {
-                (wgpu::Origin3d { x: site.origin[0].max(0.0) as u32, y: site.origin[1].max(0.0) as u32, z: 0 }, &layer_cache)
+                (rune_gpu::Origin3d { x: site.origin[0].max(0.0) as u32, y: site.origin[1].max(0.0) as u32, z: 0 }, &layer_cache)
             } else {
-                (wgpu::Origin3d { x: 16, y: 16, z: 0 }, &main_cache)
+                (rune_gpu::Origin3d { x: 16, y: 16, z: 0 }, &main_cache)
             };
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: src_origin,
-                    aspect: wgpu::TextureAspect::All,
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 dst_tex.as_image_copy(),
-                wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
             );
             seen.push((site.mark, site.in_layer));
         }
@@ -376,33 +376,33 @@ fn effect_backdrop_copy_texture_to_texture_reads_exact_pixels() {
     renderer.prepare(device, queue, &mut text.atlas, &instances, (64, 32));
 
     let target = Offscreen::new(device, 64, 32);
-    let cache = device.create_texture(&wgpu::TextureDescriptor {
+    let cache = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("backdrop subrect cache"),
-        size: wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let readback = rune_staging::Readback::new(device, "backdrop cache readback", 32, 16, 4);
 
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut copied = false;
     renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
         if let EffectPhase::Backdrop(encoder) = phase {
             let tex = site.backdrop.expect("backdrop view").texture();
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: 16, y: 8, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
+                    origin: rune_gpu::Origin3d { x: 16, y: 8, z: 0 },
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 cache.as_image_copy(),
-                wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+                rune_gpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
             );
             readback.copy_from(encoder, &cache);
             copied = true;
@@ -413,8 +413,8 @@ fn effect_backdrop_copy_texture_to_texture_reads_exact_pixels() {
     assert!(error.is_none(), "wgpu validation error: {error:?}");
     assert!(copied);
 
-    readback.buffer().slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).expect("poll");
+    readback.buffer().slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let pixels = readback.take_mapped();
     let px = |x: usize, y: usize| {
         let i = (y * 32 + x) * 4;
@@ -459,7 +459,7 @@ fn an_effect_slot_inside_an_inline_scope_is_scissored_by_the_scope_too() {
 fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let main_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (256, 128);
 
@@ -483,7 +483,7 @@ fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
     let mut renderer = Renderer::new(device, main_fmt);
     renderer.set_srgb_blend(false);
     let layer_fmt = renderer.layer_format();
-    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(layer_fmt, rune_gpu::TextureFormat::Rgba8UnormSrgb);
 
     // Frame 1: an isolated opacity layer populates `renderer.extra` with `layer_fmt` (`Rgba8UnormSrgb`).
     let iso = [
@@ -527,12 +527,12 @@ fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
 fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let main_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(device, main_fmt);
     // Mismatched linear override keeps layer_format (Rgba8UnormSrgb) distinct from Bgra8Unorm.
     renderer.set_srgb_blend(false);
     let layer_fmt = renderer.layer_format();
-    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(layer_fmt, rune_gpu::TextureFormat::Rgba8UnormSrgb);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let images = crate::pixels::ImageAtlas::default();
     let size = (1024, 768);
@@ -585,7 +585,7 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
     let size = (256, 128);
 
     // Caller explicitly registers `Rgba16Float` as a compositor target format.
-    let hdr_fmt = wgpu::TextureFormat::Rgba16Float;
+    let hdr_fmt = rune_gpu::TextureFormat::Rgba16Float;
     renderer.add_format(device, hdr_fmt);
     let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
@@ -599,17 +599,17 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
 
     // Also exercise explicit add_format matching a distinct SDR layer_format
     // (mismatched linear override: Bgra8Unorm -> Rgba8UnormSrgb).
-    let mut sdr = Renderer::new(device, wgpu::TextureFormat::Bgra8Unorm);
+    let mut sdr = Renderer::new(device, rune_gpu::TextureFormat::Bgra8Unorm);
     sdr.set_srgb_blend(false);
     let sdr_layer = sdr.layer_format();
-    assert_eq!(sdr_layer, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(sdr_layer, rune_gpu::TextureFormat::Rgba8UnormSrgb);
     sdr.add_format(device, sdr_layer);
     sdr.prepare(device, queue, &mut text.atlas, &[slot], size);
     assert!(
         sdr.backdrops.iter().any(|b| b.format == sdr_layer),
         "explicit add_format(layer_format) must keep a main-pass backdrop copy on SDR",
     );
-    assert!(sdr.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
+    assert!(sdr.backdrops.iter().any(|b| b.format == rune_gpu::TextureFormat::Bgra8Unorm));
 }
 
 #[test]
@@ -618,11 +618,11 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let (device, queue) = (&gpu.device, &gpu.queue);
     // Keep main_fmt (Bgra8UnormSrgb), layer_fmt (Rgba8Unorm via srgb_blend override),
     // seeded OFFSCREEN_FORMAT_LINEAR (Rgba8UnormSrgb), and idle-ignored Bgra8Unorm all distinct.
-    let main_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let main_fmt = rune_gpu::TextureFormat::Bgra8UnormSrgb;
     let mut renderer = Renderer::new(device, main_fmt);
     renderer.set_srgb_blend(true);
     let layer_fmt = renderer.layer_format();
-    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(layer_fmt, rune_gpu::TextureFormat::Rgba8Unorm);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (1024, 768);
 
@@ -655,9 +655,9 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let plain = [rect([0.0, 0.0, 64.0, 64.0], [1.0; 4])];
     renderer.prepare(device, queue, &mut text.atlas, &plain, size);
     let count_before = renderer.backdrops.len();
-    renderer.add_format(device, wgpu::TextureFormat::Bgra8Unorm);
+    renderer.add_format(device, rune_gpu::TextureFormat::Bgra8Unorm);
     assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
-    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
+    assert!(!renderer.backdrops.iter().any(|b| b.format == rune_gpu::TextureFormat::Bgra8Unorm));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -790,7 +790,7 @@ fn fully_occluded_root_backdrop_blur_skips_allocation_and_recreates_when_uncover
         blur([40.0, 40.0, 120.0, 80.0], 8.0),
         rect([0.0, 0.0, 256.0, 256.0], [0.8, 0.2, 0.1, 1.0]),
     ];
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     renderer.prepare_ui(device, queue, &mut text.atlas, &occluded, size);
     assert!(renderer.backdrops.is_empty(), "occluded root blur must allocate zero backdrop copies");
     assert!(renderer.backdrop_blur.is_none(), "occluded root blur must allocate zero BackdropBlur state");

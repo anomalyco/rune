@@ -431,12 +431,14 @@ impl AccessibilityLink {
     }
 
     pub(super) fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
+        self.update_with_flush(rt, false)
+    }
+
+    fn update_with_flush(&mut self, rt: &mut crate::runtime::RuntimeCore, flush_bounds: bool) -> Option<TreeUpdate> {
         self.adopt(rt);
-        if self.has_pending_reset() {
-            return None;
-        }
+        if self.has_pending_reset() { return None; }
         let started = log().then(crate::time::now);
-        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host())?;
+        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host(), flush_bounds)?;
         self.record_published_revision(revision);
         if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
         Some(update)
@@ -530,14 +532,11 @@ impl AccessibilityLink {
             };
             throttle::Event::Turn { now, motion, streaming, urgent }
         };
+        let deadline_flush = throttle::is_defer_deadline(*throttle, event);
         let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
-            sync = true;
-        }
-        if !sync {
-            return None;
-        }
-        self.update(rt)
+        for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) { sync = true; }
+        if !sync { return None; }
+        self.update_with_flush(rt, deadline_flush)
     }
 
     /// Runs paced tree building and `dispatch`, recording the full combined

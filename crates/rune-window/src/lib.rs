@@ -9,6 +9,7 @@
 #![cfg_attr(
     not(any(
         all(target_os = "macos", feature = "macos"),
+        all(target_os = "windows", feature = "windows"),
         all(target_arch = "wasm32", feature = "web"),
         all(
             unix,
@@ -49,6 +50,8 @@ pub mod platform;
 pub mod unix;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web;
+#[cfg(all(target_os = "windows", feature = "windows"))]
+pub(crate) mod win32;
 pub mod window;
 
 pub use raw_window_handle;

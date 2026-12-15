@@ -463,10 +463,14 @@ impl super::VirtualList {
         if !cols_changed && !full_rows_changed {
             return false;
         }
+        let was_grid = self.grid_cols > 0;
         self.grid_cols = cols;
         self.grid_full_rows = full_rows;
         self.grid_row_map =
             super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
+        if self.sticky_headers.is_some() && (full_rows_changed || was_grid != (self.grid_cols > 0)) {
+            self.rebuild_sticky_index();
+        }
         let rows = self.row_count();
         self.measured = std::collections::VecDeque::from(vec![super::OptExtent::NONE; rows]);
         self.known.clear();

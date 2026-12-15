@@ -360,7 +360,7 @@ fn frame_draw_ui_rect_at_scale_renders_cropped_region_and_preserves_window() {
             .draw_ui_rect_at_scale(
                 &macro_4x.view,
                 OFFSCREEN_FORMAT,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
                 [100.0, 100.0, 60.0, 30.0],
                 4.0,
             )
@@ -372,7 +372,7 @@ fn frame_draw_ui_rect_at_scale_renders_cropped_region_and_preserves_window() {
             .draw_ui_rect_at_scale(
                 &macro_2x.view,
                 OFFSCREEN_FORMAT,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
                 [100.0, 100.0, 60.0, 30.0],
                 2.0,
             )
@@ -467,7 +467,7 @@ fn frame_draw_ui_rect_at_scale_preserves_backdrop_blur_across_crop_edge() {
                 .draw_ui_at_scale(
                     &full_2x.view,
                     OFFSCREEN_FORMAT,
-                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
                     2.0,
                 )
                 .expect("full 2x render"),
@@ -478,7 +478,7 @@ fn frame_draw_ui_rect_at_scale_preserves_backdrop_blur_across_crop_edge() {
                 .draw_ui_rect_at_scale(
                     &crop_2x.view,
                     OFFSCREEN_FORMAT,
-                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
                     crop_rect,
                     2.0,
                 )

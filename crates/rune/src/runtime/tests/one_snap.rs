@@ -7,7 +7,7 @@ use crate::shape::Shape;
 use crate::{Color, Cx, El, Env, Icon, Runtime, TextStyle, canvas, col, el, icon, text};
 use rune_motion::Spring;
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };

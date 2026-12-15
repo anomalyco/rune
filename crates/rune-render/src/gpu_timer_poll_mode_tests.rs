@@ -2,13 +2,13 @@
 use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_timestamp_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn test_timestamp_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TIMESTAMP_QUERY,
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
+        && adapter.features().contains(rune_gpu::Features::TIMESTAMP_QUERY)
+        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
+            required_features: rune_gpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))
     {
@@ -16,16 +16,16 @@ fn test_timestamp_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     }
     #[cfg(feature = "test-gpu-noop")]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = rune_gpu::Instance::new(descriptor);
         let adapter = rune_core::task::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
         )
         .ok()?;
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TIMESTAMP_QUERY,
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
+            required_features: rune_gpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))
         .ok()
@@ -57,7 +57,7 @@ fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
     ring.on_submitted(&queue);
     assert_eq!(ring.slots[0].phase, SlotPhase::Mapping { frame_seq: 42 });
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("poll staging map");
     assert_eq!(
         read_signal(&ring.slots[0].signal, ring.slots[0].generation),
@@ -152,7 +152,7 @@ fn harvest_signals_only_harvests_mapping_and_advances_metal_without_polling() {
 
     // Drain any pending map callback cleanly before dropping the ring.
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .expect("drain pending map");
     assert!(
         ring.poll_completed(&device, &queue, false, TimerPollMode::HarvestSignalsOnly)

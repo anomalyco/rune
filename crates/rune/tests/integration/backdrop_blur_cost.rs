@@ -24,15 +24,15 @@ fn view(s: &Bar, _: &mut Cx<Bar>) -> El {
 /// GPU milliseconds per frame: `K` frames encoded into one submission, timed on the wall
 /// clock from submit to completion, so the GPU stays busy and clocked up and the encode isn't
 /// counted.
-fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut wgpu::CommandEncoder)) -> f64 {
+fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut rune_gpu::CommandEncoder)) -> f64 {
     const K: u32 = 24;
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     for _ in 0..K { draw(&mut enc); }
     let commands = enc.finish();
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let t0 = rune::time::now();
     gpu.queue.submit([commands]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     t0.elapsed().as_secs_f64() * 1000.0 / f64::from(K)
 }
 

@@ -17,7 +17,11 @@ fn virtual_list_commit_mounted_matches_fresh_sets_through_window_and_key_changes
         list.set_keys(keys.clone(), step as u64, None);
         let start = (step * 17) % 75;
         list.range = start..start + 25;
-        list.pinned_header = (start > 0 && step % 2 == 0).then_some(0);
+        list.pinned_headers = match (start, step % 3) {
+            (s, 0) if s > 0 => PinnedHeaders::one(0),
+            (s, 1) if s > 1 => PinnedHeaders::two(0, 1),
+            _ => PinnedHeaders::EMPTY,
+        };
         let expected: HashSet<RowKey> = list.mounted_indices().map(|i| list.keys[i].clone()).collect();
         list.commit_mounted();
         assert_eq!(list.shown, expected);
@@ -28,7 +32,7 @@ fn virtual_list_commit_mounted_matches_fresh_sets_through_window_and_key_changes
         assert_eq!(crate::tooling::test_alloc::allocs() - before, 0, "unchanged window allocates nothing");
     }
     list.range = 0..0;
-    list.pinned_header = None;
+    list.pinned_headers.clear();
     list.indexed = false;
     list.commit_mounted();
     assert!(list.shown.is_empty());

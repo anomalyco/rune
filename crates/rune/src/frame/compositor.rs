@@ -8,11 +8,11 @@ use crate::runtime::Runtime;
 
 /// What a host gathers for one compositor frame, apart from the typed runtime it draws.
 pub(crate) struct CompositorArgs<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
+    pub device: &'a rune_gpu::Device,
+    pub queue: &'a rune_gpu::Queue,
+    pub encoder: &'a mut rune_gpu::CommandEncoder,
+    pub target: &'a rune_gpu::TextureView,
+    pub format: rune_gpu::TextureFormat,
     pub size: (u32, u32),
     pub dt: f64,
     pub update_ms: f64,

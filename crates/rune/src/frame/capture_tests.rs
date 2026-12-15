@@ -57,7 +57,7 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
     bgra[16..20].copy_from_slice(&[99, 88, 77, 0]);
     bgra[20..24].copy_from_slice(&[255, 0, 0, 255]);
 
-    let decoded = decode_region_to_straight_rgba(&bgra, 16, [0, 0, 2, 2], wgpu::TextureFormat::Bgra8Unorm).unwrap();
+    let decoded = decode_region_to_straight_rgba(&bgra, 16, [0, 0, 2, 2], rune_gpu::TextureFormat::Bgra8Unorm).unwrap();
     assert_eq!(&decoded[0..4], &[255, 0, 0, 255]);
     assert_eq!(decoded[4], 0);
     assert!((decoded[5] as i32 - 199).abs() <= 1, "unpremultiplied green {}", decoded[5]);
@@ -66,13 +66,13 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
     assert_eq!(&decoded[12..16], &[0, 0, 255, 255]);
 
     // Sub-region crop [1, 1, 1, 1] -> opaque blue.
-    let sub = decode_region_to_straight_rgba(&bgra, 16, [1, 1, 1, 1], wgpu::TextureFormat::Bgra8Unorm).unwrap();
+    let sub = decode_region_to_straight_rgba(&bgra, 16, [1, 1, 1, 1], rune_gpu::TextureFormat::Bgra8Unorm).unwrap();
     assert_eq!(sub, vec![0, 0, 255, 255]);
 
     // Bgra8UnormSrgb unpremultiplies in linear light: linear 0.5 * alpha 0.5 = 0.25 -> srgb_encode(0.25) ~= 0.537 (137).
     let premul_srgb = (crate::color::srgb_encode(0.25) * 255.0).round() as u8;
     let srgb_bgra = [0u8, 0, premul_srgb, 128];
-    let srgb_out = decode_region_to_straight_rgba(&srgb_bgra, 4, [0, 0, 1, 1], wgpu::TextureFormat::Bgra8UnormSrgb).unwrap();
+    let srgb_out = decode_region_to_straight_rgba(&srgb_bgra, 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Bgra8UnormSrgb).unwrap();
     let expected_straight = (crate::color::srgb_encode(0.5) * 255.0).round() as u8;
     assert!((srgb_out[0] as i32 - expected_straight as i32).abs() <= 2, "got {} expected ~{}", srgb_out[0], expected_straight);
     assert_eq!(srgb_out[3], 128);
@@ -82,7 +82,7 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
     for v in [0.5_f32, 0.0, 0.25, 0.5] {
         f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
     }
-    let f16_out = decode_region_to_straight_rgba(&f16_bytes, 8, [0, 0, 1, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    let f16_out = decode_region_to_straight_rgba(&f16_bytes, 8, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(f16_out[0], 255);
     assert_eq!(f16_out[1], 0);
     assert!((f16_out[2] as i32 - expected_straight as i32).abs() <= 2);
@@ -90,7 +90,7 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
 
     // Rgb10a2Unorm: r=1023, g=0, b=512, a=3.
     let packed = 1023u32 | (512u32 << 20) | (3u32 << 30);
-    let r10_out = decode_region_to_straight_rgba(&packed.to_le_bytes(), 4, [0, 0, 1, 1], wgpu::TextureFormat::Rgb10a2Unorm).unwrap();
+    let r10_out = decode_region_to_straight_rgba(&packed.to_le_bytes(), 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgb10a2Unorm).unwrap();
     assert_eq!(r10_out[0], 255);
     assert_eq!(r10_out[1], 0);
     assert!((r10_out[2] as i32 - 128).abs() <= 1);
@@ -98,7 +98,7 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
 
     // Unsupported format returns UnsupportedFormat.
     assert_eq!(
-        decode_region_to_straight_rgba(&[0; 16], 4, [0, 0, 1, 1], wgpu::TextureFormat::Depth24Plus),
+        decode_region_to_straight_rgba(&[0; 16], 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Depth24Plus),
         Err(CaptureError::UnsupportedFormat)
     );
 }
@@ -152,14 +152,14 @@ fn runtime_cpu_capture_hides_overlay_in_same_tx_crops_and_handles_multiple_reque
     rt.frame(0.0);
 
     // Record a Presented snapshot of the resting frame before requesting capture.
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 160,
         height: 80,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -481,7 +481,7 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     push_f32(&mut wide, [4.0, 12.5, 100.0, 1.0]);
     push_f32(&mut wide, [2.0, 6.25, 50.0, 0.5]);
 
-    let decoded = decode_region_to_straight_linear(&wide, 32, [0, 0, 4, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    let decoded = decode_region_to_straight_linear(&wide, 32, [0, 0, 4, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(decoded.len(), 4);
     assert_eq!(
         decoded[0],
@@ -501,7 +501,7 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     assert_eq!(decoded[3], [4.0, 12.5, 100.0, 0.5]);
 
     // Existing sRGB8 readback on the exact same Display P3 red stays clamped & backward compatible.
-    let srgb8 = decode_region_to_straight_rgba(&wide, 32, [0, 0, 1, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    let srgb8 = decode_region_to_straight_rgba(&wide, 32, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(srgb8, vec![255, 0, 0, 255]);
 
     // Subnormal RGB (positive & negative) and subnormal positive alpha.
@@ -527,7 +527,7 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     ] {
         push_f16(&mut edge, [one, half::f16::from_f32(-0.25), half::f16::from_f32(8.0), bad_alpha]);
     }
-    let edge_out = decode_region_to_straight_linear(&edge, edge.len(), [0, 0, 9, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    let edge_out = decode_region_to_straight_linear(&edge, edge.len(), [0, 0, 9, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(edge_out[0], [pos_sub.to_f32(), neg_sub.to_f32(), max_sub.to_f32(), 1.0]);
     assert_eq!(edge_out[1], [1.0, -2.0, 0.0, pos_sub.to_f32()]);
     for (i, px) in edge_out[2..].iter().enumerate() {
@@ -543,7 +543,7 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     };
     write_at(&mut padded, 32 + 8, [1.5, -0.25, 0.0, 1.0]);
     write_at(&mut padded, 32 + 16, [-0.5, 2.0, 0.5, 0.5]);
-    let sub = decode_region_to_straight_linear(&padded, 32, [1, 1, 2, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    let sub = decode_region_to_straight_linear(&padded, 32, [1, 1, 2, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(sub, vec![[1.5, -0.25, 0.0, 1.0], [-1.0, 4.0, 1.0, 0.5]]);
 }
 
@@ -557,7 +557,7 @@ fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
     bgra[16..20].copy_from_slice(&[99, 88, 77, 0]);
     bgra[20..24].copy_from_slice(&[128, 128, 128, 255]);
 
-    let out = decode_region_to_straight_linear(&bgra, 16, [0, 0, 2, 2], wgpu::TextureFormat::Bgra8Unorm).unwrap();
+    let out = decode_region_to_straight_linear(&bgra, 16, [0, 0, 2, 2], rune_gpu::TextureFormat::Bgra8Unorm).unwrap();
     assert_eq!(out[0], [1.0, 0.0, 0.0, 1.0]);
     assert!((out[1][1] - crate::color::srgb_decode(0.5)).abs() < 1e-6);
     assert!((out[1][3] - 128.0 / 255.0).abs() < 1e-6);
@@ -567,7 +567,7 @@ fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
 
     // Rgba8Unorm overshoot (channel > alpha) clamps cleanly to [0.0, 1.0].
     let rgba_over = [200u8, 0, 100, 100];
-    let over_out = decode_region_to_straight_linear(&rgba_over, 4, [0, 0, 1, 1], wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let over_out = decode_region_to_straight_linear(&rgba_over, 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba8Unorm).unwrap();
     assert_eq!(over_out[0][0], 1.0);
     assert_eq!(over_out[0][2], 1.0);
 
@@ -575,14 +575,14 @@ fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
     let a = 128.0_f32 / 255.0;
     let premul_srgb = (crate::color::srgb_encode(0.5 * a) * 255.0).round() as u8;
     let srgb_bgra = [0u8, 0, premul_srgb, 128];
-    let srgb_out = decode_region_to_straight_linear(&srgb_bgra, 4, [0, 0, 1, 1], wgpu::TextureFormat::Bgra8UnormSrgb).unwrap();
+    let srgb_out = decode_region_to_straight_linear(&srgb_bgra, 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Bgra8UnormSrgb).unwrap();
     assert!((srgb_out[0][0] - 0.5).abs() < 0.01, "got {}", srgb_out[0][0]);
     assert_eq!(srgb_out[0][1], 0.0);
     assert!((srgb_out[0][3] - a).abs() < 1e-6);
 
     // Rgba8UnormSrgb overshoot clamps cleanly to 1.0.
     let srgb_over = [255u8, 0, 0, 200];
-    let srgb_over_out = decode_region_to_straight_linear(&srgb_over, 4, [0, 0, 1, 1], wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let srgb_over_out = decode_region_to_straight_linear(&srgb_over, 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba8UnormSrgb).unwrap();
     assert_eq!(srgb_over_out[0][0], 1.0);
 
     // Rgb10a2Unorm preserves 10-bit precision into linear f32 and zeroes transparent pixels.
@@ -591,7 +591,7 @@ fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
     let mut r10 = Vec::new();
     r10.extend_from_slice(&packed_opaque.to_le_bytes());
     r10.extend_from_slice(&packed_zero.to_le_bytes());
-    let r10_out = decode_region_to_straight_linear(&r10, 8, [0, 0, 2, 1], wgpu::TextureFormat::Rgb10a2Unorm).unwrap();
+    let r10_out = decode_region_to_straight_linear(&r10, 8, [0, 0, 2, 1], rune_gpu::TextureFormat::Rgb10a2Unorm).unwrap();
     assert_eq!(r10_out[0][0], 1.0);
     assert_eq!(r10_out[0][1], 0.0);
     assert!((r10_out[0][2] - crate::color::srgb_decode(512.0 / 1023.0)).abs() < 1e-6);
@@ -600,15 +600,15 @@ fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
 
     // Error paths.
     assert_eq!(
-        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 1, 1], wgpu::TextureFormat::Depth24Plus),
+        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 1, 1], rune_gpu::TextureFormat::Depth24Plus),
         Err(CaptureError::UnsupportedFormat)
     );
     assert_eq!(
-        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 0, 1], wgpu::TextureFormat::Rgba8Unorm),
+        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 0, 1], rune_gpu::TextureFormat::Rgba8Unorm),
         Err(CaptureError::EmptyRect)
     );
     assert!(matches!(
-        decode_region_to_straight_linear(&[0; 4], 8, [0, 0, 1, 1], wgpu::TextureFormat::Rgba16Float),
+        decode_region_to_straight_linear(&[0; 4], 8, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba16Float),
         Err(CaptureError::Failed(_))
     ));
 }
@@ -764,7 +764,7 @@ fn headless_gpu_rgba16float_linear_capture_preserves_p3_quad_and_p3_png() {
     );
     rt.set_srgb_blend(false);
 
-    let format = wgpu::TextureFormat::Rgba16Float;
+    let format = rune_gpu::TextureFormat::Rgba16Float;
     let mut renderer = Renderer::new(&gpu.device, format);
     assert!(!renderer.srgb_blend());
     let target = Offscreen::with_format(&gpu.device, w, h, format);
@@ -832,7 +832,7 @@ fn headless_gpu_rgba16float_linear_capture_preserves_p3_quad_and_p3_png() {
         Env::new(true, 1.0),
     );
     sdr_rt.set_srgb_blend(false);
-    let sdr_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let sdr_fmt = rune_gpu::TextureFormat::Bgra8UnormSrgb;
     let mut sdr_renderer = Renderer::new(&gpu.device, sdr_fmt);
     sdr_renderer.set_srgb_blend(false);
     let sdr_target = Offscreen::with_format(&gpu.device, 80, 40, sdr_fmt);
@@ -869,11 +869,11 @@ fn decode_rgba16float_srgb_blend_avoids_double_gamma_and_decodes_extended_p3() {
     // Pixel 1: opaque extended-sRGB Display P3 red (R > 1, G < 0, B < 0).
     buf.extend_from_slice(&pack(p3_red.premul_srgb(1.0)));
 
-    let srgb8 = decode_region_to_straight_rgba_with(&buf, 16, [0, 0, 2, 1], wgpu::TextureFormat::Rgba16Float, true).unwrap();
+    let srgb8 = decode_region_to_straight_rgba_with(&buf, 16, [0, 0, 2, 1], rune_gpu::TextureFormat::Rgba16Float, true).unwrap();
     assert_eq!(&srgb8[0..4], &[128, 128, 128, 128], "no double-gamma on gamma Rgba16Float");
     assert_eq!(&srgb8[4..8], &[255, 0, 0, 255], "out-of-gamut P3 red clamps cleanly to sRGB8");
 
-    let lin = decode_region_to_straight_linear_with(&buf, 16, [0, 0, 2, 1], wgpu::TextureFormat::Rgba16Float, true).unwrap();
+    let lin = decode_region_to_straight_linear_with(&buf, 16, [0, 0, 2, 1], rune_gpu::TextureFormat::Rgba16Float, true).unwrap();
     let want_mid = crate::color::srgb_decode(0.5);
     assert!((lin[0][0] - want_mid).abs() < 0.002 && (lin[0][3] - 0.5).abs() < 0.002, "{:?}", lin[0]);
     assert!((lin[1][0] - p3_red.r).abs() < 0.005, "R: {:?}", lin[1]);

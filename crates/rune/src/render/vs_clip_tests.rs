@@ -215,7 +215,7 @@ fn gpu_vs_clip_matches_cpu_and_unclipped_across_cards_shadows_images_glyphs_and_
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (192u32, 160u32);
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let clear = [16.0 / 255.0, 20.0 / 255.0, 32.0 / 255.0, 1.0];
 
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -449,9 +449,9 @@ fn gpu_vs_clip_image_fast_and_backdrop_composite_preserve_interior_bits_and_drop
 
         let mut renderer = Renderer::try_create(device, format, false).expect("windfoil renderer");
         renderer.upload_images(device, queue, &mut images);
-        let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let fast_shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("vs clip test image_fast"),
-            source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+            source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
         }));
         let fast_pipe = Renderer::pipeline_with(
             device,

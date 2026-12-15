@@ -159,7 +159,7 @@ fn overlay_park_does_not_park_terminal_gpu_into_global_warm_slot_or_falsely_latc
     let releases = Arc::new(AtomicUsize::new(0));
     let (mut overlay, _handle) = make_overlay(Arc::clone(&latch), Arc::clone(&releases));
     let gpu = Arc::new(
-        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), wgpu::Features::empty())
+        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("display wgpu device"),
     );
     let renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
@@ -189,10 +189,10 @@ fn overlay_warm_offscreen_latches_on_compositor_validation_error_and_marks_unava
     struct BadCompositor(Arc<AtomicUsize>);
     impl Compositor<State> for BadCompositor {
         fn render(&mut self, f: &mut Frame<'_, State>) {
-            drop(f.device.create_buffer(&wgpu::BufferDescriptor {
+            drop(f.device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("overlay-warm-offscreen-validation"),
                 size: 4,
-                usage: wgpu::BufferUsages::empty(),
+                usage: rune_gpu::BufferUsages::empty(),
                 mapped_at_creation: false,
             }));
         }
@@ -211,7 +211,7 @@ fn overlay_warm_offscreen_latches_on_compositor_validation_error_and_marks_unava
     overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
     overlay.rt.state.handle = Some(handle.clone());
     let gpu = Arc::new(
-        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), wgpu::Features::empty())
+        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("display wgpu device"),
     );
     let renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
@@ -238,9 +238,9 @@ fn overlay_compositor_features_destroying_retained_device_latches_and_clears_nat
         releases: Arc<AtomicUsize>,
     }
     impl Compositor<State> for DestroyingFeatures {
-        fn features(&self) -> wgpu::Features {
+        fn features(&self) -> rune_gpu::Features {
             self.gpu.device.destroy();
-            wgpu::Features::empty()
+            rune_gpu::Features::empty()
         }
         fn render(&mut self, _f: &mut Frame<'_, State>) {}
         fn release_gpu(&mut self) {
@@ -248,7 +248,7 @@ fn overlay_compositor_features_destroying_retained_device_latches_and_clears_nat
         }
     }
     let gpu = Arc::new(
-        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), wgpu::Features::empty())
+        crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), rune_gpu::Features::empty())
             .expect("display wgpu device"),
     );
     let latch = GpuLossLatch::new();

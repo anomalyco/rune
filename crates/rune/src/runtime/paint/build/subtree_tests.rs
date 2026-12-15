@@ -768,7 +768,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         || {},
     );
     assert!(immediate.is_empty(), "async submit must not fail immediately");
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll readback");
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll readback");
     let done = queue.poll(Some(&gpu.device), false);
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].0, 7);

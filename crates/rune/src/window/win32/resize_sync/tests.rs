@@ -52,10 +52,10 @@ fn opt_in_off_and_exclusions_never_leave_idle() {
         Eligibility { supported_format: false, ..eligible() },
     ];
     // Verify HDR / non-8-bit formats are rejected by `dxgi_format_for`.
-    assert!(dxgi_format_for(wgpu::TextureFormat::Rgba16Float).is_err());
-    assert!(dxgi_format_for(wgpu::TextureFormat::Rgb10a2Unorm).is_err());
-    assert!(dxgi_format_for(wgpu::TextureFormat::Bgra8Unorm).is_ok());
-    assert!(dxgi_format_for(wgpu::TextureFormat::Bgra8UnormSrgb).is_ok());
+    assert!(dxgi_format_for(rune_gpu::TextureFormat::Rgba16Float).is_err());
+    assert!(dxgi_format_for(rune_gpu::TextureFormat::Rgb10a2Unorm).is_err());
+    assert!(dxgi_format_for(rune_gpu::TextureFormat::Bgra8Unorm).is_ok());
+    assert!(dxgi_format_for(rune_gpu::TextureFormat::Bgra8UnormSrgb).is_ok());
     for eligibility in excluded {
         assert!(!eligibility.allowed());
         let mut seq = Seq::default();
@@ -409,17 +409,17 @@ fn render_normal_offscreen(
     renderer: &mut Renderer,
     rt: &mut crate::runtime::RuntimeCore,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Vec<u8> {
     let (width, height) = size;
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("normal drag-sync ref"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -430,30 +430,30 @@ fn render_normal_offscreen(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let clear = rt.clear_color();
     crate::frame::host_step::draw_ui(renderer, gpu, &mut encoder, &view, rt, size, clear);
-    let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let row = (width * 4).div_ceil(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let staging = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("normal drag-sync readback"),
         size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     encoder.copy_texture_to_buffer(
         tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
             },
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
     renderer.submit(&gpu.queue, encoder);
     let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("gpu poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("gpu poll");
     let mapped = slice.get_mapped_range().expect("mapped staging buffer");
     let row_bytes = (width as usize) * 4;
     let mut out = vec![0u8; row_bytes * (height as usize)];
@@ -471,7 +471,7 @@ fn render_into_ring_slot(
     rt: &mut crate::runtime::RuntimeCore,
     seam: &mut FakeSeam,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) {
     let (slot_idx, slot_release) = {
         let (_drag, idx, slot) = sync.ensure_gpu_target(&gpu.device, size, format, false).expect("ring slot");
@@ -527,8 +527,8 @@ fn offscreen_opt_in_off_creates_zero_drag_gpu_objects() {
 fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     for (srgb_blend, format) in [
-        (true, wgpu::TextureFormat::Bgra8Unorm),
-        (false, wgpu::TextureFormat::Bgra8UnormSrgb),
+        (true, rune_gpu::TextureFormat::Bgra8Unorm),
+        (false, rune_gpu::TextureFormat::Bgra8UnormSrgb),
     ] {
         let mut rt = sample_app(srgb_blend);
         let mut renderer = Renderer::new(&gpu.device, format);
@@ -538,7 +538,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
         rt.core_mut().set_viewport((240.0, 160.0), 1.0);
         let _ = rt.frame(0.0);
         let normal_1 = render_normal_offscreen(&gpu, &mut renderer, rt.core_mut(), (240, 160), format);
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll");
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
 
         #[cfg(feature = "test-gpu-counters")]
         let base_textures = gpu.device.get_internal_counters().hal.textures.read();
@@ -589,7 +589,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
             sync.ring_allocations(), 2,
             "20 resize steps inside capacity must allocate zero new shared textures"
         );
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll");
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
         #[cfg(feature = "test-gpu-counters")]
         assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures + 2);
 
@@ -607,7 +607,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
         sync.release_drag_resources();
         assert!(sync.ring_is_empty());
         assert!(!sync.has_device(), "exiting drag must drop the D3D11 DragDevice");
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll");
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
         #[cfg(feature = "test-gpu-counters")]
         assert_eq!(
             gpu.device.get_internal_counters().hal.textures.read(),
@@ -620,7 +620,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
 #[test]
 fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(true);
@@ -782,14 +782,14 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
 
 #[test]
 fn failed_drag_step_rolls_back_config_so_normal_swap_chain_reconfigures() {
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+    let mut config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 800,
         height: 600,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 1,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -813,7 +813,7 @@ fn failed_drag_step_rolls_back_config_so_normal_swap_chain_reconfigures() {
 #[test]
 fn offscreen_gpu_only_rapid_resize_ring_allocates_at_most_two_textures() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut rt = sample_app(true);
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
@@ -848,7 +848,7 @@ fn offscreen_gpu_only_rapid_resize_ring_allocates_at_most_two_textures() {
         let ready = drag.signal_after_d3d12(&gpu.queue).expect("signal");
         let release = drag.gpu_copy_only_via_d3d11(target, &dst, (w, h), ready).expect("copy");
         sync.note_slot_release(slot_idx, release);
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).expect("non-blocking poll");
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).expect("non-blocking poll");
     }
     assert_eq!(sync.ring_allocations(), 2, "60 rapid resize steps inside capacity must allocate only 2 ring textures");
     sync.release_drag_resources();
@@ -867,7 +867,7 @@ fn drag_device_usable_rejects_removed_d3d11_or_stale_dxgi_factory() {
 #[test]
 fn drag_device_is_acquired_lazily_dropped_on_idle_and_recreated_on_second_drag() {
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let mut rt = sample_app(true);
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.attach_gpu(&gpu);
@@ -935,7 +935,7 @@ fn drag_device_is_acquired_lazily_dropped_on_idle_and_recreated_on_second_drag()
     assert!(!seam.swap_chain_live);
     assert!(!sync.has_device(), "idle window must drop DragDevice after drag 1 completes");
     assert!(sync.ring_is_empty());
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll after drag 1");
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll after drag 1");
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures);
 
@@ -968,7 +968,7 @@ fn drag_device_is_acquired_lazily_dropped_on_idle_and_recreated_on_second_drag()
     sync.release_drag_resources();
     assert!(!sync.has_device(), "idle window must drop DragDevice after drag 2 completes");
     assert!(sync.ring_is_empty());
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll after drag 2");
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll after drag 2");
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures);
 }

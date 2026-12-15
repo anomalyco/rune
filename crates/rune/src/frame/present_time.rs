@@ -528,7 +528,7 @@ pub(crate) mod metal {
 
     impl LayerHook {
         /// `None` when the surface isn't a plain CAMetalLayer on Metal.
-        pub(crate) fn attach(surface: &wgpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
+        pub(crate) fn attach(surface: &rune_gpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
             // SAFETY: the layer is only retained and has its class swapped for a subclass of its
             // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.

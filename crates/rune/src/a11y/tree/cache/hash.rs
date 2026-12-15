@@ -270,7 +270,7 @@ pub(crate) fn input_focus_hash_impl(view: SemanticView<'_>, n: &Node) -> u64 {
         e.focused,
         e.anchor,
         e.focus,
-        e.affinity == parley::Affinity::Upstream,
+        e.affinity == rune_core::Affinity::Upstream,
         e.text.len(),
         e.preedit().map(|p| (p.0.len(), p.1)),
         view.input_scroll(&n.path).map(f32::to_bits),

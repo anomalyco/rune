@@ -140,22 +140,22 @@ pub fn armed_rect_pixels(rects: &[[u32; 4]], size: (u32, u32)) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSpec {
     pub size: (u32, u32),
-    pub format: wgpu::TextureFormat,
-    pub view_format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
+    pub view_format: rune_gpu::TextureFormat,
     pub needs_blit: bool,
 }
 
 impl RetainedSpec {
     /// Logical texel size (`width * height * bpp`) of a retained `"last frame"` texture.
     #[inline]
-    pub fn logical_bytes_for(size: (u32, u32), format: wgpu::TextureFormat) -> u64 {
+    pub fn logical_bytes_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> u64 {
         let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));
         u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(bpp)
     }
     #[inline]
-    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES }
+    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES }
     #[inline]
-    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES }
+    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES }
     #[inline]
     pub fn is_small_area_for(size: (u32, u32), armed_pixels: u64) -> bool {
         let viewport = u64::from(size.0).saturating_mul(u64::from(size.1));
@@ -174,9 +174,9 @@ impl RetainedSpec {
 /// The window's allocated `"last frame"` texture and its hazard snapshot.
 pub struct Retained {
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
-    pub view_format: wgpu::TextureFormat,
-    pub blit_bind: Option<wgpu::BindGroup>,
+    pub view: rune_gpu::TextureView,
+    pub view_format: rune_gpu::TextureFormat,
+    pub blit_bind: Option<rune_gpu::BindGroup>,
     pub hazards: RetainedHazards,
     /// Lazily allocated ping-pong backing texture used during active GPU scroll-blit bursts.
     pub scroll_back: Option<super::scroll_blit::ScrollBack>,
@@ -197,7 +197,7 @@ impl Retained {
     /// `ScrollBlit` reallocates when switching from `copy_dst = false` to `true`.
     pub fn matches_scroll(&self, spec: RetainedSpec) -> bool {
         self.matches(spec)
-            && (spec.needs_blit || self.texture.usage().contains(wgpu::TextureUsages::COPY_DST))
+            && (spec.needs_blit || self.texture.usage().contains(rune_gpu::TextureUsages::COPY_DST))
     }
 
     #[inline]

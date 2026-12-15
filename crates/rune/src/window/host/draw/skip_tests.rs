@@ -114,7 +114,7 @@ fn apply_missed_core_reports_frame_skip_for_every_missed_variant() {
 
 #[test]
 fn wgpu_current_surface_texture_misses_map_to_expected_frame_skip() {
-    use wgpu::CurrentSurfaceTexture as S;
+    use rune_gpu::CurrentSurfaceTexture as S;
     let cases = [
         (S::Timeout, FrameSkip::Timeout),
         (S::Validation, FrameSkip::Timeout),
@@ -246,15 +246,15 @@ mod resting_app_wake_tests {
         }
     }
 
-    fn surface_config() -> wgpu::SurfaceConfiguration {
-        wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    fn surface_config() -> rune_gpu::SurfaceConfiguration {
+        rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
             width: 120,
             height: 60,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: rune_gpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
             color_space: Default::default(),
         }
@@ -263,7 +263,7 @@ mod resting_app_wake_tests {
     struct RestingAppHost {
         app: TypedWindowApp<WakeState>,
         clock: FrameClock,
-        config: wgpu::SurfaceConfiguration,
+        config: rune_gpu::SurfaceConfiguration,
         surface: PresentedSurface,
         presented: Option<Presented>,
         timer_frame: TimerFrame,

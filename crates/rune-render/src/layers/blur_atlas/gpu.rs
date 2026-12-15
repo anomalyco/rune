@@ -58,7 +58,7 @@ impl Renderer {
     /// prepares lazy `TileCaptureSlot` projections for non-plain children.
     pub fn prepare_blur_atlas(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         instances: &[Instance],
         plan: BlurAtlasPlan,
@@ -550,10 +550,10 @@ impl Renderer {
             if !instances_bytes_eq(&page.last_composite_quads, &scratch.comp_scratch) {
                 if scratch.comp_scratch.len() > page.composite_quads_cap {
                     let next_cap = scratch.comp_scratch.len().next_power_of_two();
-                    page.composite_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                    page.composite_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
                         label: Some("blur atlas composite quads"),
                         size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }).into();
                     page.composite_quads_cap = next_cap;
@@ -587,10 +587,10 @@ impl Renderer {
                 }
                 if scratch.capture_inst_scratch.len() > page.capture_instances_cap {
                     let next_cap = scratch.capture_inst_scratch.len().next_power_of_two();
-                    page.capture_instances = device.create_buffer(&wgpu::BufferDescriptor {
+                    page.capture_instances = device.create_buffer(&rune_gpu::BufferDescriptor {
                         label: Some("blur atlas capture instances"),
                         size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }).into();
                     page.capture_instances_cap = next_cap;
@@ -604,10 +604,10 @@ impl Renderer {
                 }
                 if scratch.nested_quad_scratch.len() > page.nested_quads_cap {
                     let next_cap = scratch.nested_quad_scratch.len().next_power_of_two();
-                    page.nested_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                    page.nested_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
                         label: Some("blur atlas nested quads"),
                         size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }).into();
                     page.nested_quads_cap = next_cap;
@@ -639,10 +639,10 @@ impl Renderer {
                 if !scratch.direct_scratch.is_empty() {
                     if scratch.direct_scratch.len() > page.direct_quads_cap {
                         let next_cap = scratch.direct_scratch.len().next_power_of_two();
-                        page.direct_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                        page.direct_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
                             label: Some("blur atlas direct quads"),
                             size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
                         }).into();
                         page.direct_quads_cap = next_cap;
@@ -675,10 +675,10 @@ impl Renderer {
                 if !scratch.red_pre.is_empty() {
                     if total_red > page.reduced_quads_cap {
                         let next_cap = total_red.next_power_of_two();
-                        page.reduced_quads = device.create_buffer(&wgpu::BufferDescriptor {
+                        page.reduced_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
                             label: Some("blur atlas reduced quads"),
                             size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                             mapped_at_creation: false,
                         }).into();
                         page.reduced_quads_cap = next_cap;

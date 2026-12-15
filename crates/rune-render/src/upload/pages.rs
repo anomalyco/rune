@@ -22,7 +22,7 @@ impl Renderer {
     /// Writes rows `y0..y1` of `texture` from its tightly packed CPU copy `data`.
     pub fn write_rows(
         staging: &Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         data: &[u8],
         (y0, y1): (u32, u32),
     ) {
@@ -43,7 +43,7 @@ impl Renderer {
     /// full-width rows or a rectangle past [`RECT_GATHER_MAX`] copy the rows as they are.
     pub(super) fn write_rect(
         staging: &Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         data: &[u8],
         (x0, y0, x1, y1): (u32, u32, u32, u32),
         scratch: &mut Vec<u8>,
@@ -77,7 +77,7 @@ impl Renderer {
     /// bordered icon updates, or full-page resends).
     pub(super) fn upload_atlas_page(
         staging: &Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         atlas: &mut Atlas,
         page: usize,
         force_full: bool,
@@ -116,7 +116,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_glyph_atlas_pages(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         atlas: &mut Atlas,
         staging_lost: bool,

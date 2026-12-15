@@ -105,6 +105,10 @@ name = "rest_memory"
 required-features = ["markdown"]
 
 [[test]]
+name = "code_editor_gutter_scratch"
+required-features = ["code-editor"]
+
+[[test]]
 name = "mermaid"
 required-features = ["markdown", "mermaid"]
 

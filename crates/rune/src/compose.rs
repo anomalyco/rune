@@ -62,7 +62,7 @@ pub trait Compositor<S: 'static>: 'static {
     /// [`crate::App::gpu_experimental_features`] or [`crate::set_gpu_experimental_features`] with
     /// `unsafe { wgpu::ExperimentalFeatures::enabled() }`; always check `f.device.features()`, and
     /// raise feature-gated limits with [`crate::App::gpu_limits`].
-    fn features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn features(&self) -> rune_gpu::Features { rune_gpu::Features::empty() }
 
     /// Draws the frame into `f.target`. Runs after `Runtime::frame` built the instances, in the
     /// window and headless alike. Nothing has been recorded yet; `El::pixels` images are uploaded.
@@ -150,7 +150,7 @@ pub trait Compositor<S: 'static>: 'static {
         false
     }
     /// Printed after a headless run (e.g. GPU timings).
-    fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, _device: &rune_gpu::Device) -> Option<String> {
         None
     }
     /// Internal dispatch hook table used by native window hosts so apps without a compositor
@@ -272,13 +272,13 @@ pub(crate) const fn offscreen_refusal_keys_suppressed() -> bool { false }
 
 /// One frame handed to a compositor.
 pub struct Frame<'a, S: 'static> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub device: &'a rune_gpu::Device,
+    pub queue: &'a rune_gpu::Queue,
+    pub encoder: &'a mut rune_gpu::CommandEncoder,
     /// The window surface or the offscreen target. Its texture can be larger than `size` on
     /// Windows drag-resize frames when `Compositor::draws_own` is `false` (see `draws_own`).
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
+    pub target: &'a rune_gpu::TextureView,
+    pub format: rune_gpu::TextureFormat,
     /// Target size in device pixels.
     pub size: (u32, u32),
     /// Real seconds since the previous frame (0 on the first).
@@ -298,14 +298,14 @@ pub use rune_render::DeviceKey;
 /// What a [`GpuHandle`] lends: a Rune GPU's device and queue. The GPU holds the only strong
 /// reference, so no handle keeps a device alive after Rune lets it go.
 pub(crate) struct Lease {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     /// D3D12 removes a device before wgpu hears of it, as `Gpu::is_lost` knows.
     removal: rune_gpu::health::Removal,
 }
 
 impl Lease {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Lease> {
+    pub(crate) fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Arc<Lease> {
         Arc::new(Lease { device: device.clone(), queue: queue.clone(), removal: rune_gpu::health::Removal::watch(device) })
     }
 }
@@ -394,7 +394,7 @@ impl GpuHandle {
         self.lease.upgrade().filter(|lease| !lease.removal.removed())
     }
 
-    pub fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
+    pub fn with<R>(&self, f: impl FnOnce(&rune_gpu::Device, &rune_gpu::Queue) -> R) -> Option<R> {
         let lease = self.upgrade_live()?;
         Some(f(&lease.device, &lease.queue))
     }
@@ -465,7 +465,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
-    #[inline] pub fn instance(&self) -> Option<&wgpu::Instance> { self.ui.gpu_instance() }
+    #[inline] pub fn instance(&self) -> Option<&rune_gpu::Instance> { self.ui.gpu_instance() }
 
     /// The `wgpu::Adapter` that created this frame's device, when the renderer belongs to a Rune
     /// host.
@@ -487,7 +487,7 @@ impl<S: 'static> Frame<'_, S> {
     /// f.adapter().map(wgpu::Adapter::get_info)
     /// # }
     /// ```
-    #[inline] pub fn adapter(&self) -> Option<&wgpu::Adapter> { self.ui.gpu_adapter() }
+    #[inline] pub fn adapter(&self) -> Option<&rune_gpu::Adapter> { self.ui.gpu_adapter() }
 
     /// Re-installs Rune's device-lost and uncaptured-error callbacks on `self.device`.
     ///
@@ -520,7 +520,7 @@ impl<S: 'static> Frame<'_, S> {
     /// ```
     #[inline] pub fn restore_device_callbacks(&self) { self.ui.restore_device_callbacks(self.device); }
     /// Active per-device Vulkan `wgpu::PipelineCache` (call [`Self::note_pipeline_compiled`] after builds).
-    pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> { crate::render::wgpu_pipeline_cache(self.device) }
+    pub fn pipeline_cache(&self) -> Option<rune_gpu::PipelineCache> { crate::render::wgpu_pipeline_cache(self.device) }
     /// Marks `self.device`'s persistent `wgpu::PipelineCache` dirty for async save after present.
     pub fn note_pipeline_compiled(&self) { crate::render::note_pipeline_compiled(self.device); }
 
@@ -537,7 +537,7 @@ impl<S: 'static> Frame<'_, S> {
     /// `queue.write_buffer` without its per-call staging buffer: `data` goes through Rune's
     /// reused staging memory and lands in `buffer` at `offset` ahead of the commands recorded
     /// into `encoder` after this call. `offset` and `data.len()` are multiples of 4.
-    #[inline] pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) { self.ui.write_buffer(self.device, self.queue, self.encoder, buffer, offset, data); }
+    #[inline] pub fn write_buffer(&mut self, buffer: &rune_gpu::Buffer, offset: u64, data: &[u8]) { self.ui.write_buffer(self.device, self.queue, self.encoder, buffer, offset, data); }
 
     /// Iterates every `El::effect` slot in this frame's laid-out instances, in painter order.
     ///
@@ -665,7 +665,7 @@ impl<S: 'static> Frame<'_, S> {
     /// The window's own `env.scale`, live instances, and subsequent draws (such as
     /// [`Self::draw_ui`]) on the same `encoder` remain unaffected.
     #[inline]
-    pub fn draw_ui_at_scale(&mut self, view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<wgpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+    pub fn draw_ui_at_scale(&mut self, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
         draw_ui_scaled_core(self.scaled_draw_ctx(), None, view, format, load, scale)
     }
 
@@ -673,7 +673,7 @@ impl<S: 'static> Frame<'_, S> {
     /// `scale` device pixels per view point and encodes it directly into `view` on this frame's
     /// `encoder`, returning the painted `(width, height)` in device pixels.
     #[inline]
-    pub fn draw_ui_rect_at_scale(&mut self, view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<wgpu::Color>, rect: [f32; 4], scale: f32) -> Result<(u32, u32), String> {
+    pub fn draw_ui_rect_at_scale(&mut self, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, rect: [f32; 4], scale: f32) -> Result<(u32, u32), String> {
         draw_ui_scaled_core(self.scaled_draw_ctx(), Some(rect), view, format, load, scale)
     }
 
@@ -684,7 +684,7 @@ impl<S: 'static> Frame<'_, S> {
     /// any were present) so [`Self::draw_ui`] or other window-scale passes on the same `encoder`
     /// stay unaffected.
     #[inline]
-    pub fn draw_scaled_range_with(&mut self, scaled: &ScaledPaint, view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<wgpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+    pub fn draw_scaled_range_with(&mut self, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
         draw_scaled_range_core(self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
     }
 
@@ -694,18 +694,18 @@ impl<S: 'static> Frame<'_, S> {
     }
 }
 
-struct ScaledDrawCtx<'a> { core: &'a mut RuntimeCore, ui: &'a mut Renderer, device: &'a wgpu::Device, queue: &'a wgpu::Queue, encoder: &'a mut wgpu::CommandEncoder, size: (u32, u32) }
+struct ScaledDrawCtx<'a> { core: &'a mut RuntimeCore, ui: &'a mut Renderer, device: &'a rune_gpu::Device, queue: &'a rune_gpu::Queue, encoder: &'a mut rune_gpu::CommandEncoder, size: (u32, u32) }
 
 #[cfg(feature = "media")]
 #[inline(never)]
-fn frame_surface_texture(ui: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
+fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
     let imported = ui.surface_texture(device, queue, surface)?;
     if let Some(s) = &imported { let _ = s.encode_wait(encoder); }
     Ok(imported)
 }
 
 #[inline(never)]
-fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<wgpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
     let scaled = match rect { Some(r) => ctx.core.paint_rect_at_scale(r, scale)?, None => ctx.core.paint_at_scale(scale)? };
     let (size, range) = (scaled.size, scaled.instance_range());
     draw_scaled_range_core(ctx, &scaled, view, format, load, range, &mut |_, _| {});
@@ -713,7 +713,7 @@ fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &wg
 }
 
 #[inline(never)]
-fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &wgpu::TextureView, format: wgpu::TextureFormat, load: wgpu::LoadOp<wgpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
     ctx.core.frame.clear_default_ui_prepared();
     let paint = ctx.core.paint_buffers_mut();
     #[cfg(feature = "media")]
