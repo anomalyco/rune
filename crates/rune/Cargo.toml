@@ -296,7 +296,7 @@ wgpu-metal-fallback = ["metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "r
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["rune-a11y/macos", "rune-a11y/linux", "dep:accesskit_android", "dep:accesskit_windows"]
+accessibility = ["rune-a11y/macos", "rune-a11y/linux", "rune-a11y/android", "dep:accesskit_windows"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
@@ -390,15 +390,13 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
-# Temporary M4-1..M4-3 compatibility bridge for platforms still using AccessKit adapters;
-# macOS, Linux, iOS, and wasm32 omit `accesskit` and `uuid` completely.
-[target.'cfg(any(target_os = "windows", target_os = "android"))'.dependencies]
-rune-a11y = { workspace = true, features = ["accesskit-compat"] }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 # First-party Win32 windowing backend replacing vendored `winit` on Windows (all 6 platforms
 # now host directly without `winit`).
 rune-window = { workspace = true, features = ["windows"] }
+# Temporary M4-1..M4-3 compatibility bridge for Windows while it still uses accesskit_windows;
+# macOS, Linux, Android, iOS, and wasm32 omit `accesskit` and `uuid` completely.
+rune-a11y = { workspace = true, features = ["accesskit-compat"] }
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop
 # (`drag_out::windows`, `platform::win32::drop_target`), jump lists and the taskbar button's
 # progress and badge (`platform::win32::{jump_list,taskbar}`).
@@ -424,8 +422,6 @@ windows-registry = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# TalkBack / Android AccessibilityNodeProvider adapter over JNI.
-accesskit_android = { version = "0.10", optional = true }
 # Raw JNI and Android NDK bindings for `platform::android`.
 jni-sys = "0.3"
 ndk-sys = "0.6"
