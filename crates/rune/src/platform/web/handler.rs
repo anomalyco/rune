@@ -484,6 +484,7 @@ impl ApplicationHandler<Wake> for Browser {
                         explicit_wake: requests.woken,
                         compositor_animating: r.app.compositor_animating(),
                     });
+                    if is_app_wake && !matches!(plan, web_math::raf_wake::WebAppWakePlan::QuietNoOp) { r.app.rt_mut().cancel_timer_frame(); }
                     match plan {
                         web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                             r.commit_requests(window);
@@ -493,7 +494,6 @@ impl ApplicationHandler<Wake> for Browser {
                         web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
                             let _island = r.panic_target.enter();
                             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
-                            r.app.rt_mut().cancel_timer_frame();
                             match r.app.app_wake() {
                                 Some(false) => {
                                     r.commit_requests(window);

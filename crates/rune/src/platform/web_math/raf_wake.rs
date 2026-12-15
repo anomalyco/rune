@@ -571,6 +571,75 @@ pub(crate) const fn plan_web_app_wake(input: WebAppWakeInput) -> WebAppWakePlan 
     WebAppWakePlan::TryQuietAppPoll
 }
 
+/// Outcome of applying one classified `Wake::App` turn to a [`crate::runtime::RuntimeCore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebAppWakeOutcome {
+    /// Plan selected by [`plan_web_app_wake`].
+    pub(crate) plan: WebAppWakePlan,
+    /// Return value of `RuntimeCore::app_wake` when `plan` was [`WebAppWakePlan::TryQuietAppPoll`].
+    pub(crate) app_wake: Option<Option<bool>>,
+    /// Whether the host should request a browser `rAF` redraw (`needs_redraw`).
+    pub(crate) needs_redraw: bool,
+    /// Whether a covered wake dirtied view/commit state for catch-up paint on reveal.
+    pub(crate) covered_dirty: bool,
+}
+
+/// Applies the runtime side of [`plan_web_app_wake`] to `(rt, app)`, matching the
+/// `cancel_timer_frame` / `app_wake` / `covered_wake` / `schedule_pending_wakes` sequence in
+/// `platform::web::handler` and `platform::web::islands::control` so native tests exercise the
+/// exact runtime state transitions off `wasm32`.
+pub(crate) fn apply_web_app_wake(
+    rt: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    input: WebAppWakeInput,
+) -> WebAppWakeOutcome {
+    let plan = plan_web_app_wake(input);
+    if input.is_app_wake && !matches!(plan, WebAppWakePlan::QuietNoOp) {
+        rt.cancel_timer_frame();
+    }
+    match plan {
+        WebAppWakePlan::QuietNoOp => {
+            rt.schedule_pending_wakes();
+            WebAppWakeOutcome {
+                plan,
+                app_wake: None,
+                needs_redraw: false,
+                covered_dirty: false,
+            }
+        }
+        WebAppWakePlan::TryQuietAppPoll => {
+            let poll = rt.app_wake(app);
+            WebAppWakeOutcome {
+                plan,
+                app_wake: Some(poll),
+                needs_redraw: !matches!(poll, Some(false)),
+                covered_dirty: false,
+            }
+        }
+        WebAppWakePlan::Redraw { invalidate } => {
+            if invalidate {
+                rt.invalidate();
+            }
+            if input.covered {
+                let covered_dirty = rt.covered_wake(app) || rt.needs_commit();
+                WebAppWakeOutcome {
+                    plan,
+                    app_wake: None,
+                    needs_redraw: false,
+                    covered_dirty,
+                }
+            } else {
+                WebAppWakeOutcome {
+                    plan,
+                    app_wake: None,
+                    needs_redraw: true,
+                    covered_dirty: false,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "raf_wake_tests.rs"]
 mod tests;

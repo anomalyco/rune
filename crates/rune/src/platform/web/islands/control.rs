@@ -185,6 +185,9 @@ impl IslandManager {
                             compositor_animating: r.app.compositor_animating(),
                         });
                         let mut needs_redraw = false;
+                        if !matches!(plan, web_math::raf_wake::WebAppWakePlan::QuietNoOp) {
+                            r.app.rt_mut().cancel_timer_frame();
+                        }
                         match plan {
                             web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                                 r.commit_requests(&slot.window);
@@ -199,7 +202,6 @@ impl IslandManager {
                             web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
                                 let _island = r.panic_target.enter();
                                 let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
-                                r.app.rt_mut().cancel_timer_frame();
                                 match r.app.app_wake() {
                                     Some(false) => {
                                         r.commit_requests(&slot.window);
@@ -305,6 +307,7 @@ impl IslandManager {
                                 r.app.rt_mut().schedule_pending_wakes();
                             }
                             web_math::raf_wake::WebAppWakePlan::Redraw { invalidate } => {
+                                r.app.rt_mut().cancel_timer_frame();
                                 r.frame_touch.mark_full();
                                 if invalidate {
                                     r.app.rt_mut().invalidate();
