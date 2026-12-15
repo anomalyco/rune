@@ -83,7 +83,7 @@ fn apply_bg_matches(
     ring: Option<(Color, f32)>,
     split: bool,
     s: f32,
-    byte: u32,
+    bytes: (u32, u32, u32),
     line_index: u32,
 ) -> Option<usize> {
     let mut matched = false;
@@ -99,12 +99,12 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte, line_index, kind: crate::text::PaintedDecoKind::SpanBackground });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index, kind: crate::text::PaintedDecoKind::SpanBackground });
     Some(idx)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32, line_index: u32) {
+pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32, u32), line_index: u32) {
     let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
     let rx1 = rx0 + rw;
     let mut contained = Vec::new();
@@ -130,7 +130,7 @@ pub(super) fn apply_bg_single(out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: Lin
     // pieces in place, but don't mistake an isolated inline-code background
     // for the whole link's hover background.
     let split = has_rings && has_ring && hits_left && hits_right;
-    apply_bg_matches(out, &contained, rect, p, ring, split, s, byte, line_index);
+    apply_bg_matches(out, &contained, rect, p, ring, split, s, bytes, line_index);
 }
 
 pub(super) struct BgIndex {
@@ -187,7 +187,7 @@ impl BgIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, byte: u32, line_index: u32) {
+    pub(super) fn apply(&mut self, out: &mut Vec<PaintedDeco>, rect: [f32; 4], p: LinkPaint, ring: Option<(Color, f32)>, has_rings: bool, s: f32, bytes: (u32, u32, u32), line_index: u32) {
         let (rx0, y0, rw, y1) = (rect[0], rect[1], rect[2], rect[1] + rect[3]);
         let rx1 = rx0 + rw;
         let bands_range = (rx0.is_finite() && rw.is_finite())
@@ -232,7 +232,7 @@ impl BgIndex {
             self.candidates.dedup();
         }
         let split = has_rings && has_ring && hits_left && hits_right;
-        if let Some(idx) = apply_bg_matches(out, &self.candidates, rect, p, ring, split, s, byte, line_index) {
+        if let Some(idx) = apply_bg_matches(out, &self.candidates, rect, p, ring, split, s, bytes, line_index) {
             self.insert(idx, &out[idx]);
         }
     }

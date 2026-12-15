@@ -509,7 +509,6 @@ impl Old {
         let active = self.pull(s);
         if self.failed.is_some() && !self.placeholder {
             self.placeholder = true;
-            self.log.push(Cmd::Placeholder);
         }
         active && self.failed.is_none()
     }

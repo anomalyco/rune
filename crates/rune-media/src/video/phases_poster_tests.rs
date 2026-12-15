@@ -16,20 +16,21 @@ fn posters_shown(new: &New) -> usize {
 }
 
 #[test]
-fn a_poster_after_a_failed_one_leaves_the_placeholder() {
+fn a_poster_after_a_failed_one_keeps_surface_empty_without_placeholder() {
     let mut new = clip(false, &[Pull(Script::LOADING), Seek(0.3), Pull(Script::LOADING), Land(Done::Err), Pull(Script::LOADING)]);
     assert_eq!(new.fake.log.iter().filter(|cmd| matches!(cmd, Cmd::Ask(_))).count(), 2, "two decodes queued");
     assert!(!new.c.failed(), "the first decode was for a time the handle left");
     new.run(Land(Done::Err));
     new.run(Pull(Script::LOADING));
     assert_eq!(new.c.run, Run::Failed { error: "load failed".into(), drawn: true });
-    assert!(new.fake.log.contains(&Cmd::Placeholder));
+    assert_eq!(posters_shown(&new), 0, "no frame or synthetic placeholder is pushed on failure");
+    assert!(!new.fake.log.iter().any(|cmd| matches!(cmd, Cmd::Frame(_))));
     let frame_id = new.c.frame_id;
 
     new.fake.done = Some((new.fake.asked, Done::Frame));
     new.run(Pull(Script::LOADING));
 
-    assert_eq!(posters_shown(&new), 0, "nothing would redraw the placeholder it covered");
+    assert_eq!(posters_shown(&new), 0, "a late poster never paints over a failed clip");
     assert_eq!(new.c.frame_id, frame_id);
     assert_eq!(new.c.run, Run::Failed { error: "load failed".into(), drawn: true });
 }
