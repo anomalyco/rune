@@ -318,3 +318,180 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
         "snapped Position::Absolute sibling must not carry an in-flight frame spring"
     );
 }
+
+#[test]
+fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
+    #[derive(Clone)]
+    struct GridState {
+        active: usize,
+    }
+    const CELL_BG: Color = Color {
+        r: 0.05,
+        g: 0.06,
+        b: 0.08,
+        a: 1.0,
+    };
+    const CELL_HI: Color = Color {
+        r: 0.14,
+        g: 0.24,
+        b: 0.42,
+        a: 1.0,
+    };
+    const ROWS: usize = 20;
+    const COLS: usize = 12;
+
+    fn view(s: &GridState, _: &mut Cx<GridState>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("grid-eager")
+                    .gap(2.0)
+                    .children((0..ROWS).map(|r| {
+                        let base = r * COLS;
+                        row()
+                            .key(format!("gr-{r}"))
+                            .gap(2.0)
+                            .children((0..COLS).map(|c| {
+                                let idx = base + c;
+                                row()
+                                    .key(format!("g-{idx}"))
+                                    .size(48.0, 24.0)
+                                    .px(4.0)
+                                    .center_y()
+                                    .radius(3.0)
+                                    .fill(if idx == s.active { CELL_HI } else { CELL_BG })
+                                    .child(
+                                        text(format!("R{r}C{c}"))
+                                            .font(font)
+                                            .color(Color::WHITE)
+                                            .truncate(),
+                                    )
+                            }))
+                    })),
+            )
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(GridState { active: 0 }, view, (640.0, 540.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+
+    let row5_e0 = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("gr-5"))
+        .unwrap()
+        .epoch();
+    let cell_r5c3_e0 = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("g-63"))
+        .unwrap()
+        .epoch();
+
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, tx| {
+        tx.instant();
+        s.active = 10 * COLS + 4;
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let row5_e1 = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("gr-5"))
+        .unwrap()
+        .epoch();
+    let cell_r5c3_e1 = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("g-63"))
+        .unwrap()
+        .epoch();
+    assert_eq!(
+        row5_e0, row5_e1,
+        "unchanged N-child plain row must reuse in place"
+    );
+    assert_eq!(
+        cell_r5c3_e0, cell_r5c3_e1,
+        "cells inside reused N-child row must preserve epoch"
+    );
+    assert!(
+        plain_slot_coalesced_merges() >= (ROWS - 2) as u64,
+        "unchanged N-child rows must coalesce across siblings (merges={})",
+        plain_slot_coalesced_merges()
+    );
+
+    let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 540.0), env);
+    fresh.frame(0.0);
+    assert_instances_bit_identical(rt.instances(), fresh.instances(), "eager-grid-nchild-reuse");
+    assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
+    for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
+        assert_eq!(a.path.as_str(), b.path.as_str(), "node {i} path");
+        assert_eq!(
+            a.target.map(f32::to_bits),
+            b.target.map(f32::to_bits),
+            "node {i} target"
+        );
+    }
+}
+
+#[test]
+fn unkeyed_nchild_plain_containers_reuse_without_cross_sibling_coalescing() {
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col()
+            .key("root")
+            .size(400.0, 200.0)
+            .child(
+                row()
+                    .h(28.0)
+                    .children((0..6).map(|c| text(format!("A{c}")).font(font).color(Color::WHITE))),
+            )
+            .child(
+                row()
+                    .h(28.0)
+                    .children((0..6).map(|c| text(format!("B{c}")).font(font).color(Color::WHITE))),
+            )
+            .child(
+                text(format!("tick {}", s.tick))
+                    .key("tick")
+                    .font(font)
+                    .color(Color::WHITE),
+            )
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(State { tick: 0 }, view, (400.0, 200.0), env);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    reset_plain_slot_reuse_hits();
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        plain_slot_reuse_hits() >= 2,
+        "unkeyed N-child plain rows must reuse"
+    );
+    assert_eq!(
+        plain_slot_coalesced_merges(),
+        0,
+        "unkeyed N-child siblings must stay uncoalesced for shift diagnostics"
+    );
+}

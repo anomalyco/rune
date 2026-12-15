@@ -30,7 +30,7 @@ use taffy::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 
 use super::resolve_normal_alignment;
 use crate::scratch::{compute_scrollable_overflow_contribution, no_calc, sum_axis_gaps};
-use crate::store::SlotId;
+use crate::store::{RetainedSlot, SlotId};
 use crate::style::CompactStyle;
 use crate::view::LayoutStoreView;
 
@@ -122,21 +122,23 @@ fn resolve_fixed_rect_lp(r: Rect<LengthPercentage>) -> Option<Rect<f32>> {
 }
 
 #[inline(always)]
-fn resolve_non_auto_margin(m: Rect<LengthPercentageAuto>, basis_w: f32) -> Option<Rect<f32>> {
-    let one = |v: LengthPercentageAuto| -> Option<f32> {
-        let raw = v.into_raw();
-        let resolved = match raw.tag() {
-            CompactLength::LENGTH_TAG if raw.value().is_finite() => raw.value(),
-            CompactLength::PERCENT_TAG if raw.value().is_finite() => raw.value() * basis_w,
-            _ => return None,
-        };
-        (resolved >= 0.0).then_some(resolved)
+fn resolve_margin_edge(v: LengthPercentageAuto, basis_w: f32) -> Option<f32> {
+    let raw = v.into_raw();
+    let resolved = match raw.tag() {
+        CompactLength::LENGTH_TAG if raw.value().is_finite() => raw.value(),
+        CompactLength::PERCENT_TAG if raw.value().is_finite() => raw.value() * basis_w,
+        _ => return None,
     };
+    (resolved >= 0.0).then_some(resolved)
+}
+
+#[inline(always)]
+fn resolve_non_auto_margin(m: Rect<LengthPercentageAuto>, basis_w: f32) -> Option<Rect<f32>> {
     Some(Rect {
-        left: one(m.left)?,
-        right: one(m.right)?,
-        top: one(m.top)?,
-        bottom: one(m.bottom)?,
+        left: resolve_margin_edge(m.left, basis_w)?,
+        right: resolve_margin_edge(m.right, basis_w)?,
+        top: resolve_margin_edge(m.top, basis_w)?,
+        bottom: resolve_margin_edge(m.bottom, basis_w)?,
     })
 }
 
@@ -169,6 +171,7 @@ fn inset_all_auto(r: Rect<LengthPercentageAuto>) -> bool {
 struct ResolvedChild {
     w: f32,
     h: f32,
+    h_definite: bool,
     margin: Rect<f32>,
     padding: Rect<f32>,
     border: Rect<f32>,
@@ -177,12 +180,100 @@ struct ResolvedChild {
     align_self: AlignSelf,
 }
 
+/// Derives the exact CSS Flexbox outer border-box height of an `Auto`-height `NoWrap` horizontal
+/// `FlexDirection::Row` child whose in-flow children all have deterministic fixed heights.
+/// Fails closed on baseline alignment, `FlexWrap::Wrap`, `Position::Absolute`/`Fixed` children,
+/// percent/auto/intrinsic child heights, `aspect_ratio`, or zero in-flow children.
+#[inline]
+fn derive_nowrap_row_height(
+    slots: &[RetainedSlot],
+    curr_children: &[u32],
+    child_idx: usize,
+    cs: &CompactStyle,
+    pb_y: f32,
+    row_inner_w: f32,
+) -> Option<f32> {
+    if cs.display() != Display::Flex
+        || cs.flex_direction() != FlexDirection::Row
+        || cs.flex_wrap() != FlexWrap::NoWrap
+        || cs.flex_basis().expand() != ExpandedDimension::Auto
+        || resolve_normal_alignment(cs.align_items()).keyword == AlignItemsKeyword::Baseline
+    {
+        return None;
+    }
+    let min_h = fixed_or_auto_lpa(cs.min_size().height)?;
+    let max_h = fixed_or_auto_lpa(cs.max_size().height)?;
+    if min_h.is_some_and(|v| v < 0.0) || max_h.is_some_and(|v| v < 0.0) {
+        return None;
+    }
+
+    let slot = &slots[child_idx];
+    let gc_len = slot.child_len() as usize;
+    if gc_len == 0 {
+        return None;
+    }
+    let gc_start = slot.child_start as usize;
+    let grandchildren = curr_children.get(gc_start..gc_start + gc_len)?;
+
+    let mut max_child_outer_h = 0.0f32;
+    let mut in_flow_count = 0usize;
+    for &gc_idx in grandchildren {
+        let gs = &slots[gc_idx as usize].style;
+        if gs.display() == Display::None {
+            continue;
+        }
+        if !matches!(gs.position(), Position::Static | Position::Relative)
+            || (gs.position() == Position::Relative && !inset_all_auto(gs.inset()))
+            || gs.box_sizing() != BoxSizing::BorderBox
+            || gs.aspect_ratio().is_some()
+            || gs
+                .align_self()
+                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        {
+            return None;
+        }
+        let gh = match gs.size().height.expand() {
+            ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => v,
+            _ => return None,
+        };
+        let gc_min_h = fixed_or_auto_lpa(gs.min_size().height)?;
+        let gc_max_h = fixed_or_auto_lpa(gs.max_size().height)?;
+        let gc_pad = gs.padding();
+        let gc_bdr = gs.border();
+        let gc_pb_y = fixed_lp(gc_pad.top)?
+            + fixed_lp(gc_pad.bottom)?
+            + fixed_lp(gc_bdr.top)?
+            + fixed_lp(gc_bdr.bottom)?;
+        let gc_m = gs.margin();
+        let m_top = resolve_margin_edge(gc_m.top, row_inner_w)?;
+        let m_bot = resolve_margin_edge(gc_m.bottom, row_inner_w)?;
+        let gc_h = gh.maybe_clamp(gc_min_h, gc_max_h).max(gc_pb_y);
+        let gc_outer_h = gc_h + m_top + m_bot;
+        if !gc_outer_h.is_finite() {
+            return None;
+        }
+        max_child_outer_h = max_child_outer_h.max(gc_outer_h);
+        in_flow_count += 1;
+    }
+    if in_flow_count == 0 {
+        return None;
+    }
+
+    // Match `align.rs::calculate_cross_size` + `determine_container_cross_size` for `!is_wrap`.
+    let line_cross = max_child_outer_h.maybe_clamp(min_h.maybe_sub(pb_y), max_h.maybe_sub(pb_y));
+    let h = (line_cross + pb_y).maybe_clamp(min_h, max_h).max(pb_y);
+    h.is_finite().then_some(h)
+}
+
 #[inline(always)]
 fn resolve_definite_child(
-    cs: &CompactStyle,
+    slots: &[RetainedSlot],
+    curr_children: &[u32],
+    child_idx: usize,
     inner_w: f32,
     align_items: AlignItems,
 ) -> Option<ResolvedChild> {
+    let cs = &slots[child_idx].style;
     if cs.display() == Display::None
         || !matches!(cs.position(), Position::Static | Position::Relative)
         || (cs.position() == Position::Relative && !inset_all_auto(cs.inset()))
@@ -196,30 +287,11 @@ fn resolve_definite_child(
         return None;
     }
 
-    let h = match cs.size().height.expand() {
-        ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => v,
-        _ => return None,
-    };
-    match cs.flex_basis().expand() {
-        ExpandedDimension::Auto => {}
-        ExpandedDimension::Length(fb) if fb == h => {}
-        _ => return None,
-    }
-
     let margin = resolve_non_auto_margin(cs.margin(), inner_w)?;
     let padding = resolve_fixed_rect_lp(cs.padding())?;
     let border = resolve_fixed_rect_lp(cs.border())?;
     let pb_x = padding.left + padding.right + border.left + border.right;
     let pb_y = padding.top + padding.bottom + border.top + border.bottom;
-    if h < pb_y {
-        return None;
-    }
-    if fixed_or_auto_lpa(cs.min_size().height)?.is_some_and(|mn| mn > h) {
-        return None;
-    }
-    if fixed_or_auto_lpa(cs.max_size().height)?.is_some_and(|mx| mx < h) {
-        return None;
-    }
 
     let align_self = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
@@ -245,9 +317,39 @@ fn resolve_definite_child(
         return None;
     }
 
+    let (h, h_definite) = match cs.size().height.expand() {
+        ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => {
+            match cs.flex_basis().expand() {
+                ExpandedDimension::Auto => {}
+                ExpandedDimension::Length(fb) if fb == v => {}
+                _ => return None,
+            }
+            if v < pb_y
+                || fixed_or_auto_lpa(cs.min_size().height)?.is_some_and(|mn| mn > v)
+                || fixed_or_auto_lpa(cs.max_size().height)?.is_some_and(|mx| mx < v)
+            {
+                return None;
+            }
+            (v, true)
+        }
+        ExpandedDimension::Auto => (
+            derive_nowrap_row_height(
+                slots,
+                curr_children,
+                child_idx,
+                cs,
+                pb_y,
+                (w - pb_x).max(0.0),
+            )?,
+            false,
+        ),
+        _ => return None,
+    };
+
     Some(ResolvedChild {
         w,
         h,
+        h_definite,
         margin,
         padding,
         border,
@@ -377,9 +479,16 @@ where
     {
         let start = view.store.slots[u64::from(node) as usize].child_start as usize;
         let children = &view.store.curr_children[start..start + child_count];
+        let slots = &view.store.slots;
+        let curr_children = &view.store.curr_children;
         for (order, &child_idx) in children.iter().enumerate() {
-            let cs = &view.store.slots[child_idx as usize].style;
-            let rc = resolve_definite_child(cs, inner_w, align_items)?;
+            let rc = resolve_definite_child(
+                slots,
+                curr_children,
+                child_idx as usize,
+                inner_w,
+                align_items,
+            )?;
             let margin_y = rc.margin.top + rc.margin.bottom;
             item_sum += rc.h + margin_y;
             let gap_before = if order == 0 { 0.0 } else { gap_y };
@@ -461,12 +570,18 @@ where
     let mut culled_count = 0u32;
     let mut pin_cursor = 0usize;
 
+    let has_definite_main_size =
+        inputs.known_dimensions_are_definite.height && inputs.known_dimensions.height.is_some();
+
     for order in 0..child_count {
         let child = view.get_child_id(node, order);
-        let rc = {
-            let cs = &view.store.slots[u64::from(child) as usize].style;
-            resolve_definite_child(cs, inner_w, align_items)?
-        };
+        let rc = resolve_definite_child(
+            &view.store.slots,
+            &view.store.curr_children,
+            u64::from(child) as usize,
+            inner_w,
+            align_items,
+        )?;
         let gap_before = if order == 0 { 0.0 } else { gap_y };
         let offset_main = y_cursor + gap_before + rc.margin.top;
         let free_cross = inner_w - (rc.w + (rc.margin.left + rc.margin.right));
@@ -513,7 +628,7 @@ where
                     },
                     known_dimensions_are_definite: Size {
                         width: true,
-                        height: true,
+                        height: rc.h_definite || has_definite_main_size,
                     },
                     parent_size: node_inner_size,
                     available_space: (container_size - rc.margin.sum_axes())
@@ -607,3 +722,7 @@ where
     });
     Some(output)
 }
+
+#[cfg(test)]
+#[path = "cull_tests.rs"]
+mod cull_tests;

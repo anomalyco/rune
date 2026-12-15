@@ -509,12 +509,19 @@ impl RuntimeCore {
         swap_twin(&mut k.images, &mut k.prev_images, true, 64);
         swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true, 16);
         let n_nodes = self.tree.nodes.len();
-        k.recs.clear();
-        reserve_twin_headroom(&mut k.recs, n_nodes, 64);
-        k.recs.resize(n_nodes, PaintRec::default());
-        k.shift.clear();
-        reserve_twin_headroom(&mut k.shift, n_nodes, 64);
-        k.shift.resize(n_nodes, shift::ShiftRec::default());
+        #[cfg(test)]
+        let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
+        resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
+        resize_no_zerofill(&mut k.shift, n_nodes, shift::ShiftRec::default());
+        #[cfg(test)]
+        {
+            let poison_rec = PaintRec { id: NodeId(u64::MAX - 1), ..PaintRec::default() };
+            k.recs[..kept_recs].fill(poison_rec);
+            k.shift[..kept_shift].fill(shift::ShiftRec {
+                inh_base: u64::MAX,
+                ..shift::ShiftRec::default()
+            });
+        }
         k.open.clear();
         k.open_starts.clear();
         k.has_lifted = false;
@@ -615,6 +622,15 @@ impl RuntimeCore {
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             k.prev_link_nodes = cur_links;
             return;
+        }
+        #[cfg(test)]
+        debug_assert!(
+            k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)),
+            "paint keep: uninitialized PaintRec survived previous recorded paint"
+        );
+        if has_lifted || tree_order {
+            k.recs.fill(PaintRec::default());
+            k.shift.fill(shift::ShiftRec::default());
         }
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
@@ -772,9 +788,12 @@ impl RuntimeCore {
         }
         if self.paint.keep.in_lifted {
             let k = &mut self.paint.keep;
-            k.recs[i].id = self.tree.nodes[i].id;
-            k.recs[i].epoch = self.tree.nodes[i].epoch;
-            k.recs[i].set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
+            let mut rec = PaintRec::default();
+            rec.id = self.tree.nodes[i].id;
+            rec.epoch = self.tree.nodes[i].epoch;
+            rec.set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
+            k.recs[i] = rec;
+            k.shift[i] = shift::ShiftRec::default();
             return;
         }
         let k = &mut self.paint.keep;
@@ -815,10 +834,17 @@ impl RuntimeCore {
         };
         let k = &mut self.paint.keep;
         k.recs[i] = rec;
+        k.shift[i] = shift::ShiftRec::default();
         k.open.push(i);
         k.open_starts.push(starts);
         k.hi = k.hi.max(i + 1);
     }
+}
+
+#[inline]
+fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
+    reserve_twin_headroom(v, n, 64);
+    if v.len() > n { v.truncate(n); } else if v.len() < n { v.resize(n, default); }
 }
 
 mod close;

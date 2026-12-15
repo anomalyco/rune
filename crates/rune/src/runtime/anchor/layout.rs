@@ -41,6 +41,7 @@ pub(in crate::runtime) struct PlaceSummary {
 
 #[inline(always)]
 fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
+    if n.deferred_offscreen() { return true; }
     let Some(tn) = n.cold.text_ref() else { return true };
     let spec = &tn.spec;
     let Some(layout) = tn.layout.as_ref() else { return false };
@@ -425,14 +426,27 @@ impl Measurement<'_> {
                 while k < span.len {
                     let (ni, oi) = (span_root + k, span.old_start + k);
                     let (old, n) = (&self.nodes[oi], &nodes[ni]);
-                    let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni)
-                        || (sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent);
-                    let can_copy = n.id != NodeId(0) && !n.deferred_offscreen() && !old.deferred_offscreen()
-                        && n.id == old.id && n.taffy == old.taffy && !is_box_written(taffy, n.taffy)
-                        && n.flow() != Flow::Rtl && parent_ok
+                    let is_sibling = sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent;
+                    let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni) || is_sibling;
+                    let deferred_now = n.deferred_offscreen();
+                    let can_copy = n.id != NodeId(0) && deferred_now == old.deferred_offscreen()
+                        && n.id == old.id && n.taffy == old.taffy && n.flow() != Flow::Rtl && parent_ok
                         && !n.text_spec().is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
                         && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
                     if !can_copy { break; }
+                    if !deferred_now && is_box_written(taffy, n.taffy) {
+                        if !is_sibling { break; }
+                        let l = taffy.box_layout(n.taffy);
+                        let p = span_parent.expect("is_sibling implies Some(span_parent)");
+                        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+                        let target = [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h];
+                        if !rect_bits_eq(MRect::new(l.x, l.y, l.w, l.h), old.local)
+                            || target.map(f32::to_bits) != old.target.map(f32::to_bits)
+                            || l.inset.map(f32::to_bits) != self.tables.node_inset(old).map(f32::to_bits)
+                        {
+                            break;
+                        }
+                    }
                     if interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
                         interior_text_clean = false;
                     }
@@ -445,22 +459,23 @@ impl Measurement<'_> {
                         self.node_index.insert(id, ni);
                     }
                     #[cfg(debug_assertions)]
-                    {
+                    if deferred_now {
+                        let p = nodes[ni].parent().unwrap();
+                        let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
+                        debug_assert!(rect_bits_eq(nodes[ni].local, MRect::new(0.0, 0.0, 0.0, 0.0)));
+                        debug_assert_eq!(nodes[ni].target.map(f32::to_bits), [px, py, px, py].map(f32::to_bits));
+                        debug_assert_eq!(self.tables.node_inset(&nodes[ni]).map(f32::to_bits), [0.0f32; 4].map(f32::to_bits));
+                    } else {
                         let expected = taffy.box_layout(nodes[ni].taffy);
                         debug_assert!(
-                            rect_bits_eq(
-                                nodes[ni].local,
-                                MRect::new(expected.x, expected.y, expected.w, expected.h)
-                            ),
+                            rect_bits_eq(nodes[ni].local, MRect::new(expected.x, expected.y, expected.w, expected.h)),
                             "reused span interior local mismatch at node {ni}"
                         );
                         let p = nodes[ni].parent().unwrap();
-                        let ex = nodes[p].target[0] + expected.x;
-                        let ey = nodes[p].target[1] + expected.y;
-                        let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                        let (ex, ey) = (nodes[p].target[0] + expected.x, nodes[p].target[1] + expected.y);
                         debug_assert_eq!(
                             nodes[ni].target.map(f32::to_bits),
-                            expected_target.map(f32::to_bits),
+                            [ex, ey, ex + expected.w, ey + expected.h].map(f32::to_bits),
                             "reused span interior target mismatch at node {ni}"
                         );
                         debug_assert_eq!(
