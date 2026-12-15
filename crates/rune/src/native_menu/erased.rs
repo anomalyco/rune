@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::states::{StateAccess, States};
 use crate::{Tx, TxHandler};
 
-use super::{ItemKind, MenuAction, MenuItem, MenuItemAction};
+use super::{ItemKind, ItemMeta, MenuAction, MenuItem, MenuItemAction};
 
 type ErasedMenuActionFn = Arc<dyn Fn(StateAccess<'_>, &mut Tx) + Send + Sync>;
 
@@ -116,7 +116,7 @@ impl std::fmt::Debug for MenuActionHandler {
 /// Unconstructible state marker for type-erased native menu trees ([`ErasedMenuItem`] and
 /// [`ErasedMenuItemAction`]).
 #[derive(Debug)]
-pub struct ErasedMenu(());
+pub struct ErasedMenu(pub(super) ());
 
 /// A non-generic native menu item backed by [`MenuActionHandler`] (and compatible with separators
 /// and nested submenus).
@@ -132,10 +132,16 @@ pub type ErasedMenuItemAction = MenuItemAction<ErasedMenu>;
 
 fn into_typed_action<S: 'static>(action: MenuAction<ErasedMenu>) -> MenuAction<S> {
     match action {
-        MenuAction::Erased(handler) => MenuAction::Erased(handler),
-        MenuAction::Fn(f) => MenuAction::Erased(MenuActionHandler::new::<ErasedMenu>(f)),
+        MenuAction::Erased(handler, _) => MenuAction::erased(handler),
+        MenuAction::Fn(f) => MenuAction::erased(MenuActionHandler::from_erased(move |_, tx| {
+            let mut dummy = ErasedMenu(());
+            f(&mut dummy, tx);
+        })),
         MenuAction::Shared(f) => {
-            MenuAction::Erased(MenuActionHandler::new::<ErasedMenu>(move |s, tx| f(s, tx)))
+            MenuAction::erased(MenuActionHandler::from_erased(move |_, tx| {
+                let mut dummy = ErasedMenu(());
+                f(&mut dummy, tx);
+            }))
         }
     }
 }
@@ -155,5 +161,230 @@ impl ErasedMenuItem {
             }
         };
         MenuItem { meta: self.meta, kind }
+    }
+}
+
+#[inline]
+fn invoke_if_erased_menu<S: 'static>(
+    f: &(impl Fn(&mut S, &mut Tx) + ?Sized),
+    tx: &mut Tx,
+) -> bool {
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<ErasedMenu>() {
+        let mut dummy = ErasedMenu(());
+        if let Some(s) = (&mut dummy as &mut dyn std::any::Any).downcast_mut::<S>() {
+            f(s, tx);
+            return true;
+        }
+    }
+    false
+}
+
+impl<S: 'static> MenuAction<S> {
+    #[inline]
+    pub(super) fn erased(handler: MenuActionHandler) -> Self {
+        Self::Erased(handler, MenuActionHandler::call_typed::<S>)
+    }
+
+    fn call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) {
+        match self {
+            Self::Fn(f) => {
+                if !invoke_if_erased_menu(f, tx) {
+                    f(state.downcast::<S>(), tx);
+                }
+            }
+            Self::Shared(f) => {
+                if !invoke_if_erased_menu(f.as_ref(), tx) {
+                    f(state.downcast::<S>(), tx);
+                }
+            }
+            Self::Erased(h, _) => h.call(state, tx),
+        }
+    }
+
+    fn try_call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        match self {
+            Self::Fn(f) => {
+                if invoke_if_erased_menu(f, tx) {
+                    return true;
+                }
+                match state.cast::<S>() {
+                    Some(s) => {
+                        f(s, tx);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Self::Shared(f) => {
+                if invoke_if_erased_menu(f.as_ref(), tx) {
+                    return true;
+                }
+                match state.cast::<S>() {
+                    Some(s) => {
+                        f(s, tx);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Self::Erased(h, _) => {
+                h.call(state, tx);
+                true
+            }
+        }
+    }
+
+    fn to_tx_handler(&self) -> TxHandler {
+        match self {
+            Self::Fn(f) => {
+                let f = *f;
+                TxHandler::from_erased(move |state, tx| {
+                    if !invoke_if_erased_menu(&f, tx) {
+                        f(state.downcast::<S>(), tx);
+                    }
+                })
+            }
+            Self::Shared(f) => {
+                let f = Arc::clone(f);
+                TxHandler::from_erased(move |state, tx| {
+                    if !invoke_if_erased_menu(f.as_ref(), tx) {
+                        f(state.downcast::<S>(), tx);
+                    }
+                })
+            }
+            Self::Erased(h, _) => h.to_tx_handler(),
+        }
+    }
+
+    fn into_tx_handler(self) -> TxHandler {
+        match self {
+            Self::Fn(f) => TxHandler::from_erased(move |state, tx| {
+                if !invoke_if_erased_menu(&f, tx) {
+                    f(state.downcast::<S>(), tx);
+                }
+            }),
+            Self::Shared(f) => TxHandler::from_erased(move |state, tx| {
+                if !invoke_if_erased_menu(f.as_ref(), tx) {
+                    f(state.downcast::<S>(), tx);
+                }
+            }),
+            Self::Erased(h, _) => h.into(),
+        }
+    }
+
+    fn to_action_handler(&self) -> MenuActionHandler {
+        match self {
+            Self::Fn(f) => {
+                let f = *f;
+                MenuActionHandler::from_erased(move |state, tx| {
+                    if !invoke_if_erased_menu(&f, tx) {
+                        f(state.downcast::<S>(), tx);
+                    }
+                })
+            }
+            Self::Shared(f) => {
+                let f = Arc::clone(f);
+                MenuActionHandler::from_erased(move |state, tx| {
+                    if !invoke_if_erased_menu(f.as_ref(), tx) {
+                        f(state.downcast::<S>(), tx);
+                    }
+                })
+            }
+            Self::Erased(h, _) => h.clone(),
+        }
+    }
+}
+
+impl<S: 'static> MenuItemAction<S> {
+    /// Runs the menu item's action callback using an active [`StateAccess`].
+    ///
+    /// Type-erased actions ([`MenuItem::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without downcasting to `S`. Typed actions downcast `state`
+    /// to `&mut S` and panic on mismatch; use [`Self::try_call_erased`] to decline mismatches.
+    #[inline]
+    pub fn call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) {
+        self.0.call_erased(state, tx);
+    }
+
+    /// Runs the menu item's action callback using a checked cast on `state`, returning `true`
+    /// when invoked or `false` when a typed action's state `S` is not reachable.
+    ///
+    /// Type-erased actions ([`MenuItem::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without casting to `S` and return `true`.
+    #[inline]
+    pub fn try_call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        self.0.try_call_erased(state, tx)
+    }
+
+    /// Adapts this action handle into a UI-thread [`TxHandler`].
+    #[inline]
+    pub fn to_tx_handler(&self) -> TxHandler {
+        self.0.to_tx_handler()
+    }
+}
+
+impl<S: 'static> From<MenuItemAction<S>> for TxHandler {
+    #[inline]
+    fn from(action: MenuItemAction<S>) -> Self {
+        action.0.into_tx_handler()
+    }
+}
+
+impl<S: 'static> MenuItem<S> {
+    /// A menu item backed by a pre-erased [`MenuActionHandler`]. Defaults to the app menu,
+    /// enabled and unchecked, with its title as id. Works identically on typed [`MenuItem<S>`]
+    /// and non-generic [`ErasedMenuItem`].
+    pub fn with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
+        rune_render::layers::register_layer_effects();
+        Self {
+            meta: ItemMeta::new(title.into()),
+            kind: ItemKind::Action(MenuAction::erased(handler)),
+        }
+    }
+
+    /// Like [`Self::about`], accepting a pre-erased [`MenuActionHandler`]. Works identically on
+    /// typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`].
+    pub fn about_with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
+        let mut item = Self::with_handler(title, handler);
+        item.meta.replaces_about = true;
+        item
+    }
+
+    /// Converts a non-generic [`ErasedMenuItem`] (and any nested submenu tree) into a typed
+    /// [`MenuItem<S>`], moving [`MenuActionHandler`] leaves in `O(1)`.
+    #[inline]
+    pub fn from_erased(item: ErasedMenuItem) -> Self {
+        item.into_typed()
+    }
+
+    /// Returns a type-erased [`MenuActionHandler`] for this item when it is an action item, or
+    /// `None` for separators and submenus.
+    ///
+    /// Items built with [`Self::with_handler`] or [`Self::about_with_handler`] clone the existing
+    /// `Arc` directly with zero extra allocation; typed items wrap their action with a downcast
+    /// to `&mut S`.
+    pub fn erased_action(&self) -> Option<MenuActionHandler> {
+        match &self.kind {
+            ItemKind::Action(action) => Some(action.to_action_handler()),
+            ItemKind::Separator | ItemKind::Submenu(_) => None,
+        }
+    }
+
+    /// Runs this item's action using an active [`StateAccess`] when it is an enabled action item.
+    /// Returns `true` if the action ran, or `false` for disabled items, separators, and submenus.
+    ///
+    /// Type-erased actions ([`Self::with_handler`], [`ErasedMenuItem`]) invoke their
+    /// [`MenuActionHandler`] directly without downcasting to `S`.
+    pub fn invoke_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        if !self.meta.enabled {
+            return false;
+        }
+        match &self.kind {
+            ItemKind::Action(action) => {
+                action.call_erased(state, tx);
+                true
+            }
+            ItemKind::Separator | ItemKind::Submenu(_) => false,
+        }
     }
 }

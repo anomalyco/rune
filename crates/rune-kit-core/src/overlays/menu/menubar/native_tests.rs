@@ -536,11 +536,28 @@ fn native_menu_bar_forwards_cx_app_menu_title_dynamically() {
 fn from_erased_menu_items_shares_ordering_submenus_shortcuts_and_app_title_without_generics() {
     use rune::{ErasedMenuItem, MenuActionHandler, StateAccess};
 
-    #[derive(Default)]
     struct ErasedApp {
         menubar: MenubarState,
         actions: Vec<&'static str>,
         allow_lens: bool,
+        items: Vec<ErasedMenuItem>,
+        app_title: Option<&'static str>,
+    }
+
+    fn erased_view(s: &ErasedApp, _: &mut Cx<ErasedApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let bar = build_erased_bar(
+            &s.items,
+            s.app_title,
+            &s.menubar,
+            |state| {
+                let app = state.cast::<ErasedApp>()?;
+                app.allow_lens.then_some(&mut app.menubar)
+            },
+        )
+        .build(&k, &mut layer);
+        root(col().size(640.0, 420.0).child(bar), layer)
     }
 
     fn build_erased_bar(
@@ -617,24 +634,15 @@ fn from_erased_menu_items_shares_ordering_submenus_shortcuts_and_app_title_witho
         .keys_first(),
     ];
 
-    let items_titled = items.clone();
     let mut rt = Runtime::new(
-        ErasedApp { allow_lens: true, ..ErasedApp::default() },
-        move |s: &ErasedApp, _: &mut Cx<ErasedApp>| {
-            let k = Kit::neutral(true);
-            let mut layer = Vec::new();
-            let bar = build_erased_bar(
-                &items_titled,
-                Some("ErasedApp"),
-                &s.menubar,
-                |state| {
-                    let app = state.cast::<ErasedApp>()?;
-                    app.allow_lens.then_some(&mut app.menubar)
-                },
-            )
-            .build(&k, &mut layer);
-            root(&k, col().size(640.0, 420.0).child(bar).children(layer))
+        ErasedApp {
+            menubar: MenubarState::new(),
+            actions: Vec::new(),
+            allow_lens: true,
+            items: items.clone(),
+            app_title: Some("ErasedApp"),
         },
+        erased_view,
         (640.0, 420.0),
         Env::new(true, 1.0),
     );
@@ -684,18 +692,15 @@ fn from_erased_menu_items_shares_ordering_submenus_shortcuts_and_app_title_witho
     assert!(!rt.state.menubar.is_open());
 
     // `from_erased_menu_items` without app title omits MenuLocation::App slot 0.
-    let items_plain = items;
     let mut plain_rt = Runtime::new(
-        ErasedApp { allow_lens: true, ..ErasedApp::default() },
-        move |s: &ErasedApp, _: &mut Cx<ErasedApp>| {
-            let k = Kit::neutral(true);
-            let mut layer = Vec::new();
-            let bar = build_erased_bar(&items_plain, None, &s.menubar, |state| {
-                state.cast::<ErasedApp>().map(|a| &mut a.menubar)
-            })
-            .build(&k, &mut layer);
-            root(&k, col().size(640.0, 420.0).child(bar).children(layer))
+        ErasedApp {
+            menubar: MenubarState::new(),
+            actions: Vec::new(),
+            allow_lens: true,
+            items,
+            app_title: None,
         },
+        erased_view,
         (640.0, 420.0),
         Env::new(true, 1.0),
     );

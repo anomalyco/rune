@@ -26,6 +26,10 @@ impl El {
         self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut crate::edit::SecretInput + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
+        if self.cold.get().and_then(|c| c.input.as_ref()).is_none() {
+            return self;
+        }
         self.on_secret_edit_handler(SecretEditLens::new(f))
     }
 
@@ -36,6 +40,10 @@ impl El {
         self,
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut crate::edit::SecretInput> + 'static,
     ) -> Self {
+        crate::runtime::hooks::register_edit();
+        if self.cold.get().and_then(|c| c.input.as_ref()).is_none() {
+            return self;
+        }
         self.on_secret_edit_handler(SecretEditLens::new_opt(f))
     }
 }

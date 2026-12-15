@@ -446,6 +446,8 @@ fn secret_edit_lens_binds_secret_input_handles_fallible_none_and_stays_zero_allo
     struct LockApp {
         password: SecretInput,
         pin: Option<SecretInput>,
+        pw_lens: SecretEditLens,
+        pin_lens: SecretEditLens,
     }
 
     fn erased_password_field(key: &str, secret: &SecretInput, lens: SecretEditLens) -> El {
@@ -462,22 +464,31 @@ fn secret_edit_lens_binds_secret_input_handles_fallible_none_and_stays_zero_allo
     assert!(!typed.ptr_eq(&erased));
     assert_eq!(format!("{typed:?}"), "SecretEditLens { .. }");
 
-    // Non-input element must not allocate `ElCold` when attaching a `SecretEditLens`.
+    // Non-input elements must not allocate `ElCold` for erased or typed secret-edit setters.
     let plain = el().on_secret_edit_handler(typed.clone());
     assert!(plain.cold.get().is_none(), "on_secret_edit_handler must not allocate ElCold on non-inputs");
+    let plain_typed = el().on_secret_edit(|s: &mut LockApp| &mut s.password);
+    assert!(plain_typed.cold.get().is_none(), "on_secret_edit must not allocate ElCold on non-inputs");
+    let plain_opt = el().on_secret_edit_opt(|s: &mut LockApp| s.pin.as_mut());
+    assert!(plain_opt.cold.get().is_none(), "on_secret_edit_opt must not allocate ElCold on non-inputs");
 
     // End-to-end typing via `from_erased` and fallible `from_erased_opt`.
     let pw_lens = SecretEditLens::from_erased(|s| &mut s.downcast::<LockApp>().password);
     let pin_lens = SecretEditLens::from_erased_opt(|s| s.downcast::<LockApp>().pin.as_mut());
     let mut rt = Runtime::new(
-        LockApp { password: SecretInput::empty(), pin: Some(SecretInput::empty()) },
-        move |s: &LockApp, _: &mut Cx<LockApp>| {
+        LockApp {
+            password: SecretInput::empty(),
+            pin: Some(SecretInput::empty()),
+            pw_lens,
+            pin_lens,
+        },
+        |s: &LockApp, _: &mut Cx<LockApp>| {
             let fallback = SecretInput::empty();
             let pin_ref = s.pin.as_ref().unwrap_or(&fallback);
             col()
                 .size(220.0, 100.0)
-                .child(erased_password_field("pw", &s.password, pw_lens.clone()))
-                .child(erased_password_field("pin", pin_ref, pin_lens.clone()))
+                .child(erased_password_field("pw", &s.password, s.pw_lens.clone()))
+                .child(erased_password_field("pin", pin_ref, s.pin_lens.clone()))
         },
         (220.0, 100.0),
         Env::default(),
@@ -515,12 +526,19 @@ fn back_gesture_handler_and_pointer_lock_handler_work_end_to_end_and_preserve_de
         BackGestureEvent, BackGestureHandler, BackSwipeEdge, Key, KeyEvent, PointerLockHandler,
     };
 
-    #[derive(Default)]
     struct NavApp {
         progress: f32,
         committed: usize,
         yaw: f32,
         pitch: f32,
+        bg: Option<BackGestureHandler>,
+        pl: Option<PointerLockHandler>,
+    }
+
+    impl Default for NavApp {
+        fn default() -> Self {
+            Self { progress: 0.0, committed: 0, yaw: 0.0, pitch: 0.0, bg: None, pl: None }
+        }
     }
 
     let bg = BackGestureHandler::new(|s: &mut NavApp, ev, _| match ev {
@@ -585,15 +603,13 @@ fn back_gesture_handler_and_pointer_lock_handler_work_end_to_end_and_preserve_de
     }
 
     // End-to-end headless Runtime: back gesture + pointer lock capture/motion/Escape.
-    let bg_view = bg.clone();
-    let pl_view = pl.clone();
     let mut rt = Runtime::new(
-        NavApp::default(),
-        move |_: &NavApp, _: &mut Cx<NavApp>| {
+        NavApp { bg: Some(bg), pl: Some(pl), ..NavApp::default() },
+        |s: &NavApp, _: &mut Cx<NavApp>| {
             el().key("viewport")
                 .size(200.0, 200.0)
-                .on_back_gesture_handler(bg_view.clone())
-                .pointer_lock_handler(pl_view.clone())
+                .on_back_gesture_handler(s.bg.clone().unwrap())
+                .pointer_lock_handler(s.pl.clone().unwrap())
         },
         (200.0, 200.0),
         Env::new(true, 1.0),

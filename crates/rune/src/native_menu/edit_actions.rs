@@ -149,7 +149,7 @@ impl<S: 'static> MenuItem<S> {
     }
 }
 
-impl<S> MenuItem<S> {
+impl<S: 'static> MenuItem<S> {
     /// Like [`Self::standard_edit_action`], accepting a pre-erased [`MenuActionHandler`]. Works
     /// identically on typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`](super::ErasedMenuItem).
     pub fn standard_edit_action_with_handler(
