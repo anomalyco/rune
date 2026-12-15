@@ -458,6 +458,7 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
+        self.paint.keep.cycles.bump_paint();
         self.paint.fast.invalidate_upload_prefix();
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);

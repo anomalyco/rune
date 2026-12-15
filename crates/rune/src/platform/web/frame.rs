@@ -637,7 +637,7 @@ impl FrameHost for WebFrameHost<'_> {
         let wants_frame = {
             let rt = self.r.app.rt();
             web_math::handover_machine::web_wants_frame(
-                info.animating,
+                info.animating || rt.tooltip_fading(),
                 rt.has_pending_input(),
                 rt.live_pending(),
                 comp_animating,

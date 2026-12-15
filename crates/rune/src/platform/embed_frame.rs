@@ -179,6 +179,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         let (_, rt) = self.surface.clock_and_rt_mut();
         let keep_ticking = info.animating
             || comp_animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
@@ -451,7 +452,7 @@ pub(crate) fn missed_after_step(
 ) -> FrameSummary {
     FrameSummary {
         drew: false,
-        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
+        animating: retry_now || comp_animating || rt.animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
         wake_from_clock_secs: wake_from_clock_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
@@ -467,7 +468,7 @@ fn frame_summary_presented(
     animating: bool,
 ) -> FrameSummary {
     let cpu_us = submitted.saturating_duration_since(t0).as_micros() as u64;
-    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
+    let keep_ticking = animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
     FrameSummary {
         drew: true,
         animating: keep_ticking,

@@ -136,7 +136,7 @@ impl WebFrameHost<'_> {
         let wants_frame = {
             let rt = self.r.app.rt();
             web_math::handover_machine::web_wants_frame(
-                info.animating,
+                info.animating || rt.tooltip_fading(),
                 rt.has_pending_input(),
                 rt.live_pending(),
                 comp_animating,
@@ -206,7 +206,7 @@ impl WebFrameHost<'_> {
             let compositor_draws_own = self.r.app.compositor_draws_own();
             match classify_web_presented_record(WebPresentedRecordInput {
                 drawn: self.drawn,
-                animating: info.animating,
+                animating: info.animating || rt.tooltip_fading(),
                 text_fill_only_animating: rt.text_fill_only_animating(),
                 in_canvas_animating: self.in_canvas_animating,
                 in_canvas_visible: self.r.in_canvas.manager.has_visible(),
