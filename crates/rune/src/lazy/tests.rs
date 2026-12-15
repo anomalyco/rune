@@ -604,7 +604,7 @@ fn lazy_view_idle_branch_is_not_busy_while_placeholder_branch_is_busy() {
 }
 
 #[test]
-fn pre_settled_frame_zero_and_remount_same_attempt_suppress_announcements() {
+fn pre_settled_frame_zero_suppresses_boot_and_replacement_slot_announces() {
     use crate::LiveRegion;
 
     struct MountApp {
@@ -645,24 +645,12 @@ fn pre_settled_frame_zero_and_remount_same_attempt_suppress_announcements() {
     rt.frame(0.0);
     assert!(rt.take_announcements().is_empty(), "pre-settled frame 0 must suppress boot announcement");
 
-    // Subsequent commit on the same settled attempt stays silent.
+    // Subsequent commit on the same mounted node & settled attempt stays silent.
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
     assert!(rt.take_announcements().is_empty());
 
-    // Unmount and remount on the same settled attempt must NOT re-announce.
-    rt.update(|s, _| s.mounted = false);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.take_announcements().is_empty());
-    rt.update(|s, _| s.mounted = true);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.take_announcements().is_empty(),
-        "remounting on the same settled attempt must not re-announce"
-    );
-
-    // Settling a fresh attempt DOES announce once (Assertive for failure, Polite for ready),
-    // and unmounting + remounting after that still does not re-announce.
+    // Settling a fresh attempt on the same mounted region DOES announce once (Assertive).
     rt.update(|s, _| {
         let a2 = s.slot.retry(1.0).started_attempt().expect("attempt 2");
         assert!(s.slot.fail(a2, "503", 1.1).changed);
@@ -673,13 +661,211 @@ fn pre_settled_frame_zero_and_remount_same_attempt_suppress_announcements() {
     assert_eq!(anns[0].1, LiveRegion::Assertive);
     assert!(anns[0].0.contains("Report failed:"));
 
+    // Unmounting and mounting a replacement LazySlot at the same path gets a fresh NodeId, so
+    // its first settlement (Attempt(1)) is NEVER suppressed by the prior unmounted node.
     rt.update(|s, _| s.mounted = false);
-    rt.frame(1.0 / 60.0);
-    rt.update(|s, _| s.mounted = true);
     rt.frame(1.0 / 60.0);
     assert!(rt.take_announcements().is_empty());
 
-    // Size-lock sanity checks.
-    assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    rt.update(|s, _| {
+        let mut replacement: LazySlot<String, &'static str> = LazySlot::default();
+        let rep_a1 = replacement.load(2.0).started_attempt().expect("replacement attempt 1");
+        assert!(replacement.fail(rep_a1, "timeout", 2.1).changed);
+        s.slot = replacement;
+        s.mounted = true;
+    });
+    rt.frame(1.0 / 60.0);
+    let rep_anns = rt.take_announcements();
+    assert_eq!(rep_anns.len(), 1, "replacement slot at previously used path must announce Attempt(1)");
+    assert_eq!(rep_anns[0].1, LiveRegion::Assertive);
+    assert!(rep_anns[0].0.contains("timeout"));
+
+    // Extra commit on the replacement node stays silent.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Size-lock sanity checks (64-bit layout matching production).
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+    }
+}
+
+#[test]
+fn more_than_256_mounted_settled_regions_never_repeat_announcements() {
+    use crate::LiveRegion;
+
+    const COUNT: usize = 260;
+
+    struct ManyApp {
+        slots: Vec<LazySlot<usize, &'static str>>,
+        tick: usize,
+    }
+
+    fn view(s: &ManyApp, _: &mut Cx<ManyApp>) -> El {
+        let mut root = crate::col().size(400.0, 400.0).child(crate::text(format!("t{}", s.tick)));
+        for (idx, slot) in s.slots.iter().enumerate() {
+            root = root.child(
+                LazyView::new(slot)
+                    .region(format!("region-{idx}"), format!("Region {idx}"))
+                    .announce_ready(|v| format!("Region {v} ready"))
+                    .placeholder(|| crate::text("Loading"))
+                    .ready(|v| crate::text(format!("{v}")))
+                    .finish(),
+            );
+        }
+        root
+    }
+
+    let mut slots: Vec<LazySlot<usize, &'static str>> =
+        (0..COUNT).map(|_| LazySlot::default()).collect();
+    for slot in &mut slots {
+        drop(slot.load(0.0));
+    }
+
+    let mut rt = Runtime::new(
+        ManyApp { slots, tick: 0 },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Settle all 260 mounted regions simultaneously on a non-initial commit.
+    rt.update(|s, _| {
+        for (idx, slot) in s.slots.iter_mut().enumerate() {
+            let a = slot.active_attempt().expect("in-flight attempt");
+            assert!(slot.resolve(a, idx).changed);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.take_announcements().is_empty(), "initial settle pass should emit announcements");
+
+    // Repeated commits across all 260 mounted settled regions must emit ZERO repeat announcements.
+    for _ in 0..3 {
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.take_announcements().is_empty(),
+            "260 mounted settled regions must never evict each other or re-announce"
+        );
+    }
+
+    // Re-settling a single region announces ONLY that region.
+    rt.update(|s, _| {
+        let a2 = s.slots[0].reload(1.0).started_attempt().expect("reload attempt 2");
+        assert!(s.slots[0].resolve(a2, 999).changed);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.take_announcements(),
+        vec![("Region 999 ready".to_owned(), LiveRegion::Polite)]
+    );
+
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+}
+
+#[test]
+fn hidden_transparent_and_modal_obscured_settled_regions_do_not_announce() {
+    use crate::LiveRegion;
+
+    struct VisibilityApp {
+        transparent_slot: LazySlot<String, &'static str>,
+        behind_modal_slot: LazySlot<String, &'static str>,
+        inside_modal_slot: LazySlot<String, &'static str>,
+        modal_open: bool,
+    }
+
+    fn view(s: &VisibilityApp, _: &mut Cx<VisibilityApp>) -> El {
+        let mut root = crate::col()
+            .size(360.0, 200.0)
+            .child(
+                crate::col().opacity(0.0).child(
+                    LazyView::new(&s.transparent_slot)
+                        .region("transparent-panel", "Transparent")
+                        .announce_failed(|err| format!("Transparent failed: {err}"))
+                        .placeholder(|| crate::text("Loading transparent"))
+                        .failed(|err| crate::text(format!("{err}")))
+                        .finish(),
+                ),
+            )
+            .child(
+                LazyView::new(&s.behind_modal_slot)
+                    .region("bg-panel", "Background")
+                    .announce_failed(|err| format!("Background failed: {err}"))
+                    .placeholder(|| crate::text("Loading background"))
+                    .failed(|err| crate::text(format!("{err}")))
+                    .finish(),
+            );
+        if s.modal_open {
+            root = root.child(
+                crate::col()
+                    .key("active-dialog")
+                    .role("dialog")
+                    .label("Confirm")
+                    .modal_trap()
+                    .size(200.0, 120.0)
+                    .child(
+                        LazyView::new(&s.inside_modal_slot)
+                            .region("modal-panel", "Dialog Details")
+                            .announce_failed(|err| format!("Dialog failed: {err}"))
+                            .placeholder(|| crate::text("Loading dialog"))
+                            .failed(|err| crate::text(format!("{err}")))
+                            .finish(),
+                    ),
+            );
+        }
+        root
+    }
+
+    let mut transparent_slot = LazySlot::default();
+    let mut behind_modal_slot = LazySlot::default();
+    let mut inside_modal_slot = LazySlot::default();
+    drop(transparent_slot.load(0.0));
+    drop(behind_modal_slot.load(0.0));
+    drop(inside_modal_slot.load(0.0));
+
+    let mut rt = Runtime::new(
+        VisibilityApp {
+            transparent_slot,
+            behind_modal_slot,
+            inside_modal_slot,
+            modal_open: true,
+        },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Fail both the opacity(0.0) region and the modal-obscured background region: neither may
+    // announce while hidden or obscured behind the active modal dialog.
+    rt.update(|s, _| {
+        let a_t = s.transparent_slot.active_attempt().expect("transparent attempt");
+        assert!(s.transparent_slot.fail(a_t, "t-err", 0.1).changed);
+        let a_b = s.behind_modal_slot.active_attempt().expect("background attempt");
+        assert!(s.behind_modal_slot.fail(a_b, "bg-err", 0.1).changed);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.take_announcements().is_empty(),
+        "settled LazyView inside opacity(0.0) or behind open modal must not announce"
+    );
+
+    // A settled LazyView INSIDE the active modal dialog DOES announce once.
+    rt.update(|s, _| {
+        let a_m = s.inside_modal_slot.active_attempt().expect("modal attempt");
+        assert!(s.inside_modal_slot.fail(a_m, "modal-err", 0.2).changed);
+    });
+    rt.frame(1.0 / 60.0);
+    let modal_anns = rt.take_announcements();
+    assert_eq!(modal_anns.len(), 1);
+    assert_eq!(modal_anns[0].1, LiveRegion::Polite);
+    assert!(modal_anns[0].0.contains("Dialog failed:"));
 }

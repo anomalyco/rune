@@ -256,33 +256,6 @@ impl RuntimeCore {
         self.tree.nodes = nodes;
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
-        let a11y_active = self.host.a11y().is_some();
-        for (i, node) in self.tree.nodes[..present_len].iter().enumerate() {
-            let Some(ann) = node
-                .a11y
-                .more
-                .as_deref()
-                .and_then(|m| m.settle_announce.as_deref())
-            else {
-                continue;
-            };
-            let suppressed =
-                std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
-                    let cur = &self.tree.nodes[k];
-                    cur.inert() || cur.hidden() || cur.a11y.hidden
-                });
-            if suppressed {
-                continue;
-            }
-            self.host.announcement.note_region_settle(
-                node.path.as_str(),
-                ann.attempt,
-                &ann.text,
-                ann.how,
-                first,
-                a11y_active,
-            );
-        }
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {
@@ -399,6 +372,7 @@ impl RuntimeCore {
         self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
+        self.sync_settle_announcements(present_len, first);
         self.tree.built = false;
         self.subscribe_live();
         if let Some(path) = rebound_press {
@@ -469,6 +443,64 @@ impl RuntimeCore {
         }
         let space_cb = self.sync_armed_space(app);
         modal_cb || step_cb || follows_cb || space_cb || self.kbd.focus_request.is_some()
+    }
+
+    fn sync_settle_announcements(&mut self, present_len: usize, initial_commit: bool) {
+        self.host.announcement.begin_region_settle_pass();
+        let has_any = self.tree.nodes[..present_len]
+            .iter()
+            .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some()));
+        if !has_any {
+            self.host.announcement.prune_settled_regions();
+            return;
+        }
+        let view = self.semantic_view();
+        let modal_mask = view.active_modal().and_then(|_| crate::a11y::node::modal_mask(view));
+        let mut candidates: Vec<(NodeId, u64, usize)> = Vec::new();
+        for (i, node) in self.tree.nodes[..present_len].iter().enumerate() {
+            let Some(ann) = node
+                .a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.settle_announce.as_deref())
+            else {
+                continue;
+            };
+            if !crate::a11y::node::in_tree_visible(view, i) {
+                continue;
+            }
+            let inert = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+                .any(|k| self.tree.nodes[k].inert());
+            if inert {
+                continue;
+            }
+            if view.active_modal().is_some()
+                && !view.modal_member(i)
+                && !modal_mask.as_ref().is_some_and(|m| m.visible(i))
+            {
+                continue;
+            }
+            candidates.push((node.id, ann.attempt, i));
+        }
+        let a11y_active = self.host.a11y().is_some();
+        for (id, attempt, i) in candidates {
+            if let Some(ann) = self.tree.nodes[i]
+                .a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.settle_announce.as_deref())
+            {
+                self.host.announcement.note_region_settle(
+                    id,
+                    attempt,
+                    &ann.text,
+                    ann.how,
+                    initial_commit,
+                    a11y_active,
+                );
+            }
+        }
+        self.host.announcement.prune_settled_regions();
     }
 }
 

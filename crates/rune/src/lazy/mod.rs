@@ -229,8 +229,8 @@ impl<'a, T, E> LazyView<'a, T, E> {
     /// Queues a one-shot [`crate::LiveRegion::Polite`] announcement when the slot settles into
     /// [`LazyState::Failed`] on a non-initial commit.
     ///
-    /// Deduplicated per `(region, settled_attempt)` across extra commits and unmount/remount
-    /// cycles, and suppressed on the initial frame when the slot starts pre-settled. Only runs
+    /// Deduplicated per mounted region instance and settled attempt across extra commits, and
+    /// suppressed on the initial frame when the slot starts pre-settled. Only runs
     /// `f` while the slot is failed with a settled attempt.
     pub fn announce_failed<S: Into<String>>(
         self,
@@ -260,8 +260,8 @@ impl<'a, T, E> LazyView<'a, T, E> {
     /// Queues a one-shot [`crate::LiveRegion::Polite`] announcement when the slot settles into
     /// [`LazyState::Ready`] on a non-initial commit.
     ///
-    /// Deduplicated per `(region, settled_attempt)` across extra commits and unmount/remount
-    /// cycles, and suppressed on the initial frame when the slot starts pre-settled. Only runs
+    /// Deduplicated per mounted region instance and settled attempt across extra commits, and
+    /// suppressed on the initial frame when the slot starts pre-settled. Only runs
     /// `f` while the slot is ready with a settled attempt.
     pub fn announce_ready<S: Into<String>>(self, f: impl FnOnce(&'a T) -> S) -> Self {
         self.announce_ready_with(crate::LiveRegion::Polite, f)
