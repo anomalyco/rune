@@ -17,7 +17,7 @@ use super::{
     evict_to, retain_shapes,
 };
 use crate::layout::shaper_gauge;
-use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
+use crate::{Ink, Layout, ParagraphLayout, TextStyle, TextSystem, shape_key};
 
 /// Maximum commits a steady-state [`TextSystem::touch_kept_layouts`] scan may be deferred before
 /// running a full pass.
@@ -237,6 +237,13 @@ impl TextSystem {
         self.trim_caches(TrimMode::IdleRestHeldOnly)
     }
 
+    /// Shrinks an oversized `Vec<Paragraph>` buffer on a uniquely held [`ParagraphLayout`] in
+    /// place during idle rest while preserving its `Rc` identities, layout id, and cache entry.
+    #[doc(hidden)]
+    pub fn trim_idle_paragraph_layout(&mut self, laid: &mut Rc<ParagraphLayout>) -> bool {
+        self.paragraphs.trim_idle_held(laid, &mut self.last_paragraphs)
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): on native
     /// desktop enforces each cache's stale byte budget and commit-age limit while keeping
     /// last-commit, mounted held (`Rc::strong_count > 1`), and recently visited inactive-tab
@@ -415,6 +422,9 @@ impl TextSystem {
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
+        if mode == TrimMode::IdleRest {
+            self.paragraphs.trim_idle_unpinned();
+        }
         if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
         }

@@ -418,6 +418,18 @@ impl ParagraphLayout {
     #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }
     #[inline] pub(crate) fn set_tracked_bytes(&self, bytes: u32) { if let Some(k) = self.keyed.as_ref() { k.tracked_bytes.set(bytes); } }
 
+    /// Target `Vec<Paragraph>` capacity when idle-trimming an oversized paragraph table.
+    #[doc(hidden)]
+    #[inline]
+    pub fn idle_trim_target(&self) -> Option<usize> {
+        pool::idle_paragraph_trim_target(self.paragraphs.len(), self.paragraphs.capacity())
+    }
+
+    #[inline]
+    pub(crate) fn cache_key_hint(&self) -> Option<u64> {
+        self.lazy.as_deref().map(|lz| lz.cache_key)
+    }
+
     #[inline]
     pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
         shaped_bytes + shaped_count.saturating_sub(1) * 32 + (para_len * size_of::<Paragraph>()).div_ceil(64)
