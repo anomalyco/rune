@@ -410,10 +410,20 @@ fn armed_space_on_inline_link_cancels_when_tab_moves_to_next_link() {
 
 #[test]
 fn live_only_on_pressing_change_does_not_suppress_on_press_view_rebuild() {
+    let mut probe = Tx::default();
+    probe.live_only();
+    probe.local_only();
+    let saved = crate::el::take_chain_flags(&mut probe);
+    assert_eq!(saved, (true, true));
+    assert!(!probe.live_only && !probe.local_only, "take_chain_flags must clear both flags");
+    crate::el::merge_chain_flags(&mut probe, saved);
+    assert!(!probe.live_only && !probe.local_only, "non-local follow-up must clear both flags");
+
     #[derive(Default)]
     struct LivePressApp {
         count: usize,
         pressing: Vec<bool>,
+        leaked_flags: bool,
     }
 
     fn view(s: &LivePressApp, _: &mut Cx<LivePressApp>) -> El {
@@ -427,8 +437,12 @@ fn live_only_on_pressing_change_does_not_suppress_on_press_view_rebuild() {
                 .on_pressing_change(|st: &mut LivePressApp, on, tx| {
                     st.pressing.push(on);
                     tx.live_only();
+                    tx.local_only();
                 })
-                .on_press(|st: &mut LivePressApp| st.count += 1),
+                .on_press(|st: &mut LivePressApp, tx: &mut Tx| {
+                    st.leaked_flags |= tx.live_only || tx.local_only;
+                    st.count += 1;
+                }),
         )
     }
 
@@ -447,6 +461,7 @@ fn live_only_on_pressing_change_does_not_suppress_on_press_view_rebuild() {
     rt.frame(0.0);
     assert_eq!(rt.state.pressing, [true, false]);
     assert_eq!(rt.state.count, 1);
+    assert!(!rt.state.leaked_flags, "on_pressing_change live_only/local_only must not leak into on_press");
     assert!(
         rt.stats.commits > commits_before,
         "passive on_pressing_change(false) calling tx.live_only() must not suppress on_press view rebuild"
