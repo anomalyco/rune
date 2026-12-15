@@ -280,13 +280,7 @@ impl RuntimeCore {
         let d = self.down_drag(ti, x, y, clicks, touch);
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
-        if on_down {
-            let point = self.pointer_event(ti, x, y).with_touch(false);
-            self.frame.queue.push_press(
-                Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks),
-                activation,
-            );
-        }
+        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, false, None)
             .pressed_on_down(on_down)
             .activation(activation)
@@ -295,6 +289,12 @@ impl RuntimeCore {
         held.touch = touch;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if let Some(point) = on_down_point {
+            self.frame.queue.push_press(
+                Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks),
+                activation,
+            );
+        }
         if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

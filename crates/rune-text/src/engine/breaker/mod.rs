@@ -415,6 +415,7 @@ struct LineSink<'a> {
     line_y: f64,
     gap_cursor: usize,
     line_gaps: &'a [(usize, f64)],
+    isolate_cursor: align::IsolateCursor,
 }
 
 impl<'a> LineSink<'a> {
@@ -464,7 +465,7 @@ impl<'a> LineSink<'a> {
         let para_level = self.shaped.paragraph_level_at_byte(line_range.0);
 
         // Apply line-local UAX #9 Rule L1 BEFORE hanging whitespace & L2 visual reorder.
-        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level, matches!(reason, BreakReason::Regular | BreakReason::Emergency));
+        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level, matches!(reason, BreakReason::Regular | BreakReason::Emergency), &mut self.isolate_cursor);
 
         let overflow = match reason {
             BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
@@ -603,6 +604,7 @@ fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     let mut sink = LineSink {
         shaped, lines, line_byte_ranges, items, glyph_slices, line_extras, large_line_item_lens,
         line_y: params.y_frac, gap_cursor: 0, line_gaps: params.line_gaps,
+        isolate_cursor: align::IsolateCursor::default(),
     };
     let mut cur = BreakerCursor::default();
     cur.reset_for_line(shaped);
@@ -751,6 +753,8 @@ fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     if cur.has_content() || sink.lines.is_empty() || trailing_after_nl {
         sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
     }
+    #[cfg(test)]
+    align::record_last_isolate_visits(sink.isolate_cursor.visits);
 
     let (mut width, mut full_width) = (0.0_f32, 0.0_f32);
     for (idx, line) in sink.lines.iter().enumerate() {

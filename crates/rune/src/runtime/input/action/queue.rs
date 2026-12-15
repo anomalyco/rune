@@ -134,6 +134,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) action: Action,
     pub(in crate::runtime) at: Option<Instant>,
     pub(in crate::runtime) input: bool,
+    pub(in crate::runtime) space_suppressed: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
     pub(in crate::runtime) mods_snapshot: Option<ModifiersSnapshot>,
@@ -148,6 +149,7 @@ impl Queued {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation: None,
             a11y_fence: None,
             mods_snapshot: None,
@@ -274,6 +276,7 @@ impl ActionQueue {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation,
             a11y_fence: None,
             mods_snapshot: None,
@@ -291,10 +294,44 @@ impl ActionQueue {
             action,
             at,
             input,
+            space_suppressed: false,
             press_activation: None,
             a11y_fence: Some(fence),
             mods_snapshot: None,
         });
+    }
+    /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
+    /// superseded by a subsequent pointer or touch press, preserving any already-completed
+    /// `Space-down -> Space-up` pair queued ahead of an independent click in the same frame.
+    pub(in crate::runtime) fn suppress_queued_space(&mut self) {
+        for q in self.items.iter_mut().rev() {
+            let is_space_up = match &q.action {
+                Action::KeyUp(ev) => matches!(&ev.key, crate::Key::Text(t) if t == " "),
+                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
+                    *key == crate::PhysicalKeyCode::Space
+                        || fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                }
+                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => true,
+                _ => false,
+            };
+            if is_space_up {
+                break;
+            }
+            let is_space_down = match &q.action {
+                Action::Key { ev, repeat: false, .. } => {
+                    ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                }
+                Action::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, .. }, fb, _) => {
+                    fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| {
+                        ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                    })
+                }
+                _ => false,
+            };
+            if is_space_down {
+                q.space_suppressed = true;
+            }
+        }
     }
     /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been
     /// stamped, preserving arrival-time modifier state ahead of a subsequent transition.
@@ -712,6 +749,7 @@ pub(in crate::runtime) fn order_drag_ends(
         action: Action::DragEnd(path, outcome),
         at: None,
         input: true,
+        space_suppressed: false,
         press_activation: None,
         a11y_fence: None,
         mods_snapshot: None,

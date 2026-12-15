@@ -56,6 +56,8 @@ mod custom_tests;
 mod fit_tests;
 #[cfg(test)]
 mod resize_tests;
+#[cfg(test)]
+mod selection_tests;
 
 pub use fit::ColumnFit;
 pub use rune_headless::table::SortDir;

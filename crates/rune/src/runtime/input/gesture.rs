@@ -647,6 +647,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.record_raw_pointer_button(button, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return;
         }
         let (x, y) = self.locked_point(x, y);
@@ -654,7 +655,7 @@ impl RuntimeCore {
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
+        if self.pointer.autoscroll_press(button) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
         let activation = Some(self.classify_mouse_press());
         let prev_pos = self.pointer.pos;
@@ -663,11 +664,11 @@ impl RuntimeCore {
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
-        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { self.pointer.clear_press_clicks(); return; }
+        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary_paste;
         self.dismiss_help();
-        if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
+        if self.modal_blocking_point(x, y).is_some() { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent())
@@ -681,6 +682,7 @@ impl RuntimeCore {
                 h.on_middle_press.is_some().then_some((i, None))
             });
         let Some((i, link)) = target else {
+            let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
             let chain = self.gesture_chain_from(self.raw_chain_start(x, y), |g| g.button.is_some());
             if !chain.is_empty() {
@@ -695,11 +697,12 @@ impl RuntimeCore {
         let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
+        let has_drag = drag_handler.is_some();
         let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
