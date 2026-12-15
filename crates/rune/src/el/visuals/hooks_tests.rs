@@ -3,7 +3,7 @@
 
 use crate::{
     ActionHandler, BackdropBlur, BlendMode, Color, ElementShader, GrowthSpec, KeyHandler,
-    MotionBlur, ScrollFade, ShaderSpec, col, el,
+    MotionBlur, ScrollFade, ShaderSpec, Tx, col, el,
 };
 
 #[test]
@@ -73,13 +73,13 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
         "El::on_press must register LAYER_EFFECTS_HOOK"
     );
 
-    let _key = KeyHandler::new(|_: &mut (), _, _| false);
+    let _key = KeyHandler::new(|_: &mut (), _, _: &mut Tx| false);
     assert!(
         rune_render::layers::layer_effects_registered(),
         "KeyHandler::new must register LAYER_EFFECTS_HOOK"
     );
 
-    let _action = ActionHandler::new(|_: &mut (), _| false);
+    let _action = ActionHandler::new(|_: &mut (), _: &mut Tx| false);
     assert!(
         rune_render::layers::layer_effects_registered(),
         "ActionHandler::new must register LAYER_EFFECTS_HOOK"
