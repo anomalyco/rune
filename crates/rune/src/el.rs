@@ -86,6 +86,7 @@ pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
+pub use focus::{FocusGroupAxis, FocusGroupMove};
 pub(crate) use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handlers::ActionFn;
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersRare, IntersectionObserver, ModifiedPress};

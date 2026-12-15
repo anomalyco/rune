@@ -1,7 +1,11 @@
 //! What `El` holds for focus and keys: `FocusSpec`, kept behind `Cold` because most elements set none of it.
 
+mod group;
 mod modal;
 mod ring;
+
+pub use group::{FocusGroupAxis, FocusGroupMove};
+pub(crate) use group::FocusGroupMoveFn;
 
 use std::rc::Rc;
 
@@ -55,6 +59,12 @@ pub(crate) struct FocusSpec {
     pub tab_always: bool,
     pub order: i32,
     pub group: bool,
+    /// [`crate::El::focus_group_axis`]: arrow-key axis override for roving [`crate::El::focus_group`].
+    pub group_axis: FocusGroupAxis,
+    /// [`crate::El::focus_group_wrap`]: wrap-around override for roving [`crate::El::focus_group`].
+    pub group_wrap: Option<bool>,
+    /// [`crate::El::on_focus_group_move`] / [`crate::El::on_focus_group_move_handler`].
+    pub on_group_move: Option<FocusGroupMoveFn>,
     /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
     /// focusable descendants while keeping all controls as normal Tab stops.
     pub directional: bool,
@@ -134,6 +144,9 @@ impl crate::cold::Empty for FocusSpec {
         tab_always: false,
         order: 0,
         group: false,
+        group_axis: FocusGroupAxis::Auto,
+        group_wrap: None,
+        on_group_move: None,
         directional: false,
         selected: false,
         reveal_selected: false,
