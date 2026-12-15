@@ -568,29 +568,6 @@ pub(crate) fn system_csd_corner_radius(
 }
 
 /// Probes once per process whether the Wayland compositor lacks `zxdg_decoration_manager_v1`.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-#[allow(unsafe_code)]
-fn wayland_needs_own_frame(display: raw_window_handle::WaylandDisplayHandle) -> bool {
-    use wayland_backend::client::Backend;
-    use wayland_client::globals::{GlobalListContents, registry_queue_init};
-    use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::{Connection, Dispatch, QueueHandle};
-
-    struct Probe;
-    impl Dispatch<WlRegistry, GlobalListContents> for Probe {
-        fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
-    }
-
-    static WAYLAND_NEEDS_OWN_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WAYLAND_NEEDS_OWN_FRAME.get_or_init(|| {
-        // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
-        // outlives every window; a foreign backend never closes it.
-        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-        let Ok((globals, _queue)) = registry_queue_init::<Probe>(&Connection::from_backend(backend)) else { return false };
-        !globals.contents().with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
-    })
-}
-
 /// Whether a Wayland window uses Rune's GPU system CSD frame (no custom `App::titlebar` and
 /// not borderless), so its surface keeps alpha for `csd_corners` rounded bottom corners.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -599,44 +576,35 @@ pub(crate) fn wayland_uses_system_csd(
     titlebar: Option<crate::Titlebar>,
     borderless: bool,
 ) -> bool {
-    if borderless || titlebar.is_some() {
+    use winit::platform::wayland::WindowExtWayland;
+    if borderless || titlebar.is_some() || !window.is_wayland() {
         return false;
     }
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-    let Some(RawDisplayHandle::Wayland(w)) = window.display_handle().ok().map(|d| d.as_raw()) else {
-        return false;
-    };
     let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
-    decide_own_frame(None, forced, true, || wayland_needs_own_frame(w))
+    decide_own_frame(None, forced, true, || !window.has_server_decorations())
 }
 
 /// Whether a Linux window created with `titlebar` on `event_loop`'s display gets Rune's own frame:
 /// - `RUNE_LINUX_FRAME=0` keeps the native/winit frame whatever the app asks.
 /// - `RUNE_LINUX_FRAME=1` draws Rune's own frame on both Wayland and X11.
 /// - `Titlebar::own_frame(true)` draws Rune's own frame on both Wayland and X11.
-/// - Otherwise Wayland probes `zxdg_decoration_manager_v1` once per process (true when absent,
-///   as on GNOME — both for `App::titlebar` overlays and default system CSD headerbars) and X11
-///   keeps the native frame.
+/// - Otherwise Wayland checks `rune-window`'s live `zxdg_decoration_manager_v1` global (true when
+///   absent, as on GNOME — both for `App::titlebar` overlays and default system CSD headerbars)
+///   and X11 keeps the native frame.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn choose(
     event_loop: &winit::event_loop::ActiveEventLoop,
     titlebar: Option<crate::Titlebar>,
 ) -> bool {
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    use winit::platform::x11::ActiveEventLoopExtX11;
 
-    let display = event_loop.display_handle().ok().map(|d| d.as_raw());
-    let (supported_display, wayland_display) = match display {
-        Some(RawDisplayHandle::Wayland(w)) => (true, Some(w)),
-        Some(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => (true, None),
-        _ => (false, None),
-    };
-    if !supported_display {
+    let wayland = event_loop.is_wayland();
+    if !wayland && !event_loop.is_x11() {
         return false;
     }
     let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
-    decide_own_frame(titlebar, forced, wayland_display.is_some(), || {
-        wayland_display.is_some_and(wayland_needs_own_frame)
-    })
+    decide_own_frame(titlebar, forced, wayland, || !event_loop.has_server_decorations())
 }
 
 /// Whether the Wayland compositor draws server-side decorations without exterior grab borders

@@ -78,9 +78,11 @@ pub fn set_texture_purgeable(
         // mutating `wgpu` ownership invariants; its `raw_handle()` is a live `MTLTexture` object
         // conforming to `MTLResource`, and `setPurgeableState:` takes/returns `NSUInteger`.
         if let Some(hal) = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() } {
+            // SAFETY: `hal.raw_handle()` is a live Objective-C `MTLTexture` object.
             let raw_obj: &objc2::runtime::AnyObject = unsafe {
                 &*std::ptr::from_ref(hal.raw_handle()).cast::<objc2::runtime::AnyObject>()
             };
+            // SAFETY: `MTLTexture` conforms to `MTLResource` and implements `setPurgeableState:`.
             let prev: usize =
                 unsafe { objc2::msg_send![raw_obj, setPurgeableState: state.to_mtl_raw()] };
             return Some(PurgeableState::from_mtl_raw(prev));

@@ -9,7 +9,7 @@ pub(crate) mod poll_loop;
 pub mod wayland;
 #[cfg(feature = "x11")]
 pub mod x11;
-pub(crate) mod xkb;
+pub mod xkb;
 
 #[cfg(test)]
 mod tests;

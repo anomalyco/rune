@@ -190,7 +190,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
     /// Connects to the X11 server, verifies `libxkbcommon-x11`, and initializes optional XIM.
     pub fn new() -> Result<Self, EventLoopError> {
         let xconn = Arc::new(XConnection::connect().map_err(EventLoopError::Os)?);
-        let xkb = xkb::Context::from_x11_xkb(xconn.xcb().get_raw_xcb_connection())
+        let xkb = xkb::KeyboardContext::from_x11_xkb(xconn.xcb().get_raw_xcb_connection())
             .map_err(|err| EventLoopError::Os(OsError::new(err.message())))?;
         xconn.select_xkb_events();
 
@@ -224,6 +224,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
         });
         let processor = X11EventProcessor::new(Arc::clone(&xconn), xkb, xim, ime_rx);
         let owned_display = X11OwnedDisplay::new(Arc::clone(&xconn));
+        super::ops::register_primary_xconn(&xconn);
 
         Ok(Self {
             xconn,

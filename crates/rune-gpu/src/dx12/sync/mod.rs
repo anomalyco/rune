@@ -311,6 +311,8 @@ impl Dx12SyncState {
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
             retained,
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
         }))
     }
 }
@@ -357,6 +359,24 @@ impl Dx12Queue {
         // SAFETY: `self.sync.queue` and `fence` are live COM objects on compatible devices.
         unsafe { self.sync.queue.Wait(fence, value) }
             .map_err(|e| Dx12Error::from_win("ID3D12CommandQueue::Wait", &e))
+    }
+
+    pub fn wait_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.queue_wait_fence(fence, value)
+    }
+
+    pub fn signal_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
+        self.queue_signal_fence(fence, value)
+    }
+
+    /// Returns nanoseconds per GPU timestamp tick via `ID3D12CommandQueue::GetTimestampFrequency`.
+    #[must_use]
+    pub fn get_timestamp_period(&self) -> f32 {
+        // SAFETY: `GetTimestampFrequency` is a read-only query on a live direct command queue.
+        match unsafe { self.sync.queue.GetTimestampFrequency() } {
+            Ok(freq) if freq > 0 => (1_000_000_000.0_f64 / freq as f64) as f32,
+            _ => 1.0,
+        }
     }
 
     pub fn queue_signal_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
@@ -427,6 +447,7 @@ impl Dx12Queue {
     ) -> Result<types::SubmissionIndex, Dx12Error> {
         let user_buffers: Vec<Dx12CommandBuffer> = command_buffers.into_iter().collect();
         let mut dropped_list_refs: Vec<Option<ID3D12CommandList>> = Vec::new();
+        let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let result = {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.sync.removal_fence.is_removed(&self.sync.device) {
@@ -500,6 +521,19 @@ impl Dx12Queue {
                 }
                 Err(e)
             } else {
+                // P1-8: bind encoder-staged map & work-done callbacks to this exact submission serial.
+                let mut staged_maps = Vec::new();
+                let mut staged_work = Vec::new();
+                for cb in &mut submitted_buffers {
+                    staged_maps.append(&mut cb.pending_maps);
+                    staged_work.append(&mut cb.pending_work_done);
+                }
+                if !staged_work.is_empty() {
+                    let mut wq = self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                    for cb in staged_work {
+                        wq.push(PendingWorkCallback { submission: serial, callback: cb });
+                    }
+                }
                 if !submitted_buffers.is_empty() {
                     self.sync
                         .in_flight
@@ -507,10 +541,19 @@ impl Dx12Queue {
                         .unwrap_or_else(|e| e.into_inner())
                         .push_back(InFlightSubmission { serial, buffers: submitted_buffers });
                 }
+                for m in staged_maps {
+                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {
+                        immediate_callbacks.push(cb);
+                    }
+                }
                 Ok(types::SubmissionIndex::new(serial))
             }
         };
         drop(dropped_list_refs);
+        // P1-3: invoke any immediately-ready map callbacks strictly OUTSIDE submit_lock!
+        for cb in immediate_callbacks {
+            cb();
+        }
         result
     }
 }

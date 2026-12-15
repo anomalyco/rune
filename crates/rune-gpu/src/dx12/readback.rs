@@ -286,30 +286,39 @@ impl Dx12Buffer {
         self.schedule_map(mode, range, next_submission, callback);
     }
 
-    fn schedule_map(
+    pub(crate) fn schedule_map(
         &self,
         mode: types::MapMode,
         range: Range<u64>,
         submission: u64,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
+        if let Some(immediate) = self.schedule_map_deferred(mode, range, submission, callback) {
+            immediate();
+        }
+    }
+
+    /// Schedules a buffer map without invoking any immediate callback under caller locks;
+    /// returns any ready callback for the caller to run strictly after releasing all locks (P1-3).
+    pub(crate) fn schedule_map_deferred(
+        &self,
+        mode: types::MapMode,
+        range: Range<u64>,
+        submission: u64,
+        callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size() {
-            callback(Err(types::BufferAsyncError));
-            return;
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
         let valid_usage = match mode {
             types::MapMode::Read => self.usage.contains(types::BufferUsages::MAP_READ),
             types::MapMode::Write => self.usage.contains(types::BufferUsages::MAP_WRITE),
         };
         if !valid_usage {
-            callback(Err(types::BufferAsyncError));
-            return;
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
         let already_done = match self.sync.fence.reached(&self.sync.device) {
-            None => {
-                callback(Err(types::BufferAsyncError));
-                return;
-            }
+            None => return Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             Some(done) => done >= submission,
         };
         let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -324,8 +333,8 @@ impl Dx12Buffer {
             })
         };
         match effect {
-            BufferMapEffect::CompleteOk => callback(Ok(())),
-            BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
+            BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
+            BufferMapEffect::CompleteErr => Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             BufferMapEffect::AwaitSubmission {
                 submission: sub,
                 generation: expected_gen,
@@ -360,8 +369,9 @@ impl Dx12Buffer {
                             }
                         }),
                     });
+                None
             }
-            BufferMapEffect::IgnoreStale | BufferMapEffect::None => {}
+            BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
         }
     }
 

@@ -14,7 +14,9 @@ pub mod command;
 pub mod descriptors;
 pub mod device;
 pub mod instance;
+pub mod exports;
 pub mod pipeline;
+pub mod query;
 pub mod readback;
 pub mod surface;
 pub mod swapchain;
@@ -52,6 +54,7 @@ pub use pipeline::{
     RenderPipelineDesc, ShaderError, VertexBufferDesc, VulkanComputePipeline,
     VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
+pub use query::{VulkanExternalTexture, VulkanQuerySet};
 pub use readback::{
     BufferMapState, MapGeneration, MappedLease, MappedLeaseMut, UploadRef, UploadRing,
     UploadSliceGuard, VulkanBuffer,

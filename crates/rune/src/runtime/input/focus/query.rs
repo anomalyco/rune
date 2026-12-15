@@ -319,6 +319,16 @@ impl RuntimeCore {
         self.kbd.allowed(&self.tree.nodes, i)
     }
 
+    /// Whether press activation is disabled on node `i`: true when `i` or an ancestor is
+    /// hard-disabled (`El::disabled`) or marked `El::aria_disabled(true)` without opting into
+    /// `El::aria_disabled_pressable(true)`.
+    pub(crate) fn node_press_disabled(&self, i: usize) -> bool {
+        ancestor_indices(&self.tree.nodes, Some(i)).any(|k| {
+            let n = &self.tree.nodes[k];
+            n.focus.disabled || (n.a11y.disabled && !n.a11y.disabled_pressable())
+        })
+    }
+
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     pub(crate) fn takes_focus(&self, n: &Node) -> bool {
         if n.focus.disabled || n.focus.opt_out {

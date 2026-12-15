@@ -178,7 +178,7 @@ pub fn dispatch_overhead() {
     // work before `uniforms` and `target` drop and mark their Metal storage purgeable-empty.
     struct DrainBeforeDrop<'a>(&'a wgpu::Device);
     impl Drop for DrainBeforeDrop<'_> {
-        fn drop(&mut self) { let _ = self.0.poll(wgpu::PollType::wait_indefinitely()); }
+        fn drop(&mut self) { self.0.poll(wgpu::PollType::wait_indefinitely()).ok(); }
     }
     let _drain = DrainBeforeDrop(&device);
     let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();

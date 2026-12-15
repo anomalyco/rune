@@ -541,6 +541,121 @@ impl Dx12Surface {
     pub fn is_dcomp_bound(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).dcomp.is_bound()
     }
+
+    #[must_use]
+    pub fn get_capabilities(&self, _adapter: &crate::dx12::device::Dx12Adapter) -> types::SurfaceCapabilities {
+        let mut present_modes = vec![types::PresentMode::Fifo, types::PresentMode::Mailbox];
+        if self.supports_allow_tearing {
+            present_modes.push(types::PresentMode::Immediate);
+        }
+        let alpha_modes = match self.target {
+            SurfaceTargetKind::ExternalVisual(_) => {
+                vec![types::CompositeAlphaMode::PreMultiplied, types::CompositeAlphaMode::Opaque]
+            }
+            SurfaceTargetKind::Hwnd(_) => {
+                vec![types::CompositeAlphaMode::Opaque, types::CompositeAlphaMode::PreMultiplied]
+            }
+        };
+        let formats = vec![
+            types::TextureFormat::Bgra8UnormSrgb,
+            types::TextureFormat::Bgra8Unorm,
+            types::TextureFormat::Rgba8UnormSrgb,
+            types::TextureFormat::Rgba8Unorm,
+            types::TextureFormat::Rgb10a2Unorm,
+            types::TextureFormat::Rgba16Float,
+        ];
+        let format_capabilities = formats
+            .iter()
+            .map(|&format| types::SurfaceFormatCapabilities {
+                format,
+                color_spaces: match format {
+                    types::TextureFormat::Rgba16Float => {
+                        types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                    }
+                    types::TextureFormat::Rgb10a2Unorm => {
+                        types::SurfaceColorSpaces::SRGB | types::SurfaceColorSpaces::BT2100_PQ
+                    }
+                    _ => types::SurfaceColorSpaces::SRGB,
+                },
+            })
+            .collect();
+        types::SurfaceCapabilities {
+            formats,
+            format_capabilities,
+            present_modes,
+            alpha_modes,
+            usages: types::TextureUsages::RENDER_ATTACHMENT
+                | types::TextureUsages::COPY_SRC
+                | types::TextureUsages::COPY_DST,
+        }
+    }
+
+    #[must_use]
+    pub fn get_default_config(
+        &self,
+        adapter: &crate::dx12::device::Dx12Adapter,
+        width: u32,
+        height: u32,
+    ) -> Option<types::SurfaceConfiguration> {
+        let caps = self.get_capabilities(adapter);
+        Some(types::SurfaceConfiguration {
+            usage: types::TextureUsages::RENDER_ATTACHMENT,
+            format: *caps.formats.first()?,
+            color_space: Default::default(),
+            width,
+            height,
+            present_mode: *caps.present_modes.first()?,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: *caps.alpha_modes.first()?,
+            view_formats: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn display_hdr_info(&self) -> types::DisplayHdrInfo {
+        types::DisplayHdrInfo::default()
+    }
+
+    #[must_use]
+    pub fn buffer_count(&self) -> Option<u32> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.state {
+            SwapchainState::Configured(sc) => Some(sc.buffers.len() as u32),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn waitable_handle(&self) -> Option<HANDLE> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.state {
+            SwapchainState::Configured(sc) => sc.waitable.as_ref().map(|w| w.0),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn last_present_count(&self) -> Option<u32> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.state {
+            // SAFETY: `GetLastPresentCount` is a read-only query on a live `IDXGISwapChain3`.
+            SwapchainState::Configured(sc) => unsafe { sc.raw.GetLastPresentCount() }.ok(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &guard.state {
+            SwapchainState::Configured(sc) => {
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                // SAFETY: `GetFrameStatistics` writes into `stats` on a live `IDXGISwapChain3`.
+                unsafe { sc.raw.GetFrameStatistics(&mut stats) }.ok().map(|()| stats)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Acquired back buffer returned by [`Dx12Surface::get_current_texture`].

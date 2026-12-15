@@ -41,7 +41,7 @@ pub(crate) struct KeyboardData {
 /// Per-seat keyboard state including XKB context and active repeat timer.
 pub(crate) struct KeyboardState {
     pub(crate) keyboard: WlKeyboard,
-    pub(crate) xkb: xkb::Context,
+    pub(crate) xkb: xkb::KeyboardContext,
     pub(crate) focused_window: Option<WindowId>,
     pub(crate) repeat_info: RepeatInfo,
     pub(crate) current_repeat: Option<u32>,
@@ -50,7 +50,7 @@ pub(crate) struct KeyboardState {
 
 impl KeyboardState {
     pub(crate) fn new(keyboard: WlKeyboard) -> Option<Self> {
-        let xkb = xkb::Context::new().ok()?;
+        let xkb = xkb::KeyboardContext::new().ok()?;
         Some(Self {
             keyboard,
             xkb,
@@ -149,6 +149,9 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         let seat_id = data.seat.id();
+        let Some(seat_global) = state.seats.get(&seat_id).map(|s| s.global_name) else {
+            return;
+        };
         let Some(seat) = state.seats.get_mut(&seat_id) else {
             return;
         };
@@ -161,6 +164,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 kb.xkb.set_keymap_from_fd(fd, size as usize);
             }
             wl_keyboard::Event::Enter { surface, .. } => {
+                state.serial_tracker.lock().unwrap().on_keyboard_enter(seat_global, surface.id().protocol_id());
                 let window_id = make_window_id(&surface);
                 // Always stop any active repeat even when entering a foreign surface (layer_shell).
                 kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
@@ -183,6 +187,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
+                state.serial_tracker.lock().unwrap().on_keyboard_leave(seat_global, surface.id().protocol_id());
                 let window_id = make_window_id(&surface);
                 kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
 
@@ -204,7 +209,8 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Pressed), .. } => {
+                state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, true);
                 let keycode = key + 8;
                 let Some(window_id) = focused_window_id(
                     &state.windows,
@@ -228,7 +234,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 let RepeatInfo::Repeat { delay, .. } = kb.repeat_info else {
                     return;
                 };
-                if !kb.xkb.keymap_mut().is_some_and(|km| km.key_repeats(keycode)) {
+                if !kb.xkb.keymap_mut().is_some_and(|km| km.key_repeats(xkb::Keycode::new(keycode))) {
                     return;
                 }
                 kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
@@ -239,7 +245,8 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     state.repeat_timer_seats.insert(id, seat_id);
                 }
             }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(KeyState::Released), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Released), .. } => {
+                state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, false);
                 let keycode = key + 8;
                 if let Some(window_id) = focused_window_id(
                     &state.windows,

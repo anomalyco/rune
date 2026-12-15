@@ -17,7 +17,8 @@ use raw_window_handle::{
 use wayland_client::{Connection, Proxy};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
-use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
 
 use crate::backend::{PlatformWindow, PlatformWindowHandle};
 use crate::cursor::Cursor;
@@ -37,6 +38,18 @@ use super::{logical_to_physical_rounded, make_window_id};
 use self::configure::{XdgWindowStates, position_within_surface};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// Validates that `child` and `parent` belong to the exact same live `wl_display` connection
+/// and are distinct windows before marshalling `xdg_toplevel.set_parent`.
+#[inline]
+pub(crate) const fn can_set_wayland_parent(
+    child_display: usize,
+    child_id: WindowId,
+    parent_display: usize,
+    parent_id: WindowId,
+) -> bool {
+    child_display != 0 && child_display == parent_display && child_id.0 != parent_id.0
+}
 
 /// Public Wayland window handle wrapped by [`crate::window::Window`].
 pub struct WaylandWindow {
@@ -60,6 +73,53 @@ impl WaylandWindow {
     ) -> Self {
         let window_id = make_window_id(&state.lock().unwrap().wl_surface);
         Self { window_id, state, conn, monitors, closed, redraw_requested, wake_pipe }
+    }
+
+    pub(crate) fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.conn.backend().display_ptr().cast())
+    }
+
+    pub(crate) fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>> {
+        let guard = self.state.lock().unwrap();
+        NonNull::new(guard.wl_surface.id().as_ptr().cast())
+    }
+
+    pub(crate) fn wayland_surface_protocol_id(&self) -> u32 {
+        self.state.lock().unwrap().wl_surface.id().protocol_id()
+    }
+
+    pub(crate) fn wayland_connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
+    pub(crate) fn wayland_surface(&self) -> WlSurface {
+        self.state.lock().unwrap().wl_surface.clone()
+    }
+
+    pub(crate) fn wayland_toplevel(&self) -> XdgToplevel {
+        self.state.lock().unwrap().xdg_toplevel.clone()
+    }
+
+    pub(crate) fn has_server_decorations(&self) -> bool {
+        self.state.lock().unwrap().decoration.is_some()
+    }
+
+    pub(crate) fn set_wayland_parent(&self, parent: Option<&WaylandWindow>) -> bool {
+        let parent_toplevel = match parent {
+            Some(p) => {
+                let child_disp = self.conn.backend().display_ptr() as usize;
+                let parent_disp = p.conn.backend().display_ptr() as usize;
+                if !can_set_wayland_parent(child_disp, self.window_id, parent_disp, p.window_id) {
+                    return false;
+                }
+                Some(p.state.lock().unwrap().xdg_toplevel.clone())
+            }
+            None => None,
+        };
+        let guard = self.state.lock().unwrap();
+        guard.xdg_toplevel.set_parent(parent_toplevel.as_ref());
+        self.conn.flush().ok();
+        true
     }
 }
 

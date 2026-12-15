@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 30-crate publish closure (core + public companion crates) in topological publish order:
+# 28-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -166,7 +166,6 @@ CRATES=(
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
-  "vendor/accesskit_windows|rune-accesskit-windows|rune-ui-accesskit-windows|accesskit_windows|MIT OR Apache-2.0"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
   "crates/rune-svg|rune-svg|rune-ui-svg|rune_ui_svg|MIT AND BSD-3-Clause"
   "crates/rune-window|rune-window|rune-ui-window|rune_ui_window|MIT"
@@ -425,14 +424,6 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
       if ($0 !~ /\][ \t]*$/) { in_default_members = 1 }
       next
     }
-    if ($0 ~ /^exclude[ \t]*=[ \t]*\[/) {
-      # Remove only the remaining path-dep vendor fork that becomes a staged workspace member;
-      # the [patch.crates-io] vendor forks stay excluded.
-      gsub(/"vendor\/accesskit_windows",[ \t]*/, "")
-      gsub(/,[ \t]*"vendor\/accesskit_windows"/, "")
-      print
-      next
-    }
     if (in_ws_deps) {
       for (k in map) {
         pat = "^" k "[ \t]*=[ \t]*[{]"
@@ -457,64 +448,6 @@ CRATES_SPEC="$CRATES_SPEC" awk -v ver="$VERSION" '
   }
 ' "$SRC/Cargo.toml" > "$SRC/Cargo.toml.tmp"
 mv "$SRC/Cargo.toml.tmp" "$SRC/Cargo.toml"
-
-# Stage the three remaining AccessKit forks as crates.io's `rune-ui-accesskit-*`: their `[lib] name` stays
-# `accesskit_*` (Rune imports them by those names), their manifests lose the crates.io packaging
-# artifacts and point at Rune, and `vendor/accesskit_unix`'s sibling dependency names the staged
-# `rune-ui-accesskit-atspi-common` at this version.
-stage_vendor_accesskit_manifest() {
-  local name="$1"
-  local pub_name="$2"
-  local lic="$3"
-  local dir="$SRC/vendor/$name"
-  rm -f "$dir/.cargo_vcs_info.json" "$dir/Cargo.toml.orig"
-  awk -v pub_name="$pub_name" -v ver="$VERSION" -v lic="$lic" '
-    BEGIN { section = ""; added_homepage = 0 }
-    function finish_pkg() {
-      if (!added_homepage) {
-        print "homepage = \"https://anoma.ly/team/rune\""
-        added_homepage = 1
-      }
-    }
-    {
-      sub(/\r$/, "")
-      if ($0 ~ /^\[/) {
-        if (section == "[package]") { finish_pkg() }
-        section = $0
-        print
-        next
-      }
-      if (section == "[package]") {
-        if ($0 ~ /^name[ \t]*=/) { print "name = \"" pub_name "\""; next }
-        if ($0 ~ /^version[ \t]*=/) { print "version = \"" ver "\""; next }
-        if ($0 ~ /^description[ \t]*=/) {
-          desc = $0
-          sub(/^description[ \t]*=[ \t]*"/, "", desc)
-          sub(/"[ \t]*$/, "", desc)
-          if (desc !~ /^Internal crate of rune-ui:/) { desc = "Internal crate of rune-ui: " desc }
-          print "description = \"" desc "\""
-          next
-        }
-        if ($0 ~ /^documentation[ \t]*=/) { next }
-        if ($0 ~ /^readme[ \t]*=/) { print "readme = false"; next }
-        if ($0 ~ /^license[ \t]*=/) { print "license = \"" lic "\""; next }
-        if ($0 ~ /^repository[ \t]*=/) { print "repository = \"https://github.com/anomalyco/rune\""; next }
-        if ($0 ~ /^homepage[ \t]*=/) { print "homepage = \"https://anoma.ly/team/rune\""; added_homepage = 1; next }
-      }
-
-      print
-    }
-    END { if (section == "[package]") { finish_pkg() } }
-  ' "$dir/Cargo.toml" > "$dir/Cargo.toml.tmp"
-  mv "$dir/Cargo.toml.tmp" "$dir/Cargo.toml"
-}
-
-for entry in "${CRATES[@]}"; do
-  IFS='|' read -r dir _repo_pkg pub_name _lib_name lic <<< "$entry"
-  case "$dir" in
-    vendor/accesskit_*) stage_vendor_accesskit_manifest "${dir#vendor/}" "$pub_name" "$lic" ;;
-  esac
-done
 
 # Rewrite each of the crates/* staged Cargo.toml manifests (the vendor forks are staged above).
 rewrite_crate_manifest() {
@@ -607,15 +540,6 @@ rewrite_crate_manifest() {
           print "description = \"" desc "\""
           next
         }
-      }
-      # The AccessKit adapters are path dependencies of crates/rune in the repo; publish them as the
-      # staged rune-ui-accesskit-* crates.
-      if (pub_name == "rune-ui" && $0 ~ /^accesskit_windows[ \t]*=/) {
-        line = $0
-        gsub(/package = "rune-accesskit-/, "package = \"rune-ui-accesskit-", line)
-        sub(/path = "/, "version = \"=" ver "\", path = \"", line)
-        print line
-        next
       }
       # Upstream crates.io parley_engine 0.12.0 does not define the patch-only
       # `line-dictionaries` feature; Cargo rejects publishing a crate that requests an

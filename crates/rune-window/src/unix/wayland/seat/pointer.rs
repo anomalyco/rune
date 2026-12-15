@@ -147,10 +147,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
         qh: &QueueHandle<Self>,
     ) {
         let seat_id = data.seat.id();
+        let seat_global = state.seats.get(&seat_id).map(|s| s.global_name);
         let framed = proxy.version() >= 5;
 
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_enter(seat_name, surface.id().protocol_id());
+                }
                 let window_id = make_window_id(&surface);
                 let Some(win) = state.windows.get(&window_id).cloned() else {
                     if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
@@ -208,6 +212,9 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_leave(seat_name, surface.id().protocol_id());
+                }
                 let window_id = make_window_id(&surface);
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     ptr.surface = None;
@@ -249,6 +256,10 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+                if let Some(seat_name) = seat_global {
+                    let pressed = matches!(btn_state, ButtonState::Pressed);
+                    state.serial_tracker.lock().unwrap().on_pointer_button(seat_name, serial, pressed);
+                }
                 let window_id = state
                     .seats
                     .get_mut(&seat_id)

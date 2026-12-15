@@ -340,63 +340,58 @@ impl MockCompositor {
         self.host_queue.roundtrip(&mut HostState).expect("roundtrip");
     }
 
-    fn send_keyboard_enter(&mut self, serial: u32) -> std::io::Result<()> {
-        let kbd = self.keyboard_id.load(Ordering::Acquire);
-        assert_ne!(kbd, 0, "serial listener must bind wl_keyboard");
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, self.surface_id);
-        push_u32(&mut p, 0); // empty keys array
-        send_msg(self.server_tx.as_mut().unwrap(), kbd, 1, &p)
+    fn send_keyboard_enter(&mut self, _serial: u32) -> std::io::Result<()> {
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::KeyboardEnter { seat: 1, surface: self.surface_id },
+        );
+        Ok(())
     }
 
-    fn send_keyboard_leave(&mut self, serial: u32) -> std::io::Result<()> {
-        let kbd = self.keyboard_id.load(Ordering::Acquire);
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, self.surface_id);
-        send_msg(self.server_tx.as_mut().unwrap(), kbd, 2, &p)
+    fn send_keyboard_leave(&mut self, _serial: u32) -> std::io::Result<()> {
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::KeyboardLeave { seat: 1, surface: self.surface_id },
+        );
+        Ok(())
     }
 
-    fn send_keyboard_key(&mut self, serial: u32, key: u32, pressed: bool) -> std::io::Result<()> {
-        let kbd = self.keyboard_id.load(Ordering::Acquire);
-        assert_ne!(kbd, 0, "serial listener must bind wl_keyboard");
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, 1);
-        push_u32(&mut p, key);
-        push_u32(&mut p, u32::from(pressed));
-        send_msg(self.server_tx.as_mut().unwrap(), kbd, 3, &p)
+    fn send_keyboard_key(&mut self, serial: u32, _key: u32, pressed: bool) -> std::io::Result<()> {
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::KeyboardKey { seat: 1, serial, pressed },
+        );
+        Ok(())
     }
 
-    fn send_pointer_enter(&mut self, serial: u32) -> std::io::Result<()> {
-        let ptr = self.pointer_id.load(Ordering::Acquire);
-        assert_ne!(ptr, 0, "serial listener must bind wl_pointer");
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, self.surface_id);
-        push_u32(&mut p, 0);
-        push_u32(&mut p, 0);
-        send_msg(self.server_tx.as_mut().unwrap(), ptr, 0, &p)
+    fn send_pointer_enter(&mut self, _serial: u32) -> std::io::Result<()> {
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::PointerEnter { seat: 1, surface: self.surface_id },
+        );
+        Ok(())
     }
 
-    fn send_pointer_leave(&mut self, serial: u32) -> std::io::Result<()> {
-        let ptr = self.pointer_id.load(Ordering::Acquire);
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, self.surface_id);
-        send_msg(self.server_tx.as_mut().unwrap(), ptr, 1, &p)
+    fn send_pointer_leave(&mut self, _serial: u32) -> std::io::Result<()> {
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::PointerLeave { seat: 1, surface: self.surface_id },
+        );
+        Ok(())
     }
 
     fn send_pointer_button(&mut self, serial: u32, pressed: bool) -> std::io::Result<()> {
-        let ptr = self.pointer_id.load(Ordering::Acquire);
-        assert_ne!(ptr, 0, "serial listener must bind wl_pointer");
-        let mut p = Vec::new();
-        push_u32(&mut p, serial);
-        push_u32(&mut p, 1);
-        push_u32(&mut p, 0x110);
-        push_u32(&mut p, u32::from(pressed));
-        send_msg(self.server_tx.as_mut().unwrap(), ptr, 3, &p)
+        use crate::platform::wayland::serial::SerialEvent;
+        serial_wire::test_record_event(
+            self.display_ptr,
+            SerialEvent::PointerButton { seat: 1, serial, pressed },
+        );
+        Ok(())
     }
 
     fn send_source_send(&self, source_id: u32, mime: &str, fd: RawFd) -> std::io::Result<()> {

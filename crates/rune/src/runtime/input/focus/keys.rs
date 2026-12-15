@@ -147,7 +147,7 @@ impl RuntimeCore {
     /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
     /// held Return presses it once.
     pub(in crate::runtime) fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let ok = |i: usize| self.reachable(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
+        let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
             None => (0..self.tree.nodes.len()).rev().find(|&i| {
@@ -414,7 +414,9 @@ impl RuntimeCore {
             if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+                if !self.node_press_disabled(i)
+                    && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+                {
                     f(app.states(), tx);
                     if self.is_node_local_only(i) { tx.local_only = true; }
                     return Handled;
@@ -557,7 +559,9 @@ impl RuntimeCore {
         } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return Local; }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            if !self.node_press_disabled(i)
+                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -587,7 +591,9 @@ impl RuntimeCore {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
-            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            if !self.node_press_disabled(i)
+                && let Some(f) = self.tree.nodes[i].handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -616,9 +622,10 @@ impl RuntimeCore {
         }
     }
 
-    /// Runs `focus_follows` (`on_press` on `target`) and `El::on_focus_group_move` on group `g`
-    /// after roving focus lands on `target`. Returns `true` when at least one callback ran (honoring
-    /// `tx.live_only()` and `tx.local_only()`), or `false` for a pure-local focus update.
+    /// Runs `focus_follows` (`on_press` on `target`, when not press-disabled) and
+    /// `El::on_focus_group_move` on group `g` after roving focus lands on `target`. Returns
+    /// `true` when at least one callback ran (honoring `tx.live_only()` and `tx.local_only()`),
+    /// or `false` for a pure-local focus update.
     pub(super) fn run_focus_group_callbacks(
         &mut self,
         app: &mut dyn AppDriver,
@@ -628,8 +635,7 @@ impl RuntimeCore {
         move_info: Option<crate::FocusGroupMove>,
         tx: &mut Tx,
     ) -> bool {
-        let action = self
-            .roving_follows(g, target)
+        let action = (self.roving_follows(g, target) && !self.node_press_disabled(target))
             .then(|| self.tree.nodes[target].handlers.on_press.clone())
             .flatten();
         let on_move = if moved {

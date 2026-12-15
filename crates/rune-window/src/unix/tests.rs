@@ -397,3 +397,142 @@ mod x11_tests {
         assert_eq!(parse_xft_dpi(&buf).expect("dpi"), Some(144.0));
     }
 }
+#[test]
+#[allow(unsafe_code)]
+fn xkb_read_utf8_snprintf_handles_empty_error_stack_boundary_heap_and_invalid_utf8() {
+    use std::ffi::{c_char, c_int};
+    use crate::unix::xkb::read_utf8_snprintf;
+
+    let sim = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> c_int {
+            if cap > 0 && !dst.is_null() {
+                let copy = src.len().min(cap - 1);
+                // SAFETY: `dst` has `cap` writable bytes provided by `read_utf8_snprintf`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), copy);
+                    *dst.cast::<u8>().add(copy) = 0;
+                }
+            }
+            src.len() as c_int
+        }
+    };
+
+    assert_eq!(read_utf8_snprintf(|_, _| 0), None);
+    assert_eq!(read_utf8_snprintf(|_, _| -1), None);
+    assert_eq!(read_utf8_snprintf(sim("á".as_bytes())), Some("á".into()));
+
+    let exact_63 = "a".repeat(63).into_boxed_str();
+    let exact_63_bytes: &'static [u8] = Box::leak(exact_63).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(exact_63_bytes)), Some("a".repeat(63)));
+
+    let boundary_64 = "b".repeat(64).into_boxed_str();
+    let boundary_64_bytes: &'static [u8] = Box::leak(boundary_64).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(boundary_64_bytes)), Some("b".repeat(64)));
+
+    let long_128 = "é".repeat(64).into_boxed_str();
+    let long_128_bytes: &'static [u8] = Box::leak(long_128).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(long_128_bytes)), Some("é".repeat(64)));
+
+    assert_eq!(read_utf8_snprintf(sim(&[0xff, 0xfe])), None);
+}
+
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_serial_tracker_records_press_popup_and_input_serials() {
+    use crate::platform::wayland::{WaylandCapturedSerial, WaylandSerialKind};
+    use crate::unix::wayland::seat::serial::WaylandSerialTracker;
+
+    let mut tracker = WaylandSerialTracker::default();
+    tracker.on_seat_added(1);
+    tracker.on_pointer_enter(1, 10);
+    tracker.on_pointer_button(1, 100, true);
+    tracker.on_pointer_button(1, 101, false);
+
+    assert_eq!(
+        tracker.latest_press(10),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 100,
+            kind: WaylandSerialKind::Pointer,
+            source_surface: Some(10),
+        }),
+    );
+    assert_eq!(
+        tracker.latest_input(),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 101,
+            kind: WaylandSerialKind::Pointer,
+            source_surface: Some(10),
+        }),
+    );
+
+    tracker.on_keyboard_enter(1, 20);
+    tracker.on_keyboard_key(1, 200, true);
+    assert_eq!(
+        tracker.latest_popup_grab(20),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 200,
+            kind: WaylandSerialKind::Keyboard,
+            source_surface: Some(20),
+        }),
+    );
+    tracker.on_surface_destroyed(20);
+    assert_eq!(tracker.latest_popup_grab(20), None);
+}
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_output_snapshot_stages_until_done_and_commits_v1_immediately() {
+    use crate::unix::wayland::output::OutputSnapshotState;
+
+    // wl_output v4 + zxdg_output_v1: partial updates stay staged until wl_output::done.
+    let mut out_a = OutputSnapshotState::new(10, 4, true);
+    assert_eq!(out_a.committed(), None);
+    assert!(!out_a.on_geometry(100, 200, 1));
+    assert!(!out_a.on_current_mode(2560, 1440, 60_000));
+    assert!(!out_a.on_scale(2));
+    assert_eq!(out_a.committed(), None, "partial updates must stay hidden before done");
+
+    out_a.on_logical_position(50, 100);
+    out_a.on_logical_size(1280, 720);
+    assert_eq!(out_a.committed(), None, "xdg_output fields must stay hidden before done");
+
+    // wl_output::done commits atomically (xdg-output v3 path without zxdg_output_v1::done).
+    assert!(out_a.on_wl_done());
+    let snap = out_a.committed().expect("committed after wl_output::done");
+    assert_eq!(snap.global_name, 10);
+    assert_eq!(snap.physical_position, (100, 200));
+    assert_eq!(snap.physical_size, (2560, 1440));
+    assert_eq!(snap.logical_position, Some((50, 100)));
+    assert_eq!(snap.logical_size, Some((1280, 720)));
+    assert_eq!(snap.scale_factor, 2);
+    assert_eq!(snap.transform, 1);
+    assert_eq!(snap.refresh_millihertz, 60_000);
+
+    // Subsequent partial mutation does NOT leak into committed snapshot until next done!
+    assert!(!out_a.on_current_mode(3840, 2160, 120_000));
+    assert_eq!(out_a.committed().unwrap().physical_size, (2560, 1440));
+    assert!(out_a.on_wl_done());
+    assert_eq!(out_a.committed().unwrap().physical_size, (3840, 2160));
+
+    // wl_output v1 without zxdg_output_v1 never sends done: commits immediately.
+    let mut out_v1 = OutputSnapshotState::new(11, 1, false);
+    assert!(out_v1.on_geometry(0, 0, 0));
+    assert!(out_v1.on_current_mode(1920, 1080, 60_000));
+    assert_eq!(out_v1.committed().unwrap().physical_size, (1920, 1080));
+}
+
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_set_parent_rejects_cross_display_and_self_parent() {
+    use crate::unix::wayland::window::can_set_wayland_parent;
+    use crate::window::WindowId;
+
+    let child = WindowId(1);
+    let parent = WindowId(2);
+    assert!(can_set_wayland_parent(0x1000, child, 0x1000, parent));
+    assert!(!can_set_wayland_parent(0x1000, child, 0x2000, parent), "cross-display must be rejected");
+    assert!(!can_set_wayland_parent(0x1000, child, 0x1000, child), "self-parent must be rejected");
+    assert!(!can_set_wayland_parent(0, child, 0, parent), "null display must be rejected");
+}

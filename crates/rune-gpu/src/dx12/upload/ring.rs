@@ -580,6 +580,8 @@ impl UploadRing {
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
             retained,
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
         }))
     }
 

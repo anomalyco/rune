@@ -9,6 +9,7 @@ pub(crate) mod events;
 pub(crate) mod hints;
 pub(crate) mod input;
 pub(crate) mod monitor;
+pub(crate) mod ops;
 pub(crate) mod sync_counter;
 pub(crate) mod window;
 pub(crate) mod xim;

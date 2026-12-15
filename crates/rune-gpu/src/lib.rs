@@ -6,6 +6,8 @@
 
 #[cfg(all(test, wgpu_backend))]
 mod api_parity_tests;
+#[cfg(test)]
+mod facade_parity_tests;
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod binding_array;
@@ -23,6 +25,7 @@ pub mod direct;
 #[cfg(direct_dx12)]
 pub mod dx12;
 pub mod dx12_compiler;
+pub mod error_hub;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod external_texture;
@@ -60,10 +63,8 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(any(direct_dx12, direct_vulkan))]
+pub mod noop;
 pub mod types;
-#[cfg(all(not(any(direct_dx12, direct_vulkan)), any(test, direct_metal, direct_webgpu, apple_stub)))]
-pub(crate) mod types;
 #[cfg(direct_vulkan)]
 pub mod vulkan;
 #[cfg(any(direct_webgpu, test))]
