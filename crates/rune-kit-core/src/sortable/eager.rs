@@ -24,6 +24,7 @@ use super::items::{
 use super::labels::LabelsFn;
 use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 use super::machine::{SortableKeyboardMode, SortablePhase, SortableState};
+use super::types::SortableLiftStyle;
 use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure};
 use super::roles::{
     ItemA11yMeta, SortableItemRole, apply_container_a11y, apply_host_content_a11y, apply_slot_a11y,
@@ -46,6 +47,8 @@ pub(crate) struct EagerBuildArgs<S: 'static> {
     pub on_layout: Option<LayoutHandler>,
     pub keyboard_mode: SortableKeyboardMode,
     pub presentation: SortableDragPresentation,
+    pub lift_style: SortableLiftStyle,
+    pub clamp_drag_to_viewport: bool,
     pub allow_drop_onto: bool,
     pub list_spring: Spring,
     pub snapshot: SortableState,
@@ -335,6 +338,13 @@ fn build_items_column<S: 'static>(
         SortableDragPresentation::Lift => lifted_kbd_id.is_some() || drag_count > 1,
         SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Indicator => true,
     };
+    let lift_clamp_bounds = (args.clamp_drag_to_viewport && matches!(args.presentation, SortableDragPresentation::Lift))
+        .then(|| measure.clamp_bounds_rect())
+        .flatten();
+    let clamped_slot_min_h = lift_clamp_bounds
+        .and_then(|_| args.snapshot.dragged_rect())
+        .map(|r| r[3])
+        .filter(|&h| h.is_finite() && h > 0.0);
     let uses_host = args.item_role.uses_host_item();
     let kbd_focusable = args.access.is_some() && args.keyboard_mode != SortableKeyboardMode::Disabled;
     let static_allowed = static_allowed_groups(static_layout, group_id, args.cross_group, group_locked);
@@ -493,6 +503,8 @@ fn build_items_column<S: 'static>(
                     gap: args.gap,
                     drag_count,
                     presentation: args.presentation,
+                    lift_style: args.lift_style,
+                    clamp_bounds: lift_clamp_bounds,
                     list_spring,
                     snapshot: &args.snapshot,
                     is_pointer_dragged,
@@ -506,6 +518,9 @@ fn build_items_column<S: 'static>(
             );
             let mut slot =
                 el().key(item_key(&args.list_key, &item.id)).role("none").w_full().drawn_rect_into(&rect).child(inner);
+            if is_pointer_dragged && let Some(min_h) = clamped_slot_min_h {
+                slot = slot.min_h(min_h);
+            }
             if show_drop_bar {
                 slot = attach_drop_indicator(slot, &args.list_key, args.gap, index, count, active_target, k);
             }
@@ -526,6 +541,8 @@ fn build_items_column<S: 'static>(
                     gap: args.gap,
                     drag_count,
                     presentation: args.presentation,
+                    lift_style: args.lift_style,
+                    clamp_bounds: lift_clamp_bounds,
                     list_spring,
                     snapshot: &args.snapshot,
                     is_pointer_dragged,
@@ -541,6 +558,9 @@ fn build_items_column<S: 'static>(
                 .w_full()
                 .drawn_rect_into(&rect)
                 .child(inner);
+            if is_pointer_dragged && let Some(min_h) = clamped_slot_min_h {
+                slot = slot.min_h(min_h);
+            }
             slot = attach_item_press_handlers(
                 slot,
                 item.on_press,

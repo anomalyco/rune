@@ -6,6 +6,7 @@ use rune::{Anim, Color, El, IntoPressHandler, Live, MotionIntent, Spring, Transi
 use super::ghost::{SortableGhostContent, drag_count_badge};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::machine::{SortableState, SortableTarget};
+use super::types::SortableLiftStyle;
 use crate::{Kit, nonblank};
 
 /// Default opacity of the floating dragged copy in [`SortableDragPresentation::Ghost`].
@@ -473,6 +474,8 @@ pub(crate) struct ItemStyleCtx<'a> {
     pub gap: f32,
     pub drag_count: usize,
     pub presentation: SortableDragPresentation,
+    pub lift_style: SortableLiftStyle,
+    pub clamp_bounds: Option<[f32; 4]>,
     pub list_spring: Spring,
     pub snapshot: &'a SortableState,
     pub is_pointer_dragged: bool,
@@ -496,11 +499,24 @@ pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> E
     }
     match ctx.presentation {
         SortableDragPresentation::Lift => {
-            let shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {
+            let raw_shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {
                 0.0
             } else {
                 ctx.snapshot.item_shift(ctx.group_id, ctx.index, ctx.gap)
             };
+            let (shift, clamp_vh) = if ctx.is_pointer_dragged && !ctx.hide_inline_lift && ctx.clamp_bounds.is_some() {
+                super::ghost::clamp_lift_shift(
+                    raw_shift,
+                    ctx.snapshot.dragged_rect(),
+                    ctx.snapshot.current_scroll_offset() - ctx.snapshot.start_scroll_offset(),
+                    ctx.clamp_bounds,
+                )
+            } else {
+                (raw_shift, None)
+            };
+            if let Some(vh) = clamp_vh {
+                inner = inner.max_h(vh).clip_soft(0.0);
+            }
             inner = inner
                 .opacity_motion(Anim::INSTANT)
                 .matched(format!("{}-fly-{}", ctx.list_key, ctx.item_id))
@@ -513,13 +529,16 @@ pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> E
                     if ctx.drag_count > 1 {
                         inner = inner.child(drag_count_badge(ctx.list_key, ctx.drag_count, k));
                     }
-                    inner = k.elevate(
-                        inner
-                            .raise()
-                            .offset_motion(Anim::INSTANT)
-                            .fill(crate::over(k.c.layer_02, k.c.bg_base)),
-                        &k.elevation.raised,
-                    );
+                    inner = inner.raise().offset_motion(Anim::INSTANT);
+                    match ctx.lift_style.flat_alpha() {
+                        Some(alpha) => inner = inner.layer_opacity(alpha),
+                        None => {
+                            inner = k.elevate(
+                                inner.fill(crate::over(k.c.layer_02, k.c.bg_base)),
+                                &k.elevation.raised,
+                            );
+                        }
+                    }
                 }
             } else if is_secondary_dragged {
                 inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);

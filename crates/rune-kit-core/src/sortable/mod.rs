@@ -42,6 +42,8 @@ mod ghost_and_bounds_tests;
 #[cfg(test)]
 mod hit_policy_tests;
 #[cfg(test)]
+mod lift_and_clamp_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod machine_tests;
@@ -81,3 +83,4 @@ pub use machine::{
 };
 pub use measure::{watch_ghost_host, watch_scroll_viewport};
 pub use roles::SortableItemRole;
+pub use types::{DEFAULT_FLAT_LIFT_OPACITY, SortableLiftStyle};

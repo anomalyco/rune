@@ -366,12 +366,11 @@ pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
-    AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableCancelXPolicy, SortableDragPresentation, SortableDropOnto,
-    SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableHitPolicy, SortableItem,
-    SortableItemLayout, SortableItemRole, SortableKeyboardMode, SortableLabel, SortableLayout, SortableList,
-    SortableMove,
-    SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget, watch_ghost_host,
-    watch_scroll_viewport,
+    AutoScrollConfig, AutoScrollStep, DEFAULT_FLAT_LIFT_OPACITY, KeyboardStep, SortableCancelXPolicy,
+    SortableDragPresentation, SortableDropOnto, SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout,
+    SortableHandle, SortableHitPolicy, SortableItem, SortableItemLayout, SortableItemRole, SortableKeyboardMode,
+    SortableLabel, SortableLayout, SortableLiftStyle, SortableList, SortableMove, SortableMultiMove, SortablePhase,
+    SortableReveal, SortableState, SortableTarget, watch_ghost_host, watch_scroll_viewport,
 };
 #[cfg(feature = "swipe-row")]
 pub use swipe_row::{
@@ -410,10 +409,11 @@ pub use tokens::kit::Type;
 pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
-    BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, CheckboxMetrics, DialogMetrics, FieldMetrics,
-    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuCheckPlacement,
-    MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook,
-    SegmentedLook, SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
+    AccordionMetrics, BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, CheckboxMetrics,
+    DialogMetrics, FieldMetrics, FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics,
+    MenuCheckPlacement, MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics,
+    RadioLook, SegmentedLook, SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics,
+    TabStripMetrics, TextAreaMetrics,
 };
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
