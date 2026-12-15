@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use crate::layer::{Eps, Layer};
+use crate::layer::{Eps, Kind, Layer};
 
 /// A critically/under/over-damped spring with mass 1, described the way people tune it.
 ///
@@ -302,5 +302,95 @@ impl SpringPair {
     /// A pair whose exit is `enter` shortened by `ratio` (Kit: 0.75–0.9).
     pub fn with_exit_ratio(enter: Spring, ratio: f32) -> SpringPair {
         SpringPair { enter, exit: Spring::new(enter.duration * ratio, enter.bounce * 0.5) }
+    }
+}
+
+/// Closed-form single-lane spring track supporting velocity-preserving mid-motion retargeting.
+///
+/// Precomputes the closed-form damping coefficients once on retarget and samples in straight-line
+/// math without re-solving spring parameters per frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringTrack {
+    target: f32,
+    layer: Layer,
+}
+
+impl SpringTrack {
+    /// Creates a settled track resting at `value` (non-finite inputs normalize to `0.0`).
+    #[inline]
+    pub fn at_rest(value: f32) -> Self {
+        Self {
+            target: if value.is_finite() { value } else { 0.0 },
+            layer: Layer::REST,
+        }
+    }
+
+    /// Current rest target of the track.
+    #[inline]
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// Returns `true` while the spring segment is still in flight at `now_s`.
+    #[inline]
+    pub fn is_moving(&self, now_s: f64) -> bool {
+        self.layer.kind != Kind::Rest && now_s.is_finite() && now_s < self.layer.end
+    }
+
+    /// Evaluates `(position, velocity, still_moving)` at monotonic timestamp `now_s`.
+    #[inline]
+    pub fn sample(&self, now_s: f64) -> (f32, f32, bool) {
+        if !self.is_moving(now_s) {
+            return (self.target, 0.0, false);
+        }
+        let (offset, vel) = self.layer.sample(now_s);
+        let pos = self.target + offset;
+        if pos.is_finite() && vel.is_finite() {
+            (pos, vel, true)
+        } else {
+            (self.target, 0.0, false)
+        }
+    }
+
+    /// Evaluates and collapses settled segments to rest so dormant tracks carry zero work.
+    #[inline]
+    pub fn sample_and_settle(&mut self, now_s: f64) -> (f32, f32, bool) {
+        let (x, v, moving) = self.sample(now_s);
+        if !moving {
+            self.target = x;
+            self.layer = Layer::REST;
+        }
+        (x, v, moving)
+    }
+
+    /// Retargets to `target` from the exact `(x, v)` sampled at `now_s`.
+    pub fn retarget(&mut self, now_s: f64, target: f32, spring: Option<Spring>, eps: f32) {
+        let goal = if target.is_finite() { target } else { 0.0 };
+        if let Some(sp) = spring.filter(|&sp| sp != Spring::NONE && now_s.is_finite())
+            && eps.is_finite()
+            && eps > 0.0
+        {
+            let (x0, v0, _) = self.sample(now_s);
+            if (x0 - goal).abs() > eps || v0.abs() > eps * 10.0 {
+                let mut layer = Layer::spring(
+                    sp,
+                    now_s,
+                    x0 - goal,
+                    v0,
+                    Eps { pos: eps, vel: eps * 10.0 },
+                );
+                // Round settlement duration through `f32` to match `Spring::settling_duration_from`
+                // bit-for-bit at the settlement boundary.
+                let dur = f64::from((layer.end - now_s).max(0.0) as f32);
+                if layer.kind != Kind::Rest && dur.is_finite() && dur > 0.0 {
+                    layer.end = now_s + dur;
+                    self.target = goal;
+                    self.layer = layer;
+                    return;
+                }
+            }
+        }
+        self.target = goal;
+        self.layer = Layer::REST;
     }
 }

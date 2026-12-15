@@ -5,10 +5,11 @@
 //! 0 heap allocations, 0 background threads, 0 wakeups, and 0 frame-time cost.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
@@ -33,7 +34,7 @@ use rune_core::time::Instant;
 mod base_sync;
 mod commit;
 mod executor;
-mod host_hit;
+pub(crate) mod host_hit;
 mod pool;
 #[cfg(test)]
 mod pool_tests;
@@ -95,8 +96,8 @@ struct CommittedLayerMeta {
     pinned_for_composition: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
-    resource_fences: Vec<ResourceFence>,
-    hit_regions: Vec<HitRegion>,
+    resource_fences: Arc<[ResourceFence]>,
+    hit_regions: Arc<[HitRegion]>,
 }
 
 /// Active per-frame paint capture opened when entering an `El::retained_layer` node (either
@@ -284,8 +285,18 @@ pub struct PresentBridge {
     base_stream_rev: u64,
     /// Whether the most recent `commit_captures` emitted a snapshot or non-empty patch.
     last_commit_had_ops: bool,
+    /// Cached fingerprint of the currently saved base stream (`save_base_and_composite`) so
+    /// `begin_paint` takes it in O(1) without re-hashing unchanged `base_instances`.
+    saved_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
     /// Fingerprint of the previous frame's base stream captured in `begin_paint` before swap.
     prev_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
+    /// `true` while the swapped-out `base_instances`/`base_marks`/`base_overlay_hits` buffers
+    /// still hold the exact composited output of `last_composited_frame_id`.
+    saved_composited_valid: bool,
+    /// Post-composition `(instances.len(), marks_len, overlay_hits.len())` from the last
+    /// `composite_and_splice` so `begin_paint` detects post-composition appends (tooltips,
+    /// drag previews) and forces a clean re-splice instead of accumulating them.
+    saved_composited_lens: Option<(usize, Option<usize>, usize)>,
     /// Explicit state machine tracking host arming outcomes against `base_stream_rev`.
     arm_attempt: pose::ArmAttemptState,
     /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
@@ -399,7 +410,10 @@ impl PresentBridge {
             pose_arm_yield: pose::PoseArmYield::Healthy,
             base_stream_rev: 0,
             last_commit_had_ops: true,
+            saved_base_fingerprint: None,
             prev_base_fingerprint: None,
+            saved_composited_valid: false,
+            saved_composited_lens: None,
             arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
@@ -565,7 +579,24 @@ impl PresentBridge {
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
         if self.has_base_stream {
-            self.prev_base_fingerprint = Some(self.compute_base_fingerprint());
+            let fp = match self.saved_base_fingerprint.take() {
+                Some(fp) => fp,
+                None => {
+                    self.saved_composited_valid = false;
+                    self.compute_base_fingerprint()
+                }
+            };
+            let post_lens_match = self.saved_composited_lens.is_some_and(
+                |(inst_len, marks_len, ov_len)| {
+                    instances.len() == inst_len
+                        && overlay_hits.len() == ov_len
+                        && marks_len.is_none_or(|ml| marks.len() == ml)
+                },
+            );
+            if !post_lens_match {
+                self.saved_composited_valid = false;
+            }
+            self.prev_base_fingerprint = Some(fp);
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
                 core::mem::swap(marks, base_marks);
@@ -574,7 +605,19 @@ impl PresentBridge {
             self.has_base_stream = false;
         } else {
             self.prev_base_fingerprint = None;
+            self.saved_base_fingerprint = None;
+            self.saved_composited_valid = false;
+            self.saved_composited_lens = None;
         }
+    }
+
+    /// Invalidates the cached base-stream fingerprint and swapped composited output after an
+    /// out-of-band mutation to `base_instances` or live `contents`.
+    #[inline]
+    pub fn invalidate_base_fingerprint(&mut self) {
+        self.saved_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
     }
 
     /// Clears per-pass capture scratch before a same-frame fresh fallback paint retry while
@@ -601,7 +644,10 @@ impl PresentBridge {
     #[inline]
     pub fn clear_base_stream(&mut self) {
         self.has_base_stream = false;
+        self.saved_base_fingerprint = None;
         self.prev_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
         self.base_instances.clear();
         self.base_marks = None;
         self.base_overlay_hits.clear();

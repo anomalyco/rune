@@ -136,9 +136,22 @@ struct Meta {
 pub struct Fx(u64);
 impl Hasher for Fx {
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.add(b as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
         }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_ne_bytes(tail));
+        }
+        self.add(bytes.len() as u64);
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64)
     }
     fn write_u16(&mut self, i: u16) {
         self.add(i as u64)

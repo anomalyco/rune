@@ -263,6 +263,34 @@ impl RetainedLayerContent {
     }
 }
 
+#[inline]
+fn hash_retained_header(
+    dpi_scale: f32,
+    base_bounds: PresentRect,
+    base_clip: PresentRect,
+    base_scroll_offset: Vec2,
+    inst_len: usize,
+) -> rune_motion::Fx {
+    let mut h = rune_motion::Fx::default();
+    sanitize_scale(dpi_scale).to_bits().hash(&mut h);
+    let (b, c, o) = (base_bounds, base_clip, base_scroll_offset);
+    for v in [b.x, b.y, b.w, b.h, c.x, c.y, c.w, c.h, o.x, o.y] {
+        v.to_bits().hash(&mut h);
+    }
+    inst_len.hash(&mut h);
+    h
+}
+
+#[inline]
+fn mix_instance_words(h: &mut rune_motion::Fx, inst: &Instance) {
+    let bytes = bytemuck::cast_slice::<Instance, u8>(core::slice::from_ref(inst));
+    for chunk in bytes.chunks_exact(8) {
+        h.write_u64(u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+}
+
 /// Computes a fast deterministic hash for normalized retained instances and capture geometry so
 /// unchanged commits reuse the existing `Arc<Vec<Instance>>` without cloning or reallocating.
 pub fn hash_retained_content(
@@ -272,15 +300,43 @@ pub fn hash_retained_content(
     base_scroll_offset: Vec2,
     instances: &[Instance],
 ) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    sanitize_scale(dpi_scale).to_bits().hash(&mut h);
-    let (b, c, o) = (base_bounds, base_clip, base_scroll_offset);
-    for v in [b.x, b.y, b.w, b.h, c.x, c.y, c.w, c.h, o.x, o.y] {
-        v.to_bits().hash(&mut h);
+    let mut h = hash_retained_header(
+        dpi_scale,
+        base_bounds,
+        base_clip,
+        base_scroll_offset,
+        instances.len(),
+    );
+    for inst in instances {
+        mix_instance_words(&mut h, inst);
     }
-    instances.len().hash(&mut h);
-    bytemuck::cast_slice::<Instance, u8>(instances).hash(&mut h);
     h.finish()
+}
+
+/// Computes both [`hash_retained_content`] and [`glyph_pages_mask`] in a single pass over
+/// `instances`, eliminating a second scan across retained instance streams.
+pub fn hash_and_scan_retained_content(
+    dpi_scale: f32,
+    base_bounds: PresentRect,
+    base_clip: PresentRect,
+    base_scroll_offset: Vec2,
+    instances: &[Instance],
+) -> (u64, u32) {
+    let mut h = hash_retained_header(
+        dpi_scale,
+        base_bounds,
+        base_clip,
+        base_scroll_offset,
+        instances.len(),
+    );
+    let mut mask = 0u32;
+    for inst in instances {
+        mix_instance_words(&mut h, inst);
+        if inst.params[1] == rune_paint::KIND_GLYPH {
+            mask |= 1u32 << (inst.params[2].max(0.0) as u32).min(31);
+        }
+    }
+    (h.finish(), mask)
 }
 
 /// Computes the 32-bit glyph atlas page mask sampled by `instances` so `TextSystem` pins them

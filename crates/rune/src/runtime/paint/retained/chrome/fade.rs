@@ -337,6 +337,7 @@ impl RuntimeCore {
             && let Some(dst) = bridge.base_instances.get_mut(base_slot as usize)
         {
             *dst = plan.chrome[0].instance;
+            bridge.invalidate_base_fingerprint();
         }
     }
 

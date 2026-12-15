@@ -18,8 +18,8 @@ use crate::patch::{FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatc
 #[cfg(not(target_arch = "wasm32"))]
 use crate::threaded::SubmitError;
 use crate::types::{
-    FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, TargetGeneration,
-    TargetId, sanitize_scale,
+    FallbackReason, HitRegion, LayerTraits, ResourceFence, RetainedLayerDesc, RetainedLayerId,
+    TargetGeneration, TargetId, empty_hit_regions, empty_resource_fences, sanitize_scale,
 };
 
 mod patch;
@@ -51,6 +51,7 @@ impl PresentBridge {
             mask |= content.glyph_pages_mask;
         }
         self.glyph_pages = mask;
+        self.invalidate_base_fingerprint();
     }
 
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
@@ -215,11 +216,44 @@ impl PresentBridge {
         }
     }
 
+    pub(super) fn shared_hit_regions(
+        scratch: &[HitRegion],
+        prev: Option<&Arc<[HitRegion]>>,
+    ) -> Arc<[HitRegion]> {
+        if let Some(existing) = prev
+            && &**existing == scratch
+        {
+            return Arc::clone(existing);
+        }
+        if scratch.is_empty() {
+            empty_hit_regions()
+        } else {
+            Arc::from(scratch)
+        }
+    }
+
+    pub(super) fn shared_resource_fences(
+        fences: Vec<ResourceFence>,
+        prev: Option<&Arc<[ResourceFence]>>,
+    ) -> Arc<[ResourceFence]> {
+        if let Some(existing) = prev
+            && &**existing == fences.as_slice()
+        {
+            return Arc::clone(existing);
+        }
+        if fences.is_empty() {
+            empty_resource_fences()
+        } else {
+            Arc::from(fences)
+        }
+    }
+
     fn make_layer_desc(
         spec: &RetainedLayerSpec,
         content: &RetainedLayerContent,
         generation: TargetGeneration,
-        hit_regions: Vec<HitRegion>,
+        hit_regions: Arc<[HitRegion]>,
+        resource_fences: Arc<[ResourceFence]>,
     ) -> RetainedLayerDesc {
         let mut desc =
             RetainedLayerDesc::new(spec.id, generation, content.base_bounds, content.base_clip)
@@ -229,12 +263,10 @@ impl PresentBridge {
                 .with_force_isolated(spec.force_isolated)
                 .with_pinned_for_composition(spec.pinned_for_composition)
                 .with_hit_regions(hit_regions)
+                .with_resource_fences(resource_fences)
                 .with_traits(LayerTraits::SUPPORTED_2D);
         if let Some(scroll) = spec.scroll {
             desc = desc.with_scroll(scroll);
-        }
-        if !spec.resource_fences.is_empty() {
-            desc.resource_fences.clone_from(&spec.resource_fences);
         }
         desc
     }
@@ -245,7 +277,8 @@ impl PresentBridge {
         spec: RetainedLayerSpec,
         content: &RetainedLayerContent,
         generation: TargetGeneration,
-        hit_regions: Vec<HitRegion>,
+        hit_regions: Arc<[HitRegion]>,
+        resource_fences: Arc<[ResourceFence]>,
     ) -> CommittedLayerMeta {
         CommittedLayerMeta {
             generation,
@@ -259,7 +292,7 @@ impl PresentBridge {
             pinned_for_composition: spec.pinned_for_composition,
             scroll: spec.scroll,
             last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-            resource_fences: spec.resource_fences,
+            resource_fences,
             hit_regions,
         }
     }
@@ -280,18 +313,28 @@ impl PresentBridge {
             FxHashMap::with_capacity_and_hasher(eligible.len(), Default::default());
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
-        for (spec, content) in eligible.drain(..) {
-            let (generation, prev_impulse_seq, mut hit_regions) =
-                match old_committed.remove(&spec.id) {
-                    Some(old) => (old.generation, old.last_scroll_impulse_seq, old.hit_regions),
-                    None => (
-                        self.layer_generation_for(spec.id, false),
-                        None,
-                        Vec::with_capacity(content.targets.len()),
-                    ),
-                };
-            super::pool::fill_hit_regions(&content.targets, &mut hit_regions);
-            let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+        for (mut spec, content) in eligible.drain(..) {
+            self.capture_pool.fill_hit_regions_scratch(&content.targets);
+            let old = old_committed.remove(&spec.id);
+            let (generation, prev_impulse_seq) = match &old {
+                Some(prev) => (prev.generation, prev.last_scroll_impulse_seq),
+                None => (self.layer_generation_for(spec.id, false), None),
+            };
+            let hit_regions = Self::shared_hit_regions(
+                &self.capture_pool.scratch_hit_regions,
+                old.as_ref().map(|m| &m.hit_regions),
+            );
+            let resource_fences = Self::shared_resource_fences(
+                core::mem::take(&mut spec.resource_fences),
+                old.as_ref().map(|m| &m.resource_fences),
+            );
+            let desc = Self::make_layer_desc(
+                &spec,
+                &content,
+                generation,
+                Arc::clone(&hit_regions),
+                Arc::clone(&resource_fences),
+            );
             descs.push(desc);
             if let Some((seq, vel)) = spec.scroll_impulse
                 && prev_impulse_seq != Some(seq)
@@ -301,14 +344,14 @@ impl PresentBridge {
             }
             next_committed.insert(
                 spec.id,
-                Self::committed_meta(spec, &content, generation, hit_regions),
+                Self::committed_meta(spec, &content, generation, hit_regions, resource_fences),
             );
             self.contents.push(content);
         }
 
         self.committed = next_committed;
         for (id, old) in old_committed {
-            for r in &old.hit_regions {
+            for r in old.hit_regions.iter() {
                 self.bump_target_generation(r.target);
             }
             let _ = self.layer_generation_for(id, true);
@@ -368,12 +411,10 @@ impl PresentBridge {
                 .with_opacity(meta.opacity)
                 .with_force_isolated(meta.force_isolated)
                 .with_pinned_for_composition(meta.pinned_for_composition)
-                .with_hit_regions(meta.hit_regions.clone());
+                .with_hit_regions(Arc::clone(&meta.hit_regions))
+                .with_resource_fences(Arc::clone(&meta.resource_fences));
                 if let Some(sc) = meta.scroll {
                     desc = desc.with_scroll(sc);
-                }
-                if !meta.resource_fences.is_empty() {
-                    desc.resource_fences.clone_from(&meta.resource_fences);
                 }
                 descs.push(desc);
             }

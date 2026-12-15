@@ -1,5 +1,7 @@
 //! Rest, shutdown, generation pruning, and heap accounting for [`PresentBridge`].
 
+use std::sync::Arc;
+
 use rune_core::time::now;
 use rune_paint::Instance;
 use rune_core::fx::{FxHashMap, FxHashSet};
@@ -63,6 +65,7 @@ impl PresentBridge {
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
         if !self.has_base_stream {
+            self.invalidate_base_fingerprint();
             if self.base_instances.capacity() > 256 {
                 self.base_instances = Vec::new();
             }
@@ -91,6 +94,7 @@ impl PresentBridge {
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
         if !self.has_base_stream {
+            self.invalidate_base_fingerprint();
             if self.base_instances.capacity() > 256 {
                 self.base_instances = Vec::new();
             }
@@ -146,6 +150,10 @@ impl PresentBridge {
         self.clear_lazy_pose_arm();
         self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
+        self.saved_base_fingerprint = None;
+        self.prev_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;
         self.glyph_pages = 0;
@@ -220,12 +228,21 @@ impl PresentBridge {
                 .committed
                 .values()
                 .map(|m| {
-                    m.hit_regions
-                        .capacity()
-                        .saturating_mul(size_of::<HitRegion>())
-                        + m.resource_fences
-                            .capacity()
+                    // Shared `Arc<[T]>` buffers live in `CommittedScene`'s `SCENE_GAUGE`; only
+                    // charge here when uniquely owned by the bridge so gauges never double-count.
+                    let hit_bytes = if Arc::strong_count(&m.hit_regions) == 1 {
+                        m.hit_regions.len().saturating_mul(size_of::<HitRegion>())
+                    } else {
+                        0
+                    };
+                    let fence_bytes = if Arc::strong_count(&m.resource_fences) == 1 {
+                        m.resource_fences
+                            .len()
                             .saturating_mul(size_of::<ResourceFence>())
+                    } else {
+                        0
+                    };
+                    hit_bytes.saturating_add(fence_bytes)
                 })
                 .sum::<usize>();
         let base = self.base_instances.capacity() * size_of::<Instance>()

@@ -2,15 +2,17 @@
 //! isolated group opacity, and scroll momentum strictly clamped to [`PopulatedRange`] with
 //! epoch-fenced commit reconciliation (no double-applied scroll deltas).
 
-mod spring;
-
-pub(crate) use spring::{OpacityTrack, Vec2Track};
-
-use rune_motion::{Decay, Vec2};
+use rune_motion::{Decay, Spring, SpringTrack, Vec2};
 
 use super::geom::{ClampedEdges, PopulatedRange};
 use super::patch::{ScrollCommitCorrection, ScrollCommitMode, ScrollReport};
-use super::types::{RetainedLayerId, ScrollConfig, sanitize_vec2};
+use super::types::{RetainedLayerId, ScrollConfig, sanitize_opacity, sanitize_vec2};
+
+/// Position settle threshold for 2D translation tracks (logical points).
+const POS_EPS: f32 = 0.05;
+
+/// Scalar settle threshold for isolated group opacity tracks.
+const OPACITY_EPS: f32 = 0.001;
 
 /// Velocity settle threshold for exponential scroll decay (logical points / second).
 const SCROLL_VEL_EPS: f64 = 1.0;
@@ -18,16 +20,97 @@ const SCROLL_VEL_EPS: f64 = 1.0;
 /// Maximum lifetime of any single scroll decay segment (seconds).
 const MAX_DECAY_SECS: f64 = 120.0;
 
-#[inline]
-fn decay_rate(decay: Decay) -> f64 {
-    if decay.rate.is_finite() {
-        f64::from(decay.rate.max(1e-3))
-    } else {
-        f64::from(Decay::IOS_NORMAL.rate)
+/// 2D translation track composed of two closed-form `rune_motion::SpringTrack` lanes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Vec2Track {
+    x: SpringTrack,
+    y: SpringTrack,
+}
+
+impl Vec2Track {
+    #[inline]
+    pub(crate) fn at_rest(value: Vec2) -> Self {
+        let v = sanitize_vec2(value);
+        Self {
+            x: SpringTrack::at_rest(v.x),
+            y: SpringTrack::at_rest(v.y),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> Vec2 {
+        Vec2::new(self.x.target(), self.y.target())
+    }
+
+    #[inline]
+    pub(crate) fn sample(&self, now_s: f64) -> (Vec2, Vec2, bool) {
+        let (px, vx, mx) = self.x.sample(now_s);
+        let (py, vy, my) = self.y.sample(now_s);
+        (Vec2::new(px, py), Vec2::new(vx, vy), mx || my)
+    }
+
+    #[inline]
+    pub(crate) fn sample_and_settle(&mut self, now_s: f64) -> (Vec2, Vec2, bool) {
+        let (px, vx, mx) = self.x.sample_and_settle(now_s);
+        let (py, vy, my) = self.y.sample_and_settle(now_s);
+        (Vec2::new(px, py), Vec2::new(vx, vy), mx || my)
+    }
+
+    #[inline]
+    pub(crate) fn is_moving(&self, now_s: f64) -> bool {
+        self.x.is_moving(now_s) || self.y.is_moving(now_s)
+    }
+
+    pub(crate) fn retarget(&mut self, now_s: f64, target: Vec2, spring: Option<Spring>) {
+        let goal = sanitize_vec2(target);
+        self.x.retarget(now_s, goal.x, spring, POS_EPS);
+        self.y.retarget(now_s, goal.y, spring, POS_EPS);
     }
 }
 
-/// Exponential decay segment for a single scroll axis: `v(t) = v0 * exp(-k * t)`.
+/// Scalar opacity track clamped strictly to `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OpacityTrack {
+    inner: SpringTrack,
+}
+
+impl OpacityTrack {
+    #[inline]
+    pub(crate) fn at_rest(opacity: f32) -> Self {
+        Self {
+            inner: SpringTrack::at_rest(sanitize_opacity(opacity)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target(&self) -> f32 {
+        sanitize_opacity(self.inner.target())
+    }
+
+    #[inline]
+    pub(crate) fn sample_and_settle(&mut self, now_s: f64) -> (f32, bool) {
+        let (v, _, moving) = self.inner.sample_and_settle(now_s);
+        (sanitize_opacity(v), moving)
+    }
+
+    #[inline]
+    pub(crate) fn peek(&self, now_s: f64) -> f32 {
+        let (v, _, _) = self.inner.sample(now_s);
+        sanitize_opacity(v)
+    }
+
+    #[inline]
+    pub(crate) fn is_moving(&self, now_s: f64) -> bool {
+        self.inner.is_moving(now_s)
+    }
+
+    pub(crate) fn retarget(&mut self, now_s: f64, target: f32, spring: Option<Spring>) {
+        self.inner
+            .retarget(now_s, sanitize_opacity(target), spring, OPACITY_EPS);
+    }
+}
+
+/// Exponential decay segment for a single scroll axis backed by `rune_motion::Decay`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum AxisMomentum {
     #[default]
@@ -37,19 +120,18 @@ enum AxisMomentum {
         end_s: f64,
         origin: f64,
         v0: f64,
-        k: f64,
+        decay: Decay,
     },
 }
 
 impl AxisMomentum {
     fn start(origin: f32, velocity: f32, decay: Decay, now_s: f64) -> Self {
         let v0 = f64::from(velocity);
-        if !now_s.is_finite() || !velocity.is_finite() || v0.abs() <= SCROLL_VEL_EPS {
+        if !now_s.is_finite() {
             return Self::Rest;
         }
-        let k = decay_rate(decay);
-        let dur = ((v0.abs() / SCROLL_VEL_EPS).ln() / k).clamp(0.0, MAX_DECAY_SECS);
-        if !dur.is_finite() || dur <= 0.0 {
+        let dur = decay.settling_duration(v0, SCROLL_VEL_EPS, MAX_DECAY_SECS);
+        if dur <= 0.0 {
             return Self::Rest;
         }
         Self::Coasting {
@@ -57,7 +139,7 @@ impl AxisMomentum {
             end_s: now_s + dur,
             origin: f64::from(origin),
             v0,
-            k,
+            decay,
         }
     }
 
@@ -69,7 +151,7 @@ impl AxisMomentum {
                 end_s,
                 origin,
                 v0,
-                k,
+                decay,
             } => {
                 if !now_s.is_finite() {
                     return (fallback_pos, 0.0, false);
@@ -79,9 +161,8 @@ impl AxisMomentum {
                 }
                 let finished = now_s >= end_s;
                 let dt = now_s.min(end_s) - start_s;
-                let factor = (-k * dt).exp();
-                let pos = origin + (v0 / k) * (1.0 - factor);
-                let vel = if finished { 0.0 } else { v0 * factor };
+                let (pos, raw_vel) = decay.sample_from(origin, v0, dt);
+                let vel = if finished { 0.0 } else { raw_vel };
                 if pos.is_finite() && vel.is_finite() {
                     (pos as f32, vel as f32, !finished)
                 } else {
