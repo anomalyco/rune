@@ -374,10 +374,12 @@ impl WindowHandle {
     /// or on backends that cannot reliably report minimized state (Wayland, web, mobile, and
     /// headless). Safe to call from any thread.
     pub fn is_minimized(&self) -> Option<bool> { self.native.query_minimized() }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn set_shown(&self, shown: bool) {
         self.native.shown.store(shown, Ordering::Release);
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn clear_minimized_cache(&self) {
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
@@ -464,7 +466,7 @@ impl WindowHandle {
     pub(crate) fn wake_app(&self) {
         self.send(WakeEvent::App);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
         self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
     }

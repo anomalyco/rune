@@ -42,7 +42,8 @@ pub(crate) use edit::{
     a11y_long_field_lines_box_print, a11y_split_lines_for_spelling,
     a11y_split_lines_for_spelling_with, a11y_uses_long_field, register_edit, spell_revision,
 };
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use edit::{
     host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
     key_commands_from_macos_selectors, sync_ime,

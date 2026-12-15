@@ -166,7 +166,8 @@ pub(crate) struct EditHooks {
     pub(crate) spell_refresh_user_replacements: fn(),
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(in crate::runtime) spell_misspelled_at: fn(&str, usize) -> Option<(usize, usize)>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) host_ime: fn(
         &mut RuntimeCore,
         bool,
@@ -174,7 +175,8 @@ pub(crate) struct EditHooks {
         &mut crate::input::host_events::ImeSync,
         winit::event::Ime,
     ) -> crate::input::host_events::ImeOutcome,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) sync_ime: fn(
         &winit::window::Window,
         &mut RuntimeCore,
@@ -188,13 +190,17 @@ pub(crate) struct EditHooks {
     pub(crate) ime_install: fn(&winit::window::Window) -> bool,
     #[cfg(target_os = "windows")]
     pub(crate) ime_take_layout_changed: fn(&winit::window::Window) -> bool,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_blur_cleanup: fn(&winit::window::Window),
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_take_key_commands: fn(&winit::window::Window) -> Vec<String>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_take_direct_commit: fn(&winit::window::Window) -> Option<String>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) key_commands_from_macos_selectors: fn(&[String]) -> crate::edit::KeyCommands,
     pub(crate) a11y_edit_set_value: fn(
         &mut SemanticHost<'_>,
@@ -260,13 +266,15 @@ pub(crate) struct EditHooks {
 
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ime_blur_cleanup_impl(window: &winit::window::Window) {
     crate::platform::ime::cancel(window);
     crate::platform::ime::sync_cursor_area(window, None);
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::KeyCommands {
     crate::edit::KeyCommands::from_macos_selectors(selectors)
 }
@@ -336,9 +344,9 @@ fn register_edit_cold() {
         #[cfg(target_os = "macos")]
         spell_refresh_user_replacements: crate::spell::refresh_user_replacements,
         spell_misspelled_at: crate::spell::misspelled_at,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         host_ime: crate::input::host_events::ime_impl,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         sync_ime: crate::input::host_events::sync_ime_impl,
         #[cfg(target_os = "windows")]
         prewarm_win32_ime: crate::input::host_events::prewarm_win32_ime_impl,
@@ -346,13 +354,13 @@ fn register_edit_cold() {
         ime_install: crate::platform::ime::install,
         #[cfg(target_os = "windows")]
         ime_take_layout_changed: crate::platform::ime::take_layout_changed,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_blur_cleanup: ime_blur_cleanup_impl,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_take_key_commands: crate::platform::ime::take_key_commands,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_take_direct_commit: crate::platform::ime::take_direct_commit,
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         key_commands_from_macos_selectors: key_commands_from_macos_selectors_impl,
         a11y_edit_set_value: crate::a11y::actions::edit_set_value,
         a11y_edit_replace: crate::a11y::actions::edit_replace,
@@ -462,7 +470,8 @@ pub(in crate::runtime) fn spell_misspelled_at(text: &str, at: usize) -> Option<(
     (h.spell_misspelled_at)(text, at)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn host_ime(
     rt: &mut RuntimeCore,
@@ -480,7 +489,8 @@ pub(crate) fn host_ime(
     (h.host_ime)(rt, has_on_ime, window, ime_state, ime)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn sync_ime(
     window: &winit::window::Window,
@@ -523,7 +533,8 @@ pub(crate) fn ime_take_layout_changed(window: &winit::window::Window) -> bool {
     (h.ime_take_layout_changed)(window)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_blur_cleanup(window: &winit::window::Window) {
     if let Some(h) = edit() {
@@ -531,7 +542,8 @@ pub(crate) fn ime_blur_cleanup(window: &winit::window::Window) {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_take_key_commands(window: &winit::window::Window) -> Vec<String> {
     let Some(h) = edit() else {
@@ -540,14 +552,16 @@ pub(crate) fn ime_take_key_commands(window: &winit::window::Window) -> Vec<Strin
     (h.ime_take_key_commands)(window)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_take_direct_commit(window: &winit::window::Window) -> Option<String> {
     let h = edit()?;
     (h.ime_take_direct_commit)(window)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn key_commands_from_macos_selectors(selectors: &[String]) -> crate::edit::KeyCommands {
     if selectors.is_empty() {

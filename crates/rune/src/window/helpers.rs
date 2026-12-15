@@ -1,6 +1,7 @@
 //! Small helpers a host shares: covered steps, Wayland detection, screen origin and scale,
 //! pointer buttons, gesture phases and touches.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::*;
 
 /// What a shown window that can't draw runs for an update, a wake, a due timer or a redraw:
