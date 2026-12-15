@@ -136,7 +136,7 @@ fn nested_virtual_rows_inside_scroll_x_keeps_memo_on_unchanged_commit() {
         let font = TextStyle::new(12.0, 400.0).lh(18.0);
         col().w_full().h_full().children([
             region("hdr", || text(format!("b={}", *s.badge)).h(24.0).font(font)),
-            region("doc", || {
+            region("vp", || {
                 col()
                     .key("vp")
                     .w(320.0)

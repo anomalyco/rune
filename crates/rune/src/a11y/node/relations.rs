@@ -167,7 +167,7 @@ pub(crate) fn warn_nameless(view: SemanticView<'_>) {
     use std::sync::{Mutex, OnceLock};
     static ON: OnceLock<bool> = OnceLock::new();
     // Fx-hashed: keys are the app's own element paths (trusted), not external input.
-    static WARNED: Mutex<Option<rustc_hash::FxHashSet<String>>> = Mutex::new(None);
+    static WARNED: Mutex<Option<rune_core::fx::FxHashSet<String>>> = Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
     let rels = Relations::lazy();
     let nodes = view.nodes();

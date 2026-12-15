@@ -259,6 +259,7 @@ pub fn leave_install_folder() {
 #[cfg(target_os = "macos")]
 mod macos_asn {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use objc2::rc::{Retained, autoreleasepool};
@@ -281,7 +282,16 @@ mod macos_asn {
 
     #[allow(unsafe_code)]
     pub(super) fn drain_prev_pid_asn() {
-        let prev_pid = rune_core::handoff::take_prev_pid();
+        static RELAUNCH_ASN_DRAINED: AtomicBool = AtomicBool::new(false);
+
+        let update_prev_pid = rune_core::handoff::take_prev_pid();
+        let (prev_pid, from_update) = if update_prev_pid != 0 {
+            (update_prev_pid, true)
+        } else if !RELAUNCH_ASN_DRAINED.swap(true, Ordering::AcqRel) {
+            (crate::relaunch::relaunched_after().unwrap_or(0), false)
+        } else {
+            (0, false)
+        };
         if prev_pid == 0 || prev_pid == std::process::id() {
             return;
         }
@@ -312,6 +322,8 @@ mod macos_asn {
                 let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, step, 1);
             }
         }
-        crate::marks::mark("update.prev_asn_drained");
+        if from_update {
+            crate::marks::mark("update.prev_asn_drained");
+        }
     }
 }

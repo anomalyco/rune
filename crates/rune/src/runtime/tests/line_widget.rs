@@ -95,7 +95,7 @@ fn line_widget_reserves_gap_shifts_lines_and_mounts_child_at_exact_rect() {
             r.accessibility_tree()
                 .nodes
                 .into_iter()
-                .find(|(_, n)| matches!(n.role(), accesskit::Role::MultilineTextInput | accesskit::Role::TextInput))
+                .find(|(_, n)| matches!(n.role(), rune_a11y::Role::MultilineTextInput | rune_a11y::Role::TextInput))
                 .and_then(|(_, n)| n.value().map(str::to_owned))
         };
         assert_eq!(a11y_val(&rt), a11y_val(&rt_plain));
@@ -754,11 +754,13 @@ fn line_widget_auto_remeasures_during_live_width_resize() {
             .w_full()
             .padding(8.0)
             .line_widget_auto(0, sample_table_widget(3));
-        col()
-            .key("pane")
-            .w(320.0)
-            .live_width(&s.pane_w)
-            .child(field)
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("pane")
+                .w(320.0)
+                .live_width(&s.pane_w)
+                .child(field),
+        )
     }
 
     let mut rt = Runtime::new(

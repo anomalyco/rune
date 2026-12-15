@@ -200,6 +200,7 @@ impl AffinePipelines {
         bind_layout: &wgpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("affine layer composite"),
             bind_group_layouts: &[Some(bind_layout)],

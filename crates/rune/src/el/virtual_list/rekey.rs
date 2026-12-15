@@ -18,13 +18,26 @@ impl VirtualList {
     /// Replaces the rows while deduplicating repeated keys in place (`key#dup1`, `key#dup2`, ...)
     /// and building `Places` in a single pass. Skips empty-list probes on initial load, tracks
     /// order equality and reorder membership inline, and bounds anchor lookup to the viewport.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn set_keys_deduping(
+        &mut self,
+        keys: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        skip_anchor_on_reorder: bool,
+    ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
+        self.set_keys_deduping_notifying(keys, commit, offset, skip_anchor_on_reorder, |_| {})
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn set_keys_deduping_notifying(
         &mut self,
         mut keys: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
+        mut on_dropped: impl FnMut(&str),
     ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
         let n = keys.len();
         let grid_cols = self.grid_cols;
@@ -94,6 +107,18 @@ impl VirtualList {
         } else {
             extents_builder.finish(f64::from(self.estimate), f64::from(self.gap))
         };
+        if !(all_existed && renamed.is_empty() && n == self.keys.len()) {
+            let mut dropped = 0usize;
+            for old_key in &self.keys {
+                if places.get(&keys, old_key.as_str()).is_none() {
+                    on_dropped(old_key.as_str());
+                    dropped += 1;
+                    if dropped >= 1024 {
+                        break;
+                    }
+                }
+            }
+        }
         self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, extents, new_row_map);
         (anchor, renamed)
     }
@@ -136,8 +161,15 @@ impl VirtualList {
     #[allow(clippy::too_many_arguments)]
     fn finish_rekey(&mut self, keys: Vec<RowKey>, places: Places, measured: Vec<OptExtent>, known: Vec<OptExtent>, estimates: Vec<OptExtent>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex, grid_row_map: GridRowMap) {
         extents.advance_extents_gen_from(self.extents.extents_gen());
-        self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
-        self.keys = keys; self.extents = extents; self.grid_row_map = grid_row_map;
+        self.places = places;
+        self.measured = std::collections::VecDeque::from(measured);
+        self.known = known;
+        self.estimates = estimates;
+        self.row_no_anchor = row_no_anchor;
+        self.born = std::collections::VecDeque::from(born);
+        self.keys = std::collections::VecDeque::from(keys);
+        self.extents = extents;
+        self.grid_row_map = grid_row_map;
         self.keys_gen = self.keys_gen.wrapping_add(1); self.layout_gen = self.layout_gen.wrapping_add(1);
         self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.clear_reported_visible();
         #[cfg(debug_assertions)]

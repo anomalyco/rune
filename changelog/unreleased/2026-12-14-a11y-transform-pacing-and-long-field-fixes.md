@@ -1,0 +1,1 @@
+- Fixed accessibility walk-cache clip rebasing when reusing subtrees across translated transform containers, prevented `usize` overflow when mapping whole-layout `Piece::whole` (`usize::MAX`) spans through `Elision::content_span` / `Elision::content` for elided spellchecked fields, and coalesced touching elided spelling runs in long-field accessibility containers.

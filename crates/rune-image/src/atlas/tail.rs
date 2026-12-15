@@ -14,7 +14,7 @@ use crate::blocks::{BlockFormat, BlockGpuOnlyMeta, BlockMipChain};
 use crate::gpu_upload::PublishedTail;
 use crate::pixels::{FrameData, Pixels};
 use crate::shelf::{PendingData, PendingWrite, SharedTailPageRef, TailPageMeta};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 impl ImageAtlas {
@@ -141,7 +141,7 @@ impl ImageAtlas {
         });
         if !matches {
             if let Some(old) = self.remove_indexed_slot(&key) {
-                if old.touched {
+                if old.exposure.is_touched() {
                     self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
                 } else {
                     self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -165,12 +165,12 @@ impl ImageAtlas {
                     upload_rev,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: mark_drawn,
+                    exposure: SlotExposure::from_touched(mark_drawn),
                     last_frame: self.frame,
                     relocate: false,
                     gamut: tail.gamut,
                     static_rgba: false,
+                    gpu_only_reloadable: false,
                 },
             );
         } else if mark_drawn {
@@ -221,7 +221,7 @@ impl ImageAtlas {
 
     fn drop_existing_tail_slot(&mut self, key: &(u64, usize)) {
         if let Some(old) = self.remove_indexed_slot(key) {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -314,12 +314,12 @@ impl ImageAtlas {
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false,
-                touched: mark_drawn,
+                exposure: SlotExposure::from_touched(mark_drawn),
                 last_frame: self.frame,
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];
@@ -446,12 +446,12 @@ impl ImageAtlas {
                 upload_rev,
                 frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false,
-                touched: mark_drawn,
+                exposure: SlotExposure::from_touched(mark_drawn),
                 last_frame: self.frame,
                 relocate: false,
                 gamut,
                 static_rgba: false,
+                gpu_only_reloadable: false,
             },
         );
         let page = &mut self.pages[page_idx];
@@ -637,8 +637,8 @@ impl ImageAtlas {
     }
 
     /// Drains pending compressed (or software-decoded RGBA8 fallback) tail sub-rectangle writes
-    /// for a non-shared fallback `TailPageMeta::Block` page, releasing `with_gpu_only(true)` CPU
-    /// buffers once uploaded.
+    /// for a `TailPageMeta::Block` page (including foreign-device shared tail fallbacks when
+    /// `force_full` is set), releasing `with_gpu_only(true)` CPU buffers once uploaded.
     #[doc(hidden)]
     pub fn drain_block_tail_uploads(
         &mut self,
@@ -648,7 +648,7 @@ impl ImageAtlas {
         mut write_rect: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) -> bool {
         let Some(page) = self.pages.get_mut(index) else { return false };
-        if page.is_shared_tail_page() {
+        if page.is_shared_tail_page() && !force_full {
             return false;
         }
         let Some(TailPageMeta::Block { format, .. }) = page.tail_meta() else {
@@ -657,6 +657,7 @@ impl ImageAtlas {
         let (bw, bh) = format.block_dimensions();
         let pending = std::mem::take(&mut page.pending);
         let mut uploaded = false;
+        let mut had_missing_gpu_only = false;
         let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
         let mut uploaded_slots: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -719,33 +720,47 @@ impl ImageAtlas {
                     let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                     frame.data.clone()
                 };
-                match data {
-                    FrameData::Mips(dec) | FrameData::GpuOnly { decoded: Some(dec), .. } => {
-                        if let Some(blocks) = dec.blocks.as_deref() {
-                            if native_ok {
-                                if let Some(bytes) = blocks.level_bytes(level) {
-                                    write_rect(x, y, w.next_multiple_of(bw), h.next_multiple_of(bh), bytes);
-                                    uploaded = true;
-                                }
-                            } else if let Some((dw, dh, rgba)) = blocks.decode_level_raw_rgba(level) {
-                                write_rect(x, y, dw, dh, &rgba);
-                                uploaded = true;
-                            }
+                let (dec_opt, gpu_only) = match data {
+                    FrameData::Mips(dec) => (Some(dec), None),
+                    FrameData::GpuOnly { handle, decoded: Some(dec) } => (Some(dec), Some(handle)),
+                    FrameData::GpuOnly { handle, decoded: None } => {
+                        if let Some(slot) = self.slots.get_mut(&(id, level)) {
+                            slot.generation = 0;
+                        }
+                        handle.request_reload();
+                        had_missing_gpu_only = true;
+                        (None, None)
+                    }
+                    _ => (None, None),
+                };
+                if let Some(dec) = dec_opt
+                    && let Some(blocks) = dec.blocks.as_deref()
+                {
+                    let mut wrote = false;
+                    if native_ok {
+                        if let Some(bytes) = blocks.level_bytes(level) {
+                            write_rect(x, y, w.next_multiple_of(bw), h.next_multiple_of(bh), bytes);
+                            wrote = true;
+                        }
+                    } else if let Some((dw, dh, rgba)) = blocks.decode_level_raw_rgba(level) {
+                        write_rect(x, y, dw, dh, &rgba);
+                        wrote = true;
+                    }
+                    if wrote {
+                        uploaded = true;
+                        if let Some(handle) = gpu_only {
+                            to_release.push((handle, dec));
                         }
                     }
-                    FrameData::GpuOnly { handle, decoded: None } => {
-                        handle.request_reload();
-                    }
-                    _ => {}
                 }
             }
         }
 
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
-            page.full_upload = false;
+            page.full_upload = had_missing_gpu_only;
             page.resized = false;
-            page.gpu_uploaded = true;
+            page.gpu_uploaded = !had_missing_gpu_only;
             page.dirty_rects.clear();
             page.dirty_overflow = false;
         }

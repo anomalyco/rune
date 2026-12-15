@@ -159,9 +159,9 @@ fn an_empty_frame_after_an_empty_frame_does_nothing() {
     }
 }
 
-/// Two viewport-sized half-opaque siblings each fill a 2,048 bucket: 32 MiB of texture. The first
-/// blurs at sigma 1, whose scratch is one more texture at the same size, and dev dropped that
-/// scratch before the sibling's texture existed: at most 64 MiB is ever live at once.
+/// Two viewport-sized half-opaque siblings each fill a 2,048 bucket: 16 MiB per SDR target. The
+/// first blurs at sigma 2, whose scratch is one more target at the same size, and dev dropped that
+/// scratch before the sibling's target existed: at most 32 MiB (`two_targets`) is live at once.
 #[test]
 fn a_frame_never_holds_more_layer_textures_than_dev() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -170,7 +170,7 @@ fn a_frame_never_holds_more_layer_textures_than_dev() {
     let (one, two) = ([4.0, 4.0, 2000.0, 2000.0], [8.0, 8.0, 2000.0, 2000.0]);
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     let two_targets = 2 * 2048 * 2048 * bpp;
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &group(one, 1.0), (2048, 2048));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &group(one, 2.0), (2048, 2048));
     assert_eq!(renderer.layers.peak_bytes(), two_targets, "the layer's texture and its blur scratch");
 
     // It stops blurring while a sibling appears: its scratch is released before the sibling's

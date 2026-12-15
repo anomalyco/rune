@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{ColorGamut, FrameData, FrameInner, Pixels, WeakPixels, clip_rects, copy_subrects, rgba_byte_len};
+use super::{
+    ColorGamut, FrameData, FrameInner, LeasedRgba, LeasedSharedRgba, Pixels, WeakPixels, clip_rects,
+    copy_subrects, rgba_byte_len,
+};
 
 impl WeakPixels {
     pub(crate) fn is_current(&self, ticket: u64) -> bool {
@@ -20,7 +23,7 @@ impl WeakPixels {
 
 fn reclaim_rgba(replaced: FrameData) -> Vec<u8> {
     match replaced {
-        FrameData::Rgba(arc, _) => Arc::into_inner(arc).unwrap_or_default(),
+        FrameData::Rgba(arc, _) => Arc::into_inner(arc).map_or_else(Vec::new, LeasedRgba::into_vec),
         FrameData::Empty
         | FrameData::SharedRgba(..)
         | FrameData::RgbaGpuOnly { .. }
@@ -95,7 +98,11 @@ impl Pixels {
         if Some(rgba.len()) != rgba_byte_len(width, height) {
             return;
         }
-        let data = if rgba.is_empty() { FrameData::Empty } else { FrameData::SharedRgba(rgba, gamut) };
+        let data = if rgba.is_empty() {
+            FrameData::Empty
+        } else {
+            FrameData::SharedRgba(Arc::new(LeasedSharedRgba::new(rgba)), gamut)
+        };
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
@@ -116,8 +123,15 @@ impl Pixels {
     ///
     /// Register [`Pixels::on_reload`] or poll [`Pixels::needs_reload`] /
     /// [`Pixels::take_reload_requested`] to re-supply pixels if Rune later evicts or loses the GPU
-    /// copy (device loss, hide/wake, unshown eviction, shelf compaction, or another window's
-    /// atlas). Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
+    /// copy (device loss, hide/wake, atlas capacity eviction, idle rest, shelf compaction, or
+    /// another window's atlas). When [`Pixels::on_reload`] is registered, live slots on
+    /// non-overflow shelf pages stay resident across off-screen active frames until atlas capacity
+    /// pressure or idle rest.
+    ///
+    /// Because [`Pixels::on_reload`] runs synchronously on the UI thread during atlas lifecycle
+    /// passes, hand heavy re-rendering off to a worker thread and call `set_gpu_only` from that
+    /// worker when bytes are ready (see [`Pixels::on_reload`] for the non-blocking hand-off
+    /// pattern). Passing an empty buffer clears the handle; a mismatched buffer length is ignored.
     pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
         self.set_gpu_only_gamut(width, height, rgba, ColorGamut::Srgb);
     }
@@ -248,7 +262,7 @@ impl Pixels {
                 && let Some(slot) = Arc::get_mut(arc)
             {
                 self.advance_ticket();
-                let old = std::mem::replace(slot, rgba);
+                let old = slot.replace_vec(rgba);
                 *stored_gamut = gamut;
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
@@ -267,7 +281,7 @@ impl Pixels {
         // Slow path: first frame, replacing mips, or an in-flight copy/borrow holds the old Arc.
         // Allocate the new Arc outside the lock, then swap it in and reclaim or drop the replaced
         // holder outside the lock.
-        let data = FrameData::Rgba(Arc::new(rgba.unwrap()), gamut);
+        let data = FrameData::Rgba(Arc::new(LeasedRgba::new(rgba.unwrap())), gamut);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
@@ -327,7 +341,7 @@ impl Pixels {
                 if let FrameData::Rgba(arc, _) = &mut frame.data
                     && let Some(dst) = Arc::get_mut(arc)
                 {
-                    copy_subrects(dst, src, width, &clipped);
+                    copy_subrects(&mut dst.data, src, width, &clipped);
                     self.advance_ticket();
                     frame.generation += 1;
                     let generation = frame.generation;
@@ -342,12 +356,12 @@ impl Pixels {
             // Copy-on-write path when a reader holds the current Arc or previous data was SharedRgba:
             // clone and patch outside the lock, then swap in if the generation has not moved.
             let (mut next_buf, gamut) = match &cow_snapshot.1 {
-                FrameData::Rgba(rgba, gamut) => ((**rgba).clone(), *gamut),
+                FrameData::Rgba(rgba, gamut) => (rgba.data.clone(), *gamut),
                 FrameData::SharedRgba(rgba, gamut) => (rgba.to_vec(), *gamut),
                 FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } | FrameData::RgbaGpuOnly { .. } => continue,
             };
             copy_subrects(&mut next_buf, src, width, &clipped);
-            let next_data = FrameData::Rgba(Arc::new(next_buf), gamut);
+            let next_data = FrameData::Rgba(Arc::new(LeasedRgba::new(next_buf)), gamut);
             let replaced = {
                 let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 if frame.generation != cow_snapshot.0 {

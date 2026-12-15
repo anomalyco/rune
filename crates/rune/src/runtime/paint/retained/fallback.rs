@@ -16,6 +16,20 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::pixel_snap;
 
+impl crate::runtime::paint::state::PaintState {
+    /// Returns `true` when any host/offscreen effect side-table holds entries whose instance
+    /// indices are not re-based by `apply_composite_shifts` during presenter-only re-composition.
+    #[inline]
+    pub(super) fn has_untracked_recomposite_effects(&self) -> bool {
+        !self.host_dot_cycles.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.backdrop_filters.is_empty()
+            || !self.effect_backdrops.is_empty()
+    }
+}
+
 impl RuntimeCore {
     /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
     /// retained layers to the presenter, and composites the active `PresentedFrame` into
@@ -34,9 +48,9 @@ impl RuntimeCore {
         let Some(mut bridge) = self.paint.present.take() else {
             return;
         };
-        let keep_rearm = bridge.wants_lazy_pose_arm()
-            && (self.passthrough_scrollport_virtual_filling(&bridge)
-                || self.passthrough_scrollport_sticky_clamped(&bridge));
+        let had_lazy_rearm = bridge.wants_lazy_pose_arm();
+        let keep_rearm = self.should_preserve_gesture_rearm_on_empty(&bridge, had_lazy_rearm);
+        let preserve_scroll = std::mem::take(&mut self.paint.keep.retained.preserve_scroll_on_next_commit);
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
@@ -45,7 +59,9 @@ impl RuntimeCore {
             }
             self.clear_active_retained_upload_sig();
         } else if let Some(mut frame) = frame {
-            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
+            if !preserve_scroll {
+                self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
+            }
             bridge.save_base_and_composite(
                 &frame,
                 &mut self.instances,
@@ -74,9 +90,19 @@ impl RuntimeCore {
             for ds in &mut self.paint.layer_drop_shadows {
                 ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance);
             }
+            for mb in &mut self.paint.layer_motion_blurs {
+                mb.layer_instance = bridge.shifts.offset_for(mb.layer_instance);
+            }
+            for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                shift_scroll_fade_blur_for_splice(sfb, &bridge.shifts, &mut self.instances);
+            }
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
             }
+            for eb in &mut self.paint.effect_backdrops {
+                eb.at = bridge.shifts.offset_for(eb.at);
+            }
+            self.preserve_gesture_rearm_after_splice(&mut bridge, had_lazy_rearm);
             self.record_active_retained_upload_sig(&bridge, &frame);
             self.apply_retained_cycle_shifts(&bridge, &frame);
         } else {
@@ -339,11 +365,20 @@ impl RuntimeCore {
                 .layer_masks
                 .truncate(cap.mask_start.min(self.paint.layer_masks.len()));
             self.paint
+                .layer_motion_blurs
+                .retain(|mb| (mb.layer_instance as usize) < inst_start);
+            self.paint
+                .layer_scroll_fade_blurs
+                .retain(|sfb| (sfb.layer_instance as usize) < inst_start);
+            self.paint
                 .layer_drop_shadows
                 .retain(|ds| (ds.layer_instance as usize) < inst_start);
             self.paint
                 .backdrop_filters
                 .retain(|bf| (bf.instance as usize) < inst_start);
+            self.paint
+                .effect_backdrops
+                .retain(|eb| (eb.at as usize) < inst_start);
             self.paint
                 .materials
                 .truncate(cap.material_start.min(self.paint.materials.len()));
@@ -412,23 +447,37 @@ impl RuntimeCore {
                     eff_clip_px,
                 );
             }
-            for sh in &mut self.paint.element_shaders[shader_start..] {
-                sh.element_rect[0] += dx_px;
-                sh.element_rect[1] += dy_px;
-            }
-            for mask in &mut self.paint.layer_masks[mask_start..] {
-                mask.box_rect[0] += dx_px;
-                mask.box_rect[1] += dy_px;
-            }
             if dx_px != 0.0 || dy_px != 0.0 {
-                for ds in &mut self.paint.layer_drop_shadows {
-                    if ds.layer_instance as usize >= inst_start {
-                        ds.translate(dx_px, dy_px);
-                        if let Some(m) = self.instances.get_mut(ds.layer_instance as usize) {
-                            m.uv = crate::render::pack_u64_f32(ds.state_hash);
+                macro_rules! shift_draws {
+                    ($draws:expr) => {
+                        for d in $draws {
+                            d.translate(dx_px, dy_px);
+                            if let Some(m) = self.instances.get_mut(d.layer_instance as usize) {
+                                m.uv = crate::render::pack_u64_f32(d.state_hash);
+                            }
                         }
-                    }
+                    };
                 }
+                shift_draws!(&mut self.paint.element_shaders[shader_start..]);
+                shift_draws!(&mut self.paint.layer_masks[mask_start..]);
+                shift_draws!(
+                    self.paint
+                        .layer_motion_blurs
+                        .iter_mut()
+                        .filter(|mb| mb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_scroll_fade_blurs
+                        .iter_mut()
+                        .filter(|sfb| sfb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_drop_shadows
+                        .iter_mut()
+                        .filter(|ds| ds.layer_instance as usize >= inst_start)
+                );
             }
             let isolate_opacity = (pose.opacity < 1.0 - 1e-4 || pose.force_isolated)
                 && (self.instances.len() > inst_start || self.surfaces.len() > cap.surface_start);
@@ -468,12 +517,32 @@ impl RuntimeCore {
                 for mask in &mut self.paint.layer_masks[mask_start..] {
                     mask.layer_instance = mask.layer_instance.saturating_add(1);
                 }
+                for mb in &mut self.paint.layer_motion_blurs {
+                    if mb.layer_instance as usize >= inst_start {
+                        mb.layer_instance = mb.layer_instance.saturating_add(1);
+                    }
+                }
+                for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                    let prev_hash = sfb.state_hash;
+                    let shifted = sfb.layer_instance >= inst_start as u32;
+                    sfb.shift_instances_from(inst_start as u32, 1);
+                    if (shifted || sfb.state_hash != prev_hash)
+                        && let Some(m) = self.instances.get_mut(sfb.layer_instance as usize)
+                    {
+                        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+                    }
+                }
                 for ds in &mut self.paint.layer_drop_shadows {
                     ds.shift_instances_from(inst_start as u32, 1);
                 }
                 for bf in &mut self.paint.backdrop_filters {
                     if bf.instance as usize >= inst_start {
                         bf.instance = bf.instance.saturating_add(1);
+                    }
+                }
+                for eb in &mut self.paint.effect_backdrops {
+                    if eb.at as usize >= inst_start {
+                        eb.at = eb.at.saturating_add(1);
                     }
                 }
             }
@@ -498,6 +567,7 @@ impl RuntimeCore {
                     } else {
                         cap.node_index
                     };
+                let mut drawn_changed = false;
                 for j in start_j..n_nodes {
                     if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                         break;
@@ -505,7 +575,11 @@ impl RuntimeCore {
                     if let Some(d) = self.paint.drawn.get_mut(j) {
                         d[0] += dx_pt_snapped;
                         d[1] += dy_pt_snapped;
+                        drawn_changed = true;
                     }
+                }
+                if drawn_changed {
+                    self.paint.bump_drawn_gen();
                 }
             }
             self.hit.invalidate_grids();
@@ -672,6 +746,30 @@ fn retain_shifted_rects(
         }
     }
     vec.truncate(write);
+}
+
+/// Shifts a `LayerScrollFadeBlurDraw` and its half-open `[start, end)` sticky `exempt_ranges`
+/// across retained splices, preserving exclusive-end semantics (`z_slot < r.end`) so a retained
+/// layer spliced immediately after an exempt range is never absorbed into it.
+pub(super) fn shift_scroll_fade_blur_for_splice(
+    sfb: &mut crate::render::LayerScrollFadeBlurDraw,
+    shifts: &rune_present::composite::CompositeShifts,
+    instances: &mut [Instance],
+) {
+    sfb.layer_instance = shifts.offset_for(sfb.layer_instance);
+    for r in &mut sfb.exempt_ranges {
+        if r.start < r.end {
+            r.start = shifts.offset_for(r.start);
+            r.end = shifts.offset_for(r.end - 1).saturating_add(1);
+        } else {
+            r.start = shifts.offset_for(r.start);
+            r.end = r.start;
+        }
+    }
+    sfb.refresh_hash();
+    if let Some(m) = instances.get_mut(sfb.layer_instance as usize) {
+        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+    }
 }
 
 /// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated

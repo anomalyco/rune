@@ -7,7 +7,7 @@
 
 use super::ShortcutId;
 use crate::machine::Effects;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Whether a global shortcut transition is a press or a release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

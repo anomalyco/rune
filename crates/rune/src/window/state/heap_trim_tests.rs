@@ -3,11 +3,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::heap_trim::{
-    HeapSample, PROBE_SIZE, PostCompileTrim, ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP,
-    TrimEffect, TrimEvent, TrimState, env_allows_trim, maybe_trim_heap,
-    maybe_trim_heap_post_compile, probe_glibc_samples,
-    probe_glibc_tiers, probe_glibc_used, set_trim_c_heap, set_trim_enabled, step, test_support,
-    trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
+    HeapSample, MACOS_QUIET_MIN_GAP, MacosCoordinatorState, PROBE_SIZE, PostCompileTrim,
+    ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP, TrimEffect, TrimEvent, TrimState,
+    env_allows_trim, maybe_trim_heap, maybe_trim_heap_post_compile, probe_glibc_samples,
+    probe_glibc_tiers, probe_glibc_used, quiet_window_elapsed, set_trim_c_heap, set_trim_enabled,
+    step, test_support, trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
 };
 use super::rest::{self, REST_AFTER, Rest, RestEffect, RestEvent};
 
@@ -530,10 +530,12 @@ fn post_compile_trim_state_is_one_shot_and_retries_only_on_spawn_failure() {
     state.finish(false);
     assert_eq!(state, PostCompileTrim::Done);
 
-    // Off Linux/glibc, maybe_trim_heap_post_compile() is a safe no-op.
+    // Off Linux/glibc, glibc `trim_calls()` stays 0 (`OPT_OUT_LOCK` serializes macOS relief tests).
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
+        let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         maybe_trim_heap_post_compile();
+        test_support::wait_idle();
         assert_eq!(test_support::trim_calls(), 0);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -542,5 +544,160 @@ fn post_compile_trim_state_is_one_shot_and_retries_only_on_spawn_failure() {
         set_trim_enabled(false);
         maybe_trim_heap_post_compile();
         set_trim_enabled(true);
+    }
+}
+
+#[test]
+fn macos_pressure_relief_coalesces_respects_cooldown_quiet_window_and_opt_out() {
+    let t0 = crate::time::now();
+    assert!(quiet_window_elapsed(t0, None, MACOS_QUIET_MIN_GAP));
+    assert!(!quiet_window_elapsed(
+        t0 + MACOS_QUIET_MIN_GAP - Duration::from_millis(1),
+        Some(t0),
+        MACOS_QUIET_MIN_GAP,
+    ));
+    assert!(quiet_window_elapsed(
+        t0 + MACOS_QUIET_MIN_GAP,
+        Some(t0),
+        MACOS_QUIET_MIN_GAP,
+    ));
+
+    let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_trim_enabled(true);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(test_support::macos_relief_calls(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!uses_glibc_allocator());
+        assert_eq!(test_support::trim_calls(), 0, "glibc trim_calls must stay 0 on macOS");
+        test_support::wait_idle();
+        test_support::reset_cooldown();
+        let before = test_support::macos_relief_calls();
+
+        // Active rendering on another window suppresses process-wide pressure relief.
+        super::heap_trim::note_active_frame_at(crate::time::now());
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            before,
+            "active frame inside quiet window must suppress pressure relief",
+        );
+
+        // Once quiet, concurrent rests coalesce into a single background relief pass.
+        test_support::reset_cooldown();
+        for _ in 0..4 {
+            maybe_trim_heap();
+        }
+        test_support::wait_idle();
+        let after_first = test_support::macos_relief_calls();
+        assert_eq!(after_first, before + 1, "single-flight guard must coalesce concurrent rests");
+
+        // Repeat rest inside the 30 s TRIM_MIN_GAP cooldown skips.
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(test_support::macos_relief_calls(), after_first, "30 s cooldown must skip repeat");
+
+        // Opting out via trim_heap_at_rest(false) suppresses macOS pressure relief even after reset.
+        set_trim_enabled(false);
+        test_support::reset_cooldown();
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(test_support::macos_relief_calls(), after_first);
+        set_trim_enabled(true);
+    }
+}
+
+#[test]
+fn startup_post_compile_trim_does_not_poison_first_rest_after_cooldown() {
+    let t0 = crate::time::now();
+    let mut post_compile = PostCompileTrim::default();
+    let mut trim_state = TrimState::default();
+    let mut rest_state = Rest::default();
+
+    // A one-shot post-compile trim completes at t0 + 15 ms, leaving TrimState untouched while
+    // still preventing concurrent rest overlap while in flight.
+    let mut gate = MacosCoordinatorState::default();
+    assert!(post_compile.try_start());
+    assert!(gate.try_admit(true, t0 + Duration::from_millis(15)));
+    assert!(gate.is_busy());
+    assert!(!gate.try_admit(false, t0 + Duration::from_millis(20)), "in-flight post-compile blocks overlap");
+    gate.finish(true, t0 + Duration::from_millis(25));
+    post_compile.finish(true);
+    assert_eq!(post_compile, PostCompileTrim::Done);
+    assert!(!gate.is_busy());
+    assert_eq!(gate.trim, TrimState::Idle { last_done: None });
+
+    // Window draws at t0 and rests at t0 + REST_AFTER (2 s << TRIM_MIN_GAP = 30 s):
+    // the first idle rest must still be admitted cleanly.
+    assert!(rest::step(&mut rest_state, RestEvent::Drew { now: t0, low: false }).is_empty());
+    let rest_eff: Vec<_> = rest::step(&mut rest_state, RestEvent::Woke { now: t0 + REST_AFTER })
+        .into_iter()
+        .collect();
+    assert_eq!(rest_eff, vec![RestEffect::GiveBackUnused]);
+    assert!(
+        gate.try_admit(false, t0 + REST_AFTER),
+        "post-compile startup trim must never block the t = REST_AFTER (2 s) idle rest trim",
+    );
+    assert!(gate.is_busy());
+    let rest_done = t0 + REST_AFTER + Duration::from_millis(5);
+    gate.finish(false, rest_done);
+    assert!(!gate.is_busy());
+
+    // Cooldown rejection inside 30 s must return false WITHOUT setting `in_flight` (preventing
+    // any lost wakeup for `wait_idle()`).
+    assert!(!gate.try_admit(false, rest_done + Duration::from_secs(1)));
+    assert!(!gate.is_busy(), "cooldown rejection must never leave in_flight/busy set");
+    assert_eq!(
+        step(&mut trim_state, TrimEvent::Rested { now: t0 + REST_AFTER })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![TrimEffect::Trim],
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_trim_enabled(true);
+        test_support::wait_idle();
+        test_support::reset_cooldown();
+        super::heap_trim::reset_macos_post_compile_for_test();
+        let before = test_support::macos_relief_calls();
+
+        maybe_trim_heap_post_compile();
+        test_support::wait_idle();
+        let after_post = test_support::macos_relief_calls();
+        assert_eq!(after_post, before + 1, "post-compile relief runs once");
+
+        // Immediately resting without resetting the 30 s cooldown must still run relief.
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            after_post + 1,
+            "macOS post-compile relief must not poison TrimState's 30 s rest cooldown",
+        );
+
+        // Racing `wait_idle()` against cooldown-rejected `maybe_trim_heap()` calls must never
+        // block or lose a wakeup.
+        let calls_before_reject = test_support::macos_relief_calls();
+        let waiter = std::thread::spawn(|| {
+            for _ in 0..64 {
+                test_support::wait_idle();
+            }
+        });
+        for _ in 0..64 {
+            maybe_trim_heap();
+        }
+        waiter.join().expect("wait_idle must never block on cooldown-rejected rests");
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            calls_before_reject,
+            "cooldown-rejected calls must not trigger extra relief passes",
+        );
     }
 }

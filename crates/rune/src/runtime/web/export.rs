@@ -17,13 +17,23 @@ mod css;
 mod deco;
 mod page;
 mod snapshot;
-pub(crate) use page::{page, page_with_count, page_with_limit};
+#[cfg(any(test, feature = "devtools"))]
+pub(crate) use page::page;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(crate) use page::page_with_count;
+pub(crate) use page::page_with_limit;
 pub use snapshot::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
 #[cfg(test)]
 pub(crate) use snapshot::{BODY_MARK, CSS_MARK};
-pub(crate) use snapshot::{StaticHtmlReadFn, fill_template};
+#[cfg(test)]
+pub(crate) use snapshot::static_html_snapshot_hook_registered;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(crate) use snapshot::fill_template;
+pub(crate) use snapshot::{
+    StaticHtmlReadFn, dispatch_static_html_snapshot, register_static_html_snapshot,
+};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +84,7 @@ impl RuntimeCore {
     /// [`Self::export_nodes`] because they are non-secure editable text inputs (exported only as
     /// inert layout-box placeholders) or secure elements (excluded entirely):
     /// `(input_subtrees, secure_subtrees)`.
+    #[cfg(any(test, feature = "devtools"))]
     pub(crate) fn export_omitted_counts(&self) -> (usize, usize) {
         let mut inputs = 0usize;
         let mut secure = 0usize;

@@ -4,14 +4,19 @@
 //! long the list is.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::El;
+use crate::el::virtual_list::RowKey;
 
 mod builders;
 mod erased;
 mod estimates;
+mod ops;
 mod sections;
+
+use ops::{ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque, cow_common_suffix_deque};
 
 pub use sections::{GridSection, GridSectionItem};
 
@@ -161,9 +166,9 @@ fn eager_row_kind(el: &El) -> EagerRowKind {
     let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
         return EagerRowKind::None;
     };
-    if role == accesskit::Role::Row {
+    if role == rune_a11y::Role::Row {
         EagerRowKind::Row
-    } else if crate::a11y::roles::ordered_set_item_in(role, accesskit::Role::Window) {
+    } else if crate::a11y::roles::ordered_set_item_in(role, rune_a11y::Role::Window) {
         EagerRowKind::Item
     } else {
         EagerRowKind::None
@@ -226,23 +231,13 @@ impl EagerSetItems {
     }
 }
 
-pub(crate) type KeyFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>;
-pub(crate) type KeyWithFn = dyn Fn(crate::states::StatesRef<'_>, usize, &mut dyn FnMut(&str));
-pub(crate) type BuildFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> El;
-
-pub(crate) enum RowKeyFn {
-    Cow(Box<KeyFn>),
-    With(Box<KeyWithFn>),
-}
-
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The rows of an index-built list, built at layout time from the window's state.
 pub(crate) struct RowSource {
     pub(crate) id: std::num::NonZeroU64,
     pub(crate) count: usize,
-    key: RowKeyFn,
-    pub(crate) build: Box<BuildFn>,
+    ops: Box<dyn ErasedRowSource>,
     pub(crate) deps: Option<crate::memo::deferred::Deferred>,
     pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
@@ -275,12 +270,12 @@ impl RowSource {
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
         crate::runtime::with_provided(self.provided.as_ref(), || {
-            self.record_row(index, || (self.build)(state, index))
+            self.record_row(index, || self.ops.build_row(state, index))
         })
     }
 
     pub(crate) fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
-        crate::runtime::with_provided(self.provided.as_ref(), || (self.build)(state, index))
+        crate::runtime::with_provided(self.provided.as_ref(), || self.ops.build_row(state, index))
     }
 
     pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -297,10 +292,9 @@ impl RowSource {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
+        Self::from_ops(
             count,
-            RowKeyFn::Cow(Box::new(key_fn(move |s, i| key(state::<S>(s), i)))),
-            Box::new(move |s, i| build(state::<S>(s), i)),
+            Box::new(TypedRowSource { key, build, _state: std::marker::PhantomData::<fn(&S)> }),
         )
     }
 
@@ -309,38 +303,51 @@ impl RowSource {
         key: impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
+        Self::from_ops(
             count,
-            RowKeyFn::With(Box::new(move |s, i, emit| key(state::<S>(s), i, emit))),
-            Box::new(move |s, i| build(state::<S>(s), i)),
+            Box::new(WithKeyRowSource { key, build, _state: std::marker::PhantomData::<fn(&S)> }),
         )
     }
 
     #[cfg(test)]
     pub(super) fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
-        match &self.key {
-            RowKeyFn::Cow(f) => f(state, index),
-            RowKeyFn::With(_) => panic!("expected Cow key source"),
+        self.ops.cow_key(state, index)
+    }
+
+    /// Length of the longest matching prefix between `self` and `existing`.
+    #[inline]
+    pub(crate) fn common_prefix_len(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        existing: &VecDeque<RowKey>,
+    ) -> usize {
+        let limit = self.count.min(existing.len());
+        if limit == 0 {
+            return 0;
         }
+        self.ops.common_prefix(state, existing, limit)
+    }
+
+    /// Length of the longest matching suffix between `self` and `existing` after `prefix`.
+    #[inline]
+    pub(crate) fn common_suffix_len(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        existing: &VecDeque<RowKey>,
+        prefix: usize,
+    ) -> usize {
+        if prefix >= self.count || prefix >= existing.len() {
+            return 0;
+        }
+        self.ops.common_suffix(state, existing, prefix, self.count)
     }
 
     pub(crate) fn all_keys_match(
         &self,
         state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &VecDeque<RowKey>,
     ) -> bool {
-        if self.count != existing.len() {
-            return false;
-        }
-        match &self.key {
-            RowKeyFn::Cow(f) => (0..self.count).all(|i| f(state, i).as_ref() == existing[i].as_str()),
-            RowKeyFn::With(f) => (0..self.count).all(|i| {
-                let expected = existing[i].as_str();
-                let mut matched = expected.is_empty();
-                f(state, i, &mut |k| matched = k == expected);
-                matched
-            }),
-        }
+        self.count == existing.len() && self.common_prefix_len(state, existing) == self.count
     }
 
     pub(crate) fn key_mismatch(
@@ -349,31 +356,10 @@ impl RowSource {
         index: usize,
         expected: &str,
     ) -> Option<String> {
-        match &self.key {
-            RowKeyFn::Cow(f) => {
-                let got = f(state, index);
-                (got.as_ref() != expected).then(|| got.into_owned())
-            }
-            RowKeyFn::With(f) => {
-                let mut mismatch: Option<String> = None;
-                let mut called = false;
-                f(state, index, &mut |k| {
-                    called = true;
-                    mismatch = (k != expected).then(|| k.to_owned());
-                });
-                if called {
-                    mismatch
-                } else {
-                    (!expected.is_empty()).then(String::new)
-                }
-            }
-        }
+        self.ops.key_mismatch(state, index, expected)
     }
 
-    pub(crate) fn collect_keys(
-        &self,
-        state: crate::states::StatesRef<'_>,
-    ) -> Vec<crate::el::virtual_list::RowKey> {
+    pub(crate) fn collect_keys(&self, state: crate::states::StatesRef<'_>) -> Vec<RowKey> {
         self.collect_keys_range(state, 0..self.count)
     }
 
@@ -381,26 +367,26 @@ impl RowSource {
         &self,
         state: crate::states::StatesRef<'_>,
         range: std::ops::Range<usize>,
-    ) -> Vec<crate::el::virtual_list::RowKey> {
+    ) -> Vec<RowKey> {
         let mut out = Vec::with_capacity(range.len());
-        match &self.key {
-            RowKeyFn::Cow(f) => {
-                for i in range {
-                    out.push(crate::el::virtual_list::RowKey::from(f(state, i)));
-                }
-            }
-            RowKeyFn::With(f) => {
-                for i in range {
-                    let mut key: Option<crate::el::virtual_list::RowKey> = None;
-                    f(state, i, &mut |k| key = Some(crate::el::virtual_list::RowKey::new(k)));
-                    out.push(key.unwrap_or_default());
-                }
-            }
-        }
+        self.collect_keys_range_into(state, range, &mut out);
         out
     }
 
-    fn from_parts(count: usize, key: RowKeyFn, build: Box<BuildFn>) -> Self {
+    pub(crate) fn collect_keys_range_into(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        range: std::ops::Range<usize>,
+        out: &mut Vec<RowKey>,
+    ) {
+        out.clear();
+        if !range.is_empty() {
+            out.reserve(range.len());
+            self.ops.collect_range(state, range, out);
+        }
+    }
+
+    fn from_ops(count: usize, ops: Box<dyn ErasedRowSource>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
@@ -408,8 +394,7 @@ impl RowSource {
         RowSource {
             id,
             count,
-            key,
-            build,
+            ops,
             deps: crate::memo::deferred::Deferred::capture(),
             provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
@@ -426,6 +411,38 @@ impl crate::el::virtual_list::VirtualList {
             }));
         }
     }
+}
+
+/// Minimum row count before Frame-0 prefix bootstrap activates on fresh unpinned
+/// `offset == 0.0` `virtual_rows` / `virtual_grid` lists.
+pub(crate) const FRAME0_PREFIX_THRESHOLD: usize = 256;
+
+/// Conservative Frame-0 prefix item cap for a fresh unpinned `offset == 0.0` virtual list or
+/// grid, covering `viewport * (1.0 + PINNED_FIRST_GUARD)` plus two extra visual rows of margin.
+/// Returns `None` when the list is within [`FRAME0_PREFIX_THRESHOLD`] or the prefix already
+/// covers `total_count`.
+pub(crate) fn frame0_prefix_cap(
+    total_count: usize,
+    viewport_main: f32,
+    overscan_vp: f32,
+    estimate: f32,
+    gap: f32,
+    grid_cols: usize,
+) -> Option<usize> {
+    if total_count <= FRAME0_PREFIX_THRESHOLD
+        || !viewport_main.is_finite()
+        || viewport_main <= 0.0
+        || !estimate.is_finite()
+        || estimate <= 0.0
+    {
+        return None;
+    }
+    let guard_vp = 0.05_f32.min(overscan_vp.max(0.0));
+    let stride = (estimate + gap.max(0.0)).max(1.0);
+    let visible_rows = ((viewport_main * (1.0 + guard_vp)) / stride).ceil().max(1.0) as usize;
+    let cols = grid_cols.max(1);
+    let cap = visible_rows.saturating_add(2).saturating_mul(cols);
+    (cap > 0 && cap < total_count).then_some(cap)
 }
 
 /// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
@@ -502,3 +519,6 @@ mod erased_virtual_tests;
 #[cfg(test)]
 #[path = "virtual_rows_key_with_tests.rs"]
 mod key_with_tests;
+
+#[cfg(test)]
+mod row_source_tests;

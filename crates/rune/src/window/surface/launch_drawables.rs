@@ -1,96 +1,239 @@
-use std::time::Duration;
-use crate::time::Instant;
+//! Explicit dynamic `CAMetalLayer` drawable-count policy for macOS windows.
+//!
+//! Keeps a window at 2 drawables (`desired_maximum_frame_latency = 1`, saving one full-screen
+//! IOSurface) across launch, Frame 1, idle rest, isolated 1-frame wakes (caret blinks, single
+//! hovers/keystrokes), and reading. Promotes to 3 drawables (`desired_maximum_frame_latency = 2`)
+//! when continuous multi-frame motion (`>= 2` consecutive active frames) or an active
+//! wheel/trackpad gesture begins so 60 Hz and 120 Hz ProMotion scrolling never stall on
+//! `nextDrawable()`. Demotes back to 2 drawables on idle rest (`RestEffect::GiveBackUnused` /
+//! `GiveBackAll`) once GPU work has drained (`0` frames in flight), with zero touch to
+//! `drawableSize` or `layer.contents`.
 
-/// A new window's surface keeps two drawables until the window first rests on screen, or for
-/// its first second there, then its configured three. CAMetalLayer makes another window-sized
-/// drawable whenever a frame is acquired while the others are still held, and keeps it. Launch
-/// frames overlap that way, presented before the window server shows the window or while their
-/// shaders compile, which left a settled window one drawable (about 12 MB at 980x760) heavier.
-/// Raising the count later makes no drawable until a frame needs it.
+use crate::machine::Effects;
+
+/// Explicit state machine governing a macOS window surface's active `CAMetalLayer` drawable count.
 ///
-/// When a caller explicitly opts into double-buffering (`.frame_latency(1)`, so
-/// `desired_maximum_frame_latency == 1`, e.g. for an auxiliary window), [`Self::cap`] starts in
-/// [`Self::Steady`] and keeps two drawables throughout the window's lifetime. Automatic macOS
-/// main windows default to `desired_maximum_frame_latency = 2` (3 drawables across all refresh
-/// rates, including 60 Hz, where 2 drawables stall `nextDrawable()` for 11–14 ms and drop
-/// continuous trackpad scrolling to 30 Hz), staying capped at 2 during launch until settled.
+/// Windows whose caller explicitly opted into double-buffering (`.frame_latency(1)`, so
+/// `desired_maximum_frame_latency == 1`, e.g. auxiliary windows) stay in [`Self::FixedTwo`]
+/// permanently and never promote. Automatic macOS main windows start in [`Self::Two`] (2
+/// drawables), warm through [`Self::TwoWarm`] on a single active frame, promote to [`Self::Three`]
+/// (3 drawables) on consecutive active frames or active scroll gestures, and demote back to
+/// [`Self::Two`] on idle rest once GPU work drains (waiting in [`Self::Demoting`] when GPU work
+/// is still in flight).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchDrawables {
-    Capped { steady: u32, since: Option<Instant> },
-    Steady,
+pub(crate) enum DrawableCountPolicy {
+    /// Explicitly capped at 2 drawables (`max_in_flight = 1`); never promotes.
+    FixedTwo,
+    /// Dynamic policy currently at 2 drawables (`max_in_flight = 1`), settled / idle.
+    Two,
+    /// Dynamic policy at 2 drawables after 1 consecutive active frame; a second consecutive active
+    /// frame promotes to [`Self::Three`], whereas settling idle returns to [`Self::Two`] without
+    /// allocating a 3rd drawable.
+    TwoWarm,
+    /// Dynamic policy currently at 3 drawables (`max_in_flight = 2`) for continuous motion or
+    /// scrolling at full 60 Hz / 120 Hz ProMotion throughput.
+    Three,
+    /// Dynamic policy currently at 3 drawables (`max_in_flight = 2`) whose idle rest arrived while
+    /// GPU work was still in flight; demotes to [`Self::Two`] as soon as GPU completion drains, or
+    /// returns to [`Self::Three`] if another frame draws first.
+    Demoting,
 }
 
-/// Pure transition inputs for [`LaunchDrawables`].
+/// Compatibility alias for `Win::native.launch_drawables` and window-creation call sites.
+pub(crate) type LaunchDrawables = DrawableCountPolicy;
+
+/// Pure transition inputs for [`DrawableCountPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchDrawablesEvent {
-    /// A frame finished on screen at `now`; `idle` is true when no further frame is queued.
-    Settle { idle: bool, now: Instant },
-    /// The surface's steady target latency is `target` (`1..=2`), while the surface
-    /// configuration currently holds `current`.
+pub(crate) enum DrawableCountEvent {
+    /// A visible frame settled on screen.
+    ///
+    /// - `active`: true when another frame is immediately queued (`!idle` or trace active).
+    /// - `gesture_active`: true when a continuous trackpad/wheel gesture is currently active
+    ///   (promotes immediately from [`DrawableCountPolicy::Two`] so the next gesture frame has 3
+    ///   drawables).
+    FrameSettled { active: bool, gesture_active: bool },
+    /// An unchanged quiet frame settled the window to idle without presenting a new drawable.
+    SettledIdle,
+    /// Idle rest (`RestEffect::GiveBackUnused`) or unseen rest (`RestEffect::GiveBackAll`) fired.
+    ///
+    /// - `gpu_drained`: true when non-blocking `Device::poll(Poll)` confirmed 0 frames in flight.
+    /// - `can_demote`: true when the active backend supports fast-path latency lowering without a
+    ///   full `Surface::configure` (Rune native Metal).
+    IdleRest { gpu_drained: bool, can_demote: bool },
+    /// Deferred non-blocking GPU retirement completed while the window is still resting.
+    GpuDrained { can_demote: bool },
+    /// Fast-path demotion (`2 -> 1`) was declined because a presented frame on this surface was
+    /// still in flight; wait in [`DrawableCountPolicy::Demoting`] for [`Self::GpuDrained`].
+    DemoteDeferred,
+    /// Steady display or caller target latency ceiling changed (`1..=2`), while `current` is the
+    /// surface configuration's current `desired_maximum_frame_latency`.
     DisplayTarget { target: u32, current: u32 },
 }
 
-/// Pure transition output for [`LaunchDrawables::step`].
+/// Pure transition output for [`DrawableCountPolicy::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchDrawablesEffect {
-    /// Reconfigure the surface with this `desired_maximum_frame_latency`.
-    Configure(u32),
+pub(crate) enum DrawableCountEffect {
+    /// Update the surface's active frame latency (`1` = 2 drawables, `2` = 3 drawables).
+    SetLatency(u32),
 }
 
-impl LaunchDrawables {
-    pub(crate) const LAUNCH: Duration = Duration::from_secs(1);
+impl DrawableCountPolicy {
+    /// Steady-state default for surfaces initialized outside the launch-cap path (e.g. CPU-first
+    /// handover or GPU-loss surface recreation configured directly at `FRAME_LATENCY`).
+    #[allow(non_upper_case_globals)]
+    pub(crate) const Steady: Self = Self::Three;
 
-    /// Caps a new surface's `config` at two drawables.
+    /// Caps a new surface's `config` at 2 drawables (`desired_maximum_frame_latency = 1`).
+    ///
+    /// Explicit `.frame_latency(1)` windows enter [`Self::FixedTwo`] and never promote; automatic
+    /// windows (`desired_maximum_frame_latency >= 2`) start in [`Self::Two`] and promote to 3
+    /// drawables only when continuous motion or a scroll gesture begins.
     pub(crate) fn cap(config: &mut wgpu::SurfaceConfiguration) -> Self {
-        if config.desired_maximum_frame_latency <= 1 { return Self::Steady; }
-        let steady = std::mem::replace(&mut config.desired_maximum_frame_latency, 1);
-        Self::Capped { steady, since: None }
+        if config.desired_maximum_frame_latency <= 1 {
+            return Self::FixedTwo;
+        }
+        config.desired_maximum_frame_latency = 1;
+        Self::Two
     }
 
-    /// Whether the surface is still under its temporary launch cap.
-    pub(crate) const fn is_capped(self) -> bool {
-        matches!(self, Self::Capped { .. })
+    /// Whether idle rest should poll for GPU drain and attempt a `Three -> Two` demotion.
+    pub(crate) const fn wants_idle_demote(self) -> bool {
+        matches!(self, Self::Three | Self::Demoting)
     }
 
-    /// Pure state transition for launch capping and target latency reconciliation.
-    pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
+    /// Expected `desired_maximum_frame_latency` (`1` for 2 drawables, `2` for 3 drawables) for
+    /// this state.
+    #[cfg(test)]
+    pub(crate) const fn desired_latency(self) -> u32 {
+        match self {
+            Self::FixedTwo | Self::Two | Self::TwoWarm => 1,
+            Self::Three | Self::Demoting => 2,
+        }
+    }
+
+    /// Pure state transition for [`DrawableCountPolicy`].
+    pub(crate) fn step(&mut self, event: DrawableCountEvent) -> Effects<DrawableCountEffect> {
+        use DrawableCountEffect as F;
+        use DrawableCountEvent as E;
+        use DrawableCountPolicy as S;
+
         match (*self, event) {
-            (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {
-                let since = since.unwrap_or(now);
-                if !idle && now.duration_since(since) < Self::LAUNCH {
-                    *self = Self::Capped { steady, since: Some(since) };
-                    return None;
-                }
-                *self = Self::Steady;
-                Some(LaunchDrawablesEffect::Configure(steady))
+            (S::FixedTwo, E::FrameSettled { .. } | E::SettledIdle | E::IdleRest { .. } | E::GpuDrained { .. } | E::DemoteDeferred) => {
+                Effects::none()
             }
-            (Self::Steady, LaunchDrawablesEvent::Settle { .. }) => None,
-            (Self::Capped { since, .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
+            (S::Two, E::FrameSettled { gesture_active: true, .. }) => {
+                *self = S::Three;
+                Effects::one(F::SetLatency(2))
+            }
+            (S::Two, E::FrameSettled { active: true, gesture_active: false }) => {
+                *self = S::TwoWarm;
+                Effects::none()
+            }
+            (S::Two, E::FrameSettled { active: false, gesture_active: false }) => Effects::none(),
+            (S::TwoWarm, E::FrameSettled { active: true, .. } | E::FrameSettled { gesture_active: true, .. }) => {
+                *self = S::Three;
+                Effects::one(F::SetLatency(2))
+            }
+            (S::TwoWarm, E::FrameSettled { active: false, gesture_active: false }) => {
+                *self = S::Two;
+                Effects::none()
+            }
+            (S::Three, E::FrameSettled { .. }) => Effects::none(),
+            (S::Demoting, E::FrameSettled { .. }) => {
+                *self = S::Three;
+                Effects::none()
+            }
+
+            (S::TwoWarm, E::SettledIdle) => {
+                *self = S::Two;
+                Effects::none()
+            }
+            (S::Two | S::Three | S::Demoting, E::SettledIdle) => Effects::none(),
+
+            (S::Two, E::IdleRest { .. }) => Effects::none(),
+            (S::TwoWarm, E::IdleRest { .. }) => {
+                *self = S::Two;
+                Effects::none()
+            }
+            (S::Three | S::Demoting, E::IdleRest { can_demote: false, .. }) => {
+                *self = S::Three;
+                Effects::none()
+            }
+            (S::Three | S::Demoting, E::IdleRest { gpu_drained: true, can_demote: true }) => {
+                *self = S::Two;
+                Effects::one(F::SetLatency(1))
+            }
+            (S::Three | S::Demoting, E::IdleRest { gpu_drained: false, can_demote: true }) => {
+                *self = S::Demoting;
+                Effects::none()
+            }
+
+            (S::Demoting, E::GpuDrained { can_demote: true }) => {
+                *self = S::Two;
+                Effects::one(F::SetLatency(1))
+            }
+            (S::Demoting, E::GpuDrained { can_demote: false }) => {
+                *self = S::Three;
+                Effects::none()
+            }
+            (S::Two | S::TwoWarm | S::Three, E::GpuDrained { .. }) => Effects::none(),
+
+            (S::Two, E::DemoteDeferred) => {
+                *self = S::Demoting;
+                Effects::none()
+            }
+            (S::TwoWarm | S::Three | S::Demoting, E::DemoteDeferred) => Effects::none(),
+
+            (state, E::DisplayTarget { target, current }) => {
                 let target = target.clamp(1, 2);
                 if target <= 1 {
-                    *self = Self::Steady;
-                    (current != target).then_some(LaunchDrawablesEffect::Configure(target))
+                    *self = S::FixedTwo;
+                    if current != 1 {
+                        Effects::one(F::SetLatency(1))
+                    } else {
+                        Effects::none()
+                    }
                 } else {
-                    *self = Self::Capped { steady: target, since };
-                    None
+                    if state == S::FixedTwo {
+                        *self = if current >= 2 { S::Three } else { S::Two };
+                    }
+                    Effects::none()
                 }
-            }
-            (Self::Steady, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
-                let target = target.clamp(1, 2);
-                (target != current).then_some(LaunchDrawablesEffect::Configure(target))
             }
         }
     }
 
-    /// After a frame on screen: the frame latency to configure, once, when launch ends.
-    pub(crate) fn settle(&mut self, idle: bool, now: Instant) -> Option<u32> {
-        self.step(LaunchDrawablesEvent::Settle { idle, now })
-            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
+    /// Thin delegate to [`Self::step`] for [`DrawableCountEvent::FrameSettled`].
+    pub(crate) fn settle_frame(&mut self, active: bool, gesture_active: bool) -> Option<u32> {
+        self.step(DrawableCountEvent::FrameSettled {
+            active,
+            gesture_active,
+        })
+        .into_iter()
+        .next()
+        .map(|DrawableCountEffect::SetLatency(latency)| latency)
     }
 
-    /// Reconciles the target steady latency after a display change.
+    /// Thin delegate to [`Self::step`] for [`DrawableCountEvent::IdleRest`].
+    pub(crate) fn idle_rest(&mut self, gpu_drained: bool, can_demote: bool) -> Option<u32> {
+        self.step(DrawableCountEvent::IdleRest {
+            gpu_drained,
+            can_demote,
+        })
+        .into_iter()
+        .next()
+        .map(|DrawableCountEffect::SetLatency(latency)| latency)
+    }
+
+    /// Reconciles the target steady latency ceiling after a display change.
     pub(crate) fn sync_target(&mut self, target: u32, current: u32) -> Option<u32> {
-        self.step(LaunchDrawablesEvent::DisplayTarget { target, current })
-            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
+        self.step(DrawableCountEvent::DisplayTarget { target, current })
+            .into_iter()
+            .next()
+            .map(|DrawableCountEffect::SetLatency(latency)| latency)
     }
 }
+
+#[cfg(test)]
+#[path = "launch_drawables_tests.rs"]
+mod tests;

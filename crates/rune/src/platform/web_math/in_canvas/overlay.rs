@@ -109,7 +109,7 @@ impl PendingWebOverlay {
         let level = spec.options.level;
         let keys = spec.options.keys;
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
-        let mut rt = Runtime::with_text(state, spec.view, at.size, Env::default(), text);
+        let mut rt = Runtime::with_text_hosted(state, spec.view, at.size, Env::default(), text);
         rt.configure(spec.runtime);
         rt.on_key = spec.on_key;
         rt.poll = spec.poll;
@@ -185,7 +185,15 @@ pub(super) trait InCanvasOverlay {
     fn keys(&self) -> KeyPolicy;
     fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool;
     fn collect_click_through(&self, out: &mut Vec<f32>) -> bool;
-    fn connect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, env: Env, wake: Waker, live_wake: Waker);
+    fn connect(
+        &mut self,
+        canvas: (f32, f32),
+        pointer: Option<(f32, f32)>,
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+        wall_start: crate::time::Instant,
+    );
     fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool;
     fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain;
     fn fire_outside_press(&mut self, button: PointerButton) -> bool;
@@ -323,6 +331,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         env: Env,
         wake: Waker,
         live_wake: Waker,
+        wall_start: crate::time::Instant,
     ) {
         let _ = self.name;
         let caps = web_overlay_capabilities(self.keys);
@@ -330,6 +339,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.shared.core.availability.store(1, Ordering::Release);
         *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
         self.rt.set_live_waker(live_wake);
+        self.rt.core_mut().wall_start = Some(wall_start);
         self.rt.core_mut().set_system_dark(env.system_dark);
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);

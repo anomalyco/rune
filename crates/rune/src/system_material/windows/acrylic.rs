@@ -145,8 +145,8 @@ impl AcrylicRecipe {
     ///   (dark `#2C2C2C` tint `0.15` / lum `0.96`; light `#FCFCFC` tint `0.00` / lum `0.85`).
     /// - `SystemMaterial::Sidebar`: `AcrylicBackgroundFillColorBaseBrush`
     ///   (dark `#202020` tint `0.50` / lum `0.96`; light `#F3F3F3` tint `0.00` / lum `0.90`).
-    /// - `SystemMaterial::Glass`: clearer chromatic Acrylic preserving full backdrop hue while
-    ///   exceeding WCAG AAA 7:1 over pure white and pure black
+    /// - `SystemMaterial::Glass` and `SystemMaterial::Backdrop`: clearer chromatic Acrylic
+    ///   preserving full backdrop hue while exceeding WCAG AAA 7:1 over pure white and pure black
     ///   (dark `#2C2C2C` tint `0.00` / lum `0.85`; light `#FCFCFC` tint `0.00` / lum `0.78`).
     pub(crate) const fn for_material(material: SystemMaterial, dark: bool) -> Self {
         match (material, dark) {
@@ -162,13 +162,13 @@ impl AcrylicRecipe {
                 luminosity_opacity: 0.90,
                 saturation: 1.0,
             },
-            (SystemMaterial::Glass, true) => Self {
+            (SystemMaterial::Glass | SystemMaterial::Backdrop, true) => Self {
                 tint: [0x2C, 0x2C, 0x2C],
                 tint_opacity: 0.00,
                 luminosity_opacity: 0.85,
                 saturation: 1.0,
             },
-            (SystemMaterial::Glass, false) => Self {
+            (SystemMaterial::Glass | SystemMaterial::Backdrop, false) => Self {
                 tint: [0xFC, 0xFC, 0xFC],
                 tint_opacity: 0.00,
                 luminosity_opacity: 0.78,

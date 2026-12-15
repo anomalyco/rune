@@ -88,6 +88,8 @@ pub(crate) struct HostState {
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Whether the last committed base view (or a reused `memo` / `region`) read `Cx::window_focused`.
+    pub(in crate::runtime) window_focused_read: bool,
     /// Per-window focus/press state for classifying [`Tx::press_activation`].
     pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
@@ -180,8 +182,12 @@ pub(crate) struct HostState {
     path_requests: Vec<crate::open_path::PathRequest>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
-    /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
+    /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
     url_scheme_requests: Vec<String>,
+    /// Schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to restore in headless runs (`Runtime::take_url_scheme_restore_requests`).
+    url_scheme_restore_requests: Vec<String>,
+    /// In-memory URL scheme handler map used by headless runs and tests without touching the host OS.
+    headless_url_schemes: std::collections::BTreeMap<String, crate::UrlSchemeHandler>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
     /// True on a live Wayland window host that defers external link opens so it can attach an
@@ -286,6 +292,14 @@ pub(crate) struct HostState {
     pub(in crate::runtime) a11y: Option<Box<crate::a11y::tree::A11yTree>>,
     /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
     pub(in crate::runtime) a11y_revision: u64,
+    /// Whether the OS currently reports an active screen reader (defaults to `false` in
+    /// `Runtime::new` so headless tests stay deterministic).
+    pub(crate) system_screen_reader: bool,
+    /// Covered-window screen-reader refresh pacer (`a11y/covered.rs`).
+    pub(in crate::runtime) covered_a11y: crate::a11y::covered::State,
+    /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
+    /// (such as uncovering and drawing a visible frame) invalidates the stale deadline.
+    pub(in crate::runtime) covered_a11y_commit: u64,
     /// The band of a taller document the window draws (`App::web_document`).
     pub(in crate::runtime) page: Option<web_page::Page>,
     pub(in crate::runtime) wm_state: crate::WindowManagerState,
@@ -327,6 +341,8 @@ pub(crate) struct HostState {
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
+    pub(crate) foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
 
 impl HostState {
@@ -380,6 +396,7 @@ impl HostState {
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            window_focused_read: false,
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
@@ -421,6 +438,8 @@ impl HostState {
             path_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
+            url_scheme_restore_requests: Vec::new(),
+            headless_url_schemes: std::collections::BTreeMap::new(),
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
@@ -470,6 +489,9 @@ impl HostState {
             haptics: Default::default(),
             a11y: None,
             a11y_revision: 0,
+            system_screen_reader: false,
+            covered_a11y: crate::a11y::covered::State::Idle,
+            covered_a11y_commit: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
             wm_state_read: false,
@@ -487,6 +509,7 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
 
@@ -574,6 +597,38 @@ impl HostState {
         self.url_scheme_requests.push(scheme);
     }
 
+    /// Takes the schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to
+    /// restore in headless runs and tests.
+    #[inline]
+    pub(crate) fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.url_scheme_restore_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_url_scheme_restore_request(&mut self, scheme: String) {
+        self.url_scheme_restore_requests.push(scheme);
+    }
+
+    #[inline]
+    pub(crate) fn headless_url_scheme_handler(
+        &self,
+        scheme: &str,
+    ) -> Option<&crate::UrlSchemeHandler> {
+        self.headless_url_schemes.get(scheme)
+    }
+
+    #[inline]
+    pub(crate) fn set_headless_url_scheme_handler(
+        &mut self,
+        scheme: String,
+        handler: Option<crate::UrlSchemeHandler>,
+    ) {
+        match handler {
+            Some(h) => { self.headless_url_schemes.insert(scheme, h); }
+            None => { self.headless_url_schemes.remove(&scheme); }
+        }
+    }
+
     /// Takes the local path requests handlers asked to open or reveal that this runtime didn't
     /// execute natively: all of them in a headless run or test, none in a window.
     #[inline]
@@ -621,6 +676,7 @@ impl HostState {
     #[inline]
     pub(crate) fn a11y_deactivate(&mut self) {
         self.a11y = None;
+        self.covered_a11y.reset();
     }
 
     #[cfg(test)]

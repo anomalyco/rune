@@ -20,6 +20,8 @@
 mod anchor;
 mod brackets;
 mod edit;
+#[cfg(test)]
+mod enter_passthrough_tests;
 mod fold;
 #[cfg(test)]
 mod fold_a11y_tests;
@@ -28,7 +30,11 @@ mod fold_anchor_tests;
 #[cfg(test)]
 mod fold_byte_map_tests;
 mod gutter;
+#[cfg(test)]
+mod gutter_press_tests;
 mod highlight;
+#[cfg(test)]
+mod highlight_large_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;
@@ -65,7 +71,7 @@ pub use self::fold::{
 };
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
-pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
+pub use self::gutter::{GutterEvent, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;
 
@@ -95,10 +101,12 @@ pub struct CodeEditor {
     pub(super) wrap: bool,
     pub(super) wrap_anywhere: bool,
     pub(super) placeholder: String,
+    pub(super) gutter_line_selection: bool,
     pub(super) highlight_active_line: bool,
     pub(super) highlight_matching_brackets: bool,
     pub(super) indent: IndentStyle,
     pub(super) indent_with_tab: bool,
+    pub(super) handle_enter: bool,
     pub(super) auto_indent: bool,
     pub(super) auto_close_pairs: bool,
     pub(super) line_home_end: bool,
@@ -133,7 +141,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,
@@ -142,10 +150,12 @@ impl CodeEditor {
             wrap: false,
             wrap_anywhere: false,
             placeholder: String::new(),
+            gutter_line_selection: true,
             highlight_active_line: true,
             highlight_matching_brackets: true,
             indent: IndentStyle::default(),
             indent_with_tab: true,
+            handle_enter: true,
             auto_indent: true,
             auto_close_pairs: false,
             line_home_end: true,
@@ -177,7 +187,17 @@ impl CodeEditor {
 
     impl_code_surface_builders!();
 
-    /// Highlights the active caret line across both the gutter and code pane (`true` by default).
+    /// Selects full logical lines on primary gutter press and drag (`true` by default).
+    ///
+    /// Disable when handling gutter gestures exclusively via [`Self::on_gutter_press`].
+    pub fn gutter_line_selection(mut self, on: bool) -> Self {
+        self.gutter_line_selection = on;
+        self
+    }
+
+    /// Highlights the caret line when collapsed or the selection's active `focus` line across both
+    /// the gutter and code pane (`true` by default), keeping full-line forward selections ending at
+    /// `'\n'` on the last selected line.
     pub fn highlight_active_line(mut self, on: bool) -> Self {
         self.highlight_active_line = on;
         self
@@ -212,6 +232,20 @@ impl CodeEditor {
     /// Whether `Tab` / `Shift+Tab` indent and outdent instead of moving focus (`true` by default).
     pub fn indent_with_tab(mut self, on: bool) -> Self {
         self.indent_with_tab = on;
+        self
+    }
+
+    /// Whether plain `Enter` is handled by `CodeEditor` for newline insertion and auto-indent
+    /// (`true` by default).
+    ///
+    /// Set to `false` to pass plain `Enter` through to the underlying text input so the host's
+    /// [`TextEdit`] configuration decides what happens: by default it fires [`Self::on_submit`]
+    /// (or the window's [`El::default_button`](rune::El::default_button) when none is set) while
+    /// `Shift+Enter` still inserts a newline; when the [`TextEdit`] opts into
+    /// [`TextEdit::with_return_inserts_newline`], plain `Enter` inserts a raw newline (including
+    /// across multiple carets) and `Cmd/Ctrl+Enter` submits.
+    pub fn handle_enter(mut self, on: bool) -> Self {
+        self.handle_enter = on;
         self
     }
 
@@ -317,7 +351,9 @@ impl CodeEditor {
         self
     }
 
-    /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
+    /// Called on submit (`Cmd/Ctrl+Enter`, or plain `Enter` when [`Self::handle_enter`] is `false`
+    /// and the underlying [`TextEdit`]'s [`return_inserts_newline`](TextEdit::return_inserts_newline)
+    /// is `false`). Skipped when disabled.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_submit = Some(TxHandler::new(f));
         self

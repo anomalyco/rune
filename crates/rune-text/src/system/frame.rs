@@ -114,13 +114,16 @@ impl TextSystem {
     pub fn release_hidden(&mut self) {
         self.release_masks();
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.has_unresolved_fallback = false;
-        self.layouts = Default::default();
+        let layout_tracker = layout::cache::LayoutTracker::shared();
+        self.layouts = Cache::with_tracker(layout_tracker.clone());
+        self.grid_layouts = layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone());
         self.shapes = Default::default();
         self.superseded = Default::default();
-        self.elisions = Default::default();
-        self.runs = Default::default();
-        self.paragraphs = Default::default();
+        self.elisions = Cache::with_tracker(layout_tracker.clone());
+        self.runs = Cache::with_tracker(layout_tracker.clone());
+        self.paragraphs = Cache::with_tracker(layout_tracker);
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;

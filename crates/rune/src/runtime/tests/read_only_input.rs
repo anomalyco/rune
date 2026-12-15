@@ -1,7 +1,7 @@
 //! Headless Runtime tests for read-only `text_input` (`El::read_only(true)`), matching
 //! HTML/Chrome `<input readonly>` and `<textarea readonly>` semantics.
 
-use accesskit::{Action as Ak, ActionData, TextPosition, TextSelection};
+use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
 
 use crate::{
     Block, ClipboardContent, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, PopupEntry, Runtime,
@@ -572,8 +572,336 @@ fn read_only_field_supports_pointer_drag_double_click_empty_edge_and_zero_commit
     rt.key(plain(Key::Left));
     rt.frame(0.0);
     rt.key(plain(Key::Backspace));
-    rt.frame(0.0);
     rt.key(plain(Key::Text("a".into())));
     rt.frame(0.0);
     assert_eq!(rt.state.empty.text, "");
+}
+
+#[test]
+fn on_input_copy_tx_copy_secret_takes_over_for_read_only_and_editable_copy_and_cut() {
+    use std::time::Duration;
+    use crate::{SecretCopy, SecretState};
+
+    struct State {
+        ro: TextEdit,
+        editable: TextEdit,
+        secrets: Vec<SecretCopy>,
+        cuts: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(8.0)
+            .child(
+                text_input(&s.ro, style())
+                    .key("ro")
+                    .single_line()
+                    .w(280.0)
+                    .h(36.0)
+                    .read_only(true)
+                    .on_edit(|s: &mut State| &mut s.ro)
+                    .on_input_copy(|s: &mut State, cut, tx| {
+                        s.cuts.push(cut);
+                        let payload = format!("secret-ro:{}", s.ro.selected());
+                        s.secrets.push(tx.copy_secret(payload, Duration::from_secs(30)));
+                        None
+                    }),
+            )
+            .child(
+                text_input(&s.editable, style())
+                    .key("editable")
+                    .single_line()
+                    .w(280.0)
+                    .h(36.0)
+                    .on_edit(|s: &mut State| &mut s.editable)
+                    .on_input_copy(|s: &mut State, cut, tx| {
+                        s.cuts.push(cut);
+                        let payload = format!("secret-ed:{}:{cut}", s.editable.selected());
+                        s.secrets.push(tx.copy_secret(payload, Duration::from_secs(30)));
+                        None
+                    }),
+            )
+    }
+
+    let board = crate::clipboard::memory();
+    let mut ro = TextEdit::new("api-key-1234");
+    ro.focused = true;
+    ro.set_selection(0, 7);
+    let mut editable = TextEdit::new("token-abcd-efgh");
+    editable.set_selection(6, 10);
+
+    let mut rt = Runtime::new(
+        State { ro, editable, secrets: Vec::new(), cuts: Vec::new() },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Read-only keyboard Cmd/Ctrl+C: secret write is preserved, handle holds, selection intact.
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "secret-ro:api-key");
+    assert!(rt.state.secrets[0].holds(), "read-only keyboard copy secret must not be superseded");
+    assert_ne!(rt.state.secrets[0].state(), SecretState::Replaced);
+    assert_eq!(rt.state.ro.selected(), "api-key");
+    assert_eq!(rt.state.ro.text, "api-key-1234");
+
+    // 2. Read-only context-menu Copy: secret write is preserved, new handle holds, selection intact.
+    rt.key(plain(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "secret-ro:api-key");
+    assert_eq!(rt.state.secrets[0].state(), SecretState::Replaced);
+    assert!(rt.state.secrets[1].holds(), "read-only menu copy secret must not be superseded");
+    assert_eq!(rt.state.ro.selected(), "api-key");
+
+    // 3. Editable keyboard Cmd/Ctrl+C and context-menu Copy.
+    rt.key(plain(Key::Tab));
+    rt.frame(0.0);
+    assert!(rt.state.editable.focused);
+    rt.update(|s, _| s.editable.set_selection(6, 10));
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "secret-ed:abcd:false");
+    assert!(rt.state.secrets[2].holds(), "editable keyboard copy secret must not be superseded");
+    assert_eq!(rt.state.editable.selected(), "abcd");
+    assert_eq!(rt.state.editable.text, "token-abcd-efgh");
+
+    rt.key(plain(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.resolve_popup(Some("copy")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "secret-ed:abcd:false");
+    assert!(rt.state.secrets[3].holds(), "editable menu copy secret must not be superseded");
+    assert_eq!(rt.state.editable.selected(), "abcd");
+
+    // 4. Editable keyboard Cut Cmd/Ctrl+X: secret write holds, range deleted, undo restores text.
+    rt.key(cmd('x'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "secret-ed:abcd:true");
+    assert!(rt.state.secrets[4].holds(), "editable cut secret must not be superseded");
+    assert_eq!(rt.state.editable.text, "token--efgh", "Cut still deletes the selected range");
+    assert_eq!(rt.state.cuts, [false, false, false, false, true]);
+
+    rt.key(cmd('z'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.editable.text, "token-abcd-efgh", "Cut still records undo");
+}
+
+#[test]
+fn on_input_copy_tx_copy_then_and_copy_formats_are_not_superseded() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::{ClipboardOffer, CopyError};
+
+    struct State {
+        first: TextEdit,
+        second: TextEdit,
+        results: Vec<Result<(), CopyError>>,
+        lost: Arc<AtomicUsize>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let lost = Arc::clone(&s.lost);
+        col()
+            .w_full()
+            .h_full()
+            .gap(8.0)
+            .child(
+                text_input(&s.first, style())
+                    .key("first")
+                    .single_line()
+                    .w(260.0)
+                    .h(32.0)
+                    .on_edit(|s: &mut State| &mut s.first)
+                    .on_input_copy(|s: &mut State, _, tx| {
+                        let text = format!("tracked:{}", s.first.selected());
+                        tx.copy_then(text, |s: &mut State, res, _| s.results.push(res));
+                        None
+                    }),
+            )
+            .child(
+                text_input(&s.second, style())
+                    .key("second")
+                    .single_line()
+                    .w(260.0)
+                    .h(32.0)
+                    .on_edit(|s: &mut State| &mut s.second)
+                    .on_input_copy(move |s: &mut State, _, tx| {
+                        let lost_cl = Arc::clone(&lost);
+                        let offer = ClipboardOffer::new()
+                            .mime("application/x-rune-test", s.second.selected().as_bytes().to_vec())
+                            .text(format!("offer:{}", s.second.selected()))
+                            .on_lost(move || { lost_cl.fetch_add(1, Ordering::SeqCst); });
+                        tx.copy_formats_then(offer, |s: &mut State, res, _| s.results.push(res));
+                        None
+                    }),
+            )
+    }
+
+    let board = crate::clipboard::memory();
+    let mut first = TextEdit::new("hello world");
+    first.focused = true;
+    first.set_selection(0, 5);
+    let mut second = TextEdit::new("custom mime");
+    second.set_selection(0, 6);
+    let lost = Arc::new(AtomicUsize::new(0));
+
+    let mut rt = Runtime::new(
+        State { first, second, results: Vec::new(), lost: Arc::clone(&lost) },
+        view,
+        (300.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "tracked:hello");
+    assert_eq!(rt.state.results, vec![Ok(())], "tx.copy_then must resolve Ok(()) and not Superseded");
+
+    rt.key(plain(Key::Tab));
+    rt.frame(0.0);
+    assert!(rt.state.second.focused);
+    rt.update(|s, _| s.second.set_selection(0, 6));
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "offer:custom");
+    assert_eq!(board.read_format("application/x-rune-test").as_deref(), Some(&b"custom"[..]));
+    assert_eq!(lost.load(Ordering::SeqCst), 0, "ClipboardOffer must remain active (not superseded)");
+    assert_eq!(rt.state.results, vec![Ok(()), Ok(())]);
+}
+
+#[test]
+fn on_input_copy_clear_secret_observer_only_and_pre_hook_copy_fall_back_to_default() {
+    use std::time::Duration;
+    use crate::CopyError;
+
+    #[derive(Clone, Copy)]
+    enum Mode { ClearSecret, ClearNow, ObserverOnly }
+
+    struct State {
+        field: TextEdit,
+        mode: Mode,
+        pre_hook_copy: bool,
+        observed: usize,
+        earlier_results: Vec<Result<(), CopyError>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().child(
+            text_input(&s.field, style())
+                .key("field")
+                .single_line()
+                .w(260.0)
+                .h(36.0)
+                .on_edit(|s: &mut State| &mut s.field)
+                .on_input_key(|s: &mut State, _, tx| {
+                    if s.pre_hook_copy {
+                        tx.copy_then("earlier", |s: &mut State, res, _| s.earlier_results.push(res));
+                    }
+                    false
+                })
+                .on_input_copy(|s: &mut State, _, tx| {
+                    s.observed += 1;
+                    match s.mode {
+                        Mode::ClearSecret => {
+                            let _ = tx.copy_secret("aborted-secret", Duration::from_secs(30));
+                            tx.clear_secret_clipboard();
+                        }
+                        Mode::ClearNow => {
+                            let h = tx.copy_secret("aborted-now", Duration::from_secs(30));
+                            h.clear_now();
+                        }
+                        Mode::ObserverOnly => {}
+                    }
+                    None
+                }),
+        )
+    }
+
+    let board = crate::clipboard::memory();
+    let mut field = TextEdit::new("alpha beta");
+    field.focused = true;
+    field.set_selection(0, 5);
+
+    let mut rt = Runtime::new(
+        State {
+            field,
+            mode: Mode::ClearSecret,
+            pre_hook_copy: false,
+            observed: 0,
+            earlier_results: Vec::new(),
+        },
+        view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. copy_secret + clear_secret_clipboard leaves no pending copy -> default copy runs.
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "alpha");
+    assert_eq!(rt.state.observed, 1);
+
+    // 2. Observer-only hook returning None -> default copy runs.
+    rt.update(|s, _| {
+        s.mode = Mode::ObserverOnly;
+        s.field.set_selection(6, 10);
+    });
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "beta");
+    assert_eq!(rt.state.observed, 2);
+
+    // 3. Earlier handler on the same Tx queued tx.copy_then("earlier") before an observer-only
+    //    on_input_copy returning None -> default selection copy still runs and supersedes it.
+    rt.update(|s, _| {
+        s.pre_hook_copy = true;
+        s.field.set_selection(0, 5);
+    });
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "alpha");
+    assert_eq!(rt.state.earlier_results, vec![Err(CopyError::Superseded)]);
+    assert_eq!(rt.state.observed, 3);
+
+    // 4. copy_secret followed by handle.clear_now() cancels the pending secret write -> default
+    //    selection copy runs on both Copy and Cut (so Cut never deletes text without copying it).
+    board.set_content(ClipboardContent::new("sentinel"));
+    rt.update(|s, _| {
+        s.pre_hook_copy = false;
+        s.mode = Mode::ClearNow;
+        s.field.set_selection(0, 5);
+    });
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "alpha");
+    assert_eq!(rt.state.field.text, "alpha beta");
+
+    board.set_content(ClipboardContent::new("sentinel"));
+    rt.update(|s, _| s.field.set_selection(6, 10));
+    rt.frame(0.0);
+    rt.key(cmd('x'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "beta");
+    assert_eq!(rt.state.field.text, "alpha ");
+    rt.key(cmd('z'));
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.text, "alpha beta");
+    assert_eq!(rt.state.observed, 5);
 }

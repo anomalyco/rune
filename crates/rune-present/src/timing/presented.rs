@@ -21,12 +21,13 @@ pub enum PresentedOutcome {
     /// Windows DXGI frame statistics), or `None` when presentation was confirmed without a
     /// scanout clock (Wayland `wl_surface.frame` fallback, X11, CPU renderers, web, or headless).
     Presented(Option<Instant>),
-    /// The frame was skipped by macOS Metal (`presentedTime == 0`), or the overlay or window
-    /// hid, closed, or lost its surface or GPU device before the frame could present.
+    /// All tracked in-flight drawables for the batch were skipped by macOS Metal
+    /// (`presentedTime == 0`), or the overlay or window hid, closed, replaced its surface, or
+    /// lost its GPU device before the frame could present.
     ///
-    /// On Wayland, a `wp_presentation_feedback.discarded` caused by a superseding commit while
-    /// the surface stays shown (such as an input-region update before repaint) keeps the callback
-    /// pending on the superseding commit rather than reporting `Discarded`.
+    /// On Wayland (`wp_presentation_feedback.discarded`) and macOS Metal (`presentedTime == 0`),
+    /// a discard caused by a superseding commit on the same live, shown surface carries the
+    /// callback forward onto the superseding commit rather than reporting `Discarded`.
     Discarded,
 }
 

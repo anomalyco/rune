@@ -8,6 +8,69 @@ mod types;
 pub(crate) use types::InputModelFlags;
 pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
 
+/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
+/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
+///
+/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
+/// macOS.
+///
+/// ```
+/// use rune::{OptionAsAlt, el};
+///
+/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OptionAsAlt {
+    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
+    /// the input method as usual (the default).
+    #[default]
+    None,
+    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
+    /// characters (such as `[` or `@` on a German keyboard).
+    Left,
+    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
+    /// characters.
+    Right,
+    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
+    Both,
+}
+
+impl From<bool> for OptionAsAlt {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Both } else { Self::None }
+    }
+}
+
+/// Content purpose hint published to the platform input method while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_purpose`](crate::El::ime_purpose)).
+///
+/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
+/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
+/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
+/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
+/// available). Ignored on platforms where winit does not expose IME purpose.
+///
+/// ```
+/// use rune::{ImePurpose, el};
+///
+/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImePurpose {
+    /// Ordinary text input (the default).
+    #[default]
+    Normal,
+    /// Password or secret input.
+    Password,
+    /// Terminal input.
+    Terminal,
+}
+
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
 /// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline
@@ -28,99 +91,40 @@ pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, T
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
+    crate::runtime::hooks::register_edit();
     let model_flags = InputModelFlags::of(edit);
-    // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
-    let mut edit = edit.clone();
-    edit.set_single_line(false);
-    edit.sync_invariants();
-    let direct = edit.is_direct_display();
-    let mut e = text(if direct {
-        String::new()
+    let mut spec = if edit.is_secure() {
+        let model_id = edit.model_id();
+        InputSpec::evict_model_from_pool(model_id);
+        crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+        Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
+    } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
+        edit.refresh_view_snapshot_into(&mut pooled.edit);
+        pooled.model_flags = model_flags;
+        pooled
     } else {
-        edit.display().0
-    })
-    .font(style);
+        Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
+    };
+    // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
+    spec.edit.set_single_line(false);
+    spec.edit.sync_invariants();
+    // `sync_input_content` borrows `spec.edit.text` directly on plain fields (certifying its
+    // edit hint) and stores an exact-fit preedit `Box<str>` with a certified preedit hint while
+    // composing, keeping settled multi-line paragraphs intact across IME lifecycles.
+    let mut e = text(TextStr::EMPTY)
+        .font(style);
     e.role = RoleTag::TEXTBOX;
-    e.cold_mut().a11y.secure = edit.is_secure();
+    e.cold_mut().a11y.secure = spec.edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
-        t.set_wrap_anywhere(edit.is_secure());
-        t.redacted = edit.is_secure();
-        t.set_input_plain_content(direct);
-        if edit.is_byte_order() {
+        t.set_wrap_anywhere(spec.edit.is_secure());
+        t.redacted = spec.edit.is_secure();
+        t.sync_input_content(&mut spec.edit);
+        if spec.edit.is_byte_order() {
             t.set_dir(TextDir::ByteOrder);
         }
     }
-    e.cold_mut().input = Some(Box::new(InputSpec {
-        animate_layout: false,
-        edit,
-        placeholder: String::new(),
-        placeholder_color: Color::WHITE.alpha(0.4),
-        placeholder_style: None,
-        caret: Color::WHITE,
-        selection: DEFAULT_SELECTION,
-        single_line: false,
-        input_budget: None,
-        placeholder_inked: false,
-        caret_inked: false,
-        caret_blink: true,
-        caret_style: None,
-        selection_inked: false,
-        model_flags,
-        revealed_override: None,
-        line_home_end_override: None,
-        return_inserts_newline_override: None,
-        concealed_override: None,
-        replacements_override: None,
-        byte_order_override: None,
-        decorations: Vec::new(),
-        decoration_strikes: Vec::new(),
-        decoration_double_strikes: Vec::new(),
-        decoration_double_underlines: Vec::new(),
-        decoration_overlines: Vec::new(),
-        decoration_lines: Vec::new(),
-        highlights: Vec::new(),
-        line_fills: Vec::new(),
-        line_widgets: Vec::new(),
-        line_layouts: Vec::new(),
-        no_wrap_ranges: Vec::new(),
-        span_styles: Vec::new(),
-        rich_style: crate::edit::RichStyle::default(),
-        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
-        pill_icon: None,
-        pill_image: None,
-        pill_inline_image: None,
-        pill_style: None,
-        pill_copy_text: None,
-        on_pill_press: None,
-        on_pill_secondary: None,
-        on_input_press: None,
-        access: None,
-        submit: None,
-        key: None,
-        change: None,
-        selection_change: None,
-        paste: None,
-        copy: None,
-        field_menu: None,
-        field_menu_disabled: false,
-        spellcheck: false,
-        spellcheck_skip: Vec::new(),
-        reveal_caret_on_focus: false,
-        select_all_on_focus: false,
-        drag_selection: true,
-        accepts_text_drop: true,
-        multi_caret_click: MultiCaretClick::Off,
-        read_only: false,
-        local_only: false,
-        selection_style: None,
-        input_mode: InputMode::Text,
-        enter_key_hint: None,
-        autofill: None,
-        substitutions_override: None,
-        text_replacements: None,
-        geometry: None,
-    }));
+    e.cold_mut().input = Some(spec);
     e.sync_input_pills();
     e.sync_input_rich();
     e
@@ -129,12 +133,26 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
 /// Fits a multi-line [`text_input`] to its text: `min_lines` tall at least, growing with each
 /// wrapped line up to `max_lines`, then scrolling inside with the caret kept in view. The height
 /// springs on the element's motion. Returns `field` inside a scroll viewport keyed `"scroll"`, so
-/// key the field and attach its handlers first. A smaller `.max_h(..)` caps it in points.
+/// key the field and attach its handlers first; any [`El::on_scroll_offset`] attached to `field`
+/// is lifted onto the outer `"scroll"` viewport. A smaller `.max_h(..)` caps it in points.
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
+pub fn auto_grow(mut field: El, min_lines: usize, max_lines: usize) -> El {
     let line = field.text.as_ref().map_or(0.0, |t| t.style.line_px());
     let (min, max) = (min_lines.max(1), max_lines.max(min_lines.max(1)));
-    col()
+    let on_scroll_offset = field
+        .handlers
+        .get()
+        .and_then(|h| h.rare.get())
+        .is_some_and(|r| r.on_scroll_offset.is_some())
+        .then(|| {
+            field
+                .handlers
+                .get_mut_if_some()
+                .and_then(|h| h.rare.get_mut_if_some())
+                .and_then(|r| r.on_scroll_offset.take())
+        })
+        .flatten();
+    let mut scroll = col()
         .key("scroll")
         .w_full()
         .shrink()
@@ -142,13 +160,17 @@ pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
         .max_h(max as f32 * line)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(field.animate_edit_layout())
+        });
+    if let Some(f) = on_scroll_offset {
+        scroll.handlers.on_scroll_offset = Some(f);
+    }
+    scroll.child(field.animate_edit_layout())
 }
 
 /// Pins a closure to the signature [`El::on_edit`] needs, so Rust ties the returned borrow to
 /// the state: `.on_edit(edit_access(move |s: &mut App| &mut s.rows[i].name))`.
 pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
+    crate::runtime::hooks::register_edit();
     f
 }
 
@@ -297,10 +319,10 @@ impl El {
         /// (`Cmd/Ctrl+C`, `Cmd/Ctrl+X`) and the field's context menu. The `bool` argument is `true`
         /// for Cut and `false` for Copy.
         ///
-        /// Return `Some(content)` to write that [`ClipboardContent`](crate::ClipboardContent) via
-        /// [`Tx::copy_rich`] (on Cut, the editor still deletes the selection and records undo after
-        /// the hook returns); return `None` to fall back to the default plain/rich copy. Never
-        /// invoked for secure fields or empty selections.
+        /// Return `Some(content)` to write it via [`Tx::copy_rich`], or queue a clipboard write on
+        /// `tx` (such as [`Tx::copy_secret`] or [`Tx::copy_formats`]) and return `None` to suppress
+        /// the default copy (Cut still deletes the selection and records undo); returning `None` with
+        /// no queued write falls back to default copy. Skipped for secure fields and empty selections.
         ///
         /// ```no_run
         /// # use rune::{ClipboardContent, TextEdit, TextStyle, text_input};
@@ -442,11 +464,12 @@ impl El {
     /// Pair with [`revealed`](Self::revealed) to toggle plaintext display.
     pub fn secure(mut self) -> Self {
         self.cold_mut().a11y.secure = true;
-        if let Some(input) = self
-            .cold
+        if let Some(input) = self.cold
             .get_mut_if_some()
             .and_then(|c| c.input.as_deref_mut())
         {
+            InputSpec::evict_model_from_pool(input.edit.model_id());
+            crate::text::ParagraphLayout::evict_model_edit_hints(input.edit.model_id());
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
@@ -498,7 +521,7 @@ impl El {
             input.edit.set_revealed(revealed);
             input.revealed_override = Some(revealed);
             if let Some(text) = &mut self.text {
-                text.sync_input_content(&input.edit);
+                text.sync_input_content(&mut input.edit);
             }
             self.sync_input_pills();
             self.sync_input_rich();
@@ -559,3 +582,49 @@ impl El {
         self
     }
 }
+
+impl El {
+    /// Owned counterpart of [`text_input`]: moves an already-detached [`TextEdit`] view snapshot
+    /// into the element without cloning `edit.text` a second time.
+    #[doc(hidden)]
+    pub fn text_input_owned(mut edit: TextEdit, style: TextStyle) -> El {
+        crate::runtime::hooks::register_edit();
+        let model_flags = InputModelFlags::of(&edit);
+        edit.set_single_line(false);
+        edit.sync_invariants();
+        let mut e = text(TextStr::EMPTY).font(style);
+        e.role = RoleTag::TEXTBOX;
+        e.cold_mut().a11y.secure = edit.is_secure();
+        if let Some(t) = &mut e.text {
+            t.wrap = true;
+            t.set_wrap_anywhere(edit.is_secure());
+            t.redacted = edit.is_secure();
+            t.sync_input_content(&mut edit);
+            if edit.is_byte_order() {
+                t.set_dir(TextDir::ByteOrder);
+            }
+        }
+        let spec = if edit.is_secure() {
+            let model_id = edit.model_id();
+            InputSpec::evict_model_from_pool(model_id);
+            crate::text::ParagraphLayout::evict_model_edit_hints(model_id);
+            Box::new(InputSpec::new(edit, model_flags))
+        } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
+            pooled.edit = edit;
+            pooled.model_flags = model_flags;
+            pooled
+        } else {
+            Box::new(InputSpec::new(edit, model_flags))
+        };
+        e.cold_mut().input = Some(spec);
+        e.sync_input_pills();
+        e.sync_input_rich();
+        e
+    }
+}
+
+mod pool;
+
+#[cfg(test)]
+#[path = "input/pool_tests.rs"]
+mod pool_tests;

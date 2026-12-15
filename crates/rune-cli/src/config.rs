@@ -352,16 +352,26 @@ pub fn resolve_dev_config(args: &DevArgs, cwd: &Path) -> Result<ResolvedDevConfi
     })
 }
 
-fn default_jobs() -> usize {
-    for key in ["RUNE_DEV_JOBS", "CARGO_BUILD_JOBS"] {
-        if let Some(val) = env::var_os(key).and_then(|v| v.into_string().ok())
-            && let Ok(parsed) = val.trim().parse::<usize>()
+/// Resolves default Cargo build parallelism from `RUNE_DEV_JOBS`, `CARGO_BUILD_JOBS`, or the
+/// host's available CPU parallelism (falling back to 4 if unavailable).
+pub fn default_jobs() -> usize {
+    default_jobs_from(
+        env::var_os("RUNE_DEV_JOBS").and_then(|v| v.into_string().ok()),
+        env::var_os("CARGO_BUILD_JOBS").and_then(|v| v.into_string().ok()),
+    )
+}
+
+fn default_jobs_from(rune_dev_jobs: Option<String>, cargo_build_jobs: Option<String>) -> usize {
+    for raw in [rune_dev_jobs, cargo_build_jobs].into_iter().flatten() {
+        if let Ok(parsed) = raw.trim().parse::<usize>()
             && parsed > 0
         {
             return parsed;
         }
     }
-    2
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
 }
 
 fn resolve_version(package: &dyn TableLike, ws_doc: &DocumentMut) -> Option<String> {
@@ -478,3 +488,7 @@ pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     }
     path
 }
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;

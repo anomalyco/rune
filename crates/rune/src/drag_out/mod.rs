@@ -2,12 +2,12 @@
 //! starts OS drag sessions from host windows (`winit`, Win32 `HWND`, AppKit `NSView`, X11 XDND,
 //! and Wayland `wl_data_device`).
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod snapshot;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod start;
 
 #[cfg(all(test, target_os = "windows"))]
@@ -24,15 +24,32 @@ pub(crate) use rune_transfer::drag_out::{DragEnds, DragOutStart, encode_png, pas
 pub(crate) use rune_transfer::drag_out::{
     picture, promise, supported, supported_overlay, supported_overlay_backing,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use snapshot::snapshot;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "macos")]
+pub(crate) use start::consume_macos_escape;
+#[cfg(x11)]
+pub(crate) use start::{pump_x11, shutdown_x11};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
 pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};
 
+/// Registers the OS drag-out host hooks on first `El::drag_out`, `Tx::handoff_drag_out`, or
+/// `text_input` construction.
+#[inline]
+pub(crate) fn register_drag_out() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    start::register_drag_out();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn drag_out_hook_registered() -> bool {
+    start::drag_out_hook_registered()
+}
+
 /// Starts the OS drag session for `start` from inside the pointer event that crossed the
 /// threshold. `done` runs once with how it ended (also when it couldn't start: `Cancelled`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(
     not(any(
         target_os = "macos",

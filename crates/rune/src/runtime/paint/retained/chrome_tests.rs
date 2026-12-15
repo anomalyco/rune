@@ -390,6 +390,11 @@ mod gpu_reconcile {
         let _ = renderer
             .arm_retained_pose_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt)
             .unwrap();
+        assert_eq!(
+            rt.present_pose_telemetry().arms_committed,
+            1,
+            "compose::draw_default_ui ArmAndDraw must increment PoseTelemetry::arms_committed"
+        );
         let child_uploads0 = renderer.upload_staging_stats().writes;
 
         // Step one clean PoseOnly frame and verify separate 16B content + 128B chrome accounting.
@@ -532,8 +537,314 @@ fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
         .position(|n| n.key.as_deref() == Some("vp"))
         .expect("vp node");
     assert_eq!(
-        rt.core().paint.keep.recs[vp_idx].capture_slot,
+        rt.core().paint.keep.recs[vp_idx].capture_slot(),
         super::keep::BASE_CAPTURE_SLOT,
         "passthrough scrollport must stay on BASE_CAPTURE_SLOT = 0"
     );
+}
+
+#[test]
+fn uncertified_scroll_chrome_memoizes_fallback_with_zero_repeated_retries() {
+    fn extra_quad_bar_view(bar: &Rc<TestNativeBar>, _: &mut Cx<Rc<TestNativeBar>>) -> El {
+        let vp = col()
+            .key("vp")
+            .absolute(16.0, 20.0)
+            .size(200.0, 140.0)
+            .fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24usize).map(|i| {
+                el().key(format!("r-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .child(text(format!("Line {i:02}")).color(Color::WHITE))
+            }))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(11)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+            ));
+        let (_area, key, outer, viewport) = vp.wrap_scroll_area(("chrome_tests", 99, 1));
+        let bar_vp = bar.clone();
+        let viewport = viewport.bind_path(move |_, patch| {
+            patch.native_scroll_chrome(Rc::new(TestDriver(bar_vp.clone())));
+        });
+        let bar_track = bar.clone();
+        let area = outer
+            .bind_path(move |area_path, patch| {
+                let target = crate::child_path(area_path, &key);
+                let slot = el()
+                    .key("thumb-slot")
+                    .absolute(0.0, 0.0)
+                    .live_rect(bar_track.slot.smooth(Spring::NONE))
+                    .child(
+                        el().key("thumb")
+                            .absolute(0.0, 0.0)
+                            .live_rect(bar_track.thumb.smooth(Spring::NONE))
+                            .radius(2.0)
+                            .live_fill(bar_track.fill.smooth(Spring::NONE)),
+                    );
+                // Extra painted sibling inside `"scroll-bar"` makes `track_inst_count == 2 != 1`,
+                // passing open precheck and failing close certification to exercise retry memoization.
+                let track = el()
+                    .key("scroll-bar")
+                    .absolute(0.0, 0.0)
+                    .live_rect(&bar_track.track)
+                    .fill(BOX_BG)
+                    .wheel_scrolls(target)
+                    .child(slot);
+                patch.child(track);
+            })
+            .child(viewport);
+        el().w_full().h_full().fill(BG).child(area)
+    }
+
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(bar, extra_quad_bar_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(11)).is_none(),
+        "uncertified scroll chrome must fall back to passthrough"
+    );
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == RetainedLayerId(11)),
+        "uncertified scroll chrome retry must populate close_ineligible memo"
+    );
+
+    // Subsequent builds at the same commit/nodes gen and viewport span must take open-time
+    // passthrough directly with 0 repeated `RetainedRetry` passes!
+    for _ in 0..3 {
+        rt.core_mut().build();
+        let bridge = rt.core().paint.present.as_deref().expect("bridge");
+        assert!(
+            !bridge.retry_fallback_build && bridge.fallback_fresh_ids.is_empty(),
+            "memoized uncertified chrome must not trigger repeated RetainedRetry double-paints"
+        );
+    }
+}
+
+#[test]
+fn project_kept_chrome_reseeds_bar_after_clear_retained_pose_chrome_watch() {
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(
+        HarnessState {
+            bar: bar.clone(),
+            retained: true,
+        },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let vp_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("vp"))
+        .expect("vp node")
+        .id;
+
+    // Simulate disarm clearing `st.chrome_watch.told = None`, then an anchor keep updating `st.offset`.
+    rt.core_mut().clear_retained_pose_chrome_watch();
+    rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap().offset = 64.0;
+    assert!(
+        rt.core_mut().project_kept_chrome(false),
+        "project_kept_chrome must re-seed Bar::pos when chrome_watch.told is None"
+    );
+    assert_eq!(
+        bar.pos.get().offset[1],
+        64.0,
+        "Bar::pos must match authoritative ScrollState after clear_retained_pose_chrome_watch"
+    );
+}
+
+#[test]
+fn pose_telemetry_records_no_armed_subreasons_and_arms_committed() {
+    use rune_present::PoseNoArmedReason;
+
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(
+        HarnessState {
+            bar,
+            retained: true,
+        },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let tel0 = rt.present_pose_telemetry();
+
+    // Wheeling an unarmed captured retained viewport increments `NoArmedLayer` + `NotYetCommitted`.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel1 = rt.present_pose_telemetry();
+    assert_eq!(
+        tel1.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer) + 1
+    );
+    assert_eq!(
+        tel1.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted),
+        tel0.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted) + 1,
+        "unarmed captured wheel must increment NotYetCommitted subreason"
+    );
+
+    let sub_sum: u64 = tel1.no_armed_subreasons.iter().sum();
+    assert_eq!(
+        sub_sum,
+        tel1.rejection_count(PoseRejectReason::NoArmedLayer),
+        "every NoArmedLayer rejection must map 1-to-1 to a matching PoseNoArmedReason subreason"
+    );
+
+    // Committing an arm through PresentBridge::commit_armed_pose directly increments arms_committed.
+    let _ = rt.present_arm_pose_headless([260, 190]).expect("arm headless");
+    let tel2 = rt.present_pose_telemetry();
+    assert_eq!(tel2.arms_committed, tel1.arms_committed + 1);
+    assert!(tel2.is_monotonic_from(&tel1));
+}
+
+#[test]
+fn transient_chrome_memo_invalidates_once_scrollbar_state_settles() {
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(
+        HarnessState {
+            bar: bar.clone(),
+            retained: true,
+        },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let vp_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("vp"))
+        .expect("vp");
+    let track_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("scroll-bar"))
+        .expect("scroll-bar")
+        .id;
+
+    // Simulate a transient animation on the scrollbar track and record a close-time chrome memo.
+    rt.core_mut().scene.animate(
+        track_id,
+        rune_motion::prop::OPACITY,
+        0.5,
+        Anim::new(rune_motion::Curve::linear(0.2)),
+    );
+    let key_anim = rt.core().scroll_chrome_memo_key(vp_idx);
+    rt.core_mut().record_close_ineligible_memo(
+        RetainedLayerId(1),
+        [0.0, 0.0],
+        [200.0, 140.0],
+        crate::present::LayerTraits::SUPPORTED_2D,
+        crate::present::FallbackReason::StickyOverlap,
+    );
+    rt.core().record_chrome_memo_key(RetainedLayerId(1), key_anim);
+
+    // Once the transient scrollbar animation settles, the memo key changes and invalidates
+    // `close_ineligible_memo` so `PoseOnly` re-evaluates and certifies cleanly!
+    rt.core_mut()
+        .scene
+        .snap(track_id, rune_motion::prop::OPACITY, 1.0);
+    let key_settled = rt.core().scroll_chrome_memo_key(vp_idx);
+    assert_ne!(key_anim, key_settled, "settling scrollbar animation must change memo key");
+    rt.core_mut().build();
+    assert!(
+        rt.present_layer_content(RetainedLayerId(1)).is_some(),
+        "settled scrollbar must invalidate transient chrome memo and re-admit PoseOnly"
+    );
+}
+
+#[test]
+fn glide_suppression_is_scoped_strictly_to_the_gesturing_scrollport() {
+    struct RecDriver {
+        bar: Rc<TestNativeBar>,
+        last_suppress: Cell<Option<bool>>,
+    }
+    impl ScrollChromeDriver for RecDriver {
+        fn on_normal_scroll(&self, at: ScrollPos, scrolled: bool, _instant: bool, _now: f64) {
+            self.last_suppress.set(Some(scrolled));
+            self.bar.sync_rects(at);
+        }
+        fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot> {
+            TestDriver(self.bar.clone()).snapshot_vertical_native(now)
+        }
+        fn commit_pose_scroll(
+            &self,
+            at: ScrollPos,
+            slot: [f32; 4],
+            thumb: [f32; 4],
+            overlay: bool,
+            now: f64,
+        ) {
+            TestDriver(self.bar.clone()).commit_pose_scroll(at, slot, thumb, overlay, now);
+        }
+    }
+    #[derive(Clone)]
+    struct DualState {
+        drv_a: Rc<RecDriver>,
+        drv_b: Rc<RecDriver>,
+        h_b: f32,
+    }
+    fn dual_view(s: &DualState, _: &mut Cx<DualState>) -> El {
+        let (da, db) = (s.drv_a.clone(), s.drv_b.clone());
+        let pa = col()
+            .key("pane-a")
+            .absolute(0.0, 0.0)
+            .size(120.0, 140.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .bind_path(move |_, p| {
+                p.native_scroll_chrome(da.clone());
+            })
+            .child(el().w_full().h(600.0))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(21)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+            ));
+        let pb = col()
+            .key("pane-b")
+            .absolute(130.0, 0.0)
+            .size(120.0, 140.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .bind_path(move |_, p| {
+                p.native_scroll_chrome(db.clone());
+            })
+            .child(el().w_full().h(s.h_b));
+        el().w_full().h_full().child(pa).child(pb)
+    }
+    let drv_a = Rc::new(RecDriver { bar: TestNativeBar::new(), last_suppress: Cell::new(None) });
+    let drv_b = Rc::new(RecDriver { bar: TestNativeBar::new(), last_suppress: Cell::new(None) });
+    let mut rt = Runtime::new(
+        DualState { drv_a: drv_a.clone(), drv_b: drv_b.clone(), h_b: 500.0 },
+        dual_view,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    drv_a.last_suppress.set(None);
+    drv_b.last_suppress.set(None);
+
+    // Phased scroll on Pane A + idle content growth on Pane B: Pane A suppresses glide, Pane B does NOT!
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(50.0, 50.0).phase(GesturePhase::Began).precise(true));
+    rt.update(|s, _| s.h_b = 900.0);
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(drv_a.last_suppress.get(), Some(true), "gesturing Pane A must suppress length glide");
+    assert_eq!(drv_b.last_suppress.get(), Some(false), "unrelated Pane B must preserve idle growth glide");
 }

@@ -459,6 +459,7 @@ pub(crate) const fn argument_buffer_byte_len(element_count: usize) -> Option<usi
 
 /// Element count emitted by Naga's MSL writer for a storage `binding_array` entry inside
 /// `_mslBufferSizes` (`from_shader.max(from_layout).max(1)`).
+#[cfg_attr(not(any(test, feature = "metal-wgsl-compiler")), allow(dead_code))]
 pub(crate) const fn binding_array_naga_count(from_shader: u32, from_layout: u32) -> u32 {
     let max = if from_shader > from_layout {
         from_shader

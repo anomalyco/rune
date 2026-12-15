@@ -1,0 +1,1 @@
+- Add public `downsample_rgba` to `rune` and `rune-image` to downscale raw straight-alpha RGBA8 pixels in linear-premultiplied light, allowing sources over 8192 px per side while keeping destination dimensions within Rune's 8192 px / 256 MiB raster caps.

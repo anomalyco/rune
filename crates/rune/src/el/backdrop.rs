@@ -49,6 +49,10 @@ impl BackdropBlur {
     #[inline]
     pub fn new(sigma: f32) -> Self {
         let s = if sigma.is_finite() { sigma.max(0.0) } else { 0.0 };
+        if s > 0.0 {
+            rune_render::backdrop_blur::register_backdrop_blur();
+            rune_render::effect_warm::register_effect_warm();
+        }
         Self { sigma: s, matrix: ColorMatrix::IDENTITY }
     }
 
@@ -262,6 +266,10 @@ impl El {
     /// argument type.
     fn backdrop_blur_value(mut self, blur: BackdropBlur) -> Self {
         let s = blur.sigma;
+        if s > 0.0 {
+            rune_render::backdrop_blur::register_backdrop_blur();
+            rune_render::effect_warm::register_effect_warm();
+        }
         let matrix = (s > 0.0 && blur.matrix.is_finite() && !blur.matrix.is_identity())
             .then(|| blur.matrix.canonicalize());
         if s != 0.0 || matrix.is_some() || self.vis.cold.rare_get().is_some() {

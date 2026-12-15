@@ -1,0 +1,1 @@
+- Fix Windows `native_view_under` scrolling jumping ahead of the canvas cutout and briefly exposing the desktop by waiting for the presented frame's GPU submission before committing dirty DirectComposition visual updates.

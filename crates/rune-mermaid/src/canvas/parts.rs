@@ -252,8 +252,14 @@ fn piece(
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
-    let far = c.route_cuts.binary_search_by_key(&op_range.start, |(i, _)| *i)
-        .ok().map(|i| c.route_cuts[i].1.clone());
+    let (far, route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
+        .ok().map(|i| {
+            let (_, far, route) = &c.routes[i];
+            let mut r = route.clone();
+            r.tips = r.tips.map(|(p, d)| (local(p), d));
+            r.joins = r.joins.map(local);
+            (far.clone(), Some(Box::new(r)))
+        }).unwrap_or_default();
     let mut has_analytic = false;
     let mut shape = Shape::new();
     for idx in op_range {
@@ -299,6 +305,7 @@ fn piece(
         size,
         shape,
         far,
+        route,
         analytic: has_analytic,
     })
 }

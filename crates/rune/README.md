@@ -27,14 +27,12 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together: Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`. Rune's other forks — the AccessKit adapters
+Rune's other forks — the AccessKit adapters
 (`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
 patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
 
@@ -89,7 +87,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 
@@ -362,8 +360,10 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
 ## Agent tooling
 
 Debug builds always include headless CLI flags; release builds opt in with
-`features = ["tooling"]`. Headless runs use the real renderer and layout engine on a deterministic
-virtual clock with no display server:
+`features = ["tooling"]`. The `--keys` and `--pointer` screencast overlays require
+`features = ["keys-overlay"]` (for example `--features keys-overlay`) in both debug and release
+builds. Headless runs use the real renderer and layout engine on a deterministic virtual clock
+with no display server:
 
 ```sh
 S=target/debug/settings

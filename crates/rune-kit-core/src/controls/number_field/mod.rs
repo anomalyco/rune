@@ -274,6 +274,10 @@ impl NumberField {
     delegate_number_field_setters!(@generic
         /// Binds this field to its [`NumberFieldState`] in the application state.
         pub fn on_edit<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static);
+        /// Fallible [`Self::on_edit`] ([`El::on_edit_opt`](rune::El::on_edit_opt)): returning `None`
+        /// when the target [`NumberFieldState`] has gone away (for example a closed dialog or removed
+        /// row) cleanly drops the event without mutating state.
+        pub fn on_edit_opt<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut NumberFieldState> + 'static);
         /// Called whenever the accepted typed value changes (valid edits, clearing an optional field,
         /// stepping, commit clamping, or assistive `SetValue`).
         pub fn on_change<S: 'static>(f: impl Fn(&mut S, Option<f64>) + 'static);

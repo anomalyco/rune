@@ -269,6 +269,9 @@ fn pull_video_surface_stays_gated_for_idle_skip_and_loop_step() {
     spin_rt.set_system_reduced_motion(false);
     spin_rt.core_mut().wall_start = Some(crate::time::now());
     spin_rt.frame(0.0);
+    if spin_rt.core().needs_commit() {
+        spin_rt.frame(1.0 / 60.0);
+    }
     assert!(spin_rt.core().has_pull_video_surface());
     let err = spin_rt
         .core_mut()

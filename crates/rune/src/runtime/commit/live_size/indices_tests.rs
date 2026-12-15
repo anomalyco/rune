@@ -1,12 +1,10 @@
 //! Parity and retry tests for bounded [`super::LiveSizeScratch`] indexed text / `aspect_fit`
 //! scans during in-place `live_size` and `live_text_reflow` passes.
 
-use std::sync::Arc;
-
 use crate::color::Color;
 use crate::el::{col, el, row, text};
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
-use crate::{Align, Cx, El, Env, GrowthSpec, InlineBox, Live, Runtime, ScrollSpec, Side, TextStyle};
+use crate::{Align, Cx, El, Env, GrowthSpec, InlineBox, Live, LiveText, Runtime, ScrollSpec, Side, TextStyle};
 
 const BG: Color = Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 };
 const PANEL: Color = Color { r: 0.18, g: 0.2, b: 0.24, a: 1.0 };
@@ -409,15 +407,32 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         "indexed reset_aspect_fit_and_mark_text_dirty must match full-tree reset style on shared node"
     );
 
-    // Phase C: mid-pass synchronous CJK fallback drag when system CJK fonts are installed.
-    let (mut rt_idx2, mut rt_full2) = paired_runtimes(|| S { w: Live::new(140.0) }, view, (520.0, 260.0));
-    rt_idx2.core_mut().text.set_async_fallback_waker(Some(Arc::new(|| {})));
-    rt_full2.core_mut().text.set_async_fallback_waker(Some(Arc::new(|| {})));
+    // Phase C: mid-pass synchronous CJK fallback drag without spawning a racing async worker.
+    struct SyncCjk {
+        w: Live<f32>,
+        prose: LiveText,
+    }
+    fn view_cjk(s: &SyncCjk, _: &mut Cx<SyncCjk>) -> El {
+        let main = col().key("main").grow(1.0).min_w(0.0).h_full().fill(BG).padding(8.0).gap(6.0)
+            .child(
+                row().key("fit_row").w_full().h(64.0).gap(6.0)
+                    .child(el().key("fit_only").aspect_fit(1.5).fill(ACCENT))
+                    .child(text("fit+text").key("text_and_fit").wrap().aspect_fit(2.0).fill(PANEL).color(WHITE)),
+            )
+            .child(text("Latin placeholder").key("prose_cjk").live_text_reflow(&s.prose).wrap().w_full().font(TextStyle::new(14.0, 400.0)).color(WHITE))
+            .child(text("Inline  target").key("inline_txt").w(180.0).wrap().color(WHITE).inline(7, InlineBox::new(18.0, 12.0), el().key("inline_box").fill(ACCENT)));
+        row().w_full().h_full().child(el().key("side").w(140.0).h_full().live_width(&s.w).fill(PANEL)).child(main)
+    }
+    let (mut rt_idx2, mut rt_full2) = paired_runtimes(
+        || SyncCjk { w: Live::new(140.0), prose: LiveText::new("Latin placeholder") },
+        view_cjk,
+        (520.0, 260.0),
+    );
     rt_idx2.frame(0.0);
     rt_full2.frame(0.0);
-    rt_idx2.core_mut().text.set_async_fallback_waker(None);
-    rt_full2.core_mut().text.set_async_fallback_waker(None);
     let commits2 = rt_idx2.stats.commits;
+    rt_idx2.state.prose.set_instant("Font epoch retry parity: 字体修复issue 中文测试 wrapping across pane drag widths.");
+    rt_full2.state.prose.set_instant("Font epoch retry parity: 字体修复issue 中文测试 wrapping across pane drag widths.");
     for w in [190.0_f32, 250.0, 310.0] {
         rt_idx2.state.w.set(w);
         rt_full2.state.w.set(w);

@@ -222,8 +222,8 @@ fn pq_and_hlg_gpu_rendering_headroom_and_linear_unclamped_metal() {
 }
 
 fn assert_hdr_gpu_rendering(gpu: &Gpu) {
-    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    let mut sdr_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let mut sdr_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     assert_eq!(f16_renderer.edr_headroom(), 1.0);
     f16_renderer.set_edr_headroom(f32::NAN);
     assert_eq!(f16_renderer.edr_headroom(), 1.0);
@@ -237,7 +237,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     surface.push_bytes(rgba16f_solid(8, 8, [4.5, -0.5, 12.0, 1.0], lin_color), id).unwrap();
     id += 1;
     let px = pixel_f16(
-        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,
@@ -248,7 +248,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     surface.push_bytes(rgba16f_solid(8, 8, [4.5, 0.25, -0.5, 1.0], lin_color), id).unwrap();
     id += 1;
     let sdr_lin = pixel(
-        &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm),
+        &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
         8,
         4,
         4,
@@ -267,7 +267,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes_with_peak_nits(rgba16f_solid(8, 8, [e, e, e, 1.0], pq_color), id, 4000.0).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -289,7 +289,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes_with_peak_nits(rgba16f_solid(8, 8, [e, e, e, 1.0], pq_color), id, 4000.0).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -300,7 +300,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         vals_1.push(out[0]);
 
         let sdr = pixel(
-            &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm),
+            &render_into(gpu, &mut sdr_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm),
             8,
             4,
             4,
@@ -316,7 +316,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
         surface.push_bytes(rgba16f_solid(8, 8, [sig, sig, sig, 1.0], hlg_color), id).unwrap();
         id += 1;
         let out = pixel_f16(
-            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+            &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
             8,
             4,
             4,
@@ -326,7 +326,7 @@ fn assert_hdr_gpu_rendering(gpu: &Gpu) {
     f16_renderer.set_edr_headroom(1.0);
     surface.push_bytes(rgba16f_solid(8, 8, [1.0, 1.0, 1.0, 1.0], hlg_color), id).unwrap();
     let hlg_sdr = pixel_f16(
-        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into(gpu, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,
@@ -347,8 +347,8 @@ fn p010_and_bt2020_gpu_shader_matches_p010_reference_metal() {
     assert_p010_bt2020_shader_parity(&gpu.device, &gpu.queue);
 }
 
-fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut f16_renderer = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba16Float);
+fn assert_p010_bt2020_shader_parity(device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
+    let mut f16_renderer = SurfaceRenderer::new(device, rune_gpu::TextureFormat::Rgba16Float);
     let surface = NativeSurface::new();
     let mut id = 100u64;
 
@@ -373,7 +373,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
             &mut f16_renderer,
             &[draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let got = pixel_f16(&bytes, 8, 4, 4);
         let want = p010_reference(codes[0] << 6, codes[1] << 6, codes[2] << 6, format, sdr_bt2020);
@@ -403,7 +403,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
             &mut f16_renderer,
             &[draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let got = pixel_f16(&bytes, 8, 4, 4)[0];
         assert!(got > prev && got <= 16.05, "P010 PQ idx={idx} code={code10}: got={got}, prev={prev}");
@@ -421,7 +421,7 @@ fn assert_p010_bt2020_shader_parity(device: &wgpu::Device, queue: &wgpu::Queue) 
     let raw_pq = p010_solid(8, 8, pq_codes[3], 512, 512, Format::P010Video, pq_bt2020);
     surface.push_bytes_with_peak_nits(raw_pq, id, 10_000.0).unwrap();
     let got_raw = pixel_f16(
-        &render_into_on(device, queue, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba16Float),
+        &render_into_on(device, queue, &mut f16_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba16Float),
         8,
         4,
         4,

@@ -131,7 +131,7 @@ fn splice_parked_nodes(
     let core = &parked.core;
     let len = core.nodes.len();
     let new_start = nodes.len();
-    nodes.reserve(len);
+    crate::runtime::types::reserve_quarter_octave(nodes, len);
 
     let mut root_idx = 0usize;
     for pnode in core.nodes.iter() {

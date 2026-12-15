@@ -5,16 +5,53 @@
 //! resolution-independent GPU rendering on native and `wasm32`, flat-hold idle sleep,
 //! deterministic headless stepping, and strict bounded parse limits against hostile JSON.
 
+#[cfg(feature = "json")]
 mod anim;
+#[cfg(feature = "json")]
 mod compose;
 mod control;
 #[doc(hidden)]
 pub mod deflate;
 mod dotlottie;
 mod limits;
+#[cfg(feature = "json")]
 mod lower;
+#[cfg(not(feature = "json"))]
+mod lower {
+    use std::sync::Arc;
+
+    use super::dotlottie::LottieImageAsset;
+    use super::limits::{LottieAnimation, LottieError, LottieLimits};
+
+    pub(super) fn parse_lottie_slice(
+        _bytes: &[u8],
+        _limits: &LottieLimits,
+    ) -> Result<LottieAnimation, LottieError> {
+        Err(LottieError::InvalidJson(
+            "Lottie JSON parsing requires the `json` feature".into(),
+        ))
+    }
+
+    pub(super) fn parse_lottie_slice_with_resolver<F>(
+        _bytes: &[u8],
+        _limits: &LottieLimits,
+        _max_assets: usize,
+        _max_image_bytes: usize,
+        _max_total_image_bytes: usize,
+        _resolver: F,
+    ) -> Result<LottieAnimation, LottieError>
+    where
+        F: FnMut(&LottieImageAsset) -> Option<Arc<[u8]>>,
+    {
+        Err(LottieError::InvalidJson(
+            "Lottie JSON parsing requires the `json` feature".into(),
+        ))
+    }
+}
+#[cfg(feature = "json")]
 mod parse;
 mod player;
+#[cfg(feature = "json")]
 mod shapes;
 mod zip;
 
@@ -28,18 +65,18 @@ pub use limits::{
 };
 pub use player::{LottiePlayer, LottieStep};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "json"))]
 #[path = "lottie/tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "json"))]
 #[path = "lottie/dotlottie_tests.rs"]
 mod dotlottie_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "json"))]
 #[path = "lottie/deflate_tests.rs"]
 mod deflate_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "json"))]
 #[path = "lottie/budget_tests.rs"]
 mod budget_tests;

@@ -83,7 +83,7 @@ impl RuntimeCore {
             self.pointer.hover_hold.flips = flips;
             return;
         }
-        let held = if self.pointer.is_touch_input() || !self.pointer.hover_may_hold() || !self.layout_moving() {
+        let held = if !self.pointer.hovers() || !self.pointer.hover_may_hold() || !self.layout_moving() {
             false
         } else {
             let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
@@ -92,7 +92,7 @@ impl RuntimeCore {
                 self.within_next(top, &mut within);
             }
             let captured = self.hover_captured_path();
-            let hovered = (!self.pointer.left())
+            let hovered = self.pointer.hovers()
                 .then_some(self.pointer.pos)
                 .flatten()
                 .filter(|_| self.pointer.hover_may_hold())
@@ -146,8 +146,7 @@ impl RuntimeCore {
             self.pointer.hover_hold.carried.ready = false;
             let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
             let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
-            let pointer_away =
-                (self.pointer.left() || self.pointer.is_touch_input()) && !self.kbd.focus.keyboard();
+            let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
             for f in carried.drain(..) {
                 let Some(&i) = self.tree.node_index.get(&f.id) else {
                     continue;
@@ -324,8 +323,7 @@ impl RuntimeCore {
         {
             return;
         }
-        let pointer_away =
-            (self.pointer.left() || self.pointer.is_touch_input()) && !self.kbd.focus.keyboard();
+        let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
         let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
         for i in 0..self.tree.nodes.len() {
             let Some((enter, _)) = self.tree.nodes[i]

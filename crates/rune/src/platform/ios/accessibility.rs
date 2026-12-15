@@ -7,7 +7,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
@@ -15,7 +15,7 @@ use objc2::{MainThreadMarker, sel};
 use objc2_foundation::{
     NSMutableArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString,
 };
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::a11y::ios::{IosAdapter, IosNotification, IosTraits};
 use crate::machine::Attempt;
@@ -29,23 +29,10 @@ use super::machine::Event;
 use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
+mod text_input;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
-    static UIAccessibilityTraitNone: u64;
-    static UIAccessibilityTraitButton: u64;
-    static UIAccessibilityTraitLink: u64;
-    static UIAccessibilityTraitImage: u64;
-    static UIAccessibilityTraitSelected: u64;
-    static UIAccessibilityTraitStaticText: u64;
-    static UIAccessibilityTraitNotEnabled: u64;
-    static UIAccessibilityTraitUpdatesFrequently: u64;
-    static UIAccessibilityTraitSearchField: u64;
-    static UIAccessibilityTraitAdjustable: u64;
-    static UIAccessibilityTraitHeader: u64;
-    static UIAccessibilityTraitTabBar: u64;
-    static UIAccessibilityTraitAllowsDirectInteraction: u64;
-
     static UIAccessibilityScreenChangedNotification: u32;
     static UIAccessibilityLayoutChangedNotification: u32;
     static UIAccessibilityAnnouncementNotification: u32;
@@ -158,67 +145,6 @@ pub(super) fn is_assistive_running() -> bool {
     }
 }
 
-unsafe fn uikit_traits(traits: IosTraits) -> u64 {
-    // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-    let mut out = unsafe { UIAccessibilityTraitNone };
-    if traits.contains(IosTraits::BUTTON) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitButton };
-    }
-    if traits.contains(IosTraits::LINK) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitLink };
-    }
-    if traits.contains(IosTraits::IMAGE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitImage };
-    }
-    if traits.contains(IosTraits::SELECTED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSelected };
-    }
-    if traits.contains(IosTraits::STATIC_TEXT) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitStaticText };
-    }
-    if traits.contains(IosTraits::NOT_ENABLED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitNotEnabled };
-    }
-    if traits.contains(IosTraits::UPDATES_FREQUENTLY) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitUpdatesFrequently };
-    }
-    if traits.contains(IosTraits::SEARCH_FIELD) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSearchField };
-    }
-    if traits.contains(IosTraits::ADJUSTABLE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAdjustable };
-    }
-    if traits.contains(IosTraits::HEADER) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitHeader };
-    }
-    if traits.contains(IosTraits::TAB_BAR) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitTabBar };
-    }
-    if traits.contains(IosTraits::ALLOWS_DIRECT_INTERACTION) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAllowsDirectInteraction };
-    }
-    out
-}
-
-fn new_mutable_array(capacity: usize) -> Option<Retained<AnyObject>> {
-    let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(capacity);
-    Some(Retained::into_super(Retained::into_super(
-        Retained::into_super(arr),
-    )))
-}
-
 /// Schedules a delayed main-queue flush for scroll-throttled accessibility updates.
 pub(super) fn schedule_a11y_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, delay: Duration) {
     if !slot.is_alive() {
@@ -267,11 +193,31 @@ impl IosAccessibilityHost {
 
     pub(super) fn deactivate(&mut self) {
         self.adapter.deactivate();
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on the main thread.
+            unsafe { element::retire_element(el) };
+        }
         self.elements_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
         self.voiceover_focus = None;
         self.magic_tap_declined_by_element = false;
+    }
+
+    pub(super) fn is_live_focused_editable_text(
+        &self,
+        node_id: NodeId,
+        element_ptr: *const AnyObject,
+    ) -> bool {
+        self.adapter.is_active()
+            && self
+                .elements_by_node
+                .get(&node_id.0)
+                .is_some_and(|el| ptr::eq(Retained::as_ptr(el), element_ptr))
+            && self
+                .adapter
+                .element_by_node(node_id)
+                .is_some_and(|el| el.editable && el.focused)
     }
 
     pub(super) fn request_settings_refresh(&self) {
@@ -367,9 +313,28 @@ impl IosAccessibilityHost {
             .reserve(descs.len().saturating_sub(self.elements_by_node.len()));
         for desc in descs {
             self.live_ids.insert(desc.node_id.0);
-            if !self.elements_by_node.contains_key(&desc.node_id.0)
+            let needs_alloc = match self.elements_by_node.get(&desc.node_id.0) {
+                // SAFETY: `el` is a live accessibility element owned by `elements_by_node`.
+                Some(el) if unsafe { element::matches_kind(el, desc) } => false,
+                Some(_) => {
+                    if let Some(old) = self.elements_by_node.remove(&desc.node_id.0) {
+                        // SAFETY: `old` is a live accessibility element being replaced on the main thread.
+                        unsafe { element::retire_element(&old) };
+                    }
+                    true
+                }
+                None => true,
+            };
+            if needs_alloc
                 // SAFETY: `view` is a live `RuneView` container on the main thread.
-                && let Some(fresh) = unsafe { element::allocate_element(view, slot, desc.node_id) }
+                && let Some(fresh) = unsafe {
+                    element::allocate_element(
+                        view,
+                        slot,
+                        desc.node_id,
+                        desc.traits.contains(IosTraits::TEXT_ENTRY),
+                    )
+                }
             {
                 self.elements_by_node.insert(desc.node_id.0, fresh);
             }
@@ -380,7 +345,14 @@ impl IosAccessibilityHost {
             }
         }
         let live_ids = &self.live_ids;
-        self.elements_by_node.retain(|id, _| live_ids.contains(id));
+        self.elements_by_node.retain(|id, el| {
+            let keep = live_ids.contains(id);
+            if !keep {
+                // SAFETY: `el` is a live accessibility element being retired on the main thread.
+                unsafe { element::retire_element(el) };
+            }
+            keep
+        });
         if self
             .voiceover_focus
             .is_some_and(|id| !live_ids.contains(&id.0))
@@ -424,6 +396,15 @@ impl IosAccessibilityHost {
             }
         }
         out
+    }
+}
+
+impl Drop for IosAccessibilityHost {
+    fn drop(&mut self) {
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on view teardown.
+            unsafe { element::retire_element(el) };
+        }
     }
 }
 

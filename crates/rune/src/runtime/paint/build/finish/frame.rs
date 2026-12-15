@@ -21,7 +21,7 @@ impl RuntimeCore {
                 // Quads a text hasn't drawn with for a while go, with the layouts they hold.
                 self.paint.text_quads.begin_frame();
                 self.paint.gradient_glyphs.begin_frame();
-                crate::runtime::paint::shape::begin_stroke_frame();
+                crate::runtime::hooks::begin_stroke_frame();
                 let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
                 for f in self.motion.flights() {
@@ -39,20 +39,22 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();
             self.paint.clear_web_images();
             self.paint.clear_native_views();
             self.paint.clear_dot_cycles();
-            self.hit.clear_frame_hits();
+            self.hit.clear_frame_hits(retry);
             self.hit.clear_help_hits();
             self.clear_drop_hits();
+            self.hit.sync_pending_packed_seq();
             self.motion.reset_loops_active();
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
             self.paint.shader_clocks_active = false;
-            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
+            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.effect_backdrops.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
             self.paint.has_compositor_markers = false;
             self.paint.animated_icons = false;
             self.paint.animated_icons_shown = false;
@@ -82,6 +84,8 @@ impl RuntimeCore {
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();
         self.paint.inh_cold.clear();
+        self.paint.inh_mods.clear();
+        self.paint.inh_mods_anim_base = None;
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();
@@ -146,15 +150,17 @@ impl RuntimeCore {
         } else {
             self.scroll.sticky_frame.clear();
         }
-        let sel_ranges = self.painted_selection_ranges();
-        let mark_ranges = self.mark_ranges();
+        let mut sel_ranges = paint_state::PooledRanges::take();
+        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut mark_ranges = paint_state::PooledRanges::take();
+        self.mark_ranges_into(mark_ranges.as_mut_vec());
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
         self.edit.ime_purpose = crate::ImePurpose::Normal;
         let now = self.t;
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let glyph_count = 0usize;
-        let ambient: Option<f32> = None;
+        let ambient: Option<f64> = None;
         // Retain scope capacity across frames. Records preserve absolute instance indices
         // for images, video insertions, retained springs and compositor list ranges.
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
@@ -213,7 +219,7 @@ impl RuntimeCore {
         mut active_cache: Option<ActiveCache>,
         mut glyph_count: usize,
         video_signature: u64,
-        mut ambient: Option<f32>,
+        mut ambient: Option<f64>,
     ) -> bool {
         if self.paint.is_masked_snapshot_pass() {
             self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
@@ -221,7 +227,7 @@ impl RuntimeCore {
             self.snapshot_drag_preview();
             return false;
         }
-        crate::runtime::paint::shape::end_stroke_frame();
+        crate::runtime::hooks::end_stroke_frame();
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }
@@ -265,6 +271,8 @@ impl RuntimeCore {
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
         self.finish_retained_paint();
+        self.hit
+            .finish_frame_packed_hits(self.tree.nodes_gen(), self.commit.commit_gen());
         let was_built = self.tree.built && self.tree.built_matches();
         let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
@@ -297,7 +305,8 @@ impl RuntimeCore {
         if self.track_marks { self.marks.resize(self.instances.len(), 0); }
         self.finish_upload_prefix_frame();
         self.stats.glyphs = glyph_count;
-        self.ambient = ambient;
+        self.paint.keep.cycles.ambient_period = ambient;
+        self.ambient = ambient.map(|dt| dt as f32);
         // A live transform can change hover paint with no handler and no running spring.
         // Retarget from the new geometry and schedule the frame that samples that paint. A
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to

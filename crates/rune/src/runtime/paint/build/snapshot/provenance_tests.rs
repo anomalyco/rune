@@ -34,8 +34,8 @@ fn hot_struct_sizes_stay_within_budget() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         std::mem::size_of::<crate::runtime::types::Node>(),
-        144,
-        "Node must remain 144 bytes"
+        136,
+        "Node must remain 136 bytes"
     );
     assert!(
         std::mem::size_of::<Tx>() <= 400,
@@ -590,4 +590,355 @@ fn text_input_selection_composition_and_caret_carry_provenance_and_line_index() 
         c,
         PaintCommand::Caret { element_index: Some(idx), .. } if *idx == comp_idx
     )));
+}
+
+#[test]
+fn square_span_bg_separates_role_from_underline_and_sorts_below_ringed_chip() {
+    const PLAIN_BG: Color = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
+    const RING_BG: Color = Color { r: 0.25, g: 0.4, b: 0.25, a: 1.0 };
+    const RING_C: Color = Color { r: 0.4, g: 0.85, b: 0.4, a: 1.0 };
+    const LINK_BG: Color = Color { r: 0.35, g: 0.2, b: 0.3, a: 1.0 };
+    const UL_C: Color = Color { r: 0.95, g: 0.35, b: 0.2, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spans = vec![
+            Span::new(0, 5).bg(PLAIN_BG, 0.0),
+            Span::new(6, 12).bg(RING_BG, 2.0),
+            Span::new(13, 19).bg(LINK_BG, 0.0).underline(UL_C),
+        ];
+        col().size(280.0, 60.0).child(
+            rich("plain ringed linked", spans)
+                .key("sq")
+                .font(TextStyle::new(14.0, 400.0))
+                .color(Color::WHITE)
+                .span_radius(0.0)
+                .span_ring(6, 12, RING_C, 1.0),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (280.0, 60.0), Env::new(true, 1.0));
+    let out = rt.frame_snapshot(0.0);
+    let fills: Vec<(usize, &'static str, Color, [f32; 4], Option<DecorationStyle>)> = out
+        .snapshot
+        .commands
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| match c {
+            PaintCommand::Fill { key: Some(k), role, shape, color, decoration_style, .. }
+                if k.as_ref() == "sq" =>
+            {
+                Some((idx, *role, *color, shape.radii, *decoration_style))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let find_fill = |want: Color| {
+        fills
+            .iter()
+            .copied()
+            .find(|&(_, _, c, _, _)| approx_color(c, want, 1e-4))
+            .unwrap_or_else(|| panic!("missing fill for {want:?} in {fills:?}"))
+    };
+    let (plain_i, plain_role, _, plain_radii, plain_style) = find_fill(PLAIN_BG);
+    let (ring_i, ring_role, _, _, ring_style) = find_fill(RING_BG);
+    let (link_bg_i, link_bg_role, _, link_bg_radii, link_bg_style) = find_fill(LINK_BG);
+    let (ul_i, ul_role, _, _, ul_style) = find_fill(UL_C);
+
+    assert_eq!((plain_role, plain_style, plain_radii), ("span_background", None, [0.0; 4]));
+    assert_eq!((ring_role, ring_style), ("span_background", None));
+    assert_eq!((link_bg_role, link_bg_style, link_bg_radii), ("span_background", None, [0.0; 4]));
+    assert_eq!((ul_role, ul_style), ("underline", Some(DecorationStyle::Solid)));
+    assert!(
+        plain_i < ring_i && link_bg_i < ring_i && ring_i < ul_i,
+        "expected sort order square_bg < ringed_chip < underline, got plain={plain_i}, link_bg={link_bg_i}, ring={ring_i}, ul={ul_i}"
+    );
+}
+
+#[test]
+fn hovered_link_with_zero_span_radius_recolors_square_bg_in_place_without_confusing_underline() {
+    const REST_BG: Color = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
+    const HOV_BG: Color = Color { r: 0.3, g: 0.45, b: 0.85, a: 1.0 };
+    const REST_UL: Color = Color { r: 0.2, g: 0.7, b: 0.9, a: 1.0 };
+    const HOV_UL: Color = Color { r: 0.95, g: 0.25, b: 0.3, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(240.0, 60.0).child(
+            rich("open docs now", vec![Span::new(5, 9).bg(REST_BG, 2.0).underline(REST_UL)])
+                .key("sq-link")
+                .font(TextStyle::new(14.0, 400.0))
+                .color(Color::WHITE)
+                .span_radius(0.0)
+                .link(
+                    Link::new(5..9, "docs")
+                        .hover(crate::text::LinkPaint::new().bg(HOV_BG).underline(HOV_UL)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 60.0), Env::new(true, 1.0));
+    let out0 = rt.frame_snapshot(0.0);
+    let rest_fills: Vec<(&'static str, Color, [f32; 4], Option<DecorationStyle>)> = out0
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCommand::Fill { key: Some(k), role, shape, color, decoration_style, .. }
+                if k.as_ref() == "sq-link" =>
+            {
+                Some((*role, *color, shape.radii, *decoration_style))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rest_fills.len(), 2, "resting square link should emit 1 bg + 1 underline: {rest_fills:?}");
+    assert!(rest_fills.iter().any(|&(r, c, rad, st)| r == "span_background" && approx_color(c, REST_BG, 1e-4) && rad == [0.0; 4] && st.is_none()));
+    assert!(rest_fills.iter().any(|&(r, c, _, st)| r == "underline" && approx_color(c, REST_UL, 1e-4) && st == Some(DecorationStyle::Solid)));
+
+    let (x, y) = rt.find("docs").expect("docs link target");
+    rt.pointer_move(x, y);
+    let out1 = rt.frame_snapshot(1.0 / 60.0);
+    let hov_fills: Vec<(&'static str, Color, [f32; 4], Option<DecorationStyle>)> = out1
+        .snapshot
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            PaintCommand::Fill { key: Some(k), role, shape, color, decoration_style, .. }
+                if k.as_ref() == "sq-link" =>
+            {
+                Some((*role, *color, shape.radii, *decoration_style))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hov_fills.len(), 2, "hovered square link must recolor in place without duplicating bg: {hov_fills:?}");
+    assert!(hov_fills.iter().any(|&(r, c, rad, st)| r == "span_background" && approx_color(c, HOV_BG, 1e-4) && rad == [0.0; 4] && st.is_none()));
+    assert!(hov_fills.iter().any(|&(r, c, _, st)| r == "underline" && approx_color(c, HOV_UL, 1e-4) && st == Some(DecorationStyle::Solid)));
+}
+
+struct CustomDecoMeasurer {
+    cell_w: f32,
+    line_h: f32,
+}
+
+impl crate::text::TextMeasurer for CustomDecoMeasurer {
+    fn layout(&self, req: &crate::text::TextMeasureRequest<'_>) -> Option<crate::text::MeasuredText> {
+        use crate::text::{CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, PlainWrap, TextWidth, VisualCluster};
+        let cw = self.cell_w;
+        let max_w = match req.width {
+            TextWidth::MaxContent => f32::INFINITY,
+            TextWidth::MinContent => 0.0,
+            TextWidth::AtMost(w) => w.max(0.0),
+        };
+        let mut lines = Vec::new();
+        let mut top = 0.0f32;
+        let mut pstart = 0usize;
+        let bytes = req.display.as_bytes();
+        loop {
+            let nl = bytes[pstart..].iter().position(|&b| b == b'\n').map(|o| pstart + o);
+            let pend = nl.unwrap_or(req.display.len());
+            let chars: Vec<(usize, usize)> = req.display[pstart..pend]
+                .char_indices()
+                .map(|(i, c)| (i, i + c.len_utf8()))
+                .collect();
+            if chars.is_empty() {
+                lines.push(MeasuredLine {
+                    bytes: pstart..pend,
+                    end: if nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                    top,
+                    height: self.line_h,
+                    baseline: top + self.line_h * 0.8,
+                    advance: 0.0,
+                    full_advance: 0.0,
+                    clusters: Vec::new(),
+                    carets: vec![CaretStop { byte: pstart, side: CaretSide::Downstream, x: 0.0 }],
+                });
+                top += self.line_h;
+            } else {
+                let mut i = 0;
+                while i < chars.len() {
+                    let lstart = chars[i].0;
+                    let mut x = 0.0f32;
+                    let mut clusters = Vec::new();
+                    let mut lend = lstart;
+                    let mut wrapped = false;
+                    while i < chars.len() {
+                        let (cs, ce) = chars[i];
+                        if req.wrap != PlainWrap::NoWrap && !clusters.is_empty() && x + cw > max_w + 1e-4 {
+                            wrapped = true;
+                            break;
+                        }
+                        clusters.push(VisualCluster { bytes: (pstart + cs)..(pstart + ce), x: x..(x + cw) });
+                        x += cw;
+                        lend = ce;
+                        i += 1;
+                    }
+                    let mut carets = vec![CaretStop { byte: pstart + lstart, side: CaretSide::Downstream, x: 0.0 }];
+                    for (ci, cl) in clusters.iter().enumerate() {
+                        carets.push(CaretStop {
+                            byte: cl.bytes.end,
+                            side: if wrapped && ci + 1 == clusters.len() { CaretSide::Upstream } else { CaretSide::Downstream },
+                            x: cl.x.end,
+                        });
+                    }
+                    lines.push(MeasuredLine {
+                        bytes: (pstart + lstart)..(pstart + lend),
+                        end: if wrapped { LineEnd::SoftWrap } else if nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                        top,
+                        height: self.line_h,
+                        baseline: top + self.line_h * 0.8,
+                        advance: x,
+                        full_advance: x,
+                        clusters,
+                        carets,
+                    });
+                    top += self.line_h;
+                }
+            }
+            match nl {
+                Some(pos) => pstart = pos + 1,
+                None => break,
+            }
+        }
+        Some(MeasuredText { lines })
+    }
+}
+
+#[test]
+fn custom_measurer_text_decoration_preserves_color_thickness_offset_and_updates() {
+    const RED: Color = Color { r: 0.95, g: 0.15, b: 0.2, a: 1.0 };
+    const BLUE: Color = Color { r: 0.15, g: 0.4, b: 0.95, a: 1.0 };
+
+    fn view(ul_color: &Color, _: &mut Cx<Color>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        row().size(240.0, 40.0)
+            .child(
+                text("abcdef")
+                    .key("base")
+                    .size(100.0, 20.0)
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_decoration(TextDecoration::underline(0..3).color(RED)),
+            )
+            .child(
+                text("abcdef")
+                    .key("styled")
+                    .size(100.0, 20.0)
+                    .font(style)
+                    .color(Color::WHITE)
+                    .text_decoration(TextDecoration::underline(0..3).color(*ul_color).thickness(2.0).offset(3.0)),
+            )
+    }
+
+    let ts = crate::text::TextSystem::default()
+        .with_measurer(std::rc::Rc::new(CustomDecoMeasurer { cell_w: 10.0, line_h: 20.0 }));
+    let mut rt = Runtime::with_text(RED, view, (240.0, 40.0), Env::new(true, 1.0), ts);
+    let out0 = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0, "custom measurer must avoid Parley shaping");
+
+    let ul_for = |snap: &crate::FrameSnapshot, key: &str| {
+        snap.commands
+            .iter()
+            .find_map(|c| match c {
+                PaintCommand::Fill { key: Some(k), role: "underline", shape, color, text_line_index, decoration_style, .. }
+                    if k.as_ref() == key =>
+                {
+                    Some((shape.rect, *color, *text_line_index, *decoration_style))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing underline fill for {key:?}"))
+    };
+
+    let (base_rect, _, _, _) = ul_for(&out0.snapshot, "base");
+    let (styled_rect, styled_col, styled_line, styled_style) = ul_for(&out0.snapshot, "styled");
+    assert!(approx_color(styled_col, RED, 1e-4));
+    assert_eq!(styled_line, Some(0));
+    assert_eq!(styled_style, Some(DecorationStyle::Solid));
+    assert!((styled_rect[2] - 30.0).abs() < 1e-3, "width={}", styled_rect[2]);
+    assert!((styled_rect[3] - 2.0).abs() < 1e-3, "thickness={}", styled_rect[3]);
+    assert!((styled_rect[1] - (base_rect[1] + 3.0)).abs() < 1e-3, "y={} vs base={}", styled_rect[1], base_rect[1]);
+
+    rt.update(|c, _| *c = BLUE);
+    let out1 = rt.frame_snapshot(1.0 / 60.0);
+    let (styled_rect2, styled_col2, _, _) = ul_for(&out1.snapshot, "styled");
+    assert!(approx_color(styled_col2, BLUE, 1e-4), "dynamic color must update RED -> BLUE");
+    assert!((styled_rect2[3] - 2.0).abs() < 1e-3);
+    assert!((styled_rect2[1] - styled_rect[1]).abs() < 1e-3);
+}
+
+#[test]
+fn custom_measurer_multiline_decorations_cover_styles_line_indices_overline_and_elision() {
+    const UL_C: Color = Color { r: 0.2, g: 0.7, b: 1.0, a: 1.0 };
+    const DBL_C: Color = Color { r: 0.9, g: 0.5, b: 0.1, a: 1.0 };
+    const ST_C: Color = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
+    const OV_C: Color = Color { r: 0.3, g: 0.9, b: 0.4, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(200.0, 140.0)
+            .child(
+                text("abcdefgh")
+                    .key("wrapped")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .wrap()
+                    .w(40.0)
+                    .text_decoration(TextDecoration::underline(0..8).wavy().color(UL_C))
+                    .double_underline(0, 8, Some(DBL_C))
+                    .text_decoration(TextDecoration::strikethrough(0..8).color(ST_C))
+                    .text_decoration(TextDecoration::overline(0..8).color(OV_C)),
+            )
+            .child(
+                text("line1\nline2\nline3")
+                    .key("elided")
+                    .font(style)
+                    .color(Color::WHITE)
+                    .size(120.0, 80.0)
+                    .max_lines(2)
+                    .text_decoration(TextDecoration::underline(0..17).color(UL_C))
+                    .overline(12, 17, Some(OV_C)),
+            )
+    }
+
+    let ts = crate::text::TextSystem::default()
+        .with_measurer(std::rc::Rc::new(CustomDecoMeasurer { cell_w: 10.0, line_h: 20.0 }));
+    let mut rt = Runtime::with_text((), view, (200.0, 140.0), Env::new(true, 1.0), ts);
+    let out = rt.frame_snapshot(0.0);
+    assert_eq!(rt.core().text.shaped, 0);
+
+    let fills_for = |key: &str| -> Vec<(&'static str, Option<usize>, Option<DecorationStyle>, [f32; 4])> {
+        out.snapshot
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                PaintCommand::Fill { key: Some(k), role, shape, text_line_index, decoration_style, .. }
+                    if k.as_ref() == key =>
+                {
+                    Some((*role, *text_line_index, *decoration_style, shape.rect))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let wrapped = fills_for("wrapped");
+    for line in [0usize, 1usize] {
+        assert!(wrapped.iter().any(|&(r, l, st, _)| r == "underline" && l == Some(line) && st == Some(DecorationStyle::Wavy)));
+        assert_eq!(
+            wrapped.iter().filter(|&&(r, l, st, _)| r == "underline" && l == Some(line) && st == Some(DecorationStyle::Double)).count(),
+            2,
+            "double underline must emit 2 strokes on line {line}: {wrapped:?}"
+        );
+        assert!(wrapped.iter().any(|&(r, l, st, _)| r == "strikethrough" && l == Some(line) && st == Some(DecorationStyle::Solid)));
+    }
+    let ov0 = wrapped.iter().find(|&&(r, l, st, _)| r == "overline" && l == Some(0) && st == Some(DecorationStyle::Solid)).expect("line-0 overline");
+    let ov1 = wrapped.iter().find(|&&(r, l, st, _)| r == "overline" && l == Some(1) && st == Some(DecorationStyle::Solid)).expect("line-1 overline");
+    assert!((ov0.3[1] - 0.0).abs() < 1e-3, "line-0 overline y={}", ov0.3[1]);
+    assert!((ov1.3[1] - 20.0).abs() < 1e-3, "line-1 overline must sit at line 1 top (20.0), got {}", ov1.3[1]);
+
+    let elided = fills_for("elided");
+    let elided_ul_lines: Vec<Option<usize>> = elided.iter().filter(|&&(r, _, _, _)| r == "underline").map(|&(_, l, _, _)| l).collect();
+    assert_eq!(elided_ul_lines, vec![Some(0), Some(1)], "max_lines(2) elision must clamp underline to lines 0..2");
+    assert!(!elided.iter().any(|&(r, _, _, _)| r == "overline"), "elided line3 overline must be dropped: {elided:?}");
 }

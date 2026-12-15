@@ -13,8 +13,7 @@ Fast, opt-in local checks for Rune (no Python required).
 Default steps:
   1. scripts/file-size.sh (includes scripts/folder-shape.sh)
   2. Public-repo hygiene scan on staged + unstaged diff (git diff HEAD)
-  3. cargo check (default workspace members)
-  4. cargo clippy --lib --bins (default workspace members)
+  3. cargo clippy --lib --bins (default workspace members; includes full cargo check)
 
 Options:
   --wasm        Also run cargo check-wasm and cargo check-webgl (warnings warn)
@@ -127,10 +126,8 @@ run_step "file-size" bash scripts/file-size.sh
 run_step "public-repo hygiene" check_hygiene
 
 if [ "$run_all" -eq 1 ]; then
-  run_step "cargo check --workspace --all-targets" cargo check --workspace --all-targets
   run_step "cargo lint-all" cargo lint-all
 else
-  run_step "cargo check" cargo check
   run_step "cargo clippy --lib --bins" cargo clippy --lib --bins
 fi
 
@@ -153,6 +150,7 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
     run_step "cargo check-linux-noop" cargo check-linux-noop
   fi
   run_step "rune optional features" cargo check -p rune --features tooling,keys-overlay,frame-profile,native-file-dialog,baseline-taffy --tests
+  run_step "rune-headless node-graph" cargo check -p rune-headless --features node-graph --tests
   run_step "rune-kit-core lean (no studio)" cargo check -p rune-kit-core --tests
   run_step "rune-theme-opencode lean (no studio)" cargo check -p rune-theme-opencode --lib
   run_step "rune-kit-core lean markdown+mermaid+math" cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests

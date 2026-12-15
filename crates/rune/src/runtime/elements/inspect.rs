@@ -511,15 +511,7 @@ impl types::TreeState {
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
-        self.nodes
-            .iter()
-            .filter_map(|n| {
-                Some((
-                    n.path.to_string(),
-                    n.vis.surface.as_ref()?.0.video()?.snapshot(),
-                ))
-            })
-            .collect()
+        crate::runtime::hooks::inspect_videos(&self.nodes)
     }
 
     /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a
@@ -622,7 +614,7 @@ impl RuntimeCore {
             let parent_group = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(0.0, |h| h.group);
+                .map_or(0.0, |h| self.paint.inh_mod_of(h).group);
             group_paint_lit(
                 &self.scene,
                 self.kbd.focus.keyboard(),

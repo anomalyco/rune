@@ -17,7 +17,7 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use wgpu::hal::api::Dx12;
+use rune_gpu::hal::api::Dx12;
 
 /// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
 /// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
@@ -337,8 +337,8 @@ fn open_shared_err(name: &str, why: &dyn std::fmt::Display) -> String {
 /// Keeps `retired` fences alive until an empty wgpu submission placed strictly after every
 /// earlier raw `ID3D12CommandQueue::Signal` completes on the GPU.
 pub(super) fn retire_fences_on(
-    device: &wgpu::Device,
-    queue: Option<&wgpu::Queue>,
+    device: &rune_gpu::Device,
+    queue: Option<&rune_gpu::Queue>,
     retired: Vec<RetainedFence>,
 ) -> bool {
     if retired.is_empty() {
@@ -347,7 +347,7 @@ pub(super) fn retire_fences_on(
     let Some(queue) = queue else {
         return false;
     };
-    let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+    let encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
         label: Some("retire shared fences"),
     });
     encoder.on_submitted_work_done(move || drop(retired));

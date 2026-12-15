@@ -178,7 +178,7 @@ impl RuntimeCore {
 
     /// Opens the selectable-text context menu for a focused `El::caret_browsing(true)` node
     /// triggered by the Menu key or Shift+F10.
-    pub(in crate::runtime) fn open_caret_browsing_selection_menu(
+    pub(in crate::runtime) fn open_caret_browsing_selection_menu_impl(
         &mut self,
         app: &dyn ViewDriver,
         target: usize,

@@ -132,8 +132,17 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     field_tap,
                 };
             };
+            let return_inserts_newline = rt.focused_editable_return_inserts_newline();
+            let enter_key_hint = rt.focused_editable_enter_key_hint();
             let autofill = rt.focused_editable_autofill();
-            let traits = TextTraits::from_field(mode, single_line, secure, autofill);
+            let traits = TextTraits::from_field(
+                mode,
+                single_line,
+                secure,
+                return_inserts_newline,
+                enter_key_hint,
+                autofill,
+            );
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -242,6 +251,7 @@ impl SessionManager {
                 let doc = TextDoc::new(
                     kind,
                     traits.single_line,
+                    traits.return_inserts_newline,
                     snapshot.ime_text.as_ref(),
                     preedit_ref,
                     snapshot.secure_nonempty,
@@ -277,6 +287,7 @@ impl SessionManager {
             .map(|(s, c)| (s.as_str(), *c));
         let doc_changed = cur.doc.reconcile(
             next_traits.single_line,
+            next_traits.return_inserts_newline,
             snapshot.ime_text.as_ref(),
             preedit_ref,
             snapshot.secure_nonempty,
@@ -297,15 +308,8 @@ impl SessionManager {
                     traits: next_traits,
                 });
             }
-        } else if !cur.doc.is_composing()
-            && let Some(pending) = cur.pending_traits.take()
-            && pending != cur.traits
-        {
-            cur.traits = pending;
-            out.effects.push(SessionEffect::ReloadTraits {
-                id: cur.id,
-                traits: pending,
-            });
+        } else {
+            cur.pending_traits = None;
         }
 
         if cur.dismissed && snapshot.field_tap {

@@ -7,7 +7,7 @@ impl RuntimeCore {
     #[inline]
     fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool {
         let (cur, was) = (&self.paint.inh_scratch[i], &prev.inh[i]);
-        if any_turned && (cur.turn != 0 || was.turn != 0) {
+        if any_turned && (self.paint.inh_mod_of(cur).turn != 0 || prev.inh_turn_at(i) != 0) {
             return false;
         }
         if (cur.opacity > 0.001) != (was.opacity > 0.001) {
@@ -98,7 +98,7 @@ impl RuntimeCore {
         let help_has_turn = |list: &[(NodeId, [f32; 4], usize, Option<usize>)]| {
             list.iter().any(|&(id, _, _, _)| {
                 let Some(&i) = self.tree.node_index.get(&id) else { return true };
-                self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
+                self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
             })
         };
         if hits_same && help_same {
@@ -113,10 +113,10 @@ impl RuntimeCore {
         let mut has_drag = false;
         for &(id, r) in self.hit.hits.iter().chain(prev.hits.iter()) {
             let Some(&i) = self.tree.node_index.get(&id) else { return true };
-            if any_turned && (self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0) {
+            if any_turned && (self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0) {
                 return true;
             }
-            if self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag && r[2] > r[0] && r[3] > r[1] {
+            if self.tree.nodes[i].window_drag().is_drag() && r[2] > r[0] && r[3] > r[1] {
                 has_drag = true;
                 bounds[0] = bounds[0].min(r[0]);
                 bounds[1] = bounds[1].min(r[1]);
@@ -219,7 +219,7 @@ impl RuntimeCore {
                 let carry_ptr = (hits_same && !any_turned).then(|| prev.hits.as_ptr().cast());
                 let hit_has_turn = any_turned && hits_same && self.hit.hits.iter().any(|&(id, _)| {
                     let Some(&i) = self.tree.node_index.get(&id) else { return true };
-                    self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
+                    self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
                 });
                 let hit_changed = !hover_cached
                     || text_rows_changed
@@ -242,6 +242,25 @@ impl RuntimeCore {
             };
             if let Some(prev_ptr) = prev_ptr {
                 self.hit.carry_unchanged_present_hits(prev_ptr);
+            }
+        }
+        if !self.a11y_active() {
+            self.paint.bump_drawn_gen();
+        } else {
+            let drawn_changed = {
+                let prev = self.paint.keep.prev_hit_geom();
+                !was_built
+                    || self.paint.drawn.len() != prev.drawn.len()
+                    || !self
+                        .paint
+                        .drawn
+                        .iter()
+                        .zip(prev.drawn.iter())
+                        .all(|(&a, &b)| same_f32_4(a, b))
+                    || !drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale)
+            };
+            if drawn_changed {
+                self.paint.bump_drawn_gen();
             }
         }
         if hit_changed {
@@ -292,6 +311,19 @@ fn text_rows_stamp(text_rows: &HashMap<NodeId, (f32, f32)>) -> u64 {
     sum.hash(&mut out);
     xor.hash(&mut out);
     out.finish().max(1)
+}
+
+#[inline]
+fn drawn_scale_bits_equal(cur: &[f32], prev: &[f32]) -> bool {
+    const ONE_BITS: u32 = 1.0f32.to_bits();
+    match (cur.is_empty(), prev.is_empty()) {
+        (true, true) => true,
+        (true, false) => prev.iter().all(|v| v.to_bits() == ONE_BITS),
+        (false, true) => cur.iter().all(|v| v.to_bits() == ONE_BITS),
+        (false, false) => {
+            cur.len() == prev.len() && cur.iter().zip(prev.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        }
+    }
 }
 
 #[inline]

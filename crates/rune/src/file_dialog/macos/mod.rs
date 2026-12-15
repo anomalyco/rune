@@ -16,14 +16,20 @@
 use std::path::PathBuf;
 
 use super::filter::extension_only_filter;
-use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions, SaveFileChoice};
+use super::choice::usable_checkboxes;
+use super::{
+    DialogAnswer, DialogOutcome, FileDialogCheckbox, FileDialogChoice, FileDialogKind,
+    FileDialogOptions,
+};
 
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 #[allow(unsafe_code)]
 pub(super) mod live;
 
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-pub(super) use live::{show, show_files, show_outcome, show_save, show_standalone_outcome};
+pub(super) use live::{
+    show, show_choice, show_files, show_folders, show_outcome, show_save, show_standalone_outcome,
+};
 
 #[cfg(test)]
 mod tests;
@@ -37,13 +43,28 @@ pub(super) fn non_blank_label(opt: Option<&str>) -> Option<&str> {
     opt.filter(|s| !s.trim().is_empty() && !s.contains('\0'))
 }
 
+/// Clears options ignored by folder dialogs (`file_name` and `filters`) before constructing an
+/// `rfd::AsyncFileDialog`, so `rfd`'s macOS backend never appends `file_name` onto
+/// `starting_directory` during `pick_folder` / `pick_folders`.
+pub(super) fn sanitize_rfd_options(
+    kind: FileDialogKind,
+    mut options: FileDialogOptions,
+) -> FileDialogOptions {
+    if kind == FileDialogKind::Folder {
+        options.file_name = None;
+        options.filters.clear();
+    }
+    options
+}
+
 /// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
 pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
     let custom_text = non_blank_label(options.confirm_label.as_deref()).is_some()
         || non_blank_label(options.message.as_deref()).is_some();
+    let has_checkboxes = !usable_checkboxes(&options.checkboxes).is_empty();
     match kind {
-        FileDialogKind::Open => options.allow_directories || custom_text,
-        FileDialogKind::Folder => custom_text,
+        FileDialogKind::Open => options.allow_directories || custom_text || has_checkboxes,
+        FileDialogKind::Folder => custom_text || has_checkboxes,
         FileDialogKind::Save => false,
     }
 }
@@ -52,6 +73,7 @@ pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogO
 pub(super) fn uses_native_save_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
     kind == FileDialogKind::Save
         && (!format_save_filters(&options.filters).is_empty()
+            || !usable_checkboxes(&options.checkboxes).is_empty()
             || non_blank_label(options.confirm_label.as_deref()).is_some()
             || non_blank_label(options.name_field_label.as_deref()).is_some()
             || non_blank_label(options.message.as_deref()).is_some())
@@ -71,6 +93,7 @@ pub(super) struct OpenPanelConfig {
     pub(super) prompt: Option<String>,
     pub(super) message: Option<String>,
     pub(super) allowed_file_types: Option<Vec<String>>,
+    pub(super) checkboxes: Vec<FileDialogCheckbox>,
 }
 
 impl OpenPanelConfig {
@@ -84,7 +107,7 @@ impl OpenPanelConfig {
             can_choose_directories: kind == FileDialogKind::Folder
                 || (kind == FileDialogKind::Open && options.allow_directories),
             can_create_directories: kind == FileDialogKind::Folder,
-            allows_multiple_selection: multiple && kind == FileDialogKind::Open,
+            allows_multiple_selection: multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder),
             title: (!options.title.is_empty()).then(|| options.title.clone()),
             directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
             file_name: if kind == FileDialogKind::Open {
@@ -95,6 +118,7 @@ impl OpenPanelConfig {
             prompt: non_blank_label(options.confirm_label.as_deref()).map(ToOwned::to_owned),
             message: non_blank_label(options.message.as_deref()).map(ToOwned::to_owned),
             allowed_file_types: collect_allowed_file_types(kind, &options.filters),
+            checkboxes: usable_checkboxes(&options.checkboxes).into_iter().cloned().collect(),
         }
     }
 }
@@ -122,6 +146,7 @@ pub(super) struct SavePanelConfig {
     pub(super) message: Option<String>,
     pub(super) filter_label: String,
     pub(super) filters: Vec<SaveFilterEntry>,
+    pub(super) checkboxes: Vec<FileDialogCheckbox>,
 }
 
 impl SavePanelConfig {
@@ -138,6 +163,7 @@ impl SavePanelConfig {
                 .unwrap_or(DEFAULT_SAVE_FILTER_LABEL)
                 .to_owned(),
             filters: format_save_filters(&options.filters),
+            checkboxes: usable_checkboxes(&options.checkboxes).into_iter().cloned().collect(),
         }
     }
 }
@@ -240,13 +266,20 @@ pub(super) fn outcome_from_panel_response(
     response: PanelResponse,
     multiple: bool,
     paths: Vec<PathBuf>,
+    checked: Vec<String>,
 ) -> DialogOutcome {
     match response {
-        PanelResponse::Ok => Ok(if multiple {
-            DialogAnswer::Many(Some(paths))
-        } else {
-            DialogAnswer::Single(paths.into_iter().next())
-        }),
+        PanelResponse::Ok => {
+            if !multiple && paths.is_empty() {
+                return Ok(DialogAnswer::Single(None));
+            }
+            let paths = if multiple { paths } else { paths.into_iter().take(1).collect() };
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
+                paths,
+                filter_index: None,
+                checked,
+            })))
+        }
         PanelResponse::Cancel => Ok(if multiple {
             DialogAnswer::Many(None)
         } else {
@@ -266,6 +299,7 @@ pub(super) fn save_outcome_from_panel_response(
     path: Option<PathBuf>,
     selected_popup_index: isize,
     filters: &[SaveFilterEntry],
+    checked: Vec<String>,
 ) -> DialogOutcome {
     match response {
         PanelResponse::Ok => {
@@ -276,9 +310,10 @@ pub(super) fn save_outcome_from_panel_response(
                 .ok()
                 .and_then(|i| filters.get(i))
                 .map(|entry| entry.original_index);
-            Ok(DialogAnswer::Saved(Some(SaveFileChoice {
-                path,
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
+                paths: vec![path],
                 filter_index,
+                checked,
             })))
         }
         PanelResponse::Cancel => Ok(DialogAnswer::Saved(None)),
@@ -300,6 +335,7 @@ pub(super) fn outcome_from_response(
         if accepted { PanelResponse::Ok } else { PanelResponse::Cancel },
         multiple,
         paths,
+        Vec::new(),
     )
 }
 
@@ -318,5 +354,6 @@ pub(super) fn save_outcome_from_response(
         path,
         selected_popup_index,
         filters,
+        Vec::new(),
     )
 }

@@ -288,12 +288,12 @@ fn non_finite_and_negative_inputs_sanitize_to_zero() {
 #[test]
 fn memo_and_commit_diff_percent_vs_point_transitions_and_preserve_struct_sizes() {
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<Node>() <= 144);
+    assert!(std::mem::size_of::<Node>() <= 136);
     assert!(std::mem::size_of::<CompactStyle>() <= 48);
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<Node>(), 136);
         assert_eq!(std::mem::size_of::<CompactStyle>(), 48);
     }
 
@@ -371,9 +371,10 @@ fn memo_and_commit_diff_percent_vs_point_transitions_and_preserve_struct_sizes()
         (Mode::MaxPtOne, BasisMode::FracOne, 1.0, 400.0, "inline 50% -> inline 1 pt / basis 100%"),
     ];
     for (i, (max_mode, basis_mode, want_max, want_basis, label)) in steps.into_iter().enumerate() {
-        rt.update(move |s, _| {
+        rt.update(move |s, tx| {
             s.max_mode = max_mode;
             s.basis_mode = basis_mode;
+            tx.instant();
         });
         rt.frame((i + 1) as f64 / 60.0);
         assert_close(rect_of(&rt, "max-box")[2], want_max, label);

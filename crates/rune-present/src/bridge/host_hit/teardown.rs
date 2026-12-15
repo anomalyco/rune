@@ -2,11 +2,13 @@
 
 use rune_core::time::now;
 use rune_paint::Instance;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use rune_motion::NodeId;
 
-use super::super::{CommittedLayerMeta, Executor, PendingHostFrame, PresentBridge};
+use super::super::{
+    CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PendingHostFrame, PresentBridge,
+};
 use crate::content::RetainedLayerContent;
 use crate::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
@@ -56,6 +58,7 @@ impl PresentBridge {
         }
         self.capture_pool.clear();
         shrink_vec_to_zero(&mut self.frame_captures, 16);
+        drop_empty_vec(&mut self.committed_order, 16);
         shrink_vec_to_zero(&mut self.drained_z_slots, 16);
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
@@ -83,6 +86,7 @@ impl PresentBridge {
         }
         self.capture_pool.clear();
         shrink_vec_to_zero(&mut self.frame_captures, 16);
+        drop_empty_vec(&mut self.committed_order, 16);
         shrink_vec_to_zero(&mut self.drained_z_slots, 16);
         self.chrome_paint_spans.clear();
         shrink_vec_to_zero(&mut self.chrome_paint_spans, 16);
@@ -231,6 +235,9 @@ impl PresentBridge {
             + self.base_shader_offsets.capacity()
             + self.base_mask_offsets.capacity();
         let aux = offset_caps * 4
+            + self.frame_captures.capacity() * size_of::<CapturedLayer>()
+            + self.committed_order.capacity() * size_of::<RetainedLayerId>()
+            + self.last_fallback_poses.capacity() * size_of::<(RetainedLayerId, FallbackPose)>()
             + self.chrome_paint_spans.capacity() * size_of::<(NodeId, u32, u32, bool)>()
             + self.spliced_captures.capacity() * size_of::<(usize, usize, usize, usize)>()
             + self.pending_present.capacity() * size_of::<PendingHostFrame>()

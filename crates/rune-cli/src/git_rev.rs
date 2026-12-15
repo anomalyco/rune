@@ -236,6 +236,22 @@ pub fn resolve_remote_dev_rev(url: &str) -> Option<String> {
     parse_ls_remote_rev(&stdout, "dev")
 }
 
+/// Resolves a verified local upstream `anomalyco/rune` revision at scaffold time from the first
+/// candidate directory belonging to a checkout with an upstream `anomalyco/rune` remote.
+///
+/// Uses [`upstream_dev_rev`] so unpushed local commits and fork-only checkouts are never pinned.
+pub fn resolve_local_upstream_dev_rev(candidates: &[&Path]) -> Option<String> {
+    for &dir in candidates {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        if let Some(rev) = upstream_dev_rev(dir).rev {
+            return Some(rev);
+        }
+    }
+    None
+}
+
 /// Resolves the git `rev` to write into a newly scaffolded `Cargo.toml`.
 ///
 /// Precedence:
@@ -253,11 +269,51 @@ pub fn resolve_git_rev<F>(
 where
     F: FnOnce(&str) -> Option<String>,
 {
+    resolve_git_rev_with_local(
+        explicit_rev,
+        target_url,
+        default_repo_url,
+        default_rev,
+        || None,
+        lookup_remote_dev,
+    )
+}
+
+/// Resolves the git `rev` to write into a newly scaffolded `Cargo.toml`, checking a local
+/// verified upstream checkout when compile-time `default_rev` is empty (untracked local builds).
+///
+/// Precedence:
+/// 1. Explicit `--rev` passed by the user.
+/// 2. Compile-time verified upstream `default_rev` when targeting `default_repo_url`.
+/// 3. Scaffold-time verified local upstream checkout via `lookup_local_upstream` when targeting
+///    `default_repo_url`.
+/// 4. Live `refs/heads/dev` lookup on `target_url` via `lookup_remote_dev`.
+/// 5. `None` (renders `branch = "dev"`) when offline or unreachable.
+pub fn resolve_git_rev_with_local<L, R>(
+    explicit_rev: Option<&str>,
+    target_url: &str,
+    default_repo_url: &str,
+    default_rev: &str,
+    lookup_local_upstream: L,
+    lookup_remote_dev: R,
+) -> Option<String>
+where
+    L: FnOnce() -> Option<String>,
+    R: FnOnce(&str) -> Option<String>,
+{
     if let Some(rev) = explicit_rev.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(rev.to_string());
     }
-    if same_repo_url(target_url, default_repo_url) && !default_rev.is_empty() {
-        return Some(default_rev.to_string());
+    if same_repo_url(target_url, default_repo_url) {
+        if !default_rev.is_empty() {
+            return Some(default_rev.to_string());
+        }
+        if let Some(rev) = lookup_local_upstream()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(rev);
+        }
     }
     lookup_remote_dev(target_url)
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::el::ElFlags;
 
-pub(super) mod virtuals;
+pub(in crate::runtime) mod virtuals;
 pub(in crate::runtime) use virtuals::collect_virtual_inputs;
 pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
 
@@ -79,6 +79,7 @@ struct ViewMeasured {
     reused: Vec<memo_reuse::ReusedSpan>,
     above_fit_styles: Vec<(usize, CompactStyle)>,
     root_authored_height: Option<Dimension>,
+    carried_non_reused: bool,
 }
 
 impl RuntimeCore {
@@ -100,6 +101,7 @@ impl RuntimeCore {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+        let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
         Measured { selection, ..m.finish_from(text, tx, passes) }
@@ -113,7 +115,7 @@ impl RuntimeCore {
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
         );
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         if summary_ok {
             self.commit.apply_scratch.prev_summary.advance_gen(self.tree.nodes_gen(), committing);
         } else {
@@ -150,10 +152,15 @@ impl RuntimeCore {
                 None, None, empty_layout_rects(), false, true,
             ),
         };
+        let selection_active =
+            full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
+            selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
+            prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
+            eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
-            wm_state: self.host.wm_state, wm_state_read: false,
+            wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
@@ -179,7 +186,7 @@ impl RuntimeCore {
             motion: full.then_some(&self.motion),
         });
         if !full {
-            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
+            (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
             m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
@@ -233,7 +240,7 @@ impl Measurement<'_> {
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
             double_click_interval: self.double_click_interval,
-            pointer_locked: self.pointer_locked,
+            pointer_locked: self.pointer_locked, window_focused: self.window_focused, window_focused_read: std::cell::Cell::new(false),
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,
             time_scale: self.time_scale,
@@ -308,16 +315,11 @@ impl Measurement<'_> {
     }
 
     fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
-        // The Windows caption buttons go over everything the view drew, in a frame around it.
+        // Caption buttons (and Rune's Linux GPU system headerbar) wrap the view's root.
         if let Some(caption) = &self.caption {
             let symbol = cx.caption_color.unwrap_or(if self.caption_dark { Color::WHITE } else { Color::BLACK });
-            // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
-            // window's frame takes it after, and drawing the old one first would spring the buttons
-            // to the new one, at launch and on every zoom step.
-            let height = cx.titlebar.height.or(cx.titlebar.titlebar.map(|t| t.height())).unwrap_or(caption.height);
-            let hidden = caption.hidden || cx.titlebar.titlebar.is_some_and(|t| !t.has_controls());
-            let caption = crate::titlebar::Caption { height, hidden, ..*caption };
-            return (crate::titlebar::frame(root, &caption, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
+            let caption = caption.with_view_titlebar(cx.titlebar);
+            return (crate::titlebar::frame(root, &caption, self.window_title, self.caption_dark, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
         }
         if let Some(sides) = self.server_resize_edges {
             return (crate::titlebar::resize_edges_frame(root, sides, self.zoom, self.content_sizing.fits_height()), cx);
@@ -356,7 +358,7 @@ impl Measurement<'_> {
             cache, self.env, self.system_accent, self.system_reduced_motion,
             self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
             crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
-            self.viewport_metrics, cx.caret.clone(), cx.layout.clone(),
+            self.viewport_metrics, self.window_focused, cx.caret.clone(), cx.layout.clone(),
         )
     }
 
@@ -491,7 +493,7 @@ impl Measurement<'_> {
     pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height } = loop {
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
             passes += 1;
             self.pass = Pass::of(passes);
             self.abandon_build_staging();
@@ -518,7 +520,7 @@ impl Measurement<'_> {
             titlebar: self.titlebar,
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
-            wm_state_read: Some(self.wm_state_read),
+            wm_state_read: Some(self.wm_state_read), window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -532,8 +534,10 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -625,6 +629,7 @@ impl Measurement<'_> {
             self.caret_read = cx.caret_read.get() || replayed.caret;
             self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
+            self.window_focused_read = cx.window_focused_read.get() || replayed.window_focused;
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
             let mut shader_reads = cx.shader_status_reads.into_inner();
@@ -648,7 +653,7 @@ impl Measurement<'_> {
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();
-            nodes.reserve(self.nodes.len().max(32));
+            types::reserve_quarter_octave(&mut nodes, self.nodes.len().max(32));
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             let root_authored_height = Some(root.style.size().height);
@@ -718,8 +723,8 @@ impl Measurement<'_> {
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
-            let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };
+            let (taffy, nodes, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id, nodes, &reused);
+            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height, carried_non_reused };
         }
     }
 }
@@ -751,7 +756,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
-    pub(in crate::runtime) wm_state_read: Option<bool>,
+    pub(in crate::runtime) wm_state_read: Option<bool>, pub(in crate::runtime) window_focused_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
@@ -770,30 +775,14 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
     /// Root element's authored `size.height` before `apply_root_sizing` clamped it (`Some` on rebuild).
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
+    pub(in crate::runtime) carried_non_reused: bool,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
     pub(in crate::runtime) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(in crate::runtime) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     pub(in crate::runtime) virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
-}
-
-/// A horizontal scroll viewport's content without a width of its own, or one filling the
-/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
-/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
-/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
-/// measures a max-content main size unwrapped (a column measures its height wrapped at the
-/// viewport's width). With vertical scrolling too it keeps its natural height instead of
-/// stretching to the viewport's.
-pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
-    let w = style.size().width;
-    if w.is_auto() || w == Dimension::percent(1.0) {
-        style.set_width(Dimension::max_content());
-        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
-        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
-    }
-    style.set_flex_shrink(0.0);
-    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }
 
 #[cfg(test)]

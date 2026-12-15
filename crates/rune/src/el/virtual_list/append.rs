@@ -140,9 +140,9 @@ impl VirtualList {
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
-            self.keys.push(key);
+            self.keys.push_back(key);
             if track_no_anchor { self.row_no_anchor.push(false); }
-            self.born.push(commit);
+            self.born.push_back(commit);
         }
         if partial_grid_row {
             let last_row = prev_rows - 1;
@@ -203,12 +203,12 @@ impl VirtualList {
     /// shared-viewport list with trailing content below it (`!sole_scroll_child && tail > 0.0`),
     /// is never pinned itself: it stands where the viewport's end leaves it.
     pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
-        let top = f64::from(self.top);
+        let top = self.top;
         if !self.nested && (self.sole_scroll_child || self.tail <= 0.0) {
             return ((scroll - top).max(0.0), pinned);
         }
         let offset = if pinned {
-            self.extent() + f64::from(self.tail) - f64::from(self.viewport)
+            self.extent() + self.tail + f64::from(self.viewport_end_inset.max(0.0)) - f64::from(self.viewport)
         } else {
             scroll - top
         };

@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use crate::el::Handlers;
 use crate::{
-    Cx, El, Env, Image, ImageCache, ImageMenu, Key, KeyEvent, Link, Mods, PopupItem, PopupMenu,
-    Runtime, ScrollSpec, SelectionMenuBuildHandler, SelectionMenuPickHandler, SurfaceFit, TextEdit,
-    TextStyle, TouchPhase, col, el, memo, text, text_input,
+    Cx, El, Env, GrowthSpec, Image, ImageCache, ImageMenu, Key, KeyEvent, Link, Mods, PopupItem,
+    PopupMenu, Runtime, ScrollSpec, SelectionMenuBuildHandler, SelectionMenuPickHandler,
+    SurfaceFit, TextEdit, TextStyle, TouchPhase, col, el, memo, text, text_input,
 };
 
 fn elem_rect<S>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
@@ -502,7 +502,6 @@ fn selection_menu_handler_preserves_rc_zero_inline_growth_and_memo_epoch() {
         let on = *on;
         memo("row", on, move || {
             let base = text("Memo text")
-                .key("m")
                 .font(TextStyle::new(14.0, 400.0).lh(20.0))
                 .selectable(true);
             if on {
@@ -518,9 +517,9 @@ fn selection_menu_handler_preserves_rc_zero_inline_growth_and_memo_epoch() {
 
     let mut rt = Runtime::new(false, view, (240.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.update(|_, tx| tx.select_text("m", 0..4));
+    rt.update(|_, tx| tx.select_text("row", 0..4));
     rt.frame(0.0);
-    let (x, y) = center(elem_rect(&rt, "m"));
+    let (x, y) = center(elem_rect(&rt, "row"));
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(0.0);
@@ -548,6 +547,7 @@ fn selection_menu_works_with_virtual_rows_and_virtual_document_copy() {
         let list = col()
             .key("list")
             .w_full()
+            .growth(GrowthSpec::default())
             .selection_group(true)
             .selection_menu(
                 |_: &S, _, menu| menu.item(PopupItem::new("v-act", "Virtual Action")),

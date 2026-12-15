@@ -12,7 +12,7 @@ use wgpu::{
 use super::*;
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -25,7 +25,7 @@ fn device_with(
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
 }
 
 fn astc_void_extent(rgba: [u16; 4]) -> [u8; 16] {

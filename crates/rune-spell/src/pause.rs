@@ -105,7 +105,7 @@ impl Watch {
 pub fn observe(watch: &mut Option<Watch>, path: &str, text: &str, range: (usize, usize), now: f64) -> Option<usize> {
     let hash = {
         use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         text.hash(&mut h);
         h.finish()
     };
@@ -199,7 +199,7 @@ pub fn state_sig(watch: Option<&Watch>) -> u64 {
     let Some(w) = watch else { return 0 };
     let Some(caret) = waiting(w.pause) else { return 0 };
     use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (&w.path, caret).hash(&mut h);
     h.finish().max(1)
 }

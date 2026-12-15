@@ -8,22 +8,101 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSMutableArray, NSString};
 
-use crate::a11y::ios::{IosElement, IosFrame};
+use crate::a11y::ios::{IosElement, IosFrame, IosTraits};
 
 use super::super::display_link::WakeSlot;
+use super::text_input::rune_text_a11y_element_class;
 use super::{
     dispatch_a11y_activate, dispatch_a11y_custom_action, dispatch_a11y_decrement,
     dispatch_a11y_element_focused, dispatch_a11y_element_lost_focus, dispatch_a11y_escape,
     dispatch_a11y_increment, dispatch_a11y_magic_tap, dispatch_a11y_scroll,
-    mark_magic_tap_declined_by_element, new_mutable_array, uikit_traits,
+    mark_magic_tap_declined_by_element,
 };
+
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    static UIAccessibilityTraitNone: u64;
+    static UIAccessibilityTraitButton: u64;
+    static UIAccessibilityTraitLink: u64;
+    static UIAccessibilityTraitImage: u64;
+    static UIAccessibilityTraitSelected: u64;
+    static UIAccessibilityTraitStaticText: u64;
+    static UIAccessibilityTraitNotEnabled: u64;
+    static UIAccessibilityTraitUpdatesFrequently: u64;
+    static UIAccessibilityTraitSearchField: u64;
+    static UIAccessibilityTraitAdjustable: u64;
+    static UIAccessibilityTraitHeader: u64;
+    static UIAccessibilityTraitTabBar: u64;
+    static UIAccessibilityTraitAllowsDirectInteraction: u64;
+}
+
+unsafe fn uikit_traits(traits: IosTraits) -> u64 {
+    // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+    let mut out = unsafe { UIAccessibilityTraitNone };
+    if traits.contains(IosTraits::BUTTON) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitButton };
+    }
+    if traits.contains(IosTraits::LINK) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitLink };
+    }
+    if traits.contains(IosTraits::IMAGE) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitImage };
+    }
+    if traits.contains(IosTraits::SELECTED) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitSelected };
+    }
+    if traits.contains(IosTraits::STATIC_TEXT) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitStaticText };
+    }
+    if traits.contains(IosTraits::NOT_ENABLED) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitNotEnabled };
+    }
+    if traits.contains(IosTraits::UPDATES_FREQUENTLY) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitUpdatesFrequently };
+    }
+    if traits.contains(IosTraits::SEARCH_FIELD) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitSearchField };
+    }
+    if traits.contains(IosTraits::ADJUSTABLE) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitAdjustable };
+    }
+    if traits.contains(IosTraits::HEADER) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitHeader };
+    }
+    if traits.contains(IosTraits::TAB_BAR) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitTabBar };
+    }
+    if traits.contains(IosTraits::ALLOWS_DIRECT_INTERACTION) {
+        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
+        out |= unsafe { UIAccessibilityTraitAllowsDirectInteraction };
+    }
+    out
+}
+
+fn new_mutable_array(capacity: usize) -> Option<Retained<AnyObject>> {
+    let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(capacity);
+    Some(Retained::into_super(Retained::into_super(
+        Retained::into_super(arr),
+    )))
+}
 
 macro_rules! set_opt_str {
     ($obj:expr, $setter:ident, $val:expr) => {
@@ -98,22 +177,26 @@ impl CustomActionTarget {
     }
 }
 
-struct ElementBridgeState {
+pub(super) struct ElementBridgeState {
     activatable: bool,
     adjustable: bool,
+    pub(super) secure_text_entry: bool,
+    pub(super) editable: bool,
+    pub(super) focused: bool,
+    pub(super) has_text: bool,
     /// Keeps weak-referenced `UIAccessibilityCustomAction` targets alive while owned by this element.
     custom_targets: Vec<Retained<CustomActionTarget>>,
 }
 
-struct ElementBridge {
-    slot: Arc<WakeSlot>,
-    node_id: NodeId,
-    state: RefCell<ElementBridgeState>,
+pub(super) struct ElementBridge {
+    pub(super) slot: Arc<WakeSlot>,
+    pub(super) node_id: NodeId,
+    pub(super) state: RefCell<ElementBridgeState>,
 }
 
 const BRIDGE_IVAR: &std::ffi::CStr = c"_runeA11yBridge";
 
-fn rune_a11y_element_class() -> &'static AnyClass {
+pub(super) fn rune_a11y_element_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
         let Some(superclass) = AnyClass::get(c"UIAccessibilityElement") else {
@@ -171,7 +254,7 @@ fn rune_a11y_element_class() -> &'static AnyClass {
     })
 }
 
-unsafe fn bridge_ptr(obj: &AnyObject) -> *mut ElementBridge {
+pub(super) unsafe fn bridge_ptr(obj: &AnyObject) -> *mut ElementBridge {
     let Some(ivar) = obj.class().instance_variable(BRIDGE_IVAR) else {
         return ptr::null_mut();
     };
@@ -405,13 +488,40 @@ extern "C" fn elem_dealloc(this: *mut AnyObject, _cmd: Sel) {
     }
 }
 
+/// Clears cached focus and editability flags when an element is retired from `elements_by_node`
+/// or its host view deactivates/drops so a UIKit-retained stale handle never acts as focused.
+pub(super) unsafe fn retire_element(element: &AnyObject) {
+    // SAFETY: `element` is a live `RuneAccessibilityElement` on the UIKit main thread.
+    let bridge = unsafe { bridge_ptr(element) };
+    if !bridge.is_null()
+        // SAFETY: `bridge` lives until `elem_dealloc`.
+        && let Ok(mut st) = unsafe { (*bridge).state.try_borrow_mut() }
+    {
+        st.focused = false;
+        st.editable = false;
+    }
+}
+
+pub(super) unsafe fn matches_kind(element: &AnyObject, desc: &IosElement) -> bool {
+    let text_cls = rune_text_a11y_element_class();
+    // SAFETY: `element` is a live `RuneAccessibilityElement` on the UIKit main thread.
+    let is_text: Bool = unsafe { msg_send![element, isKindOfClass: text_cls] };
+    is_text.as_bool() == desc.traits.contains(IosTraits::TEXT_ENTRY)
+}
+
 pub(super) unsafe fn allocate_element(
     container: &AnyObject,
     slot: &Arc<WakeSlot>,
     node_id: NodeId,
+    is_text_entry: bool,
 ) -> Option<Retained<AnyObject>> {
-    let cls = rune_a11y_element_class();
-    // SAFETY: `initWithAccessibilityContainer:` returns a +1 owned `RuneAccessibilityElement`.
+    let cls = if is_text_entry {
+        rune_text_a11y_element_class()
+    } else {
+        rune_a11y_element_class()
+    };
+    // SAFETY: `initWithAccessibilityContainer:` returns a +1 owned `RuneAccessibilityElement`
+    // (or `RuneTextAccessibilityElement` subclass).
     let element: Retained<AnyObject> = unsafe {
         let allocated: *mut AnyObject = msg_send![cls, alloc];
         let raw: *mut AnyObject = msg_send![allocated, initWithAccessibilityContainer: container];
@@ -423,6 +533,10 @@ pub(super) unsafe fn allocate_element(
         state: RefCell::new(ElementBridgeState {
             activatable: false,
             adjustable: false,
+            secure_text_entry: false,
+            editable: false,
+            focused: false,
+            has_text: false,
             custom_targets: Vec::new(),
         }),
     }));
@@ -495,6 +609,10 @@ pub(super) unsafe fn configure_element(
             let mut st = (*bridge).state.borrow_mut();
             st.activatable = desc.activatable;
             st.adjustable = desc.adjustable;
+            st.secure_text_entry = desc.traits.contains(IosTraits::SECURE_TEXT_FIELD);
+            st.editable = desc.editable;
+            st.focused = desc.focused;
+            st.has_text = desc.value.as_deref().is_some_and(|s| !s.is_empty());
             st.custom_targets = custom_targets;
         }
     }

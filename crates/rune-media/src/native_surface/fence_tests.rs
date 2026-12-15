@@ -13,6 +13,7 @@ fn producer_fence_and_wait_mode_are_send_sync_and_default() {
 
 #[cfg(not(any(
     target_os = "macos",
+    target_os = "ios",
     target_os = "linux",
     target_os = "android",
     target_os = "windows"
@@ -281,8 +282,8 @@ mod windows_fence_tests {
         assert!(ProducerFence::from_d3d12_named_fence("", 1).is_err());
         // SAFETY: null and INVALID_HANDLE_VALUE are explicitly validated and rejected.
         assert!(unsafe { ProducerFence::from_d3d12_raw_handle(std::ptr::null_mut(), 1) }.is_err());
-        // SAFETY: as above.
         assert!(
+            // SAFETY: null and INVALID_HANDLE_VALUE are explicitly validated and rejected.
             unsafe {
                 ProducerFence::from_d3d12_raw_handle((-1_isize) as *mut std::ffi::c_void, 1)
             }
@@ -427,20 +428,27 @@ mod linux_fence_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_fence_tests {
     #![allow(unsafe_code)]
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use super::super::macos::PixelBuffer;
     use super::super::*;
     use objc2::rc::Retained;
     use objc2_foundation::NSObject;
+    #[cfg(feature = "wgpu-metal-fallback")]
     use objc2_metal::{MTLDevice, MTLSharedEvent};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::sync::mpsc;
+    #[cfg(feature = "wgpu-metal-fallback")]
     use std::time::Duration;
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     fn solid_bgra(bgra: [u8; 4]) -> PixelBuffer {
         PixelBuffer::from_bytes(&ByteFrame {
             width: 8,
@@ -463,11 +471,12 @@ mod macos_fence_tests {
         assert!(err.contains("MTLSharedEvent"), "unexpected error: {err}");
     }
 
+    #[cfg(feature = "wgpu-metal-fallback")]
     #[test]
     fn macos_metal_shared_event_defer_and_gpu_wait() {
         let Some(gpu) = Gpu::headless_wgpu() else { return };
         // SAFETY: borrows raw Metal device solely to allocate a test `MTLSharedEvent`.
-        let event = unsafe { gpu.device.as_hal::<wgpu::hal::api::Metal>() }
+        let event = unsafe { gpu.device.as_hal::<rune_gpu::hal::api::Metal>() }
             .and_then(|d| d.raw_device().newSharedEvent())
             .expect("MTLSharedEvent");
         let raw = Retained::as_ptr(&event).cast_mut().cast::<std::ffi::c_void>();
@@ -496,13 +505,13 @@ mod macos_fence_tests {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_waits(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -531,13 +540,13 @@ mod macos_fence_tests {
         let mut enc2 = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_waits(&mut enc2);
         {
-            let mut pass = enc2.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc2.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -559,13 +568,13 @@ mod macos_fence_tests {
         let mut enc3 = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_waits(&mut enc3);
         {
-            let mut pass = enc3.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc3.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -595,13 +604,13 @@ mod macos_fence_tests {
         let mut enc4 = gpu.device.create_command_encoder(&Default::default());
         renderer.encode_waits(&mut enc4);
         {
-            let mut pass = enc4.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc4.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -619,7 +628,7 @@ mod macos_fence_tests {
         assert!(px3[2] > 200 && px3[0] < 20, "expected blue frame 3 after GPU signal, got {:?}", &px3[..4]);
         surface.clear();
         renderer.prepare(&gpu.device, &gpu.queue, &[], (8, 8));
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
         assert_eq!(rel.load(Ordering::SeqCst), 1);
     }
 }

@@ -3,14 +3,15 @@
 
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use serde_json::Value;
 
 use crate::compose::Compositor;
-use crate::edit::{Key, KeyEvent, Mods};
+use crate::edit::KeyEvent;
 use crate::el::{El, Tx};
-use crate::render::write_png;
-use crate::runtime::{Cx, Env, Runtime, RuntimeCore, Waker};
+use crate::runtime::{Cx, Env, Runtime, Waker};
 use crate::text::TextSystem;
+
 
 pub use crate::tooling::headless_run::{HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run};
 
@@ -116,10 +117,12 @@ fn missing_spec_init<S>() -> S {
     );
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 
 /// Whether a run latches process-wide CLI/headless state (`App::run`, `run_windows*`) or scopes
@@ -132,7 +135,8 @@ pub(crate) enum RunScope {
 
 /// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
 /// the current thread, restoring every slot on drop (including during unwind).
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessScopeGuard {
     _runtime: crate::credentials::HeadlessRuntimeGuard,
@@ -141,7 +145,8 @@ pub(crate) struct HeadlessScopeGuard {
     _displays: crate::window::displays::DisplaysGuard,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 impl HeadlessScopeGuard {
     pub(crate) fn enter() -> Self {
         Self {
@@ -157,18 +162,28 @@ impl HeadlessScopeGuard {
     }
 }
 
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[allow(dead_code)]
+pub(crate) struct HeadlessScopeGuard;
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[allow(dead_code)]
+impl HeadlessScopeGuard { pub(crate) fn report(&self) -> Option<&'static HeadlessRun> { None } }
+
 /// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
 /// right before it is written, so a host can attach its own state (such as app-managed focus) to
 /// the dump. Calling this again replaces the previous hook.
-pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) {
-    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
-}
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_hook_inner(std::sync::Arc::new(f)); }
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[inline(never)]
+fn set_tree_hook_inner(hook: TreeHook) { *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(hook); }
 
 #[cfg(test)]
 pub(crate) fn clear_tree_hook() {
     *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn apply_tree_hook(tree: &mut Value) {
     let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(hook) = hook { hook(tree); }
@@ -176,6 +191,7 @@ pub(crate) fn apply_tree_hook(tree: &mut Value) {
 
 /// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
 /// `.json`, otherwise `<base>.<index>.json`.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     if base.extension().is_some_and(|ext| ext == "json") {
         base.with_extension(format!("{index}.json"))
@@ -186,7 +202,8 @@ pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     }
 }
 
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).ok();
@@ -195,7 +212,8 @@ pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<
 }
 
 /// `"{path}: {err}"` for a failed file operation, outlined so callers' success paths stay small.
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 #[cold] #[inline(never)]
 pub(crate) fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
     format!("{}: {err}", path.display())
@@ -224,8 +242,11 @@ pub(crate) fn app_id() -> Option<&'static str> {
 }
 
 fn set_app_id_in(slot: &std::sync::OnceLock<String>, id: impl Into<String>) {
-    let _ = slot.get_or_init(|| id.into());
+    let mut id = Some(id);
+    set_app_id_once(slot, &mut || id.take().expect("OnceLock init runs once").into());
 }
+#[inline(never)]
+fn set_app_id_once(slot: &std::sync::OnceLock<String>, make: &mut dyn FnMut() -> String) { slot.get_or_init(make); }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
@@ -312,36 +333,27 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     rt
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
+use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::RuntimeCore, serde_json::json};
+
 mod app_args;
-#[path = "tooling/args.rs"]
-mod args;
+#[path = "tooling/args.rs"] mod args;
 mod chrome_spec;
-#[path = "tooling/crop.rs"]
-mod crop;
-mod discovery;
-#[path = "tooling/eased_input.rs"]
-mod eased_input;
-pub(crate) use eased_input::step_resize;
-#[path = "tooling/events.rs"]
-mod events;
-#[path = "tooling/flags.rs"]
-mod flags;
-#[path = "tooling/frame_sink.rs"]
-mod frame_sink;
-#[path = "tooling/headless.rs"]
-mod headless;
-#[path = "tooling/loop_check.rs"]
-mod loop_check;
-#[path = "tooling/html.rs"]
-pub(crate) mod html;
-#[path = "tooling/key_names.rs"]
-mod key_names;
-#[path = "tooling/script.rs"]
-mod script;
-#[path = "tooling/strip.rs"]
-mod strip;
-#[path = "tooling/trace.rs"]
-mod trace;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/crop.rs"] mod crop;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] mod discovery;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/eased_input.rs"] mod eased_input;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) use eased_input::step_resize;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/events.rs"] mod events;
+#[path = "tooling/flags.rs"] mod flags;
+#[path = "tooling/frame_sink.rs"] mod frame_sink;
+#[path = "tooling/headless.rs"] mod headless;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/loop_check.rs"] mod loop_check;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/html.rs"] pub(crate) mod html;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/key_names.rs"] mod key_names;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/script.rs"] mod script;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/strip.rs"] mod strip;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] #[path = "tooling/trace.rs"] mod trace;
 
 pub use app_args::{extra_args, set_extra_args};
 pub(crate) use app_args::{ExtraArgsGuard, set_process_extra_args};
@@ -351,7 +363,7 @@ pub use chrome_spec::Chrome;
 pub use flags::{FlagSpec, FlagValue, flags};
 pub use frame_sink::{CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
-pub(crate) use events::*;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use events::*;
 pub use headless::{
     DEFAULT_SHUTTER_ANGLE, HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig,
     LinearRgbaFrame, MAX_SHUTTER_SAMPLES, PassTimings, RenderPassTiming, RgbaFrame, Shutter,
@@ -359,15 +371,13 @@ pub use headless::{
 };
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
-pub(crate) use key_names::{key_named, script_key_base, script_mods};
-#[cfg(test)]
-use script::parse_script;
-pub(crate) use script::{try_parse_script, try_parse_script_bounded};
-pub(crate) use strip::*;
-#[cfg(test)]
-pub(crate) use trace::tree_json;
-pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
-use trace::r2;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use key_names::{key_named, script_key_base, script_mods};
+#[cfg(test)] use script::parse_script;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use script::{try_parse_script, try_parse_script_bounded};
+#[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) use strip::*;
+#[cfg(test)] pub(crate) use trace::tree_json;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
+#[cfg(any(feature = "tooling", feature = "devtools", test))] use trace::r2;
 
 /// Opens the app's window and quits when it closes (`App` for other lifetimes), or renders
 /// headless for the tooling arguments.
@@ -444,10 +454,10 @@ pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWin
     finish_try_start_report(run_window_factory_args(options, crate::CpuFirst::Auto, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
 }
 
-/// What `run` says to a release build without the `tooling` feature asked for a headless run.
-#[cfg(not(any(feature = "tooling", debug_assertions)))]
+/// What `run` says to a build without agent tooling asked for a headless run.
+#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
 pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
-    a release build has it with Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds always do";
+    enable Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds include it when the default `json` feature is enabled";
 
 /// Distinguishes window startup errors (CLI exit 1), CLI/scene/headless tooling errors (CLI exit
 /// 2), failed post-run checks (CLI exit 3), and `--help` (CLI exit 0) so fallible `try_run*` paths
@@ -457,7 +467,7 @@ pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--sna
 pub(crate) enum StartError {
     Window(String),
     Headless(String),
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
     CheckFailed(String),
     #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     Help,
@@ -562,7 +572,7 @@ fn run_window_factory_args(options: crate::RunOptions, cpu_first: crate::CpuFirs
 
 fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     if args.headless() {
-        #[cfg(any(feature = "tooling", debug_assertions))]
+        #[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
         {
             let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
@@ -576,7 +586,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
-        #[cfg(not(any(feature = "tooling", debug_assertions)))]
+        #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
         {
             let _ = scope;
             Err(StartError::Window(WITHOUT_TOOLING.into()))
@@ -590,6 +600,8 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
@@ -647,18 +659,17 @@ pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<
     s
 }
 
-struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
-
-impl<S> std::fmt::Display for SceneList<'_, S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, (name, _)) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            f.write_str(name)?;
+#[cold]
+#[inline(never)]
+fn missing_scene_error(name: &str, names: &mut dyn Iterator<Item = &'static str>) -> String {
+    let mut out = format!("no scene {name:?}; scenes: ");
+    for (i, scene) in names.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
         }
-        Ok(())
+        out.push_str(scene);
     }
+    out
 }
 
 /// Resolves `name` in `spec.scenes`, returning the scene callback or the CLI error message.
@@ -667,7 +678,7 @@ pub(crate) fn resolve_scene<S: 'static>(spec: &AppSpec<S>, name: &str) -> Result
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, f)| *f)
-        .ok_or_else(|| format!("no scene {name:?}; scenes: {}", SceneList(spec.scenes)))
+        .ok_or_else(|| missing_scene_error(name, &mut spec.scenes.iter().map(|(n, _)| *n)))
 }
 
 /// Applies the named scene to `s`, returning an error when `scene` is not in `spec.scenes`.
@@ -687,7 +698,8 @@ pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Optio
 /// The script's displays and pointer, which headless `place()` resolves against. Without
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::desktop::displays::VirtualDesktop, String> {
     let scale = f64::from(args.scale.unwrap_or(2.0));
     let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
@@ -695,7 +707,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
         None => {
             #[cfg(feature = "png")]
             {
-                let (w, h) = ::image::image_dimensions(path).map_err(|e| path_error(path, &e))?;
+                let (w, h) = probe_image_dimensions(path)?;
                 Ok((f64::from(w) / scale, f64::from(h) / scale))
             }
             #[cfg(not(feature = "png"))]
@@ -708,19 +720,64 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
     crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size)
 }
 
+/// Reads bounded header bytes from `path` and probes its encoded `(width, height)` via
+/// `rune_image::probe_raster` without decoding pixel data.
+#[cfg(all(feature = "png", any(feature = "tooling", feature = "devtools", test)))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> {
+    use std::io::Read as _;
+    const HEADER_PROBE_BYTES: u64 = 256 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| path_error(path, &e))?;
+    let mut buf = Vec::new();
+    file.take(HEADER_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| path_error(path, &e))?;
+    let limits = crate::image::ImageLimits::new()
+        .with_max_source_side(u32::MAX)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    let info = crate::image::probe_raster(&buf, limits).map_err(|e| path_error(path, &e))?;
+    Ok((info.encoded_size[0], info.encoded_size[1]))
+}
+
 #[cfg(test)]
 include!("tooling/parser_tests.rs");
 
 pub(crate) mod headless_run;
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) mod inspect_socket;
-pub(crate) mod interaction;
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub(crate) use crate::devtools::inspect_socket;
+#[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) mod interaction;
 pub(crate) mod perf_warn;
-pub mod preview;
+#[cfg(feature = "devtools")] pub mod preview;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code, unused_imports))]
 pub(crate) mod record;
-// Only headless runs use it; a release build without `tooling` keeps the module but not its callers.
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code, unused_imports))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))] pub(crate) use lean_stubs::interaction;
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))] pub(crate) use lean_stubs::{record, virtual_desktop};
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test))))]
+#[allow(dead_code)]
+pub(crate) mod virtual_desktop {
+    pub(crate) use super::lean_stubs::virtual_desktop::{Member, displays};
+    pub(crate) struct Window;
+    impl Member for Window {}
+    impl Window {
+        pub(crate) fn try_new<S: 'static>(_: crate::WindowSpec<S>, _: Option<crate::WindowHandle>, _: &super::Args, _: bool, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
+        pub(crate) fn new_shared<S: 'static>(_: crate::SharedWindowSpec<S>, _: std::rc::Rc<crate::runtime::SharedState<S>>, _: crate::WindowHandle, _: &super::Args, _: bool, _: f32) -> Self { Self }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub(crate) struct DesktopOverlay;
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] impl Member for DesktopOverlay {}
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] impl DesktopOverlay {
+        pub(crate) fn try_new(_: crate::overlay::OverlayHost, _: &super::Args, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
+    }
+}
 #[cfg(test)]
 pub(crate) mod test_alloc;
 #[cfg(test)]

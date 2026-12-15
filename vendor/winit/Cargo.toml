@@ -195,12 +195,11 @@ version = "1"
 features = ["serde_derive"]
 optional = true
 
+[dependencies.log]
+version = "0.4"
+
 [dependencies.smol_str]
 version = "0.2.0"
-
-[dependencies.tracing]
-version = "0.1.40"
-default-features = false
 
 [dev-dependencies.image]
 version = "0.25.0"
@@ -215,9 +214,6 @@ default-features = false
 [dev-dependencies.tracing-subscriber]
 version = "0.3.18"
 features = ["env-filter"]
-
-[build-dependencies.cfg_aliases]
-version = "0.2.1"
 
 [target.'cfg(all(target_family = "wasm", target_feature = "atomics"))'.dependencies.atomic-waker]
 version = "1"
@@ -314,14 +310,36 @@ default-features = false
 version = "0.4.2"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.block2]
-version = "0.5.1"
+version = "0.6"
 
-[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.core-foundation]
-version = "0.9.3"
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.dispatch2]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "objc2",
+]
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.objc2]
-version = "0.5.2"
+version = "0.6"
 features = ["relax-sign-encoding"]
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "block2",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDate",
+    "CFDictionary",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+]
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies.softbuffer]
 version = "0.4.0"
@@ -417,24 +435,30 @@ version = "0.9.0"
 default-features = false
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
     "block2",
-    "dispatch",
+    "objc2-core-foundation",
     "NSArray",
     "NSEnumerator",
     "NSGeometry",
+    "NSNotification",
     "NSObjCRuntime",
+    "NSObject",
     "NSOperation",
-    "NSString",
     "NSProcessInfo",
-    "NSThread",
     "NSSet",
+    "NSString",
 ]
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
+    "objc2-core-foundation",
     "UIApplication",
     "UIDevice",
     "UIEvent",
@@ -457,12 +481,12 @@ features = [
     "UIWindow",
 ]
 
-[target.'cfg(target_os = "macos")'.dependencies.core-graphics]
-version = "0.23.1"
-
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
+    "objc2-core-foundation",
     "NSAppearance",
     "NSApplication",
     "NSBitmapImageRep",
@@ -485,70 +509,77 @@ features = [
     "NSScreen",
     "NSTextInputClient",
     "NSTextInputContext",
+    "NSTrackingArea",
     "NSView",
     "NSWindow",
     "NSWindowScripting",
     "NSWindowTabGroup",
 ]
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.2.2"
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
 features = [
-    "block2",
-    "dispatch",
+    "std",
+    "libc",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGDisplayFade",
+    "CGError",
+    "CGRemoteOperation",
+    "CGWindowLevel",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "objc2-core-foundation",
     "NSArray",
     "NSAttributedString",
     "NSData",
     "NSDictionary",
-    "NSDistributedNotificationCenter",
     "NSEnumerator",
+    "NSGeometry",
     "NSKeyValueObserving",
     "NSNotification",
     "NSObjCRuntime",
+    "NSObject",
     "NSPathUtilities",
     "NSProcessInfo",
+    "NSRange",
     "NSRunLoop",
     "NSString",
-    "NSThread",
     "NSValue",
 ]
-
-[target.'cfg(target_os = "redox")'.dependencies.orbclient]
-version = "0.3.47"
-default-features = false
-
-[target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
-version = "0.4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies.unicode-segmentation]
 version = "1.7.1"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
-version = "0.52.0"
+version = "0.61"
 features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
-    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Media",
-    "Win32_System_Com_StructuredStorage",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
-    "Win32_Security",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Input_Touch",
     "Win32_UI_Shell",
-    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ]

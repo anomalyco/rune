@@ -388,16 +388,34 @@ fn android_wheel_scrolls_vertical_horizontal_custom_handler_wheel_line_and_ctrl_
     assert!((hx2 - 112.0).abs() < 1e-2, "expected hlist x ~ 112.0, got {hx2}");
 
     // 3. Explicit wheel_line override applies to on_wheel handlers; Ctrl+wheel triggers on_magnify.
+    rt.frame(0.6);
     rt.set_wheel_line(Some(50.0));
     send(&mut rt, 100.0, 400.0, 0.0, -1.0, 64.0, 64.0, 0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.wheels.len(), 1);
-    assert_eq!((rt.state.wheels[0].dx, rt.state.wheels[0].dy, rt.state.wheels[0].ticks, rt.state.wheels[0].notch), (0.0, -50.0, Some(-1.0), true));
+    assert_eq!(
+        (rt.state.wheels[0].dx, rt.state.wheels[0].dy, rt.state.wheels[0].ticks, rt.state.wheels[0].ticks_x, rt.state.wheels[0].notch),
+        (0.0, -50.0, Some(-1.0), Some(0.0), true),
+    );
+
+    // Native horizontal AXIS_HSCROLL (+1.0 -> -1.0 ticks_x) stays distinct from Shift+vertical.
+    send(&mut rt, 100.0, 400.0, 1.0, 0.0, 48.0, 64.0, 0);
+    send(&mut rt, 100.0, 400.0, 0.0, -1.0, 48.0, 64.0, META_SHIFT_MASK);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.wheels.len(), 3);
+    assert_eq!(
+        (rt.state.wheels[1].dx, rt.state.wheels[1].dy, rt.state.wheels[1].ticks, rt.state.wheels[1].ticks_x, rt.state.wheels[1].unrouted_dy),
+        (-50.0, 0.0, Some(0.0), Some(-1.0), None),
+    );
+    assert_eq!(
+        (rt.state.wheels[2].dx, rt.state.wheels[2].dy, rt.state.wheels[2].ticks, rt.state.wheels[2].ticks_x, rt.state.wheels[2].unrouted_dy),
+        (-50.0, 0.0, Some(-1.0), Some(0.0), Some(-50.0)),
+    );
 
     send(&mut rt, 100.0, 400.0, 0.0, 1.0, 64.0, 64.0, META_CTRL_MASK);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.magnifies.len(), 1, "Ctrl+wheel must reach on_magnify");
-    assert_eq!(rt.state.wheels.len(), 1, "consumed Ctrl+wheel pinch must not also deliver on_wheel");
+    assert_eq!(rt.state.wheels.len(), 3, "consumed Ctrl+wheel pinch must not also deliver on_wheel");
 }
 
 fn drive_android_stack(

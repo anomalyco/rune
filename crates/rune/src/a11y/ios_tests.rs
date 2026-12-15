@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use accesskit::{
+use rune_a11y::{
     Action, ActionData, Affine, AriaCurrent, CustomAction, Live, Node, NodeId, Rect, Role,
     ScrollUnit, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
@@ -33,6 +33,7 @@ fn full_update(nodes: Vec<(NodeId, Node)>, focus: NodeId) -> TreeUpdate {
         tree: Some(TreeInfo::new(ROOT)),
         tree_id: TreeId::ROOT,
         focus,
+        kind: rune_a11y::UpdateKind::Full,
     }
 }
 
@@ -74,7 +75,7 @@ fn role_to_traits_mapping_covers_voiceover_and_control_roles() {
         (Role::ColumnHeader, IosTraits::HEADER),
         (Role::RowHeader, IosTraits::HEADER),
         (Role::Label, IosTraits::STATIC_TEXT),
-        (Role::SearchInput, IosTraits::SEARCH_FIELD),
+        (Role::SearchInput, IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD)),
         (Role::TabList, IosTraits::TAB_BAR),
         (
             Role::ProgressIndicator,
@@ -567,7 +568,7 @@ fn announcements_repeat_cleanly_and_live_regions_do_not_announce_on_initial_atta
         nodes: vec![(ANNOUNCER, a1)],
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: ROOT,
+        focus: ROOT, kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(
         u1.notifications,
@@ -582,7 +583,7 @@ fn announcements_repeat_cleanly_and_live_regions_do_not_announce_on_initial_atta
         nodes: vec![(ANNOUNCER, a2)],
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: ROOT,
+        focus: ROOT, kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(
         u2.notifications,
@@ -594,7 +595,7 @@ fn announcements_repeat_cleanly_and_live_regions_do_not_announce_on_initial_atta
         nodes: vec![],
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: ROOT,
+        focus: ROOT, kind: rune_a11y::UpdateKind::Incremental,
     });
     assert!(u3.notifications.is_empty());
 
@@ -607,7 +608,7 @@ fn announcements_repeat_cleanly_and_live_regions_do_not_announce_on_initial_atta
         nodes: vec![(status_id, status2)],
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: ROOT,
+        focus: ROOT, kind: rune_a11y::UpdateKind::Incremental,
     });
     assert!(
         u4.notifications
@@ -650,7 +651,7 @@ fn modal_open_close_posts_screen_changed_and_focus_move_posts_layout_changed_wit
         nodes: vec![],
         tree: None,
         tree_id: TreeId::ROOT,
-        focus: btn2,
+        focus: btn2, kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(
         moved.notifications,

@@ -8,13 +8,13 @@ use super::*;
 use super::super::*;
 
 impl RuntimeCore {
-    pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
+    pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
-            radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
+            radii, w, h, sc, o, effective_opacity, base_opacity, m, clip, hit_clip, rounded,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
-            caret, video_clock, sel_ranges, mark_ranges, video_signature, gliding,
+            caret, video_clock, sel_ranges, mark_ranges, video_signature, loop_vis, gliding,
             unscaled, un_snapped_offset, ..
         } = node;
         let inv_s = inv_scale(s);
@@ -24,6 +24,10 @@ impl RuntimeCore {
         let key_arc: Option<Arc<str>> = n.key.as_deref().map(Arc::from);
         let node_id = n.id;
         let has_area = w > 0.0 && h > 0.0;
+        let continuous_already_warned = n.vis_flags.continuous_corners()
+            && (radii.iter().any(|&v| v > 0.0)
+                || ((n.vis.clip_corners.is_some() || n.vis.clip_radius.is_some())
+                    && rounded.is_some_and(|(_, cr)| cr.iter().any(|&v| v != 0.0))));
 
         let wrapped_turn = direct_shape_turn.map(|(angle, pivot)| turn_matrix_pt(angle, pivot, inv_s));
         if let Some(mat) = wrapped_turn
@@ -65,7 +69,7 @@ impl RuntimeCore {
                 (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
             });
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, self.paint.inh_mod_of(pinh).group)
         } else {
             0.0
         };
@@ -163,7 +167,9 @@ impl RuntimeCore {
                     shape,
                     color: base_c,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -184,25 +190,15 @@ impl RuntimeCore {
                 self.paint.snapshot_warn(feat, key_arc.as_deref());
             }
             #[cfg(feature = "media")]
-            if let Some((surface, _)) = &self.tree.nodes[i].vis.surface {
-                let drawn_px = primitives::drawn_pixel_size(w, h);
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
-                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
-                    let wait = pulled
-                        .due
-                        .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
-                    match wait {
-                        Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
-                            let wake = self.clock + wait;
-                            self.paint.keep.cycles.other_deadline();
-                            self.motion.arm_loop_wake(wake, now + wait * self.time_scale as f64);
-                        }
-                        _ => self.paint.videos_active |= pulled.active,
-                    }
-                    *video_signature =
-                        crate::video::fold(*video_signature, pulled.generation, surface.key());
-                }
-                self.paint.snapshot_warn("native_surface", key_arc.as_deref());
+            if self.tree.nodes[i].vis.has_surface() {
+                crate::runtime::hooks::snapshot_surface_leaf(
+                    self,
+                    i,
+                    (w, h, now),
+                    key_arc.as_deref(),
+                    video_clock,
+                    video_signature,
+                );
             }
             #[cfg(not(feature = "media"))]
             let _ = (now, video_clock, video_signature);
@@ -217,7 +213,9 @@ impl RuntimeCore {
                     shape,
                     color: unpremul_to_color(ov, srgb),
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         } else if has_area {
@@ -237,13 +235,20 @@ impl RuntimeCore {
                     shape,
                     color: final_fill,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         }
 
         // Border (per-side widths `[top, right, bottom, left]`, single resolved colour, optional dash).
-        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * sc;
+        let stroke_user_sc = if self.tree.nodes[i].vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 {
+            1.0
+        } else {
+            sc
+        };
+        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * stroke_user_sc;
         let focus_border = self.tree.nodes[i].focus.border.filter(|_| self.focus_ring_visible(i));
         let n = &self.tree.nodes[i];
         let resolve_border = |rest| {
@@ -264,6 +269,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let springing = store.has(node_id, P_BORDER_BOTTOM)
             && (store.is_animating(node_id, P_BORDER_BOTTOM) || store.is_animating(node_id, P_BORDER));
+        let mut border_bot_a = 0.0f32;
         let has_border_grad = bw_px > 0.0
             && focus_border.is_none()
             && (n.vis.border_bottom.is_some() || springing)
@@ -274,17 +280,23 @@ impl RuntimeCore {
                     n.vis.border_bottom.unwrap_or(n.vis.border()),
                 );
                 let bot = resolve_border(rest_bot).0;
+                border_bot_a = bot.a * o;
                 (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || bot != resolved_border
             };
         let sides_px = n
             .vis
             .border_sides
             .filter(|_| bw_px > 0.0)
-            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * sc));
+            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc));
         let padding_px = sides_px.unwrap_or([bw_px; 4]);
-        let border_dash = n.vis.border_dash.map(|[d, g]| [d * sc, g * sc]);
+        let border_dash = n.vis.border_dash.map(|[d, g]| [d * stroke_user_sc, g * stroke_user_sc]);
         let border_c = scale_color_alpha(resolved_border, o);
         let border_visible = has_area && bw_px > 0.0 && border_c.a > 0.0005;
+        let border_inset = if has_area && bw_px > 0.0 && border_c.a.max(border_bot_a) > 0.0005 {
+            padding_px
+        } else {
+            [0.0; 4]
+        };
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             if has_border_grad && has_area {
                 rec.warn("border_gradient", key_arc.as_deref());
@@ -396,7 +408,7 @@ impl RuntimeCore {
             i, r, exact_off, sc, cover, scale_motion, pcold.still.0, moving_to_one, gliding, shown,
         );
 
-        let group = group_lit(&self.scene, &self.tree.nodes[i], pinh.group);
+        let group = group_lit(&self.scene, &self.tree.nodes[i], self.paint.inh_mod_of(pinh).group);
 
         // Vector Shape -> diagnostic.
         if self.tree.nodes[i]
@@ -457,10 +469,16 @@ impl RuntimeCore {
             self.snapshot_leaf_text(leaf_box, &link_fx, sel_ranges, mark_ranges);
         }
 
+        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+            self.snapshot_dot_cycle(
+                i, r, [w, h], o, base_opacity, loop_vis, clip, content_clip, inv_s, &key_arc,
+                continuous_already_warned,
+            );
+        }
+
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
-            let web_inset = if border_visible { padding_px } else { [0.0; 4] };
             self.record_web_image(
-                i, r, radii, web_inset, effective_opacity, pinh_clip, content_clip, turn_index,
+                i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
             self.paint.snapshot_warn("web_image", key_arc.as_deref());
         }
@@ -470,6 +488,7 @@ impl RuntimeCore {
         {
             rec.pop_one();
         }
+        border_inset
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,7 +615,7 @@ impl RuntimeCore {
         }
         let pos = [(r[0] + r[2] - drawn) * 0.5, (r[1] + r[3] - drawn) * 0.5];
         let rect = xywh_pt([pos[0], pos[1], drawn, drawn], inv_s);
-        let kind = self.text.icon_kind_source(ic);
+        let kind = crate::runtime::hooks::icon_kind_source(&mut self.text, ic);
         let (tint, wrap_alpha) = if kind == crate::text::IconKind::Color && !icon_one_color {
             let a = (color.a * o).clamp(0.0, 1.0);
             (None, a < 0.9999)
@@ -630,6 +649,125 @@ impl RuntimeCore {
         }
         if wrap_alpha {
             rec.push(PaintCommand::Pop);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_dot_cycle(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        size: [f32; 2],
+        o: f32,
+        base_opacity: f32,
+        loop_vis: bool,
+        clip: [f32; 4],
+        content_clip: [f32; 4],
+        inv_s: f32,
+        key: &Option<Arc<str>>,
+        continuous_already_warned: bool,
+    ) {
+        let Some(spec) = self.tree.nodes[i]
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.dot_cycle.as_deref())
+            .copied()
+        else {
+            return;
+        };
+        let (w, h) = (size[0], size[1]);
+        if !(spec.view.is_finite()
+            && spec.view > 0.0
+            && w > 0.0
+            && h > 0.0
+            && spec.color.a.is_finite()
+            && spec.color.a > 0.0)
+        {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        let (node_id, continuous, mirror_x) = (
+            n.id,
+            n.vis_flags.continuous_corners(),
+            n.flow() == crate::el::Flow::Rtl,
+        );
+        let node_time_scale = self.scene.store().node_time_scale(node_id);
+        let held = spec.held(self.reduced_motion);
+        let wakes = !held
+            && loop_vis
+            && base_opacity >= 1.0 / 255.0
+            && spec.has_animated_dots();
+        if !self.paint.is_masked_snapshot_pass() {
+            self.arm_dot_cycle_wake(&spec, wakes, node_time_scale, None);
+        }
+        if content_clip[2] <= content_clip[0] || content_clip[3] <= content_clip[1] {
+            return;
+        }
+        let (ux, uy) = (w / spec.view, h / spec.view);
+        let ur = ux.min(uy);
+        let sampled_clock = spec.sample_clock(self.clock);
+        let needs_content_clip = content_clip != clip
+            && is_finite_clip(content_clip)
+            && spec.dots.iter().any(|dot| {
+                dot.x.is_finite()
+                    && dot.y.is_finite()
+                    && dot.size.is_finite()
+                    && dot.size > 0.0
+                    && (dot.x < 0.0
+                        || dot.y < 0.0
+                        || dot.x + dot.size > spec.view
+                        || dot.y + dot.size > spec.view)
+            });
+        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        if needs_content_clip {
+            rec.push(PaintCommand::PushClip(RoundedBox {
+                rect: clip_edges_to_xywh_pt(content_clip, rec.node_open_bounds_px, inv_s),
+                radii: [0.0; 4],
+            }));
+        }
+        let mut any_rounded_dot = false;
+        for dot in spec.dots {
+            if !(dot.x.is_finite() && dot.y.is_finite() && dot.size.is_finite()) {
+                continue;
+            }
+            let (dw, dh) = (dot.size * ux, dot.size * uy);
+            if !(dw > 0.0 && dh > 0.0) {
+                continue;
+            }
+            let dot_o = o * paint_keep::cycle::dot_cycle::sample_dot_opacity(dot, sampled_clock, held);
+            let color = scale_color_alpha(spec.color, dot_o);
+            if color.a <= 0.0005 {
+                continue;
+            }
+            let dx = if mirror_x {
+                (spec.view - dot.x - dot.size) * ux
+            } else {
+                dot.x * ux
+            };
+            let dy = dot.y * uy;
+            let rad = if dot.radius.is_finite() { (dot.radius * ur).max(0.0) } else { 0.0 };
+            let shape = rounded_box_pt([r[0] + dx, r[1] + dy, dw, dh], [rad; 4], inv_s);
+            if shape.radii[0] > 0.0 {
+                any_rounded_dot = true;
+            }
+            rec.push(PaintCommand::Fill {
+                element_index: Some(i),
+                key: key.clone(),
+                role: "dot_cycle",
+                shape,
+                color,
+                text_line_index: None,
+                text_bytes: None,
+                decoration_style: None,
+                composition_target: false,
+            });
+        }
+        if needs_content_clip {
+            rec.pop_one();
+        }
+        if continuous && !continuous_already_warned && any_rounded_dot {
+            rec.warn("continuous_corners", key.as_deref());
         }
     }
 }

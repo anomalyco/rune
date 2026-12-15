@@ -121,18 +121,16 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
             #[cfg(feature = "png")]
             AppIcon::Image(bytes) => {
-                let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
-                let (w, h) = image.dimensions();
-                let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+                let (w, h, rgba) = decode_icon_rgba(&bytes)?;
+                let (small, big) = resize::resize_icon_pair(w, h, &rgba, SMALL, BIG);
                 let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
                 drop(prev);
             }
             #[cfg(feature = "png")]
             AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
-                let image = image::load_from_memory(&light).map_err(|e| icon_err(&e))?.into_rgba8();
-                let (w, h) = image.dimensions();
-                let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
+                decode_icon_rgba(&dark)?;
+                let (w, h, rgba) = decode_icon_rgba(&light)?;
+                let (small, big) = resize::resize_icon_pair(w, h, &rgba, SMALL, BIG);
                 let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
                 drop(prev);
             }
@@ -152,16 +150,16 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
             #[cfg(feature = "png")]
             AppIcon::Image(bytes) => {
-                let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
-                let pixels = linux_pixels(&image);
+                let (w, h, rgba) = decode_icon_rgba(&bytes)?;
+                let pixels = linux_pixels(w, h, &rgba);
                 let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
                 drop(prev);
             }
             #[cfg(feature = "png")]
             AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
-                let image = image::load_from_memory(&light).map_err(|e| icon_err(&e))?.into_rgba8();
-                let pixels = linux_pixels(&image);
+                decode_icon_rgba(&dark)?;
+                let (w, h, rgba) = decode_icon_rgba(&light)?;
+                let pixels = linux_pixels(w, h, &rgba);
                 let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
                 drop(prev);
             }
@@ -175,6 +173,22 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
     let _ = icon;
     #[allow(unreachable_code)]
     Ok(())
+}
+
+/// Decodes app-icon bytes into straight-alpha sRGB RGBA8 directly through `rune_image` (PNG via
+/// `png_rgba8` at native dimensions; other enabled raster formats such as JPEG via
+/// `raster_rgba_cover` at 256×256).
+#[cfg(all(feature = "png", any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+fn decode_icon_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let img = crate::image::png_rgba8(bytes).map_err(|e| icon_err(&e))?;
+        let (w, h) = img.dimensions();
+        Ok((w, h, img.into_raw()))
+    } else {
+        let rgba = crate::image::raster_rgba_cover(bytes, 256, crate::image::ImageLimits::new())
+            .map_err(|e| icon_err(&e))?;
+        Ok((256, 256, rgba))
+    }
 }
 
 /// `set_app_icon_choice`'s decode error, built off the hot path only when the bytes don't decode.
@@ -251,9 +265,8 @@ static LINUX: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 const LINUX_SIZE: u32 = 256;
 
 #[cfg(all(feature = "png", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
-    let (w, h) = image.dimensions();
-    resize::resize_icon_rgba(w, h, image.as_raw(), LINUX_SIZE, LINUX_SIZE)
+fn linux_pixels(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    resize::resize_icon_rgba(w, h, rgba, LINUX_SIZE, LINUX_SIZE)
 }
 
 /// Linux: `attrs` with the app's icon, once `set_app_icon` has one. winit sends it as

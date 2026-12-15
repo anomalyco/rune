@@ -5,10 +5,11 @@
 //! Kept platform-independent so every calculation and state transition runs under deterministic
 //! unit tests on all targets.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 
 use super::super::focus::FocusDir;
-use super::super::{NativeViewDraw, NativeViewId, dedup_last_indices};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewPlacement, dedup_last_indices};
 
 /// Safe coordinate clamp in physical pixels (`±1,000,000 px`), well above any virtual desktop
 /// while preventing `f32 -> i32` saturation or subtraction overflow in Win32 `RECT` arithmetic.
@@ -201,10 +202,14 @@ pub(crate) struct WinAppliedState {
 }
 
 impl WinAppliedState {
-    /// Converts a physical-pixel [`NativeViewDraw`] into its Win32 target state, returning `None`
-    /// if rounding collapses either the clip or inner rectangle to zero area.
+    /// Converts a physical-pixel [`NativeViewDraw`] into its Win32 `HWND` target state, returning
+    /// `None` for [`NativeViewPlacement::Under`] draws (which host via DirectComposition) or if
+    /// rounding collapses either the clip or inner rectangle to zero area.
     #[inline]
     pub(crate) fn from_draw(draw: &NativeViewDraw) -> Option<Self> {
+        if draw.placement != NativeViewPlacement::Above {
+            return None;
+        }
         let (clip_rect, inner_rect) = clip_and_inner_physical(draw.rect, draw.clip);
         if clip_rect.is_empty() || inner_rect.is_empty() {
             return None;
@@ -401,4 +406,97 @@ pub(crate) const fn classify_tab_key(
         return None;
     }
     Some(FocusDir::from_back(shift))
+}
+
+/// Target DirectComposition visual geometry and styling for one visible
+/// [`NativeViewPlacement::Under`] slot, in window physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DcompUnderState {
+    pub(crate) view_id: NativeViewId,
+    /// Outer clipping visual origin `[x, y]` in window physical pixels.
+    pub(crate) clip_origin: [f32; 2],
+    /// Outer clipping rectangle size `[w, h]` in physical pixels.
+    pub(crate) clip_size: [f32; 2],
+    /// Inner container visual offset `[rect.x - clip.x, rect.y - clip.y]` relative to the outer
+    /// clipping visual so scroll/ancestor clips never resize or shift hosted content.
+    pub(crate) inner_offset: [f32; 2],
+    /// Full unclipped inner container size `[rect.w, rect.h]` in physical pixels.
+    pub(crate) inner_size: [f32; 2],
+    /// Clamped corner radius in physical pixels (`0.0` for square corners).
+    pub(crate) radius: f32,
+    /// Effective opacity in `0.0..=1.0`.
+    pub(crate) opacity: f32,
+}
+
+impl DcompUnderState {
+    /// Converts one physical-pixel [`NativeViewDraw`] into its DirectComposition under-visual
+    /// target state, returning `None` for `Above` draws, non-finite coordinates, zero-area
+    /// boxes, or dimmed-out opacity (`<= 0.001`).
+    #[inline]
+    pub(crate) fn from_draw(draw: &NativeViewDraw) -> Option<Self> {
+        if draw.placement != NativeViewPlacement::Under {
+            return None;
+        }
+        if !draw.rect.iter().all(|v| v.is_finite()) || !draw.opacity.is_finite() {
+            return None;
+        }
+        let opacity = draw.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 {
+            return None;
+        }
+        let rx = sanitize_px(draw.rect[0]);
+        let ry = sanitize_px(draw.rect[1]);
+        let rw = sanitize_px(draw.rect[2]).max(0.0);
+        let rh = sanitize_px(draw.rect[3]).max(0.0);
+        if rw <= 0.0 || rh <= 0.0 {
+            return None;
+        }
+        let (cx, cy, cw, ch) = match draw.clip {
+            Some(c) => {
+                if !c.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                (
+                    sanitize_px(c[0]),
+                    sanitize_px(c[1]),
+                    sanitize_px(c[2]).max(0.0),
+                    sanitize_px(c[3]).max(0.0),
+                )
+            }
+            None => (rx, ry, rw, rh),
+        };
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let max_radius = 0.5 * rw.min(rh);
+        let radius = if draw.radius.is_finite() && draw.radius > 0.0 {
+            draw.radius.min(max_radius)
+        } else {
+            0.0
+        };
+        Some(Self {
+            view_id: draw.view_id,
+            clip_origin: [cx, cy],
+            clip_size: [cw, ch],
+            inner_offset: [rx - cx, ry - cy],
+            inner_size: [rw, rh],
+            radius,
+            opacity,
+        })
+    }
+}
+
+/// Whether `opacity` requires an `IDCompositionEffectGroup` on the outer clipping visual.
+#[inline]
+pub(crate) fn dcomp_needs_opacity_effect(opacity: f32) -> bool {
+    opacity < 0.999
+}
+
+/// Builds the deduplicated back-to-front DirectComposition under-visual plan from a frame's
+/// native view draws (last draw wins per [`NativeViewId`], preserving painter's Z-order).
+pub(crate) fn dcomp_under_plan_from_draws(draws: &[NativeViewDraw]) -> Vec<DcompUnderState> {
+    dedup_last_indices(draws)
+        .into_iter()
+        .filter_map(|idx| DcompUnderState::from_draw(&draws[idx]))
+        .collect()
 }

@@ -56,6 +56,7 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
         Env::new(true, 1.0),
     );
     settle(&mut rt);
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweep pointer across enabled and disabled rows and leave the popup.
@@ -80,6 +81,7 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
     let moved = find_el(&rt, "def-option-0").is_none_or(|e| e.rect[1] < before_y - 10.0);
     assert!(moved, "wheel scroll should advance the viewport");
     assert_eq!(builds.get(), settled, "default PopupList wheel scroll must not commit");
+    rt.check_live_only(true);
 
     // Keyboard/app active updates still reveal offscreen rows and update item_selected.
     rt.update(|s, _| s.active = Some(35));
@@ -87,6 +89,13 @@ fn default_popup_list_hover_and_wheel_scroll_cause_zero_view_commits() {
     let active_row = find_el(&rt, "def-option-35").expect("row 35 revealed");
     assert!(active_row.item_selected);
     assert!(active_row.fill.a > 0.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (ax, ay) = rt.find("def-option-35").expect("row 35");
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
@@ -147,6 +156,7 @@ fn stationary_pointer_wheel_scroll_suppresses_hover_callbacks_and_commits() {
     assert_eq!(rt.state.hovers, vec![Some(0)], "scroll under stationary pointer must not fire on_hover_change");
     assert_eq!(builds.get(), before_builds, "suppressed scroll hover must not commit the view");
     assert!(rt.live_only_events() > before_skips, "suppressed scroll hover must call tx.live_only()");
+    rt.check_live_only(true);
 
     // After scrolling stops, a real pointer move onto a visible row fires callbacks again.
     let next_row = rt
@@ -169,6 +179,7 @@ fn stationary_pointer_wheel_scroll_suppresses_hover_callbacks_and_commits() {
     rt.pointer_move(360.0, 360.0);
     settle(&mut rt);
     assert_eq!(rt.state.hovers.last().copied(), Some(None));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
@@ -238,4 +249,63 @@ fn on_active_tx_and_on_hover_change_tx_support_live_only_without_commits() {
     rt.pointer_move(x3, y3);
     rt.frame(1.0 / 60.0);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}
+
+#[test]
+fn clicking_disabled_row_with_on_hover_change_preserves_outside_text_edit_focus() {
+    use rune::{TextEdit, TextStyle, text_input};
+
+    struct S {
+        editor: TextEdit,
+        hovers: Vec<Option<usize>>,
+        chosen: Vec<String>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        PopupList::<S>::new("hov-focus", "editor")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(200.0)
+            .max_height(168.0)
+            .items(make_items(4))
+            .active(Some(0))
+            .on_hover_change(|s: &mut S, h| s.hovers.push(h))
+            .on_choose(|s: &mut S, id, _| s.chosen.push(id.to_owned()))
+            .build(&k, &mut layer);
+        let field = text_input(&s.editor, TextStyle::new(13.0, 400.0))
+            .key("editor")
+            .absolute(20.0, 20.0)
+            .size(180.0, 28.0)
+            .single_line()
+            .on_edit(|s: &mut S| &mut s.editor);
+        root(el().w_full().h_full().child(field), layer)
+    }
+
+    let mut editor = TextEdit::new("hello");
+    editor.focused = true;
+    let mut rt = Runtime::new(
+        S { editor, hovers: Vec::new(), chosen: Vec::new() },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(rt.state.editor.focused);
+
+    // Hover enabled row 0, then disabled row 2, then click disabled row 2:
+    // hover reports None on entry, no item is chosen, and the outside TextEdit stays focused.
+    let (x0, y0) = rt.find("hov-focus-option-0").expect("row 0");
+    let (x2, y2) = rt.find("hov-focus-option-2").expect("disabled row 2");
+    rt.pointer_move(x0, y0);
+    settle(&mut rt);
+    rt.pointer_move(x2, y2);
+    settle(&mut rt);
+    assert_eq!(rt.state.hovers, vec![Some(0), None]);
+
+    rt.pointer_down(x2, y2);
+    rt.pointer_up(x2, y2);
+    settle(&mut rt);
+    assert!(rt.state.chosen.is_empty(), "disabled row must not choose");
+    assert!(rt.state.editor.focused, "clicking disabled row with on_hover_change must not blur outside TextEdit");
 }

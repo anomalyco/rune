@@ -21,6 +21,9 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        let fallback = false;
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
         Self::try_picked_with_fallback_for(
             instance,
@@ -180,7 +183,7 @@ impl Gpu {
         let mut candidates: Vec<Candidate> = Vec::new();
         let (mut widened, mut tried_gl, mut saw_software_fallback) = (false, false, false);
         let enumerate = |inst: &wgpu::Instance, tried: &[Candidate], saw_sw: &mut bool| {
-            let list = pollster::block_on(inst.enumerate_adapters(Self::default_backends()));
+            let list = rune_core::task::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
             if effective_hardware_only {
@@ -360,24 +363,42 @@ impl Gpu {
         crate::gpu::limits::apply(base, adapter_limits, required_features)
     }
 
+    /// Optional wgpu device features Rune asks for whenever the adapter advertises them.
+    ///
+    /// Intersected with `adapter.features()` via [`crate::gpu::experimental::resolve`] so downlevel
+    /// adapters without optional formats (for example GLES without 16-bit normalized textures) still
+    /// create devices cleanly.
     #[cfg(not(target_arch = "wasm32"))]
-    fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    fn default_optional_features(wanted: wgpu::Features) -> wgpu::Features {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
-        let optional_features = wgpu::Features::TIMESTAMP_QUERY
+        let features = wgpu::Features::TIMESTAMP_QUERY
             | wgpu::Features::DUAL_SOURCE_BLENDING
             | wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC
-            | wanted
-            | crate::gpu::backend::free_features(adapter);
+            | wanted;
+        // 10-bit P010 video planes (`R16Unorm` / `Rg16Unorm`) for `NativeSurface::push_bytes` and
+        // hardware decoders on wgpu devices.
+        #[cfg(feature = "media")]
+        let features = features | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
+        #[cfg(all(feature = "media", target_os = "linux"))]
+        let features = features | wgpu::Features::TEXTURE_FORMAT_NV12 | wgpu::Features::TEXTURE_FORMAT_P010;
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        let optional_features = optional_features | wgpu::Features::PIPELINE_CACHE;
+        let features = features | wgpu::Features::PASSTHROUGH_SHADERS;
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        let features = features | wgpu::Features::PIPELINE_CACHE;
+        features
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
+        let optional_features = Self::default_optional_features(wanted)
+            | crate::gpu::backend::free_features(adapter);
         let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), optional_features);
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
-        let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let made = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
             required_limits,
@@ -453,6 +474,79 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
+        rune_core::task::block_on(instance.enumerate_adapters(Self::default_backends()))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::Gpu;
+
+    #[test]
+    fn default_optional_features_requests_media_formats_and_intersects_with_adapter() {
+        let optional = Gpu::default_optional_features(wgpu::Features::empty());
+        assert_eq!(
+            optional.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            cfg!(feature = "media"),
+        );
+        assert_eq!(
+            optional.contains(wgpu::Features::TEXTURE_FORMAT_NV12),
+            cfg!(all(feature = "media", target_os = "linux")),
+        );
+        assert_eq!(
+            optional.contains(wgpu::Features::TEXTURE_FORMAT_P010),
+            cfg!(all(feature = "media", target_os = "linux")),
+        );
+        assert_eq!(
+            optional.contains(wgpu::Features::PIPELINE_CACHE),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
+        );
+
+        // Explicit compositor features pass through alongside Rune's optional defaults.
+        let with_wanted = Gpu::default_optional_features(wgpu::Features::POLYGON_MODE_LINE);
+        assert!(with_wanted.contains(wgpu::Features::POLYGON_MODE_LINE));
+        assert_eq!(
+            with_wanted.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            cfg!(feature = "media"),
+        );
+
+        // Supported adapters retain 16-bit norm (and Linux NV12/P010) without experimental opt-in.
+        let supported_adapter = wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::TEXTURE_FORMAT_NV12
+            | wgpu::Features::TEXTURE_FORMAT_P010;
+        let (required_supported, exp_supported) = crate::gpu::experimental::resolve_with(
+            supported_adapter,
+            optional,
+            wgpu::ExperimentalFeatures::disabled(),
+        );
+        assert!(!exp_supported.is_enabled());
+        assert!(required_supported.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert_eq!(
+            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            cfg!(feature = "media"),
+        );
+        assert_eq!(
+            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_NV12),
+            cfg!(all(feature = "media", target_os = "linux")),
+        );
+        assert_eq!(
+            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_P010),
+            cfg!(all(feature = "media", target_os = "linux")),
+        );
+
+        // Downlevel adapters (such as GLES without 16-bit normalized formats) drop unsupported
+        // optional bits cleanly instead of failing `request_device`.
+        let downlevel_adapter = wgpu::Features::TIMESTAMP_QUERY;
+        let (required_downlevel, exp_downlevel) = crate::gpu::experimental::resolve_with(
+            downlevel_adapter,
+            optional,
+            wgpu::ExperimentalFeatures::disabled(),
+        );
+        assert!(!exp_downlevel.is_enabled());
+        assert!(required_downlevel.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_NV12));
+        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_P010));
     }
 }

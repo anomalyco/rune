@@ -8,25 +8,225 @@ use super::*;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn fx_hash_step(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+/// Hashes an 8-byte-aligned prefix slice into an intermediate FxHash state so splice edits
+/// compute both pre- and post-edit full-document hashes while scanning the unchanged prefix once.
+#[inline]
+pub(crate) fn fx_hash_aligned_prefix(bytes: &[u8]) -> u64 {
+    debug_assert_eq!(bytes.len() % 8, 0);
+    let mut h = 0u64;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        h = fx_hash_step(h, u64::from_le_bytes(chunk));
+    }
+    h
+}
+
+/// Finishes an FxHash started by [`fx_hash_aligned_prefix`] over the remaining tail bytes and
+/// total byte length; bit-for-bit identical to [`fx_hash_bytes`] over the full slice.
+#[inline]
+pub(crate) fn fx_hash_from_prefix(mut h: u64, tail_bytes: &[u8], total_len: usize) -> u64 {
+    let (chunks, rem) = tail_bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        h = fx_hash_step(h, u64::from_le_bytes(chunk));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = fx_hash_step(h, u64::from_le_bytes(tail));
+    }
+    fx_hash_step(h, total_len as u64)
+}
+
+/// Finishes two FxHashes from a shared aligned-prefix state `h` by interleaving their 8-byte
+/// chunk streams so both serial dependency chains execute in parallel on out-of-order CPUs.
+/// Bit-for-bit identical to calling [`fx_hash_from_prefix`] independently on each tail.
+#[inline]
+pub(crate) fn fx_hash_pair_from_prefix(
+    h: u64,
+    tail_a: &[u8],
+    total_len_a: usize,
+    tail_b: &[u8],
+    total_len_b: usize,
+) -> (u64, u64) {
+    let (chunks_a, _) = tail_a.as_chunks::<8>();
+    let (chunks_b, _) = tail_b.as_chunks::<8>();
+    let (mut ha, mut hb) = (h, h);
+    for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
+        ha = fx_hash_step(ha, u64::from_le_bytes(ca));
+        hb = fx_hash_step(hb, u64::from_le_bytes(cb));
+    }
+    let done = chunks_a.len().min(chunks_b.len()) * 8;
+    (
+        fx_hash_from_prefix(ha, &tail_a[done..], total_len_a),
+        fx_hash_from_prefix(hb, &tail_b[done..], total_len_b),
+    )
+}
+
+/// Fast, zero-allocation 64-bit FxHash over raw UTF-8 bytes for content fingerprinting.
+#[inline]
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    fx_hash_from_prefix(0, bytes, bytes.len())
+}
+
+/// Stable per-[`TextEdit`] model identity decoupled from `Arc<History>` so detached
+/// [`TextEdit::view_snapshot`] values preserve focus routing (`same_model` / `weak_history` /
+/// `matches_history`) without sharing or bumping strong/weak counts on the mutable undo stack.
+#[derive(Clone)]
+pub(super) struct ModelIdentity {
+    id: u64,
+    anchor: Arc<History>,
+}
+
+impl Default for ModelIdentity {
+    fn default() -> Self {
+        static NEXT_MODEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { id, anchor: Arc::default() }
+    }
+}
+
+impl PartialEq for ModelIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl ModelIdentity {
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(super) fn same_model(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    #[inline]
+    pub(super) fn clone_from_identity(&mut self, other: &Self) {
+        if self.id == other.id && Arc::ptr_eq(&self.anchor, &other.anchor) {
+            return;
+        }
+        self.id = other.id;
+        self.anchor = Arc::clone(&other.anchor);
+    }
+
+    #[inline]
+    pub(super) fn weak_anchor(&self) -> std::sync::Weak<History> {
+        Arc::downgrade(&self.anchor)
+    }
+
+    #[inline]
+    pub(super) fn matches_anchor(&self, weak: &std::sync::Weak<History>) -> bool {
+        weak.ptr_eq(&Arc::downgrade(&self.anchor))
+    }
+}
+
+/// Byte-level splice coordinates and pre/post content hashes of the most recent single-range text
+/// edit on a [`TextEdit`], allowing downstream paragraph layout caches to verify document identity
+/// and locate the dirty range in O(1) without keeping a duplicate copy of the document string.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastEdit {
+    pub prev_rev: u64,
+    pub new_rev: u64,
+    pub prev_hash: u64,
+    pub new_hash: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
 /// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
 /// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
 #[derive(Clone, Copy, Default)]
-pub(super) struct EditRevision(u64);
+pub(super) struct EditRevision {
+    rev: u64,
+    last_edit: Option<LastEdit>,
+    /// Last computed `(byte_len, fx_hash)` for `TextEdit::text` at `rev`.
+    cached_hash: Option<(usize, u64)>,
+    /// True only when `cached_hash` was freshly certified on a detached snapshot that external
+    /// callers cannot mutate via `pub TextEdit.text`.
+    certified: bool,
+}
 
 impl EditRevision {
     #[inline]
     pub(super) fn get(self) -> u64 {
-        self.0
+        self.rev
+    }
+
+    #[inline]
+    pub(super) fn last_edit(self) -> Option<LastEdit> {
+        self.last_edit
+    }
+
+    #[inline]
+    pub(super) fn cached_hash(self, len: usize) -> Option<u64> {
+        self.cached_hash.and_then(|(l, h)| (l == len).then_some(h))
+    }
+
+    #[inline]
+    pub(super) fn certified_hash(self, len: usize) -> Option<u64> {
+        self.certified.then(|| self.cached_hash(len)).flatten()
+    }
+
+
+    #[inline]
+    pub(super) fn set_certified_hash(&mut self, len: usize, hash: u64) {
+        self.cached_hash = Some((len, hash));
+        self.certified = true;
+    }
+
+    #[inline]
+    pub(super) fn detached(self) -> Self {
+        Self { certified: false, ..self }
     }
 
     #[inline]
     pub(super) fn bump(&mut self) {
-        self.0 = self.0.saturating_add(1);
+        self.rev = self.rev.saturating_add(1);
+        self.last_edit = None;
+        self.cached_hash = None;
+        self.certified = false;
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        let prev_rev = self.rev;
+        let new_rev = prev_rev.saturating_add(1);
+        self.rev = new_rev;
+        self.cached_hash = Some((new_len, new_hash));
+        self.certified = false;
+        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
+            }
+            _ => None,
+        };
     }
 
     #[inline]
     pub(super) fn reset(&mut self) {
-        self.0 = 0;
+        self.rev = 0;
+        self.last_edit = None;
+        self.cached_hash = None;
+        self.certified = false;
     }
 }
 
@@ -61,6 +261,69 @@ pub enum Masking {
 }
 
 impl TextEdit {
+    /// Monotonic revision counter bumped whenever the field's text bytes or secure/revealed
+    /// masking change.
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_rev.get()
+    }
+
+    /// Byte-level splice coordinates of the most recent single-range text edit, when available.
+    #[doc(hidden)]
+    #[inline]
+    pub fn last_edit(&self) -> Option<LastEdit> {
+        self.content_rev.last_edit()
+    }
+
+    /// Stable per-model identifier preserved across `clone()` and `view_snapshot()`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.identity.id()
+    }
+
+    /// Zero-allocation `(byte_len, fx_hash)` fingerprint of `self.text` for exact text-change
+    /// detection without cloning or wiping the buffer. Always hashes live bytes so out-of-band
+    /// writes to `pub TextEdit.text` are detected immediately.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_fingerprint(&self) -> (usize, u64) {
+        (self.text.len(), fx_hash_bytes(self.text.as_bytes()))
+    }
+
+    /// Raw 64-bit FxHash matching [`Self::text_fingerprint`] for debug verification.
+    #[doc(hidden)]
+    #[inline]
+    pub fn hash_bytes(bytes: &[u8]) -> u64 {
+        fx_hash_bytes(bytes)
+    }
+
+
+    /// Returns the last cached `fx_hash` when `self.text.len()` still matches its recorded length.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cached_text_hash(&self) -> Option<u64> {
+        self.content_rev.cached_hash(self.text.len())
+    }
+
+    /// Computes `fx_hash_bytes(&self.text)` once and marks this detached snapshot's hash certified
+    /// for downstream shape-keying, layout hint verification, and caret-follow checks.
+    #[doc(hidden)]
+    #[inline]
+    pub fn certify_text_hash(&mut self) -> u64 {
+        let len = self.text.len();
+        let hash = fx_hash_bytes(self.text.as_bytes());
+        self.content_rev.set_certified_hash(len, hash);
+        hash
+    }
+
+    /// Returns the certified `fx_hash` stamped by [`Self::certify_text_hash`], when valid.
+    #[doc(hidden)]
+    #[inline]
+    pub fn certified_text_hash(&self) -> Option<u64> {
+        self.content_rev.certified_hash(self.text.len())
+    }
+
     #[doc(hidden)]
     pub fn masking(&self) -> Masking {
         match (self.secure, self.revealed) {
@@ -88,7 +351,7 @@ impl TextEdit {
         }
         self.secure = secure;
         if secure {
-            self.history = Arc::default();
+            self.history = history::empty_history();
             if self.group.is_open() {
                 self.group = Group::Unrecorded;
             }

@@ -18,7 +18,10 @@ pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &s
     let mark = match status {
         Some(TabItemStatus::Busy) => Some((st.busy)(k)),
         Some(TabItemStatus::Saved) => Some(icon(k.glyph.check, k.text_size(14.0)).key(format!("tab-saved-{id}")).color(k.c.success.fg)),
-        Some(s) if !icon_only => Some(el().size(DOT, DOT).radius(DOT / 2.0).fill(dot_color(Some(s), k))),
+        Some(s) if !icon_only => {
+            let d = k.text_size(DOT);
+            Some(el().size(d, d).radius(d / 2.0).fill(dot_color(Some(s), k)))
+        }
         _ => None,
     };
     // An icon-only tab that isn't active has no close button, even under the pointer: a press

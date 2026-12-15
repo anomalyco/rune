@@ -11,11 +11,12 @@ use crate::runtime::virtual_list::enclosing_growth::{EnclosingGrowth, GrowthLink
 /// writes that back into its model. A remount re-collects only the row the keyboard focus is on,
 /// which a disabled list cannot have: disabling one is a view change that re-measures, which
 /// clears the request here, so the row a later remount builds reads `focused = false`.
-pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
-    collect_virtual_inputs_in(el, parent, index, inert, false, false, inputs);
+pub(in crate::runtime) fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, in_secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
+    collect_virtual_inputs_in(el, parent, index, inert, false, false, in_secure, inputs);
 }
 
-fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
+#[allow(clippy::too_many_arguments)]
+fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, read_only: bool, local_only: bool, secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     // Most offscreen rows hold no focused field; find that out before building any paths.
     if !crate::memo::has_focused_input(el) {
         return;
@@ -25,6 +26,7 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
+    let secure = secure || el.cold.a11y.secure;
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
     // A memo's shared children are skipped whole when none is a focused field.
     let skip = el.memo_children().filter(|m| !m.focused_input).map_or(0, |m| m.children.len());
@@ -37,11 +39,12 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
         if inert || el.cold.focus.opt_out { input.edit.focused = false; }
         if read_only { input.read_only = true; }
+        if secure { input.secure = true; }
         input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
     }
     for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, inputs);
+        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, secure, inputs);
     }
 }
 
@@ -89,7 +92,7 @@ impl RuntimeCore {
 /// viewport each windows against, as `window_tree` would find them. False when one can't be
 /// windowed without expanding: a list built from children, or a memo given extra children.
 #[derive(Clone, Copy)]
-pub(in crate::runtime::commit) struct ScrollCtx<'a> {
+pub(in crate::runtime) struct ScrollCtx<'a> {
     pub(in crate::runtime::commit::measure) path: &'a str,
     pub(in crate::runtime::commit::measure) sticky: bool,
     pub(super) axes: crate::el::ScrollAxes,
@@ -118,6 +121,7 @@ pub(super) struct AxisScrollCtx<'a> {
     pub(super) y: Option<ScrollCtx<'a>>,
     pub(super) x: Option<ScrollCtx<'a>>,
     pub(super) inherited_instant: bool,
+    pub(super) in_whole_rows: bool,
 }
 
 impl<'a> ScrollCtx<'a> {
@@ -147,6 +151,7 @@ impl<'a> AxisScrollCtx<'a> {
                 y: sc.axes.y().then_some(sc),
                 x: sc.axes.x().then_some(sc),
                 inherited_instant: false,
+                in_whole_rows: false,
             },
             None => Self::default(),
         }
@@ -213,6 +218,7 @@ impl<'a> AxisScrollCtx<'a> {
             y,
             x: self.x,
             inherited_instant: el_instant,
+            in_whole_rows: el.cold.above.is_none() && el.cold.scroll.is_none() && self.in_whole_rows,
         }
     }
 
@@ -277,8 +283,9 @@ impl<'a> AxisScrollCtx<'a> {
                     | taffy::style::FlexDirection::RowReverse
             );
         let sole_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
+        let next_instant = self.el_instant(el);
         let el_is_growth_stack = el.cold.growth.is_some()
-            && !self.inherited_instant
+            && !next_instant
             && !(is_virtual
                 && (el.cold.virtual_grid.is_some_and(|g| g.is_active())
                     || crate::el::virtual_list::resolve_horizontal(el, self.effective_axes())));
@@ -297,6 +304,8 @@ impl<'a> AxisScrollCtx<'a> {
             pending_growth_stack: None,
             ..sc
         };
+        let next_whole_rows = (self.in_whole_rows && el.cold.above.is_none() && el.cold.scroll.is_none())
+            || el.style.whole_rows_column();
         let next = match el.cold.scroll {
             Some(s) => {
                 let fresh = ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound, flow);
@@ -305,13 +314,15 @@ impl<'a> AxisScrollCtx<'a> {
                 Self {
                     y: if axes.y() { Some(fresh_y) } else { self.y.map(inherit_y) },
                     x: if axes.x() { Some(fresh) } else { self.x.map(inherit_x) },
-                    inherited_instant: self.inherited_instant,
+                    inherited_instant: next_instant,
+                    in_whole_rows: next_whole_rows,
                 }
             }
             None => Self {
                 y: self.y.map(inherit_y),
                 x: self.x.map(inherit_x),
-                inherited_instant: self.inherited_instant,
+                inherited_instant: next_instant,
+                in_whole_rows: next_whole_rows,
             },
         };
         (next, sole_idx)
@@ -323,6 +334,7 @@ impl<'a> AxisScrollCtx<'a> {
             y: self.y.map(|sc| ScrollCtx { sole_child: sc.sole_child && is_sole_in_flow, ..sc }),
             x: self.x.map(|sc| ScrollCtx { sole_child: sc.sole_child && is_sole_in_flow, ..sc }),
             inherited_instant: self.inherited_instant,
+            in_whole_rows: self.in_whole_rows,
         }
     }
 }
@@ -380,6 +392,7 @@ pub(super) struct OwnedAxisScrollCtx {
     y: Option<OwnedScrollCtx>,
     x: Option<OwnedScrollCtx>,
     inherited_instant: bool,
+    in_whole_rows: bool,
 }
 
 impl OwnedAxisScrollCtx {
@@ -388,6 +401,7 @@ impl OwnedAxisScrollCtx {
             y: c.y.map(OwnedScrollCtx::from_ctx),
             x: c.x.map(OwnedScrollCtx::from_ctx),
             inherited_instant: c.inherited_instant,
+            in_whole_rows: c.in_whole_rows,
         }
     }
     pub(super) fn as_ref(&self) -> AxisScrollCtx<'_> {
@@ -395,6 +409,7 @@ impl OwnedAxisScrollCtx {
             y: self.y.as_ref().map(OwnedScrollCtx::as_ref),
             x: self.x.as_ref().map(OwnedScrollCtx::as_ref),
             inherited_instant: self.inherited_instant,
+            in_whole_rows: self.in_whole_rows,
         }
     }
 }
@@ -439,7 +454,7 @@ pub(super) fn exact_need_for_virtual(
             return ExactNeed::All;
         }
     }
-    for (k, [vx, vy]) in &cold.scroll_flings {
+    for (k, [vx, vy], _) in &cold.scroll_flings {
         let vel = if v.horizontal { *vx } else { *vy };
         if vel.is_finite() && vel != 0.0 && matches_any(k) {
             return ExactNeed::All;

@@ -109,6 +109,12 @@ pub struct WheelEvent {
     /// is `true`), holds the raw vertical page count. `None` for point-precise deltas (trackpads,
     /// `DOM_DELTA_PIXEL`, touch pans).
     pub ticks: Option<f32>,
+    /// Raw horizontal wheel line-delta notches (positive moving content right), independent of OS
+    /// scroll-chars scaling (`SPI_GETWHEELSCROLLCHARS`) and distinct from Shift-routed vertical
+    /// deltas (`0.0` for vertical-only wheels). For browser `DOM_DELTA_PAGE` events
+    /// ([`Self::page`] is `true`), holds the raw horizontal page count. `None` for point-precise
+    /// deltas (trackpads, `DOM_DELTA_PIXEL` without a unique notch count, touch pans).
+    pub ticks_x: Option<f32>,
     /// Pre-shift vertical delta in view points when Shift re-routed a vertical wheel delta into
     /// [`Self::dx`]; `None` when no Shift re-routing occurred (fall back to [`Self::dy`]). Always
     /// in view points—never mixed with raw notch counts—and computed along the vertical axis for
@@ -169,6 +175,16 @@ impl WheelEvent {
         /// assert_eq!(WheelEvent::new(0.0, -12.0).ticks, None);
         /// ```
         ticks: Option<f32>;
+        /// Sets raw horizontal line-delta notches (`WheelEvent::ticks_x`).
+        ///
+        /// ```
+        /// use rune::WheelEvent;
+        ///
+        /// let ev = WheelEvent::new(-100.0, 0.0).ticks_x(Some(-1.0));
+        /// assert_eq!(ev.ticks_x, Some(-1.0));
+        /// assert_eq!(WheelEvent::new(-12.0, 0.0).ticks_x, None);
+        /// ```
+        ticks_x: Option<f32>;
         /// Sets the pre-shift vertical delta in view points (`WheelEvent::unrouted_dy`).
         ///
         /// ```
@@ -467,6 +483,13 @@ impl El {
         /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
         /// keep both fingers pinned to their world points.
         ///
+        /// Consumed continuous [`GesturePhase::Moved`] updates
+        /// (`(WheelEvent::precise || WheelEvent::touch) && !WheelEvent::notch`) snap layout commits
+        /// by default (matching [`El::on_drag`] `Move`); call [`Tx::animated`] to animate on a
+        /// spring. Discrete notched steps (`WheelEvent::notch`) and `Began` / `Ended` phases
+        /// animate by default unless the handler calls [`Tx::instant`], and declining (`false`)
+        /// never alters commit motion.
+        ///
         /// ```no_run
         /// # use rune::{El, MagnifyEvent, RotateEvent, WheelEvent, el};
         /// # struct Chart;
@@ -517,6 +540,12 @@ impl El {
         /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
         /// `dy / 200` for pixel-precise deltas.
         ///
+        /// Consumed continuous pinch [`GesturePhase::Moved`] updates (`!MagnifyEvent::wheel`) snap
+        /// layout commits by default (matching [`El::on_drag`] `Move`); call [`Tx::animated`] to
+        /// animate on a spring. Ctrl + wheel zooms (`MagnifyEvent::wheel`) and `Began` / `Ended`
+        /// phases animate by default unless the handler calls [`Tx::instant`], and declining
+        /// (`false`) never alters commit motion.
+        ///
         /// ```
         /// # use rune::{Cx, El, Env, MagnifyEvent, Runtime, TouchPhase, el};
         /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
@@ -564,6 +593,11 @@ impl El {
         /// `Ended`) lock the accepting `Began` handler until `Ended` even if the pointer or midpoint
         /// leaves its bounds; touchscreen rotation activates after an 8° angular slop with at least
         /// 16 pt between the fingers (slop subtracted on activation).
+        ///
+        /// Consumed [`GesturePhase::Moved`] updates snap layout commits by default (matching
+        /// [`El::on_drag`] `Move`); call [`Tx::animated`] to animate on a spring. `Began` /
+        /// `Ended` phases animate by default unless the handler calls [`Tx::instant`], and
+        /// declining (`false`) never alters commit motion.
         ///
         /// ```
         /// # use rune::{Cx, El, Env, GesturePhase, RotateEvent, Runtime, TouchPhase, el};

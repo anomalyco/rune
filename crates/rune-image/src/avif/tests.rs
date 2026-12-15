@@ -397,7 +397,7 @@ fn checked_rgba_bytes_enforces_dimensions_allocation_and_overflow() {
     assert_eq!(checked_rgba_bytes_raw(1usize << 31, 1usize << 31, u32::MAX, u64::MAX, u64::MAX), Err(too_large()));
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn rgba_rejects_oversized_avif_before_decoding() {
     let huge_seq = seq_hdr_reduced(16384, 16384, false, false);
@@ -422,7 +422,7 @@ fn preflight_enforces_caller_supplied_image_limits() {
     assert_eq!(check_limits_with(&avif, ImageLimits::new().with_max_pixels(0)), Err(too_large()));
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
@@ -568,7 +568,7 @@ fn avif_inspect_extracts_primary_colr_prof_and_ricc_profiles() {
     assert_eq!(inspect(&build_avif_with_colr(&[(1, b"pr")])), Ok(None));
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
@@ -660,7 +660,7 @@ fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec
     [&orig[..ftyp_len], &new_meta, mdat].concat()
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_corrupt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
@@ -690,7 +690,7 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
     assert_eq!(super::rgba(&corrupt_avif).unwrap().2, base_pixels);
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
@@ -769,4 +769,25 @@ fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
     let alpha_mono = seq_hdr_reduced(8192, 8192, false, true);
     let mono = build_avif(Some((8192, 8192)), &primary, Some((Some((8192, 8192)), &alpha_mono)));
     assert_eq!(check_limits(&mono), Ok(()));
+}
+
+#[test]
+fn avif_container_probing_works_without_rav1d() {
+    let seq = seq_hdr_reduced(64, 32, false, false);
+    let avif = build_avif(Some((64, 32)), &seq, None);
+    assert!(is_avif(&avif));
+    assert_eq!(super::dimensions_with_limits(&avif, ImageLimits::new()), Ok((64, 32)));
+    assert_eq!(super::upright_size(&avif, 64, 32), Some([64, 32]));
+    let (info, format) = crate::probe_raster_with_format(&avif, ImageLimits::new()).unwrap();
+    assert_eq!(format, crate::RasterFormat::Avif);
+    assert_eq!(info, crate::RasterInfo { encoded_size: [64, 32], upright_size: Some([64, 32]) });
+}
+
+#[cfg(all(feature = "avif", target_arch = "arm"))]
+#[test]
+fn avif_decode_returns_unsupported_error_on_32bit_arm() {
+    let seq = seq_hdr_reduced(16, 16, false, false);
+    let avif = build_avif(Some((16, 16)), &seq, None);
+    let err = super::rgba(&avif).unwrap_err();
+    assert!(err.0.contains("32-bit ARM"), "unexpected error: {err}");
 }

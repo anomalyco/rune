@@ -373,23 +373,23 @@ impl WebExternalImage {
         validate_web_external_size(size)
     }
 
-    pub(crate) fn to_wgpu_source(&self) -> Result<wgpu::ExternalImageSource, String> {
+    pub(crate) fn to_wgpu_source(&self) -> Result<rune_gpu::ExternalImageSource, String> {
         let Some(handle) = self.source.handle.as_ref() else {
             return Err("web external image handle was already released".into());
         };
         Ok(match handle {
             ExternalHandle::VideoFrame(vf) => {
-                wgpu::ExternalImageSource::VideoFrame(Clone::clone(vf))
+                rune_gpu::ExternalImageSource::VideoFrame(Clone::clone(vf))
             }
-            ExternalHandle::ImageBitmap(bmp) => wgpu::ExternalImageSource::ImageBitmap(bmp.clone()),
+            ExternalHandle::ImageBitmap(bmp) => rune_gpu::ExternalImageSource::ImageBitmap(bmp.clone()),
             ExternalHandle::HtmlCanvas(canvas) => {
-                wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone())
+                rune_gpu::ExternalImageSource::HTMLCanvasElement(canvas.clone())
             }
             ExternalHandle::OffscreenCanvas(canvas) => {
-                wgpu::ExternalImageSource::OffscreenCanvas(canvas.clone())
+                rune_gpu::ExternalImageSource::OffscreenCanvas(canvas.clone())
             }
             ExternalHandle::HtmlVideo(video) => {
-                wgpu::ExternalImageSource::HTMLVideoElement(video.clone())
+                rune_gpu::ExternalImageSource::HTMLVideoElement(video.clone())
             }
         })
     }

@@ -242,11 +242,15 @@ fn main() {
                 query.focused = true;
                 Launcher { query, picked: 0, me, notes: notes_handle, cache: None, icons: Vec::new() }
             })
-            .global_shortcut("cmd+space", |s, _| {
+            .global_shortcut("cmd+space", |s, tx| {
                 s.me.place(DisplayTarget::Primary, OverlayPlacement::Edge {
                     edge: ScreenEdge::Top, margin: 150.0, align: Align::Center, inset: 0.0,
                 });
-                s.me.show();
+                if let Some(token) = tx.activation_token() {
+                    s.me.activate(token);
+                } else {
+                    s.me.open();
+                }
             })
             .on_focus(|_, focused, tx| if !focused { tx.close_window() });
         let launcher_options = if cfg!(target_os = "macos") {

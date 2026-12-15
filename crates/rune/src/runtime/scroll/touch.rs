@@ -9,6 +9,12 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 /// trackpad pans and anchor-shift alignment.
 pub(in crate::runtime) const RUBBER_COEFF: f64 = 0.55;
 pub(in crate::runtime) const RUBBER_DIM: f64 = 300.0;
+/// Elastic stretch divisor for macOS host-momentum trackpad overscroll (`over / 20.0`).
+pub(in crate::runtime) const HOST_TRACKPAD_STRETCH_DIV: f64 = 20.0;
+/// Critically damped rebound angular frequency (rad/s) for touch and synthesized trackpad pans.
+pub(in crate::runtime) const TOUCH_REBOUND_OMEGA: f64 = 14.0;
+/// Critically damped rebound angular frequency (rad/s) for macOS host-momentum trackpad bounces.
+pub(in crate::runtime) const HOST_REBOUND_OMEGA: f64 = 12.5;
 /// Minimum coast velocity (logical pt/s) at which a touch-down catches a scrolling viewport
 /// instead of pressing the content beneath it. Slower tail settling stays tappable so users
 /// never hit dead taps as a list finishes coasting.
@@ -80,13 +86,59 @@ pub(in crate::runtime) fn inv_rubber_band(offset: f64, max: f64) -> f64 {
     edge + pulled.signum() * over
 }
 
+/// Elastic overscroll stretch curve and edge-return spring parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) enum StretchCurve {
+    /// Touch and Linux/BSD synthesized trackpad rubber-band (`RUBBER_COEFF` / `RUBBER_DIM`).
+    #[default]
+    Touch,
+    /// Host-momentum desktop trackpad (macOS AppKit) elastic stretch (`over / 20.0`).
+    HostTrackpad,
+}
+
+impl StretchCurve {
+    /// Applies this curve to raw target offset `to` against `[0.0, max]`.
+    #[inline]
+    pub(in crate::runtime) fn stretch(self, to: f64, max: f64) -> f64 {
+        match self {
+            Self::Touch => rubber_band(to, max),
+            Self::HostTrackpad => {
+                let edge = to.clamp(0.0, max);
+                edge + (to - edge) / HOST_TRACKPAD_STRETCH_DIV
+            }
+        }
+    }
+
+    /// Inverse of [`Self::stretch`], recovering the unbanded raw target offset from `offset`.
+    #[inline]
+    pub(in crate::runtime) fn inv_stretch(self, offset: f64, max: f64) -> f64 {
+        match self {
+            Self::Touch => inv_rubber_band(offset, max),
+            Self::HostTrackpad => {
+                let edge = offset.clamp(0.0, max);
+                let pulled = offset - edge;
+                if pulled == 0.0 { offset } else { edge + pulled * HOST_TRACKPAD_STRETCH_DIV }
+            }
+        }
+    }
+
+    /// Natural angular frequency `omega` (rad/s) for [`rebound_with`].
+    #[inline]
+    pub(in crate::runtime) const fn rebound_omega(self) -> f64 {
+        match self {
+            Self::Touch => TOUCH_REBOUND_OMEGA,
+            Self::HostTrackpad => HOST_REBOUND_OMEGA,
+        }
+    }
+}
+
 /// How an active [`TouchScroll`] owns a viewport axis during a virtual-list anchor shift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum TouchHold {
     /// No touch or phased trackpad pan owns this viewport and axis.
     None,
     /// A finger or trackpad holds or drags this viewport and axis (`Held` / `Dragging`).
-    Active,
+    Active(StretchCurve),
     /// The finger lifted and this viewport and axis is coasting or rebounding (`Coasting`).
     Coasting,
 }
@@ -97,13 +149,13 @@ pub(in crate::runtime) enum TouchHold {
 pub(in crate::runtime) enum TouchScroll {
     /// The finger is down on this viewport, before its pan picks an axis. `origin` is the
     /// offset it holds it at.
-    Held { id: NodeId, origin: f64, horizontal: bool },
+    Held { id: NodeId, origin: f64, horizontal: bool, curve: StretchCurve },
     /// The finger pans this viewport from `origin`, the offset it caught it at.
-    Dragging { id: NodeId, origin: f64, horizontal: bool },
+    Dragging { id: NodeId, origin: f64, horizontal: bool, curve: StretchCurve },
     /// The finger let go; the viewport settles on its own momentum or edge return.
     /// `touch_origin` is `true` for touchscreen lifts (`TOUCH_END_COAST_VEL = 10.0 pt/s`) and
-    /// `false` for synthesized phased trackpad coasts (`DEFAULT_END_COAST_VEL = 1.0 pt/s`).
-    Coasting { id: NodeId, horizontal: bool, touch_origin: bool },
+    /// `false` for phased trackpad coasts/rebounds (`DEFAULT_END_COAST_VEL = 1.0 pt/s`).
+    Coasting { id: NodeId, horizontal: bool, touch_origin: bool, curve: StretchCurve },
 }
 
 impl TouchScroll {
@@ -121,6 +173,13 @@ impl TouchScroll {
         }
     }
 
+    /// Elastic overscroll curve governing this hold, drag, or rebound.
+    pub(in crate::runtime) fn curve(self) -> StretchCurve {
+        match self {
+            Self::Held { curve, .. } | Self::Dragging { curve, .. } | Self::Coasting { curve, .. } => curve,
+        }
+    }
+
     /// The offset the finger holds or caught the viewport at, while it has it.
     fn origin(self) -> Option<f64> {
         match self {
@@ -130,17 +189,17 @@ impl TouchScroll {
     }
 
     /// Whether the finger has let go and the viewport settles on its own.
-    fn coasting(self) -> bool {
+    pub(in crate::runtime) fn coasting(self) -> bool {
         matches!(self, Self::Coasting { .. })
     }
 
     /// How `touch` currently owns viewport `id` on `horizontal`.
     pub(in crate::runtime) fn hold_for(touch: Option<Self>, id: NodeId, horizontal: bool) -> TouchHold {
         match touch {
-            Some(Self::Held { id: tid, horizontal: th, .. } | Self::Dragging { id: tid, horizontal: th, .. })
+            Some(Self::Held { id: tid, horizontal: th, curve, .. } | Self::Dragging { id: tid, horizontal: th, curve, .. })
                 if tid == id && th == horizontal =>
             {
-                TouchHold::Active
+                TouchHold::Active(curve)
             }
             Some(Self::Coasting { id: tid, horizontal: th, .. }) if tid == id && th == horizontal => {
                 TouchHold::Coasting
@@ -196,9 +255,9 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
         (current, TouchEvent::Down { across, vertical }) => {
             let caught = matches!((current, across), (Some(t), Some((id, _))) if t.horizontal() && t.id() == id);
             if caught {
-                *state = across.map(|(id, at)| TouchScroll::Held { id, origin: at, horizontal: true });
+                *state = across.map(|(id, at)| TouchScroll::Held { id, origin: at, horizontal: true, curve: StretchCurve::Touch });
             } else if let Some((id, at)) = vertical {
-                *state = Some(TouchScroll::Held { id, origin: at, horizontal: false });
+                *state = Some(TouchScroll::Held { id, origin: at, horizontal: false, curve: StretchCurve::Touch });
             }
             let mut effects = Effects::none();
             if let Some((id, _)) = across {
@@ -210,29 +269,29 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
             effects
         }
         (_, TouchEvent::Pan { horizontal: true, across: Some((id, at)), .. }) => {
-            *state = Some(TouchScroll::Dragging { id, origin: at, horizontal: true });
+            *state = Some(TouchScroll::Dragging { id, origin: at, horizontal: true, curve: StretchCurve::Touch });
             Effects::none()
         }
         (Some(t), TouchEvent::Pan { vertical: Some((id, at)), .. }) => {
             // A horizontal viewport the touch caught lets go, and the vertical one takes the pan.
             let origin = if t.horizontal() { at } else { t.origin().unwrap_or(at) };
-            *state = Some(TouchScroll::Dragging { id, origin, horizontal: false });
+            *state = Some(TouchScroll::Dragging { id, origin, horizontal: false, curve: StretchCurve::Touch });
             Effects::none()
         }
         (Some(t), TouchEvent::Pan { .. }) if t.horizontal() => {
-            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: true, touch_origin: true });
+            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: true, touch_origin: true, curve: t.curve() });
             Effects::none()
         }
         (_, TouchEvent::Pan { .. }) => Effects::none(),
         (Some(t), TouchEvent::Up { id, velocity, touch_origin }) => {
-            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: t.horizontal(), touch_origin });
+            *state = Some(TouchScroll::Coasting { id: t.id(), horizontal: t.horizontal(), touch_origin, curve: t.curve() });
             if Some(t.id()) == id {
                 Effects::one(TouchEffect::Fling { id: t.id(), horizontal: t.horizontal(), velocity, touch_origin })
             } else {
                 Effects::none()
             }
         }
-        (Some(TouchScroll::Dragging { id: held, origin, horizontal }), TouchEvent::Move { id, d }) if held == id => {
+        (Some(TouchScroll::Dragging { id: held, origin, horizontal, .. }), TouchEvent::Move { id, d }) if held == id => {
             Effects::one(TouchEffect::Pan { id, origin, horizontal, d })
         }
         (Some(t), TouchEvent::Tick { id, horizontal, overflow, dt }) if t.id() == id && t.horizontal() == horizontal => {
@@ -246,29 +305,35 @@ pub(in crate::runtime) fn step(state: &mut Option<TouchScroll>, event: TouchEven
             *state = None;
             Effects::none()
         }
-        (Some(TouchScroll::Held { id: held, origin, horizontal: h }), TouchEvent::AnchorShift { id, horizontal, delta })
+        (Some(TouchScroll::Held { id: held, origin, horizontal: h, curve }), TouchEvent::AnchorShift { id, horizontal, delta })
             if held == id && h == horizontal =>
         {
-            *state = Some(TouchScroll::Held { id: held, origin: origin + delta, horizontal: h });
+            *state = Some(TouchScroll::Held { id: held, origin: origin + delta, horizontal: h, curve });
             Effects::none()
         }
-        (Some(TouchScroll::Dragging { id: held, origin, horizontal: h }), TouchEvent::AnchorShift { id, horizontal, delta })
+        (Some(TouchScroll::Dragging { id: held, origin, horizontal: h, curve }), TouchEvent::AnchorShift { id, horizontal, delta })
             if held == id && h == horizontal =>
         {
-            *state = Some(TouchScroll::Dragging { id: held, origin: origin + delta, horizontal: h });
+            *state = Some(TouchScroll::Dragging { id: held, origin: origin + delta, horizontal: h, curve });
             Effects::none()
         }
         (_, _) => Effects::none(),
     }
 }
 
-/// A critically damped edge return, integrated exactly for variable frame times.
-pub(in crate::runtime) fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
+/// A critically damped edge return with angular frequency `omega` (rad/s), integrated exactly for
+/// variable frame times.
+pub(in crate::runtime) fn rebound_with(offset: f64, velocity: f32, target: f64, dt: f32, omega: f64) -> (f64, f32) {
     let dt = f64::from(dt);
     let displacement = offset - target;
-    let b = f64::from(velocity) + 14.0 * displacement;
-    let decay = (-14.0 * dt).exp();
-    (target + (displacement + b * dt) * decay, ((f64::from(velocity) - 14.0 * b * dt) * decay) as f32)
+    let b = f64::from(velocity) + omega * displacement;
+    let decay = (-omega * dt).exp();
+    (target + (displacement + b * dt) * decay, ((f64::from(velocity) - omega * b * dt) * decay) as f32)
+}
+
+/// Critically damped edge return at `TOUCH_REBOUND_OMEGA` (14.0 rad/s).
+pub(in crate::runtime) fn rebound(offset: f64, velocity: f32, target: f64, dt: f32) -> (f64, f32) {
+    rebound_with(offset, velocity, target, dt, TOUCH_REBOUND_OMEGA)
 }
 
 impl RuntimeCore {
@@ -402,8 +467,7 @@ impl RuntimeCore {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.halt();
-                        st.coast_elastic[1] = false;
-                        st.fling_snap[1] = false;
+                        st.clear_fling_axis(1);
                     }
                     self.cancel_glide_reveal_for(id);
                 }
@@ -414,8 +478,7 @@ impl RuntimeCore {
                             || st.fling_snap[0])
                     {
                         st.x.motion = XMotion::Rest;
-                        st.coast_elastic[0] = false;
-                        st.fling_snap[0] = false;
+                        st.clear_fling_axis(0);
                     }
                 }
                 TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
@@ -444,7 +507,7 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin)) {
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -454,6 +517,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.now_clock());
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
@@ -462,11 +526,10 @@ impl RuntimeCore {
                     let before = *offset;
                     let raw = origin + toward;
                     let clamped = raw.clamp(0.0, max);
-                    *offset = if allow_rubber { rubber_band(raw, max) } else { clamped };
+                    *offset = if allow_rubber { curve.stretch(raw, max) } else { clamped };
                     let moved = (*offset - before).abs() > 1e-6;
                     let axis = if horizontal { 0 } else { 1 };
-                    st.coast_elastic[axis] = false;
-                    st.fling_snap[axis] = false;
+                    st.clear_fling_axis(axis);
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved {
@@ -483,36 +546,23 @@ impl RuntimeCore {
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
-                    let trackpad_hold = match self.scroll.trackpad_state() {
-                        scroll_trackpad::State::Panning { id: tp_id, horizontal: tp_h, .. } => {
-                            tp_id == id && tp_h == horizontal
-                        }
-                        scroll_trackpad::State::Armed { .. } => {
-                            matches!(
-                                self.pointer.touch_scroll(),
-                                Some(TouchScroll::Held { id: tid, horizontal: th, .. })
-                                    if tid == id && th == horizontal
-                            )
-                        }
-                        scroll_trackpad::State::Idle => false,
-                    };
+                    let trackpad_hold = self.scroll.trackpad_state().holds_viewport(id, horizontal, self.pointer.touch_scroll());
                     let correction = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         let (offset, old_max) = st.axis(horizontal);
-                        let old_raw = inv_rubber_band(*offset, old_max);
+                        let old_raw = curve.inv_stretch(*offset, old_max);
                         let max = overflow.max(0.0);
                         // Direct finger drag stays rubber-banded under reduced motion so
-                        // pull-to-refresh still sees overscroll; synthesized trackpad holds,
-                        // per-viewport `OverscrollBehavior::None`, and deliberate settle cuts
-                        // still clamp while held (`Coast` skips the spring return on release).
+                        // pull-to-refresh still sees overscroll; trackpad holds, per-viewport
+                        // `OverscrollBehavior::None`, and deliberate settle cuts clamp while held.
                         if self.settled || !allow_rubber || (self.reduced_motion && trackpad_hold) {
                             *offset = offset.clamp(0.0, max);
                         }
-                        // Bounds can expand or shrink past the elastic edge mid-drag (for
-                        // example, a page joining below while held in bottom overscroll). Rebase
-                        // the raw pan origin so the next move continues from the held offset.
-                        let correction = inv_rubber_band(*offset, max) - old_raw;
+                        // Bounds can expand or shrink past the elastic edge mid-drag. Rebase the
+                        // raw pan origin so the next move continues from the held offset.
+                        let correction = curve.inv_stretch(*offset, max) - old_raw;
                         if horizontal { st.x.max = max; } else { st.max = max; }
                         let _ = mode::step(&mut st.mode, ModeEvent::Hold);
                         correction
@@ -524,6 +574,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::Coast { id, horizontal, overflow, dt, touch_origin } => {
                     if self.is_touch_viewport_hidden(id) { continue; }
+                    let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = {
@@ -534,19 +585,39 @@ impl RuntimeCore {
                         let (offset, max) = st.axis(horizontal);
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
+                        let host_impact = curve == StretchCurve::HostTrackpad
+                            && ((*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0));
                         let source = if self.reduced_motion || self.settled {
                             *offset = edge;
                             v = 0.0;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
-                        } else if *offset != edge {
+                        } else if *offset != edge || host_impact {
                             if allow_rubber {
-                                (*offset, v) = rebound(*offset, v, edge, dt);
-                                if (*offset - edge).abs() < 0.1 && v.abs() < 1.0 { *offset = edge; v = 0.0; }
+                                let prev_disp = *offset - edge;
+                                (*offset, v) = rebound_with(*offset, v, edge, dt, curve.rebound_omega());
+                                let disp = *offset - edge;
+                                let settled = match curve {
+                                    StretchCurve::Touch => disp.abs() < 0.1 && v.abs() < 1.0,
+                                    StretchCurve::HostTrackpad => {
+                                        (prev_disp != 0.0 && prev_disp * disp <= 0.0)
+                                            || (disp.abs() < 1.0
+                                                && disp * f64::from(v) <= 0.0
+                                                && !(host_impact && dt == 0.0))
+                                    }
+                                };
+                                if settled { *offset = edge; v = 0.0; }
                             } else {
                                 *offset = edge;
                                 v = 0.0;
                             }
-                            if dt > 0.0 || (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
+                            if dt > 0.0 || (*offset - before).abs() > 1e-6 || host_impact {
+                                crate::ScrollSource::EdgeReturn
+                            } else {
+                                crate::ScrollSource::None
+                            }
+                        } else if curve == StretchCurve::HostTrackpad {
+                            v = 0.0;
+                            crate::ScrollSource::None
                         } else {
                             let decay = (-SCROLL_DECAY * dt).exp();
                             let next = *offset + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
@@ -563,8 +634,8 @@ impl RuntimeCore {
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
                         let moved = (*offset - before).abs() > 1e-6;
-                        let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
-                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
+                        let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max || (host_impact && v != 0.0);
+                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge || (host_impact && v0 != 0.0), source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
                         (moving, moved && track_hand && dt > 0.0)
                     };

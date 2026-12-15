@@ -165,8 +165,12 @@ impl TextEdit {
             EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), parley::Affinity::Downstream), extend, false, layout),
             EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), parley::Affinity::Downstream), extend, true, layout),
             EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => self.set(self.line_edge(layout, false), extend),
-            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => self.set(self.line_edge(layout, true), extend),
+            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, false), extend);
+            }
+            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, true), extend);
+            }
             EditCmd::MoveToBeginningOfParagraph { extend } => self.set(self.paragraph_start(self.focus), extend),
             EditCmd::MoveToEndOfParagraph { extend } => self.set(self.paragraph_end(self.focus), extend),
             EditCmd::MoveParagraphBackward { extend } => {
@@ -265,12 +269,53 @@ impl TextEdit {
         out
     }
 
-    fn paragraph_start(&self, at: usize) -> usize {
+    pub(super) fn paragraph_start(&self, at: usize) -> usize {
         if self.is_masked() { 0 } else { input::str_line_edge(&self.text, at.min(self.text.len()), false) }
     }
 
     pub(super) fn paragraph_end(&self, at: usize) -> usize {
         if self.is_masked() { self.text.len() } else { input::str_line_edge(&self.text, at.min(self.text.len()), true) }
+    }
+
+    pub(super) fn paragraph_jump(&self, at: usize, down: bool, macos: bool) -> usize {
+        if self.is_masked() {
+            return if down { self.text.len() } else { 0 };
+        }
+        let b = self.text.as_bytes();
+        let at = at.min(b.len());
+        let crlf_end = |pos: usize| {
+            let nl = self.paragraph_end(pos);
+            if nl > pos && nl < b.len() && b[nl] == b'\n' && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+        };
+        let after_break = |end: usize| {
+            if b.get(end) == Some(&b'\r') && b.get(end + 1) == Some(&b'\n') {
+                (end + 2).min(b.len())
+            } else {
+                (end + 1).min(b.len())
+            }
+        };
+        if !down {
+            let start = self.paragraph_start(at);
+            if at > start {
+                start
+            } else if start > 0 {
+                let prev = if start >= 2 && b[start - 2] == b'\r' { start - 2 } else { start - 1 };
+                self.paragraph_start(prev)
+            } else {
+                0
+            }
+        } else if macos {
+            let end = crlf_end(at);
+            if at < end {
+                end
+            } else if end < b.len() {
+                crlf_end(after_break(end))
+            } else {
+                end
+            }
+        } else {
+            after_break(crlf_end(at))
+        }
     }
 
     /// The UAX #29 word range around byte `at` of `self.text` (for `selectWord:`):
@@ -297,9 +342,8 @@ impl TextEdit {
         {
             return pill.start..pill.end;
         }
-        use unicode_segmentation::UnicodeSegmentation;
         let mut prev: Option<Range<usize>> = None;
-        for (i, w) in self.text.split_word_bound_indices() {
+        for (i, w) in rune_text::segmenter::split_word_bound_indices(&self.text) {
             let r = i..i + w.len();
             if r.start <= at && at < r.end {
                 if w.trim().is_empty()

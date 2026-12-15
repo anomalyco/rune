@@ -1,27 +1,28 @@
 //! Building and running the event loop every native window shares.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::{ControlFlow, EventLoop};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::app::App;
 use crate::tooling::Args;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::{WakeEvent, Windows};
 use super::Factory;
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 mod exit;
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 pub(crate) use exit::finish_run;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use exit::{ExitAction, exit_action};
 
 /// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct LaunchConfig {
@@ -29,16 +30,17 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
     cpu_first: crate::CpuFirst,
+    #[cfg(not(target_arch = "wasm32"))]
+    fonts: &'static [&'static [u8]],
     #[cfg(not(target_arch = "wasm32"))]
     service_messages: Vec<String>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl LaunchConfig {
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn for_app<S: 'static>(app: &App<S>) -> Self {
         let opens_at_launch = app.opens_at_launch();
         Self {
@@ -48,6 +50,7 @@ impl LaunchConfig {
             prewarm: app.gpu.is_none() && opens_at_launch,
             opens_at_launch,
             cpu_first: app.cpu_first,
+            fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
         }
     }
@@ -63,6 +66,8 @@ impl LaunchConfig {
             opens_at_launch,
             cpu_first,
             #[cfg(not(target_arch = "wasm32"))]
+            fonts: &[],
+            #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }
     }
@@ -74,28 +79,38 @@ impl LaunchConfig {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
+    let start_prewarm_init = app.prewarm_init_starter();
     let key = app.primary_window_key().to_owned();
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]), args, config)
+    run_configured(
+        Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]),
+        args,
+        config,
+        start_prewarm_init,
+    )
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
-        drop((options, cpu_first));
-        return crate::platform::android::run_windows(factory, inspect);
+        let _ = (options, cpu_first);
+        crate::platform::android::run_windows(factory, inspect)
     }
-    #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (factory, args, options, cpu_first);
+        Err("native window factories are unsupported on iOS; use App::run or rune::platform::ios".into())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first), None)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
 /// loop can't be built.
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 #[cold]
 #[inline(never)]
 fn event_loop_error(error: winit::error::EventLoopError) -> String {
@@ -145,19 +160,24 @@ impl<F: FnOnce(usize)> Drop for DisplayCloseGuard<F> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: LaunchConfig, _: Option<Box<dyn FnOnce()>>) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
+fn run_configured(
+    factory: Factory,
+    args: Args,
+    config: LaunchConfig,
+    start_prewarm_init: Option<Box<dyn FnOnce()>>,
+) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
         crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         if args.inspect_socket.is_some() {
             return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
@@ -208,6 +228,25 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     if prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
     }
+    // Overlap any `App::init_send` prewarm stage on `"rune-app-init"` (P-cores on macOS) with
+    // `EventLoop::build()`'s platform initialization.
+    if let Some(start) = start_prewarm_init {
+        start();
+    }
+    // Warm the app's custom font collection (or the shared default Inter collection when
+    // `AppSpec::fonts` is empty) in parallel with `EventLoop::build()` so the first window's
+    // `TextSystem::for_window` hits an already-initialized `OnceLock` without parsing unused
+    // bundled default fonts.
+    if config.opens_at_launch {
+        let fonts = config.fonts;
+        static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
+        FONT_PREWARM.call_once(|| {
+            std::thread::Builder::new()
+                .name("rune-font-prewarm".into())
+                .spawn(move || rune_text::fonts::face_weights::warm_fonts(fonts))
+                .ok();
+        });
+    }
     #[allow(unused_mut)]
     let mut builder = EventLoop::<WakeEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -233,14 +272,27 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_init_before_finish_launching(true);
     }
+    // Default macOS builds (`macos-standard-menus`) preserve automatic Edit and Window menus
+    // on regular apps without requiring `App::standard_menus`. Lean `default-features = false`
+    // menu-free apps leave `NATIVE_MENU_HOOK` unregistered so `native_menu::macos` dead-strips
+    // while winit keeps its built-in default Application menu (`⌘Q`, `⌘H`, About, Services).
+    #[cfg(all(target_os = "macos", feature = "macos-standard-menus"))]
+    if !config.accessory && !activation.prohibited_policy {
+        crate::native_menu::register_native_menu();
+    }
     // A regular app's menu bar is made once its first window's first frame is on its way, in
-    // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
-    // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // the same turn of the launch (`native_menu::hooks::bar_ready`): winit's default menu, which
+    // it installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
+    // When `NATIVE_MENU_HOOK` is unregistered, `bar_waits()` returns `false` so winit keeps its
+    // built-in default menu without linking `native_menu::macos`.
     #[cfg(target_os = "macos")]
-    if !config.accessory && !activation.prohibited_policy && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory
+        && !activation.prohibited_policy
+        && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none()
+        && crate::native_menu::hooks::bar_waits()
+    {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
-        crate::native_menu::bar_waits();
     }
     // The desktop's light or dark preference, asked for on its own thread from here: the first
     // window waits for the answer, and by then has it (`portal_appearance::begin`).
@@ -279,7 +331,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let inspect = if let Some(path) = args.inspect_socket.as_deref() {
         let wake_proxy = proxy.clone();
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
@@ -331,7 +383,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         deferred_flash_quit: Default::default(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         inspect,
     };
     crate::open_url::incoming::prepare();
@@ -379,7 +431,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
-        crate::platform::x11::drag_source::shutdown();
+        crate::drag_out::shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
@@ -436,10 +488,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static TURN_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Windows {
     /// The idle turn winit runs between its message loops, run while a native menu's modal
     /// loop holds winit's (`WakeEvent::Turn`): hosts whose timers are due resume, then

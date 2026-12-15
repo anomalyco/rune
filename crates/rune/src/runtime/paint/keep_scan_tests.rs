@@ -34,7 +34,7 @@ fn idx(rt: &Runtime<State>, key: &str) -> usize {
     rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
-fn assert_same(copy: &Runtime<State>, fresh: &Runtime<State>, label: &str) {
+fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances), "{label}: instances differ");
     assert_eq!(copy.core().marks, fresh.core().marks, "{label}: marks differ");
     assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
@@ -50,9 +50,9 @@ fn marked_and_selected_text_is_never_copied_and_copies_match_fresh() {
     assert!(rt.core().paint.keep.on, "paint keep is on while the spinner turns");
     let recs = |rt: &Runtime<State>, key: &str| rt.core().paint.keep.recs[idx(rt, key)];
     assert!(!rt.core().mark_ranges().is_empty(), "the mark resolves");
-    assert!(!recs(&rt, "t2").keep, "marked text is never copied");
-    assert!(recs(&rt, "t4").keep, "unmarked text is copied");
-    assert!(recs(&rt, "row-4").keep && !recs(&rt, "row-2").keep, "a marked row isn't copied whole");
+    assert!(!recs(&rt, "t2").keep(), "marked text is never copied");
+    assert!(recs(&rt, "t4").keep(), "unmarked text is copied");
+    assert!(recs(&rt, "row-4").keep() && !recs(&rt, "row-2").keep(), "a marked row isn't copied whole");
     assert!(rt.core().paint.keep.unmarked > 0, "the nested scopes folded and moved later records down");
 
     // Select inside t4: it stops being copied with its row, while t2 stays marked.
@@ -70,8 +70,8 @@ fn marked_and_selected_text_is_never_copied_and_copies_match_fresh() {
     assert!(rt.selected_text().is_some_and(|t| !t.is_empty()), "the drag selected text in t4 at {d:?}");
     assert!(rt.core().selection_ranges().iter().any(|r| r.0 == idx(&rt, "t4")));
     assert!(rt.core().paint.keep.on);
-    assert!(!recs(&rt, "t4").keep && !recs(&rt, "row-4").keep, "selected text is never copied");
-    assert!(!recs(&rt, "t2").keep && recs(&rt, "t5").keep);
+    assert!(!recs(&rt, "t4").keep() && !recs(&rt, "row-4").keep(), "selected text is never copied");
+    assert!(!recs(&rt, "t2").keep() && recs(&rt, "t5").keep());
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     // Release-like copies match a full paint byte for byte, frame after frame.
@@ -97,12 +97,14 @@ fn records_after_a_folded_scope_shift_only_inside_the_subtree() {
     let mut last = 0;
     for i in 0..6 {
         let r = k.recs[idx(&rt, &format!("row-{i}"))];
-        assert!(r.inst[0] >= last && r.inst[1] >= r.inst[0], "row {i}: {:?} after {last}", r.inst);
+        let ri = r.inst(&k.rec_extras);
+        assert!(ri[0] >= last && ri[1] >= ri[0], "row {i}: {ri:?} after {last}");
         for key in [format!("outer-{i}"), format!("inner-{i}"), format!("dot-{i}"), format!("t{i}")] {
             let c = k.recs[idx(&rt, &key)];
-            assert!(c.inst[0] >= r.inst[0] && c.inst[1] <= r.inst[1], "{key}: {:?} outside row {:?}", c.inst, r.inst);
+            let ci = c.inst(&k.rec_extras);
+            assert!(ci[0] >= ri[0] && ci[1] <= ri[1], "{key}: {ci:?} outside row {ri:?}");
         }
-        last = r.inst[1];
+        last = ri[1];
     }
     assert!(last as usize <= rt.core().instances.len());
 }
@@ -203,8 +205,8 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
     }
     let wrap_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
     let icon_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
-    assert!(strict.core().paint.keep.recs[wrap_idx].keep, "folding owner itself remains keepable");
-    assert!(!strict.core().paint.keep.recs[icon_idx].keep, "folded descendant cannot be copied independently");
+    assert!(strict.core().paint.keep.recs[wrap_idx].keep(), "folding owner itself remains keepable");
+    assert!(!strict.core().paint.keep.recs[icon_idx].keep(), "folded descendant cannot be copied independently");
     copy.core_mut().paint.keep.force_copy = true;
     for step in 1..=4 {
         for r in [&mut strict, &mut copy, &mut fresh] {
@@ -257,9 +259,9 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
         let outer_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer")).unwrap();
         let inner_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner")).unwrap();
         let icon_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
-        assert!(strict.core().paint.keep.recs[outer_i].keep, "outer folded owner stays keepable");
-        assert!(!strict.core().paint.keep.recs[inner_i].keep, "inner folded scope is not independently keepable");
-        assert!(!strict.core().paint.keep.recs[icon_i].keep, "leaf under nested fold is not independently keepable");
+        assert!(strict.core().paint.keep.recs[outer_i].keep(), "outer folded owner stays keepable");
+        assert!(!strict.core().paint.keep.recs[inner_i].keep(), "inner folded scope is not independently keepable");
+        assert!(!strict.core().paint.keep.recs[icon_i].keep(), "leaf under nested fold is not independently keepable");
         copy.core_mut().paint.keep.force_copy = true;
         for (step, &(px, dy)) in [(90.0f32, -40.0f32), (180.0, 40.0), (240.0, -64.0), (140.0, 32.0)].iter().enumerate() {
             for r in [&mut strict, &mut copy, &mut fresh] {
@@ -530,25 +532,25 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
     let mut prev_extras = Vec::new();
     let mut rec_empty = PaintRec {
         id: NodeId(10),
-        inst: [12, 16],
+        inst_start: 12,
         end: 4,
-        glyphs: 3,
         ..PaintRec::default()
     };
-    rec_empty.store_ranges(&mut prev_extras, [[0, 0]; 7]);
+    rec_empty.store_ranges(&mut prev_extras, [[0, 0]; 7], 0, 16);
     assert_eq!(rec_empty.range_mask, 0);
 
     let mut rec_full = PaintRec {
         id: NodeId(11),
-        inst: [12, 20],
+        inst_start: 12,
         end: 6,
-        glyphs: 7,
-        capture_slot: 3,
         ..PaintRec::default()
     };
+    rec_full.set_capture_slot(3);
     rec_full.store_ranges(
         &mut prev_extras,
         [[20, 24], [5, 7], [2, 3], [8, 9], [1, 2], [30, 34], [4, 6]],
+        7,
+        20,
     );
     let root_starts = rec_full.extra_starts(&prev_extras);
 
@@ -556,22 +558,23 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
         ("zero_extra_deltas", [100, 20, 5, 2, 8, 1, 30, 4], 2, 2),
         ("nonzero_extra_deltas", [250, 90, 12, 6, 15, 9, 44, 18], 2, 7),
     ] {
-        let deltas = reclip::RebaseDeltas::new(rec_full.inst[0], root_starts, bases, o, i);
+        let deltas = reclip::RebaseDeltas::new(rec_full.inst_start, root_starts, bases, o, i);
         for rec in [rec_empty, rec_full] {
             let mut ex_ref = Vec::new();
-            let r_ref = rec.rebase(rec_full.inst[0], root_starts, bases, &prev_extras, &mut ex_ref, o, i, 3, 0xABCD);
+            let r_ref = rec.rebase(rec_full.inst_start, root_starts, bases, &prev_extras, &mut ex_ref, o, i, 3, 0xABCD);
 
             let mut ex_fast = Vec::new();
             let r_fast = rec.rebase_with_deltas(&deltas, &prev_extras, &mut ex_fast, 3, 0xABCD, false);
             assert_eq!(ex_fast, ex_ref, "{label}: extras mismatch");
-            assert_eq!(r_fast.inst, r_ref.inst, "{label}: inst mismatch");
+            assert_eq!(r_fast.inst(&ex_fast), r_ref.inst(&ex_ref), "{label}: inst mismatch");
+            assert_eq!(r_fast.glyphs(&ex_fast), r_ref.glyphs(&ex_ref), "{label}: glyphs mismatch");
             assert_eq!(r_fast.end, r_ref.end, "{label}: end mismatch");
             assert_eq!(r_fast.up, r_ref.up, "{label}: up mismatch");
             assert_eq!(r_fast.inh, r_ref.inh, "{label}: inh mismatch");
-            assert_eq!(r_fast.extra_base, r_ref.extra_base, "{label}: extra_base mismatch");
+            assert_eq!(r_fast.extra_base(), r_ref.extra_base(), "{label}: extra_base mismatch");
             assert_eq!(r_fast.range_mask, r_ref.range_mask, "{label}: range_mask mismatch");
             assert_eq!(r_fast.flags, r_ref.flags, "{label}: flags mismatch");
-            assert_eq!(r_fast.capture_slot, r_ref.capture_slot, "{label}: capture_slot mismatch");
+            assert_eq!(r_fast.capture_slot(), r_ref.capture_slot(), "{label}: capture_slot mismatch");
             assert!(!r_fast.kept_copy(), "{label}: kept_copy=false must clear REC_FLAG_KEPT_COPY");
 
             if rec.range_mask != 0 {
@@ -582,7 +585,8 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
                 assert_eq!(r_fast.drop_hits(&ex_fast), [bases[5] as u32, bases[5] as u32 + 1], "{label}: drop");
                 assert_eq!(r_fast.pages(&ex_fast), [bases[6] as u32, bases[6] as u32 + 4], "{label}: pages");
                 assert_eq!(r_fast.images(&ex_fast), [bases[7] as u32, bases[7] as u32 + 2], "{label}: images");
-                assert_eq!(r_fast.capture_slot, crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT, "{label}: capture_slot");
+                assert_eq!(r_fast.glyphs(&ex_fast), 7, "{label}: glyphs");
+                assert_eq!(r_fast.capture_slot(), crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT, "{label}: capture_slot");
             }
 
             let mut ex_kept = Vec::new();
@@ -802,7 +806,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
                             path: p4,
                             inset: 0.0,
                             just_finished_give: false,
-                            just_finished_shut: false,
+                            just_finished_shut_frames: 0,
                         }),
                         fallbacks: Vec::new(),
                         explicit: false,
@@ -862,4 +866,134 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     assert!(tbl.is_ancestor(2));
     assert!(tbl.prepare_reusing_ancestors_keyed(8, Some((10, 99))));
     assert!(!tbl.is_ancestor(2));
+}
+
+#[test]
+fn same_topo_structural_detection_and_end_reuse_across_commits() {
+    #[derive(Clone)]
+    struct TopoState {
+        tick: u64,
+        mode: u8,
+    }
+
+    fn view(s: &TopoState, _: &mut Cx<TopoState>) -> El {
+        let leaf = |k: &str, label: String| {
+            el().key(k)
+                .size(80.0, 20.0)
+                .fill(Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 })
+                .child(text(label))
+        };
+        let mut group_a = col().key("group-a").w_full();
+        let mut group_b = col().key("group-b").w_full();
+        match s.mode {
+            // Baseline / unchanged topology across commits (`tick` updates text only).
+            0 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Reordered siblings (same node count, different order).
+            1 => {
+                group_a = group_a
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n4", "B2".into()))
+                    .child(leaf("n3", "B1".into()));
+            }
+            // Reparented node (`n2` moves from `group-a` to `group-b`, same node count).
+            2 => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Inserted node (`n` grows).
+            3 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n5", "A3".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Deleted node (`n` shrinks).
+            _ => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b.child(leaf("n3", "B1".into()));
+            }
+        }
+        col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
+    }
+
+    let oracle_ends = |nodes: &[Node]| -> Vec<u32> {
+        let n = nodes.len();
+        let mut end = vec![n as u32; n];
+        let mut open: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let parent = nodes[i].parent();
+            while let Some(&r) = open.last()
+                && parent.is_none_or(|p| r > p)
+            {
+                end[r] = i as u32;
+                open.pop();
+            }
+            open.push(i);
+        }
+        end
+    };
+
+    let dt = 1.0 / 60.0;
+    let make = || Runtime::new(TopoState { tick: 0, mode: 0 }, view, (240.0, 240.0), Env::new(true, 1.0));
+    let (mut copy, mut fresh) = (make(), make());
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    copy.frame(0.0);
+    fresh.frame(0.0);
+
+    // Commit sequence:
+    // - 2 same-topo commits (mode 0) -> structural `same_topo == true` and `k.end` reuse
+    // - reorder siblings (mode 1) -> `same_topo == false`, full stack rebuild
+    // - off_once + reparent (mode 2) then same-topo commit (mode 2) -> stale `k.end` must NOT reuse
+    // - insert (mode 3) and delete (mode 4) -> `same_topo == false`, exact ends
+    let steps: &[(u8, bool, bool, &str)] = &[
+        (0, false, true, "commit-same-topo-1"),
+        (0, false, true, "commit-same-topo-2"),
+        (1, false, false, "reorder-siblings"),
+        (2, true, false, "off-once-reparent"),
+        (2, false, true, "post-off-once-same-topo"),
+        (2, false, true, "reparent-steady-same-topo"),
+        (3, false, false, "insert-node"),
+        (4, false, false, "delete-nodes"),
+    ];
+    for &(mode, force_off, expect_same_topo, label) in steps {
+        for rt in [&mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                s.tick += 1;
+                s.mode = mode;
+                tx.instant();
+            });
+        }
+        if force_off {
+            copy.core_mut().paint.keep.off_once = true;
+        }
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        if !force_off {
+            let k = &copy.core().paint.keep;
+            assert!(k.on, "{label}: PaintKeep must be active");
+            assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
+            assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");
+            assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
+        }
+        assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+        assert_same(&copy, &fresh, label);
+    }
 }

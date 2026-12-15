@@ -16,25 +16,32 @@ mod payload;
 
 pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
 pub(crate) use dispatch::{
-    dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload, dispatch_gpu_upload_for_pixels,
-    has_live_uploader, on_budget_cleared, publish_budget_tails_on_decode,
-    schedule_tail_publish_or_defer, start_budget_heads_after_decode,
+    BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
+    start_budget_heads_after_decode,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use dispatch::{defer_pre_device_tail, has_any_live_uploader, run_publish_tail_job};
+pub(crate) use dispatch::{defer_pre_device_tail, defer_rejected_tail, run_publish_tail_job};
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(test, feature = "test-hooks"))))]
+pub(crate) use dispatch::has_any_live_uploader;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "test-hooks")))]
+pub(crate) use dispatch::has_any_live_uploader_for_epoch;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use dispatch::set_allowed_gpu_uploaders_for_test;
 pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
-/// Lock-free test-scope isolation for `rune-image` unit tests that mutate the process-global
-/// GPU residency budget or register mock GPU uploaders.
+/// Lock-free test-scope isolation for tests that mutate the process-global
+/// GPU residency budget or register GPU uploaders.
 ///
 /// Only budget/uploader tests acquire `GLOBAL_GPU_TEST_LOCK` via `enter()`, which publishes a
 /// unique non-zero epoch. Non-budget tests never acquire any lock: their `ImageCache` / `State` /
 /// `ImageAtlas` instances stamp `epoch = 0`, so they never observe another parallel test's global
 /// GPU budget or mock uploader and cannot deadlock even if a test leaks an `ImageCache`.
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-pub(crate) mod test_scope {
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub mod test_scope {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -47,12 +54,12 @@ pub(crate) mod test_scope {
         static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
-    pub(crate) struct ScopeGuard {
+    pub struct ScopeGuard {
         prev_thread_epoch: u64,
         _lock: MutexGuard<'static, ()>,
     }
 
-    pub(crate) fn enter() -> ScopeGuard {
+    pub fn enter() -> ScopeGuard {
         let lock = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         ACTIVE_EPOCH.store(epoch, Ordering::Release);
@@ -64,7 +71,13 @@ pub(crate) mod test_scope {
         fn drop(&mut self) {
             OWNED_EPOCH.with(|c| c.set(self.prev_thread_epoch));
             ACTIVE_EPOCH.store(0, Ordering::Release);
+            super::dispatch::on_test_scope_exit();
         }
+    }
+
+    #[inline]
+    pub fn active_epoch() -> u64 {
+        ACTIVE_EPOCH.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -72,6 +85,7 @@ pub(crate) mod test_scope {
         OWNED_EPOCH.with(Cell::get)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_epoch_active(epoch: u64) -> bool {
         epoch != 0 && ACTIVE_EPOCH.load(Ordering::Acquire) == epoch
@@ -83,8 +97,10 @@ pub(crate) mod test_scope {
 /// Decoded still images with `width > STANDALONE_IMAGE_THRESHOLD || height > STANDALONE_IMAGE_THRESHOLD`,
 /// images explicitly warmed with [`crate::Image::warm`], and all block-compressed images receive a
 /// dedicated per-image multi-mip GPU texture uploaded off the UI thread so they never share a
-/// growing shelf page and never re-upload on page growth.
-pub const STANDALONE_IMAGE_THRESHOLD: u32 = 256;
+/// growing shelf page and never re-upload on page growth. Keeping `<= 512 px` thumbnails (such as
+/// Retina `320 × 320 px` image cards) on shared shelf pages batches them into a handful of
+/// instanced draw calls instead of hundreds of standalone textures and bind groups.
+pub const STANDALONE_IMAGE_THRESHOLD: u32 = 512;
 
 /// Whether a decoded still image of `w × h` pixels exceeds the small-image shelf threshold and
 /// should use a standalone per-image multi-mip texture.
@@ -285,28 +301,36 @@ impl GpuResidentSlot {
         let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             dropped.extend(Self::prune_dead_tails(&mut inner, &self.has_tail));
-            let mut i = 0;
-            while i < inner.tails.len() {
-                let replace = inner.tails[i].device_key == tail.device_key
-                    && (inner.tails[i].generation != tail.generation
-                        || inner.tails[i].level == tail.level);
-                if replace {
-                    dropped.push(inner.tails.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
+            let superseded = inner
+                .tails
+                .iter()
+                .any(|t| t.device_key == tail.device_key && t.generation > tail.generation)
+                || inner
+                    .in_flight_tails
+                    .iter()
+                    .any(|&(k, g, _)| k == tail.device_key && g > tail.generation);
             inner
                 .in_flight_tails
                 .retain(|&(k, g, lv)| !(k == tail.device_key && g == tail.generation && lv == tail.level));
-            if tail.is_live() {
-                inner.tails.push(tail);
-                self.has_tail.store(true, Ordering::Release);
-                true
-            } else {
+            if superseded || !tail.is_live() {
                 dropped.push(tail);
                 self.has_tail.store(!inner.tails.is_empty(), Ordering::Release);
                 false
+            } else {
+                let mut i = 0;
+                while i < inner.tails.len() {
+                    let replace = inner.tails[i].device_key == tail.device_key
+                        && (inner.tails[i].generation != tail.generation
+                            || inner.tails[i].level == tail.level);
+                    if replace {
+                        dropped.push(inner.tails.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                inner.tails.push(tail);
+                self.has_tail.store(true, Ordering::Release);
+                true
             }
         };
         drop(dropped);
@@ -627,15 +651,31 @@ impl GpuResidentSlot {
         let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             dropped.extend(Self::prune_dead(&mut inner, &self.has_resident));
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].device_key == device_key {
-                    dropped.push(inner.entries.swap_remove(i).handle);
-                } else {
-                    i += 1;
+            let superseded = inner
+                .entries
+                .iter()
+                .any(|e| e.device_key == device_key && e.generation > generation)
+                || inner
+                    .in_flight
+                    .iter()
+                    .any(|&(k, g)| k == device_key && g > generation);
+            if superseded || !alive.upgrade().is_some_and(|f| f.load(Ordering::Acquire)) {
+                inner
+                    .in_flight
+                    .retain(|&(k, g)| !(k == device_key && g == generation));
+                dropped.push(handle);
+                self.has_resident
+                    .store(!inner.entries.is_empty(), Ordering::Release);
+                false
+            } else {
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    if inner.entries[i].device_key == device_key {
+                        dropped.push(inner.entries.swap_remove(i).handle);
+                    } else {
+                        i += 1;
+                    }
                 }
-            }
-            if alive.upgrade().is_some_and(|f| f.load(Ordering::Acquire)) {
                 inner.entries.push(ResidentEntry {
                     device_key,
                     generation,
@@ -644,14 +684,6 @@ impl GpuResidentSlot {
                 });
                 self.has_resident.store(true, Ordering::Release);
                 true
-            } else {
-                inner
-                    .in_flight
-                    .retain(|&(k, g)| !(k == device_key && g == generation));
-                dropped.push(handle);
-                self.has_resident
-                    .store(!inner.entries.is_empty(), Ordering::Release);
-                false
             }
         };
         drop(dropped);
@@ -695,6 +727,42 @@ impl GpuResidentSlot {
             }
             self.has_resident
                 .store(!inner.entries.is_empty(), Ordering::Release);
+            dead_tails.extend(Self::prune_dead_tails(&mut inner, &self.has_tail));
+        }
+        drop(dropped);
+        drop(dead_tails);
+    }
+
+    /// Atomically evicts stale GPU **head** handles on `device_key` only when
+    /// `(device_key, generation)` is neither live-resident nor currently in flight, preventing a
+    /// concurrent enqueue from losing its in-flight marker between check and eviction.
+    pub(crate) fn evict_device_if_idle(&self, device_key: u64, generation: u64) {
+        let mut dropped = Vec::new();
+        let mut dead_tails = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            dropped.extend(Self::prune_dead(&mut inner, &self.has_resident));
+            let busy = inner
+                .entries
+                .iter()
+                .any(|e| e.device_key == device_key && e.generation == generation)
+                || inner
+                    .in_flight
+                    .iter()
+                    .any(|&(k, g)| k == device_key && g == generation);
+            if !busy {
+                inner.in_flight.retain(|&(k, _)| k != device_key);
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    if inner.entries[i].device_key == device_key {
+                        dropped.push(inner.entries.swap_remove(i).handle);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.has_resident
+                    .store(!inner.entries.is_empty(), Ordering::Release);
+            }
             dead_tails.extend(Self::prune_dead_tails(&mut inner, &self.has_tail));
         }
         drop(dropped);

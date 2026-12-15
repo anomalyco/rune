@@ -511,6 +511,11 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
             && !fullscreen_branch.contains("touch-action:pan-y pinch-zoom"),
         "non-document full-viewport canvas branch must set touch-action:none",
     );
+    assert!(
+        fullscreen_branch.contains("(\"overscroll-behavior-y\", \"none\")")
+            && !fullscreen_branch.contains("(\"overscroll-behavior\", \"none\")"),
+        "full-viewport body must lock only overscroll-behavior-y so horizontal Back/Forward swipes work",
+    );
 }
 
 #[test]

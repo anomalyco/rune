@@ -27,6 +27,9 @@ pub(crate) const WIRE_MAGIC: [u8; 4] = *b"MD01";
 /// Magic prefix identifying version 2 style requests with custom `FlowchartGeometry` or scenes with route cuts.
 pub(crate) const WIRE_MAGIC_V2: [u8; 4] = *b"MD02";
 
+/// Scene with exact routed ports and shaft provenance.
+pub(crate) const WIRE_MAGIC_V3: [u8; 4] = *b"MD03";
+
 pub(crate) const KIND_STYLE_REQ: u8 = 1;
 pub(crate) const KIND_SCENE_RES: u8 = 2;
 pub(crate) const KIND_SVG_RES: u8 = 3;

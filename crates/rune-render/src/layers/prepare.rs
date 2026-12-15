@@ -3,12 +3,125 @@
 use super::*;
 
 impl Renderer {
+    /// Entry point from `Renderer::prepare` for the entire per-frame layer scan/keep/reuse/sync
+    /// block, dispatched through `LAYER_EFFECTS_HOOK` so plain flat frames never root `layers/**`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn prepare_frame_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        atlas: &mut Atlas,
+        layers_touched: bool,
+        same_layer_structure: bool,
+        first_changed: Option<usize>,
+        atlas_changed: bool,
+        bindings_before: u64,
+    ) {
+        if let Some(h) = super::hooks::get() {
+            (h.prepare_frame_layers)(
+                self,
+                device,
+                queue,
+                instances,
+                viewport,
+                staging,
+                atlas,
+                layers_touched,
+                same_layer_structure,
+                first_changed,
+                atlas_changed,
+                bindings_before,
+            );
+        } else {
+            debug_assert!(
+                !self.uploads.has_layers
+                    && self.layers.plan.is_empty()
+                    && self.layers.blur_atlas.cohort.is_empty(),
+                "Kind::Layer instances prepared without LAYER_EFFECTS_HOOK registered"
+            );
+            self.layers.viewport = viewport;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_frame_layers_impl(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        atlas: &mut Atlas,
+        layers_touched: bool,
+        same_layer_structure: bool,
+        first_changed: Option<usize>,
+        atlas_changed: bool,
+        bindings_before: u64,
+    ) {
+        let has_layers = self.uploads.has_layers;
+        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+            || (has_layers
+                && if !layers_touched {
+                    self.can_keep_unchanged_layers(instances.len(), viewport, staging)
+                } else {
+                    same_layer_structure
+                        && self.try_keep_inline_only_layers(
+                            instances,
+                            viewport,
+                            staging,
+                            first_changed.unwrap_or(0),
+                        )
+                });
+        if !layers_kept {
+            let scoped = has_layers && same_layer_structure;
+            self.prepare_layers_inner_impl(
+                device,
+                queue,
+                if has_layers { instances } else { &[] },
+                viewport,
+                scoped,
+            );
+        } else {
+            self.tick_retained_age_and_expire_spares(device);
+            if atlas_changed || self.layers.binding_generation() != bindings_before {
+                self.refresh_layer_bindings_impl(device);
+            }
+            #[cfg(feature = "media")]
+            if self.surfaces.is_some() {
+                self.position_layer_surfaces(queue);
+            }
+            self.sync_kept_layer_reuse(staging);
+        }
+        self.sync_resident_caches(&mut atlas.resident_caches);
+        self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn prepare_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
+        if super::hooks::get().is_none()
+            && (instances.iter().any(|i| i.kind() == Some(Kind::Layer))
+                || !self.layers.plan.is_empty()
+                || !self.layers.blur_atlas.cohort.is_empty())
+        {
+            super::hooks::register_layer_effects();
+        }
         self.prepare_layers_inner(device, queue, instances, viewport, false);
     }
 
+    #[inline]
     pub fn prepare_layers_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
+        if let Some(h) = super::hooks::get() {
+            (h.prepare_layers_inner)(self, device, queue, instances, viewport, scoped_scan);
+        } else {
+            self.layers.viewport = viewport;
+        }
+    }
+
+    pub(crate) fn prepare_layers_inner_impl(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32), scoped_scan: bool) {
         let staging = self.uploads.staging(device, queue);
         self.layers.viewport = viewport;
         #[cfg(any(test, feature = "test-hooks"))]
@@ -122,6 +235,43 @@ impl Renderer {
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
+            // Allocate/update per-layer `Globals` buffers for `ScrollFade::stops` overrides
+            // before `prepare_scroll_fade_blurs` so strip child composites bind them on Frame 0.
+            let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
+            #[cfg(any(test, feature = "test-hooks"))]
+            let plain_enabled = !self.uploads.disable_plain_image_view
+                && crate::pipelines::descriptors::supports_plain_image_view(device);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+            for index in 0..self.layers.plan.len() {
+                let Some(stops) = self.layers.plan[index].fade_stops else { continue };
+                let Some(t) = self.layers.targets[index].as_mut() else { continue };
+                let globals = Globals {
+                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                    pad: [plain_enabled as u8 as f32, 0.0],
+                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
+                };
+                let words: [u32; 8] = bytemuck::cast(globals);
+                match &mut t.composite_globals {
+                    Some((buf, cached)) => {
+                        if *cached != words {
+                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
+                            *cached = words;
+                        }
+                    }
+                    None => {
+                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("layer fade globals"),
+                            size: std::mem::size_of::<Globals>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
+                        t.composite_globals = Some((buf, words));
+                        t.composite_globals_state = CompositeGlobalsState::Stale;
+                    }
+                }
+            }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
@@ -153,46 +303,12 @@ impl Renderer {
             if layers.top_scopes.capacity() > keep * 4 { layers.top_scopes.shrink_to(keep); }
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten),
-        // and attach per-layer `Globals` buffers for layers overriding `ScrollFade::stops`.
+        // and switch between frame-wide and per-layer `Globals` buffers for `ScrollFade::stops`.
         let slab_gen = self.layers.slabs.generation();
-        let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
-        #[cfg(any(test, feature = "test-hooks"))]
-        let plain_enabled = !self.uploads.disable_plain_image_view
-            && crate::pipelines::descriptors::supports_plain_image_view(device);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
             let l_stops = self.layers.plan[index].fade_stops;
             let parent_key = self.layer_parent_key(self.layers.plan[index].parent);
-            if let Some(stops) = l_stops {
-                let globals = Globals {
-                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                    pad: [plain_enabled as u8 as f32, 0.0],
-                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
-                };
-                let words: [u32; 8] = bytemuck::cast(globals);
-                let t = self.layers.targets[index].as_mut().unwrap();
-                match &mut t.composite_globals {
-                    Some((buf, cached)) => {
-                        if *cached != words {
-                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
-                            *cached = words;
-                        }
-                    }
-                    None => {
-                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("layer fade globals"),
-                            size: std::mem::size_of::<Globals>() as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }));
-                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
-                        t.composite_globals = Some((buf, words));
-                        t.composite_globals_state = CompositeGlobalsState::Stale;
-                    }
-                }
-            }
             let want_state = if l_stops.is_some() {
                 CompositeGlobalsState::Custom
             } else {
@@ -284,6 +400,11 @@ impl Renderer {
                         Kept::Spare(at) => {
                             let s = self.layers.spare.swap_remove(at);
                             self.layers.slabs.reset_slot(s.slab_slot.index());
+                            crate::build_obs::emit_layer_target_allocated(
+                                [s.texture.width(), s.texture.height()],
+                                s.texture.format(),
+                                true,
+                            );
                             s
                         }
                     };
@@ -409,30 +530,16 @@ impl Renderer {
                     let skip_render = t.skip_render;
                     // A scratch the layer no longer wants was dropped by `Move::Unshader` /
                     // `Move::Unblur`, before any later layer's texture existed.
-                    if let Some(shader_idx) = l.shader {
-                        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
-                        if t.shader.is_none() {
-                            t.shader = Some(cache.scratch(device, t.texture.size()));
-                            self.layers.allocations += 1;
-                        }
-                        let draw = &self.layers.pending_shaders[shader_idx];
-                        t.shader.as_mut().unwrap().prepare(
-                            device,
-                            cache,
-                            staging,
-                            draw,
-                            shader_idx,
-                            draw.spec.content_hash(),
-                            rect,
-                            self.srgb_blend,
-                            &self.images,
-                            &self.layers.page_bindings,
-                        );
+                    if let Some(shader_idx) = l.shader
+                        && let Some(sh) = element_shader::hooks::get()
+                    {
+                        (sh.prepare_layer_shader)(self, device, staging, index, shader_idx, rect);
                     }
                     if !skip_render {
                         if l.blur > 0.0 {
                             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                             let pool = &self.layers.blur_pool;
+                            let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
                             if t.blur.is_none() {
                                 t.blur = Some(pipeline.scratch(device, &t.texture, pool));
                             }
@@ -450,25 +557,42 @@ impl Renderer {
         }
     }
 
-    /// Pre-checks the lazy layer pipelines (`Isolation`, `PlusLighter`, `LayerBlur`) that
-    /// `instances` require without acquiring a canvas texture or encoding a GPU frame.
-    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
-    pub fn precheck_layer_features(&mut self, device: &wgpu::Device, instances: &[Instance]) {
-        let (isolation, plus_lighter, blur) = needed_layer_features(instances);
-        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
-        self.check_features(device, |feature| match feature {
-            breaker::Feature::Isolation => isolation,
-            breaker::Feature::PlusLighter => plus_lighter,
-            breaker::Feature::LayerBlur => blur,
-        });
+    pub(crate) fn prepare_layer_shader_impl(
+        &mut self,
+        device: &wgpu::Device,
+        staging: &rune_staging::Staging,
+        index: usize,
+        shader_idx: usize,
+        rect: [f32; 4],
+    ) {
+        let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
+        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
+        if t.shader.is_none() {
+            let tex_size = t.texture.size();
+            t.shader = Some(cache.scratch(device, tex_size));
+            self.layers.allocations += 1;
+            crate::build_obs::emit_layer_target_allocated(
+                [tex_size.width, tex_size.height],
+                t.texture.format(),
+                false,
+            );
+        }
+        let draw = &self.layers.pending_shaders[shader_idx];
+        t.shader.as_mut().unwrap().prepare(
+            device,
+            cache,
+            staging,
+            draw,
+            shader_idx,
+            draw.spec.content_hash(),
+            rect,
+            self.srgb_blend,
+            &self.images,
+            &self.layers.page_bindings,
+        );
     }
 
-    /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
-    /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
-    /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
-    fn check_layer_features(&mut self, device: &wgpu::Device) -> (bool, bool) {
-        // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
-        // while pending shaders either fall back unshaded (default) or hide the layer until ready.
+    pub(crate) fn check_layer_shaders_impl(&mut self, device: &wgpu::Device) {
         let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
         if has_shaders {
             #[cfg(target_arch = "wasm32")]
@@ -515,6 +639,51 @@ impl Renderer {
             let _ = cache.poll_checks();
             #[cfg(not(target_arch = "wasm32"))]
             let _ = cache.poll_worker(&mut self.element_shader_worker);
+        }
+    }
+
+    /// Pre-checks the lazy layer pipelines (`Isolation`, `PlusLighter`, `LayerBlur`) that
+    /// `instances` require without acquiring a canvas texture or encoding a GPU frame.
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    #[inline]
+    pub fn precheck_layer_features(&mut self, device: &wgpu::Device, instances: &[Instance]) {
+        if let Some(h) = super::hooks::get() {
+            (h.precheck_layer_features)(self, device, instances);
+        } else {
+            debug_assert!(
+                !instances.iter().any(|i| i.kind() == Some(Kind::Layer)),
+                "precheck_layer_features called with Kind::Layer without LAYER_EFFECTS_HOOK registered"
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+    pub(crate) fn precheck_layer_features_impl(&mut self, device: &wgpu::Device, instances: &[Instance]) {
+        let (isolation, plus_lighter, blur) = needed_layer_features(instances);
+        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return; }
+        self.check_features(device, |feature| match feature {
+            breaker::Feature::Isolation => isolation,
+            breaker::Feature::PlusLighter => plus_lighter,
+            breaker::Feature::LayerBlur => blur,
+        });
+    }
+
+    /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
+    /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
+    /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
+    fn check_layer_features(&mut self, device: &wgpu::Device) -> (bool, bool) {
+        // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
+        // while pending shaders either fall back unshaded (default) or hide the layer until ready.
+        if let Some(sh) = element_shader::hooks::get() {
+            (sh.check_layer_shaders)(self, device);
+        } else {
+            debug_assert!(
+                !self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some()),
+                "ElementShader layer prepared without ELEMENT_SHADER_RENDER_HOOK registered"
+            );
+            for l in &mut self.layers.plan {
+                l.shader = None;
+            }
         }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);

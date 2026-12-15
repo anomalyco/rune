@@ -1,6 +1,30 @@
 //! Paint keep: closing a node's record once it and its subtree painted, and the end of a paint.
 use super::*;
 
+/// Computes `REC_FLAG_LAYOUT_VIS` in `keep_painted` (mirrors `shift::note_painted`'s `shift_vis`
+/// without `!info.gliding`, plus `!no_pixel_snap`, `retired_size_frac == 0`, `!is_node_animating`).
+fn compute_layout_vis(rt: &RuntimeCore, i: usize, info: shift::ShiftNode, unquantized_tri: bool, start: usize) -> bool {
+    let (n, c) = (&rt.tree.nodes[i], rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]));
+    if unquantized_tri || !info.can_snap || !info.unmasked || (info.isolate && !info.visible)
+        || (info.hover_owner && info.effective_opacity <= 0.001) || n.vis_flags.no_pixel_snap()
+        || n.collapsing() || !n.vis.cutouts.is_empty() || n.vis.clip.is_some_and(|f| f != [0.0; 4])
+        || n.vis.grid.is_some() || n.growth.is_some()
+        || n.vis.cold.get().is_some_and(|vc| vc.mask.is_some() || vc.motion_blur.is_some() || (rt.paint.native_dot_cycles && vc.dot_cycle.is_some()))
+        || n.cold.get().is_some_and(|nc| nc.help_open || nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
+        || (n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
+        || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting())
+        || !c.scroll_dy_err.is_finite() || !c.scroll_rigid_err.is_finite() || !c.snap_phase_err.is_finite()
+        || (c.growth_bottom.is_some() && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()))
+        || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
+        || rt.scene.store().is_node_animating(n.id)
+    { return false; }
+    if (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some())
+        && (!info.visible || (info.r[2] - info.r[0]).fract() != 0.0 || (info.r[3] - info.r[1]).fract() != 0.0
+            || !info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v))
+    { return false; }
+    rt.instances[start..].iter().all(|q| q.params[1] != crate::render::KIND_LAYER || (q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4]))
+}
+
 impl RuntimeCore {
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
     /// found, say whether it can be copied.
@@ -20,9 +44,10 @@ impl RuntimeCore {
                 },
             );
         }
+        let start = self.paint.keep.recs[i].inst_start as usize;
+        let layout_vis = shift_node.is_some_and(|info| compute_layout_vis(self, i, info, node_unquantized_tri, start));
         let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;
-        let start = k.recs[i].inst[0] as usize;
         debug_assert_eq!(k.open.last().copied(), Some(i));
         let Some(&open_start) = k.open_starts.last() else { return; };
         if self.hit.hits.len() as u32 > open_start.hits
@@ -60,7 +85,12 @@ impl RuntimeCore {
         // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
         // `RetainedKeepState` without poisoning ancestor row/stack chains.
         if k.retained.take_node_unpainted() { ok = false; }
-        k.recs[i].keep &= ok;
+        let keep_ok = k.recs[i].keep() && ok;
+        k.recs[i].set_keep(keep_ok);
+        k.recs[i].set_layout_vis(layout_vis);
+        if self.tree.nodes[i].elided.is_some() {
+            k.recs[i].set_text_elided(true);
+        }
     }
 
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
@@ -88,7 +118,7 @@ impl RuntimeCore {
                     scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
-                    self.paint.keep.recs[owner].keep = false;
+                    self.paint.keep.recs[owner].set_keep(false);
                 }
             }
             self.paint.keep.open.pop();
@@ -96,8 +126,8 @@ impl RuntimeCore {
             let k = &mut self.paint.keep;
             let (pages_end, images_end) = (k.pages.len() as u32, k.images.len() as u32);
             let rec = &mut k.recs[r];
-            rec.inst[1] = self.instances.len() as u32;
-            rec.glyphs = (*glyph_count as u32) - open_start.glyphs;
+            let inst_end = self.instances.len() as u32;
+            let glyphs = (*glyph_count as u32) - open_start.glyphs;
             rec.store_ranges(&mut k.rec_extras, [
                 [open_start.hits, self.hit.hits.len() as u32],
                 [open_start.wheel, self.hit.wheel_hits.len() as u32],
@@ -106,10 +136,11 @@ impl RuntimeCore {
                 [open_start.drop, self.hit.drop_hits.len() as u32],
                 [open_start.pages, pages_end],
                 [open_start.images, images_end],
-            ]);
+            ], glyphs, inst_end);
             let closed = *rec;
             if let Some(p) = self.tree.nodes[r].parent() {
-                k.recs[p].keep &= closed.keep;
+                if !closed.keep() { k.recs[p].set_keep(false); }
+                if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
@@ -124,11 +155,14 @@ impl RuntimeCore {
         let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
         k.moved.clear();
+        #[cfg(debug_assertions)]
+        { k.verify_layout_shift = Vec::new(); }
         if !k.recording {
             k.frame_misses = k.frame_misses.saturating_add(n.min(u32::MAX as usize) as u32);
             k.commit_pass_telemetry();
             k.recs.clear();
             k.rec_extras.clear();
+            k.shift_origins.clear();
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
             return;

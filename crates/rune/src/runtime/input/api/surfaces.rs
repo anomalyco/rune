@@ -198,8 +198,11 @@ impl<S: 'static> Runtime<S> {
         core pub(crate) fn popup_waits_for_layout(&self) -> bool;
         driver pub(crate) fn cancel_popups(&mut self);
         driver pub(crate) fn open_popup_headless(&mut self);
+        /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
+        /// [`Tx::save_file`], [`Tx::open_folder`] or [`Tx::open_folders`].
         core pub fn file_dialog(&self) -> Option<(FileDialogKind, &FileDialogOptions)>;
-        /// True when the pending file dialog allows selecting multiple files ([`Tx::open_files`]).
+        /// True when the pending file dialog allows selecting multiple files or folders
+        /// ([`Tx::open_files`], [`Tx::open_folders`]).
         ///
         /// ```no_run
         /// # fn check(rt: &rune::Runtime<()>) {
@@ -215,6 +218,9 @@ impl<S: 'static> Runtime<S> {
         /// zero-based index into [`FileDialogOptions::filters`]), or cancels with `None`. Out-of-range
         /// filter indices are normalized to `None`.
         core_mut pub fn resolve_save_file_dialog(&mut self, choice: Option<crate::SaveFileChoice>) -> Result<(), FileDialogError>;
+        /// Answers the pending file dialog with a [`crate::FileDialogChoice`] (chosen path(s),
+        /// optional Save filter index, and checked checkbox IDs), or cancels with `None`.
+        core_mut pub fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), FileDialogError>;
         /// Answers the open file dialog as if the user chose `paths`, or cancelled with `None`.
         /// For a single-file dialog, the first path (if any) is delivered. Its callback runs on
         /// the next frame. For tests and headless drivers; native dialogs answer themselves.
@@ -265,9 +271,9 @@ impl<S: 'static> Runtime<S> {
         split pub(crate) fn copy_text(&self) -> Option<String>;
         #[cfg(test)]
         split pub(crate) fn copy_content(&self) -> Option<(String, Option<String>)>;
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         driver pub(crate) fn can_perform_edit_action(&mut self, action: super::super::super::field_menu::EditAction) -> bool;
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         driver pub(crate) fn perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool;
     }
 }

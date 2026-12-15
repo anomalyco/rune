@@ -1,17 +1,45 @@
 //! Per-glyph outline strokes and drop-shadow masks, rasterized into the alpha atlas via
-//! `tiny-skia-path`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
+//! `path_stroke`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
+
+use std::cell::{RefCell, RefMut};
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
 use crate::atlas::glyph_emit::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::icon::aaa::{self, Rule};
+use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
 use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};
+
+struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
+
+impl Drop for StrokerScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_scratch();
+        self.0.shrink_scratch(4096);
+    }
+}
+
+thread_local! {
+    static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
+}
+
+/// Releases this thread's glyph-effect stroker scratch buffers on idle rest.
+pub(crate) fn shrink_idle_scratch() {
+    EFFECT_STROKER
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = PathStroker::new();
+            }
+        })
+        .ok();
+}
 
 /// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
 /// Disjoint from CoreGraphics (`0x00..=0x07`), Windfoil (`0x40..`), and DirectWrite (`0x80..`).
@@ -62,7 +90,7 @@ struct SkiaPen {
     lean: f32,
     phase_x: f32,
     shift_y: f32,
-    pb: tiny_skia_path::PathBuilder,
+    pb: PathBuilder,
     any: bool,
 }
 
@@ -102,7 +130,7 @@ impl OutlinePen for SkiaPen {
     }
 }
 
-/// Builds a Y-down `tiny_skia_path::Path` for `glyph` at `ppem` device px, shifted by
+/// Builds a Y-down `PathBuf` for `glyph` at `ppem` device px, shifted by
 /// `(phase_x, shift_y)` and leaned by `skew` degrees.
 #[allow(clippy::too_many_arguments)]
 fn glyph_path(
@@ -113,11 +141,11 @@ fn glyph_path(
     phase_x: f32,
     shift_y: f32,
     skew: u8,
-) -> Option<tiny_skia_path::Path> {
+) -> Option<PathBuf> {
     let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
     let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: tiny_skia_path::PathBuilder::new(), any: false };
+    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: PathBuilder::new(), any: false };
     g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
     if !pen.any {
         return None;
@@ -125,23 +153,31 @@ fn glyph_path(
     pen.pb.finish()
 }
 
-fn stroke_path(path: &tiny_skia_path::Path, stroke_width: f32) -> Option<tiny_skia_path::Path> {
+fn stroke_path(path: &PathBuf, stroke_width: f32) -> Option<PathBuf> {
     if !stroke_width.is_finite() || stroke_width <= 0.0 {
         return None;
     }
-    let stroke = tiny_skia_path::Stroke {
+    let stroke = Stroke {
         width: stroke_width,
         miter_limit: 4.0,
-        line_cap: tiny_skia_path::LineCap::Round,
-        line_join: tiny_skia_path::LineJoin::Round,
-        dash: None,
+        cap: Cap::Round,
+        join: Join::Round,
     };
-    path.stroke(&stroke, 1.0)
+    let mut out = PathBuf::new();
+    let ok = EFFECT_STROKER.with(|cell| {
+        if let Ok(stroker) = cell.try_borrow_mut() {
+            let mut guard = StrokerScratchGuard(stroker);
+            guard.0.stroke_into(path, &stroke, 1.0, &mut out)
+        } else {
+            PathStroker::new().stroke_into(path, &stroke, 1.0, &mut out)
+        }
+    });
+    ok.then_some(out)
 }
 
 /// Tight integer bounding box `(x0, y0, w, h)` with a 1-px AA margin around `path`, or `None`
 /// when empty or larger than `MAX_EFFECT_DIM`.
-fn mask_bounds(path: &tiny_skia_path::Path) -> Option<(i32, i32, u32, u32)> {
+fn mask_bounds(path: &PathBuf) -> Option<(i32, i32, u32, u32)> {
     let b = path.bounds();
     let (l, t, r, btm) = (b.left(), b.top(), b.right(), b.bottom());
     if !(l.is_finite() && t.is_finite() && r.is_finite() && btm.is_finite()) {
@@ -160,9 +196,12 @@ fn mask_bounds(path: &tiny_skia_path::Path) -> Option<(i32, i32, u32, u32)> {
 }
 
 /// Rasterizes `path` into a tight `w × h` alpha mask with placement `(left = x0, top = -y0)`.
-fn rasterize_path(path: &tiny_skia_path::Path) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
+fn rasterize_path(path: &PathBuf) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     let (x0, y0, w, h) = mask_bounds(path)?;
-    let shifted = path.clone().transform(tiny_skia_path::Transform::from_translate(-x0 as f32, -y0 as f32))?;
+    let mut shifted = path.clone();
+    if !shifted.transform_in_place(Transform::translation(-x0 as f32, -y0 as f32)) {
+        return None;
+    }
     let mut out = vec![0u8; (w as usize) * (h as usize)];
     aaa::fill(&shifted, Rule::NonZero, w as usize, h as usize, &mut out);
     if !out.iter().any(|&v| v != 0) {
@@ -174,8 +213,8 @@ fn rasterize_path(path: &tiny_skia_path::Path) -> Option<(Vec<u8>, u32, u32, i32
 /// Rasterizes the pixel-wise union (`max`) of `primary` and `extra` into `primary`'s bounds
 /// (assuming `primary` bounds cover or union with `extra`).
 fn rasterize_union(
-    fill_path: &tiny_skia_path::Path,
-    stroked_path: &tiny_skia_path::Path,
+    fill_path: &PathBuf,
+    stroked_path: &PathBuf,
 ) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
     let fb = fill_path.bounds();
     let sb = stroked_path.bounds();
@@ -195,9 +234,15 @@ fn rasterize_union(
     if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
         return None;
     }
-    let tx = tiny_skia_path::Transform::from_translate(-x0 as f32, -y0 as f32);
-    let fill_shifted = fill_path.clone().transform(tx)?;
-    let stroke_shifted = stroked_path.clone().transform(tx)?;
+    let tx = Transform::translation(-x0 as f32, -y0 as f32);
+    let mut fill_shifted = fill_path.clone();
+    if !fill_shifted.transform_in_place(tx) {
+        return None;
+    }
+    let mut stroke_shifted = stroked_path.clone();
+    if !stroke_shifted.transform_in_place(tx) {
+        return None;
+    }
     let len = (w as usize) * (h as usize);
     let mut out = vec![0u8; len];
     let mut tmp = vec![0u8; len];
@@ -446,7 +491,7 @@ impl TextSystem {
     }
 
     /// Effect mask fallback for browser-drawn `platform_face` glyphs on `wasm32`.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,

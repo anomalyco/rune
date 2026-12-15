@@ -1,0 +1,1 @@
+- Replace `unicode-segmentation` in `rune-text`, `rune-edit`, `rune`, and `rune-kit-core` with zero-allocation ICU4X grapheme and word segmentation helpers exported from `rune_text::segmenter`, and replace the final `icu_properties::PropertyNamesShort::<Script>` lookup in vendored `parley_engine` with a compact const ISO 15924 table.

@@ -225,7 +225,7 @@ fn headless_input_helpers_set_input_waiting_in_poll() {
     assert!(poll_step(&mut rt), "resolve_file_dialog");
 
     // Accessibility action.
-    assert!(rt.accessibility_action("target", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("target", rune_a11y::Action::Click, None));
     assert!(poll_step(&mut rt), "accessibility_action");
 
     // Every handler ran with input_waiting == false and input_time == None.

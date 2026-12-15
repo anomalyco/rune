@@ -14,7 +14,7 @@ use super::HeadlessWake;
 use super::app::{HeadlessApp, HeadlessRenderArgs};
 use super::windows::{HostedWindow, OpenedGuard, WindowChanges};
 
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 struct OverlayHeadlessApp {
     overlay: HeadlessOverlay,
 }
@@ -55,12 +55,15 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.overlay.new_gate(hz)
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
         self.overlay.gate_before(gate);
     }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
         self.overlay.gate_frame(gate, awake);
     }
@@ -73,7 +76,7 @@ impl HostedWindow {
     /// (`--window <overlay>`), the overlay starts shown unless its handle queued a hide, and
     /// `--size` sets the virtual display against which its placement resolves.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn from_overlay(
         host: OverlayHost,
         args: &Args,
@@ -157,6 +160,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             inspect: Default::default(),
         })
     }
@@ -225,14 +229,14 @@ impl HostedWindow {
 /// `StartError::Headless("<path>: <io error>")`, outlined off the standalone entrypoint.
 #[cold]
 #[inline(never)]
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 fn io_error(path: &std::path::Path, e: &std::io::Error) -> StartError {
     StartError::Headless(format!("{}: {e}", path.display()))
 }
 
 /// Standalone headless entrypoint for a single selected overlay (used for `--list-scenes`,
 /// `--list-stories`, or single-overlay direct invocation).
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 pub(crate) fn headless_overlay_standalone(
     host: OverlayHost,
     args: Args,

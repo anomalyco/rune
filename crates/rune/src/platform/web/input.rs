@@ -1,6 +1,6 @@
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
-use winit::keyboard::ModifiersState;
+use rune_window::keyboard::ModifiersState;
 
 mod dom;
 mod window;
@@ -58,7 +58,7 @@ extern "C" {
     #[wasm_bindgen(js_name = syncCaret)]
     pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]
-    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool);
+    fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32, app_handles_keyboard: bool, displaced: bool);
     #[wasm_bindgen(js_name = cancelIme)]
     pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
@@ -143,9 +143,10 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     pub(super) caret: Option<[f32; 4]>,
-    /// Latest resolved visual viewport sample, last synced unzoomed bridge band, and keyboard tracker.
-    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<[f32; 3]>, app_handles_keyboard_sent: bool,
+    /// Latest resolved visual viewport sample, last synced unzoomed bridge band + displacement flag, and keyboard tracker.
+    visual_viewport: Option<web_math::viewport_keyboard::WebVisualViewport>, visual_viewport_sent: Option<([f32; 3], bool)>, app_handles_keyboard_sent: bool,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
+    pub(super) device_scale: f32, pub(super) pinch_scale: f32,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
@@ -182,6 +183,7 @@ impl Bridge {
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
+        let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
         let fast_running = running.clone();
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
@@ -240,7 +242,10 @@ impl Bridge {
         });
         Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
-            visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0,
+            visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
+            device_scale,
+            pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
+            announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default() }
@@ -318,6 +323,16 @@ impl Running {
             sync_click_through(&self.input.handle, capture, rects);
         }
     }
+    /// Synchronize the web focus proxy bounds and semantics (O(1) when `focus_at` is unchanged),
+    /// safe to run on `PoseOnly` retained-scroll and `LoopOnly` frames that skip full `sync_input`.
+    pub(super) fn sync_focus_a11y(&mut self) {
+        if self.in_canvas.manager.focused_slot().is_some() {
+            return;
+        }
+        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
+            focus_a11y(&self.input.handle, focus);
+        }
+    }
     pub(super) fn sync_input(&mut self, focus: bool) {
         self.sync_click_through_state();
         if self.sync_focused_in_canvas_input(focus) { return; }
@@ -371,15 +386,15 @@ impl Running {
         }
         let autoscroll = rt.autoscroll_active();
         if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
-        let bridge_band = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| v.band);
+        let bridge_visual = self.input.visual_viewport.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
         let app_handles_keyboard = rt.keyboard_inset_read();
-        if bridge_band != self.input.visual_viewport_sent
+        if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
-            self.input.visual_viewport_sent = bridge_band;
+            self.input.visual_viewport_sent = bridge_visual;
             self.input.app_handles_keyboard_sent = app_handles_keyboard;
-            let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
-            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+            let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
         }
         let (sans, mono) = rt.font_families();
         if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {
@@ -395,9 +410,7 @@ impl Running {
         );
         self.run_a11y_schedule(event);
         // An app's focus, for a reader: the browser's focus stays on the canvas or its text field.
-        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
-            focus_a11y(&self.input.handle, focus);
-        }
+        self.sync_focus_a11y();
         // `Tx::announce`: the page's own live regions say it, as the native tree's announcer does.
         for (words, how) in self.app.rt_mut().host.announcement.drain_pending_for_cursor(&mut self.input.announced) {
             announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);

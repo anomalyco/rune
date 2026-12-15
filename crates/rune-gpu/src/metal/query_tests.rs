@@ -9,7 +9,7 @@ use super::*;
 const SIZE: u32 = 16;
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -17,7 +17,7 @@ fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
@@ -26,7 +26,7 @@ fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (w
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device")
 }
 
 fn watch_loss(device: &wgpu::Device) -> Arc<Mutex<Vec<String>>> {
@@ -403,7 +403,7 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
             count,
         });
         assert!(!bad.as_custom::<query::QuerySet>().unwrap().raw.is_valid());
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
     }
 
     // PipelineStatistics reports Validation cleanly (never fakes zeros).
@@ -414,7 +414,7 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
         count: 1,
     });
     assert!(!ps.as_custom::<query::QuerySet>().unwrap().raw.is_valid());
-    assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Occlusion buffer OOM reports OutOfMemory and skips safely when used.
     sh.set_faults(fault::OCCLUSION_BUFFER);
@@ -425,7 +425,7 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
         count: 4,
     });
     assert!(!oom_occ.as_custom::<query::QuerySet>().unwrap().raw.is_valid());
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
 
     let color = render_tex(&device, wgpu::TextureFormat::Rgba8Unorm);
     let view = color.create_view(&Default::default());
@@ -454,7 +454,7 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
         });
         pass.begin_occlusion_query(0);
         drop(pass);
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
     }
     {
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -467,27 +467,27 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
         });
         let s_end = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.end_occlusion_query();
-        assert!(matches!(pollster::block_on(s_end.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_end.pop()), Some(wgpu::Error::Validation { .. })));
 
         let s_oob = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.begin_occlusion_query(2);
-        assert!(matches!(pollster::block_on(s_oob.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_oob.pop()), Some(wgpu::Error::Validation { .. })));
 
         pass.begin_occlusion_query(0);
         let s_nested = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.begin_occlusion_query(1);
-        assert!(matches!(pollster::block_on(s_nested.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_nested.pop()), Some(wgpu::Error::Validation { .. })));
         pass.end_occlusion_query();
 
         let s_reuse = device.push_error_scope(wgpu::ErrorFilter::Validation);
         pass.begin_occlusion_query(0);
-        assert!(matches!(pollster::block_on(s_reuse.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_reuse.pop()), Some(wgpu::Error::Validation { .. })));
 
         // Leave query 1 unclosed on drop -> Validation error, clean encoder close.
         pass.begin_occlusion_query(1);
         let s_unclosed = device.push_error_scope(wgpu::ErrorFilter::Validation);
         drop(pass);
-        assert!(matches!(pollster::block_on(s_unclosed.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_unclosed.pop()), Some(wgpu::Error::Validation { .. })));
     }
     // Wrong query type passed to timestamp_writes reports Validation.
     let s_wrong = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -499,7 +499,7 @@ fn query_validation_and_oom_report_into_error_scopes_without_losing_device() {
             end_of_pass_write_index: None,
         }),
     }));
-    assert!(matches!(pollster::block_on(s_wrong.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s_wrong.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Invalid OOM occlusion set skips cleanly.
     enc.resolve_query_set(&oom_occ, 0..2, &resolve, 0);
@@ -616,11 +616,11 @@ fn write_timestamp_between_passes_and_pass_boundaries_resolve_in_order() {
     let mut enc = device.create_command_encoder(&Default::default());
     let s1 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     enc.write_timestamp(&occ, 0);
-    assert!(matches!(pollster::block_on(s1.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s1.pop()), Some(wgpu::Error::Validation { .. })));
 
     let s2 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     enc.write_timestamp(&queries, 7);
-    assert!(matches!(pollster::block_on(s2.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s2.pop()), Some(wgpu::Error::Validation { .. })));
 
     let s3 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -631,7 +631,7 @@ fn write_timestamp_between_passes_and_pass_boundaries_resolve_in_order() {
         occlusion_query_set: Some(&queries),
         ..Default::default()
     }));
-    assert!(matches!(pollster::block_on(s3.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s3.pop()), Some(wgpu::Error::Validation { .. })));
 
     let s4 = device.push_error_scope(wgpu::ErrorFilter::Validation);
     drop(enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -642,7 +642,7 @@ fn write_timestamp_between_passes_and_pass_boundaries_resolve_in_order() {
             end_of_pass_write_index: Some(1),
         }),
     }));
-    assert!(matches!(pollster::block_on(s4.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s4.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Calling CommandEncoder::write_timestamp without requesting TIMESTAMP_QUERY_INSIDE_ENCODERS fails.
     let (ts_only_dev, _) = device_with(&adapter, wgpu::Features::TIMESTAMP_QUERY);
@@ -652,7 +652,7 @@ fn write_timestamp_between_passes_and_pass_boundaries_resolve_in_order() {
     let mut enc2 = ts_only_dev.create_command_encoder(&Default::default());
     let s5 = ts_only_dev.push_error_scope(wgpu::ErrorFilter::Validation);
     enc2.write_timestamp(&ts_only_q, 0);
-    assert!(matches!(pollster::block_on(s5.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(s5.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Transient TIMESTAMP_SCRATCH OOM on stage-boundary-only devices (Apple Silicon) reports OOM and retries.
     let sh = device.as_custom::<MetalDevice>().unwrap().shared.clone();
@@ -666,7 +666,7 @@ fn write_timestamp_between_passes_and_pass_boundaries_resolve_in_order() {
         let oom = fresh_dev.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let mut fe = fresh_dev.create_command_encoder(&Default::default());
         fe.write_timestamp(&fq, 0);
-        assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+        assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
         // Retry succeeds after transient OOM.
         fe.write_timestamp(&fq, 0);
         fresh_q.submit([fe.finish()]);
@@ -739,14 +739,14 @@ fn in_pass_timestamps_follow_adapter_feature_advertisement() {
             });
             rp.write_timestamp(&queries, 0);
         }
-        assert!(matches!(pollster::block_on(s_rp.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_rp.pop()), Some(wgpu::Error::Validation { .. })));
 
         let s_cp = device.push_error_scope(wgpu::ErrorFilter::Validation);
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             cp.write_timestamp(&queries, 1);
         }
-        assert!(matches!(pollster::block_on(s_cp.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(s_cp.pop()), Some(wgpu::Error::Validation { .. })));
         queue.submit([enc.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }

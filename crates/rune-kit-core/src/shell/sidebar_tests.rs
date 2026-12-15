@@ -4,8 +4,8 @@ use rune::render::unpack_fade;
 use rune::runtime::ElementInfo;
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
-use super::super::{PaneState, SplitView};
-use super::{INSET, ROW_HEIGHT, Sidebar, SidebarRow, SidebarSection};
+use super::super::{PaneState, SidebarToggle, SplitView};
+use super::{INSET, ROW_HEIGHT, RowStatus, Sidebar, SidebarRow, SidebarSection};
 use crate::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
 
 fn sample_files(count: usize) -> TreeModel<FileNode<()>> {
@@ -483,4 +483,90 @@ fn empty_collapsed_unlabelled_and_non_sticky_sidebar_lists_stay_clean() {
     let (top_scrolled, bot_scrolled) = red_fades(&plain_rt);
     assert!((top_scrolled - ROW_HEIGHT).abs() < 0.5, "scrolled plain list fades top over row height: {top_scrolled}");
     assert!((bot_scrolled - 16.0).abs() < 0.5, "scrolled plain list keeps 16 pt bottom fade: {bot_scrolled}");
+}
+
+#[test]
+fn sidebar_row_and_collapsed_toggle_status_dots_scale_with_text_scale() {
+    fn rows_view(scale: &f32, _: &mut Cx<f32>) -> El {
+        let k = Kit::neutral(true).with_text_scale(*scale);
+        col().w_full().h_full().child(
+            Sidebar::new()
+                .label("Sessions")
+                .child(SidebarRow::new("Attention").status(RowStatus::Attention).build(&k).key("row-attn"))
+                .child(SidebarRow::new("Unread").status(RowStatus::Unread).build(&k).key("row-unread"))
+                .build(&k),
+        )
+    }
+
+    struct CollapsedApp {
+        scale: f32,
+        pane: PaneState,
+    }
+    fn collapsed_split_view(s: &CollapsedApp, _: &mut Cx<CollapsedApp>) -> El {
+        let k = Kit::neutral(true).with_text_scale(s.scale);
+        let sidebar = Sidebar::new().label("Sessions").build(&k);
+        SplitView::new(col().key("main"))
+            .sidebar(&s.pane, |s: &mut CollapsedApp| &mut s.pane, sidebar)
+            .sidebar_toggle(SidebarToggle::new().unread(true))
+            .build(&k)
+    }
+
+    for (scale, expected_dot) in [(1.0_f32, 7.0_f32), (2.0_f32, 14.0_f32)] {
+        let mut rows_rt = Runtime::new(scale, rows_view, (320.0, 240.0), Env::new(true, 1.0));
+        rows_rt.frame(0.0);
+        rows_rt.settle_all();
+        rows_rt.frame(1.0 / 60.0);
+        let els = rows_rt.elements();
+        for row_key in ["row-attn", "row-unread"] {
+            let needle = format!("/{row_key}/");
+            let mark = els
+                .iter()
+                .find(|e| e.key.as_deref() == Some("status-mark") && e.path.contains(&needle))
+                .unwrap_or_else(|| panic!("missing status-mark in {row_key} at scale={scale}"));
+            let prefix = format!("{}/", mark.path);
+            let dot = els
+                .iter()
+                .find(|e| e.path.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing status dot in {row_key} at scale={scale}"));
+            assert!(
+                (dot.rect[2] - expected_dot).abs() < 0.01 && (dot.rect[3] - expected_dot).abs() < 0.01,
+                "{row_key} scale={scale}: expected {expected_dot}x{expected_dot} dot, got {:?}",
+                dot.rect
+            );
+            assert!(
+                (dot.radius - expected_dot / 2.0).abs() < 0.01,
+                "{row_key} scale={scale}: expected dot radius {}, got {}",
+                expected_dot / 2.0,
+                dot.radius
+            );
+        }
+
+        let app = CollapsedApp { scale, pane: PaneState::new(240.0).collapsed() };
+        let mut split_rt = Runtime::new(app, collapsed_split_view, (800.0, 500.0), Env::new(true, 1.0));
+        split_rt.frame(0.0);
+        split_rt.settle_all();
+        split_rt.frame(1.0 / 60.0);
+        let els = split_rt.elements();
+        let toggle = expect_el(&els, "sidebar-toggle");
+        let dot = expect_el(&els, "sidebar-toggle-unread");
+        assert!(dot.opacity > 0.99, "scale={scale}: unread dot visible when collapsed");
+        assert!(
+            (dot.rect[2] - expected_dot).abs() < 0.01 && (dot.rect[3] - expected_dot).abs() < 0.01,
+            "toggle unread scale={scale}: expected {expected_dot}x{expected_dot} dot, got {:?}",
+            dot.rect
+        );
+        assert!(
+            (dot.radius - expected_dot / 2.0).abs() < 0.01,
+            "toggle unread scale={scale}: expected dot radius {}, got {}",
+            expected_dot / 2.0,
+            dot.radius
+        );
+        let cx = dot.rect[0] + dot.rect[2] / 2.0 - toggle.rect[0];
+        let cy = dot.rect[1] + dot.rect[3] / 2.0 - toggle.rect[1];
+        assert!(
+            (cx - (toggle.rect[2] - 1.5)).abs() < 0.01 && (cy - 1.5).abs() < 0.01,
+            "toggle unread scale={scale}: expected dot centered at ({}, 1.5), got ({cx}, {cy})",
+            toggle.rect[2] - 1.5
+        );
+    }
 }

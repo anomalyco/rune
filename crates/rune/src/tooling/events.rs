@@ -61,6 +61,8 @@ pub(crate) enum Kind {
     FileDialog(Option<PathBuf>),
     /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
     FileDialogFiles(Vec<PathBuf>),
+    /// Answers the open file dialog with chosen path(s) and checked checkbox IDs (`{"type": "file-dialog", ..., "checked": [...]}`).
+    FileDialogChoice(crate::FileDialogChoice),
     /// Answers the open user-presence request (`{"type": "user-presence", "status": …}`).
     UserPresence(crate::UserPresenceResult),
     Physical(crate::PhysicalInput),
@@ -113,7 +115,7 @@ impl Kind {
     /// Whether replaying this step in a live `--window-script` opens an arrival-time scope
     /// (`Tx::input_time()` and `RuntimeCore::input_clock()`), matching native host input events
     /// classified by `input::time::Kind::of`.
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn stamps_input_time(&self) -> bool {
         match self {
             Kind::Move | Kind::PointerLeave | Kind::PointerMotion(..) | Kind::Down | Kind::Up
@@ -126,7 +128,7 @@ impl Kind {
             | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
             | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
             | Kind::Service { .. } | Kind::Share(_) | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
-            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_)
+            | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)
             | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => false,
         }
     }
@@ -201,7 +203,7 @@ pub(crate) fn script_input_at(
         Kind::Prefer(prefs) => prefs.apply_to(core),
         Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
         Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Share(_) | Kind::Menu(_) | Kind::PopupMenu(_)
-        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
+        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
 }
@@ -232,19 +234,19 @@ pub(crate) fn script_point(
 
 /// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
 /// unparsable file ends the process before any window opens.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
     try_read_window_script(args).unwrap_or_else(|e| die(&e))
 }
 
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 fn read_json_file(path: &std::path::Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| path_err(path, &e))?;
     serde_json::from_str(&text).map_err(|e| path_err(path, &e))
 }
 
 /// `path: e`, built off the hot path only when the file can't be read or parsed.
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
@@ -252,7 +254,7 @@ fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
 }
 
 /// Fallible counterpart of [`read_window_script`].
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
     args.window_script.as_deref().map(|p| try_load_script(&read_json_file(p)?)).transpose()
 }
@@ -349,6 +351,7 @@ impl Ev {
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
             Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),
             Kind::FileDialogFiles(paths) => ScriptEvent::FileDialogFiles(paths.clone()),
+            Kind::FileDialogChoice(choice) => ScriptEvent::FileDialogChoice(choice.clone()),
             Kind::UserPresence(res) => ScriptEvent::UserPresence(res.clone()),
             Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
@@ -386,7 +389,7 @@ impl Ev {
     }
 }
 
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
     args.script.as_deref().map(read_json_file).transpose()
 }

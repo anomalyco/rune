@@ -16,7 +16,7 @@ pub(in crate::runtime) fn fit_room(own: &CompactStyle, parent_row: bool) -> Comp
     } else {
         Size { width: auto(), height: main_max.into() }
     };
-    CompactStyle::from_style(Style {
+    own.from_style_preserving_display(Style {
         size,
         min_size: Size { width: zero(raw.min_size.width), height: zero(raw.min_size.height) },
         flex_grow: 1.0,
@@ -32,7 +32,7 @@ pub(in crate::runtime) fn fit_room(own: &CompactStyle, parent_row: bool) -> Comp
 /// out at once its room is known.
 pub(in crate::runtime) fn fitted(ratio: f32, own: &CompactStyle, room: Size<f32>) -> CompactStyle {
     let w = room.width.min(room.height * ratio).max(0.0);
-    CompactStyle::from_style(Style {
+    own.from_style_preserving_display(Style {
         size: Size { width: length(w), height: length(w / ratio) },
         flex_grow: 0.0,
         flex_shrink: 0.0,
@@ -89,6 +89,24 @@ pub(super) fn picture_key(ratio: f32) -> u64 { 0x7069_6300_0000_0000 | u64::from
 pub(super) enum ScrollXChild {
     Single { vertical: bool },
     Many { vertical: bool },
+}
+
+/// A horizontal scroll viewport's content without a width of its own, or one filling the
+/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
+/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
+/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
+/// measures a max-content main size unwrapped (a column measures its height wrapped at the
+/// viewport's width). With vertical scrolling too it keeps its natural height instead of
+/// stretching to the viewport's.
+fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
+    let w = style.size().width;
+    if w.is_auto() || w == Dimension::percent(1.0) {
+        style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
+        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
+    }
+    style.set_flex_shrink(0.0);
+    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }
 
 #[inline]
@@ -288,7 +306,7 @@ pub(super) struct ColdMeta {
 }
 
 pub(super) type FinishedWork<S, C, K> = (
-    Option<Rc<str>>,
+    types::NodeKey,
     crate::cold::Cold<crate::el::Handlers>,
     Option<crate::cold::SharedBox<TextSpec>>,
     Visual,
@@ -324,20 +342,21 @@ pub(super) trait FlattenEl: sealed::Sealed {
     ) -> bool;
 }
 
-fn flatten_plain_children(children: Vec<El>, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
+fn flatten_plain_children(mut children: Vec<El>, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
     let mut children_dirty = false;
-    for (j, c) in children.into_iter().enumerate() {
+    for (j, c) in children.drain(..).enumerate() {
         let (kid, kid_dirty) = flatten_owned(c, env.place(j), t);
         if env.attach_taffy {
             t.taffy.push_child(kid);
         }
         children_dirty |= kid_dirty;
     }
+    crate::el::pool::recycle_children(children);
     children_dirty
 }
 
 fn flatten_children_with_retained_siblings(
-    children: Vec<El>,
+    mut children: Vec<El>,
     env: ChildEnv,
     t: &mut FlattenTarget<'_, '_>,
     built: &crate::memo::Built,
@@ -379,75 +398,78 @@ fn flatten_children_with_retained_siblings(
 
     let ranges = plan.ranges();
     let mut children_dirty = false;
-    let mut it = children.into_iter();
-    let mut idx = 0usize;
-    let mut next_range = 0usize;
-    while !it.as_slice().is_empty() {
-        if let Some(range) = ranges.get(next_range)
-            && idx == range.start as usize
-        {
-            let count = (range.end - range.start) as usize;
-            let key = memo_reuse::SiblingSpanKey {
-                built_id: built.id,
-                range_idx: next_range as u8,
-            };
-            let reuse = if can_reuse_live || can_reuse_parked {
-                memo_reuse::try_reuse_sibling_range(
-                    key,
-                    &it.as_slice()[..count],
-                    idx,
-                    env.me,
-                    t.path_buf,
-                    child_inherited,
-                    child_hover_within,
-                    can_reuse_live,
-                    t.taffy,
-                    t.nodes,
-                    t.memo_ctx,
-                )
+    {
+        let mut it = children.drain(..);
+        let mut idx = 0usize;
+        let mut next_range = 0usize;
+        while !it.as_slice().is_empty() {
+            if let Some(range) = ranges.get(next_range)
+                && idx == range.start as usize
+            {
+                let count = (range.end - range.start) as usize;
+                let key = memo_reuse::SiblingSpanKey {
+                    built_id: built.id,
+                    range_idx: next_range as u8,
+                };
+                let reuse = if can_reuse_live || can_reuse_parked {
+                    memo_reuse::try_reuse_sibling_range(
+                        key,
+                        &it.as_slice()[..count],
+                        idx,
+                        env.me,
+                        t.path_buf,
+                        child_inherited,
+                        child_hover_within,
+                        can_reuse_live,
+                        t.taffy,
+                        t.nodes,
+                        t.memo_ctx,
+                    )
+                } else {
+                    memo_reuse::SiblingReuse::Miss
+                };
+                if reuse != memo_reuse::SiblingReuse::Miss {
+                    if reuse == memo_reuse::SiblingReuse::Parked {
+                        children_dirty = true;
+                    }
+                    for _ in 0..count {
+                        let _ = it.next();
+                    }
+                } else {
+                    let node_start = t.nodes.len();
+                    let frozen_before = t.memo_ctx.frozen_applied;
+                    for offset in 0..count {
+                        let c = it.next().expect("range within children");
+                        let (kid, kid_dirty) = flatten_owned(c, env.place(idx + offset), t);
+                        t.taffy.push_child(kid);
+                        children_dirty |= kid_dirty;
+                    }
+                    if t.memo_ctx.frozen_applied == frozen_before
+                        && t.nodes.len() > node_start
+                        && memo_reuse::nodes_reusable(&t.nodes[node_start..])
+                        && t.nodes[node_start..].iter().all(|n| n.input.is_none())
+                    {
+                        t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                            target: memo_reuse::FlatTarget::Sibling(key),
+                            start: node_start,
+                            len: t.nodes.len() - node_start,
+                            inherited: child_inherited,
+                            hover_within: child_hover_within,
+                        });
+                    }
+                }
+                idx += count;
+                next_range += 1;
             } else {
-                memo_reuse::SiblingReuse::Miss
-            };
-            if reuse != memo_reuse::SiblingReuse::Miss {
-                if reuse == memo_reuse::SiblingReuse::Parked {
-                    children_dirty = true;
-                }
-                for _ in 0..count {
-                    let _ = it.next();
-                }
-            } else {
-                let node_start = t.nodes.len();
-                let frozen_before = t.memo_ctx.frozen_applied;
-                for offset in 0..count {
-                    let c = it.next().expect("range within children");
-                    let (kid, kid_dirty) = flatten_owned(c, env.place(idx + offset), t);
-                    t.taffy.push_child(kid);
-                    children_dirty |= kid_dirty;
-                }
-                if t.memo_ctx.frozen_applied == frozen_before
-                    && t.nodes.len() > node_start
-                    && memo_reuse::nodes_reusable(&t.nodes[node_start..])
-                    && t.nodes[node_start..].iter().all(|n| n.input.is_none())
-                {
-                    t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                        target: memo_reuse::FlatTarget::Sibling(key),
-                        start: node_start,
-                        len: t.nodes.len() - node_start,
-                        inherited: child_inherited,
-                        hover_within: child_hover_within,
-                    });
-                }
+                let c = it.next().expect("iterator non-empty");
+                let (kid, kid_dirty) = flatten_owned(c, env.place(idx), t);
+                t.taffy.push_child(kid);
+                children_dirty |= kid_dirty;
+                idx += 1;
             }
-            idx += count;
-            next_range += 1;
-        } else {
-            let c = it.next().expect("iterator non-empty");
-            let (kid, kid_dirty) = flatten_owned(c, env.place(idx), t);
-            t.taffy.push_child(kid);
-            children_dirty |= kid_dirty;
-            idx += 1;
         }
     }
+    crate::el::pool::recycle_children(children);
     children_dirty
 }
 
@@ -471,17 +493,23 @@ impl FlattenEl for El {
     #[inline(always)] fn text_mut<'a>(&'a mut self, _: &'a mut ()) -> &'a mut Option<crate::cold::SharedBox<TextSpec>> { &mut self.text }
     #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut self.text, &mut self.vis) }
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut CompactStyle, &'a Visual) { (&mut self.style, &self.vis) }
-    #[inline(always)] fn finish(self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        let El { key, handlers, text, vis, mut cold, style, children, .. } = self;
+    #[inline(always)] fn finish(mut self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
+        let key = self.key.take_node_key();
+        let handlers = std::mem::take(&mut self.handlers);
+        let text = self.text.take();
+        let vis = std::mem::take(&mut self.vis);
+        let mut cold = std::mem::take(&mut self.cold);
+        let style = std::mem::take(&mut self.style);
+        let children = std::mem::take(&mut self.children);
         let memo = cold.take_memo();
-        (key.into_rc(), handlers, text, vis, cold, style, (memo, children))
+        (key, handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
 
     #[inline(always)]
     fn flatten_children(
-        (memo, children): Self::Children,
+        (memo, mut children): Self::Children,
         env: ChildEnv,
         t: &mut FlattenTarget<'_, '_>,
         retained_siblings: Option<crate::memo::BuiltRc>,
@@ -504,11 +532,12 @@ impl FlattenEl for El {
                 children_dirty |= kid_dirty;
             }
         }
-        for (j, c) in children.into_iter().enumerate() {
+        for (j, c) in children.drain(..).enumerate() {
             let (kid, kid_dirty) = flatten_owned(c, env.place(shared_len + j), t);
             if env.attach_taffy { t.taffy.push_child(kid); }
             children_dirty |= kid_dirty;
         }
+        crate::el::pool::recycle_children(children);
         children_dirty
     }
 }
@@ -535,7 +564,7 @@ impl<'e> FlattenEl for &'e El {
     #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut s.text, &mut s.vis) }
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut CompactStyle, &'a Visual) { (s.style.to_mut(), &s.vis) }
     #[inline(always)] fn finish(self, s: RefScratch<'e>) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        (self.key.clone_rc(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
+        (self.key.to_node_key(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }

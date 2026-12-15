@@ -3,21 +3,55 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::platform::embed_frame::{EmbedDamage, EmbedSurfaceEvent};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
 use crate::tooling::{AppSpec, runtime_for_configured};
 
-use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
+use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
-static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
+static SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+
+fn create_shared_gpu() -> Result<Arc<Gpu>, String> {
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    {
+        return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+    if !crate::gpu::metal::enabled() {
+        return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
+    }
+    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
+}
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
-    SHARED_GPU
-        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
-        .clone()
+    let mut evicted: Option<Arc<Gpu>> = None;
+    let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = slot.as_ref() {
+        if gpu.is_lost() {
+            evicted = slot.take();
+        } else {
+            return Ok(Arc::clone(gpu));
+        }
+    }
+    let fresh = create_shared_gpu();
+    let result = match fresh {
+        Ok(gpu) => {
+            let prev = slot.replace(Arc::clone(&gpu));
+            if prev.is_some() {
+                evicted = prev;
+            }
+            Ok(gpu)
+        }
+        Err(err) => Err(err),
+    };
+    drop(slot);
+    drop(evicted);
+    result
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -76,13 +110,10 @@ impl LayerHostCore {
         }
         let gpu = shared_gpu().map_err(EmbedError::Surface)?;
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
-        let surface = unsafe {
-            gpu.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
-        };
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }
+            .map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
-            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+            gpu, surface, layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -92,20 +123,127 @@ impl LayerHostCore {
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
+        on_release_gpu: &mut dyn FnMut(),
     ) -> Result<(), String> {
         if layer.is_null() {
             return Err("null CAMetalLayer pointer".into());
         }
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
+        if self.gpu.is_lost() {
+            // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+            return unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, true, on_release_gpu) };
+        }
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
-        let surface = unsafe {
-            self.gpu
-                .instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| format!("create_surface_unsafe: {e}"))?
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&self.gpu.instance, layer) }?;
+        self.attach_surface(rt, surface, layer, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+    }
+
+    /// Acquires a fresh shared Metal GPU, recreates and configures a `wgpu::Surface` on `layer`,
+    /// rebuilds `self.renderer`, releases compositor GPU resources via `on_release_gpu` before
+    /// swapping devices, resets `self.damage`, invalidates GPU-resident text/image atlases, and
+    /// syncs `rt.set_outline_gliding`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid, non-null `CAMetalLayer` pointer outliving the attached surface
+    /// (until `detach_surface` or drop) on a thread allowed to touch that layer.
+    unsafe fn replace_lost_gpu_for_layer(
+        &mut self,
+        rt: &mut RuntimeCore,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+        update_viewport: bool,
+        on_release_gpu: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let gpu = shared_gpu()?;
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }?;
+        let srgb_blend = rt.srgb_blend();
+        let wide_color_depth = rt.wide_color_depth();
+        let (config, vp, effective_srgb_blend) = Self::configure_embed_surface(
+            &gpu,
+            &surface,
+            viewport,
+            scale,
+            srgb_blend,
+            self.wide_color,
+            self.wide_color_blend,
+            wide_color_depth,
+            self.transparent,
+            self.frame_latency,
+            "CAMetalLayer has no supported wgpu surface configuration",
+        )
+        .map_err(String::from)?;
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
+        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
+        renderer.attach_gpu(&gpu);
+        renderer.set_srgb_blend(effective_srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            rt.set_srgb_blend(effective_srgb_blend);
+        }
+        rt.set_transparent(self.transparent);
+        if self.transparent {
+            rt.set_subpixel_order(crate::text::SubpixelOrder::Flat);
+        }
+        rt.set_outline_gliding(gpu.outline_gliding());
+        crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
+        rt.invalidate_text_atlas();
+        rt.images.invalidate();
+        on_release_gpu();
+        self.gpu = gpu;
+        self.renderer = renderer;
+        self.wide_color_depth = wide_color_depth;
+        self.surface = Some(AttachedSurface { surface, config, pending_resize_px: None, copy_src: Default::default(), layer });
+        self.damage.reset();
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
+        self.suspended = vp.suspended;
+        if update_viewport {
+            rt.set_viewport(vp.logical, vp.scale);
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_lost_gpu(
+        &mut self,
+        rt: &mut RuntimeCore,
+        target_px: Option<(u32, u32)>,
+        on_release_gpu: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let Some(attached) = self.surface.as_ref() else {
+            return Err("cannot recover lost Apple GPU without an attached CAMetalLayer".into());
         };
-        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+        let layer = attached.layer;
+        if layer.is_null() {
+            return Err("null CAMetalLayer pointer".into());
+        }
+        let (px_w, px_h) = target_px
+            .or(attached.pending_resize_px)
+            .unwrap_or((attached.config.width, attached.config.height));
+        if px_w == 0 || px_h == 0 {
+            return Err("cannot recover lost Apple GPU for a zero-sized surface".into());
+        }
+        let scale = if rt.env.scale.is_finite() { rt.env.scale.max(1.0) } else { 1.0 };
+        let viewport = (px_w as f32 / scale, px_h as f32 / scale);
+        // SAFETY: `layer` is the non-owning `CAMetalLayer` pointer stored on `AttachedSurface`
+        // under `from_core_animation_layer` / `attach_core_animation_layer`'s safety contract.
+        unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, false, on_release_gpu) }
+    }
+
+    pub(super) fn try_recover_lost_gpu(
+        &mut self,
+        rt: &mut RuntimeCore,
+        target_px: Option<(u32, u32)>,
+        context: &str,
+        on_release_gpu: &mut dyn FnMut(),
+    ) -> bool {
+        match self.recover_lost_gpu(rt, target_px, on_release_gpu) {
+            Ok(()) => true,
+            Err(error) => {
+                Self::emit_configure_failed(rt, &format!("embedded layer failed to recover lost Apple GPU {context}: {error}"));
+                false
+            }
+        }
     }
 }
 
@@ -441,8 +579,122 @@ impl<S: 'static> LayerHost<S> {
         viewport: (f32, f32),
         scale: f32,
     ) -> Result<(), String> {
+        let comp = &mut self.compositor;
         // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
-        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
+        unsafe {
+            self.core.attach_core_animation_layer(
+                self.rt.core_mut(),
+                layer,
+                viewport,
+                scale,
+                &mut || if let Some(c) = comp.as_mut() { c.release_gpu(); },
+            )
+        }
+    }
+}
+
+pub(super) fn sync_embed_copy_src(
+    gpu: &Gpu,
+    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+    has_pending_captures: bool,
+) -> bool {
+    let Some((surface, config, copy_src)) = attached else { return true };
+    let size = (config.width, config.height);
+    match crate::window::sync_metal_copy_src_before_acquire(
+        surface,
+        gpu,
+        config,
+        copy_src,
+        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, has_pending_captures, false),
+        None,
+    ) {
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
+        Err(error) => {
+            let msg = format!("embedded layer surface refused COPY_SRC reconfiguration: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                None,
+                &msg,
+            );
+            false
+        }
+    }
+}
+
+pub(super) fn embed_needs_copy_src_upgrade(
+    gpu: &Gpu,
+    attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+    has_pending_captures: bool,
+) -> bool {
+    let Some((config, copy_src)) = attached else { return false };
+    gpu.backend() == wgpu::Backend::Metal
+        && copy_src.needs_post_step_check()
+        && crate::window::frame_needs_drawable_copy_src(
+            instances,
+            (config.width, config.height),
+            has_compositor,
+            has_pending_captures,
+            false,
+        )
+}
+
+pub(super) fn upgrade_embed_copy_src(
+    gpu: &Gpu,
+    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
+) -> bool {
+    let Some((surface, config, copy_src)) = attached else { return false };
+    match crate::window::upgrade_metal_copy_src(surface, gpu, config, copy_src, None) {
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
+        Err(error) => {
+            let msg = format!("embedded layer surface refused COPY_SRC upgrade: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                None,
+                &msg,
+            );
+            false
+        }
+    }
+}
+
+pub(super) fn settle_embed_copy_src(
+    attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    instances: &[crate::render::Instance],
+    has_compositor: bool,
+    had_pending_captures: bool,
+) {
+    let Some((config, copy_src)) = attached else { return };
+    if copy_src.tracks_presented() {
+        let used = crate::window::frame_needs_drawable_copy_src(
+            instances,
+            (config.width, config.height),
+            has_compositor,
+            had_pending_captures,
+            false,
+        );
+        copy_src.note_presented(used);
     }
 }
 

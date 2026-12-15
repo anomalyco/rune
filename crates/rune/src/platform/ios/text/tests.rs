@@ -15,8 +15,9 @@ use super::traits::{
     TextTraits, UI_KEYBOARD_TYPE_DECIMAL_PAD, UI_KEYBOARD_TYPE_DEFAULT,
     UI_KEYBOARD_TYPE_EMAIL_ADDRESS, UI_KEYBOARD_TYPE_NUMBER_PAD, UI_KEYBOARD_TYPE_PHONE_PAD,
     UI_KEYBOARD_TYPE_URL, UI_RETURN_KEY_DEFAULT, UI_RETURN_KEY_DONE, UI_RETURN_KEY_GO,
-    UI_RETURN_KEY_SEARCH, UI_TEXT_AUTOCAPITALIZATION_NONE, UI_TEXT_AUTOCAPITALIZATION_SENTENCES,
-    UI_TEXT_AUTOCORRECTION_DEFAULT, UI_TEXT_AUTOCORRECTION_NO,
+    UI_RETURN_KEY_SEARCH, UI_RETURN_KEY_SEND, UI_TEXT_AUTOCAPITALIZATION_NONE,
+    UI_TEXT_AUTOCAPITALIZATION_SENTENCES, UI_TEXT_AUTOCORRECTION_DEFAULT,
+    UI_TEXT_AUTOCORRECTION_NO,
 };
 
 fn plain_doc(text: &str, sel: std::ops::Range<usize>, single_line: bool) -> TextDoc {
@@ -25,7 +26,7 @@ fn plain_doc(text: &str, sel: std::ops::Range<usize>, single_line: bool) -> Text
         start: 0,
         selection: sel,
     };
-    TextDoc::new(DocKind::PlainField, single_line, Some(&ime), None, false)
+    TextDoc::new(DocKind::PlainField, single_line, !single_line, Some(&ime), None, false)
 }
 
 // ── UTF-16 conversion & TextDoc unit tests ──────────────────────────────────────────────────
@@ -63,10 +64,10 @@ fn doc_insert_delete_and_newlines_respect_single_line() {
     assert_eq!(ret, vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))]);
     assert_eq!(single.text_in_range(0, 2), "Hi");
 
-    // Multi-line field inserts "\n" via Key::Text("\n").
+    // Multi-line field with return_inserts_newline updates the shadow copy and emits Key::Enter.
     let mut multi = plain_doc("Hi", 2..2, false);
     let nl = multi.insert_text("\n");
-    assert_eq!(nl, vec![KeyboardEdit::Key(KeyEvent::from(Key::Text("\n".into())))]);
+    assert_eq!(nl, vec![KeyboardEdit::Key(KeyEvent::from(Key::Enter))]);
     assert_eq!(multi.text_in_range(0, 3), "Hi\n");
     assert_eq!(multi.selected_range_utf16(), (3, 3));
 
@@ -133,7 +134,7 @@ fn doc_replace_range_autocorrect_and_empty_collapsed_noop() {
         start: 10, // non-zero paragraph offset in the full field
         selection: 3..3,
     };
-    let mut doc = TextDoc::new(DocKind::PlainField, false, Some(&ime), None, false);
+    let mut doc = TextDoc::new(DocKind::PlainField, false, true, Some(&ime), None, false);
 
     // Collapsed empty replacement is a no-op (never spuriously backspaces).
     assert!(doc.replace_range(3, 3, "").is_empty());
@@ -182,7 +183,7 @@ fn doc_position_bounds_and_selection_move() {
 
 #[test]
 fn doc_secure_field_never_exposes_text_or_opens_composition() {
-    let mut doc = TextDoc::new(DocKind::SecureField, true, None, None, false);
+    let mut doc = TextDoc::new(DocKind::SecureField, true, false, None, None, false);
     assert!(!doc.has_text());
     let edits = doc.insert_text("secret");
     assert_eq!(
@@ -207,7 +208,7 @@ fn doc_reconcile_avoids_spurious_notifications_and_detects_external_changes() {
         start: 0,
         selection: 3..3,
     };
-    assert!(!doc.reconcile(false, Some(&synced), None, false));
+    assert!(!doc.reconcile(false, true, Some(&synced), None, false));
 
     // External edit (e.g. app cleared the field) -> notifies delegate and updates shadow copy.
     let cleared = ImeText {
@@ -215,7 +216,7 @@ fn doc_reconcile_avoids_spurious_notifications_and_detects_external_changes() {
         start: 0,
         selection: 0..0,
     };
-    assert!(doc.reconcile(false, Some(&cleared), None, false));
+    assert!(doc.reconcile(false, true, Some(&cleared), None, false));
     assert_eq!(doc.text_in_range(0, doc.utf16_len()), "");
 }
 
@@ -223,54 +224,63 @@ fn doc_reconcile_avoids_spurious_notifications_and_detects_external_changes() {
 
 #[test]
 fn traits_map_all_input_modes_single_line_and_secure() {
-    assert_eq!(TextTraits::from_field(InputMode::None, true, false, None), None);
-    assert_eq!(TextTraits::from_field(InputMode::None, false, true, None), None);
+    assert_eq!(TextTraits::from_field(InputMode::None, true, false, false, None, None), None);
+    assert_eq!(TextTraits::from_field(InputMode::None, false, true, false, None, None), None);
 
-    let text_multi = TextTraits::from_field(InputMode::Text, false, false, None).unwrap();
-    assert_eq!(text_multi.keyboard_type, UI_KEYBOARD_TYPE_DEFAULT);
-    assert_eq!(text_multi.return_key_type, UI_RETURN_KEY_DEFAULT);
-    assert_eq!(text_multi.autocorrection_type, UI_TEXT_AUTOCORRECTION_DEFAULT);
-    assert_eq!(text_multi.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_SENTENCES);
-    assert!(!text_multi.secure_text_entry);
-    assert_eq!(text_multi.autofill, None);
+    let text_multi_submit =
+        TextTraits::from_field(InputMode::Text, false, false, false, None, None).unwrap();
+    assert_eq!(text_multi_submit.keyboard_type, UI_KEYBOARD_TYPE_DEFAULT);
+    assert_eq!(text_multi_submit.return_key_type, UI_RETURN_KEY_SEND);
+    assert!(!text_multi_submit.return_inserts_newline);
+    assert_eq!(text_multi_submit.autocorrection_type, UI_TEXT_AUTOCORRECTION_DEFAULT);
+    assert_eq!(text_multi_submit.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_SENTENCES);
+    assert!(!text_multi_submit.secure_text_entry);
+    assert_eq!(text_multi_submit.autofill, None);
 
-    let text_single = TextTraits::from_field(InputMode::Text, true, false, None).unwrap();
+    let text_multi_nl =
+        TextTraits::from_field(InputMode::Text, false, false, true, None, None).unwrap();
+    assert_eq!(text_multi_nl.return_key_type, UI_RETURN_KEY_DEFAULT);
+    assert!(text_multi_nl.return_inserts_newline);
+
+    let text_single =
+        TextTraits::from_field(InputMode::Text, true, false, false, None, None).unwrap();
     assert_eq!(text_single.return_key_type, UI_RETURN_KEY_DONE);
 
-    let email = TextTraits::from_field(InputMode::Email, true, false, None).unwrap();
+    let email = TextTraits::from_field(InputMode::Email, true, false, false, None, None).unwrap();
     assert_eq!(email.keyboard_type, UI_KEYBOARD_TYPE_EMAIL_ADDRESS);
     assert_eq!(email.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(email.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
 
-    let url = TextTraits::from_field(InputMode::Url, true, false, None).unwrap();
+    let url = TextTraits::from_field(InputMode::Url, true, false, false, None, None).unwrap();
     assert_eq!(url.keyboard_type, UI_KEYBOARD_TYPE_URL);
     assert_eq!(url.return_key_type, UI_RETURN_KEY_GO);
 
-    let search = TextTraits::from_field(InputMode::Search, false, false, None).unwrap();
+    let search = TextTraits::from_field(InputMode::Search, false, false, false, None, None).unwrap();
     assert_eq!(search.return_key_type, UI_RETURN_KEY_SEARCH);
 
-    let num = TextTraits::from_field(InputMode::Numeric, true, false, None).unwrap();
+    let num = TextTraits::from_field(InputMode::Numeric, true, false, false, None, None).unwrap();
     assert_eq!(num.keyboard_type, UI_KEYBOARD_TYPE_NUMBER_PAD);
 
-    let dec = TextTraits::from_field(InputMode::Decimal, true, false, None).unwrap();
+    let dec = TextTraits::from_field(InputMode::Decimal, true, false, false, None, None).unwrap();
     assert_eq!(dec.keyboard_type, UI_KEYBOARD_TYPE_DECIMAL_PAD);
 
-    let tel = TextTraits::from_field(InputMode::Tel, true, false, None).unwrap();
+    let tel = TextTraits::from_field(InputMode::Tel, true, false, false, None, None).unwrap();
     assert_eq!(tel.keyboard_type, UI_KEYBOARD_TYPE_PHONE_PAD);
 
-    let pw = TextTraits::from_field(InputMode::Text, true, true, None).unwrap();
+    let pw = TextTraits::from_field(InputMode::Text, true, true, false, None, None).unwrap();
     assert!(pw.secure_text_entry);
     assert_eq!(pw.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(pw.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
     assert_eq!(pw.autofill, None);
 
-    let pin = TextTraits::from_field(InputMode::Numeric, true, true, None).unwrap();
+    let pin = TextTraits::from_field(InputMode::Numeric, true, true, false, None, None).unwrap();
     assert!(pin.secure_text_entry);
     assert_eq!(pin.keyboard_type, UI_KEYBOARD_TYPE_NUMBER_PAD);
 
     let term = TextTraits::for_app(ImePurpose::Terminal);
     assert_eq!(term.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(term.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
+    assert!(!term.return_inserts_newline);
     assert_eq!(term.autofill, None);
 }
 

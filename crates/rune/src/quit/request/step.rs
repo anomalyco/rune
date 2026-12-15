@@ -28,6 +28,14 @@ const fn merge_deferred_action(prev: ConsentAction, next: ConsentAction) -> Cons
     }
 }
 
+const fn clamp_action(action: ConsentAction, reason: QuitReason) -> ConsentAction {
+    if reason.is_session_end() && matches!(action, ConsentAction::Relaunch) {
+        ConsentAction::Exit
+    } else {
+        action
+    }
+}
+
 /// The single pure transition function for cross-platform quit consent.
 pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects<ConsentEffect> {
     use ConsentAction::*;
@@ -124,7 +132,10 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             *state = MacReplying { decision: Allow(prev.merge(reason)), phase };
             out.push(ReturnMacLater);
         }
-        (MacReplying { decision: Defer, .. }, OsQuitRequested { .. }) => {
+        (MacReplying { decision: Defer, phase }, OsQuitRequested { reason, .. }) => {
+            if reason.is_session_end() {
+                *state = MacReplying { decision: Allow(QuitReason::SessionEnd), phase };
+            }
             out.push(ReturnMacLater);
         }
 
@@ -179,34 +190,42 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
                     out.push(ResolveToken { token, allow: true });
                 }
                 Exit | Relaunch | CloseLastWindow { .. } => {
-                    out.push(ExecuteAction { reason, action });
+                    out.push(ExecuteAction { reason, action: clamp_action(action, reason) });
                 }
             }
         }
         (Idle, AppQuitRequested { has_hooks: true, quitting: false, reason, action }) => {
-            *state = Asking { reason, action, mac: MacReply::None };
+            *state = Asking { reason, action: clamp_action(action, reason), mac: MacReply::None };
             out.push(WakeLoop);
         }
         (
             Asking { reason: prev_reason, action: prev_action, mac },
             AppQuitRequested { quitting: false, reason, action, .. },
-        ) => match action {
-            Handoff { token: new_token } => {
-                push_cancel_token(&mut out, prev_action);
-                *state = Asking {
-                    reason: prev_reason.merge(reason),
-                    action: Handoff { token: new_token },
-                    mac,
-                };
+        ) => {
+            let merged_reason = prev_reason.merge(reason);
+            match action {
+                Handoff { token: new_token } => {
+                    push_cancel_token(&mut out, prev_action);
+                    if merged_reason.is_session_end() {
+                        push_cancel_token(&mut out, Handoff { token: new_token });
+                        *state = Asking { reason: merged_reason, action: Exit, mac };
+                    } else {
+                        *state = Asking {
+                            reason: merged_reason,
+                            action: Handoff { token: new_token },
+                            mac,
+                        };
+                    }
+                }
+                other => {
+                    *state = Asking {
+                        reason: merged_reason,
+                        action: clamp_action(merge_deferred_action(prev_action, other), merged_reason),
+                        mac,
+                    };
+                }
             }
-            other => {
-                *state = Asking {
-                    reason: prev_reason.merge(reason),
-                    action: merge_deferred_action(prev_action, other),
-                    mac,
-                };
-            }
-        },
+        }
         (
             Deferred { reason: prev_reason, action: prev_action, mac_no },
             AppQuitRequested { has_hooks, quitting: false, reason, action },
@@ -227,7 +246,7 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
             other => {
                 let merged_reason = prev_reason.merge(reason);
-                let merged_action = merge_deferred_action(prev_action, other);
+                let merged_action = clamp_action(merge_deferred_action(prev_action, other), merged_reason);
                 if !has_hooks {
                     match merged_action {
                         Handoff { token } => {
@@ -283,30 +302,34 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
             other => {
                 let merged_reason = prev_reason.merge(reason);
+                let clamped = clamp_action(other, merged_reason);
                 if !has_hooks {
                     if mac_no.is_open() {
                         *state = MacReplying {
                             decision: Allow(merged_reason),
                             phase: mac_no.phase(),
                         };
-                        out.push(ExecuteAction { reason: merged_reason, action: other });
+                        out.push(ExecuteAction { reason: merged_reason, action: clamped });
                         out.push(SuppressExit);
                     } else {
                         *state = Idle;
-                        out.push(ExecuteAction { reason: merged_reason, action: other });
+                        out.push(ExecuteAction { reason: merged_reason, action: clamped });
                     }
                 } else {
                     *state = Asking {
                         reason: merged_reason,
-                        action: other,
+                        action: clamped,
                         mac: mac_no.as_mac_reply(),
                     };
                     out.push(WakeLoop);
                 }
             }
         },
-        (MacReplying { .. }, AppQuitRequested { quitting: false, action, .. }) => {
+        (MacReplying { phase, .. }, AppQuitRequested { quitting: false, reason, action, .. }) => {
             push_cancel_token(&mut out, action);
+            if reason.is_session_end() {
+                *state = MacReplying { decision: Allow(QuitReason::SessionEnd), phase };
+            }
         }
 
         // --- WakeFailed ---
@@ -387,7 +410,11 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
         // --- ProgrammaticQuit ---
         (Idle, ProgrammaticQuit { .. }) => {}
         (HandoffApproved { reason, mac_no }, ProgrammaticQuit { after }) => {
-            let action = ConsentAction::from_after(after);
+            let action = if reason.is_session_end() {
+                Exit
+            } else {
+                ConsentAction::from_after(after)
+            };
             if mac_no.is_open() {
                 *state = MacReplying { decision: Allow(reason), phase: mac_no.phase() };
                 out.push(ExecuteAction { reason, action });
@@ -398,7 +425,12 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
         }
         (Asking { reason, action, mac }, ProgrammaticQuit { after }) => {
-            let merged = action.merge_resume(after);
+            let merged = if reason.is_session_end() {
+                push_cancel_token(&mut out, action);
+                Exit
+            } else {
+                action.merge_resume(after)
+            };
             match merged {
                 Handoff { token } => {
                     // Keep `Asking` active so remaining live hosts are still consulted before
@@ -424,7 +456,12 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
             }
         }
         (Deferred { reason, action, mac_no }, ProgrammaticQuit { after }) => {
-            let merged = action.merge_resume(after);
+            let merged = if reason.is_session_end() {
+                push_cancel_token(&mut out, action);
+                Exit
+            } else {
+                action.merge_resume(after)
+            };
             match merged {
                 Handoff { .. } | Relaunch => {
                     *state = Asking {
@@ -452,8 +489,13 @@ pub(crate) fn step(state: &mut QuitConsentState, event: ConsentEvent) -> Effects
         }
         (MacReplying { decision, phase }, ProgrammaticQuit { after }) => {
             let reason = decision.reason().unwrap_or(QuitReason::User);
+            let action = if reason.is_session_end() {
+                Exit
+            } else {
+                ConsentAction::from_after(after)
+            };
             *state = MacReplying { decision: Allow(reason), phase };
-            out.push(ExecuteAction { reason, action: ConsentAction::from_after(after) });
+            out.push(ExecuteAction { reason, action });
             out.push(SuppressExit);
         }
 

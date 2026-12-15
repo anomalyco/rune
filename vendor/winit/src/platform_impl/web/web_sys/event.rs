@@ -222,7 +222,7 @@ pub fn key_location(event: &KeyboardEvent) -> KeyLocation {
         KeyboardEvent::DOM_KEY_LOCATION_NUMPAD => KeyLocation::Numpad,
         KeyboardEvent::DOM_KEY_LOCATION_STANDARD => KeyLocation::Standard,
         location => {
-            tracing::warn!("Unexpected key location: {location}");
+            crate::tracing::warn!("Unexpected key location: {location}");
             KeyLocation::Standard
         },
     }

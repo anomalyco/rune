@@ -48,15 +48,15 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
-fn rgba16f_texture(device: &wgpu::Device, queue: &wgpu::Queue, fill: impl Fn(u32, u32) -> [f32; 4]) -> wgpu::Texture {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn rgba16f_texture(device: &rune_gpu::Device, queue: &rune_gpu::Queue, fill: impl Fn(u32, u32) -> [f32; 4]) -> rune_gpu::Texture {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba16Float,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let mut data = Vec::with_capacity((W * H * 8) as usize);
@@ -68,49 +68,49 @@ fn rgba16f_texture(device: &wgpu::Device, queue: &wgpu::Queue, fill: impl Fn(u32
         }
     }
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        rune_gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
         &data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: Some(H) },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: Some(H) },
+        rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     tex
 }
 
-fn out_texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+fn out_texture(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> rune_gpu::Texture {
+    device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
 
-fn read_rgba16f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<[f32; 4]> {
+fn read_rgba16f(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu::Texture) -> Vec<[f32; 4]> {
     let row_bytes = W * 8;
     let padded = row_bytes.div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("resolve readback f16"),
         size: u64::from(padded * H),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     let mut out = Vec::with_capacity((W * H) as usize);
     for y in 0..H as usize {
@@ -125,28 +125,28 @@ fn read_rgba16f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture)
     out
 }
 
-fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<[u8; 4]> {
+fn read_rgba8(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu::Texture) -> Vec<[u8; 4]> {
     let row_bytes = W * 4;
     let padded = row_bytes.div_ceil(256) * 256;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("resolve readback u8"),
         size: u64::from(padded * H),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) },
         },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     let mut out = Vec::with_capacity((W * H) as usize);
     for y in 0..H as usize {
@@ -174,13 +174,13 @@ fn float_default_resolve_is_sdr_opaque() {
         if x < W / 2 { [2.0, 2.0, 2.0, 1.0] } else { [0.0; 4] }
     });
     let text = rgba16f_texture(&gpu.device, &gpu.queue, |_, _| [0.0; 4]);
-    let out = out_texture(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let out = out_texture(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let (bv, tv, ov) = (
         base.create_view(&Default::default()),
         text.create_view(&Default::default()),
         out.create_view(&Default::default()),
     );
-    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, rune_gpu::TextureFormat::Rgba16Float);
     assert_eq!(renderer.output_resolve(), OutputResolve::SDR_OPAQUE);
     assert_eq!(renderer.effective_output_resolve(), OutputResolve::SDR_OPAQUE);
 
@@ -212,13 +212,13 @@ fn float_linear_and_headroom_modes_preserve_extended_highlights() {
     let Some(gpu) = rune::render::Gpu::test_headless() else { return };
     let base = rgba16f_texture(&gpu.device, &gpu.queue, |_, _| [2.0, 1.0, 0.5, 1.0]);
     let text = rgba16f_texture(&gpu.device, &gpu.queue, |_, _| [0.0; 4]);
-    let out = out_texture(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let out = out_texture(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let (bv, tv, ov) = (
         base.create_view(&Default::default()),
         text.create_view(&Default::default()),
         out.create_view(&Default::default()),
     );
-    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, rune_gpu::TextureFormat::Rgba16Float);
     let prim = Prim::rect(0.0, 0.0, W as f32, H as f32).unlit();
     let lamp = Light::point(32.0, 32.0, 50.0).intensity(0.0);
     let scene = Scene {
@@ -265,13 +265,13 @@ fn premultiplied_alpha_preserves_coverage_and_additive_air() {
         (false, true) => [0.4, 0.3, 0.2, 0.8],
         (true, true) => [0.3, 0.3, 0.3, 0.5],
     });
-    let out = out_texture(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let out = out_texture(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let (bv, tv, ov) = (
         base.create_view(&Default::default()),
         text.create_view(&Default::default()),
         out.create_view(&Default::default()),
     );
-    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, rune_gpu::TextureFormat::Rgba16Float);
     renderer.set_output_resolve(OutputResolve::LINEAR_PREMULTIPLIED);
 
     let settings = Settings {
@@ -319,13 +319,13 @@ fn normalized_target_falls_back_to_sdr_and_skips_empty_dither() {
         if x < W / 2 { [0.0; 4] } else { [0.5, 0.5, 0.5, 1.0] }
     });
     let text = rgba16f_texture(&gpu.device, &gpu.queue, |_, _| [0.0; 4]);
-    let out = out_texture(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let out = out_texture(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     let (bv, tv, ov) = (
         base.create_view(&Default::default()),
         text.create_view(&Default::default()),
         out.create_view(&Default::default()),
     );
-    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = LightRenderer::new(&gpu.device, &gpu.queue, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
     renderer.set_output_resolve(OutputResolve::LINEAR_PREMULTIPLIED);
     assert_eq!(renderer.output_resolve(), OutputResolve::LINEAR_PREMULTIPLIED);
     assert_eq!(

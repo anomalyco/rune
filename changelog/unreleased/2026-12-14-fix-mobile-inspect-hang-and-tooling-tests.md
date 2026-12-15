@@ -1,0 +1,1 @@
+- Fix mobile `--inspect-socket` loopback TCP half-close draining on oversized requests so macOS/BSD delivers `-32600` replies cleanly without TCP `RST`, unblock hanging `mobile_tests` host loops with panic-safe `DoneGuard` and updated `"tap"` event counts, and fix tooling, tray KVO, overlay, video-trace, and `try_run` test isolation and exit-code harnesses.

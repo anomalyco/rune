@@ -415,6 +415,28 @@ impl BoxModelStyle {
         self.tags = (self.tags & !(0b11 << BM_BASIS_SHIFT)) | (((code & 0b11) as u32) << BM_BASIS_SHIFT);
     }
 
+    #[inline(always)]
+    const fn has_percent_margin(&self) -> bool {
+        let m = self.tags >> BM_MARGIN_SHIFT;
+        (m & 0b11) == 1
+            || ((m >> 2) & 0b11) == 1
+            || ((m >> 4) & 0b11) == 1
+            || ((m >> 6) & 0b11) == 1
+    }
+
+    #[inline(always)]
+    pub(super) const fn ignores_parent_width(&self) -> bool {
+        self.aspect_ratio.is_none()
+            && ((self.tags >> BM_BORDER_SHIFT) & 0xF) == 0
+            && ((self.tags >> BM_PAD_SHIFT) & 0xF) == 0
+            && !self.has_percent_margin()
+    }
+
+    #[inline(always)]
+    pub(super) const fn ignores_parent_height(&self) -> bool {
+        self.aspect_ratio.is_none()
+    }
+
     /// Returns the packed inline fields iff every property in `self` fits back inside
     /// [`CompactStyle`]'s 48-byte inline struct with zero loss of precision.
     #[inline]
@@ -480,7 +502,57 @@ pub(super) enum ColdStyle {
 const _: () = assert!(core::mem::size_of::<BoxModelStyle>() <= 128);
 const _: () = assert!(core::mem::size_of::<ColdStyle>() <= 160);
 
+#[inline(always)]
+fn raw_uses_percentage(raw: CompactLength) -> bool {
+    (raw.tag() & CompactLength::PERCENTAGE_BIT) != 0
+}
+
+#[inline(always)]
+fn rect_lp_uses_percentage(r: &Rect<LengthPercentage>) -> bool {
+    raw_uses_percentage(r.left.into_raw())
+        || raw_uses_percentage(r.right.into_raw())
+        || raw_uses_percentage(r.top.into_raw())
+        || raw_uses_percentage(r.bottom.into_raw())
+}
+
+#[inline(always)]
+fn rect_lpa_uses_percentage(r: &Rect<LengthPercentageAuto>) -> bool {
+    raw_uses_percentage(r.left.into_raw())
+        || raw_uses_percentage(r.right.into_raw())
+        || raw_uses_percentage(r.top.into_raw())
+        || raw_uses_percentage(r.bottom.into_raw())
+}
+
 impl ColdStyle {
+    #[inline(always)]
+    pub(super) fn ignores_parent_width(&self, inline_ok: bool) -> bool {
+        match self {
+            Self::BoxModel(bm) => inline_ok && bm.ignores_parent_width(),
+            Self::Full(s) => {
+                s.aspect_ratio.is_none()
+                    && !raw_uses_percentage(s.size.width.into_raw())
+                    && !raw_uses_percentage(s.min_size.width.into_raw())
+                    && !raw_uses_percentage(s.max_size.width.into_raw())
+                    && !rect_lp_uses_percentage(&s.padding)
+                    && !rect_lp_uses_percentage(&s.border)
+                    && !rect_lpa_uses_percentage(&s.margin)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn ignores_parent_height(&self, inline_ok: bool) -> bool {
+        match self {
+            Self::BoxModel(bm) => inline_ok && bm.ignores_parent_height(),
+            Self::Full(s) => {
+                s.aspect_ratio.is_none()
+                    && !raw_uses_percentage(s.size.height.into_raw())
+                    && !raw_uses_percentage(s.min_size.height.into_raw())
+                    && !raw_uses_percentage(s.max_size.height.into_raw())
+            }
+        }
+    }
+
     /// Heap bytes owned by one `Rc<ColdStyle>` allocation (including the `Rc` strong/weak
     /// counters and any nested `Box<Style>` / CSS Grid track vectors).
     pub(super) fn heap_bytes(&self) -> usize {

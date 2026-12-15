@@ -31,7 +31,7 @@ fn an_unsupported_command_goes_to_the_error_scope_and_is_skipped() {
     let (texture, args) = (target(&device), indirect_args(&device));
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     draw(&device, &queue, &texture, |pass| pass.multi_draw_indirect_count(&args, 0, &args, 0, 1));
-    let error = pollster::block_on(scope.pop()).expect("multi_draw_indirect_count is an error");
+    let error = rune_core::task::block_on(scope.pop()).expect("multi_draw_indirect_count is an error");
     let message = error.to_string();
     assert!(message.contains("indirect count draws") && message.contains("GpuBackend::Wgpu"), "names the call and the way back: {message}");
     // The queue keeps working after the skipped call.
@@ -51,6 +51,7 @@ fn the_uncaptured_error_handler_hears_unsupported_calls_and_shader_errors() {
     assert!(heard[0].contains("indirect count draws"), "{}", heard[0]);
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn a_pipeline_past_max_color_targets_is_an_invalid_pipeline_that_draws_nothing() {
     let (device, queue) = gpu();
@@ -72,7 +73,7 @@ fn a_pipeline_past_max_color_targets_is_an_invalid_pipeline_that_draws_nothing()
         depth_stencil: None,
         multisample: Default::default(), multiview_mask: None, cache: None,
     });
-    let error = pollster::block_on(scope.pop()).expect("exceeding max_color_attachments is an error");
+    let error = rune_core::task::block_on(scope.pop()).expect("exceeding max_color_attachments is an error");
     assert!(error.to_string().contains(&format!("more than {max} color targets")), "{error}");
     let texture = target(&device);
     draw(&device, &queue, &texture, |pass| { pass.set_pipeline(&pipeline); pass.draw(0..3, 0..1); });
@@ -101,6 +102,7 @@ fn with_no_scope_or_handler_an_unsupported_call_panics_naming_it() {
 /// Too many colour targets (and too many pass attachments, unsupported vertex formats, and
 /// unmapped texture formats) are validation errors, as wgpu reports them: an Internal scope around
 /// a Validation one doesn't take them.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
     let (device, queue) = gpu();
@@ -121,8 +123,8 @@ fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
         depth_stencil: None,
         multisample: Default::default(), multiview_mask: None, cache: None,
     });
-    assert!(matches!(pollster::block_on(validation.pop()), Some(wgpu::Error::Validation { .. })), "a validation error");
-    assert!(pollster::block_on(internal.pop()).is_none(), "not an internal one");
+    assert!(matches!(rune_core::task::block_on(validation.pop()), Some(wgpu::Error::Validation { .. })), "a validation error");
+    assert!(rune_core::task::block_on(internal.pop()).is_none(), "not an internal one");
 
     // Render pass past max_color_attachments reports Validation instead of panicking.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -139,7 +141,7 @@ fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
         });
         pass.draw(0..3, 0..1);
     }
-    let err = pollster::block_on(scope.pop()).expect("too many pass attachments is a validation error");
+    let err = rune_core::task::block_on(scope.pop()).expect("too many pass attachments is a validation error");
     assert!(err.to_string().contains(&format!("more than {max} color attachments")), "{err}");
     queue.submit([enc.finish()]);
 
@@ -163,8 +165,8 @@ fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
         }),
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
     });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("Float64")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    assert!(rune_core::task::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("Float64")));
+    assert!(rune_core::task::block_on(internal.pop()).is_none());
 
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -179,8 +181,8 @@ fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
         }),
         primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
     });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("NV12")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    assert!(rune_core::task::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("NV12")));
+    assert!(rune_core::task::block_on(internal.pop()).is_none());
 }
 fn shared(device: &wgpu::Device) -> Arc<super::Shared> {
     device.as_custom::<super::MetalDevice>().unwrap().shared.clone()
@@ -202,6 +204,7 @@ fn watch_loss(device: &wgpu::Device) -> Arc<Mutex<Vec<String>>> {
     lost
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn failed_buffer_allocation_reports_oom_and_propagates_invalid_handle() {
     use super::device::fault;
@@ -219,7 +222,7 @@ fn failed_buffer_allocation_reports_oom_and_propagates_invalid_handle() {
         usage: B::COPY_SRC | B::COPY_DST | B::VERTEX | B::INDEX | B::STORAGE | B::INDIRECT | B::MAP_READ,
         mapped_at_creation: false,
     });
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert_eq!(sh.buffers.load(std::sync::atomic::Ordering::Relaxed), before, "failed buffer must not bump live count");
 
     // Mapping fails immediately with BufferAsyncError.
@@ -234,7 +237,7 @@ fn failed_buffer_allocation_reports_oom_and_propagates_invalid_handle() {
     assert!(view.is_empty());
     drop(view);
     bad.unmap();
-    assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Queue writes, encoder copies/clears, bind groups, vertex/index/indirect binds all skip cleanly.
     let good = device.create_buffer(&wgpu::BufferDescriptor {
@@ -285,7 +288,7 @@ fn failed_buffer_allocation_reports_oom_and_propagates_invalid_handle() {
     }
     queue.submit([enc.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert!(pollster::block_on(scope.pop()).is_none(), "invalid buffer propagation must not emit spurious errors");
+    assert!(rune_core::task::block_on(scope.pop()).is_none(), "invalid buffer propagation must not emit spurious errors");
     assert!(lost.lock().unwrap().is_empty(), "device stays healthy after buffer OOM");
 }
 
@@ -312,7 +315,7 @@ fn spare_ring_and_staging_buffer_oom_do_not_panic() {
     sh.set_faults(fault::BUFFER | fault::BUFFER_BYTES);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     queue.write_buffer(&buf, 0, &[5, 6, 7, 8]);
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(!metal.store.pinned(), "failed staging must not pin buffer");
 
     // Queue::write_texture staged upload OOM reports OutOfMemory cleanly.
@@ -332,7 +335,7 @@ fn spare_ring_and_staging_buffer_oom_do_not_panic() {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None },
         priv_tex.size(),
     );
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(lost.lock().unwrap().is_empty());
 }
 
@@ -355,7 +358,7 @@ fn failed_texture_view_and_sampler_allocations_report_and_propagate() {
         usage: U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING,
         view_formats: &[],
     });
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert_eq!(sh.textures.load(std::sync::atomic::Ordering::Relaxed), before);
 
     // Invalid texture creates an invalid view silently and skips passes/copies without panicking.
@@ -372,7 +375,7 @@ fn failed_texture_view_and_sampler_allocations_report_and_propagate() {
     enc.copy_texture_to_texture(bad_tex.as_image_copy(), good_tex.as_image_copy(), good_tex.size());
     drop(clear(&mut enc, &bad_view));
     queue.submit([enc.finish()]);
-    assert!(pollster::block_on(val.pop()).is_none());
+    assert!(rune_core::task::block_on(val.pop()).is_none());
 
     // Undeclared view format nil -> Validation; same-format partial view nil -> OutOfMemory; OOB -> Validation.
     let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -381,7 +384,7 @@ fn failed_texture_view_and_sampler_allocations_report_and_propagate() {
         format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
         ..Default::default()
     });
-    assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
 
     let mip_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: None, size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
@@ -391,17 +394,17 @@ fn failed_texture_view_and_sampler_allocations_report_and_propagate() {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     sh.set_faults(fault::TEXTURE_VIEW);
     let _mip_view = mip_tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 1, mip_level_count: Some(1), ..Default::default() });
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
 
     let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _oob_view = good_tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 4, ..Default::default() });
-    assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Sampler OOM reports OutOfMemory cleanly.
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     sh.set_faults(fault::SAMPLER);
     let _bad_sampler = device.create_sampler(&Default::default());
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(lost.lock().unwrap().is_empty());
 }
 
@@ -420,7 +423,7 @@ fn query_set_failures_report_into_error_scopes() {
     sh.set_faults(fault::COUNTER_SETS);
     let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let bad = device.create_query_set(&desc);
-    assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
 
     // Using the invalid query set in passes and resolve skips without panicking.
     let dst = device.create_buffer(&wgpu::BufferDescriptor {
@@ -441,13 +444,13 @@ fn query_set_failures_report_into_error_scopes() {
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let oom_set = device.create_query_set(&desc);
         assert!(!oom_set.as_custom::<super::query::QuerySet>().unwrap().raw.is_valid());
-        assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+        assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
 
         sh.set_faults(fault::COUNTER_BUFFER_INVALID);
         let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bad_set = device.create_query_set(&desc);
         assert!(!bad_set.as_custom::<super::query::QuerySet>().unwrap().raw.is_valid());
-        assert!(matches!(pollster::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(val.pop()), Some(wgpu::Error::Validation { .. })));
     }
     assert!(lost.lock().unwrap().is_empty());
 }
@@ -470,7 +473,7 @@ fn zeros_and_default_depth_stencil_oom_retry_after_transient_failure() {
         view_formats: &[],
     };
     let failed = device.create_texture(&desc);
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(!failed.as_custom::<super::resource::MetalTexture>().unwrap().raw.is_valid());
     let ok = device.create_texture(&desc);
     assert!(ok.as_custom::<super::resource::MetalTexture>().unwrap().raw.is_valid());
@@ -479,7 +482,7 @@ fn zeros_and_default_depth_stencil_oom_retry_after_transient_failure() {
     sh.set_faults(fault::DEPTH_STENCIL);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     assert!(sh.default_depth_stencil().is_none());
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(sh.default_depth_stencil().is_some());
 }
 
@@ -577,7 +580,7 @@ fn nil_pass_encoders_check_error_scopes_before_losing_device() {
         let mut rp = clear(&mut enc, &view);
         rp.draw(0..3, 0..1);
     }
-    assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
     assert!(lost.lock().unwrap().is_empty());
 
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -586,7 +589,7 @@ fn nil_pass_encoders_check_error_scopes_before_losing_device() {
         let mut cp = enc.begin_compute_pass(&Default::default());
         cp.dispatch_workgroups(1, 1, 1);
     }
-    assert!(matches!(pollster::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
+    assert!(matches!(rune_core::task::block_on(oom.pop()), Some(wgpu::Error::OutOfMemory { .. })));
     assert!(lost.lock().unwrap().is_empty());
     queue.submit([enc.finish()]);
     assert_eq!(recording(&device), 0);
@@ -630,7 +633,7 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
     ] {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         queue.write_buffer(buf, off, data);
-        let err = pollster::block_on(scope.pop()).expect("expected validation error");
+        let err = rune_core::task::block_on(scope.pop()).expect("expected validation error");
         assert!(err.to_string().contains(expected), "{err}");
     }
 
@@ -643,77 +646,80 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None },
         tex.size(),
     );
-    assert!(pollster::block_on(scope.pop()).is_some_and(|e| e.to_string().contains("Usage")));
+    assert!(rune_core::task::block_on(scope.pop()).is_some_and(|e| e.to_string().contains("Usage")));
 
     // 3. CommandEncoder::refuse goes to Validation scope and skips without losing encoder.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut enc = device.create_command_encoder(&Default::default());
     enc.clear_buffer(&no_dst, 0, Some(4));
-    assert!(pollster::block_on(scope.pop()).is_some_and(|e| e.to_string().contains("clear_buffer")));
+    assert!(rune_core::task::block_on(scope.pop()).is_some_and(|e| e.to_string().contains("clear_buffer")));
     queue.submit([enc.finish()]);
 
     // 4. LayoutRaw::group on a failed pipeline reports Validation and yields an invalid layout.
     let broken_mod = {
         let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("fn (".into()) });
-        drop(pollster::block_on(s.pop()));
+        drop(rune_core::task::block_on(s.pop()));
         m
     };
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let bad_cp = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("bad cp"), layout: None, module: &broken_mod, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
     });
-    drop(pollster::block_on(s.pop()));
+    drop(rune_core::task::block_on(s.pop()));
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let bad_bgl = bad_cp.get_bind_group_layout(0);
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("no bind group 0")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("no bind group 0")));
     let _bad_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &bad_bgl, entries: &[] });
 
     // 5. MetalPass::set_vertex_buffer slot >= 8 routes through unsupported_call!.
     let vb = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::VERTEX, mapped_at_creation: false });
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     draw(&device, &queue, &tex, |pass| pass.set_vertex_buffer(8, vb.slice(..)));
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("vertex buffer slot 8")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("vertex buffer slot 8")));
 
-    // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
-    let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ext"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var ext_tex: texture_external; @compute @workgroup_size(1) fn main() { let _d = textureDimensions(ext_tex); }".into(),
-        ),
-    });
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let _ext_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("ext pipe"), layout: None, module: &ext_mod, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
-    });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("external textures")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
+        let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ext"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var ext_tex: texture_external; @compute @workgroup_size(1) fn main() { let _d = textureDimensions(ext_tex); }".into(),
+            ),
+        });
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ext_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ext pipe"), layout: None, module: &ext_mod, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+        });
+        assert!(rune_core::task::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("external textures")));
+        assert!(rune_core::task::block_on(internal.pop()).is_none());
 
-    // 6b. derive::layout unsupported precompiled library reports Validation (not Internal).
-    // SAFETY: empty metallib yields an unloaded library module without reading out of bounds.
-    #[allow(unsafe_code)]
-    let pre = unsafe {
-        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-            label: Some("pre"),
-            metallib: Some(std::borrow::Cow::Borrowed(&[])),
-            ..Default::default()
-        })
-    };
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let _p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("pre pipe"), layout: None, module: &pre, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
-    });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("precompiled library")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+        // 6b. derive::layout unsupported precompiled library reports Validation (not Internal).
+        // SAFETY: empty metallib yields an unloaded library module without reading out of bounds.
+        #[allow(unsafe_code)]
+        let pre = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some("pre"),
+                metallib: Some(std::borrow::Cow::Borrowed(&[])),
+                ..Default::default()
+            })
+        };
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pre pipe"), layout: None, module: &pre, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+        });
+        assert!(rune_core::task::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("precompiled library")));
+        assert!(rune_core::task::block_on(internal.pop()).is_none());
+    }
 
     // 7. MetalSurface::configure unsupported color space reports Validation.
     let layer = objc2_quartz_core::CAMetalLayer::new();
     let ptr = objc2::rc::Retained::as_ptr(&layer).cast_mut().cast();
     // SAFETY: `layer` is a live CAMetalLayer that outlives `surface`.
     #[allow(unsafe_code)]
-    let surface = unsafe { super::instance().create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr)) }.unwrap();
+    let surface = unsafe { crate::create_metal_surface_from_layer(&super::instance(), ptr) }.unwrap();
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     surface.configure(&device, &wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -726,6 +732,6 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
         view_formats: vec![],
         color_space: wgpu::SurfaceColorSpace::Bt2100Pq,
     });
-    assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("surface color space")));
+    assert!(rune_core::task::block_on(s.pop()).is_some_and(|e| e.to_string().contains("surface color space")));
     drop(surface);
 }

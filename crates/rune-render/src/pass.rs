@@ -14,6 +14,7 @@ use super::*;
 pub use copy_rect::{CopyRect, clamp_copy_rect};
 pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
 pub use split::SplitFailure;
+pub(crate) use split::report_missing_backdrop_copy_usage;
 
 pub struct Backdrop {
     pub format: wgpu::TextureFormat,
@@ -536,15 +537,17 @@ impl Renderer {
             }
             let Some((target, inline_clip)) = self.effect_target(*at) else { continue };
             let (origin, size) = self.target_frame(target);
-            if let Some(ic) = inline_clip {
+            let outer = if let Some(ic) = inline_clip {
                 let (ix0, iy0) = (edge(ic[0].floor(), origin[0], size[0]), edge(ic[1].floor(), origin[1], size[1]));
                 let (ix1, iy1) = (edge(ic[2].ceil(), origin[0], size[0]), edge(ic[3].ceil(), origin[1], size[1]));
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }
-            }
-            let c = instance.clip;
-            let (x0, y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (x1, y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
-            if x1 <= x0 || y1 <= y0 { continue; }
+                Some([ix0, iy0, ix1 - ix0, iy1 - iy0])
+            } else {
+                None
+            };
+            let Some((scissor, _)) = effect_backdrop::slot_scissor(instance, self.effect_backdrop_at(*at), origin, size, outer, None) else {
+                continue;
+            };
             let format = if target.is_some() { self.layer_format() } else { self.format };
             out.push(EffectSite {
                 index: *at,
@@ -557,7 +560,7 @@ impl Renderer {
                 format,
                 origin,
                 size,
-                scissor: [x0, y0, x1 - x0, y1 - y0],
+                scissor,
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,
@@ -578,7 +581,7 @@ impl Renderer {
             if let Some(blur) = &mut self.backdrop_blur
                 && !blur.first.iter().any(|(f, _)| *f == format)
             {
-                blur.bind_backdrop(device, format, &b.view);
+                super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &b.view);
             }
             return;
         }
@@ -606,7 +609,9 @@ impl Renderer {
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
-        if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
+        if let Some(blur) = &mut self.backdrop_blur {
+            super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &view);
+        }
         let entry = Backdrop {
             format,
             texture,
@@ -652,6 +657,34 @@ pub fn apply_subrect_viewport(
         return verified_mip0 && cw == vw && ch == vh;
     }
     verified_mip0
+}
+
+impl Renderer {
+    /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
+    #[inline]
+    pub(crate) fn has_active_backdrop_blur(&self, viewport: (u32, u32), cull_root_blurs: bool) -> bool {
+        if let Some(h) = backdrop_blur::hooks::get() {
+            (h.has_active_backdrop_blur)(self, viewport, cull_root_blurs)
+        } else {
+            debug_assert!(
+                !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
+                "Kind::BackdropBlur queried without BACKDROP_BLUR_HOOK registered"
+            );
+            false
+        }
+    }
+
+    pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+        vw > 0
+            && vh > 0
+            && self.effects.iter().any(|(at, i)| {
+                i.kind() == Some(Kind::BackdropBlur)
+                    && self.effect_target(*at).is_some_and(|(target, _)| {
+                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
+                    })
+                    && backdrop_blur::plan_region(i, (vw, vh)).is_some()
+            })
+    }
 }
 
 #[cfg(test)]

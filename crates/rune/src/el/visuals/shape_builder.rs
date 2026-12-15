@@ -90,13 +90,15 @@ type ShapeBuildFn = Box<dyn Fn([f32; 2], f32, Shape) -> Shape>;
 
 enum ShapeSource {
     Static(ShapeBuildFn),
+    // An El shares only the recipe. Flattening mounts a separate link and cache per node.
+    LinkSpec(Box<dyn Fn() -> Box<dyn ShapeLink>>),
+    Linked(Box<dyn ShapeLink>),
     PassiveRev { rev: Rc<Cell<u64>>, build: ShapeBuildFn },
     LiveRev { rev: crate::LiveRev, build: ShapeBuildFn },
     LiveShape(crate::LiveShape),
 }
 
 pub(crate) struct ShapeBuilder {
-    pub(crate) link: Option<Box<dyn ShapeLink>>,
     source: ShapeSource,
     /// Last revision observed by a main-window paint pass (`Live` for passive, `Live` or `Hold`
     /// for active).
@@ -116,24 +118,95 @@ impl std::fmt::Debug for ShapeBuilder {
     }
 }
 
+/// A keyed shape's two poses. Only the in-flight source survives a rebuild.
+/// Progress and velocity belong to the scene's ordinary spring track.
+struct Morph<T> {
+    goal: Rc<T>,
+    from: RefCell<Option<Rc<T>>>,
+    mix: fn(&T, &T, f32) -> T,
+    progress: Cell<f32>,
+    spring: crate::Spring,
+}
+
+impl<T: PartialEq> Morph<T> {
+    fn sample(&self, t: Option<f32>) -> bool {
+        // A bouncing spring may pass through 1 before it settles.
+        let landed = t.is_none() && self.from.borrow_mut().take().is_some();
+        let progress = t.unwrap_or(1.0);
+        self.progress.replace(progress) != progress || landed
+    }
+
+    fn retarget(&self, old: &Self, t: Option<f32>) -> Option<(f32, f32)> {
+        if std::ptr::eq(self, old) { return None; }
+        let from = old.from.borrow();
+        if self.goal == old.goal {
+            self.from.replace(from.clone());
+            return None;
+        }
+        // A quiet rebuild may carry an unchanged flight, but cannot start a new one.
+        let t = t?;
+        // A reversal traverses exactly the same curve backwards, including its velocity.
+        if from.as_ref() == Some(&self.goal) {
+            self.from.replace(Some(old.goal.clone()));
+            return Some((1.0 - t, -1.0));
+        }
+        let start = match from.as_ref() {
+            Some(a) if t == 0.0 => a.clone(),
+            Some(a) => Rc::new((old.mix)(a, &old.goal, t)),
+            None => old.goal.clone(),
+        };
+        self.from.replace(Some(start));
+        Some((0.0, 0.0))
+    }
+}
+
 /// Erase the anchor count at the runtime boundary; keep the frames inline and typed
 /// inside each link. Sampling a frame does not allocate.
-pub(crate) trait ShapeLink {
+pub(crate) trait ShapeLink: std::any::Any {
+    /// Carry the last presentation for Peek. A new target returns (progress, velocity sign, spring).
+    fn retarget(&self, old: &dyn ShapeLink, t: Option<f32>) -> Option<(f32, f32, crate::Spring)>;
+    fn active(&self) -> bool;
+    fn sync(&self, t: Option<f32>);
     fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>);
+    fn rev(&self) -> u64;
+    fn build(&self, shape: Shape) -> Shape;
     fn retained_bytes(&self) -> usize;
 }
 
-struct Anchors<const N: usize> {
-    keys: [String; N],
-    frames: Rc<Cell<Option<[[f32; 4]; N]>>>,
-    rev: Rc<Cell<u64>>,
+type Frames<const N: usize> = Option<[[f32; 4]; N]>;
+type DrawLink<T, const N: usize> = dyn Fn(Frames<N>, Option<&T>, Shape) -> Shape;
+
+struct Anchors<T, const N: usize> {
+    keys: Rc<[String; N]>,
+    build: Rc<DrawLink<T, N>>,
+    morph: Option<Morph<T>>,
+    frames: Cell<Frames<N>>,
+    rev: Cell<u64>,
 }
 
-impl<const N: usize> ShapeLink for Anchors<N> {
+impl<T: 'static + PartialEq, const N: usize> ShapeLink for Anchors<T, N> {
+    fn retarget(&self, old: &dyn ShapeLink, t: Option<f32>) -> Option<(f32, f32, crate::Spring)> {
+        let old = (old as &dyn std::any::Any).downcast_ref::<Self>()?;
+        if self.keys == old.keys { self.frames.set(old.frames.get()); }
+        let m = self.morph.as_ref()?;
+        let (start, sign) = m.retarget(old.morph.as_ref()?, t)?;
+        Some((start, sign, m.spring))
+    }
+
+    fn active(&self) -> bool {
+        self.morph.as_ref().is_some_and(|m| m.from.borrow().is_some())
+    }
+
+    fn sync(&self, t: Option<f32>) {
+        if self.morph.as_ref().is_some_and(|m| m.sample(t)) {
+            self.rev.set(self.rev.get().wrapping_add(1));
+        }
+    }
+
     fn update(&self, frame: &mut dyn FnMut(&str) -> Option<[f32; 4]>) {
         let mut sample = || {
             let mut rects = [[0.0; 4]; N];
-            for (rect, key) in rects.iter_mut().zip(&self.keys) {
+            for (rect, key) in rects.iter_mut().zip(self.keys.iter()) {
                 *rect = frame(key)?;
             }
             Some(rects)
@@ -144,29 +217,76 @@ impl<const N: usize> ShapeLink for Anchors<N> {
         }
     }
 
+    fn rev(&self) -> u64 { self.rev.get() }
+
+    fn build(&self, shape: Shape) -> Shape {
+        let frames = self.frames.get();
+        if let Some(m) = &self.morph
+            && let Some(a) = m.from.borrow().as_ref()
+        {
+            let t = m.progress.get();
+            if t == 0.0 { return (self.build)(frames, Some(a), shape); }
+            return (self.build)(frames, Some(&(m.mix)(a, &m.goal, t)), shape);
+        }
+        (self.build)(frames, None, shape)
+    }
+
     fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.keys.iter().map(String::capacity).sum::<usize>()
-            + 2 * std::mem::size_of::<usize>() + std::mem::size_of_val(self.frames.as_ref())
+        std::mem::size_of::<Self>() + std::mem::size_of_val(self.keys.as_ref())
+            + self.keys.iter().map(String::capacity).sum::<usize>()
     }
 }
 
 impl ShapeBuilder {
     pub(crate) fn between<const N: usize>(
         keys: [String; N],
-        build: impl Fn(Option<[[f32; 4]; N]>, Shape) -> Shape + 'static,
+        build: impl Fn(Frames<N>, Shape) -> Shape + 'static,
     ) -> Self {
-        let rev = Rc::new(Cell::new(0));
-        let frames = Rc::new(Cell::new(None));
-        let sample = frames.clone();
-        let mut out = Self::new_rev(rev.clone(), move |_, _, shape| build(sample.get(), shape));
-        out.link = Some(Box::new(Anchors { keys, frames, rev }));
-        out
+        Self::linked(keys, || None::<Morph<()>>, move |frames, _, shape| build(frames, shape))
+    }
+
+    fn linked<T: 'static + PartialEq, const N: usize>(
+        keys: [String; N],
+        morph: impl Fn() -> Option<Morph<T>> + 'static,
+        build: impl Fn(Frames<N>, Option<&T>, Shape) -> Shape + 'static,
+    ) -> Self {
+        let keys = Rc::new(keys);
+        let build = Rc::new(build);
+        Self::from_source(ShapeSource::LinkSpec(Box::new(move || Box::new(Anchors {
+            keys: keys.clone(), build: build.clone(), morph: morph(),
+            frames: Cell::new(None), rev: Cell::new(0),
+        }))))
+    }
+
+    pub(crate) fn mount_link(&self) -> Option<Rc<Self>> {
+        let ShapeSource::LinkSpec(make) = &self.source else { return None };
+        Some(Rc::new(Self::from_source(ShapeSource::Linked(make()))))
+    }
+
+    pub(crate) fn link(&self) -> Option<&dyn ShapeLink> {
+        match &self.source {
+            ShapeSource::Linked(link) => Some(link.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn between_morph<const N: usize, T: 'static + PartialEq>(
+        keys: [String; N],
+        goal: T,
+        spring: crate::Spring,
+        mix: fn(&T, &T, f32) -> T,
+        build: impl Fn(Frames<N>, Option<&T>, Shape) -> Shape + 'static,
+    ) -> Self {
+        let goal = Rc::new(goal);
+        Self::linked(keys, move || Some(Morph {
+            goal: goal.clone(), from: RefCell::new(None), mix, progress: Cell::new(1.0), spring,
+        }), build)
     }
 
     fn from_source(source: ShapeSource) -> Self {
+        crate::runtime::hooks::register_vector();
         Self {
             source,
-            link: None,
             last_painted_rev: Cell::new(None),
             frame_rev: Cell::new(None),
             resolved_rev: Cell::new(None),
@@ -195,11 +315,9 @@ impl ShapeBuilder {
     pub(crate) fn retained_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>();
-        if let Some(link) = &self.link {
-            bytes += link.retained_bytes();
-        }
         match &self.source {
-            ShapeSource::Static(_) | ShapeSource::LiveRev { .. } => {}
+            ShapeSource::Static(_) | ShapeSource::LinkSpec(_) | ShapeSource::LiveRev { .. } => {}
+            ShapeSource::Linked(link) => bytes += link.retained_bytes(),
             ShapeSource::PassiveRev { .. } => {
                 bytes = bytes
                     .saturating_add(rc_hdr)
@@ -222,12 +340,12 @@ impl ShapeBuilder {
 
     #[inline]
     pub(crate) fn is_versioned(&self) -> bool {
-        !matches!(self.source, ShapeSource::Static(_))
+        !matches!(self.source, ShapeSource::Static(_) | ShapeSource::LinkSpec(_))
     }
 
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
-        matches!(self.source, ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_))
+        matches!(self.source, ShapeSource::Linked(_) | ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_))
     }
 
     /// Inspects the cached [`Shape`] (if already resolved) without invoking the builder closure,
@@ -249,14 +367,15 @@ impl ShapeBuilder {
         match &self.source {
             ShapeSource::LiveRev { rev, .. } => Some(&rev.source),
             ShapeSource::LiveShape(shape) => Some(&shape.source),
-            ShapeSource::Static(_) | ShapeSource::PassiveRev { .. } => None,
+            _ => None,
         }
     }
 
     #[inline]
     pub(crate) fn current_rev(&self) -> u64 {
         match &self.source {
-            ShapeSource::Static(_) => 0,
+            ShapeSource::Static(_) | ShapeSource::LinkSpec(_) => 0,
+            ShapeSource::Linked(link) => link.rev(),
             ShapeSource::PassiveRev { rev, .. } => rev.get(),
             ShapeSource::LiveRev { rev, .. } => rev.get(),
             ShapeSource::LiveShape(shape) => shape.rev(),
@@ -266,13 +385,13 @@ impl ShapeBuilder {
     #[inline]
     pub(crate) fn effective_rev(&self, mode: PassiveShapeMode) -> u64 {
         match &self.source {
-            ShapeSource::Static(_) => 0,
+            ShapeSource::Static(_) | ShapeSource::LinkSpec(_) => 0,
             ShapeSource::PassiveRev { rev, .. } => match mode {
                 PassiveShapeMode::Live => self.frame_rev.get().unwrap_or_else(|| rev.get()),
                 PassiveShapeMode::Peek => rev.get(),
                 PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| rev.get()),
             },
-            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => match mode {
+            ShapeSource::Linked(_) | ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => match mode {
                 PassiveShapeMode::Peek => self.current_rev(),
                 PassiveShapeMode::Live | PassiveShapeMode::Hold => {
                     self.frame_rev.get().unwrap_or_else(|| self.current_rev())
@@ -342,7 +461,7 @@ impl ShapeBuilder {
         let snapped = self.frame_rev.take();
         let resolved = self.resolved_rev.take();
         match &self.source {
-            ShapeSource::Static(_) => {}
+            ShapeSource::Static(_) | ShapeSource::LinkSpec(_) => {}
             ShapeSource::PassiveRev { .. } => {
                 if mode == PassiveShapeMode::Live
                     && let Some(r) = resolved.or(snapped)
@@ -350,7 +469,7 @@ impl ShapeBuilder {
                     self.last_painted_rev.set(Some(r));
                 }
             }
-            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
+            ShapeSource::Linked(_) | ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
                 if matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold)
                     && let Some(r) = snapped.or(resolved)
                 {
@@ -402,9 +521,9 @@ impl ShapeBuilder {
     pub(crate) fn resolve(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
         let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
         let record_resolved = match &self.source {
-            ShapeSource::Static(_) => false,
+            ShapeSource::Static(_) | ShapeSource::LinkSpec(_) => false,
             ShapeSource::PassiveRev { .. } => mode == PassiveShapeMode::Live,
-            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
+            ShapeSource::Linked(_) | ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
                 matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold)
             }
         };
@@ -439,6 +558,8 @@ impl ShapeBuilder {
         // unwind safe). Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
         let fill = |mut recycled: Shape| -> (u64, Shape) {
             match &self.source {
+                ShapeSource::LinkSpec(_) => unreachable!("linked shapes mount during flatten"),
+                ShapeSource::Linked(link) => (rev, link.build(recycled)),
                 ShapeSource::Static(build)
                 | ShapeSource::PassiveRev { build, .. }
                 | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, recycled)),
@@ -497,6 +618,8 @@ impl ShapeBuilder {
             return (rev, (!sh.is_empty()).then(|| Rc::clone(sh)));
         }
         let (actual_rev, built) = match &self.source {
+            ShapeSource::LinkSpec(_) => unreachable!("linked shapes mount during flatten"),
+            ShapeSource::Linked(link) => (rev, link.build(Shape::new())),
             ShapeSource::Static(build)
             | ShapeSource::PassiveRev { build, .. }
             | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, Shape::new())),

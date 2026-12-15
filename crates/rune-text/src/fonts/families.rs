@@ -1,6 +1,7 @@
 //! The families behind the sans and mono slots, and changing them while text is cached.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parley::{FontFamilyName, Layout, PositionedLayoutItem};
 use rune_core::tok::Family;
@@ -8,6 +9,77 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
+
+/// Cache-line-isolated counter packing the monotonic global font epoch (low 48 bits, starting at
+/// `1`) and active scoped thread-local override count (high 16 bits).
+///
+/// When no TLS override is active, `TextSystem::follow_global_epochs` validates all global font,
+/// language, script, feature, lazy-PUA, and on-demand epochs with one `Relaxed` load and compare
+/// against `self.layouts.last_global_epoch()` (whose high 16 bits are always `0`). While any TLS
+/// override is active, the high 16 bits are non-zero so every call enters the cold sync path.
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+const TLS_OVERRIDE_SHIFT: u32 = 48;
+const EPOCH_MASK: u64 = (1u64 << TLS_OVERRIDE_SHIFT) - 1;
+static GLOBAL_FONT_EPOCH: AlignedAtomicU64 = AlignedAtomicU64(AtomicU64::new(1));
+
+/// Advances the low 48-bit epoch in place, skipping `0` on wrap so `0` remains reserved as the
+/// dirty sentinel and increments can never carry into the high 16-bit TLS override count.
+#[inline]
+const fn next_epoch_low(cur: u64) -> u64 {
+    let next = (cur & EPOCH_MASK).wrapping_add(1) & EPOCH_MASK;
+    if next == 0 { 1 } else { next }
+}
+
+#[inline(always)]
+pub(crate) fn global_font_epoch_relaxed() -> u64 {
+    GLOBAL_FONT_EPOCH.0.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn bump_global_font_epoch() {
+    GLOBAL_FONT_EPOCH
+        .0
+        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+            Some((cur & !EPOCH_MASK) | next_epoch_low(cur))
+        })
+        .ok();
+}
+
+#[inline]
+pub(crate) fn enter_tls_font_override() {
+    GLOBAL_FONT_EPOCH
+        .0
+        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+            let count = ((cur >> TLS_OVERRIDE_SHIFT) as u16).saturating_add(1);
+            Some((u64::from(count) << TLS_OVERRIDE_SHIFT) | (cur & EPOCH_MASK))
+        })
+        .ok();
+}
+
+#[inline]
+pub(crate) fn exit_tls_font_override() {
+    // Decrement the active TLS override count (staying fail-closed at `u16::MAX` if saturated so
+    // it can never wrap or falsely clear to `0`) and advance the low 48-bit epoch atomically.
+    GLOBAL_FONT_EPOCH
+        .0
+        .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+            let count = (cur >> TLS_OVERRIDE_SHIFT) as u16;
+            let next_count = if count == u16::MAX {
+                u16::MAX
+            } else {
+                count.saturating_sub(1)
+            };
+            Some((u64::from(next_count) << TLS_OVERRIDE_SHIFT) | next_epoch_low(cur))
+        })
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn tls_font_override_count() -> u32 {
+    (GLOBAL_FONT_EPOCH.0.load(Ordering::Relaxed) >> TLS_OVERRIDE_SHIFT) as u32
+}
 
 #[derive(Default)]
 struct Chosen {
@@ -55,12 +127,17 @@ pub fn choose_emoji_family(family: Option<&str>) {
     });
 }
 
-/// The slot strings for `sans` and `mono`. On web with `embedded-fonts`, slots end in the
-/// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
-/// caller's family lists pass straight through to browser/system fallback.
+/// The slot strings for `sans` and `mono`. On web, slots end in whichever bundled faces
+/// (`embedded-sans` / `embedded-mono`) are enabled before falling through to browser/system
+/// fonts; omitted bundled families pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-        super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
+    if cfg!(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")) {
+        super::web_fallback::web_slot_families(
+            sans,
+            mono,
+            cfg!(feature = "embedded-sans"),
+            cfg!(feature = "embedded-mono"),
+        )
     } else {
         (sans.to_owned(), mono.to_owned())
     }
@@ -238,19 +315,46 @@ impl TextSystem {
         self.follow_family_features();
     }
 
-    /// Drops every layout, run and measurement shaped so far, for new families or a new
-    /// language. Glyphs stay in the atlas under their own font's key until they age out.
-    pub(crate) fn drop_shaped(&mut self) {
-        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+    /// Single-load check across all global font/language/feature/fallback epochs and active TLS
+    /// overrides, collapsing five per-call `follow_*` checks into one `Relaxed` load and
+    /// predicted-not-taken branch on the warm layout path.
+    #[inline(always)]
+    pub(crate) fn follow_global_epochs(&mut self) {
+        if self.isolated {
+            return;
+        }
+        if self.layouts.last_global_epoch() != global_font_epoch_relaxed() {
+            self.follow_global_epochs_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_global_epochs_cold(&mut self) {
+        // Acquire-load before syncing so any mutation whose Release bump preceded this load is
+        // observed, while any concurrent bump after this load stays > `raw` for the next call.
+        let raw = GLOBAL_FONT_EPOCH.0.load(Ordering::Acquire);
+        self.follow_language();
+        self.follow_script_fonts();
+        self.follow_family_features();
+        self.follow_lazy_pua_registration();
+        self.follow_on_demand();
+        // Only cache `raw` when no scoped TLS override was active (high 16 bits == 0); otherwise
+        // reset to `0` so the warm fast path stays bypassed until all overrides drop.
+        let next = if (raw >> TLS_OVERRIDE_SHIFT) == 0 { raw } else { 0 };
+        self.layouts.set_last_global_epoch(next);
+    }
+
+    fn clear_non_paragraph_shaped_caches(&mut self) {
         self.has_unresolved_fallback = false;
         self.layouts.clear();
+        self.grid_layouts.clear();
         self.shapes.clear();
         self.superseded.clear();
         self.elisions.clear();
         self.runs.clear();
         self.ascii.clear();
         self.tabular.clear();
-        self.paragraphs.clear();
         self.last_paragraphs = None;
         self.primary_traks.clear();
         self.primary_axes.clear();
@@ -259,11 +363,47 @@ impl TextSystem {
         self.glyph_cache.clear();
     }
 
+    /// Drops every layout, run and measurement shaped so far, for new families or a new
+    /// language. Glyphs stay in the atlas under their own font's key until they age out.
+    pub(crate) fn drop_shaped(&mut self) {
+        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
+        self.clear_non_paragraph_shaped_caches();
+        self.paragraphs.clear();
+    }
+
+    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
+    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
+    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
+    pub(crate) fn invalidate_for_system_fallback(&mut self) {
+        let prev = self.shaped_epoch;
+        let next = prev.wrapping_add(1);
+        self.shaped_epoch = next;
+        if next > prev {
+            if self.fallback_chain.1 == prev {
+                self.fallback_chain.1 = next;
+            } else {
+                self.fallback_chain = (prev, next);
+            }
+        } else {
+            self.fallback_chain = (next, next);
+        }
+        self.clear_non_paragraph_shaped_caches();
+    }
+
+    /// Whether `epoch` is strictly older than `self.shaped_epoch` and separated from it solely by
+    /// consecutive additive system fallback registrations (`invalidate_for_system_fallback`).
+    #[inline]
+    pub(crate) fn is_system_fallback_epoch(&self, epoch: u64) -> bool {
+        let (base, head) = self.fallback_chain;
+        head == self.shaped_epoch && base < head && epoch >= base && epoch < head
+    }
+
     /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
     /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
     pub(crate) fn drop_shaped_if_unresolved(&mut self) {
         if self.has_unresolved_fallback {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         self.sync_fonts_gauge();
     }
@@ -317,13 +457,12 @@ impl TextSystem {
     /// shaped glyph runs (empty text) or is secure.
     pub fn resolved_family(&self, family: Family) -> Option<String> {
         let system = self.system_mono.as_deref().unwrap_or_default();
-        let mut collection = self.font_cx.collection.clone();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
-                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&mut collection, &name),
-                FontFamilyName::Generic(generic) => collection.generic_families(generic).next(),
+                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&self.fonts, &name),
+                FontFamilyName::Generic(generic) => self.fonts.generic_families(generic.into()).into_iter().next(),
             }?;
-            collection.family_name(id).map(str::to_owned)
+            self.fonts.family_name(id).map(|s| s.to_string())
         };
         let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
@@ -338,7 +477,7 @@ impl TextSystem {
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
         };
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if resolved.is_none() {
             return super::platform_face::FAMILY
                 .iter()
@@ -390,3 +529,7 @@ fn font_family_name(font: &FontRef<'_>) -> Option<String> {
     };
     pick(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| pick(StringId::FAMILY_NAME))
 }
+
+#[cfg(test)]
+#[path = "families_tests.rs"]
+mod tests;

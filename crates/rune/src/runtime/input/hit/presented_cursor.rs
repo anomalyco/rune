@@ -5,11 +5,14 @@
 use std::ops::ControlFlow;
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
-use super::grid::{FwdCursor, GridKind, HitGrids, RevCursor};
+use super::grid::{
+    FwdCursor, GRID_THRESHOLD, GridKind, HitGrids, RevCursor, SpatialGrid, find_rev_query,
+};
 use crate::present::{
-    FrameId, HitEntry, HitQuery, PresentBridge, PresentedFrame, RetainedLayerId, SceneGeneration,
+    FrameId, HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame,
+    RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetId,
     TargetRegistry,
 };
 use crate::runtime::RuntimeCore;
@@ -40,8 +43,110 @@ struct PresentedRunStamp {
     hit_order_ptr: usize,
 }
 
+type TargetSnap = (TargetId, u64, NodeId, [u32; 4]);
+
+#[inline]
+fn snap_target(t: &RetainedTargetBinding) -> TargetSnap {
+    let r = t.local_rect;
+    (
+        t.target,
+        u64::from(t.generation.0),
+        t.node_id,
+        [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()],
+    )
+}
+
+/// Cached local-space [`SpatialGrid`] over one [`RetainedLayerContent::targets`] slice, keyed by
+/// [`RetainedLayerId`] so 120 Hz `PoseOnly` scroll ticks and target-identical recaptures reuse the
+/// same grid without rebuilding.
+struct LayerTargetGrid {
+    targets_snap: Vec<TargetSnap>,
+    origin_x: f32,
+    origin_y: f32,
+    grid: SpatialGrid,
+}
+
+impl LayerTargetGrid {
+    fn build(content: &RetainedLayerContent) -> Option<Self> {
+        let len = content.targets.len();
+        if len < GRID_THRESHOLD {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for t in &content.targets {
+            let r = t.local_rect;
+            if r.is_empty() {
+                continue;
+            }
+            let x1 = r.right();
+            let y1 = r.bottom();
+            if !(x1.is_finite() && y1.is_finite()) {
+                return None;
+            }
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+        if !(min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y) {
+            return None;
+        }
+        let origin_x = min_x - 1.0;
+        let origin_y = min_y - 1.0;
+        let span_w = (max_x - origin_x) + 1.0;
+        let span_h = (max_y - origin_y) + 1.0;
+        if !(span_w > 0.0 && span_h > 0.0 && span_w.is_finite() && span_h.is_finite()) {
+            return None;
+        }
+        let mut grid = SpatialGrid::default();
+        grid.rebuild_raw(span_w, span_h, len, |idx| {
+            let r = content.targets[idx].local_rect;
+            if r.is_empty() {
+                return [0.0; 4];
+            }
+            // Pad conservatively by 1e-3 pt so f32 rounding between `point - content_origin` and
+            // `content_origin + r` never misses a target on a grid cell boundary.
+            let x0 = (r.x - origin_x - 1e-3).max(0.0);
+            let y0 = (r.y - origin_y - 1e-3).max(0.0);
+            let x1 = (r.right() - origin_x + 1e-3).min(span_w);
+            let y1 = (r.bottom() - origin_y + 1e-3).min(span_h);
+            [x0, y0, x1, y1]
+        });
+        Some(Self {
+            targets_snap: content.targets.iter().map(snap_target).collect(),
+            origin_x,
+            origin_y,
+            grid,
+        })
+    }
+
+    #[inline]
+    fn matches_targets(&self, content: &RetainedLayerContent) -> bool {
+        self.targets_snap.len() == content.targets.len()
+            && self
+                .targets_snap
+                .iter()
+                .zip(&content.targets)
+                .all(|(snap, t)| *snap == snap_target(t))
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.grid
+            .retained_bytes()
+            .saturating_add(self.targets_snap.capacity().saturating_mul(size_of::<TargetSnap>()))
+    }
+}
+
+/// Soft cap before sweeping retired [`RetainedLayerId`] grid entries out of `layer_grids`.
+const LAYER_GRID_SWEEP_CAP: usize = 32;
+
 /// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
-/// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes.
+/// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes,
+/// plus lazy local-space target grids keyed by [`RetainedLayerId`] across 120 Hz `PoseOnly` ticks.
 #[derive(Default)]
 pub(super) struct PresentedRunCache {
     stamp: Option<PresentedRunStamp>,
@@ -49,16 +154,82 @@ pub(super) struct PresentedRunCache {
     pub(super) prefix_targets: Vec<usize>,
     pub(super) total_targets: usize,
     index_map: FxHashMap<RetainedLayerId, usize>,
+    layer_grids: FxHashMap<RetainedLayerId, Option<LayerTargetGrid>>,
+    layer_grids_gen: u64,
     #[cfg(test)]
     pub(super) rebuilds: usize,
+    #[cfg(test)]
+    pub(super) layer_grid_rebuilds: usize,
 }
 
 impl PresentedRunCache {
     #[inline]
     pub(super) fn retained_bytes(&self) -> usize {
+        // Only count heap buffers owned by each `LayerTargetGrid` (`SpatialGrid` Vecs); inline
+        // `LayerTargetGrid` storage is already accounted for in `self.layer_grids.capacity()`.
+        let layer_grid_heap: usize = self
+            .layer_grids
+            .values()
+            .filter_map(|g| g.as_ref().map(LayerTargetGrid::heap_bytes))
+            .sum();
         self.runs.capacity().saturating_mul(size_of::<HitRun>())
             .saturating_add(self.prefix_targets.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.index_map.capacity().saturating_mul(size_of::<(RetainedLayerId, usize)>() + 1))
+            .saturating_add(
+                self.layer_grids
+                    .capacity()
+                    .saturating_mul(size_of::<(RetainedLayerId, Option<LayerTargetGrid>)>() + 1),
+            )
+            .saturating_add(layer_grid_heap)
+    }
+
+    fn ensure_layer_grids(&mut self, bridge: &PresentBridge) {
+        let mut live_eligible = 0usize;
+        for content in &bridge.contents {
+            if content.targets.len() < GRID_THRESHOLD {
+                continue;
+            }
+            live_eligible += 1;
+            let fresh = self
+                .layer_grids
+                .get(&content.layer_id)
+                .is_some_and(|slot| slot.as_ref().is_some_and(|g| g.matches_targets(content)));
+            if !fresh {
+                let built = LayerTargetGrid::build(content);
+                #[cfg(test)]
+                if built.is_some() {
+                    self.layer_grid_rebuilds += 1;
+                }
+                self.layer_grids.insert(content.layer_id, built);
+            }
+        }
+        // Evict retired `RetainedLayerId` entries in O(L) only when stale ids exist and either
+        // `layer_grids` grew past `LAYER_GRID_SWEEP_CAP` or `bridge.scene_gen()` advanced.
+        let scene_gen = bridge.scene_gen().0;
+        let scene_advanced = self.layer_grids_gen != scene_gen;
+        self.layer_grids_gen = scene_gen;
+        if self.layer_grids.len() > live_eligible
+            && (self.layer_grids.len() > LAYER_GRID_SWEEP_CAP || scene_advanced)
+        {
+            if live_eligible == 0 {
+                self.layer_grids.clear();
+            } else if bridge.contents.len() <= 16 {
+                self.layer_grids
+                    .retain(|&id, _| bridge.contents.iter().any(|c| c.layer_id == id));
+            } else {
+                let live_ids: rune_core::fx::FxHashSet<RetainedLayerId> =
+                    bridge.contents.iter().map(|c| c.layer_id).collect();
+                self.layer_grids.retain(|id, _| live_ids.contains(id));
+            }
+        }
+    }
+
+    #[inline]
+    fn layer_grid_for(&self, content: &RetainedLayerContent) -> Option<&LayerTargetGrid> {
+        self.layer_grids
+            .get(&content.layer_id)
+            .and_then(|slot| slot.as_ref())
+            .filter(|g| g.matches_targets(content))
     }
 
     #[inline]
@@ -159,11 +330,17 @@ impl RuntimeCore {
         let mut slot = self.hit.grids.borrow_mut();
         let grids = slot.get_or_insert_with(|| Box::new(HitGrids::default()));
         grids.presented_runs.rebuild(stamp, bridge, frame, base_len);
+        grids.presented_runs.ensure_layer_grids(bridge);
     }
 
     #[cfg(test)]
     pub(in crate::runtime::input::hit) fn presented_runs_rebuilds(&self) -> usize {
         self.hit.grids.borrow().as_deref().map_or(0, |g| g.presented_runs.rebuilds)
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::input::hit) fn presented_layer_grid_rebuilds(&self) -> usize {
+        self.hit.grids.borrow().as_deref().map_or(0, |g| g.presented_runs.layer_grid_rebuilds)
     }
 
     /// Walks merged normal UI hits (via `SpatialGrid` when above threshold) and retained
@@ -226,6 +403,58 @@ impl RuntimeCore {
                     if content.is_occluded_at(point) { continue; }
                     let reg = targets.as_ref();
                     let Some(entries) = valid_run_entries(frame, run, reg) else { continue };
+                    // Fast local-space spatial grid lookup keyed by `LayerContentKey` when this
+                    // layer has `>= GRID_THRESHOLD` targets: one `layer_clip.contains(point)`
+                    // check and a local-space query at `point - (screen_bounds.origin -
+                    // snapped_scroll_offset)` avoid scanning every visible entry across 120 Hz
+                    // `PoseOnly` scroll ticks with zero per-tick spatial grid rebuilds.
+                    if allow_grid
+                        && let Some(sample) = frame.layer(content.layer_id)
+                        && sample.content_id == Some(content.key.0)
+                        && sample.opacity > 0.0
+                        && content.targets.len() >= GRID_THRESHOLD
+                        && let Some(layer_clip) = sample.visible_bounds.and_then(|v| v.intersect(frame.viewport))
+                        && let Some(lg) = borrow.as_deref().and_then(|g| g.presented_runs.layer_grid_for(content))
+                    {
+                        if !layer_clip.contains(point) {
+                            continue;
+                        }
+                        let content_origin = Vec2::new(
+                            sample.screen_bounds.x - sample.snapped_scroll_offset.x,
+                            sample.screen_bounds.y - sample.snapped_scroll_offset.y,
+                        );
+                        let local_x = point.x - content_origin.x;
+                        let local_y = point.y - content_origin.y;
+                        let qx = local_x - lg.origin_x;
+                        let qy = local_y - lg.origin_y;
+                        if let Some(query) = lg.grid.query_fast(qx, qy) {
+                            let hit = find_rev_query(query, |local_idx| {
+                                let binding = content.targets.get(local_idx)?;
+                                let screen_rect = PresentRect::new(
+                                    content_origin.x + binding.local_rect.x,
+                                    content_origin.y + binding.local_rect.y,
+                                    binding.local_rect.w,
+                                    binding.local_rect.h,
+                                );
+                                let clipped_rect = screen_rect.intersect(layer_clip)?;
+                                // Match `build_hit_order`'s `TargetId` / `TargetGeneration` checks;
+                                // `entries` already validated `layer_generation` via `valid_run_entries`.
+                                if !clipped_rect.contains(point)
+                                    || reg.check_target(binding.target, binding.generation).is_err()
+                                {
+                                    return None;
+                                }
+                                let unified_k = run.hit_slot + run.prefix_targets + local_idx;
+                                f(unified_k, binding.node_id, clipped_rect.edges())
+                            });
+                            if hit.is_some() {
+                                return hit;
+                            }
+                            continue;
+                        }
+                        // Local point fell outside all local_rects' bounding box (hence misses every target).
+                        continue;
+                    }
                     let mut local_cursor = content.targets.len();
                     for entry in entries {
                         if !entry.clipped_rect.contains(point)
@@ -313,8 +542,46 @@ impl RuntimeCore {
             if take_run {
                 ri -= 1;
                 let run = runs[ri];
-                if bridge.contents[run.content_idx].is_occluded_at(point) { continue; }
+                let content = &bridge.contents[run.content_idx];
+                if content.is_occluded_at(point) { continue; }
                 let Some(entries) = valid_run_entries(&frame, run, reg) else { continue };
+                if let Some(sample) = frame.layer(content.layer_id)
+                    && sample.content_id == Some(content.key.0)
+                    && sample.opacity > 0.0
+                    && content.targets.len() >= GRID_THRESHOLD
+                    && let Some(layer_clip) = sample.visible_bounds.and_then(|v| v.intersect(frame.viewport))
+                    && let Some(lg) = borrow.as_deref().and_then(|g| g.presented_runs.layer_grid_for(content))
+                {
+                    if !layer_clip.contains(point) {
+                        continue;
+                    }
+                    let content_origin = Vec2::new(
+                        sample.screen_bounds.x - sample.snapped_scroll_offset.x,
+                        sample.screen_bounds.y - sample.snapped_scroll_offset.y,
+                    );
+                    let qx = (point.x - content_origin.x) - lg.origin_x;
+                    let qy = (point.y - content_origin.y) - lg.origin_y;
+                    if let Some(slices) = lg.grid.query_slices(qx, qy) {
+                        let mut cur = FwdCursor::Grid(slices);
+                        while let Some(local_idx) = cur.next() {
+                            let Some(binding) = content.targets.get(local_idx) else { continue };
+                            let screen_rect = PresentRect::new(
+                                content_origin.x + binding.local_rect.x,
+                                content_origin.y + binding.local_rect.y,
+                                binding.local_rect.w,
+                                binding.local_rect.h,
+                            );
+                            let Some(clipped_rect) = screen_rect.intersect(layer_clip) else { continue };
+                            if !clipped_rect.contains(point)
+                                || reg.check_target(binding.target, binding.generation).is_err()
+                            {
+                                continue;
+                            }
+                            f(binding.node_id, clipped_rect.edges());
+                        }
+                    }
+                    continue;
+                }
                 for entry in entries.iter().rev() {
                     if !entry.clipped_rect.contains(point)
                         || reg.check_target(entry.target, entry.target_generation).is_err()

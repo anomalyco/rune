@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -91,7 +91,7 @@ pub(crate) struct VirtualListDelta {
     heights_cache: HeightsCache,
     keys_fresh: bool,
     held: bool,
-    entering: HashSet<String>,
+    entering: RowKeySet,
     range: Range<usize>,
     before: f32,
     after: f32,
@@ -111,19 +111,21 @@ pub(crate) struct VirtualListDelta {
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
     overscan_override: Option<(f32, f32)>,
+    fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
     eager_set_items: Option<EagerSetItems>,
-    shown: HashSet<String>,
+    shown: HashSet<RowKey>,
     focused_row: Option<String>,
     selection: PinnedSelection,
     selected_row: Option<String>,
     reveal_selected: Option<String>,
     scroll_path: String,
     viewport: f32,
-    top: f32,
+    viewport_end_inset: f32,
+    top: f64,
     nested: bool,
-    tail: f32,
+    tail: f64,
     passed: bool,
     pad_top: f32,
     pad_bottom: f32,
@@ -145,7 +147,7 @@ pub(crate) struct VirtualListDelta {
     overscan_fill: OverscanFill,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u32, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     row_reads: crate::memo::Reads,
     #[cfg(debug_assertions)]
     append_only_fast: bool,
@@ -186,6 +188,7 @@ impl VirtualListDelta {
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
             overscan_override: v.overscan_override,
+            fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
             row_labels: v.row_labels.clone(),
             eager_set_items: v.eager_set_items.clone(),
@@ -196,6 +199,7 @@ impl VirtualListDelta {
             reveal_selected: v.reveal_selected.clone(),
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
+            viewport_end_inset: v.viewport_end_inset,
             top: v.top,
             nested: v.nested,
             tail: v.tail,
@@ -329,6 +333,7 @@ impl VirtualListDelta {
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
         v.overscan_override = self.overscan_override;
+        v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;
         v.row_labels = self.row_labels;
         v.eager_set_items = self.eager_set_items;
@@ -339,6 +344,7 @@ impl VirtualListDelta {
         v.reveal_selected = self.reveal_selected;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
+        v.viewport_end_inset = self.viewport_end_inset;
         v.top = self.top;
         v.nested = self.nested;
         v.tail = self.tail;

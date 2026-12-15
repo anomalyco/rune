@@ -397,6 +397,35 @@ impl CertifiedSpans {
         self.spans.push(span);
     }
 
+    /// Splices `range` with `replacement` in place, shifts downstream spans by `delta`, and
+    /// refreshes `self.proof` / `self.last_end` without reallocating when capacity suffices.
+    #[doc(hidden)]
+    pub fn splice_in_place(&mut self, range: std::ops::Range<usize>, replacement: Vec<Span>, delta: isize) {
+        let tail_start = range.start + replacement.len();
+        self.spans.splice(range, replacement);
+        if delta != 0 {
+            let mut write = tail_start;
+            for read in tail_start..self.spans.len() {
+                let st = self.spans[read].start as isize + delta;
+                let en = self.spans[read].end as isize + delta;
+                if let (Ok(s), Ok(e)) = (u32::try_from(st), u32::try_from(en))
+                    && s < e
+                {
+                    if write != read {
+                        self.spans[write] = self.spans[read].clone();
+                    }
+                    self.spans[write].start = s;
+                    self.spans[write].end = e;
+                    write += 1;
+                }
+            }
+            self.spans.truncate(write);
+        }
+        let (proof, last_end) = verify_with_end(&self.spans);
+        self.proof = proof;
+        self.last_end = last_end;
+    }
+
     /// Clears all spans and restores the empty `paint_only && sorted_disjoint` proof.
     #[inline]
     pub fn clear(&mut self) {

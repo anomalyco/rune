@@ -224,7 +224,17 @@ impl Running {
                 && let Some(bridge) = rt.paint.present.as_deref_mut()
             {
                 bridge.record_pose_rejection(reason);
-                bridge.note_arm_deferred_for_current_rev();
+                if matches!(
+                    reason,
+                    PoseRejectReason::OutsidePaintedCoverage
+                        | PoseRejectReason::NoArmedLayer
+                        | PoseRejectReason::AtlasOrBindingChanged
+                        | PoseRejectReason::GenerationMismatch
+                ) {
+                    bridge.note_arm_deferred_for_current_rev();
+                } else {
+                    bridge.note_arm_failed_for_current_rev();
+                }
             }
             return false;
         };

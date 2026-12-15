@@ -520,12 +520,95 @@ fn animated_shrinking_reflow_text_does_not_report_spurious_unbreakable_word() {
 }
 
 #[test]
+fn single_line_input_in_flex_row_shrinks_scrolls_and_emits_no_escape_warning() {
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().key("root").size(600.0, 200.0).child(
+            row()
+                .key("field")
+                .w(552.0)
+                .h(32.0)
+                .px(8.0)
+                .clip_rounded(6.0)
+                .child(
+                    text_input(edit, style)
+                        .key("input")
+                        .single_line()
+                        .on_edit(|s: &mut TextEdit| s),
+                ),
+        )
+    }
+
+    let mut edit = TextEdit::new("abcdefghij".repeat(16));
+    edit.focused = true;
+    edit.anchor = edit.text.len();
+    edit.focus = edit.text.len();
+
+    let rt = run_once(edit, view, (600.0, 200.0));
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "shrunk single-line input must not emit overflow warnings: {:?}",
+        rt.overflow_warnings()
+    );
+    let els = rt.elements();
+    let input = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("input"))
+        .expect("input element");
+    assert!(
+        (input.rect[2] - 536.0).abs() < 0.1,
+        "expected input width 536.0 inside 552.0pt row with px(8.0), got {:?}",
+        input.rect
+    );
+    assert!(
+        input.single_line_scroll > 200.0,
+        "expected single_line_scroll > 200.0 for >800pt unbroken value, got {}",
+        input.single_line_scroll
+    );
+    let ime = rt.core().ime_area.expect("focused single-line input publishes ime_area");
+    assert!(
+        ime[0] >= 8.0 - 0.1 && ime[0] + ime[2] <= 544.0 + 0.1,
+        "ime_area must stay inside [8.0, 544.0], got {ime:?}"
+    );
+
+    fn overflow_view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .key("root")
+            .size(400.0, 200.0)
+            .gap(8.0)
+            .child(
+                col()
+                    .key("card-w")
+                    .w(146.0)
+                    .child(text_input(edit, style).key("fixed-w").single_line().w(280.0)),
+            )
+            .child(
+                row()
+                    .key("card-min-w")
+                    .w(146.0)
+                    .child(text_input(edit, style).key("fixed-min-w").single_line().min_w(280.0)),
+            )
+    }
+
+    let rt_escape = run_once(TextEdit::new("hello"), overflow_view, (400.0, 200.0));
+    let warnings = rt_escape.overflow_warnings();
+    assert_eq!(warnings.len(), 2, "expected 2 Escape warnings: {warnings:?}");
+    assert_eq!(warnings[0].kind, OverflowKind::Escape);
+    assert_eq!(warnings[0].path, "root/card-w/fixed-w");
+    assert!((warnings[0].overflow_pt - 134.0).abs() < 0.2, "overflow_pt={}", warnings[0].overflow_pt);
+    assert_eq!(warnings[1].kind, OverflowKind::Escape);
+    assert_eq!(warnings[1].path, "root/card-min-w/fixed-min-w");
+    assert!((warnings[1].overflow_pt - 134.0).abs() < 0.2, "overflow_pt={}", warnings[1].overflow_pt);
+}
+
+#[test]
 fn overflow_pass_keeps_el_and_node_sizes_unchanged() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must stay packed at 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must stay packed at 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must stay packed at 136 bytes");
     }
     assert!(std::mem::size_of::<El>() <= 160);
-    assert!(std::mem::size_of::<Node>() <= 144);
+    assert!(std::mem::size_of::<Node>() <= 136);
 }

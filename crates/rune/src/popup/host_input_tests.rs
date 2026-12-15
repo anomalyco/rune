@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use crate::input::host_events::WheelInput;
+use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::platform::layer_shell_machine::pointer::{self as ls_pointer, Axis, AxisSource};
 use crate::{
     Color, Cx, El, GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode,
@@ -324,7 +324,7 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
     let continuous = WheelInput {
         dx: 0.0,
         dy: -36.0,
-        ticks: None,
+        ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE,
         unrouted_dy: None,
         page: false,
         mods: Mods::default(),

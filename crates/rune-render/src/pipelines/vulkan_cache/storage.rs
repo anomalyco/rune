@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
     HEADER_LEN, KeyHexPrefix, MAGIC, MAX_CACHE_BYTES, SaveCoordinator, TMP_ORPHAN_AGE,
-    cache_file_path_in_dir, cache_filename,
+    VULKAN_FILE_PREFIX, cache_file_path_in_dir_with_prefix, cache_filename_with_prefix,
 };
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,7 +24,7 @@ pub enum PrunePolicy {
     /// Shared cache directory (Linux `$XDG_CACHE_HOME/rune/pipeline-cache`): keep the just-
     /// written file plus up to `max_bins - 1` most-recently-modified sibling `vk-*.bin` files,
     /// and prune foreign-PID `vk-*.tmp` files only once older than [`TMP_ORPHAN_AGE`].
-    #[cfg_attr(not(any(target_os = "linux", any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks"))), allow(dead_code))]
     Shared { max_bins: usize },
 }
 
@@ -60,7 +60,7 @@ pub fn encode_cache(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
     if payload.is_empty() || payload.len() > MAX_CACHE_BYTES {
         return None;
     }
-    let payload_hash = blake3::hash(payload);
+    let payload_hash = rune_core::blake3::hash(payload);
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(key);
@@ -99,7 +99,7 @@ pub fn decode_cache<'a>(
     }
     let mut expected_hash = [0u8; 32];
     expected_hash.copy_from_slice(&bytes[48..80]);
-    let actual_hash = *blake3::hash(payload).as_bytes();
+    let actual_hash = *rune_core::blake3::hash(payload).as_bytes();
     if actual_hash != expected_hash {
         return Err(CacheRejectReason::ChecksumMismatch);
     }
@@ -162,12 +162,12 @@ fn remove_file_quiet(path: &Path) {
     drop(fs::remove_file(path));
 }
 
-fn is_vk_bin(name: &str) -> bool {
-    name.starts_with("vk-") && name.ends_with(".bin")
+fn is_cache_bin(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix) && name.ends_with(".bin")
 }
 
-fn is_other_pid_tmp(name: &str, current_pid: u32) -> bool {
-    let Some(stem) = name.strip_prefix("vk-").and_then(|s| s.strip_suffix(".tmp")) else {
+fn is_other_pid_tmp(name: &str, prefix: &str, current_pid: u32) -> bool {
+    let Some(stem) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(".tmp")) else {
         return false;
     };
     let mut parts = stem.split('-');
@@ -189,7 +189,7 @@ pub fn is_expired_orphan_tmp(
     now.duration_since(modified).is_ok_and(|age| age >= max_age)
 }
 
-fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
+fn prune_stale_files(dir: &Path, prefix: &str, keep_name: &str, policy: PrunePolicy) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -204,7 +204,7 @@ fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
                 if name_str == keep_name {
                     continue;
                 }
-                if is_vk_bin(name_str) || is_other_pid_tmp(name_str, current_pid) {
+                if is_cache_bin(name_str, prefix) || is_other_pid_tmp(name_str, prefix, current_pid) {
                     remove_file_quiet(&entry.path());
                 }
             }
@@ -220,13 +220,13 @@ fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
                 if name_str == keep_name {
                     continue;
                 }
-                if is_vk_bin(name_str) {
+                if is_cache_bin(name_str, prefix) {
                     let modified = entry
                         .metadata()
                         .and_then(|m| m.modified())
                         .unwrap_or(UNIX_EPOCH);
                     siblings.push((modified, name_str.to_owned(), entry.path()));
-                } else if is_other_pid_tmp(name_str, current_pid)
+                } else if is_other_pid_tmp(name_str, prefix, current_pid)
                     && entry
                         .metadata()
                         .and_then(|m| m.modified())
@@ -250,10 +250,11 @@ fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
     }
 }
 
-/// Persists `payload` atomically into `cache_dir` via a unique same-directory temporary file and
-/// `rename`, then applies `policy` to prune stale cache files.
-pub fn write_cache_file_atomic_in_dir(
+/// Persists `payload` atomically into `cache_dir` under `<prefix><16 hex>.bin` via a unique
+/// same-directory temporary file and `rename`, then applies `policy` to prune stale sibling files.
+pub fn write_cache_file_atomic_in_dir_with_prefix(
     cache_dir: &Path,
+    prefix: &str,
     key: &[u8; 32],
     payload: &[u8],
     policy: PrunePolicy,
@@ -266,10 +267,10 @@ pub fn write_cache_file_atomic_in_dir(
     })?;
     fs::create_dir_all(cache_dir)?;
 
-    let final_name = cache_filename(key);
+    let final_name = cache_filename_with_prefix(prefix, key);
     let final_path = cache_dir.join(&final_name);
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("vk-{}-{}-{seq}.tmp", KeyHexPrefix(key), std::process::id());
+    let tmp_name = format!("{prefix}{}-{}-{seq}.tmp", KeyHexPrefix(key), std::process::id());
     let tmp_path = cache_dir.join(tmp_name);
 
     let write_res = (|| -> io::Result<()> {
@@ -286,14 +287,26 @@ pub fn write_cache_file_atomic_in_dir(
         remove_file_quiet(&tmp_path);
         return Err(err);
     }
-    prune_stale_files(cache_dir, &final_name, policy);
+    prune_stale_files(cache_dir, prefix, &final_name, policy);
     Ok(final_path)
 }
 
-/// Persists `bytes` into `dir` when within [`MAX_CACHE_BYTES`] and changed; deletes any stale
-/// on-disk cache file when `bytes.len() > MAX_CACHE_BYTES` so the next launch starts fresh.
-pub fn sync_cache_payload(
+/// Persists `payload` atomically into `cache_dir` (`vk-<16 hex>.bin`) via a unique
+/// same-directory temporary file and `rename`, then applies `policy` to prune stale cache files.
+pub fn write_cache_file_atomic_in_dir(
+    cache_dir: &Path,
+    key: &[u8; 32],
+    payload: &[u8],
+    policy: PrunePolicy,
+) -> io::Result<PathBuf> {
+    write_cache_file_atomic_in_dir_with_prefix(cache_dir, VULKAN_FILE_PREFIX, key, payload, policy)
+}
+
+/// Persists `bytes` into `dir` under `<prefix><16 hex>.bin` when within [`MAX_CACHE_BYTES`] and
+/// changed; deletes any stale on-disk cache file when `bytes.len() > MAX_CACHE_BYTES`.
+pub fn sync_cache_payload_with_prefix(
     dir: &Path,
+    prefix: &str,
     key: &[u8; 32],
     bytes: &[u8],
     policy: PrunePolicy,
@@ -303,16 +316,29 @@ pub fn sync_cache_payload(
         return SyncOutcome::Cleared;
     }
     if bytes.len() > MAX_CACHE_BYTES {
-        remove_file_quiet(&cache_file_path_in_dir(dir, key));
+        remove_file_quiet(&cache_file_path_in_dir_with_prefix(dir, prefix, key));
         coordinator.clear_last_hash();
         return SyncOutcome::Cleared;
     }
-    let hash = *blake3::hash(bytes).as_bytes();
+    let hash = *rune_core::blake3::hash(bytes).as_bytes();
     if !coordinator.should_write(&hash) {
         return SyncOutcome::Persisted { hash, wrote_disk: false };
     }
-    match write_cache_file_atomic_in_dir(dir, key, bytes, policy) {
+    match write_cache_file_atomic_in_dir_with_prefix(dir, prefix, key, bytes, policy) {
         Ok(_) => SyncOutcome::Persisted { hash, wrote_disk: true },
         Err(_) => SyncOutcome::Failed,
     }
+}
+
+/// Persists `bytes` into `dir` (`vk-<16 hex>.bin`) when within [`MAX_CACHE_BYTES`] and changed;
+/// deletes any stale on-disk cache file when `bytes.len() > MAX_CACHE_BYTES` so the next launch
+/// starts fresh.
+pub fn sync_cache_payload(
+    dir: &Path,
+    key: &[u8; 32],
+    bytes: &[u8],
+    policy: PrunePolicy,
+    coordinator: &SaveCoordinator,
+) -> SyncOutcome {
+    sync_cache_payload_with_prefix(dir, VULKAN_FILE_PREFIX, key, bytes, policy, coordinator)
 }

@@ -308,6 +308,29 @@ impl PoseTelemetry {
         self.zero_yield_suppressions = self.zero_yield_suppressions.saturating_add(1);
     }
 
+    /// Saturatingly folds supplemental runtime arm-commit and sub-reason counters from `other`
+    /// into `self` without double-counting core frame or rejection totals.
+    #[inline]
+    pub fn merge_subcounters(&mut self, other: &Self) {
+        self.arms_committed = self.arms_committed.saturating_add(other.arms_committed);
+        self.zero_yield_suppressions = self
+            .zero_yield_suppressions
+            .saturating_add(other.zero_yield_suppressions);
+        self.blocking_anim_sources_mask |= other.blocking_anim_sources_mask;
+        let mut i = 0;
+        while i < PoseNoArmedReason::COUNT {
+            self.no_armed_subreasons[i] =
+                self.no_armed_subreasons[i].saturating_add(other.no_armed_subreasons[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < PoseDirtySubreason::COUNT {
+            self.dirty_subreasons[i] =
+                self.dirty_subreasons[i].saturating_add(other.dirty_subreasons[i]);
+            i += 1;
+        }
+    }
+
     #[inline]
     pub const fn rejection_count(&self, reason: PoseRejectReason) -> u64 {
         self.rejections[reason as usize]
@@ -416,5 +439,44 @@ impl PoseTelemetry {
             arms_committed: self.arms_committed - baseline.arms_committed,
             zero_yield_suppressions: self.zero_yield_suppressions - baseline.zero_yield_suppressions,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arms_committed_no_armed_subreasons_and_merge_subcounters_stay_monotonic() {
+        let mut base = PoseTelemetry::default();
+        base.record_wheel_frame();
+        base.record_rejected(PoseRejectReason::NoArmedLayer);
+
+        let mut extra = PoseTelemetry::default();
+        extra.record_arm_committed();
+        extra.record_arm_committed();
+        extra.record_no_armed_subreason(PoseNoArmedReason::NotCaptured);
+        extra.record_no_armed_subreason(PoseNoArmedReason::NotYetCommitted);
+        extra.record_no_armed_subreason(PoseNoArmedReason::NotYetCommitted);
+
+        let before = base;
+        base.merge_subcounters(&extra);
+        assert_eq!(base.arms_committed, 2);
+        assert_eq!(
+            base.no_armed_subreason_count(PoseNoArmedReason::NotCaptured),
+            1
+        );
+        assert_eq!(
+            base.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted),
+            2
+        );
+        assert_eq!(base.rejected_total, 1, "merge_subcounters must not double-count rejections");
+        assert!(base.is_monotonic_from(&before));
+        let delta = base.checked_delta_since(&before).expect("monotonic delta");
+        assert_eq!(delta.arms_committed, 2);
+        assert_eq!(
+            delta.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted),
+            2
+        );
     }
 }

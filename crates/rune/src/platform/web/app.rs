@@ -112,6 +112,10 @@ pub(super) trait WebApp {
 
     fn drain_updates(&mut self) -> bool { self.drain_updates_checked().0 }
     fn drain_updates_checked(&mut self) -> (bool, bool);
+    fn drain_island_updates_checked(&mut self, island_id: u64, is_alive: &dyn Fn() -> bool) -> (bool, bool) {
+        let _ = (island_id, is_alive);
+        (false, false)
+    }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
@@ -160,8 +164,12 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
-    pub(super) fn app_wake(&mut self) -> Option<bool> {
-        self.driver(|rt, app| rt.app_wake(app))
+    pub(super) fn apply_app_wake(
+        &mut self,
+        input: super::web_math::raf_wake::WebAppWakeInput,
+        poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+    ) -> super::web_math::raf_wake::WebAppWakeOutcome {
+        self.driver(|rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
     pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
@@ -277,21 +285,21 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
     }
 
-    pub(super) fn sync_modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
+    pub(super) fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
         self.driver(|rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
     }
 
     pub(super) fn keyboard(
         &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
+        event: &rune_window::event::KeyEvent,
+        mods: rune_window::keyboard::ModifiersState,
     ) -> bool {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at_with(
         &mut self,
-        touch: &winit::event::Touch,
+        touch: &rune_window::event::Touch,
         time: f64,
         telemetry: Option<crate::el::PointerTelemetry>,
     ) {
@@ -599,6 +607,10 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         super::super::web_math::drain_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
+    fn drain_island_updates_checked(&mut self, island_id: u64, is_alive: &dyn Fn() -> bool) -> (bool, bool) {
+        super::web_math::islands::drain_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id, is_alive)
+    }
+
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
         self.rt.with_scoped_driver(|core, driver| {
             if !driver.has_on_panic() {
@@ -710,6 +722,9 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
         self.rt.with_driver(f);
     }
     fn drain_updates_checked(&mut self) -> (bool, bool) { self.rt.drain_updates_checked() }
+    fn drain_island_updates_checked(&mut self, island_id: u64, is_alive: &dyn Fn() -> bool) -> (bool, bool) {
+        self.rt.drain_island_updates_checked(island_id, is_alive)
+    }
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }

@@ -27,7 +27,7 @@ mod wayland_session;
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
-pub(crate) use service::{Guard, Hub, HubCore};
+pub(crate) use service::{Guard, Hub, HubCore, register_shortcuts};
 use service::ShortcutHandler;
 use std::sync::Arc;
 
@@ -419,7 +419,7 @@ impl<S: 'static> crate::App<S> {
     /// default those fail with `InvalidAccelerator`; F1–F24 and Print Screen are always allowed
     /// alone.
     pub fn allow_unmodified_shortcuts(self) -> Self {
-        self.shared.shortcuts.allow_unmodified();
+        register_shortcuts(); self.shared.shortcuts.allow_unmodified();
         self
     }
 }
@@ -494,7 +494,7 @@ impl<S: 'static> crate::AppHandle<S> {
 
     /// Release a registration owned by this app. Already queued activations become no-ops.
     pub fn unregister_shortcut(&self, id: ShortcutId) -> Result<(), ShortcutError> {
-        self.shared.shortcuts.unregister(id)
+        register_shortcuts(); self.shared.shortcuts.unregister(id)
     }
 
     /// Who holds `shortcut`, when Rune or the desktop can say: this App or another Rune App in
@@ -503,12 +503,12 @@ impl<S: 'static> crate::AppHandle<S> {
     /// portal grabs, before the app runs and for chords headless runs didn't register.
     /// Ask after `ShortcutError::Conflict` to name the owner in a message.
     pub fn shortcut_owner(&self, shortcut: &Shortcut) -> Option<String> {
-        self.shared.shortcuts.owner(shortcut)
+        register_shortcuts(); self.shared.shortcuts.owner(shortcut)
     }
 
     /// Drain startup registration failures. Runtime methods return their errors directly.
     pub fn take_shortcut_errors(&self) -> Vec<ShortcutError> {
-        self.shared.shortcuts.errors()
+        register_shortcuts(); self.shared.shortcuts.errors()
     }
 }
 
@@ -517,6 +517,9 @@ impl crate::Tx {
     /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
     pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
 }
+
+#[cfg(test)]
+pub(crate) use service::shortcuts_hook_registered;
 
 #[cfg(test)]
 mod tests;

@@ -8,7 +8,7 @@ use crate::runtime::RuntimeCore;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod backoff;
 pub(in crate::window) mod configure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -19,11 +19,11 @@ pub(in crate::window) mod hidden_drawable;
 pub(in crate::window) mod launch_display;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod launch_drawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod loop_frame;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod metal_alpha;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod native;
 pub(in crate::window) mod pacing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,9 +31,9 @@ pub(in crate::window) mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod poll_pace;
 pub(in crate::window) mod presented;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod redraw;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
@@ -42,7 +42,7 @@ pub(in crate::window) mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod usage;
 pub(in crate::window) mod wide_color;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) mod win;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,9 +62,9 @@ pub(crate) use launch_display::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use launch_drawables::LaunchDrawables;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseGate, TouchKind, decide_frame_path};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{
@@ -73,6 +73,8 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use pacing::acquire_checked_capped;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -103,14 +105,18 @@ pub(crate) use policy::{
     ALLOW_NO_VSYNC, env_present_mode_override, env_vsync_override,
     env_win32_compositor_clock_override, pacing_for_present_mode,
     resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
-    win32_compositor_clock_supported,
+    win32_compositor_clock_kind,
 };
-#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
-pub(crate) use policy::should_use_win32_compositor_pacer;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use policy::Win32ClockKind;
+#[cfg(target_os = "windows")]
+pub(crate) use policy::resolve_win32_pacer_clock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::resolve_present_mode;
+#[cfg(target_os = "macos")]
+pub(crate) use policy::present_mode_implies_vsync;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
-pub(crate) use policy::{present_mode_implies_vsync, present_mode_tracks_fifo_drain};
+pub(crate) use policy::present_mode_tracks_fifo_drain;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::{present_mode, present_mode_with, present_mode_with_latency};
 #[cfg(not(target_arch = "wasm32"))]
@@ -131,7 +137,7 @@ pub(crate) use usage::{
 pub(crate) use usage::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(in crate::window) use presented::composing;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use redraw::{Redraw, RedrawEffect, RedrawEvent};
 pub use wide_color::{WideColorBlend, WideColorDepth};
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,7 +152,7 @@ pub(crate) use wide_color::{
     resolve_wide_color_reblend, select_surface_format, supports_wide_color,
     supports_wide_color_srgb,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
 
 #[cfg(test)]
@@ -239,7 +245,7 @@ pub(crate) fn window_frame_latency_if_known(_window: &winit::window::Window) -> 
 }
 
 /// Resolves `requested` for `window`'s surface on the current platform.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn window_frame_latency(requested: Option<u32>, _window: &winit::window::Window) -> u32 {
     frame_latency(requested)
 }
@@ -254,7 +260,7 @@ pub(in crate::window) const CPU_MAX_SURFACE_DIM: u32 = 16_384;
 /// attached yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
-    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.device.limits().max_texture_dimension_2d.max(1))
+    gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.max_texture_dimension_2d().max(1))
 }
 
 /// The physical drawable size for a platform-reported extent under `max_dim`.
@@ -281,8 +287,7 @@ pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), m
 /// when the surface paces every frame on Wayland's `wl_surface.frame` callback so
 /// [`present_mode`] can pick `Mailbox` when offered instead of stacking a `wp_fifo_v1` barrier on
 /// top of it.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -302,8 +307,7 @@ pub(crate) fn surface_config(
 /// `vsync == false` selects `PresentMode::AutoNoVsync` (resolving `Immediate -> Mailbox -> Fifo`
 /// per surface capabilities, and disabling `CAMetalLayer.displaySyncEnabled` on macOS). Mobile
 /// platforms and the web keep default vsync pacing.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 pub(crate) fn surface_config_with(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
@@ -474,7 +478,7 @@ pub(crate) fn surface_config_with_present_mode(
     let backend = adapter.get_info().backend;
     let win32_compositor_clock_mailbox = win32_compositor_clock_default_mailbox(
         env_win32_compositor_clock_override(),
-        win32_compositor_clock_supported(),
+        win32_compositor_clock_kind(),
         backend,
     );
     let config = surface_config_from_caps_with_compositor_clock(
@@ -496,7 +500,7 @@ pub(crate) fn surface_config_with_present_mode(
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }
 
-/// Like [`surface_config_with_blend`], using an explicit `frame_latency` so both
+/// Like `surface_config_with_blend`, using an explicit `frame_latency` so both
 /// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_vendor = "apple", target_os = "android", desktop_embed, test)), allow(dead_code))]
@@ -528,8 +532,7 @@ pub(crate) fn surface_config_with_latency(
 
 /// Like [`surface_config_with`], selecting `ExtendedSrgb` when `wide_color` is set and
 /// `wide_color_blend == WideColorBlend::Srgb` (honouring `srgb_blend`).
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(any(target_os = "android", all(test, target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_config_with_blend(
     surface: &wgpu::Surface,

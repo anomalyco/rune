@@ -41,10 +41,17 @@ fn open_panel_config_sets_both_files_and_directories_when_allowed() {
     assert!(!files_only.can_choose_directories);
     assert!(files_only.allows_multiple_selection);
 
-    let folder_only = OpenPanelConfig::from_options(FileDialogKind::Folder, true, &mixed);
-    assert!(!folder_only.can_choose_files);
-    assert!(folder_only.can_choose_directories);
-    assert!(!folder_only.allows_multiple_selection);
+    let folder_single = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &mixed);
+    assert!(!folder_single.can_choose_files);
+    assert!(folder_single.can_choose_directories);
+    assert!(folder_single.can_create_directories);
+    assert!(!folder_single.allows_multiple_selection);
+
+    let folder_multi = OpenPanelConfig::from_options(FileDialogKind::Folder, true, &mixed);
+    assert!(!folder_multi.can_choose_files);
+    assert!(folder_multi.can_choose_directories);
+    assert!(folder_multi.can_create_directories);
+    assert!(folder_multi.allows_multiple_selection);
 }
 
 #[test]
@@ -404,7 +411,8 @@ mod appkit {
         let multi_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, true, &multi_opts);
 
         let panel = NSOpenPanel::openPanel(mtm);
-        configure_panel(&panel, &multi_cfg);
+        let checkboxes = configure_panel(mtm, &panel, &multi_cfg);
+        assert!(checkboxes.is_empty());
 
         assert!(panel.canChooseFiles());
         assert!(panel.canChooseDirectories());
@@ -430,7 +438,7 @@ mod appkit {
         let single_opts = FileDialogOptions::default().allow_directories(true);
         let single_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &single_opts);
         let single_panel = NSOpenPanel::openPanel(mtm);
-        configure_panel(&single_panel, &single_cfg);
+        let _ = configure_panel(mtm, &single_panel, &single_cfg);
 
         assert!(single_panel.canChooseFiles());
         assert!(single_panel.canChooseDirectories());
@@ -439,7 +447,7 @@ mod appkit {
         let folder_opts = FileDialogOptions::new().confirm_label("Use Folder");
         let folder_cfg = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &folder_opts);
         let folder_panel = NSOpenPanel::openPanel(mtm);
-        configure_panel(&folder_panel, &folder_cfg);
+        let _ = configure_panel(mtm, &folder_panel, &folder_cfg);
         assert!(!folder_panel.canChooseFiles());
         assert!(folder_panel.canChooseDirectories());
         assert!(folder_panel.canCreateDirectories());
@@ -473,6 +481,7 @@ mod appkit {
         let cfg = SavePanelConfig::from_options(&opts);
         let panel = NSSavePanel::savePanel(mtm);
         let accessory = configure_save_panel(mtm, &panel, &cfg).expect("accessory attached");
+        let filter = accessory.filter.as_ref().expect("filter attached");
 
         assert!(panel.accessoryView().is_some());
         assert_eq!(panel.title().to_string(), "Export Plan");
@@ -480,10 +489,10 @@ mod appkit {
         assert_eq!(panel.prompt().to_string(), "Export");
         assert_eq!(panel.nameFieldLabel().to_string(), "Save as:");
         assert_eq!(panel.message().to_string(), "Choose an export file.");
-        assert_eq!(accessory.label.stringValue().to_string(), "Export format:");
+        assert_eq!(filter.label.stringValue().to_string(), "Export format:");
         // Duplicate "Export" labels must not be collapsed by NSPopUpButton.
-        assert_eq!(accessory.popup.numberOfItems(), 3);
-        assert_eq!(accessory.popup.indexOfSelectedItem(), 0);
+        assert_eq!(filter.popup.numberOfItems(), 3);
+        assert_eq!(filter.popup.indexOfSelectedItem(), 0);
 
         #[allow(deprecated)]
         let initial_types: Vec<String> = panel
@@ -494,8 +503,8 @@ mod appkit {
         assert!(!panel.allowsOtherFileTypes());
 
         // Switching to the second duplicate-titled entry updates allowedFileTypes to dxf.
-        accessory.popup.selectItemAtIndex(1);
-        accessory.target.invoke_filter_changed(&accessory.popup);
+        filter.popup.selectItemAtIndex(1);
+        filter.target.invoke_filter_changed(&filter.popup);
         #[allow(deprecated)]
         let second_types: Vec<String> = panel
             .allowedFileTypes()
@@ -507,7 +516,7 @@ mod appkit {
             save_outcome_from_response(
                 true,
                 Some(PathBuf::from("/tmp/plan.dxf")),
-                accessory.popup.indexOfSelectedItem(),
+                filter.popup.indexOfSelectedItem(),
                 &cfg.filters,
             )
             .unwrap()
@@ -519,8 +528,8 @@ mod appkit {
         );
 
         // Switching to the wildcard entry clears allowedFileTypes and enables other types.
-        accessory.popup.selectItemAtIndex(2);
-        accessory.target.invoke_filter_changed(&accessory.popup);
+        filter.popup.selectItemAtIndex(2);
+        filter.target.invoke_filter_changed(&filter.popup);
         #[allow(deprecated)]
         assert!(panel.allowedFileTypes().is_none());
         assert!(panel.allowsOtherFileTypes());
@@ -537,6 +546,35 @@ mod appkit {
         assert!(plain_panel.accessoryView().is_none());
         assert_eq!(plain_panel.prompt().to_string(), "Guardar");
         assert_eq!(plain_panel.nameFieldLabel().to_string(), "Guardar como:");
+        // Save panel with both filters and checkboxes stacks the format row above checkboxes,
+        // and checkboxes-only Save panels attach a checkbox accessory view.
+        let stacked_opts = FileDialogOptions::new()
+            .filter("CSV", &["csv"])
+            .checkbox("headers", "Include headers", true)
+            .checkbox("compress", "Compress output", false);
+        let stacked_cfg = SavePanelConfig::from_options(&stacked_opts);
+        let stacked_panel = NSSavePanel::savePanel(mtm);
+        let stacked_acc = configure_save_panel(mtm, &stacked_panel, &stacked_cfg).expect("stacked accessory");
+        assert!(stacked_panel.accessoryView().is_some());
+        assert!(stacked_acc.filter.is_some());
+        assert_eq!(stacked_acc.checkboxes.len(), 2);
+        assert_eq!(
+            super::super::live::collect_checked_ids(&stacked_acc.checkboxes),
+            vec!["headers".to_owned()]
+        );
+        stacked_acc.checkboxes[1].1.setState(objc2_app_kit::NSControlStateValueOn);
+        assert_eq!(
+            super::super::live::collect_checked_ids(&stacked_acc.checkboxes),
+            vec!["headers".to_owned(), "compress".to_owned()]
+        );
+        drop(stacked_acc);
+
+        let open_cb_opts = FileDialogOptions::new().checkbox("readonly", "Open read-only", true);
+        let open_cb_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &open_cb_opts);
+        let open_cb_panel = NSOpenPanel::openPanel(mtm);
+        let open_cbs = configure_panel(mtm, &open_cb_panel, &open_cb_cfg);
+        assert!(open_cb_panel.accessoryView().is_some());
+        assert_eq!(super::super::live::collect_checked_ids(&open_cbs), vec!["readonly".to_owned()]);
     }
 
     #[test]
@@ -585,6 +623,35 @@ fn standalone_open_folder_and_save_configs_work_without_rfd_or_filters() {
     assert!(!folder.can_choose_files);
     assert!(folder.can_choose_directories);
     assert!(folder.can_create_directories);
+    assert!(!folder.allows_multiple_selection);
+
+    let multi_folder = OpenPanelConfig::from_options(
+        FileDialogKind::Folder,
+        true,
+        &FileDialogOptions {
+            title: "Pick Folders".into(),
+            file_name: Some("ignored.txt".into()),
+            ..Default::default()
+        }
+        .filter("Ignored", &["rs"]),
+    );
+    assert!(!multi_folder.can_choose_files);
+    assert!(multi_folder.can_choose_directories);
+    assert!(multi_folder.can_create_directories);
+    assert!(multi_folder.allows_multiple_selection);
+    assert!(multi_folder.file_name.is_none());
+    assert!(multi_folder.allowed_file_types.is_none());
+    assert_eq!(
+        outcome_from_response(
+            true,
+            true,
+            vec![PathBuf::from("/tmp/dir-a"), PathBuf::from("/tmp/dir-b")],
+        )
+        .unwrap()
+        .into_many(),
+        Some(vec![PathBuf::from("/tmp/dir-a"), PathBuf::from("/tmp/dir-b")])
+    );
+    assert_eq!(outcome_from_response(false, true, vec![]).unwrap().into_many(), None);
 
     let plain_save = SavePanelConfig::from_options(&FileDialogOptions {
         title: "Save Note".into(),
@@ -611,15 +678,100 @@ fn panel_response_abort_maps_to_error_instead_of_silent_cancel() {
     assert_eq!(PanelResponse::from_raw(-1001, 1, 0), PanelResponse::Aborted(-1001));
     assert_eq!(PanelResponse::from_raw(-1000, 1, 0), PanelResponse::Aborted(-1000));
 
-    let err_single = outcome_from_panel_response(PanelResponse::Aborted(-1001), false, vec![])
+    let err_single = outcome_from_panel_response(PanelResponse::Aborted(-1001), false, vec![], vec![])
         .expect_err("NSModalResponseAbort must surface an error for single Open");
     assert!(err_single.0.contains("-1001"));
 
-    let err_multi = outcome_from_panel_response(PanelResponse::Aborted(-1001), true, vec![])
+    let err_multi = outcome_from_panel_response(PanelResponse::Aborted(-1001), true, vec![], vec![])
         .expect_err("NSModalResponseAbort must surface an error for multi Open");
     assert!(err_multi.0.contains("-1001"));
 
-    let err_save = save_outcome_from_panel_response(PanelResponse::Aborted(-1001), None, -1, &[])
+    let err_save = save_outcome_from_panel_response(PanelResponse::Aborted(-1001), None, -1, &[], vec![])
         .expect_err("NSModalResponseAbort must surface an error for Save");
     assert!(err_save.0.contains("-1001"));
+}
+
+#[test]
+fn rfd_options_ignore_file_name_and_filters_for_folder_dialogs() {
+    use super::sanitize_rfd_options;
+
+    let opts = FileDialogOptions {
+        title: "Add Folders".into(),
+        directory: Some(PathBuf::from("/work")),
+        file_name: Some("ignored.txt".into()),
+        ..Default::default()
+    }
+    .filter("Rust", &["rs"]);
+
+    let folder = sanitize_rfd_options(FileDialogKind::Folder, opts.clone());
+    assert_eq!(folder.title, "Add Folders");
+    assert_eq!(folder.directory, Some(PathBuf::from("/work")));
+    assert_eq!(folder.file_name, None);
+    assert!(folder.filters.is_empty());
+
+    let open = sanitize_rfd_options(FileDialogKind::Open, opts.clone());
+    assert_eq!(open.file_name.as_deref(), Some("ignored.txt"));
+    assert_eq!(open.filters, opts.filters);
+
+    let save = sanitize_rfd_options(FileDialogKind::Save, opts.clone());
+    assert_eq!(save.file_name.as_deref(), Some("ignored.txt"));
+    assert_eq!(save.filters, opts.filters);
+}
+
+#[test]
+fn checkboxes_bypass_rfd_and_map_through_open_folder_and_save_configs() {
+    use super::{PanelResponse, outcome_from_panel_response, save_outcome_from_panel_response};
+
+    let cb_opts = FileDialogOptions::new()
+        .checkbox("", "Ignored", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden", true)
+        .checkbox("readonly", "Duplicate", true);
+
+    assert!(uses_native_open_panel(FileDialogKind::Open, &cb_opts));
+    assert!(uses_native_open_panel(FileDialogKind::Folder, &cb_opts));
+    assert!(!uses_native_open_panel(FileDialogKind::Save, &cb_opts));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &cb_opts));
+    assert!(!uses_native_save_panel(FileDialogKind::Open, &cb_opts));
+
+    let open_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &cb_opts);
+    assert_eq!(open_cfg.checkboxes.len(), 2);
+    assert_eq!(open_cfg.checkboxes[0].id, "readonly");
+    assert!(!open_cfg.checkboxes[0].checked);
+    assert_eq!(open_cfg.checkboxes[1].id, "hidden");
+    assert!(open_cfg.checkboxes[1].checked);
+
+    let save_cfg = SavePanelConfig::from_options(&cb_opts);
+    assert_eq!(save_cfg.checkboxes, open_cfg.checkboxes);
+
+    let open_choice = outcome_from_panel_response(
+        PanelResponse::Ok,
+        false,
+        vec![PathBuf::from("/work/a.txt")],
+        vec!["readonly".into()],
+    )
+    .unwrap()
+    .into_choice(false, &[])
+    .expect("open choice");
+    assert_eq!(open_choice.paths, vec![PathBuf::from("/work/a.txt")]);
+    assert!(open_choice.is_checked("readonly"));
+    assert!(!open_choice.is_checked("hidden"));
+
+    let save_choice = save_outcome_from_panel_response(
+        PanelResponse::Ok,
+        Some(PathBuf::from("/work/out.dxf")),
+        0,
+        &[SaveFilterEntry {
+            original_index: 1,
+            label: "DXF".into(),
+            allowed_file_types: Some(vec!["dxf".into()]),
+        }],
+        vec!["hidden".into()],
+    )
+    .unwrap()
+    .into_choice(false, &[])
+    .expect("save choice");
+    assert_eq!(save_choice.paths, vec![PathBuf::from("/work/out.dxf")]);
+    assert_eq!(save_choice.filter_index, Some(1));
+    assert!(save_choice.is_checked("hidden"));
 }

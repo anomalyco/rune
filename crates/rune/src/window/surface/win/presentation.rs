@@ -106,6 +106,9 @@ impl Win {
             return;
         };
         self.window.set_visible(true);
+        if pending.window_level != winit::window::WindowLevel::Normal {
+            self.window.set_window_level(pending.window_level);
+        }
         let maximize_first = pending.open_as.maximizes() && !pending.open_as.full_screens();
         if maximize_first {
             self.window.set_maximized(true);
@@ -423,11 +426,13 @@ impl Win {
             pacing.note_transactional_frame();
             return;
         }
-        if !hidden
-            && surface::present_mode_tracks_fifo_drain(self.config.present_mode)
-            && let (Some(seq), Some(target)) = (drawable, target)
-        {
-            pacing.note_submitted(seq, target, cpu_work);
+        if !hidden {
+            pacing.note_cpu_work(cpu_work);
+            if surface::present_mode_tracks_fifo_drain(self.config.present_mode)
+                && let (Some(seq), Some(target)) = (drawable, target)
+            {
+                pacing.note_submitted(seq, target, cpu_work);
+            }
         }
     }
 

@@ -46,6 +46,8 @@ extern "C" {
     pub(crate) fn next_idle(timeout: u32) -> js_sys::Promise;
     #[wasm_bindgen(js_name = watchDocumentFonts)]
     pub(crate) fn watch_document_fonts(callback: &js_sys::Function) -> js_sys::Function;
+    #[wasm_bindgen(js_name = visualViewportScale)]
+    pub(super) fn visual_viewport_scale() -> f32;
     pub(super) fn viewport(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool) -> js_sys::Function;
     #[wasm_bindgen(js_name = disposeAllViewports)]
     pub(super) fn dispose_all_viewports();

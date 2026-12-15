@@ -26,6 +26,8 @@ impl<T: 'static> OverlaySpec<T> {
     /// Creates an overlay with default placement (`ScreenEdge::Top`, centered, `0.0` margin/inset,
     /// non-interactive) and default runtime/platform options.
     pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        crate::runtime::hooks::register_overlay();
         Self {
             name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
             options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
@@ -145,11 +147,12 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop), and read whether the OS
         /// accepted the backdrop attribute with [`Cx::window_backdrop`](crate::Cx::window_backdrop).
         ///
-        /// By Microsoft design, Windows 11 draws Mica, Mica Alt, and Desktop Acrylic only while the
-        /// window is the foreground window and shows its own flat solid fallback otherwise. A
-        /// non-activating overlay ([`KeyPolicy::None`]) never takes focus and therefore never shows
-        /// the live material—even while `cx.window_backdrop().is_active()` is `true`. Pair with
-        /// [`Self::on_focus`] (on a key-taking overlay) to tell "active and focused" from "active".
+        /// On Windows 11, Rune keeps the overlay's non-client frame marked active
+        /// (`WS_ACTIVECAPTION`) while a system backdrop is active so DWM draws live Mica, Mica
+        /// Alt, and Desktop Acrylic even on non-activating overlays ([`KeyPolicy::None`]) without
+        /// stealing foreground or keyboard focus. Windows still shows its own solid neutral
+        /// fallback under system policies such as Battery Saver, High Contrast, or disabled
+        /// Transparency Effects.
         ///
         /// ```no_run
         /// use rune::{OverlayOptions, OverlaySpec, WindowBackdrop, el};
@@ -281,17 +284,26 @@ impl<T: 'static> OverlaySpec<T> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut T, crate::ClockChangeKind, &mut crate::Tx)) => runtime.on_clock_change;
-        /// Fallback handler for text-field menus when native pop-ups are unavailable, like
-        /// [`App::on_field_menu`](crate::App::on_field_menu).
-        ///
-        /// ```no_run
-        /// use rune::{FieldMenuRequest, OverlayOptions, OverlaySpec, Tx, el};
-        ///
-        /// let _overlay = OverlaySpec::new("quick", (320.0, 200.0), |_: &(), _| el())
-        ///     .options(OverlayOptions::default())
-        ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
-        /// ```
-        on_field_menu(f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) => runtime.on_field_menu;
+    }
+
+    /// Fallback handler for text-field menus when native pop-ups are unavailable, like
+    /// [`App::on_field_menu`](crate::App::on_field_menu).
+    ///
+    /// ```no_run
+    /// use rune::{FieldMenuRequest, OverlayOptions, OverlaySpec, Tx, el};
+    ///
+    /// let _overlay = OverlaySpec::new("quick", (320.0, 200.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .on_field_menu(|_: &mut (), _req: FieldMenuRequest, _tx: &mut Tx| {});
+    /// ```
+    #[inline]
+    pub fn on_field_menu(mut self, f: fn(&mut T, crate::FieldMenuRequest, &mut crate::Tx)) -> Self {
+        crate::runtime::hooks::register_edit();
+        self.runtime.on_field_menu = Some(f);
+        self
+    }
+
+    overlay_setters! { @opt
         /// Fallback handler for pop-up and context menus when native pop-ups are unavailable (such as
         /// Linux), like [`App::on_popup_menu`](crate::App::on_popup_menu).
         ///
@@ -455,11 +467,16 @@ impl<T: 'static> OverlaySpec<T> {
         animate_reveal => animate_reveal;
     }
 
+    /// Draw every rendered overlay frame, including hidden prewarm frames, through this
+    /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
+    /// hidden timer updates do not render or call the compositor.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<T>) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
+    }
+
     overlay_setters! { @box
-        /// Draw every rendered overlay frame, including hidden prewarm frames, through this
-        /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
-        /// hidden timer updates do not render or call the compositor.
-        compositor(compositor: impl crate::compose::Compositor<T>) => compositor;
         /// Called on the event thread after native creation, before the first show, and again for
         /// each window made later (Windows and macOS make a new one for each show with
         /// `release_gpu_when_hidden`), so a window number in a capture filter stays current.
@@ -631,6 +648,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// after the hidden startup prewarm frame so the overlay's first visible frame hits the
     /// compiled pipeline immediately. Ignored on `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        crate::runtime::hooks::register_shader();
         self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
         self
     }

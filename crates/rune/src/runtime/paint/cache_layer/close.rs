@@ -19,6 +19,7 @@ impl state::PaintState {
             RasterPass::Elide { glyphs } => {
                 let entry = self.node_caches.get_mut(&ac.node_id).expect("elided cache entry");
                 entry.scale = ac.scale;
+                entry.awaiting_elision = false;
                 let k = if (ac.cur_scale - entry.raster_scale).abs() <= 1e-4 { 1.0 } else { ac.cur_scale / entry.raster_scale.max(1e-4) };
                 let b0 = (ac.origin[0] + entry.rel_bounds[0] * k).floor();
                 let b1 = (ac.origin[1] + entry.rel_bounds[1] * k).floor();
@@ -90,6 +91,7 @@ impl state::PaintState {
             if instances.len() < before {
                 self.keep.cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
+                crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
             }
             return;
         }
@@ -106,16 +108,18 @@ impl state::PaintState {
         let glyphs = *glyph_count - glyph_start;
         let is_tiled = fits_tiled || text.atlas.resident_cache_tiles.contains_key(&ac.node_id.0);
         let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig)
-            && (!is_tiled || crate::render::tiled_cache_resident(
-                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis));
+            && (!is_tiled || (ac.allow_tiled && crate::render::tiled_cache_resident(
+                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis)));
         if cached_materials.is_empty() && let Some(prev) = self.node_caches.get_mut(&ac.node_id) {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();
         }
+        let awaiting_elision = !is_resident && surfaces.len() == surface_start && !is_tiled;
         self.node_caches.insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
-            commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
+            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision,
+            materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);

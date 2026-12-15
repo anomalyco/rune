@@ -1,0 +1,262 @@
+//! Unit tests for core `builtin_native*.metallib` vs lazy `effects_native*.metallib` sizing,
+//! disjointness, and extensible `.metallib` registration (`builtin::register_builtin_library` and
+//! `builtin::register_effects_metallib`).
+
+use super::builtin;
+use super::shader::source_hash;
+use crate::BuiltinMetalFunction;
+
+#[test]
+fn core_and_effects_metallibs_are_valid_and_macos_core_stays_lean() {
+    let core_macos = include_bytes!("../shaders/builtin_native.metallib");
+    let core_ios = include_bytes!("../shaders/builtin_native_ios.metallib");
+    let core_ios_sim = include_bytes!("../shaders/builtin_native_ios_sim.metallib");
+    let fx_macos = include_bytes!("../shaders/effects_native.metallib");
+    let fx_ios = include_bytes!("../shaders/effects_native_ios.metallib");
+    let fx_ios_sim = include_bytes!("../shaders/effects_native_ios_sim.metallib");
+
+    for (name, bytes) in [
+        ("builtin_native.metallib", core_macos.as_slice()),
+        ("builtin_native_ios.metallib", core_ios.as_slice()),
+        ("builtin_native_ios_sim.metallib", core_ios_sim.as_slice()),
+        ("effects_native.metallib", fx_macos.as_slice()),
+        ("effects_native_ios.metallib", fx_ios.as_slice()),
+        ("effects_native_ios_sim.metallib", fx_ios_sim.as_slice()),
+    ] {
+        assert!(
+            bytes.starts_with(b"MTLB") && bytes.len() > 1024,
+            "{name} must be a valid Metal library binary"
+        );
+    }
+
+    // Splitting offscreen layer effects, backdrop-blur, and mipmap out of core trims macOS
+    // builtin_native.metallib from ~416 KB down to ~60 KB; lock a strict < 100 KB ceiling.
+    assert!(
+        core_macos.len() < 100 * 1024,
+        "core builtin_native.metallib grew to {} bytes (ceiling: {} bytes)",
+        core_macos.len(),
+        100 * 1024,
+    );
+    // iOS keeps uber (classic + windfoil) alongside the 7 flat-frame core shaders, while still
+    // excluding effects, rune-fx, rune-light, and rune-media.
+    assert!(
+        core_ios.len() < 220 * 1024 && core_ios_sim.len() < 220 * 1024,
+        "iOS core metallibs should exclude effects/fx/light/media (ios={}, ios_sim={})",
+        core_ios.len(),
+        core_ios_sim.len(),
+    );
+    assert!(
+        !builtin::library_bytes().is_empty(),
+        "active target core builtin metallib must be non-empty on Apple"
+    );
+    assert!(
+        !builtin::effects_library_bytes().is_empty(),
+        "active target effects metallib must be non-empty on Apple"
+    );
+}
+
+#[test]
+fn core_and_effects_tables_are_sorted_unique_and_strictly_disjoint() {
+    let macos_sources = builtin::macos_source_hashes();
+    let ios_sources = builtin::ios_source_hashes();
+    let effects_sources = builtin::effects_source_hashes();
+    let macos_fns = builtin::macos_functions();
+    let ios_fns = builtin::ios_functions();
+    let effects_fns = builtin::effects_functions();
+
+    assert_eq!(
+        macos_sources.len(),
+        7,
+        "expected 7 flat-frame core macOS shaders (no effects/fx/light/media/uber)"
+    );
+    assert_eq!(
+        ios_sources.len(),
+        9,
+        "expected 9 core iOS shaders (7 flat-frame core + 2 uber)"
+    );
+    assert_eq!(
+        effects_sources.len(),
+        15,
+        "expected 15 lazy effects shaders (layers, blur-atlas, drop-shadow, scroll-fade-blur, backdrop-blur, mipmap)"
+    );
+
+    for (label, list) in [
+        ("MACOS_SOURCES", macos_sources),
+        ("IOS_SOURCES", ios_sources),
+        ("EFFECTS_SOURCES", effects_sources),
+    ] {
+        for pair in list.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{label} must be strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    for (label, list) in [
+        ("MACOS_FUNCTIONS", macos_fns),
+        ("IOS_FUNCTIONS", ios_fns),
+        ("EFFECTS_FUNCTIONS", effects_fns),
+    ] {
+        assert!(!list.is_empty(), "{label} must not be empty");
+        for pair in list.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "{label} must be strictly sorted by key: {:?} >= {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+
+    // Every macOS core source/function must also exist in iOS, and iOS adds only the uber entries.
+    for h in macos_sources {
+        assert!(
+            ios_sources.binary_search(h).is_ok(),
+            "core shader {h} missing from IOS_SOURCES"
+        );
+    }
+    for f in macos_fns {
+        assert!(
+            ios_fns.binary_search_by(|cand| cand.0.cmp(f.0)).is_ok(),
+            "core function {} missing from IOS_FUNCTIONS",
+            f.0
+        );
+    }
+    assert!(
+        ios_fns.len() > macos_fns.len(),
+        "IOS_FUNCTIONS ({}) must include uber stages excluded from MACOS_FUNCTIONS ({})",
+        ios_fns.len(),
+        macos_fns.len()
+    );
+
+    // Zero overlap between Core (including iOS uber) and Effects sources and pipeline keys.
+    for h in effects_sources {
+        assert!(
+            ios_sources.binary_search(h).is_err() && macos_sources.binary_search(h).is_err(),
+            "effects shader {h} must not overlap core builtin_table.rs"
+        );
+    }
+    for f in effects_fns {
+        assert!(
+            ios_fns.binary_search_by(|cand| cand.0.cmp(f.0)).is_err()
+                && macos_fns.binary_search_by(|cand| cand.0.cmp(f.0)).is_err(),
+            "effects pipeline key {} must not overlap core builtin_table.rs",
+            f.0
+        );
+    }
+
+    let mipmap_hash = source_hash(crate::mipmap::DOWNSAMPLE_WGSL);
+    let short = builtin::short_hash(&mipmap_hash);
+    assert!(
+        !builtin::core_contains_source(&mipmap_hash),
+        "DOWNSAMPLE_WGSL hash {short} must live in effects_table.rs, not core builtin_table.rs"
+    );
+    assert!(
+        effects_sources.binary_search(&short.as_str()).is_ok(),
+        "DOWNSAMPLE_WGSL hash {short} missing from effects_table::SOURCES"
+    );
+}
+
+#[test]
+fn core_lookup_excludes_effects_and_register_effects_metallib_resolves_lazily() {
+    let core_key = builtin::macos_functions()[0].0;
+    let effects_key = builtin::effects_functions()[0].0;
+    let mipmap_hash = source_hash(crate::mipmap::DOWNSAMPLE_WGSL);
+
+    // Core-only lookup resolves flat-frame core entries in slot 0 and never matches effects.
+    let (core_slot, core_bytes, core_entry) =
+        builtin::core_lookup_key(core_key).expect("core key must resolve in core table");
+    assert_eq!(core_slot, 0);
+    assert!(std::ptr::eq(core_bytes, builtin::library_bytes()));
+    assert_eq!(core_entry.0, core_key);
+    assert!(
+        builtin::core_lookup_key(effects_key).is_none(),
+        "effects key must not reside in core builtin_table.rs"
+    );
+    assert!(
+        !builtin::core_contains_source(&mipmap_hash),
+        "effects source must not reside in core SOURCES"
+    );
+
+    // Registering effects is idempotent (exact single entry even under parallel tests) and makes
+    // effects sources & pipeline keys resolve on a stable non-core slot.
+    builtin::register_effects_metallib();
+    let (slot_first, bytes_first, entry_first) = builtin::lookup_key(effects_key)
+        .expect("effects key must resolve after register_effects_metallib()");
+    builtin::register_effects_metallib();
+    assert_eq!(
+        builtin::registered_occurrences_for_sources(builtin::effects_source_hashes()),
+        1,
+        "register_effects_metallib must register effects_table exactly once"
+    );
+
+    assert!(
+        builtin::known(&mipmap_hash),
+        "DOWNSAMPLE_WGSL must be known after register_effects_metallib()"
+    );
+    let (slot, bytes, entry) = builtin::lookup_key(effects_key)
+        .expect("effects key must resolve after repeated register_effects_metallib()");
+    assert!(
+        slot >= 1,
+        "effects library must occupy a non-core slot (got {slot})"
+    );
+    assert_eq!(slot, slot_first);
+    assert!(std::ptr::eq(bytes, bytes_first));
+    assert_eq!(entry.0, entry_first.0);
+    assert_eq!(bytes.len(), builtin::effects_library_bytes().len());
+    assert!(bytes.starts_with(b"MTLB"));
+    assert_eq!(entry.0, effects_key);
+    for expected in builtin::effects_functions() {
+        let (fn_slot, fn_bytes, resolved) = builtin::lookup_key(expected.0)
+            .unwrap_or_else(|| panic!("effects key {} missing after registration", expected.0));
+        assert_eq!(fn_slot, slot);
+        assert!(std::ptr::eq(fn_bytes, bytes));
+        assert_eq!(resolved.1, expected.1);
+    }
+}
+
+#[test]
+fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
+    static DUMMY_METALLIB: &[u8] = b"MTLBdummy-test-library";
+    static DUMMY_SOURCES: &[&str] = &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
+    static DUMMY_FUNCTIONS: &[BuiltinMetalFunction] = &[(
+        "kffffffffffffffffffffffffffffffff",
+        "m0000::fs_dummy",
+        &[],
+        [0, 0, 0],
+        &[],
+    )];
+
+    // Empty metallib or empty function table is ignored.
+    builtin::register_builtin_library(&[], DUMMY_SOURCES, DUMMY_FUNCTIONS);
+    builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, &[]);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        0
+    );
+    assert!(builtin::lookup_key("kffffffffffffffffffffffffffffffff").is_none());
+
+    builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        1
+    );
+
+    // Registering the same static slices again must be a no-op.
+    builtin::register_builtin_library(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS);
+    assert_eq!(
+        builtin::registered_occurrences(DUMMY_METALLIB, DUMMY_SOURCES, DUMMY_FUNCTIONS),
+        1
+    );
+
+    let (slot, bytes, entry) = builtin::lookup_key("kffffffffffffffffffffffffffffffff")
+        .expect("registered key must resolve through lookup_key");
+    assert!(
+        slot >= 1,
+        "registered crate-local library must occupy a non-core slot"
+    );
+    assert!(std::ptr::eq(bytes, DUMMY_METALLIB));
+    assert_eq!(entry.1, "m0000::fs_dummy");
+}

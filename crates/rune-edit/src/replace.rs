@@ -6,9 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let prev = s[..i].grapheme_indices(true).next_back();
-    prev.map_or(0, |(j, _)| j)
+    rune_text::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -17,6 +15,16 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 /// cluster; but a CR LF and an emoji sequence (a variation selector, a skin tone, a keycap, a
 /// flag's pair, a tag sequence, a ZWJ sequence of emoji) go whole.
 pub fn prev_backspace(s: &str, i: usize) -> usize {
+    let b = s.as_bytes();
+    if i == 0 {
+        return 0;
+    }
+    // O(1) ASCII fast path: no extended grapheme cluster that deletes as a unit (CRLF or emoji
+    // sequence) ends on an ASCII byte other than `\r\n`, and `Prepend` + ASCII clusters still
+    // delete only the final scalar (`i - 1`).
+    if b[i - 1] < 0x80 && !(b[i - 1] == b'\n' && i >= 2 && b[i - 2] == b'\r') {
+        return i - 1;
+    }
     let start = prev_char(s, i);
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
@@ -29,8 +37,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    s[i..].graphemes(true).next().map_or(i, |g| i + g.len())
+    rune_text::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
@@ -114,6 +121,31 @@ pub(crate) fn flat_offset(text: &str, runs: &[(usize, usize)], at: usize) -> usi
         .map_or(at, |&(end, total)| at.min(end - (total - before)));
     at - before
 }
+/// Sanitized input slice: borrows the caller's `&str` with zero allocation when no line-break
+/// normalization is needed, or owns a volatile-wiped [`Wiped`] buffer otherwise.
+pub(crate) enum Sanitized<'a> {
+    Borrowed(&'a str),
+    Owned(Wiped),
+}
+
+impl Sanitized<'_> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(w) => w.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for Sanitized<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl TextEdit {
     /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
     /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
@@ -122,31 +154,39 @@ impl TextEdit {
     /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
+        match Self::sanitize_with(self.is_single_line(), self.secure, s) {
+            Sanitized::Borrowed(b) => Wiped(b.to_owned()),
+            Sanitized::Owned(w) => w,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sanitize_borrowed<'a>(&self, s: &'a str) -> Sanitized<'a> {
         Self::sanitize_with(self.is_single_line(), self.secure, s)
     }
 
-    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Wiped {
-        let mut out = Wiped(String::with_capacity(s.len()));
+    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Sanitized<'_> {
         if single_line {
             if !s.contains(is_line_break) {
-                out.push_str(s);
-            } else {
-                out.extend(s.chars().filter(|&c| !is_line_break(c)));
+                return Sanitized::Borrowed(s);
             }
-        } else if !s.contains('\r') {
-            // Most pastes: copied whole, not a character at a time.
-            out.push_str(s);
-        } else {
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                match (c, chars.peek()) {
-                    ('\r', Some('\n')) => {}
-                    ('\r', _) if secure => out.push('\n'),
-                    _ => out.push(c),
-                }
+            let mut out = Wiped(String::with_capacity(s.len()));
+            out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            return Sanitized::Owned(out);
+        }
+        if !s.contains('\r') {
+            return Sanitized::Borrowed(s);
+        }
+        let mut out = Wiped(String::with_capacity(s.len()));
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('\r', Some('\n')) => {}
+                ('\r', _) if secure => out.push('\n'),
+                _ => out.push(c),
             }
         }
-        out
+        Sanitized::Owned(out)
     }
 
     /// Core replacement engine updating `text`, `marks`, `blocks`, and `soft_breaks` together.
@@ -268,8 +308,12 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        self.text.replace_range(a..b, s);
-        self.content_rev.bump();
+        if &self.text[a..b] != s {
+            let (prev_hash, new_hash) =
+                fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            self.text.replace_range(a..b, s);
+            self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
+        }
         self.shift_display_transforms_for_replace(a, b, s.len());
         self.record_group_shift(a, b - a, s.len());
         self.anchor = a + s.len();
@@ -351,5 +395,229 @@ impl TextEdit {
 
         self.apply_text_and_attr_replace((a, b), s, &inserted_marks, None, false);
         self.record_ranged(before, s, kind);
+    }
+}
+
+const SPLICE_FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn splice_fx_step(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(SPLICE_FX_K)
+}
+
+#[derive(Clone, Copy)]
+struct FxPartial {
+    h: u64,
+    rem: [u8; 8],
+    rem_len: usize,
+}
+
+impl FxPartial {
+    #[inline]
+    fn from_aligned(h: u64) -> Self {
+        Self { h, rem: [0; 8], rem_len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, mut src: &[u8]) {
+        if self.rem_len > 0 {
+            let take = (8 - self.rem_len).min(src.len());
+            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&src[..take]);
+            self.rem_len += take;
+            src = &src[take..];
+            if self.rem_len == 8 {
+                self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
+                self.rem_len = 0;
+            }
+        }
+        let (chunks, tail) = src.as_chunks::<8>();
+        for &c in chunks {
+            self.h = splice_fx_step(self.h, u64::from_le_bytes(c));
+        }
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len();
+        }
+    }
+
+    /// Consumes at most `(8 - self.rem_len) & 7` leading bytes from `suffix` so `self.rem_len == 0`
+    /// unless `suffix` is exhausted first, returning the remaining suffix bytes.
+    #[inline]
+    fn align_with<'a>(&mut self, suffix: &'a [u8]) -> &'a [u8] {
+        if self.rem_len == 0 {
+            return suffix;
+        }
+        let take = (8 - self.rem_len).min(suffix.len());
+        self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&suffix[..take]);
+        self.rem_len += take;
+        if self.rem_len == 8 {
+            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
+            self.rem_len = 0;
+        }
+        &suffix[take..]
+    }
+
+    #[inline]
+    fn finish(mut self, total_len: usize) -> u64 {
+        if self.rem_len > 0 {
+            self.rem[self.rem_len..].fill(0);
+            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
+        }
+        splice_fx_step(self.h, total_len as u64)
+    }
+}
+
+/// Computes `(fx_hash(bytes), fx_hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass
+/// plus one ILP-interleaved pass over the shared suffix `bytes[b..]`, avoiding two sequential
+/// passes over the suffix while still hashing live bytes (detecting out-of-band writes to
+/// `pub TextEdit.text`). Bit-for-bit identical to independent [`secure::fx_hash_bytes`] calls.
+#[inline]
+pub(crate) fn fx_hash_splice_pair(bytes: &[u8], a: usize, b: usize, s: &[u8]) -> (u64, u64) {
+    let prefix_aligned = a & !7;
+    let h_prefix = secure::fx_hash_aligned_prefix(&bytes[..prefix_aligned]);
+    let old_len = bytes.len();
+    let new_len = old_len - (b - a) + s.len();
+    let suffix = &bytes[b..];
+
+    let mut pa = FxPartial::from_aligned(h_prefix);
+    pa.push(&bytes[prefix_aligned..b]);
+    let suf_a = pa.align_with(suffix);
+
+    let mut pb = FxPartial::from_aligned(h_prefix);
+    pb.push(&bytes[prefix_aligned..a]);
+    pb.push(s);
+    let suf_b = pb.align_with(suffix);
+
+    if pa.rem_len == 0 && pb.rem_len == 0 {
+        let (chunks_a, _) = suf_a.as_chunks::<8>();
+        let (chunks_b, _) = suf_b.as_chunks::<8>();
+        let (mut ha, mut hb) = (pa.h, pb.h);
+        for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
+            ha = splice_fx_step(ha, u64::from_le_bytes(ca));
+            hb = splice_fx_step(hb, u64::from_le_bytes(cb));
+        }
+        let done = chunks_a.len().min(chunks_b.len()) * 8;
+        return (
+            secure::fx_hash_from_prefix(ha, &suf_a[done..], old_len),
+            secure::fx_hash_from_prefix(hb, &suf_b[done..], new_len),
+        );
+    }
+
+    pa.push(suf_a);
+    pb.push(suf_b);
+    (pa.finish(old_len), pb.finish(new_len))
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    fn slow_prev_backspace(s: &str, i: usize) -> usize {
+        let start = prev_char(s, i);
+        let cluster = &s[start..i];
+        let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
+            || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
+        if cluster == "\r\n" || emoji {
+            return start;
+        }
+        s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+    }
+
+    #[test]
+    fn ascii_prev_backspace_fast_path_matches_icu_grapheme_reference() {
+        // Exhaustively test every ASCII byte (0x00..=0x7F) after plain, CR, LF, Prepend (U+0600),
+        // combining mark, ZWJ, and emoji prefixes.
+        let prefixes = [
+            "",
+            "x",
+            "\r",
+            "\n",
+            "\r\n",
+            "\u{0600}",
+            "\u{0600}\u{0601}",
+            "e\u{0301}",
+            "\u{200D}",
+            "👍",
+            "👍🏽",
+            "🇺🇸",
+            "1\u{FE0F}\u{20E3}",
+            "👨‍👩‍👧‍👦",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "\u{1100}\u{1161}\u{11A8}",
+            "क्ष",
+        ];
+        for pre in prefixes {
+            for b in 0u8..=0x7F {
+                let mut s = String::from(pre);
+                s.push(b as char);
+                let end = s.len();
+                assert_eq!(
+                    prev_backspace(&s, end),
+                    slow_prev_backspace(&s, end),
+                    "mismatch for prefix={pre:?} ascii=0x{b:02X}"
+                );
+            }
+        }
+        // Also verify every char boundary of rich multi-script / emoji / CRLF strings.
+        let samples = [
+            "",
+            "\r\n",
+            "a\r\nb\nc\r",
+            "hello\u{0600}world",
+            "e\u{0301} 👍🏽 🇺🇸 1\u{FE0F}\u{20E3} 👨‍👩‍👧‍👦 🏴\u{E0067}\u{E0062}\u{E007F} \u{1100}\u{1161}\u{11A8} क्ष",
+        ];
+        for s in samples {
+            for (i, _) in s.char_indices().chain(std::iter::once((s.len(), '\0'))) {
+                assert_eq!(
+                    prev_backspace(s, i),
+                    slow_prev_backspace(s, i),
+                    "boundary mismatch at {i} in {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fx_hash_splice_pair_matches_independent_full_hashes_across_all_alignments() {
+        let base: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let rep: Vec<u8> = (0u8..25).map(|i| i.wrapping_mul(53).wrapping_add(7)).collect();
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 96] {
+            let src = &base[..len];
+            let expected_old = secure::fx_hash_bytes(src);
+            for a in (0..=len).step_by(if len > 20 { 5 } else { 1 }) {
+                for b in [a, (a + 1).min(len), (a + 7).min(len), (a + 8).min(len), len] {
+                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25] {
+                        let s = &rep[..rlen];
+                        let mut spliced = Vec::with_capacity(len - (b - a) + rlen);
+                        spliced.extend_from_slice(&src[..a]);
+                        spliced.extend_from_slice(s);
+                        spliced.extend_from_slice(&src[b..]);
+                        let expected_new = secure::fx_hash_bytes(&spliced);
+                        let (got_old, got_new) = fx_hash_splice_pair(src, a, b, s);
+                        assert_eq!(
+                            (got_old, got_new),
+                            (expected_old, expected_new),
+                            "mismatch len={len} a={a} b={b} rlen={rlen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splice_text_hashes_live_bytes_after_certified_same_length_direct_overwrite() {
+        let mut edit = TextEdit::new("abc");
+        let certified = edit.certify_text_hash();
+        assert_eq!(certified, TextEdit::hash_bytes(b"abc"));
+        assert_eq!(edit.certified_text_hash(), Some(certified));
+
+        // Out-of-band same-length overwrite to `pub TextEdit.text` must not reuse `certified`.
+        edit.text = String::from("xyz");
+        edit.set_caret(3);
+        edit.insert("!");
+        let le = edit.last_edit().expect("last_edit after insert");
+        assert_eq!(le.prev_hash, TextEdit::hash_bytes(b"xyz"));
+        assert_eq!(le.new_hash, TextEdit::hash_bytes(b"xyz!"));
     }
 }

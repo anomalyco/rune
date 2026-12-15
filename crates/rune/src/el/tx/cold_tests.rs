@@ -171,19 +171,41 @@ fn return_focus_respects_explicit_blur() {
 
 #[test]
 fn fling_boxes_into_cold_and_merges_in_call_order() {
+    assert!(!ScrollFling::new().keeps_under_reduced_motion());
+    assert!(!ScrollFling::default().keeps_under_reduced_motion());
+    assert!(!ScrollFling::deceleration(1500.0).keeps_under_reduced_motion());
+    let kept_default = ScrollFling::new().keep_under_reduced_motion(true);
+    assert!(kept_default.keeps_under_reduced_motion());
+    assert_eq!(kept_default.constant_deceleration(), None);
+    assert_ne!(kept_default, ScrollFling::new());
+    assert_eq!(kept_default.keep_under_reduced_motion(false), ScrollFling::new());
+    let kept_decel = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    assert!(kept_decel.keeps_under_reduced_motion());
+    assert_eq!(kept_decel.constant_deceleration(), Some(1500.0));
+    assert_ne!(kept_decel, ScrollFling::deceleration(1500.0));
+    assert_eq!(
+        kept_decel.keep_under_reduced_motion(false),
+        ScrollFling::deceleration(1500.0)
+    );
+
     let mut base = Tx::default();
     base.fling("list", [120.0, -900.0]);
+    base.fling_with("feed", [0.0, -600.0], kept_default);
     assert!(base.cold.is_some());
     assert!(base.scroll_asked());
     assert!(base.frame_work());
 
     let mut later = Tx::default();
-    later.fling("board", [-450.0, 300.0]);
+    later.fling_with("board", [-450.0, 300.0], kept_decel);
     base.cold_mut().merge(*later.cold.take().expect("later boxed"));
 
     let cold = base.cold().expect("boxed");
     assert_eq!(
         cold.scroll_flings,
-        [("list".to_owned(), [120.0, -900.0]), ("board".to_owned(), [-450.0, 300.0])]
+        [
+            ("list".to_owned(), [120.0, -900.0], ScrollFling::new()),
+            ("feed".to_owned(), [0.0, -600.0], kept_default),
+            ("board".to_owned(), [-450.0, 300.0], kept_decel),
+        ]
     );
 }

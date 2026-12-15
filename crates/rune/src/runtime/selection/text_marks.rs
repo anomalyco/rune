@@ -55,22 +55,46 @@ impl<S> Cx<S> {
 impl RuntimeCore {
     /// The marks the view declared, as (node, start, end) for each mounted text that still
     /// holds its marked bytes, in node order.
+    #[cfg(test)]
     pub(in crate::runtime) fn mark_ranges(&self) -> Vec<(usize, usize, usize)> {
-        if self.commit.defaults.marks.is_empty() { return Vec::new(); }
-        let mut by_path: HashMap<&str, Vec<&TextMark>> = HashMap::default();
-        for m in self.commit.defaults.marks.iter() { by_path.entry(m.path.as_str()).or_default().push(m); }
         let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let Some(marks) = by_path.get(n.path.as_str()) else { continue };
-            if self.subtree_exiting(i) || n.input.is_some() { continue; }
+        self.mark_ranges_into(&mut out);
+        out
+    }
+
+    /// Writes the marks the view declared as `(node, start, end)` into `out` in node order,
+    /// reusing `out`'s capacity without allocating a temporary per-frame `HashMap`.
+    pub(in crate::runtime) fn mark_ranges_into(&self, out: &mut Vec<(usize, usize, usize)>) {
+        out.clear();
+        if self.commit.defaults.marks.is_empty() {
+            return;
+        }
+        for m in self.commit.defaults.marks.iter() {
+            if m.range.is_empty() {
+                continue;
+            }
+            let Some(i) = self.tree.index_of_path(m.path.as_str()) else {
+                continue;
+            };
+            if self.subtree_exiting(i) || self.tree.nodes[i].input.is_some() {
+                continue;
+            }
             let content = self.content_of(i);
-            for m in marks {
-                if !m.range.is_empty() && content.get(m.range.clone()) == Some(m.text.as_str()) {
-                    out.push((i, m.range.start, m.range.end));
-                }
+            if content.get(m.range.clone()) == Some(m.text.as_str()) {
+                out.push((i, m.range.start, m.range.end));
             }
         }
-        out
+        // Zero-allocation stable in-place insertion sort by node index (O(M) when already in
+        // node order, preserving declaration order for multiple marks on the same node).
+        for idx in 1..out.len() {
+            let item = out[idx];
+            let mut pos = idx;
+            while pos > 0 && out[pos - 1].0 > item.0 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = item;
+        }
     }
 }
 

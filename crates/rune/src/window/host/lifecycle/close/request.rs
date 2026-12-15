@@ -171,8 +171,8 @@ impl Host {
         if exit_now || crate::quit::quitting() || crate::quit::cleanup::has_pending_quit() {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            self.app.share_cancel();
-            self.app.user_presence_cancel();
+            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
         }
         if exit_now {
             event_loop.exit();

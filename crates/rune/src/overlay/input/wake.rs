@@ -137,7 +137,30 @@ impl OverlayCore {
         let now = crate::time::now();
         let can_hold = self.can_hold_frame(app, now);
         if woken { app.rt_mut().invalidate(); }
-        if queued || woken { self.clipboard.flush_core(app.rt_mut()); }
+        #[cfg(target_os = "windows")]
+        let pasted = {
+            let pastes = self
+                .live_window()
+                .map_or(0, |w| crate::platform::win32::wm_paste::take(w));
+            if pastes > 0 && self.presence.shown() && !self.closed {
+                let _ = self.run_immediate_dispatch(app);
+                if self.presence.shown() && !self.closed {
+                    app.driver(|rt, drv| {
+                        for _ in 0..pastes {
+                            rt.perform_edit_action(drv, crate::runtime::EditAction::Paste);
+                        }
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let pasted = false;
+        if queued || woken || pasted { self.clipboard.flush_core(app.rt_mut()); }
         if self.take_shell_close(app) {
             return;
         }

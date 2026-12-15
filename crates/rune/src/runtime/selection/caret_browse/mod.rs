@@ -142,7 +142,7 @@ impl RuntimeCore {
 
     /// Sets a caret-browsing selection across mounted selectable texts, called from assistive
     /// technology (`AccessKit::Action::SetTextSelection`).
-    pub(crate) fn set_caret_browse_selection(
+    pub(in crate::runtime) fn set_caret_browse_selection_impl(
         &mut self,
         app: &mut dyn AppDriver,
         host_path: &str,
@@ -323,7 +323,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
-        let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
+        let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
         let bb = flow.caret(drawn_byte, affinity, width_pt * s);
@@ -341,7 +341,7 @@ impl RuntimeCore {
         let ins = self.tree.tables.node_inset(n);
         let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
         let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
-        let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
+        let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         Some([ox, oy])
     }
@@ -417,7 +417,7 @@ impl RuntimeCore {
 
     /// Handles a keyboard navigation key while a `caret_browsing(true)` host holds focus.
     /// Never intercepts when a text input is focused.
-    pub(in crate::runtime) fn caret_browse_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn caret_browse_key_impl(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input().is_some() {
             return false;
         }
@@ -438,7 +438,7 @@ impl RuntimeCore {
     /// PageUp/PageDown), matching Chrome's page-selection behaviour without requiring
     /// `El::caret_browsing(true)`. Leaves keys untouched when no selection is active or when a
     /// text input holds focus.
-    pub(in crate::runtime) fn selection_extend_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn selection_extend_key_impl(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input().is_some() {
             return false;
         }
@@ -616,6 +616,17 @@ impl RuntimeCore {
                     .unwrap_or_else(|| self.tree.nodes[focus_node].target[0]);
                 match self.step_vertical(host, &texts, focus_pos, focus_byte, affinity, down, shift, gx) {
                     StepOut::Mounted(dn, db, da) => (dn, db, da, Some(gx)),
+                    StepOut::Seek(target) => {
+                        self.request_and_drive_pending_caret(app, target, scope);
+                        one.live_only();
+                        return true;
+                    }
+                }
+            }
+            CaretMove::ParagraphUp | CaretMove::ParagraphDown => {
+                let down = mov == CaretMove::ParagraphDown;
+                match self.step_paragraph(host, &texts, focus_pos, focus_byte, down, shift) {
+                    StepOut::Mounted(dn, db, da) => (dn, db, da, None),
                     StepOut::Seek(target) => {
                         self.request_and_drive_pending_caret(app, target, scope);
                         one.live_only();

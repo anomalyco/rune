@@ -428,6 +428,9 @@ fn apply_global_mirrors(state: &OnDemandState, bump_reg: bool, bump_fallback: bo
     if bump_fallback {
         FALLBACK_EPOCH.fetch_add(1, Ordering::Release);
     }
+    if bump_reg || bump_fallback {
+        super::families::bump_global_font_epoch();
+    }
 }
 
 /// Registers `(family, url)` for on-demand fetching without downloading at startup or after
@@ -604,7 +607,7 @@ impl TextSystem {
             let urls = collect_matching_urls(
                 &mut local.state,
                 &self.family_aliases,
-                &mut self.font_cx,
+                &self.fonts,
                 layout,
                 text,
                 style,
@@ -638,7 +641,7 @@ impl TextSystem {
             let urls = collect_matching_urls(
                 &mut guard.state,
                 &self.family_aliases,
-                &mut self.font_cx,
+                &self.fonts,
                 layout,
                 text,
                 style,

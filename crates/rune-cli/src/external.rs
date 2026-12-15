@@ -21,7 +21,7 @@ const DEFAULT_PATHEXT: &str = ".EXE;.COM;.BAT;.CMD";
 /// Built-in `rune` command names that external binaries may never shadow.
 pub const BUILTIN_COMMANDS: &[&str] = &[
     "new", "dev", "check", "pins", "doctor", "preview", "capture", "replay", "inspect", "android",
-    "help", "version",
+    "bundle", "split", "help", "version",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

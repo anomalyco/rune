@@ -63,7 +63,7 @@ pub(crate) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Ve
 
 /// Parses and validates the declared `(width, height)` from a JPEG XL codestream or ISO-BMFF
 /// container against `limits` without allocating decoded buffers.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 pub(crate) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     if bytes.starts_with(&[0xff, 0x0a]) {
         check_jxl_codestream(bytes, limits)
@@ -75,13 +75,13 @@ pub(crate) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Resul
 }
 
 /// LSB-first bit reader for JPEG XL codestream `SizeHeader` (ISO/IEC 18181-1 §11.2).
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 struct JxlBits<'a> {
     bytes: &'a [u8],
     bit_pos: usize,
 }
 
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 impl<'a> JxlBits<'a> {
     fn new(bytes: &'a [u8]) -> Self { Self { bytes, bit_pos: 0 } }
 
@@ -110,7 +110,7 @@ impl<'a> JxlBits<'a> {
     }
 }
 
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 fn check_jxl_codestream(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     let invalid = || ImageError("invalid JPEG XL header".into());
     if !bytes.starts_with(&[0xff, 0x0a]) {
@@ -145,14 +145,14 @@ fn check_jxl_codestream(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32),
     Ok((w, ysize))
 }
 
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 fn append_jxl_head(buf: &mut [u8; 16], len: &mut usize, chunk: &[u8]) {
     let take = (buf.len() - *len).min(chunk.len());
     buf[*len..*len + take].copy_from_slice(&chunk[..take]);
     *len += take;
 }
 
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg", feature = "jxl")), allow(dead_code))]
 fn check_jxl_container(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     let invalid = || ImageError("invalid JPEG XL container".into());
     let mut pos = JXL_CONTAINER_SIG.len();

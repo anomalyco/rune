@@ -218,7 +218,7 @@ impl El {
         ///
         /// On web, the accessibility mirror and static HTML export emit `<ol>` (with `start` when
         /// `start != 1`) instead of `<ul>`. Natively, `"listitem"` children receive
-        /// `accesskit::ListStyle::Numeric` and `"list-marker"` children expose their number.
+        /// `rune_a11y::ListStyle::Numeric` and `"list-marker"` children expose their number.
         ///
         /// ```
         /// # use rune::{col, row, text};
@@ -261,6 +261,7 @@ impl El {
     /// page export (`--html`) writes it as one too. Its label is its text unless [`El::label`]
     /// sets one.
     pub fn href(mut self, url: impl Into<String>) -> Self {
+        crate::runtime::hooks::register_selection();
         let url = url.into();
         self.cold_mut().a11y.more().href = Some(url.clone());
         self.set_role_name("link");

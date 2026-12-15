@@ -78,6 +78,90 @@ impl Blit {
     }
 }
 
+/// Cached fullscreen exact-texel offset-blit pipeline for render-pass GPU `ScrollBlit`.
+///
+/// Reuses the precompiled [`crate::pass::blit::BACKDROP_BLIT_WGSL`] shader module, layouts, and
+/// per-format pipelines in `DevicePipelineCache` (`backdrop_blit_base` / `backdrop_blit`),
+/// packing signed `(src_x - dst_x, src_y - dst_y)` texel offsets into `@builtin(instance_index)`
+/// with zero uniform uploads and zero `wgpu::Device` handles retained in `DamageState`.
+pub struct OffsetBlit {
+    pub layout: wgpu::BindGroupLayout,
+    pub pipeline: wgpu::RenderPipeline,
+    pub format: wgpu::TextureFormat,
+}
+
+impl OffsetBlit {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let cache = pipelines::cache::for_device(device);
+        let mut base_missing = false;
+        let mut base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
+            base_missing = true;
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("backdrop blit source"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                    },
+                }],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("backdrop blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+            });
+            pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
+        });
+        let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
+            let m = base.module.get_or_insert_with(|| {
+                base_missing = false;
+                let m = crate::dxbc::TrackedShader::from_wgsl(
+                    device,
+                    Some("backdrop blit"),
+                    crate::pass::blit::BACKDROP_BLIT_WGSL,
+                );
+                if let Some(c) = &cache {
+                    c.put_backdrop_blit_base(pipelines::cache::BackdropBlitBase {
+                        layout: base.layout.clone(),
+                        pipeline_layout: base.pipeline_layout.clone(),
+                        module: Some(m.clone()),
+                    });
+                }
+                m
+            });
+            let p = pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                pipelines::fullscreen::FullscreenPipeline::tracked(
+                    "backdrop blit",
+                    &base.pipeline_layout,
+                    m,
+                    format,
+                ),
+            );
+            if let Some(c) = &cache { c.put_backdrop_blit(format, p.clone()); }
+            p
+        });
+        let layout = if base_missing && let Some(c) = &cache {
+            let layout = base.layout.clone();
+            c.put_backdrop_blit_base(base);
+            layout
+        } else {
+            base.layout
+        };
+        Self { layout, pipeline, format }
+    }
+
+    pub fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("damage scroll blit source"),
+            layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
+    }
+}
+
 /// Cached fullscreen transparent-clear pipeline (`blend: None`, scissor-clipped) for
 /// translucent targets (`clear == [0.0; 4]`).
 pub struct Clear {

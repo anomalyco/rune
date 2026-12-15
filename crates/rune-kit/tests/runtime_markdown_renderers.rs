@@ -120,7 +120,7 @@ fn global_runtime_markdown_renderers_wake_and_redraw_open_document() {
     rt.frame(1.0 / 60.0);
 
     let after = rt.elements();
-    let after_keys: Vec<&str> = after.iter().filter_map(|e| e.key.as_deref()).collect();
+    let after_keys: Vec<&str> = after.iter().filter(|e| !e.exiting).filter_map(|e| e.key.as_deref()).collect();
     assert!(after_keys.contains(&"runtime-diagram"), "mermaid redrawn: {after_keys:?}");
     assert!(after_keys.contains(&"source"), "unsupported mermaid falls back to code: {after_keys:?}");
     assert!(after_keys.contains(&"runtime-math"), "math fence redrawn: {after_keys:?}");
@@ -148,7 +148,7 @@ fn global_runtime_markdown_renderers_wake_and_redraw_open_document() {
 
     rt.invalidate();
     rt.frame(2.0 / 60.0);
-    let final_keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    let final_keys: Vec<String> = rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.key).collect();
     assert!(!final_keys.iter().any(|k| k == "runtime-diagram"));
     assert!(!final_keys.iter().any(|k| k == "runtime-math"));
     assert!(!final_keys.iter().any(|k| k == "runtime-chart"));

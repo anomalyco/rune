@@ -27,7 +27,13 @@ const METAL: u8 = 2;
 static CHOSEN: AtomicU8 = AtomicU8::new(UNSET);
 
 /// The backend an app that chooses none draws with: the native one on macOS with the feature.
-const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend")) { GpuBackend::Metal } else { GpuBackend::Wgpu };
+const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend"))
+    || cfg!(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))
+{
+    GpuBackend::Metal
+} else {
+    GpuBackend::Wgpu
+};
 
 /// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
 /// Windows (the backend that composites transparent surfaces, avoiding Vulkan ICD probing and
@@ -83,7 +89,7 @@ pub fn active_wgpu_backends() -> wgpu::Backends {
     active_wgpu_backends_for(
         cfg!(target_os = "windows"),
         cfg!(target_os = "linux"),
-        cfg!(any(target_os = "linux", target_os = "android")),
+        cfg!(any(all(target_os = "linux", feature = "gles"), target_os = "android")),
         env().as_deref(),
     )
 }
@@ -96,7 +102,7 @@ pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
 /// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
 /// Vulkan-only pass finds no usable hardware Vulkan adapter.
 pub fn linux_lazy_gl_enabled() -> bool {
-    linux_lazy_gl_enabled_for(cfg!(target_os = "linux"), env().as_deref())
+    linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
 }
 
 /// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
@@ -269,7 +275,7 @@ pub fn free_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 static MISSING: std::sync::Mutex<wgpu::Features> = std::sync::Mutex::new(wgpu::Features::empty());
 
 /// Requested features absent from `native`, ignoring experimental bits unless opted in.
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
 fn missing_for_native(
     wanted: wgpu::Features,
     native: wgpu::Features,
@@ -282,9 +288,9 @@ fn missing_for_native(
 /// backend: only when the native backend is the default, neither the app nor the environment
 /// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
 /// Says so once.
-#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
 pub fn wgpu_for(wanted: wgpu::Features) -> bool {
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
     {
         let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
@@ -328,7 +334,7 @@ fn reason(native: bool) -> String {
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = native;
-        non_apple_reason_for(cfg!(any(target_os = "linux", target_os = "android")), env().as_deref())
+        non_apple_reason_for(cfg!(any(all(target_os = "linux", feature = "gles"), target_os = "android")), env().as_deref())
     }
 }
 
@@ -459,7 +465,7 @@ fn report_metal_os_unsupported() {
     );
 }
 
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn report_metal_feature_fallback(missing: wgpu::Features) {

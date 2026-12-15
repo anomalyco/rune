@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::cold::SharedBox;
 use crate::el::{El, ElFlags, TextSpec};

@@ -4,7 +4,7 @@
 
 mod catalog;
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use crate::LiveRegion;
 pub(crate) use catalog::{AkRole, ROLES, RoleSpec};
@@ -227,6 +227,7 @@ pub(crate) fn takes_pointer(role: &str) -> bool {
 /// Per-AccessKit-`Role` traits shared by the native tree, JSON dump, and web focus proxy.
 #[derive(Clone, Copy)]
 struct AkRoleMeta {
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     focus_role: &'static str,
     flags: u8,
 }
@@ -426,6 +427,7 @@ pub(crate) fn popup_modal(role: Role) -> bool {
 }
 
 /// The ARIA role a browser's reader knows for an AccessKit role, for the web focus proxy.
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn focus_role(role: Role) -> &'static str {
     ak_meta(role).focus_role
 }

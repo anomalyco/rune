@@ -18,6 +18,16 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         windows_window(options: crate::WindowsWindowOptions) => windows_window;
+        /// Linux/BSD native window policy, retained across recreation and ignored on other platforms.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, LinuxWindowOptions, el};
+        ///
+        /// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
+        ///     .linux_window(LinuxWindowOptions::default().skip_taskbar(true))
+        ///     .run();
+        /// ```
+        linux_window(options: crate::LinuxWindowOptions) => linux_window;
         /// Requests that the platform keep the display awake while this window is shown (default
         /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
         /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
@@ -74,10 +84,10 @@ impl<S: 'static> App<S> {
         /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
         /// to see whether the OS accepted the backdrop attribute.
         ///
-        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window
-        /// is the foreground window and shows its own solid neutral fallback when unfocused (so a
-        /// non-activating window or overlay that never takes focus never shows the live material, even
-        /// while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
+        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic on regular windows
+        /// only while the window is the foreground window and shows its own solid neutral fallback
+        /// when unfocused (so a non-activating regular window that never takes focus never shows the
+        /// live material, even while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
         /// [`App::on_focus`](Self::on_focus) or [`El::on_window_focus`](crate::El::on_window_focus)
         /// when a view needs to distinguish "backdrop active and focused" from "backdrop active".
         /// Update at runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop) or
@@ -170,10 +180,10 @@ impl<S: 'static> App<S> {
         /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
         /// reach the window. No Quit item.
         /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
-        /// Installed once per process when the first window of an app with it starts. A regular
-        /// (non-accessory) app whose menu bar is still winit's default gets these items without
-        /// asking. No effect on other platforms.
-        standard_menus => standard_menus;
+        /// Installed once per process when the first window of an app with it starts. With the
+        /// default `macos-standard-menus` feature on, regular apps whose bar is still winit's
+        /// default get these items automatically; off, call this or configure menus. macOS only.
+        standard_menus => standard_menus, crate::native_menu::register_native_menu;
     }
 
     app_setters! { @map
@@ -203,8 +213,8 @@ impl<S: 'static> App<S> {
     }
 
     /// Portable and platform options for this app's window (transparency, size limits,
-    /// resizability, `.macos(...)`, `.windows(...)`, `WindowOptions::launcher_panel()`, ...).
-    /// Replaces prior `macos_window` / `windows_window` settings while preserving prior
+    /// resizability, `.macos(...)`, `.windows(...)`, `.linux(...)`, `WindowOptions::launcher_panel()`, ...).
+    /// Replaces prior `macos_window` / `windows_window` / `linux_window` settings while preserving prior
     /// `resize_edges` and `transient_for` / `modal` overrides unless `options` sets them
     /// explicitly. `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces
     /// them. On web
@@ -212,7 +222,7 @@ impl<S: 'static> App<S> {
     /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
     /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
+        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
         self.placement.override_from_options(&self.window_options);
         self
     }

@@ -8,7 +8,7 @@
 mod fallback;
 mod ring;
 
-use rustc_hash::FxHashSet;
+use crate::fx::FxHashSet;
 
 use super::FillRule;
 use super::planar::{

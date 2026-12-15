@@ -21,6 +21,7 @@ impl timer_wake::FrameState {
         scale: f32,
         clock: f64,
         pending: bool,
+        delay_lead: f64,
     ) -> bool {
         self.last_latch_mutated = false;
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
@@ -221,23 +222,32 @@ impl timer_wake::FrameState {
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
                 use crate::live::{LatchOp, LiveValue, Property};
+                fn anchor_delay(a: rune_motion::Anim, lead: f64) -> rune_motion::Anim {
+                    if a.delay > 0.0 && lead > 0.0 {
+                        rune_motion::Anim { delay: a.delay + lead as f32, ..a }
+                    } else {
+                        a
+                    }
+                }
                 fn apply<T: rune_motion::Animatable + Copy>(
                     scene: &mut Scene,
                     id: NodeId,
                     prop: Prop<T>,
                     enter: Option<rune_motion::Anim>,
                     leave: Option<rune_motion::Anim>,
+                    delay_lead: f64,
                     decode: impl Fn(u128) -> T,
                     op: LatchOp,
                     choose_leave: impl Fn(Option<T>, T) -> bool,
                 ) {
+                    let lead = delay_lead * f64::from(scene.store().node_time_scale(id));
                     match op {
                         LatchOp::Snap(bits) => scene.snap(id, prop, decode(bits)),
                         LatchOp::Set(bits) => {
                             let v = decode(bits);
                             let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
                             match anim {
-                                Some(a) => scene.animate(id, prop, v, a),
+                                Some(a) => scene.animate(id, prop, v, anchor_delay(a, lead)),
                                 None => scene.set(id, prop, v),
                             }
                         }
@@ -247,7 +257,7 @@ impl timer_wake::FrameState {
                             let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
                             let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
                             match anim {
-                                Some(a) => scene.animate_with_velocity(id, prop, v, vel, a),
+                                Some(a) => scene.animate_with_velocity(id, prop, v, vel, anchor_delay(a, lead)),
                                 None => scene.set(id, prop, v),
                             }
                         }
@@ -259,84 +269,84 @@ impl timer_wake::FrameState {
                             };
                             let active_v = decode(active);
                             let leave_s = leave.unwrap_or(enter_s);
-                            scene.animate(id, prop, active_v, enter_s);
-                            scene.animate(id, prop, rest_v, rune_motion::Anim { delay: (hold as f32).max(1e-4), ..leave_s });
+                            scene.animate(id, prop, active_v, anchor_delay(enter_s, lead));
+                            scene.animate(id, prop, rest_v, anchor_delay(rune_motion::Anim { delay: (hold as f32).max(1e-4), ..leave_s }, lead));
                         }
                     }
                 }
                 match bound.property {
                     Property::Opacity => apply(
-                        scene, node.id, prop::OPACITY, enter, leave,
+                        scene, node.id, prop::OPACITY, enter, leave, delay_lead,
                         |b| f32::decode(b).clamp(0.0, 1.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::Blur => apply(
-                        scene, node.id, prop::BLUR, enter, leave,
+                        scene, node.id, prop::BLUR, enter, leave, delay_lead,
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::MotionBlur => apply(
-                        scene, node.id, P_MOTION_BLUR, enter, leave,
+                        scene, node.id, P_MOTION_BLUR, enter, leave, delay_lead,
                         |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
                         |_, _| false,
                     ),
                     Property::MotionBlurAffine => apply(
-                        scene, node.id, P_MOTION_BLUR_AFFINE, enter, leave,
+                        scene, node.id, P_MOTION_BLUR_AFFINE, enter, leave, delay_lead,
                         |b| rune_motion::Corners(<[f32; 4]>::decode(b)), op,
                         |_, _| false,
                     ),
                     Property::Scale => apply(
-                        scene, node.id, prop::SCALE, enter, leave,
+                        scene, node.id, prop::SCALE, enter, leave, delay_lead,
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::WidthFrac => apply(
-                        scene, node.id, P_W_FRAC, enter, leave,
+                        scene, node.id, P_W_FRAC, enter, leave, delay_lead,
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::HeightFrac => apply(
-                        scene, node.id, P_H_FRAC, enter, leave,
+                        scene, node.id, P_H_FRAC, enter, leave, delay_lead,
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::Rotation => apply(
-                        scene, node.id, prop::ROTATION, enter, leave,
+                        scene, node.id, prop::ROTATION, enter, leave, delay_lead,
                         f32::decode, op,
                         |_, _| false,
                     ),
                     Property::RotateY => apply(
-                        scene, node.id, P_ROTATE_Y, enter, leave,
+                        scene, node.id, P_ROTATE_Y, enter, leave, delay_lead,
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
                     Property::RotateX => apply(
-                        scene, node.id, P_ROTATE_X, enter, leave,
+                        scene, node.id, P_ROTATE_X, enter, leave, delay_lead,
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
                     Property::Offset => apply(
-                        scene, node.id, prop::OFFSET, enter, leave,
+                        scene, node.id, prop::OFFSET, enter, leave, delay_lead,
                         |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
                         |_, _| false,
                     ),
                     Property::Trim => apply(
-                        scene, node.id, P_TRIM, enter, leave,
+                        scene, node.id, P_TRIM, enter, leave, delay_lead,
                         |b| { let [s, e] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(s, e) }, op,
                         |_, _| false,
                     ),
                     Property::IconProgress => apply(
-                        scene, node.id, P_ICON_PROGRESS, enter, leave,
+                        scene, node.id, P_ICON_PROGRESS, enter, leave, delay_lead,
                         |b| f32::decode(b).clamp(0.0, 1.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
                     Property::ConicAngle => apply(
-                        scene, node.id, P_CONIC_ANGLE, enter, leave,
+                        scene, node.id, P_CONIC_ANGLE, enter, leave, delay_lead,
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
                     Property::DashPhase => apply(
-                        scene, node.id, P_DASH_PHASE, enter, leave,
+                        scene, node.id, P_DASH_PHASE, enter, leave, delay_lead,
                         |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
                         |_, _| false,
                     ),
@@ -365,7 +375,7 @@ impl timer_wake::FrameState {
                                 P_GRADIENT[k]
                             }
                         };
-                        apply(scene, node.id, p, enter, leave, Color::decode, op, |_, _| false);
+                        apply(scene, node.id, p, enter, leave, delay_lead, Color::decode, op, |_, _| false);
                     }
                     Property::RangeValue => {
                         // Assistive technology hears where a smoothed value lands, not each spring step.
@@ -399,7 +409,7 @@ impl timer_wake::FrameState {
                             };
                             if valid {
                                 apply(
-                                    scene, node.id, prop, enter, leave,
+                                    scene, node.id, prop, enter, leave, delay_lead,
                                     |b| sanitize(f32::decode(b)).unwrap_or(fallback), op,
                                     |cur, to| cur.is_some_and(|c| to < c),
                                 );
@@ -420,7 +430,8 @@ impl timer_wake::FrameState {
                                 scene.land_frame(node.id, frame_of(b));
                             }
                             (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, Some(spring)) => {
-                                scene.set_frame(node.id, frame_of(b), LayoutAnim::new(spring));
+                                let lead = delay_lead * f64::from(scene.store().node_time_scale(node.id));
+                                scene.set_frame(node.id, frame_of(b), LayoutAnim::new(anchor_delay(spring, lead)));
                             }
                         }
                     }

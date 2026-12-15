@@ -1,7 +1,7 @@
 //! [`PatchBatch`]: incremental coalescing builder for [`ScenePatch`]es.
 
 use rune_motion::{Spring, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::{PatchOp, PropSlot, PropertyUpdate, ScenePatch, ScrollCommitMode, StructuralOp};
 use crate::types::{DeviceGeneration, RetainedLayerId, SceneGeneration, SurfaceGeneration, sanitize_vec2};

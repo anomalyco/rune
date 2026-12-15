@@ -173,8 +173,8 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
         #[cfg(feature = "media")]
         {
-            f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
-            f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+            crate::runtime::hooks::build_gpu_surfaces(f.ui, f.device, rt);
+            crate::runtime::hooks::prepare_gpu_surfaces(f.ui, f.device, f.queue, rt, f.size);
         }
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
@@ -182,6 +182,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -195,6 +196,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false
@@ -255,6 +257,8 @@ pub(super) fn try_submit_on_macos_worker(
 pub(super) struct PresentSubmitted {
     pub(super) materials_ok: bool,
     pub(super) after_presented_wait: Option<crate::frame::after_presented::WaitKind>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) wayland_frame_id: Option<u64>,
 }
 
 /// Presents a frame whose command buffer has already been submitted on a healthy device.
@@ -294,6 +298,8 @@ pub(super) fn present_submitted(
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         let mut after_presented_wait = None;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        let mut wayland_frame_id = None;
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if !gpu.is_lost() {
             if let Some(blur) = live.wayland_backdrop.as_mut() {
                 blur.sync_frame_materials(
@@ -329,6 +335,7 @@ pub(super) fn present_submitted(
                         None
                     };
                     let wl_frame = layer.request_frame();
+                    wayland_frame_id = wl_frame;
                     if want_present_feedback {
                         after_presented_wait = crate::frame::after_presented::wayland_layer_wait(wp_seq, wl_frame);
                     }
@@ -383,13 +390,19 @@ pub(super) fn present_submitted(
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if gpu.is_lost() {
             after_presented_wait = None;
+            wayland_frame_id = None;
         }
         #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         let after_presented_wait = (want_present_feedback && !gpu.is_lost())
             .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         let materials_ok = true;
-        PresentSubmitted { materials_ok, after_presented_wait }
+        PresentSubmitted {
+            materials_ok,
+            after_presented_wait,
+            #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+            wayland_frame_id,
+        }
     }
 }
 

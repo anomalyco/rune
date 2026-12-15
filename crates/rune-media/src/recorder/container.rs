@@ -1,20 +1,20 @@
 //! Pure-Rust audio container framing for WAV (16-bit PCM) and WebM/EBML (`A_OPUS` + RFC 7845
 //! `OpusHead`), plus the [`AudioSink`] trait shared by platform PCM recorder backends.
 
-#![cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#![cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Standard Opus native clock rate (48 kHz) used for WebM/Opus streams.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) const OPUS_SAMPLE_RATE: u32 = 48_000;
 /// Opus 20 ms frame length at 48 kHz (960 samples per channel).
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "windows-media")))]
 pub(crate) const OPUS_FRAME_SAMPLES: usize = 960;
 /// Standard Opus encoder pre-skip (312 samples = 6.5 ms at 48 kHz).
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) const OPUS_DEFAULT_PRE_SKIP: u16 = 312;
 /// Standard Opus seek pre-roll (80 ms in nanoseconds, per the WebM Opus specification).
 const OPUS_SEEK_PREROLL_NS: u64 = 80_000_000;
@@ -25,7 +25,7 @@ const WEBM_CLUSTER_MAX_SPAN_MS: u64 = 5_000;
 const EBML_UNKNOWN_SIZE_8: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
 /// Streaming audio encoder/muxer sink driven by the cross-platform PCM recorder loop.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 pub(crate) trait AudioSink {
     /// Accepts a chunk of interleaved `f32` samples in `-1.0..=1.0`.
     fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String>;
@@ -64,7 +64,7 @@ pub(crate) fn f32_to_i16(sample: f32) -> i16 {
 
 /// Streaming 16-bit signed little-endian PCM WAV file writer that patches its RIFF/data sizes on
 /// [`AudioSink::finish`].
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 pub(crate) struct WavFileWriter {
     writer: BufWriter<File>,
     sample_rate: u32,
@@ -73,7 +73,7 @@ pub(crate) struct WavFileWriter {
     scratch: Vec<u8>,
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 impl WavFileWriter {
     /// Creates `path` and writes an initial 44-byte WAV header.
     pub(crate) fn create(path: &Path, sample_rate: u32, channels: u16) -> Result<Self, String> {
@@ -103,7 +103,7 @@ impl WavFileWriter {
     }
 }
 
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test)), allow(dead_code))]
 impl AudioSink for WavFileWriter {
     fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String> {
         if samples.is_empty() {
@@ -131,7 +131,7 @@ impl AudioSink for WavFileWriter {
 }
 
 /// Builds a 19-byte RFC 7845 `OpusHead` identification header for WebM `CodecPrivate`.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) fn opus_head(channels: u8, input_sample_rate: u32, pre_skip: u16) -> [u8; 19] {
     let mut head = [0u8; 19];
     head[0..8].copy_from_slice(b"OpusHead");
@@ -146,7 +146,7 @@ pub(crate) fn opus_head(channels: u8, input_sample_rate: u32, pre_skip: u16) -> 
 
 /// Encodes an EBML variable-length data size (`VINT`), avoiding the reserved all-ones
 /// unknown-size value at each width.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) fn encode_vint(value: u64) -> Vec<u8> {
     for width in 1u32..=8 {
         let data_bits = 7 * width;
@@ -162,7 +162,7 @@ pub(crate) fn encode_vint(value: u64) -> Vec<u8> {
 }
 
 /// Encodes `value` as a fixed 8-byte EBML VINT suitable for patching container sizes in place.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) fn encode_vint_fixed_8(value: u64) -> [u8; 8] {
     const MAX_8: u64 = (1u64 << 56) - 2;
     if value > MAX_8 {
@@ -233,7 +233,7 @@ fn build_tracks_element(channels: u16, sample_rate: u32, pre_skip: u16) -> Vec<u
 ///
 /// Writes a valid EBML header, `Segment`, `Info` (with patchable `Duration`), `Tracks`
 /// (`A_OPUS` + 19-byte `OpusHead`), and 5-second `Cluster`s of keyframe `SimpleBlock`s.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) struct WebmFileWriter {
     writer: BufWriter<File>,
     segment_size_pos: u64,
@@ -246,7 +246,7 @@ pub(crate) struct WebmFileWriter {
     packet_buf: Vec<u8>,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 impl WebmFileWriter {
     /// Creates `path` and writes the WebM EBML header, `Segment`, `Info`, and `Tracks`.
     pub(crate) fn create(

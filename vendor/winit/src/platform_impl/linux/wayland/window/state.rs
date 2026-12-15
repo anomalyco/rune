@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ahash::HashSet;
-use tracing::{info, warn};
+use crate::tracing::{info, warn};
 
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
@@ -140,6 +140,9 @@ pub struct WindowState {
     /// Whether we should decorate the frame.
     decorate: bool,
 
+    /// Rune: bottom corner radius (in logical points) requested by Rune's own Wayland CSD frame.
+    content_corner_radius: f32,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -214,6 +217,7 @@ impl WindowState {
             selected_cursor: Default::default(),
             cursor_visible: true,
             decorate: true,
+            content_corner_radius: 0.,
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -689,21 +693,40 @@ impl WindowState {
         Some((server, tiled, capabilities))
     }
 
-    /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
-    /// corners, which the client-side frame leaves it (the frame's visible border lies just
-    /// outside it). Zero when no client-side frame is drawn, and when the frame draws the window
-    /// square: maximized, tiled or fullscreen.
+    /// Rune: floating bottom corner radius (in logical points) for Wayland client-side frames,
+    /// used both by `reload_transparency_hint` to exclude the rounded corner squares from
+    /// `wl_surface.set_opaque_region` and by Rune's Wayland backdrop mask.
     #[inline]
     pub fn content_corner_radius(&self) -> f32 {
-        #[cfg(feature = "sctk-adwaita")]
-        if let Some(frame) = self
-            .frame
-            .as_ref()
-            .filter(|frame| self.decorate && !frame.is_hidden())
+        let floating = self.last_configure.as_ref().is_none_or(|configure| {
+            !configure.is_maximized() && !configure.is_fullscreen() && !configure.is_tiled()
+        });
+        if !floating {
+            return 0.;
+        }
+        if self.content_corner_radius > 0. {
+            return self.content_corner_radius;
+        }
+        if self.decorate
+            && self
+                .last_configure
+                .as_ref()
+                .is_some_and(|configure| configure.decoration_mode == DecorationMode::Client)
         {
-            return frame.content_corner_radius();
+            return 10.;
         }
         0.
+    }
+
+    /// Rune: updates the floating bottom corner radius for Rune's own Wayland CSD frame and
+    /// refreshes `wl_surface.set_opaque_region` when it changes.
+    #[inline]
+    pub fn set_content_corner_radius(&mut self, radius: f32) {
+        let radius = if radius.is_finite() && radius > 0. { radius } else { 0. };
+        if self.content_corner_radius != radius {
+            self.content_corner_radius = radius;
+            self.reload_transparency_hint();
+        }
     }
 
     /// Get the outer size of the window.
@@ -879,7 +902,7 @@ impl WindowState {
             RootCustomCursor { inner: PlatformCustomCursor::Wayland(cursor) } => cursor.0,
             #[cfg(x11_platform)]
             RootCustomCursor { inner: PlatformCustomCursor::X(_) } => {
-                tracing::error!("passed a X11 cursor to Wayland backend");
+                crate::tracing::error!("passed a X11 cursor to Wayland backend");
                 return;
             },
         };

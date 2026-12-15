@@ -3,7 +3,7 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::event_loop::EventLoopProxy;
+use rune_window::event_loop::EventLoopProxy;
 use crate::time::Instant;
 use super::{Wake, gpu::GpuSide};
 

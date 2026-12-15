@@ -48,7 +48,7 @@ impl QuitDecisionCallback {
         self.0.take()
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", feature = "tooling", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     pub(crate) fn resolve(mut self, allow: bool) {
         if let Some(f) = self.0.take() {
             f(allow);
@@ -175,13 +175,13 @@ impl<S> std::ops::Deref for Requests<S> {
 }
 
 /// Deferred overlay builders queued by `AppHandle::overlay`, closed once the owning host ends.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 enum OverlayQueue {
     Open(Vec<crate::overlay::OverlayBuilder>),
     Closed,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Default for OverlayQueue {
     fn default() -> Self {
         Self::Open(Vec::new())
@@ -216,7 +216,7 @@ pub(crate) struct SharedCore {
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     overlays: Mutex<OverlayQueue>,
     #[cfg(target_arch = "wasm32")]
     web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
@@ -232,10 +232,14 @@ pub(crate) struct SharedCore {
     /// Incoming shared content queued for `App::on_share`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shares: Mutex<Vec<crate::SharedContent>>,
+    /// Type-erased purge callback installed by `Shared<S>` so `SharedCore::close_host()`
+    /// immediately drops queued per-island updates even on web hosts holding only `Arc<SharedCore>`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    on_close_island_updates: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SharedCore {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.id.0
@@ -252,6 +256,23 @@ impl SharedCore {
         !self.is_closed() && crate::sync::lock_unpoisoned(&self.wake).is_some()
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn set_island_updates_purge(&self, purge: Box<dyn FnOnce() + Send>) {
+        if self.is_closed() {
+            purge();
+            return;
+        }
+        let mut slot = crate::sync::lock_unpoisoned(&self.on_close_island_updates);
+        if self.is_closed() {
+            drop(slot);
+            purge();
+            return;
+        }
+        if slot.is_none() {
+            *slot = Some(purge);
+        }
+    }
+
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
     pub(crate) fn close_host(&self) {
@@ -264,11 +285,18 @@ impl SharedCore {
         let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
         let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
         let dropped_shares = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_arch = "wasm32", test))]
+        let purge_island_updates =
+            crate::sync::lock_unpoisoned(&self.on_close_island_updates).take();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
         drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(purge) = purge_island_updates {
+            purge();
+        }
     }
 
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
@@ -533,7 +561,8 @@ impl SharedCore {
         self.requests.lock().unwrap().place.take()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[inline(never)]
     pub(crate) fn push_overlay(&self, builder: crate::overlay::OverlayBuilder) -> bool {
         let rejected = {
             let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
@@ -554,7 +583,7 @@ impl SharedCore {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn has_overlays(&self) -> bool {
         let overlays = crate::sync::lock_unpoisoned(&self.overlays);
         match &*overlays {
@@ -563,7 +592,7 @@ impl SharedCore {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn take_overlays(&self) -> Vec<crate::overlay::OverlayBuilder> {
         let mut overlays = crate::sync::lock_unpoisoned(&self.overlays);
         match &mut *overlays {
@@ -573,8 +602,14 @@ impl SharedCore {
     }
 
     #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    pub(crate) fn push_web_overlay(&self, builder: crate::platform::web_math::in_canvas::WebOverlayBuilder) {
+        crate::sync::lock_unpoisoned(&self.web_overlays).push(builder);
+        self.wake();
+    }
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
             &mut *crate::sync::lock_unpoisoned(&self.overlays),
@@ -686,6 +721,7 @@ impl<S: 'static> AppHandle<S> {
     /// For conditional updates that may leave state unchanged, call
     /// [`Tx::request_urgent_frame`](crate::Tx::request_urgent_frame) inside
     /// [`update_if`](Self::update_if) when returning `true`.
+    #[inline]
     pub fn update_urgent(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {
         self.update_if(move |s, tx| {
             f(s, tx);
@@ -704,11 +740,12 @@ impl<S: 'static> AppHandle<S> {
     /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
     /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
     /// frame turn; web (`wasm32`) returns a disconnected handle.
+    #[inline]
     pub fn overlay<T: 'static>(
         &self,
         build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let (builder, handle) = crate::overlay::make_pending_overlay(build);
             if self.shared.core.push_overlay(builder) {
@@ -721,9 +758,13 @@ impl<S: 'static> AppHandle<S> {
         {
             if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
             let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
-            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
-            self.shared.core.wake();
+            self.shared.core.push_web_overlay(builder);
             handle
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = build;
+            crate::overlay::OverlayHandle::disconnected()
         }
     }
 }
@@ -736,9 +777,11 @@ pub(crate) trait DrainRuntime<S: 'static> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
+    #[inline]
     fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
         self.update_if_ordered(f)
     }
+    #[inline]
     fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
         self.core_mut()
     }
@@ -746,9 +789,11 @@ impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: 'static> DrainRuntime<S> for crate::runtime::HostRuntime<S> {
+    #[inline]
     fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
         self.update_if_ordered(f)
     }
+    #[inline]
     fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
         self.core_mut()
     }

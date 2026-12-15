@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -144,6 +144,8 @@ pub struct StoreData {
     pub installed_release: Option<InstalledRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<SequenceState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sequences_by_channel: BTreeMap<String, SequenceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_bundle: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +162,63 @@ impl StoreData {
             .as_ref()
             .filter(|r| r.version == current_version && !r.sha256.is_empty())
             .map(|r| r.sha256.as_str())
+    }
+
+    /// Returns the monotonic sequence high-water mark for `channel`, falling back to legacy
+    /// [`Self::last_sequence`] only when `sequences_by_channel` is still empty and `channel`
+    /// matches `startup_channel`.
+    pub fn sequence_for_channel(
+        &self,
+        channel: &str,
+        startup_channel: &str,
+    ) -> Option<&SequenceState> {
+        if let Some(seq) = self.sequences_by_channel.get(channel) {
+            return Some(seq);
+        }
+        if self.sequences_by_channel.is_empty() && channel == startup_channel {
+            return self.last_sequence.as_ref();
+        }
+        None
+    }
+
+    /// Migrates a legacy top-level [`Self::last_sequence`] into [`Self::sequences_by_channel`] for
+    /// `startup_channel` when `sequences_by_channel` is still empty. Returns `true` if persisted
+    /// state changed.
+    pub fn seed_legacy_sequence(&mut self, startup_channel: &str) -> bool {
+        let ch = startup_channel.trim();
+        if ch.is_empty() || !self.sequences_by_channel.is_empty() {
+            return false;
+        }
+        let Some(legacy) = self.last_sequence.clone() else {
+            return false;
+        };
+        self.sequences_by_channel.insert(ch.to_owned(), legacy);
+        true
+    }
+
+    /// Records a verified monotonic sequence high-water mark for `channel`.
+    ///
+    /// When upgrading from a legacy store (`sequences_by_channel` empty and `last_sequence` set),
+    /// seeds `startup_channel` from `last_sequence` first so anti-rollback protection is retained
+    /// on the original channel even after switching to another channel. Returns `true` if any
+    /// persisted field changed.
+    pub fn record_channel_sequence(
+        &mut self,
+        channel: &str,
+        startup_channel: &str,
+        seq: SequenceState,
+    ) -> bool {
+        let mut dirty = self.seed_legacy_sequence(startup_channel);
+        if self.sequences_by_channel.get(channel) != Some(&seq) {
+            self.sequences_by_channel
+                .insert(channel.to_owned(), seq.clone());
+            dirty = true;
+        }
+        if channel == startup_channel && self.last_sequence.as_ref() != Some(&seq) {
+            self.last_sequence = Some(seq);
+            dirty = true;
+        }
+        dirty
     }
 
     /// Records or increments `failed_apply` for `(version, digest, kind)`, resetting `count` to
@@ -202,14 +261,40 @@ impl StoreData {
         }
     }
 
-    /// Clears `failed_apply` when `current_version` matches the previously failed version
-    /// (meaning that release succeeded on launch). Returns `true` if cleared.
+    /// Returns `true` when a failed-apply target `(failure_version, failure_digest)` already
+    /// matches the currently running release.
+    ///
+    /// Same-version rebuilds (`failure_version == running_version`) whose non-empty digest differs
+    /// from [`Self::installed_sha256_for`] return `false` so crashed same-version rebuilds stay
+    /// quarantined.
+    pub fn is_failure_already_running(
+        &self,
+        running_version: &str,
+        failure_version: &str,
+        failure_digest: Option<&str>,
+    ) -> bool {
+        if failure_version != running_version {
+            return false;
+        }
+        let fd = failure_digest.map(str::trim).filter(|s| !s.is_empty());
+        let inst = self
+            .installed_sha256_for(running_version)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (fd, inst) {
+            (Some(fd), Some(inst)) => fd.eq_ignore_ascii_case(inst),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// Clears `failed_apply` when `current_version` (and installed digest, when both are known)
+    /// matches the previously failed release, meaning that build succeeded on launch. Returns
+    /// `true` if cleared.
     pub fn clear_failed_apply_if_succeeded(&mut self, current_version: &str) -> bool {
-        if self
-            .failed_apply
-            .as_ref()
-            .is_some_and(|f| f.version == current_version)
-        {
+        if self.failed_apply.as_ref().is_some_and(|f| {
+            self.is_failure_already_running(current_version, &f.version, f.digest.as_deref())
+        }) {
             self.failed_apply = None;
             return true;
         }

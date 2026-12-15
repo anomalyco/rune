@@ -611,3 +611,349 @@ fn consent_action_merge_resume_precedence() {
     assert_eq!(ConsentAction::CloseLastWindow { slot: 2 }.merge_resume(After::Exit), ConsentAction::CloseLastWindow { slot: 2 });
     assert_eq!(ConsentAction::Exit.merge_resume(After::Exit), ConsentAction::Exit);
 }
+
+#[test]
+fn programmatic_relaunch_during_session_end_stays_exit_across_asking_deferred_and_mac_replying() {
+    // 1. Asking (MacReply::Open & MacReply::None) with SessionEnd + ProgrammaticQuit(Relaunch) -> Exit.
+    let mut asking_open = QuitConsentState::Asking {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac: MacReply::Open,
+    };
+    assert_eq!(
+        effects(step(&mut asking_open, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![
+            ConsentEffect::ExecuteAction {
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Exit,
+            },
+            ConsentEffect::ScheduleMacReply,
+            ConsentEffect::SuppressExit,
+        ],
+    );
+    assert_eq!(
+        asking_open,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
+
+    let mut asking_none = QuitConsentState::Asking {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac: MacReply::None,
+    };
+    assert_eq!(
+        effects(step(&mut asking_none, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+        }],
+    );
+    assert_eq!(asking_none, QuitConsentState::Idle);
+
+    // 2. Deferred (PendingMacNo::Queued & PendingMacNo::None) with SessionEnd + ProgrammaticQuit(Relaunch) -> Exit.
+    let mut deferred_mac = QuitConsentState::Deferred {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac_no: PendingMacNo::Queued,
+    };
+    assert_eq!(
+        effects(step(&mut deferred_mac, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![
+            ConsentEffect::ExecuteAction {
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Exit,
+            },
+            ConsentEffect::SuppressExit,
+        ],
+    );
+    assert_eq!(
+        deferred_mac,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
+
+    let mut deferred_none = QuitConsentState::Deferred {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac_no: PendingMacNo::None,
+    };
+    assert_eq!(
+        effects(step(&mut deferred_none, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+        }],
+    );
+    assert_eq!(deferred_none, QuitConsentState::Idle);
+
+    // 3. MacReplying(Allow(SessionEnd)) + ProgrammaticQuit(Relaunch) -> Exit.
+    let mut mac_replying = QuitConsentState::MacReplying {
+        decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+        phase: MacFlushPhase::Queued,
+    };
+    assert_eq!(
+        effects(step(&mut mac_replying, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![
+            ConsentEffect::ExecuteAction {
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Exit,
+            },
+            ConsentEffect::SuppressExit,
+        ],
+    );
+    assert_eq!(
+        mac_replying,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
+}
+
+#[test]
+fn mac_replying_defer_promotes_os_session_end_and_clamps_programmatic_relaunch() {
+    // Non-SessionEnd duplicate OS quit keeps Defer unchanged.
+    let mut keep_defer = QuitConsentState::MacReplying {
+        decision: ReplyDecision::Defer,
+        phase: MacFlushPhase::Queued,
+    };
+    assert_eq!(
+        effects(step(
+            &mut keep_defer,
+            ConsentEvent::OsQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::User,
+            },
+        )),
+        vec![ConsentEffect::ReturnMacLater],
+    );
+    assert_eq!(
+        keep_defer,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Defer,
+            phase: MacFlushPhase::Queued,
+        },
+    );
+
+    // Incoming OsQuitRequested(SessionEnd) during MacReplying { Defer } upgrades to Allow(SessionEnd)
+    // so a subsequent ProgrammaticQuit(Relaunch) clamps to Exit instead of falling back to User.
+    let mut s = QuitConsentState::MacReplying {
+        decision: ReplyDecision::Defer,
+        phase: MacFlushPhase::WaitingForIdle,
+    };
+    assert_eq!(
+        effects(step(
+            &mut s,
+            ConsentEvent::OsQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::SessionEnd,
+            },
+        )),
+        vec![ConsentEffect::ReturnMacLater],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::WaitingForIdle,
+        },
+    );
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![
+            ConsentEffect::ExecuteAction {
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Exit,
+            },
+            ConsentEffect::SuppressExit,
+        ],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::WaitingForIdle,
+        },
+    );
+}
+
+#[test]
+fn app_quit_requested_clamps_relaunch_to_exit_on_session_end_across_all_states() {
+    // 1. Idle (has_hooks: false & true) with SessionEnd + Relaunch -> Exit.
+    let mut idle_no_hooks = QuitConsentState::Idle;
+    assert_eq!(
+        effects(step(
+            &mut idle_no_hooks,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: false,
+                quitting: false,
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Relaunch,
+            },
+        )),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+        }],
+    );
+
+    let mut idle_hooks = QuitConsentState::Idle;
+    assert_eq!(
+        effects(step(
+            &mut idle_hooks,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Relaunch,
+            },
+        )),
+        vec![ConsentEffect::WakeLoop],
+    );
+    assert_eq!(
+        idle_hooks,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::None,
+        },
+    );
+
+    // 2. Asking: SessionEnd + Relaunch (in either order) clamps to Exit.
+    let mut asking_session = QuitConsentState::Asking {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac: MacReply::Open,
+    };
+    assert!(effects(step(
+        &mut asking_session,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::User,
+            action: ConsentAction::Relaunch,
+        },
+    ))
+    .is_empty());
+    assert_eq!(
+        asking_session,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::Open,
+        },
+    );
+
+    let mut asking_relaunch = QuitConsentState::Asking {
+        reason: QuitReason::User,
+        action: ConsentAction::Relaunch,
+        mac: MacReply::None,
+    };
+    assert!(effects(step(
+        &mut asking_relaunch,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+        },
+    ))
+    .is_empty());
+    assert_eq!(
+        asking_relaunch,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::None,
+        },
+    );
+
+    // 3. Deferred: SessionEnd + Relaunch clamps to Exit (both has_hooks: false & true).
+    let mut deferred_no_hooks = QuitConsentState::Deferred {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac_no: PendingMacNo::None,
+    };
+    assert_eq!(
+        effects(step(
+            &mut deferred_no_hooks,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: false,
+                quitting: false,
+                reason: QuitReason::User,
+                action: ConsentAction::Relaunch,
+            },
+        )),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+        }],
+    );
+
+    let mut deferred_hooks = QuitConsentState::Deferred {
+        reason: QuitReason::SessionEnd,
+        action: ConsentAction::Exit,
+        mac_no: PendingMacNo::Queued,
+    };
+    assert_eq!(
+        effects(step(
+            &mut deferred_hooks,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::User,
+                action: ConsentAction::Relaunch,
+            },
+        )),
+        vec![ConsentEffect::WakeLoop],
+    );
+    assert_eq!(
+        deferred_hooks,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::Open,
+        },
+    );
+
+    // 4. MacReplying(Defer) + AppQuitRequested(SessionEnd, Relaunch) promotes to Allow(SessionEnd)
+    //    and clamps subsequent ProgrammaticQuit(Relaunch) to Exit.
+    let mut mac_replying = QuitConsentState::MacReplying {
+        decision: ReplyDecision::Defer,
+        phase: MacFlushPhase::Queued,
+    };
+    assert!(effects(step(
+        &mut mac_replying,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: false,
+            quitting: false,
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Relaunch,
+        },
+    ))
+    .is_empty());
+    assert_eq!(
+        mac_replying,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
+    assert_eq!(
+        effects(step(&mut mac_replying, ConsentEvent::ProgrammaticQuit { after: After::Relaunch })),
+        vec![
+            ConsentEffect::ExecuteAction {
+                reason: QuitReason::SessionEnd,
+                action: ConsentAction::Exit,
+            },
+            ConsentEffect::SuppressExit,
+        ],
+    );
+}

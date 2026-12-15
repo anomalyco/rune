@@ -18,11 +18,11 @@ mod mac {
     use objc2_app_kit::{NSApplication, NSEventMask};
     use objc2_foundation::{NSDate, NSString};
     use rune::{App, AppSpec, Cx, El, RunOptions, Tx, el};
-    use winit::application::ApplicationHandler;
-    use winit::event::WindowEvent;
-    use winit::event_loop::{ActiveEventLoop, EventLoop};
-    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-    use winit::window::WindowId;
+    use rune_window::application::ApplicationHandler;
+    use rune_window::event::WindowEvent;
+    use rune_window::event_loop::{ActiveEventLoop, EventLoop};
+    use rune_window::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+    use rune_window::window::WindowId;
 
     const CASE: &str = "RUNE_MACOS_PANIC_CASE";
 
@@ -297,7 +297,7 @@ mod mac {
         struct Wake;
 
         struct Probe {
-            proxy: winit::event_loop::EventLoopProxy<Wake>,
+            proxy: rune_window::event_loop::EventLoopProxy<Wake>,
         }
 
         impl ApplicationHandler<Wake> for Probe {

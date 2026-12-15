@@ -23,7 +23,7 @@ fn srgb_u8(x: f32) -> u8 {
 }
 
 fn publish(s: &NativeSurface, b: ByteFrame, id: u64, native: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push(macos::PixelBuffer::from_bytes(&b).unwrap(), id).unwrap();
         return;
@@ -62,52 +62,52 @@ pub(super) fn render_into(
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Vec<u8> {
-    let bpp = if format == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+    let bpp = if format == rune_gpu::TextureFormat::Rgba16Float { 8 } else { 4 };
     render_into_bpp(gpu, renderer, draws, size, format, bpp)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn render_into_on(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> Vec<u8> {
-    let bpp = if format == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+    let bpp = if format == rune_gpu::TextureFormat::Rgba16Float { 8 } else { 4 };
     renderer.prepare(device, queue, draws, size);
     for d in draws {
         assert_eq!(d.surface.last_error(), None);
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("transfer-test-offscreen-on"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let padded_row = (size.0 * bpp).div_ceil(256) * 256;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("transfer-test-readback-on"),
         size: (padded_row * size.1) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             timestamp_writes: renderer.timestamp_writes(),
             ..Default::default()
@@ -117,17 +117,17 @@ pub(super) fn render_into_on(
         }
     }
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.1) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.1) },
         },
-        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
     );
     renderer.submit(queue, encoder);
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let row = (size.0 * bpp) as usize;
     let stride = padded_row as usize;
     let pixels = {
@@ -147,7 +147,7 @@ fn render_into_bpp(
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     bpp: u32,
 ) -> Vec<u8> {
     let (completed, completion) = std::sync::mpsc::channel();
@@ -163,32 +163,32 @@ fn render_into_bpp(
     for d in draws {
         assert_eq!(d.surface.last_error(), None);
     }
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("transfer-test-offscreen"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let padded_row = (size.0 * bpp).div_ceil(256) * 256;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("transfer-test-readback"),
         size: (padded_row * size.1) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
             })],
             timestamp_writes: renderer.timestamp_writes(),
             ..Default::default()
@@ -198,17 +198,17 @@ fn render_into_bpp(
         }
     }
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.1) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(size.1) },
         },
-        wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
     );
     renderer.submit(&gpu.queue, encoder);
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let row = (size.0 * bpp) as usize;
     let stride = padded_row as usize;
     let pixels = {
@@ -232,8 +232,8 @@ on_each_backend!(
     video_transfers_match_reference_in_linear_and_srgb_blend_on
 );
 fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
-    let mut linear_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
-    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut linear_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     assert!(!linear_renderer.srgb_blend(), "Rgba8UnormSrgb defaults to linear blending");
     assert!(srgb_renderer.srgb_blend(), "Rgba8Unorm defaults to sRGB blending");
 
@@ -257,9 +257,9 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
         [41, 240, 110],
     ];
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let natives: &[bool] = &[false, true];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let natives: &[bool] = &[false];
 
     for &native in natives {
@@ -282,8 +282,8 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
                             native,
                         );
                         let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
-                        let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8UnormSrgb);
-                        let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+                        let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+                        let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm);
                         let reference = nv12_reference(codes[0], codes[1], codes[2], format, color).map(srgb_u8);
 
                         let lin_p = pixel(&lin_px, 8, 4, 4);
@@ -336,8 +336,8 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
                     native,
                 );
                 let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
-                let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8UnormSrgb);
-                let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+                let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+                let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm);
                 let expected = srgb_u8(linear(v as f32 / 255.0, transfer));
                 let lin_p = pixel(&lin_px, 8, 4, 4);
                 let srgb_p = pixel(&srgb_px, 8, 4, 4);
@@ -372,8 +372,8 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
             native,
         );
         let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
-        let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8UnormSrgb);
-        let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+        let lin_px = render_into(&gpu, &mut linear_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+        let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm);
         let a = 128.0 / 255.0;
         let lin_val = linear(54.0 / 255.0, Transfer::Bt709);
         let expected_lin = srgb_u8(lin_val * a);
@@ -395,11 +395,11 @@ on_each_backend!(
     byte_frames_do_not_retain_stale_binds_on
 );
 fn byte_frames_do_not_retain_stale_binds_on(gpu: Gpu) {
-    let mut renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
     let surface = NativeSurface::new();
     for id in 1..=12u64 {
-        publish(&surface, synthetic(16, 16, id), id, cfg!(target_os = "macos"));
-        let _ = render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16), wgpu::TextureFormat::Rgba8UnormSrgb);
+        publish(&surface, synthetic(16, 16, id), id, cfg!(any(target_os = "macos", target_os = "ios")));
+        let _ = render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16), rune_gpu::TextureFormat::Rgba8UnormSrgb);
     }
     assert_eq!(renderer.kept_bind_counts(), vec![0], "one-shot textures must not be retained in Prepared::binds");
 }
@@ -410,18 +410,18 @@ on_each_backend!(
     display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on
 );
 fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: Gpu) {
-    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    let mut lin_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
-    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let mut lin_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
     assert!(!f16_renderer.srgb_blend(), "Rgba16Float defaults to linear blending");
     assert!(!lin_renderer.srgb_blend());
     assert!(srgb_renderer.srgb_blend());
 
     let surface = NativeSurface::new();
     let mut id = 0u64;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let natives: &[bool] = &[false, true];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let natives: &[bool] = &[false];
 
     let bgra_cases: &[([u8; 4], Transfer)] = &[
@@ -444,9 +444,9 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
                 native,
             );
             let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
-            let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba16Float);
-            let lin_px = render_into(&gpu, &mut lin_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8UnormSrgb);
-            let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+            let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba16Float);
+            let lin_px = render_into(&gpu, &mut lin_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+            let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm);
 
             let rgb_in = [bgra[2] as f32 / 255.0, bgra[1] as f32 / 255.0, bgra[0] as f32 / 255.0];
             let a = bgra[3] as f32 / 255.0;
@@ -486,12 +486,12 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
         let orange = [60u8, 120, 200, 255].repeat(64);
         id += 1;
         publish(&surface, ByteFrame { width: 8, height: 8, format: Format::Bgra, color: ColorInfo::default(), planes: [orange.clone(), Vec::new()] }, id, native);
-        let srgb_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        let srgb_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
         assert_eq!(srgb_out, [200, 120, 60, 255]);
         id += 1;
         let p3_info = ColorInfo { gamut: ColorGamut::DisplayP3, ..ColorInfo::default() };
         publish(&surface, ByteFrame { width: 8, height: 8, format: Format::Bgra, color: p3_info, planes: [orange, Vec::new()] }, id, native);
-        let p3_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        let p3_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
         assert!(p3_out[0].abs_diff(213) <= 1 && p3_out[1].abs_diff(115) <= 1 && p3_out[2].abs_diff(42) <= 1, "p3_out={p3_out:?}");
 
         // NV12 Display P3 across both ranges, both matrices, and both transfers.
@@ -519,8 +519,8 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
                         native,
                     );
                     let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
-                    let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba16Float);
-                    let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+                    let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba16Float);
+                    let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm);
                     let ref_lin = nv12_reference(codes[0], codes[1], codes[2], format, color);
                     let got_f16 = pixel_f16(&f16_px, 8, 4, 4);
                     for c in 0..3 {

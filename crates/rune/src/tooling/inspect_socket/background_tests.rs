@@ -19,7 +19,7 @@ use super::{
 use crate::el::{El, Tx};
 use crate::runtime::{Cx, Env, Node, Runtime};
 use super::super::args::{Args, apply_inspect_env, without_relaunch_drops};
-use crate::windows::{MacWindowOptions, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
+use crate::windows::{LinuxWindowOptions, MacWindowOptions, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
 
 #[test]
 fn parse_new_methods_and_safety_guards() {
@@ -602,7 +602,7 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<Node>(), 136);
         assert!(std::mem::size_of::<Tx>() <= 400);
         assert!(std::mem::size_of::<WindowOptions>() <= 64);
     }
@@ -618,9 +618,10 @@ fn window_options_inspect_deny_input_survives_apply_pending_extra_and_size_invar
 
     let mut mac = MacWindowOptions::default();
     let mut win = WindowsWindowOptions::default();
+    let mut linux = LinuxWindowOptions::default();
     let mut edges = ResizeEdges::default();
     let mut tr = TransientSpec::default();
-    denied.apply_pending_extra(&mut mac, &mut win, &mut edges, &mut tr);
+    denied.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
     assert_eq!(mac.shadow, Some(false));
     assert!(
         denied.is_inspect_input_denied(),

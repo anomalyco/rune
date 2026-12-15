@@ -24,7 +24,7 @@ pub(super) struct WheelEasePoseRollback {
     layer_id: RetainedLayerId,
     prev_presenter_offset: Vec2,
     sent_delta: Vec2,
-    clock: f64,
+    pub(super) clock: f64,
     offset_y: f64,
     mode: ScrollMode,
     hand: Nudge,
@@ -75,7 +75,7 @@ impl RuntimeCore {
         let cur_offset = Vec2::new(sx as f32, sy as f32);
         let aim_offset = Vec2::new(sx as f32, aim_y as f32);
 
-        let Some(armed) = bridge.armed_pose_layer().copied() else {
+        let Some(armed) = bridge.armed_pose_layer().cloned() else {
             if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
                 && !self.node_declares_retained_layer(viewport_id)
             {
@@ -98,12 +98,16 @@ impl RuntimeCore {
                     aim_offset,
                     &bridge.contents[0],
                 ));
+            let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
+            if can_lazy_arm {
+                self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
                     bridge.request_lazy_pose_arm();
                 }
-                bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+                bridge.record_pose_no_armed_rejection(sub);
             }
             return false;
         };
@@ -117,7 +121,7 @@ impl RuntimeCore {
             return false;
         }
 
-        if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some((sx, sy))) {
+        if let Err(reason) = self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sy))) {
             let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
             self.invalidate_pose_on_wheel(reason, coverage.then_some(cur_offset), coverage);
             return false;
@@ -185,15 +189,16 @@ impl RuntimeCore {
         {
             return;
         }
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
-        if bridge.armed_pose_layer().is_some() || !bridge.contents.is_empty() {
+        let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
+        if self.paint.present.as_deref().is_none_or(|b| b.armed_pose_layer().is_some() || !b.contents.is_empty()) {
             return;
         }
-        bridge.record_pose_wheel_frame();
-        bridge.request_lazy_pose_arm();
-        bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+        self.note_lazy_pose_arm_viewport(Some(viewport_id));
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            bridge.request_lazy_pose_arm();
+            bridge.record_pose_no_armed_rejection(sub);
+        }
     }
 
     fn viewport_allows_passthrough_pose_prearm(
@@ -330,7 +335,9 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let now_clock = self.now_clock();
-        if (self.motion.anim_sources() & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
+            | if self.only_armed_chrome_opacity_tracks_active() { AnimSource::TRACKS } else { 0 };
+        if (self.motion.anim_sources() & !allowed) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if !self.scroll.requests.is_empty()
@@ -432,7 +439,7 @@ impl RuntimeCore {
         let pins = stick && curve.ends_at_end() && next_y == st.max;
         let lands = curve.done() || pins;
 
-        self.verify_armed_virtual_window_live(armed, Some((st.x.offset, next_y)))?;
+        self.verify_armed_virtual_window_live_for_slide(armed, Some((st.x.offset, next_y)))?;
         let next_vec = Vec2::new(st.x.offset as f32, next_y as f32);
         if !armed
             .painted_coverage
@@ -475,7 +482,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .filter(|b| b.has_base_stream() && b.contents.len() == 1)
-            .and_then(|b| b.armed_pose_layer().copied())
+            .and_then(|b| b.armed_pose_layer().cloned())
         else {
             return Ok(None);
         };
@@ -627,7 +634,7 @@ impl RuntimeCore {
         self.wake_for_scroll_hold(earliest_hold_due);
     }
 
-    pub(super) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
+    pub(in crate::runtime::paint) fn earliest_retained_scroll_hold_due(&mut self, now: f64) -> Option<f64> {
         let phased_hold_due = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(now))
             .flatten();
@@ -647,7 +654,7 @@ impl RuntimeCore {
     /// one trailing non-`view()` `build()` pass.
     #[inline]
     pub(super) fn schedule_rewind_resync_at(&mut self, due: f64) {
-        if self.motion.rewind().is_some_and(|r| !r.is_paused()) && !self.needs_commit() {
+        if self.motion.rewind_recording() && !self.needs_commit() {
             let now = self.now_clock();
             let target = self
                 .earliest_retained_scroll_hold_due(now)
@@ -667,6 +674,7 @@ impl RuntimeCore {
         comp_or_srgb: bool,
     ) {
         let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
+        let wheel_gesture = self.wheel_gesture_active();
         let continuous_blocker = self.has_continuous_pose_blocker();
         let transient_paced_loop_wake = !continuous_blocker
             && !other_input
@@ -674,11 +682,10 @@ impl RuntimeCore {
             && !comp_or_srgb
             && matches!(runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit))
             && self.is_transient_paced_loop_wake_tick();
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
+        let Some(bridge) = self.paint.present.as_deref_mut() else { return };
         let can_take_pose = bridge.can_take_pose_only_frame();
-        if !can_take_pose && !wheel_only && !active_runtime_glide {
+        let was_armed = matches!(bridge.pose_state(), crate::present::PoseFastPathState::Armed(_));
+        if !can_take_pose && !wheel_only && !active_runtime_glide && !(was_armed && wheel_gesture) {
             return;
         }
         let reason = match runtime_pose {
@@ -697,11 +704,8 @@ impl RuntimeCore {
             // Already counted during wheel dispatch by `route_wheel_*` / `note_wheel_rejected_for_pose`.
             return;
         }
-        let was_armed = matches!(
-            bridge.pose_state(),
-            crate::present::PoseFastPathState::Armed(_)
-        );
-        let active_wheel_gesture = active_runtime_glide || wheel_only || can_take_pose;
+        let active_wheel_gesture =
+            active_runtime_glide || wheel_only || can_take_pose || wheel_gesture;
         match classify_pose_gate_rejection(PoseGateRejectInput {
             reason,
             was_armed,
@@ -721,10 +725,17 @@ impl RuntimeCore {
                 let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
             }
             PoseGateRejectAction::RecordOnly { rearm } => {
-                if rearm {
-                    bridge.request_same_gesture_rearm();
+                if rearm { bridge.request_same_gesture_rearm(); }
+                if reason == PoseRejectReason::NoArmedLayer {
+                    let sub = match bridge.pose_state() {
+                        crate::present::PoseFastPathState::Reconcile { .. } => rune_present::PoseNoArmedReason::Reconciling,
+                        _ if bridge.contents.is_empty() => rune_present::PoseNoArmedReason::NotCaptured,
+                        _ => rune_present::PoseNoArmedReason::NotYetCommitted,
+                    };
+                    bridge.record_pose_no_armed_rejection(sub);
+                } else {
+                    bridge.record_pose_rejection(reason);
                 }
-                bridge.record_pose_rejection(reason);
             }
         }
     }
@@ -771,6 +782,7 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
             | PoseRejectReason::PostCompositeOverlay
             | PoseRejectReason::CompositorOrEffectPass
             | PoseRejectReason::AtlasOrBindingChanged
+            | PoseRejectReason::NoArmedLayer
     );
     if input.active_wheel_gesture && transient && !input.continuous_blocker {
         PoseGateRejectAction::DisarmAndRearm
@@ -783,3 +795,5 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod visible_slide_tests;

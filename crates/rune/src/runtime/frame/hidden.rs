@@ -43,6 +43,11 @@ impl RuntimeCore {
     /// so their handlers hear them in this same wake with the poll's clock, then drain chained
     /// input through [`drain::drain_turn`]. Returns whether the last drawn frame went out of date.
     pub(crate) fn hidden_wake(&mut self, app: &mut dyn AppDriver) -> bool {
+        self.host.covered_a11y.reset();
+        self.hidden_wake_inner(app)
+    }
+
+    fn hidden_wake_inner(&mut self, app: &mut dyn AppDriver) -> bool {
         let commits = self.stats.commits;
         let mut poll_stale = false;
         let wake_clock = if self.has_pending_input() || self.drag_ends_pending() {
@@ -88,25 +93,70 @@ impl RuntimeCore {
         self.has_input_waiting() || self.drag_ends_pending() || self.files_held()
     }
 
+    /// Records whether the OS currently reports an active screen reader. Disarms any pending
+    /// covered-window accessibility refresh when turned off.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_system_screen_reader(&mut self, active: bool) {
+        self.host.system_screen_reader = active;
+        if !active {
+            self.host.covered_a11y.reset();
+        }
+    }
+
+    /// Disarms any pending covered-window screen-reader refresh deadline.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn reset_covered_a11y(&mut self) {
+        self.host.covered_a11y.reset();
+    }
+
     /// [`Runtime::hidden_wake`] for a shown window that can't draw (covered, minimised, on a
     /// locked or sleeping display). Like Chrome Blink's occluded lifecycle, ordinary updates do
-    /// not rebuild the view while covered even with an assistive client attached; the tree
-    /// catches up in one frame when the window uncovers. Three exceptions still build at once,
-    /// without drawing or motion: an assistive client's own action (handled by `hidden_wake`
-    /// via pending input), the window's first activation when out of date, and a programmatic
-    /// focus request (`Tx::focus`, `Tx::focus_when_shown`, `Tx::return_focus`, `Tx::blur`).
+    /// not rebuild the view while covered for non-screen-reader clients; the tree catches up in
+    /// one frame when the window uncovers. Three exceptions build at once without drawing or
+    /// motion: an assistive client's own action (handled by `hidden_wake` via pending input),
+    /// the window's first activation when out of date, and a programmatic focus request
+    /// (`Tx::focus`, `Tx::focus_when_shown`, `Tx::return_focus`, `Tx::blur`). When an OS screen
+    /// reader is active (`host.system_screen_reader`), ordinary dirty covered updates coalesce
+    /// into one non-drawing build per [`crate::a11y::covered::INTERVAL_SECS`] (1.0 s) so
+    /// background changes reach the accessibility tree without waiting for uncover.
     /// Returns what `hidden_wake` does.
     pub(crate) fn covered_wake(&mut self, app: &mut dyn AppDriver) -> bool {
-        let stale = self.hidden_wake(app);
+        let commits_before = self.stats.commits;
+        let stale = self.hidden_wake_inner(app);
+        if self.stats.commits != commits_before || self.host.covered_a11y_commit != self.commit.commits {
+            self.host.covered_a11y.reset();
+        }
+        let dirty = self.needs_commit() || self.commit.commits == 0;
         if (self.a11y_view_changed()
             || (self.host.a11y.is_some()
                 && (self.a11y_activation_build_pending() || self.has_focus_request())))
-            && (self.needs_commit() || self.commit.commits == 0)
+            && dirty
         {
+            self.host.covered_a11y.reset();
             let wake_clock = self.polled_at();
             self.frame.set_follow_up_poll(wake_clock);
             self.hidden_timer_frame(app);
             self.drain_hidden_input(app, wake_clock);
+            return stale;
+        }
+        let eligible_dirty = self.host.a11y.is_some() && self.host.system_screen_reader && dirty;
+        let now = self.polled_at();
+        let mut build_now = false;
+        for crate::a11y::covered::Effect::BuildNow in crate::a11y::covered::step(
+            &mut self.host.covered_a11y,
+            crate::a11y::covered::Event::CoveredWake { now, eligible_dirty },
+        ) {
+            build_now = true;
+        }
+        if self.host.covered_a11y.deadline().is_some() {
+            self.host.covered_a11y_commit = self.commit.commits;
+        }
+        if build_now {
+            self.frame.set_follow_up_poll(now);
+            self.hidden_timer_frame(app);
+            self.drain_hidden_input(app, now);
         }
         stale
     }

@@ -271,12 +271,25 @@ fn write_pacing(out: &mut impl Write, pc: &PacingFastPathsReport) -> io::Result<
     )?;
     write!(
         out,
-        ",\n      \"scanout\": {{ \"onTime\": {}, \"late\": {}, \"dropped\": {} }},\n      \"timerOversleeps\": {{ \"minor\": {}, \"major\": {} }},\n      \"transactionalPresents\": {}\n    }}",
+        ",\n      \"scanout\": {{ \"onTime\": {}, \"late\": {}, \"dropped\": {} }},\n      \"timerOversleeps\": {{ \"minor\": {}, \"major\": {} }},\n      \"transactionalPresents\": {},\n      \"watchdogRebuilds\": {},\n      \"caTargetPhaseShifts\": {},\n      \"lastTickAgeUs\": {},\n      \"lastRawLeadUs\": {},\n      \"lastTickIntervalUs\": {},\n      \"drain\": {{ \"floorUs\": {}, \"plateauUs\": {}, \"lastPreSkipLagUs\": {}, \"lastPostSkipLagUs\": {}, \"probesImproved\": {}, \"probesUnchanged\": {}, \"probesInconclusive\": {}, \"floorLatches\": {} }}\n    }}",
         pc.scanout_on_time,
         pc.scanout_late,
         pc.scanout_dropped,
         pc.timer_oversleeps_minor,
         pc.timer_oversleeps_major,
         pc.transactional_presents,
+        pc.watchdog_rebuilds,
+        pc.ca_target_phase_shifts,
+        pc.last_tick_age_us,
+        pc.last_raw_lead_us,
+        pc.last_tick_interval_us,
+        pc.drain_floor_us,
+        pc.drain_plateau_us,
+        pc.drain_last_pre_skip_lag_us,
+        pc.drain_last_post_skip_lag_us,
+        pc.drain_probes_improved,
+        pc.drain_probes_unchanged,
+        pc.drain_probes_inconclusive,
+        pc.drain_floor_latches,
     )
 }

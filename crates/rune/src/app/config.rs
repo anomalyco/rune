@@ -102,6 +102,15 @@ impl<S: 'static> RuntimeConfig<S> {
 
 impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
+        let heap = clone_heap_config_fields(
+            &self.keymap,
+            &self.emoji_family,
+            &self.script_fallbacks,
+            &self.family_features,
+            &self.lazy_pua_fonts,
+            &self.test_id_attribute,
+            &self.scene_setup,
+        );
         Self {
             map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
@@ -124,24 +133,24 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             in_window_popup_menus: self.in_window_popup_menus,
             modifier_keys: self.modifier_keys,
             media_keys: self.media_keys,
-            keymap: self.keymap.clone(),
+            keymap: heap.keymap,
             tab_visits_controls: self.tab_visits_controls,
             srgb_blend: self.srgb_blend,
             font_smoothing: self.font_smoothing,
             respect_user_font_smoothing: self.respect_user_font_smoothing,
-            emoji_family: self.emoji_family.clone(),
-            script_fallbacks: self.script_fallbacks.clone(),
-            family_features: self.family_features.clone(),
-            lazy_pua_fonts: self.lazy_pua_fonts.clone(),
+            emoji_family: heap.emoji_family,
+            script_fallbacks: heap.script_fallbacks,
+            family_features: heap.family_features,
+            lazy_pua_fonts: heap.lazy_pua_fonts,
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
             wheel_curve: self.wheel_curve,
             wheel_line: self.wheel_line,
             trackpad_momentum: self.trackpad_momentum,
-            test_id_attribute: self.test_id_attribute.clone(),
+            test_id_attribute: heap.test_id_attribute,
             dev_stats: self.dev_stats,
-            scene_setup: self.scene_setup.clone(),
+            scene_setup: heap.scene_setup,
             recover_panics: self.recover_panics,
             capture_panic_location: self.capture_panic_location,
             strict_keys: self.strict_keys,
@@ -153,6 +162,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 
 impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
+        let core = default_core_config();
         Self {
             map_pointer: None,
             on_focus: None,
@@ -172,30 +182,30 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
-            in_window_popup_menus: false,
-            modifier_keys: false,
-            media_keys: false,
-            keymap: None,
-            tab_visits_controls: false,
-            srgb_blend: true,
-            font_smoothing: crate::FontSmoothing::default(),
-            respect_user_font_smoothing: true,
-            emoji_family: None,
-            script_fallbacks: crate::text::ScriptFallbackMap::new(),
-            family_features: crate::text::FamilyFeatureMap::new(),
-            lazy_pua_fonts: Vec::new(),
-            max_native_materials: crate::MAX_NATIVE_MATERIALS,
+            in_window_popup_menus: core.in_window_popup_menus,
+            modifier_keys: core.modifier_keys,
+            media_keys: core.media_keys,
+            keymap: core.keymap,
+            tab_visits_controls: core.tab_visits_controls,
+            srgb_blend: core.srgb_blend,
+            font_smoothing: core.font_smoothing,
+            respect_user_font_smoothing: core.respect_user_font_smoothing,
+            emoji_family: core.emoji_family,
+            script_fallbacks: core.script_fallbacks,
+            family_features: core.family_features,
+            lazy_pua_fonts: core.lazy_pua_fonts,
+            max_native_materials: core.max_native_materials,
             reveal_fps: 0.0,
-            wheel_glide: true,
-            wheel_curve: crate::WheelCurve::Chromium,
-            wheel_line: None,
-            trackpad_momentum: None,
-            test_id_attribute: None,
-            dev_stats: None,
-            scene_setup: None,
-            recover_panics: false,
-            capture_panic_location: false,
-            strict_keys: None,
+            wheel_glide: core.wheel_glide,
+            wheel_curve: core.wheel_curve,
+            wheel_line: core.wheel_line,
+            trackpad_momentum: core.trackpad_momentum,
+            test_id_attribute: core.test_id_attribute,
+            dev_stats: core.dev_stats,
+            scene_setup: core.scene_setup,
+            recover_panics: core.recover_panics,
+            capture_panic_location: core.capture_panic_location,
+            strict_keys: core.strict_keys,
             panic_fallback: None,
             on_panic: None,
         }
@@ -227,7 +237,6 @@ pub(crate) struct CoreConfig {
     pub(crate) capture_panic_location: bool,
     pub(crate) strict_keys: Option<bool>,
 }
-
 
 impl<S: 'static> Runtime<S> {
     /// Applies every runtime-level setting and callback collected by `App` or `OverlaySpec`.
@@ -278,21 +287,23 @@ impl<S: 'static> Runtime<S> {
             panic_fallback,
             on_panic,
         } = config;
-        self.core_mut().set_reveal_fps(reveal_fps);
+        let flags = HookPresenceFlags {
+            has_on_key_up_capture: on_key_up_capture.is_some(),
+            has_on_file_drag: on_file_drag.is_some(),
+            has_on_frame_landed: on_frame_landed.is_some(),
+            has_on_network_change: on_network_change.is_some(),
+            has_on_clock_change: on_clock_change.is_some(),
+        };
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
         self.hooks.on_focus_exit = on_focus_exit;
         self.hooks.on_key_capture = on_key_capture;
-        self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
         self.hooks.on_key_up_capture = on_key_up_capture;
         self.hooks.on_mods = on_mods;
-        self.core_mut().set_has_on_file_drag(on_file_drag.is_some());
-        self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_url_change = on_url_change;
-        self.core_mut().host.has_on_network_change = on_network_change.is_some();
         self.hooks.on_network_change = on_network_change;
-        self.core_mut().host.has_on_clock_change = on_clock_change.is_some(); self.hooks.on_clock_change = on_clock_change;
+        self.hooks.on_clock_change = on_clock_change;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
@@ -303,31 +314,20 @@ impl<S: 'static> Runtime<S> {
         self.hooks.turn_scope = turn_scope;
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
-        self.core_mut().configure_core(CoreConfig {
+        let core = CoreConfig {
             in_window_popup_menus,
             modifier_keys,
             media_keys,
             keymap,
             tab_visits_controls,
             srgb_blend,
-            font_smoothing,
-            respect_user_font_smoothing,
-            emoji_family,
-            script_fallbacks,
-            family_features,
-            lazy_pua_fonts,
-            max_native_materials,
-            wheel_glide,
-            wheel_curve,
-            wheel_line,
-            trackpad_momentum,
-            test_id_attribute,
-            dev_stats,
-            scene_setup,
-            recover_panics,
-            capture_panic_location,
-            strict_keys,
-        });
+            font_smoothing, respect_user_font_smoothing, emoji_family,
+            script_fallbacks, family_features, lazy_pua_fonts, max_native_materials,
+            wheel_glide, wheel_curve, wheel_line, trackpad_momentum,
+            test_id_attribute, dev_stats, scene_setup,
+            recover_panics, capture_panic_location, strict_keys,
+        };
+        apply_runtime_core_config(self.core_mut(), reveal_fps, flags, core);
     }
 }
 
@@ -383,12 +383,11 @@ impl<S: 'static> crate::App<S> {
     ///         s.menu = Some(req);
     ///     });
     /// ```
+    #[inline]
     pub fn in_window_popup_menus(mut self, enabled: bool) -> Self {
         self.runtime.in_window_popup_menus = enabled;
-        #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_in_window_popup_menus(enabled);
-        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_in_window_popup_menus(&mut self.overlays, enabled);
         self
     }
 
@@ -468,12 +467,11 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_glide(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_glide(mut self, on: bool) -> Self {
         self.runtime.wheel_glide = on;
-        #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_glide(on);
-        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_wheel_glide(&mut self.overlays, on);
         self
     }
 
@@ -499,12 +497,11 @@ impl<S: 'static> crate::App<S> {
     ///     .trackpad_momentum(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn trackpad_momentum(mut self, on: bool) -> Self {
         self.runtime.trackpad_momentum = Some(on);
-        #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_trackpad_momentum(on);
-        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_trackpad_momentum(&mut self.overlays, on);
         self
     }
 
@@ -522,12 +519,11 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_curve(WheelCurve::FastStart)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_curve(mut self, curve: crate::WheelCurve) -> Self {
         self.runtime.wheel_curve = curve;
-        #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_curve(curve);
-        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_wheel_curve(&mut self.overlays, curve);
         self
     }
 
@@ -549,13 +545,12 @@ impl<S: 'static> crate::App<S> {
     ///     .wheel_glide(false)
     ///     .run();
     /// ```
+    #[inline]
     pub fn wheel_line(mut self, points: f32) -> Self {
         let points = normalize_wheel_line(points);
         self.runtime.wheel_line = points;
-        #[cfg(not(target_arch = "wasm32"))]
-        for overlay in &mut self.overlays {
-            overlay.inherit_wheel_line(points);
-        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_wheel_line(&mut self.overlays, points);
         self
     }
 
@@ -597,12 +592,9 @@ impl<S: 'static> crate::App<S> {
     /// ignored on iOS, Android, and the web. Updates [`Self::vsync`] to stay consistent, and
     /// calling [`Self::vsync`] later clears this override. On desktop, `RUNE_PRESENT_MODE` and
     /// `RUNE_VSYNC` override builder settings (`RUNE_PRESENT_MODE` > `RUNE_VSYNC` > builder).
+    #[inline]
     pub fn present_mode(mut self, mode: wgpu::PresentMode) -> Self {
-        self.present_mode = Some(mode);
-        self.vsync = !matches!(
-            mode,
-            wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
-        );
+        set_present_mode_fields(&mut self.present_mode, &mut self.vsync, mode);
         self
     }
 
@@ -649,6 +641,155 @@ impl<S: 'static> crate::App<S> {
         self.runtime.capture_panic_location = enabled;
         self
     }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_in_window_popup_menus(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    enabled: bool,
+) {
+    for overlay in overlays {
+        overlay.inherit_in_window_popup_menus(enabled);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_wheel_glide(overlays: &mut [Box<dyn crate::overlay::PendingOverlay>], on: bool) {
+    for overlay in overlays {
+        overlay.inherit_wheel_glide(on);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_trackpad_momentum(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    on: bool,
+) {
+    for overlay in overlays {
+        overlay.inherit_trackpad_momentum(on);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_wheel_curve(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    curve: crate::WheelCurve,
+) {
+    for overlay in overlays {
+        overlay.inherit_wheel_curve(curve);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_wheel_line(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    points: Option<f32>,
+) {
+    for overlay in overlays {
+        overlay.inherit_wheel_line(points);
+    }
+}
+
+struct HeapConfigFields {
+    keymap: Option<crate::Keymap>,
+    emoji_family: Option<String>,
+    script_fallbacks: crate::text::ScriptFallbackMap,
+    family_features: crate::text::FamilyFeatureMap,
+    lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
+    test_id_attribute: Option<String>,
+    scene_setup: Option<crate::SceneSetup>,
+}
+
+#[inline(never)]
+fn clone_heap_config_fields(
+    keymap: &Option<crate::Keymap>,
+    emoji_family: &Option<String>,
+    script_fallbacks: &crate::text::ScriptFallbackMap,
+    family_features: &crate::text::FamilyFeatureMap,
+    lazy_pua_fonts: &Vec<&'static [&'static [u8]]>,
+    test_id_attribute: &Option<String>,
+    scene_setup: &Option<crate::SceneSetup>,
+) -> HeapConfigFields {
+    HeapConfigFields {
+        keymap: keymap.clone(),
+        emoji_family: emoji_family.clone(),
+        script_fallbacks: script_fallbacks.clone(),
+        family_features: family_features.clone(),
+        lazy_pua_fonts: lazy_pua_fonts.clone(),
+        test_id_attribute: test_id_attribute.clone(),
+        scene_setup: scene_setup.clone(),
+    }
+}
+
+#[inline(never)]
+fn default_core_config() -> CoreConfig {
+    CoreConfig {
+        in_window_popup_menus: false,
+        modifier_keys: false,
+        media_keys: false,
+        keymap: None,
+        tab_visits_controls: false,
+        srgb_blend: true,
+        font_smoothing: crate::FontSmoothing::default(),
+        respect_user_font_smoothing: true,
+        emoji_family: None,
+        script_fallbacks: crate::text::ScriptFallbackMap::new(),
+        family_features: crate::text::FamilyFeatureMap::new(),
+        lazy_pua_fonts: Vec::new(),
+        max_native_materials: crate::MAX_NATIVE_MATERIALS,
+        wheel_glide: true,
+        wheel_curve: crate::WheelCurve::Chromium,
+        wheel_line: None,
+        trackpad_momentum: None,
+        test_id_attribute: None,
+        dev_stats: None,
+        scene_setup: None,
+        recover_panics: false,
+        capture_panic_location: false,
+        strict_keys: None,
+    }
+}
+
+struct HookPresenceFlags {
+    has_on_key_up_capture: bool,
+    has_on_file_drag: bool,
+    has_on_frame_landed: bool,
+    has_on_network_change: bool,
+    has_on_clock_change: bool,
+}
+
+#[inline(never)]
+fn apply_runtime_core_config(
+    core: &mut crate::runtime::RuntimeCore,
+    reveal_fps: f32,
+    flags: HookPresenceFlags,
+    config: CoreConfig,
+) {
+    core.set_reveal_fps(reveal_fps);
+    core.set_has_on_key_up_capture(flags.has_on_key_up_capture);
+    core.set_has_on_file_drag(flags.has_on_file_drag);
+    core.host.has_on_frame_landed = flags.has_on_frame_landed;
+    core.host.has_on_network_change = flags.has_on_network_change;
+    core.host.has_on_clock_change = flags.has_on_clock_change;
+    core.configure_core(config);
+}
+
+#[inline(never)]
+fn set_present_mode_fields(
+    present_mode: &mut Option<wgpu::PresentMode>,
+    vsync: &mut bool,
+    mode: wgpu::PresentMode,
+) {
+    *present_mode = Some(mode);
+    *vsync = !matches!(
+        mode,
+        wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Immediate
+    );
 }
 
 #[cfg(test)]

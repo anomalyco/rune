@@ -46,9 +46,9 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
-        let path = self.kbd.focus.owned()?;
+        let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let n = self.node(&path)?;
+        let n = self.node(path)?;
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
@@ -224,10 +224,7 @@ impl RuntimeCore {
         /// non-secure `target` so delivery re-verifies target identity and non-secure eligibility.
         #[cfg(any(target_os = "android", test))]
         pub(crate) fn commit_content_paste(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::CommitContent(target));
-        pub(crate) fn read_result(id: u64, content: crate::ClipboardContent) => Action::ClipboardRead(id, content);
-        pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
-        pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
-        pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
+
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
     }
@@ -261,6 +258,122 @@ impl RuntimeCore {
             return false;
         }
         self.copy_image_result(id, result.map_err(Into::into))
+    }
+
+    fn is_clipboard_read_untaken(&self, id: u64) -> bool {
+        self.edit
+            .clipboard_read_requests
+            .iter()
+            .any(|req| req.id == id)
+    }
+
+    /// Queues a `Tx::read_clipboard` / `Tx::read_clipboard_erased` callback with its reply,
+    /// marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe no-ops and
+    /// return `false`.
+    pub(crate) fn read_result(&mut self, id: u64, content: crate::ClipboardContent) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardRead(id, content));
+        true
+    }
+
+    /// Queues a `Tx::read_primary_selection` / `Tx::read_primary_selection_erased` callback with
+    /// its reply, marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe
+    /// no-ops and return `false`.
+    pub(crate) fn primary_read_result(&mut self, id: u64, text: Option<String>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_primary_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::PrimarySelectionRead(id, text));
+        true
+    }
+
+    /// Queues a `Tx::clipboard_formats` / `Tx::clipboard_formats_erased` callback with its
+    /// reply, marking it queued so unknown, wrong-kind, untaken, or duplicate `id`s are safe
+    /// no-ops and return `false`.
+    pub(crate) fn formats_result(&mut self, id: u64, formats: Vec<String>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_formats_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardFormats(id, formats));
+        true
+    }
+
+    /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
+    /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
+    /// untaken, or duplicate `id`s are safe no-ops and return `false`.
+    pub(crate) fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
+            return false;
+        }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+        true
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Content` request, sanitising any HTML via
+    /// [`ClipboardContent::untrusted`](crate::ClipboardContent::untrusted).
+    pub(crate) fn complete_clipboard_read(
+        &mut self,
+        id: u64,
+        content: crate::ClipboardContent,
+    ) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_read_queued(id) {
+            return false;
+        }
+        self.frame
+            .queue
+            .push(Action::ClipboardRead(id, content.untrusted()));
+        true
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Formats` request.
+    pub(crate) fn complete_clipboard_formats(&mut self, id: u64, formats: Vec<String>) -> bool {
+        self.formats_result(id, formats)
+    }
+
+    /// Resolves a drained `ClipboardReadKind::Format` or
+    /// `ClipboardReadKind::PrimarySelectionFormat` request.
+    pub(crate) fn complete_clipboard_format_read(
+        &mut self,
+        id: u64,
+        data: Option<Vec<u8>>,
+    ) -> bool {
+        self.format_read_result(id, data)
+    }
+
+    /// Resolves a drained `ClipboardReadKind::PrimarySelection` request.
+    pub(crate) fn complete_primary_selection_read(
+        &mut self,
+        id: u64,
+        text: Option<String>,
+    ) -> bool {
+        self.primary_read_result(id, text)
+    }
+
+    /// Resolves any drained [`ClipboardReadRequest`](crate::ClipboardReadRequest) by `id` with
+    /// its empty/unavailable value (`ClipboardContent::default()`, `Vec::new()`, or `None`).
+    pub(crate) fn complete_clipboard_read_empty(&mut self, id: u64) -> bool {
+        if self.is_clipboard_read_untaken(id) {
+            return false;
+        }
+        if self.edit.mark_clipboard_read_queued(id) {
+            self.frame
+                .queue
+                .push(Action::ClipboardRead(id, crate::ClipboardContent::default()));
+            true
+        } else if self.edit.mark_clipboard_formats_read_queued(id) {
+            self.frame.queue.push(Action::ClipboardFormats(id, Vec::new()));
+            true
+        } else if self.edit.mark_primary_read_queued(id) {
+            self.frame.queue.push(Action::PrimarySelectionRead(id, None));
+            true
+        } else if self.edit.mark_clipboard_format_read_queued(id) {
+            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            true
+        } else {
+            false
+        }
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
@@ -300,9 +413,44 @@ impl RuntimeCore {
         }
     }
 
+    /// Whether the currently focused field or node is secure (`TextEdit::is_secure`, inside an
+    /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
+    /// an offscreen virtual input).
+    #[inline]
+    fn focused_ime_is_secure(&self) -> bool {
+        self.focused_input()
+            .is_some_and(|i| i.edit.is_secure() || i.secure)
+            || self
+                .focused_index()
+                .is_some_and(|idx| self.tree.node_is_secure(idx))
+    }
+
+    /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),
+    /// or `None` when no editable text field (or [`El::ime_cursor`](crate::El::ime_cursor)) owns
+    /// the input method, or when the focused field is secure or inside an
+    /// [`El::secure`](crate::El::secure) subtree.
+    #[inline]
+    pub(crate) fn ime_area(&self) -> Option<[f32; 4]> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
+        self.ime_area
+    }
+
+    /// The active input method's cursor or preedit area in window points
+    /// (`[x, y, width, height]`), converted via [`RuntimeCore::to_window`].
+    #[inline]
+    pub(crate) fn window_ime_area(&self) -> Option<[f32; 4]> {
+        self.ime_area().map(|a| self.to_window(a))
+    }
+
     /// The focused field's text around its selection, for the platform's input method.
     pub(crate) fn ime_text(&self) -> Option<crate::edit::ImeText> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
         self.editable_focused_input()
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.ime_text())
     }
 
@@ -313,16 +461,24 @@ impl RuntimeCore {
         &self,
         prev_start: Option<usize>,
     ) -> Option<crate::edit::ImeText> {
-        self.editable_focused_input().and_then(|i| {
-            i.edit
-                .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
-        })
+        if self.focused_ime_is_secure() {
+            return None;
+        }
+        self.editable_focused_input()
+            .filter(|i| !i.edit.is_secure() && !i.secure)
+            .and_then(|i| {
+                i.edit
+                    .ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES)
+            })
     }
 
     /// The focused field's open composition and its cursor range, for a script's tree.
     pub(crate) fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
         self.focused_input()
-            .filter(|i| !i.edit.is_secure())
+            .filter(|i| !i.edit.is_secure() && !i.secure)
             .and_then(|i| i.edit.preedit())
     }
 

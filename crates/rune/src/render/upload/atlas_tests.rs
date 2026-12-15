@@ -4,6 +4,13 @@ use super::*;
 use crate::Icon;
 use crate::text::{ATLAS_SIZE, TextSystem, outline::{OutlineStore, WIDTH}};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_image_budget_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared()
+}
+#[cfg(target_arch = "wasm32")]
+fn lock_image_budget_shared() {}
+
 const SIZE: (u32, u32) = (64, 32);
 
 const ICON: Icon = Icon { name: "box", view: 16.0, body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"# };
@@ -62,6 +69,7 @@ fn assert_page_matches(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgp
 /// both icons' texels reach the page.
 #[test]
 fn a_small_icon_update_uploads_only_its_rectangle() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -93,6 +101,7 @@ fn a_small_icon_update_uploads_only_its_rectangle() {
 /// 0's icon comes back with them, and page 1's texels are the ones it uploaded before.
 #[test]
 fn a_page_zero_growth_resends_that_page_only() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -142,6 +151,7 @@ fn a_page_zero_growth_resends_that_page_only() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -192,6 +202,7 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn give_back_partial_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -226,6 +237,7 @@ fn give_back_partial_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -260,6 +272,7 @@ fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
 /// `mark_dirty_rect`) still upload full page width and never drop pixels.
 #[test]
 fn direct_dirty_mutation_uploads_full_width_pixels() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -290,6 +303,7 @@ fn direct_dirty_mutation_uploads_full_width_pixels() {
 /// A fresh renderer's first upload of a small icon sends only its narrow rectangle, not full rows.
 #[test]
 fn first_upload_of_small_icon_sends_only_its_rectangle() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut text = TextSystem::default();
@@ -313,6 +327,7 @@ fn first_upload_of_small_icon_sends_only_its_rectangle() {
 /// changed sub-rectangle and lands byte-exact texels for both filled masks and rasterized icons.
 #[test]
 fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
 
@@ -403,6 +418,7 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -458,6 +474,7 @@ fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
 /// pixels across incremental updates, page growth, and fresh-renderer `invalidate()` recovery.
 #[test]
 fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -509,6 +526,7 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
 /// `atlas_content_gen` on both overflow drops and page-0-only resets even with zero new uploads.
 #[test]
 fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -558,6 +576,7 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -589,8 +608,8 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after emptied page 0 shrink");
     }
 
-    // 2. Non-Apple 4x hysteresis shrink on trim_unused preserves live texels GPU-to-GPU on
-    // secondary page 1 (which floors at ATLAS_START_ROWS = 256); Apple Silicon stays off COPY_SRC.
+    // 2. 4x hysteresis shrink on trim_unused preserves live texels on secondary page 1 (which
+    // floors at ATLAS_START_ROWS = 256) on both COPY_SRC and Apple Silicon Shared backends.
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
@@ -602,25 +621,111 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
-    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 200, [0.0, 0.0]).is_some());
     assert_eq!(text.atlas.page_count(), 2);
     assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
+    if gpu.backend() != wgpu::Backend::Noop {
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+    }
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
+    let has_copy_src = renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC);
+    let can_shrink = (has_copy_src && !cfg!(target_vendor = "apple"))
+        || rune_gpu::uses_shared_textures(device);
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
-    if cfg!(target_vendor = "apple") {
-        assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "Apple Silicon keeps non-empty page off blit shrink");
+    if !can_shrink {
+        assert_eq!(
+            renderer.atlas_pages[0].0.height(),
+            1024,
+            "non-COPY_SRC, non-Shared pages stay off shrink",
+        );
     } else {
         assert_eq!(
             renderer.atlas_pages[0].0.height(),
             ATLAS_START_ROWS,
-            "non-Apple trim_unused must shrink 4x oversized live glyph atlas page",
+            "trim_unused must shrink 4x oversized idle glyph atlas page (1024 -> 256)",
         );
-        if gpu.backend() != wgpu::Backend::Noop {
+        if gpu.backend() != wgpu::Backend::Noop && has_copy_src {
             assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
         }
+    }
+
+    // 2b. Apple Silicon MTLStorageMode::Shared (no COPY_SRC): in-flight pages stay unshrunk at
+    // 1024 rows while idle pages shrink 1024 -> 256 via zero-blit row copy preserving live glyphs.
+    if rune_gpu::uses_shared_textures(device) {
+        let mut shared_renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        let mut shared_text = TextSystem::default();
+        shared_text.begin_frame();
+        assert!(shared_text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+        assert!(shared_text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[], (256, 256));
+        assert_eq!(shared_renderer.atlas_pages[0].0.height(), 1024);
+        assert!(
+            !shared_renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC),
+            "non-Windfoil Apple Shared glyph page must stay off COPY_SRC",
+        );
+
+        shared_text.release_masks_keeping_backing();
+        shared_text.begin_frame();
+        assert!(shared_text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+        let q = shared_text.icon_quad(&ICON, 200, [0.0, 0.0]).expect("page-1 surviving icon");
+        assert_eq!(q.atlas_page(), 1);
+        let [ux, uy] = q.atlas_uv();
+        let glyph_inst = Instance {
+            rect: q.rect,
+            radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_GLYPH, 1.0, 1.0],
+            uv: [ux, uy, 0.0, 0.0],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        };
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[glyph_inst], (256, 256));
+        shared_renderer.submit_uploads();
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+
+        // Hold an unsubmitted draw referencing page 1 so is_shared_texture_idle is false.
+        let target = Offscreen::new(device, 256, 256);
+        let mut inflight = device.create_command_encoder(&Default::default());
+        shared_renderer.draw(&mut inflight, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        assert!(
+            !rune_gpu::is_shared_texture_idle(&shared_renderer.atlas_pages[0].0),
+            "recorded draw must mark Shared glyph page in-flight",
+        );
+        shared_renderer.trim_unused(&mut shared_text.atlas.resident_caches, &images);
+        assert_eq!(
+            shared_renderer.atlas_pages[0].0.height(),
+            1024,
+            "in-flight Apple Shared glyph page must stay unshrunk",
+        );
+
+        // Finish the draw, read baseline pixels, wait for idle, then shrink 1024 -> 256.
+        target.copy(&mut inflight);
+        shared_renderer.submit(queue, inflight);
+        let before_px = target.read(device);
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+        assert!(rune_gpu::is_shared_texture_idle(&shared_renderer.atlas_pages[0].0));
+
+        shared_renderer.trim_unused(&mut shared_text.atlas.resident_caches, &images);
+        assert_eq!(
+            shared_renderer.atlas_pages[0].0.height(),
+            ATLAS_START_ROWS,
+            "idle Apple Shared glyph page must shrink 1024 -> 256 with zero blits",
+        );
+        assert!(!shared_renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC));
+
+        // Redrawing the surviving page-1 icon after zero-blit shrink must match pre-shrink pixels.
+        shared_renderer.prepare(device, queue, &mut shared_text.atlas, &[glyph_inst], (256, 256));
+        let mut after_enc = device.create_command_encoder(&Default::default());
+        shared_renderer.draw(&mut after_enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut after_enc);
+        shared_renderer.submit(queue, after_enc);
+        let after_px = target.read(device);
+        assert!(before_px.chunks_exact(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0), "surviving page-1 icon must draw lit pixels");
+        assert_eq!(after_px, before_px, "zero-blit Apple Shared shrink must preserve live glyph pixels");
     }
 
     // 3. Windfoil outline texture keeps Apple off COPY_SRC and shrinks when emptied or <= height/4.
@@ -659,7 +764,9 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         min_rows,
         "4x oversized OutlineStore must shrink GPU outline texture back to MIN_ROWS",
     );
-    if !cfg!(target_vendor = "apple") && gpu.backend() != wgpu::Backend::Noop {
+    if shrunk_outlines.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        && gpu.backend() != wgpu::Backend::Noop
+    {
         let read_rows = 4u32;
         let bytes_per_row = WIDTH * 16;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -701,6 +808,7 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
 #[cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))]
 #[test]
 fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
+    let _image_lock = lock_image_budget_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);

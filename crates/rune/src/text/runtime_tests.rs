@@ -160,7 +160,7 @@ fn span_ring_subranges_case_elision_and_cache_changes() {
     assert_eq!(changed.rect, ring.rect);
 
     let mut cased = rich("İ xy", vec![Span::new(0, 5).bg(Color::WHITE, 2.0)])
-        .span_ring(3, 5, Color::BLACK, 1.0).text_case(TextCase::Lowercase).text.unwrap();
+        .span_ring(3, 5, Color::BLACK, 1.0).text_case(TextCase::Lowercase).text.take().unwrap();
     cased.apply_case();
     assert_eq!(cased.content, "i\u{307} xy");
     assert_eq!((cased.cold.rings[0].0, cased.cold.rings[0].1), (4, 6));

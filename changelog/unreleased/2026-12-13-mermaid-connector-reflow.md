@@ -1,0 +1,1 @@
+- Streaming Mermaid diagrams keep their arrows, labels and rounded frame together when a turn reverses, the view narrows or the code block closes. Horizontal scrolling follows the moving edge and `streaming_motion(false)` lands immediately. `El::shape_between_morph` lets a connector spring between poses while its endpoints move.

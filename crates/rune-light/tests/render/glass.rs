@@ -6,54 +6,54 @@ use rune_light::{Glass, GlassLight, GlassRenderer, GlassSettings};
 
 const W: u32 = 96;
 const H: u32 = 80;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
-fn texture_sized(gpu: &Gpu, w: u32, h: u32, format: wgpu::TextureFormat, texel: impl Fn(u32, u32) -> [u8; 4]) -> wgpu::Texture {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn texture_sized(gpu: &Gpu, w: u32, h: u32, format: rune_gpu::TextureFormat, texel: impl Fn(u32, u32) -> [u8; 4]) -> rune_gpu::Texture {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let bytes: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| texel(x, y)).collect();
     gpu.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        rune_gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
         &bytes,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     tex
 }
 
-fn texture(gpu: &Gpu, format: wgpu::TextureFormat, texel: impl Fn(u32, u32) -> Vec<u8>) -> wgpu::Texture {
+fn texture(gpu: &Gpu, format: rune_gpu::TextureFormat, texel: impl Fn(u32, u32) -> Vec<u8>) -> rune_gpu::Texture {
     texture_sized(gpu, W, H, format, |x, y| {
         let px = texel(x, y);
         [px[0], px[1], px[2], px[3]]
     })
 }
 
-fn read(gpu: &Gpu, tex: &wgpu::Texture) -> Vec<u8> {
+fn read(gpu: &Gpu, tex: &rune_gpu::Texture) -> Vec<u8> {
     let padded = (W * 4).div_ceil(256) * 256;
-    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("readback"),
         size: u64::from(padded * H),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) } },
-        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+        rune_gpu::TexelCopyBufferInfo { buffer: &buf, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(H) } },
+        rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     gpu.queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     let out = (0..H as usize).flat_map(|y| data[y * padded as usize..y * padded as usize + (W * 4) as usize].to_vec()).collect();
     drop(data);
@@ -386,7 +386,7 @@ fn glass_steady_frame_after_growth_makes_no_bind_groups() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.render(&gpu.device, &gpu.queue, &mut enc, &slabs, &lights, unlit_glass_settings(), &backdrop_view, &fluence_view, &target.view);
         gpu.queue.submit([enc.finish()]);
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     }
     assert_eq!(renderer.glass_capacity(), 16);
     assert_eq!(renderer.light_capacity(), 64);
@@ -400,5 +400,5 @@ fn glass_steady_frame_after_growth_makes_no_bind_groups() {
         "recording a steady frame after growing glass/light buffers made bind groups"
     );
     gpu.queue.submit([enc.finish()]);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }

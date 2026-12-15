@@ -78,6 +78,14 @@ impl WindowTarget {
             Self::Unsupported => {}
         }
     }
+
+    fn mark_window_destroyed(&mut self) {
+        match self {
+            Self::Wayland(_) | Self::Unsupported => {}
+            #[cfg(x11)]
+            Self::X11(x11) => x11.mark_window_destroyed(),
+        }
+    }
 }
 
 /// Closes the shared `"rune-appmenu"` D-Bus connection immediately on process exit.
@@ -251,6 +259,13 @@ impl Native {
         let sink = self.sink.clone()?;
         let id = id.to_owned();
         Some((Arc::new(move || { let _ = invoke_sink(&id, &sink); }), keys_first))
+    }
+
+    /// Marks the host window already destroyed externally so dropping this controller skips
+    /// dead-XID X11 property deletes while still cleaning up the sink and D-Bus registration.
+    pub(crate) fn mark_window_destroyed(&mut self) {
+        self.target.mark_window_destroyed();
+        self.window_announced = false;
     }
 }
 

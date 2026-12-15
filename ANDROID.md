@@ -47,7 +47,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
 
 - Rust targets:
   ```sh
-  rustup target add aarch64-linux-android x86_64-linux-android
+  rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
   ```
 - Android SDK (`ANDROID_HOME`) with a platform (`platforms/android-*`) and build-tools (`aapt2`, `d8`, `zipalign`, `apksigner`).
 - Android NDK (`ANDROID_NDK_LATEST_HOME` or `$ANDROID_HOME/ndk/*`).
@@ -66,8 +66,23 @@ Install and launch on a running emulator or connected device:
 ```sh
 bash scripts/android-run.sh --abi x86_64       # x86_64 emulator
 bash scripts/android-run.sh --abi arm64-v8a    # arm64 device or emulator
+bash scripts/android-run.sh --abi armeabi-v7a  # 32-bit ARM device (Android TV / Fire TV / Android Go)
 adb logcat -s Rune
 ```
+
+### 32-bit ARM devices (`armeabi-v7a`)
+
+Rune supports 32-bit ARM Android targets (`armv7-linux-androideabi`, NDK clang wrapper prefix `armv7a-linux-androideabi`) for Android TV, Google TV, Fire TV sticks, and Android Go devices alongside 64-bit `arm64-v8a`:
+
+```sh
+# Single-ABI helper script
+bash scripts/android-run.sh --abi armeabi-v7a
+
+# Universal release APK covering both 64-bit and 32-bit ARM devices
+rune android build --release --abi arm64-v8a,armeabi-v7a
+```
+
+- **Optional `avif` feature on 32-bit ARM**: native `rav1d` decoding is omitted on `target_arch = "arm"` so builds with `--features rune/avif` succeed cleanly on `armv7-linux-androideabi`. AVIF container probing (`probe_raster` / `probe_raster_with_format`) stays active, while decoding AVIF bytes resolves gracefully to `Image::error`.
 
 ### Debug symbols, APK size, and opt-in compact packaging (download size vs. installed size)
 
@@ -108,6 +123,7 @@ When minimizing APK download size matters more than direct-from-APK mapping, opt
 ```sh
 # Cross-platform CLI (`rune android build`)
 rune android build --release --abi arm64-v8a --compact
+rune android build --release --abi arm64-v8a,armeabi-v7a
 rune android build --release --abi arm64-v8a --minify --proguard-rules android/proguard-rules.pro
 rune android build --abi arm64-v8a --keep-debug-symbols
 

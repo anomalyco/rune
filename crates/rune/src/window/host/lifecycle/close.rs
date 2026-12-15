@@ -46,8 +46,8 @@ impl Host {
                 .unwrap_or(crate::quit::After::Exit);
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            self.app.share_cancel();
-            self.app.user_presence_cancel();
+            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
             crate::quit::cleanup::queue_pending_quit(after, crate::QuitReason::User, true);
             if self.app.rt().needs_commit()
                 && let Some(w) = self.shown_win()
@@ -103,6 +103,11 @@ impl Host {
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
                 self.app.rt_mut().set_has_native_menubar(false);
@@ -132,10 +137,11 @@ impl Host {
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            self.app.share_cancel();
-            self.app.user_presence_cancel();
+            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
+            self.app.rt_mut().reset_window_focus();
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -157,6 +163,150 @@ impl Host {
             return;
         }
         self.hide_window(event_loop, true);
+    }
+
+    /// Tears down a native window that the OS or window manager already destroyed
+    /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
+    pub(in crate::window) fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.life.finished() {
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.deferred_flash_close.clear();
+        let window_existed = self.win.is_some();
+        self.ends_app = false;
+        self.reset_frame_hold();
+        self.idle_inhibit.release();
+        self.recover_wake.disconnect();
+        self.secure_input.set(false);
+        self.ime.clear();
+        self.files = FileDrop::default();
+        self.mods = ModifiersState::empty();
+        #[cfg(target_os = "windows")]
+        {
+            self.look_stale();
+            self.reset_windows_input_pane_inset();
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            if let Some(w) = &self.win {
+                crate::platform::wayland::pointer::clear_window_focus(&w.window);
+            }
+            self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
+            self.wayland_drop_closed();
+        }
+        if let Some(w) = &mut self.win {
+            w.first_frame.hide();
+            #[cfg(target_os = "macos")]
+            {
+                w.native.prime.stop();
+                w.reset_launch_display();
+                w.native.dot_cycles.clear();
+            }
+            let _ = w.pointer_grab.sync_with(self.app.rt_mut(), false, |_| Ok::<(), ()>(()));
+            #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+            {
+                let native = &mut w.native;
+                native.materials.teardown(native.mode.handover_mut());
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            w.native.native_views.detach_destroyed();
+            #[cfg(target_os = "windows")]
+            {
+                w.shutdown_cpu_presenter();
+                w.native.drop_target = None;
+                w.native.direct_manipulation = None;
+                w.native.input_pane.clear();
+                {
+                    let native = &mut w.native;
+                    native.native_views.clear_under_visuals(native.mode.handover());
+                    native.under_alpha.reset();
+                }
+                w.native.native_views.detach_all();
+            }
+            self.native_handle.clear_concealed_on_hide(false);
+        }
+        self.app.set_live_visible(false);
+        self.settle_trace_presents();
+        self.reset_frame_presented();
+        self.cancel_window_after_presented();
+        self.shutdown_retained_present();
+        if crate::compose::offscreen_dialogs_suppressed() {
+            self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); });
+        }
+        self.notify_window_released();
+        #[cfg(target_os = "windows")]
+        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            self.menus.detach_destroyed();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
+        self.clear_native_handle();
+        self.win = None;
+        self.app.rt_mut().set_render_tier(None);
+        #[cfg(target_os = "macos")]
+        self.app.rt_mut().paint.set_native_materials(false);
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        self.app.rt_mut().paint.set_windows_acrylic_materials(false);
+
+        let outcome = finish_destroyed_core(FinishDestroyedState {
+            life: &mut self.life,
+            keep_running: self.keep_running,
+            window_existed,
+            closed_for_quit_cleanup: &mut self.closed_for_quit_cleanup,
+            shared: &self.shared,
+            native_handle: &self.native_handle,
+            popup: &mut self.popup,
+            file_dialog: &mut self.file_dialog,
+            app: &mut *self.app,
+            clipboard: &mut self.clipboard,
+        });
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
+        match outcome {
+            DestroyedOutcome::Finished { quit_after } => {
+                if self.keeps_loop {
+                    crate::quit::cleanup::on_main_host_finished();
+                }
+                if let Some(after) = quit_after {
+                    self.quit_from(event_loop, after);
+                }
+            }
+            DestroyedOutcome::KeptRunning { quit_after } => {
+                self.native_handle.clear_minimized_cache();
+                self.land_frame();
+                self.land_opacity();
+                self.sync_opacity_wake_visible(false);
+                #[cfg(target_os = "macos")]
+                {
+                    self.fn_key(None);
+                    self.media_keys(None);
+                }
+                let rest_before = self.rest;
+                self.rest_step(RestEvent::Unseen);
+                let rest_ran = super::super::shell_requests::rest_hook_ran(rest_before, self.rest);
+                if rest_ran {
+                    self.clipboard.flush_core(self.app.rt_mut());
+                }
+                let launcher = self.launcher();
+                if !launcher {
+                    self.app.rt_mut().drop_images();
+                }
+                if self.release_gpu && !launcher {
+                    self.release();
+                } else {
+                    self.clear_backdrop_runtime_state();
+                }
+                if rest_ran {
+                    self.app.rt_mut().schedule_pending_wakes();
+                }
+                if let Some(after) = quit_after {
+                    self.quit_from(event_loop, after);
+                }
+            }
+        }
     }
 
     /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
@@ -288,14 +438,7 @@ impl Host {
             }
             self.win = None;
             self.clear_native_handle();
-            let rt = self.app.rt_mut();
-            rt.set_window_backdrop(crate::WindowBackdrop::None);
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            {
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
-                rt.set_backdrop_opaque_fallback(false);
-            }
+            self.clear_backdrop_runtime_state();
         } else if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -357,6 +500,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
         self.app.keys_lost();
+        self.app.rt_mut().reset_window_focus();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
@@ -371,8 +515,8 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
-        self.app.share_cancel();
-        self.app.user_presence_cancel();
+        if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
+        if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
@@ -439,8 +583,8 @@ pub(in crate::window) fn finish_create_core(
                     state.app.run_on_close();
                     state.clipboard.flush_core(state.app.rt_mut());
                 }
-                state.app.share_cancel();
-                state.app.user_presence_cancel();
+                if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
+                if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
                 state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
                 state.app.rt_mut().cancel_pointer();
                 *state.startup_error = Some(format!("could not create the window {key}: {error}"));
@@ -451,6 +595,83 @@ pub(in crate::window) fn finish_create_core(
                 false
             }
         }
+    }
+}
+
+/// Host fields updated by [`finish_destroyed_core`] when a native window is already gone
+/// (`WindowEvent::Destroyed`).
+pub(in crate::window) struct FinishDestroyedState<'a> {
+    pub(in crate::window) life: &'a mut Life,
+    pub(in crate::window) keep_running: bool,
+    pub(in crate::window) window_existed: bool,
+    pub(in crate::window) closed_for_quit_cleanup: &'a mut bool,
+    pub(in crate::window) shared: &'a crate::app::SharedCore,
+    pub(in crate::window) native_handle: &'a crate::window::WindowHandle,
+    pub(in crate::window) popup: &'a mut crate::popup_menu::Presenter,
+    pub(in crate::window) file_dialog: &'a mut crate::file_dialog::Presenter,
+    pub(in crate::window) app: &'a mut dyn WindowApp,
+    pub(in crate::window) clipboard: &'a mut crate::clipboard::Client,
+}
+
+/// Terminal vs. reusable outcome of [`finish_destroyed_core`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum DestroyedOutcome {
+    /// The host is permanently finished (`!keep_running` or already finished).
+    Finished { quit_after: Option<crate::quit::After> },
+    /// The host stays alive (`keep_running`) and hidden with no native window so a later
+    /// `open()` / `show()` recreates a fresh native window.
+    KeptRunning { quit_after: Option<crate::quit::After> },
+}
+
+/// Completes teardown for an already-destroyed native window without touching platform handles.
+///
+/// Resets runtime focus/input/capture/dialog state, invokes `on_close` once when eligible and
+/// flushes clipboard writes, captures any `Tx::quit` / `Tx::relaunch` requested inside `on_close`,
+/// and either finishes the host (closing handles and freeing its key) or transitions a
+/// `keep_running` host to hidden so a subsequent `open()` / `show()` recreates a native window.
+pub(in crate::window) fn finish_destroyed_core(
+    state: FinishDestroyedState<'_>,
+) -> DestroyedOutcome {
+    if state.life.finished() {
+        return DestroyedOutcome::Finished { quit_after: None };
+    }
+    let run_close = state.life.closes(state.keep_running, state.window_existed)
+        && !*state.closed_for_quit_cleanup;
+
+    state.app.keys_lost();
+    state.app.rt_mut().reset_window_focus();
+    state.app.rt_mut().minimize_step(MinimizeEvent::Lost);
+    state.app.rt_mut().cancel_timer_frame();
+    state.app.popup_cancel(state.popup);
+    state.app.file_dialog_cancel(state.file_dialog);
+    if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
+    if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
+    state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+    state.app.rt_mut().cancel_pointer();
+
+    if run_close {
+        state.app.rt_mut().cancel_pending_pastes();
+        state.app.run_on_close();
+        state.clipboard.flush_core(state.app.rt_mut());
+    }
+    let quit_after = state
+        .app
+        .rt_mut()
+        .shell_request
+        .take()
+        .and_then(Shell::after);
+
+    if !state.keep_running {
+        *state.closed_for_quit_cleanup = true;
+        state.life.finish();
+        state.native_handle.mark_closed(None);
+        state.app.close_shared();
+        DestroyedOutcome::Finished { quit_after }
+    } else {
+        state.life.hide(crate::platform::reopen::stamp);
+        state.shared.set_visible(false);
+        state.native_handle.set_shown(false);
+        DestroyedOutcome::KeptRunning { quit_after }
     }
 }
 

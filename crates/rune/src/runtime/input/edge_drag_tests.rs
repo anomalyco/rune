@@ -559,3 +559,80 @@ fn multi_edge_corner_disambiguation_rtl_live_only_and_vertical_list_fallthrough(
     assert_eq!(rt_live.state.fired, [(SwipeEdge::Left, crate::Direction::Rtl)]);
 }
 
+#[test]
+fn disabled_edge_drag_skips_to_enabled_outer_and_cancels_mid_gesture() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Dis {
+        None,
+        Direct,
+        Ancestor,
+        Aria,
+    }
+    struct D {
+        mode: Dis,
+        outer: Vec<(Phase, bool)>,
+        inner: Vec<(Phase, bool)>,
+    }
+    fn dv(s: &D, _: &mut Cx<D>) -> El {
+        let mut inner = el()
+            .key("inner")
+            .size(300.0, 300.0)
+            .on_edge_drag(SwipeEdge::Left, 24.0, |s: &mut D, d: &mut Drag, _| {
+                s.inner.push((d.phase, d.cancelled()));
+            });
+        match s.mode {
+            Dis::Direct => inner = inner.disabled(true),
+            Dis::Aria => inner = inner.aria_disabled(true),
+            Dis::None | Dis::Ancestor => {}
+        }
+        let mut wrap = col().key("wrap").size(300.0, 300.0).child(inner);
+        if s.mode == Dis::Ancestor {
+            wrap = wrap.disabled(true);
+        }
+        col()
+            .key("outer")
+            .size(300.0, 300.0)
+            .on_edge_drag(SwipeEdge::Left, 24.0, |s: &mut D, d: &mut Drag, _| {
+                s.outer.push((d.phase, d.cancelled()));
+            })
+            .child(wrap)
+    }
+
+    // 1. Direct, ancestor, and aria_disabled inner edge drags are skipped; outer enabled receives swipe.
+    for mode in [Dis::Direct, Dis::Ancestor, Dis::Aria] {
+        let mut rt = Runtime::new(D { mode, outer: Vec::new(), inner: Vec::new() }, dv, (300.0, 300.0), Env::default());
+        rt.frame(0.0);
+        rt.touch(1, TouchPhase::Started, 6.0, 120.0, 0.0);
+        rt.touch(1, TouchPhase::Moved, 48.0, 120.0, 0.01);
+        rt.touch(1, TouchPhase::Ended, 80.0, 120.0, 0.02);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.inner.is_empty(), "disabled inner ({mode:?}) must not capture edge drag");
+        assert_eq!(rt.state.outer.first(), Some(&(Phase::Down, false)), "outer receives {mode:?}");
+        assert_eq!(rt.state.outer.last(), Some(&(Phase::Up, false)), "outer finishes {mode:?}");
+    }
+
+    // 2. Disabling an active edge drag mid-gesture cancels it with Phase::Up { cancelled: true }.
+    for mode in [Dis::Direct, Dis::Ancestor, Dis::Aria] {
+        let mut rt = Runtime::new(D { mode: Dis::None, outer: Vec::new(), inner: Vec::new() }, dv, (300.0, 300.0), Env::default());
+        rt.frame(0.0);
+        rt.touch(1, TouchPhase::Started, 6.0, 120.0, 0.0);
+        rt.touch(1, TouchPhase::Moved, 48.0, 120.0, 0.01);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.inner.first(), Some(&(Phase::Down, false)));
+
+        rt.update(|s, _| s.mode = mode);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.inner.last(),
+            Some(&(Phase::Up, true)),
+            "mid-gesture {mode:?} disable must emit cancelled Phase::Up"
+        );
+        let count_after_cancel = rt.state.inner.len();
+        rt.touch(1, TouchPhase::Moved, 96.0, 120.0, 0.03);
+        rt.touch(1, TouchPhase::Ended, 96.0, 120.0, 0.04);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.inner.len(), count_after_cancel, "cancelled edge drag must ignore trailing moves/up");
+    }
+}
+

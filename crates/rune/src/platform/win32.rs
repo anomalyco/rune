@@ -37,8 +37,10 @@ mod maximize_no_activate_tests;
 pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
+pub(crate) mod vblank_clock;
 mod window_options;
 pub(crate) mod winrt;
+pub(crate) mod wm_paste;
 
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::{Cloak, set_cloaked};

@@ -99,20 +99,22 @@ impl RuntimeCore {
         while let Some(p) = parent {
             let anc = &self.tree.nodes[p];
             parent = anc.parent();
-            if self.paint.inh_scratch[p].turn != 0 {
+            if self.paint.inh_mod_of(&self.paint.inh_scratch[p]).turn != 0 {
                 continue;
             }
             if anc.vis.clip_radius.is_none() && anc.vis.clip_corners.is_none() {
                 continue;
             }
             let d = self.paint.drawn[p];
-            let clip_rect = [d[0] * z, d[1] * z + doc_y, d[2] * z, d[3] * z];
-            if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
+            let s = self.env.scale;
+            let r_px = [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s];
+            if r_px[2] <= r_px[0] || r_px[3] <= r_px[1] {
                 return;
             }
-            if bbox_css[2] <= clip_rect[0] || bbox_css[0] >= clip_rect[0] + clip_rect[2]
-                || bbox_css[3] <= clip_rect[1] || bbox_css[1] >= clip_rect[1] + clip_rect[3]
-            {
+            let snap_off = self.paint.inh_scratch[p].snap_off() || anc.vis_flags.no_pixel_snap();
+            let mask_px = self.clamp_to_scroll_viewport(p, r_px, snap_off, s);
+            let (mw, mh) = ((mask_px[2] - mask_px[0]).max(0.0), (mask_px[3] - mask_px[1]).max(0.0));
+            if mw <= 0.0 || mh <= 0.0 {
                 return;
             }
             let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
@@ -122,9 +124,32 @@ impl RuntimeCore {
                     [anc.vis.clip_radius.unwrap_or(0.0); 4]
                 }
             });
-            let half = clip_rect[2].min(clip_rect[3]) * 0.5;
-            let sc_p = self.paint.inh_scratch[p].scale;
-            let clip_radii = raw_radii.map(|v| (v.max(0.0) * sc_p * z).min(half));
+            let half_px = mw.min(mh) * 0.5;
+            let sc_p = self.paint.inh_mod_of(&self.paint.inh_scratch[p]).scale;
+            let own_radii_px = raw_radii.map(|v| (v.max(0.0) * sc_p * s).min(half_px));
+            let border_inset_px = self.node_active_border_inset_px(p, s);
+            let (mask_px, radii_px) = if border_inset_px != [0.0; 4] {
+                let (inner_edges, inner_round) =
+                    border::inset_round_mask_for_border(r_px, (mask_px, own_radii_px), border_inset_px);
+                (inner_edges, inner_round.map_or([0.0; 4], |(_, ir)| ir))
+            } else {
+                (mask_px, own_radii_px)
+            };
+            let clip_rect = [
+                mask_px[0] / ws,
+                mask_px[1] / ws + doc_y,
+                (mask_px[2] - mask_px[0]) / ws,
+                (mask_px[3] - mask_px[1]) / ws,
+            ];
+            let clip_radii = radii_px.map(|v| v / ws);
+            if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
+                return;
+            }
+            if bbox_css[2] <= clip_rect[0] || bbox_css[0] >= clip_rect[0] + clip_rect[2]
+                || bbox_css[3] <= clip_rect[1] || bbox_css[1] >= clip_rect[1] + clip_rect[3]
+            {
+                return;
+            }
             if clip_radii.iter().any(|&v| v > 0.05) {
                 let max_l = clip_radii[0].max(clip_radii[3]);
                 let max_r = clip_radii[1].max(clip_radii[2]);

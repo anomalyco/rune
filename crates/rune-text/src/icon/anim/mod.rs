@@ -171,7 +171,7 @@ impl AnimatedIcons {
     pub(crate) fn trim(&mut self, keep_held: bool) {
         self.cov_bytes = slot::trim_slots(&mut self.slots, keep_held);
         let pcap = self.plans.len().saturating_mul(2).max(16);
-        if self.plans.capacity() > pcap { self.plans.shrink_to(pcap); }
+        if self.plans.capacity() > crate::hash_usable_cap(pcap) { self.plans.shrink_to(pcap); }
         self.clear_scratch();
         self.sync_gauge();
     }

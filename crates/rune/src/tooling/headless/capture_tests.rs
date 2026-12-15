@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 
 use serde_json::Value;
 
-use super::{OutputSink, clamped_dims_px, fit_frame_size};
+use super::{OutputSink, clamped_dims_px, fit_frame_size, readback_depth_for, shot_needs_decoded_pixels};
 use crate::tooling::{Args, Shot, headless, headless_run, record};
 use crate::{App, AppSpec, Color, Cx, El, el};
 
@@ -327,4 +327,20 @@ fn script_resize_preserves_strip_and_resizes_out_and_snap_frames() {
     // Strip locked to first dumped frame (80x60), 3 columns with 4px gap at scale 1.
     assert_eq!(::image::open(&strip).unwrap().into_rgba8().dimensions(), (80 * 3 + 4 * 2, 60));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn single_frame_and_first_pixels_capture_use_depth_one_and_skip_unconsumed_decode() {
+    assert_eq!(readback_depth_for(&parse_args(&["--first-pixels"])), 1);
+    assert_eq!(readback_depth_for(&parse_args(&["--frames", "1"])), 1);
+    assert_eq!(readback_depth_for(&parse_args(&["--first-pixels", "--snap", "out.png"])), 1);
+    assert_eq!(readback_depth_for(&parse_args(&["--frames", "4"])), record::DEPTH);
+    assert_eq!(readback_depth_for(&parse_args(&["--first-pixels", "--frames", "4"])), record::DEPTH);
+    assert_eq!(readback_depth_for(&parse_args(&["--first-pixels", "--video", "out.mp4"])), record::DEPTH);
+
+    assert!(!shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: false, sink: false, snap: false }));
+    assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: false, sink: false, snap: true }));
+    assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: true, video: false, sink: false, snap: false }));
+    assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: true, sink: false, snap: false }));
+    assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: false, sink: true, snap: false }));
 }

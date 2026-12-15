@@ -505,6 +505,20 @@ impl NumberField {
         self
     }
 
+    /// Binds this field to a [`NumberFieldState`] that may no longer exist when an event arrives
+    /// (for example inside an `Option<Dialog>` closed earlier in the same turn, or a removed `Vec`
+    /// row).
+    ///
+    /// Returning `None` cleanly drops the event or focus sync without mutating state, matching
+    /// [`El::on_edit_opt`](rune::El::on_edit_opt).
+    pub fn on_edit_opt<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut NumberFieldState> + 'static,
+    ) -> Self {
+        self.lens = Some(NumberFieldLens::new_opt(f));
+        self
+    }
+
     /// Installs a pre-erased [`NumberFieldLens`].
     pub fn on_edit_lens(mut self, lens: NumberFieldLens) -> Self {
         self.lens = Some(lens);
@@ -667,3 +681,7 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "controlled_tests.rs"]
 mod controlled_tests;
+
+#[cfg(test)]
+#[path = "opt_tests.rs"]
+mod opt_tests;

@@ -128,8 +128,8 @@ impl DotCycle {
         if rate.is_display_rate() {
             clock
         } else {
-            let hz = f64::from(rate.fps());
-            let q = (clock * hz).floor() / hz;
+            let (hz, eps) = (f64::from(rate.fps()), if clock >= 0.0 { 1e-9 } else { 0.0 });
+            let q = ((clock * hz) + eps).floor() / hz;
             if !q.is_finite() {
                 clock
             } else if q == 0.0 {

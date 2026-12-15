@@ -2,6 +2,7 @@ use super::*;
 
 pub mod classify;
 pub mod compact_glyph;
+mod frame;
 pub mod glyph_pack;
 pub mod ground;
 pub mod runs;
@@ -46,9 +47,13 @@ impl Renderer {
     /// there, in painter order. Effects inside an isolated layer are reached through
     /// `encode_layers_with`, which draws that layer's pass; scopes nest as in `draw_range`.
     /// Because `pass` is already open, `EffectSite::backdrop` is `None`; use `draw_with`,
-    /// `draw_with_backdrop`, or `draw_target_range_with` when slots request a backdrop copy.
+    /// `draw_over_with`, `draw_with_backdrop`, `draw_over_with_backdrop`,
+    /// `draw_with_backdrop_load`, or `draw_target_range_with` when slots request a backdrop copy.
     pub fn draw_range_with(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, hook: &mut EffectHook<'_>) {
         if range.is_empty() && range.end != self.count { return; }
+        if !self.layers.plan.is_empty() {
+            layers::register_layer_effects();
+        }
         self.submit_uploads();
         self.validate_layer_range(&range);
         let mut active = ActivePass::borrowed(pass);
@@ -57,159 +62,189 @@ impl Renderer {
         });
     }
 
-    /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`), calling
-    /// `hook` at each effect slot (`El::effect`) in painter order. At slots with
-    /// `El::effect_backdrop(true)`, ends the current pass, copies the target up to that slot into
-    /// a pooled backdrop texture, re-opens the pass with `LoadOp::Load`, and hands the backdrop
-    /// view in `EffectSite::backdrop`.
-    pub fn draw_with(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4], hook: &mut EffectHook<'_>) {
-        self.draw_with_backdrop(encoder, view, clear, &mut |phase, site| {
-            if let EffectPhase::Draw(pass) = phase { hook(pass, site); }
-        });
-    }
-
-    /// Like `draw_with`, also calling `hook(EffectPhase::Backdrop(encoder), site)` while the
-    /// render pass is closed at each backdrop slot (`El::effect_backdrop(true)`) so the compositor
-    /// can blur or pre-process `site.backdrop` (e.g. `FxRenderer::blur_backdrop`) before the pass
-    /// re-opens for `EffectPhase::Draw(pass)`.
-    pub fn draw_with_backdrop(
+    /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
+    /// enabled), stopping at any effect/backdrop-blur slot in `range`.
+    pub(crate) fn draw_plain(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        clear: [f32; 4],
+        pass: &mut ActivePass<'_, '_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        include_end: bool,
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        let ts = self.claim_active_gpu_timestamp_writes();
-        let owns_ring = ts.is_some();
-        // An opted-in compositor's partial frame (`Compositor::partial_frames`): only the armed
-        // rectangles, as `draw` does.
-        if self.armed()
-            && self.armed_for_compositor()
-            && self.draw_armed_with_timed(encoder, view, Some((hook, clear)), ts.clone(), owns_ring)
+        #[cfg(feature = "media")]
         {
-            return;
-        }
-        let layers_wrote_begin = self.encode_layers_timed_inner(encoder, ts.as_ref(), hook);
-        let pass_ts = ts.and_then(|mut t| {
-            if layers_wrote_begin {
-                t.beginning_of_pass_write_index = None;
+            let mut cursor = range.start;
+            if let Some(s) = &self.surfaces {
+                for index in 0..s.len() {
+                    let before = s.before_instance(index);
+                    if before < range.start || before > range.end || (before == range.end && !include_end) {
+                        continue;
+                    }
+                    self.draw_with_effects(pass, format, cursor..before, target, hook);
+                    match target {
+                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    }
+                    cursor = before;
+                }
             }
-            (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some())
-                .then_some(t)
-        });
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        let _ = self.draw_target_range_with_timed(
-            encoder, view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring, true,
-        );
-    }
-
-    /// Draws `range` into `view` (opening the pass with `load`), splitting the pass on `encoder`
-    /// only at backdrop slots (`El::effect_backdrop(true)`) in `range` to copy `view` into
-    /// `EffectSite::backdrop` and run `EffectPhase::Backdrop(encoder)` before re-opening with
-    /// `LoadOp::Load`. Call `encode_layers_with` / `encode_layers_with_backdrop` before drawing
-    /// the first range.
-    /// `view` must be a single-sample, full-size, mip-zero 2D target; backdrop slots require
-    /// its texture to have `COPY_SRC` usage. These owned passes have no depth/stencil or resolve
-    /// attachment. Use `draw_range_with` for a caller-owned pass instead (no backdrop copies).
-    pub fn draw_target_range_with(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
-        range: std::ops::Range<u32>,
-        hook: &mut EffectBackdropHook<'_>,
-    ) {
-        let _ = self.draw_target_range_with_timed(encoder, view, format, load, range, hook, None, false, true);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_target_range_with_timed(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
-        range: std::ops::Range<u32>,
-        hook: &mut EffectBackdropHook<'_>,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
-        owns_ring: bool,
-        allow_cached_blur: bool,
-    ) -> Option<u64> {
-        if range.is_empty() && range.end != self.count { return None; }
-        self.validate_layer_range(&range);
-        self.flush_uploads(encoder);
-        let raw_range = range;
-        let range = self.cleared_range(view, &load, format, raw_range.clone());
-        if owns_ring {
-            self.frame_draw_counters.mark_timestamps_written();
+            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
         }
-        self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timestamps.clone(),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        }).forget_lifetime();
-        let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
-        let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, format, &load, &raw_range, unscaled)).flatten();
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
-            .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled)
-            .with_root_clear_bits(root_clear_bits)
-            .with_cached_blur_epoch(cached_blur_epoch);
-        self.draw_layer_range(&mut active, format, range, None, hook);
-        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
-        drop(active);
-        if reused_blur { self.record_backdrop_blur_read(encoder); }
-        reused_epoch
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = include_end;
+            self.draw_with_effects(pass, format, range, target, hook);
+        }
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
     pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
+        let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
         let mut cursor = range.start;
-        for (at, instance) in self.effects[first..].iter().take_while(|(at, _)| *at < range.end) {
+        let mut i = first;
+        while i < end_idx {
+            let (at, instance) = &self.effects[i];
             let unscaled = pass.is_unscaled_viewport();
             self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
+                i += 1;
                 continue;
             }
             let (origin, size) = self.target_frame(target);
+            let draw_cfg = self.effect_backdrop_at(*at);
             // A partial frame: a slot whose reach (bleed included) misses the rectangle it redraws
             // keeps its pixels.
-            if let Some([bx, by, bw, bh]) = pass.bound() {
+            if draw_cfg.and_then(|d| d.rect_px).is_none()
+                && let Some([bx, by, bw, bh]) = pass.bound()
+            {
                 let b = instance.layer_bounds();
                 let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 { continue; }
+                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 {
+                    i += 1;
+                    continue;
+                }
             }
-            // Scissor to the slot's clip rectangle, so a compositor that ignores `clip` still
-            // stays inside its scroll view or clipped ancestor. Inside an inline scope, whose
-            // clip is the scissor already set (`draw_layer_range`), both apply: a slot under a
-            // rounded ancestor keeps only that mask in `clip`, its rectangular cut on the scope.
-            let c = instance.clip;
-            let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-            let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
+            // Scissor to the slot's clip rectangle (and, for opted-in bounded backdrop slots, its
+            // clipped screen-space copy rect so shaders can never sample stale uncopied texels).
             let outer = pass.scissor();
-            // On a partial frame, also the rectangle it redraws: a slot outside it keeps its pixels.
-            for [ox, oy, ow, oh] in [outer, pass.bound()].into_iter().flatten() {
-                (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+            let Some((scissor, copy_px)) = effect_backdrop::slot_scissor(
+                instance,
+                draw_cfg,
+                origin,
+                size,
+                outer,
+                pass.bound(),
+            ) else {
+                i += 1;
+                continue;
+            };
+            // Coalesce consecutive disjoint bounded slots sharing a planned batch into ONE
+            // `ActivePass::split`, running all `EffectPhase::Backdrop` hooks before drawing each
+            // member (and any clean intervening draws) in painter order.
+            if instance.params[0] != 0.0
+                && let Some(first_copy) = copy_px
+                && let Some(batch_id) = self.effect_backdrop_batch_at(*at)
+                && i + 1 < end_idx
+                && self.effect_backdrop_batch_at(self.effects[i + 1].0) == Some(batch_id)
+            {
+                let mut members: Vec<(u32, &Instance, [u32; 4])> = Vec::with_capacity(4);
+                let mut copy_rects: Vec<[f32; 4]> = Vec::with_capacity(4);
+                members.push((*at, instance, scissor));
+                copy_rects.push(first_copy);
+                let mut j = i + 1;
+                while j < end_idx {
+                    let (nat, ninst) = &self.effects[j];
+                    if ninst.kind() == Some(Kind::BackdropBlur)
+                        || ninst.params[0] == 0.0
+                        || self.effect_backdrop_batch_at(*nat) != Some(batch_id)
+                    {
+                        break;
+                    }
+                    let ndraw = self.effect_backdrop_at(*nat);
+                    let in_bound = ndraw.and_then(|d| d.rect_px).is_some() || match pass.bound() {
+                        Some([bx, by, bw, bh]) => {
+                            let b = ninst.layer_bounds();
+                            let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
+                            !(x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32)
+                        }
+                        None => true,
+                    };
+                    if in_bound
+                        && let Some((nscissor, Some(ncopy))) = effect_backdrop::slot_scissor(
+                            ninst,
+                            ndraw,
+                            origin,
+                            size,
+                            outer,
+                            pass.bound(),
+                        )
+                    {
+                        members.push((*nat, ninst, nscissor));
+                        copy_rects.push(ncopy);
+                    }
+                    j += 1;
+                }
+                let backdrop = pass.split_for_backdrop_batch(
+                    self,
+                    &members,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    Some(&copy_rects),
+                    hook,
+                );
+                for (m_idx, &(mat, minstance, mscissor)) in members.iter().enumerate() {
+                    if m_idx > 0 {
+                        let unscaled = pass.is_unscaled_viewport();
+                        self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled);
+                        cursor = mat + 1;
+                    }
+                    pass.set_scissor(Some(mscissor), size);
+                    hook(EffectPhase::Draw(pass), &EffectSite {
+                        index: mat,
+                        instance: minstance,
+                        mark: effect_mark(minstance),
+                        data: minstance.uv,
+                        scale: minstance.params[3],
+                        opacity: minstance.fill[3],
+                        slant: minstance.border[2],
+                        format,
+                        origin,
+                        size,
+                        scissor: mscissor,
+                        in_layer: target.is_some(),
+                        srgb_blend: self.srgb_blend,
+                        backdrop,
+                        fade_stops: self.fade_stops,
+                    });
+                    pass.reset_render_state();
+                    pass.mark_translucent();
+                    pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
+                    pass.set_scissor(outer, size);
+                }
+                i = j;
+                continue;
             }
-            if x1 <= x0 || y1 <= y0 { continue; }
-            let scissor = [x0, y0, x1 - x0, y1 - y0];
+            let copy_single = copy_px.map(|r| [r]);
             let backdrop = if instance.params[0] != 0.0 {
-                pass.split_for_backdrop(self, *at, instance, format, origin, size, target.is_some(), scissor, hook)
+                pass.split_for_backdrop(
+                    self,
+                    *at,
+                    instance,
+                    format,
+                    origin,
+                    size,
+                    target.is_some(),
+                    scissor,
+                    copy_single.as_ref().map(|r| &r[..]),
+                    hook,
+                )
             } else {
                 None
             };
@@ -220,6 +255,7 @@ impl Renderer {
             pass.mark_translucent();
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
+            i += 1;
         }
         let unscaled = pass.is_unscaled_viewport();
         self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);
@@ -611,14 +647,7 @@ impl Renderer {
     /// renderer's descriptor-commit registry so independent `wgpu::Instance`s never share keys.
     #[inline]
     pub fn track_command_encoder(&self, encoder: wgpu::CommandEncoder) -> TrackedEncoder {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            TrackedEncoder::from_encoder_for(encoder, self.layers.descriptor_commit.tracked_table())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            TrackedEncoder::from_encoder(encoder)
-        }
+        TrackedEncoder::from_encoder_for(encoder, self.layers.descriptor_commit.tracked_table())
     }
 
     /// Submits a [`TrackedEncoder`] created via [`Self::create_command_encoder`] or
@@ -678,87 +707,6 @@ impl Renderer {
         self.uploads.pinned_budget_atlases.take_guard()
     }
 
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {
-        let ts = self.claim_active_gpu_timestamp_writes();
-        let owns_ring = ts.is_some();
-        if self.armed() && self.draw_armed_with_timed(encoder, view, None, ts.clone(), owns_ring) {
-            return;
-        }
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), ts, owns_ring, true);
-    }
-
-    /// Draws over what `view` already holds instead of clearing it (headless overlays).
-    pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Load, None, false, true);
-    }
-
-    pub fn draw_timed(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4], timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
-        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        let _ = self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), timestamps, false, true);
-    }
-
-    pub(crate) fn draw_load_inner(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
-        owns_ring: bool,
-        allow_cached_blur: bool,
-    ) -> Option<u64> {
-        rune_staging::track_encoder(encoder);
-        #[cfg(feature = "media")]
-        let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
-        let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), &mut |_, _| {});
-        let timestamps = timestamps.and_then(|mut t| {
-            if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
-            (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
-        });
-        if owns_ring {
-            self.frame_draw_counters.mark_timestamps_written();
-        }
-        let blurs = self.has_backdrop_blur();
-        let raw_range = 0..self.count;
-        let range = self.cleared_range(view, &load, self.format, raw_range.clone());
-        self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timestamps.clone(),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        if !blurs {
-            if range.is_empty() && range.end != self.count { return None; }
-            self.submit_uploads();
-            self.validate_layer_range(&range);
-            let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
-            self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
-            return None;
-        }
-        // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
-        let pass = pass.forget_lifetime();
-        let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
-        let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, self.format, &load, &raw_range, unscaled)).flatten();
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
-            .with_opaque(load_is_opaque(&load))
-            .with_unscaled_viewport(unscaled)
-            .with_root_clear_bits(root_clear_bits)
-            .with_cached_blur_epoch(cached_blur_epoch);
-        self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
-        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
-        drop(active);
-        if reused_blur { self.record_backdrop_blur_read(encoder); }
-        reused_epoch
-    }
 }
 
 /// Switches pipeline on `state` while preserving `bound_style_block` across compatible switches
@@ -779,9 +727,4 @@ fn set_pipeline_preserving_style_block(
         state.bound_style_block = None;
     }
     true
-}
-
-/// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
-fn load_is_opaque(load: &wgpu::LoadOp<wgpu::Color>) -> bool {
-    matches!(load, wgpu::LoadOp::Clear(c) if c.a >= 1.0)
 }

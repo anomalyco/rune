@@ -3,8 +3,9 @@
 # names, for the web, whose rasterizer reads neither. Every glyph, mapping, layout table and name
 # stays. IBM Plex Mono ships as is: its licence reserves the name "Plex" for unmodified fonts.
 # web/first/ holds the same faces cut to Latin, Greek and Cyrillic text, which a web app embeds
-# for its first frame; it fetches the full faces after that. Needs HarfBuzz's hb-subset (brew
-# install harfbuzz). Check with `cargo test -p rune --lib default_fonts full_faces`.
+# for its first frame; it fetches the full faces after that. Also syncs all 12 font and OFL-1.1
+# license files into crates/rune-text/assets/ so crate-local copies never drift. Needs HarfBuzz's
+# hb-subset (brew install harfbuzz). Check with `cargo test -p rune-text --lib default_fonts full_faces`.
 set -euo pipefail
 cd "$(dirname "$0")/../crates/rune/assets"
 mkdir -p web/first
@@ -20,4 +21,13 @@ for font in Inter-Regular Inter-Medium Inter-SemiBold; do
         --layout-features='*' --layout-scripts='*' --name-IDs='*' --name-languages='*' \
         --no-hinting -o "web/first/$font.ttf"
     echo "web/$font.ttf: $(wc -c < "$font.ttf" | tr -d ' ') -> $(wc -c < "web/$font.ttf" | tr -d ' ') bytes, first $(wc -c < "web/first/$font.ttf" | tr -d ' ')"
+done
+text_assets="../../rune-text/assets"
+mkdir -p "$text_assets/web/first"
+for rel in \
+    Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf \
+    IBMPlexMono-Regular.ttf Inter-LICENSE.txt IBMPlexMono-LICENSE.txt \
+    web/Inter-Regular.ttf web/Inter-Medium.ttf web/Inter-SemiBold.ttf \
+    web/first/Inter-Regular.ttf web/first/Inter-Medium.ttf web/first/Inter-SemiBold.ttf; do
+    cp "$rel" "$text_assets/$rel"
 done

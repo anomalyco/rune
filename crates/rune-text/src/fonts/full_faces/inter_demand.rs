@@ -1,18 +1,18 @@
 //! Demand-driven trigger for web's full Inter faces (`FILES`).
 //!
-//! When a web build with `embedded-fonts` registers the bundled cut-Inter faces as a fallback
+//! When a web build with `embedded-sans` registers the bundled cut-Inter faces as a fallback
 //! (because the app did not supply its own `"Inter"`), full Inter faces are fetched after Frame 1
 //! only once shaped text actually uses a cut-Inter face or falls through to any other face
 //! (another registered font, `.notdef`, or `platform_face`) on a run whose explicit un-suffixed
 //! family names `"Inter"`.
 
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use crate::TextSystem;
 
 /// Callback invoked when bundled cut-Inter demand latches after the web host is ready to fetch.
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 #[doc(hidden)]
@@ -29,7 +29,7 @@ pub type EmbeddedInterFetcher = Arc<dyn Fn() + Send + Sync>;
 
 /// One-shot demand latch and optional post-Frame-1 fetch hook for the bundled cut-Inter faces.
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 pub(crate) struct EmbeddedInterDemand {
@@ -38,7 +38,7 @@ pub(crate) struct EmbeddedInterDemand {
 }
 
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 impl EmbeddedInterDemand {
@@ -86,30 +86,30 @@ impl EmbeddedInterDemand {
 }
 
 /// Process-wide demand latch for the bundled cut-Inter faces on web.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 static EMBEDDED_INTER: EmbeddedInterDemand = EmbeddedInterDemand::new();
 
 /// The full faces' files, which a web build serves beside its `app.js`.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 #[doc(hidden)]
 pub const FILES: &[&str] = &["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
 
 /// Latches demand for the full Inter faces once shaped text uses cut-Inter or names Inter.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 pub(crate) fn request_embedded_inter() -> bool {
     EMBEDDED_INTER.request()
 }
 
 /// Installs the post-Frame-1 fetch hook invoked when cut-Inter demand latches (or immediately
 /// if demand already latched during Frame 1).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 #[doc(hidden)]
 pub fn set_embedded_inter_fetcher(hook: EmbeddedInterFetcher) {
     EMBEDDED_INTER.set_fetcher(hook);
 }
 
 /// Whether shaped text has demanded the full Inter faces.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
 #[doc(hidden)]
 pub fn embedded_inter() -> bool {
     EMBEDDED_INTER.is_requested()
@@ -120,7 +120,7 @@ impl TextSystem {
     /// bundled cut-Inter face or fell through to any other face while the caller explicitly named
     /// `"Inter"`.
     #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         test,
     ))]
     pub(crate) fn check_embedded_inter_demand(
@@ -143,7 +143,7 @@ impl TextSystem {
             }
             return;
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"))]
         {
             if self.isolated || embedded_inter() {
                 return;
@@ -152,14 +152,14 @@ impl TextSystem {
                 request_embedded_inter();
             }
         }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans")))]
         {
             let _ = (layout, text, style, spans, flat_styles);
         }
     }
 
     #[cfg(not(any(
-        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         test,
     )))]
     #[inline]
@@ -174,7 +174,7 @@ impl TextSystem {
     }
 
     #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         test,
     ))]
     fn layout_demands_embedded_inter(
@@ -217,7 +217,7 @@ impl TextSystem {
     }
 
     #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         test,
     ))]
     fn slot_names_inter(&self, mono: bool) -> bool {
@@ -227,7 +227,8 @@ impl TextSystem {
         if css_list_names_inter(&self.families.1) {
             return true;
         }
-        self.slot_system_mono[1]
+        !cfg!(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))
+            && self.slot_system_mono[1]
             && self.system_mono.as_deref().unwrap_or_default().is_empty()
             && !parley::FontFamilyName::parse_css_list(&self.families.1)
                 .flatten()
@@ -236,7 +237,7 @@ impl TextSystem {
     }
 
     #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         test,
     ))]
     fn explicit_family_names_inter(
@@ -279,7 +280,7 @@ impl TextSystem {
 }
 
 #[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     test,
 ))]
 fn css_list_names_inter(list: &str) -> bool {

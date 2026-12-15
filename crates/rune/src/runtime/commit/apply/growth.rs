@@ -2,6 +2,12 @@
 //! `GrowTrack`s, closing/reopening folds, reorder jumps and live-growth row tracking.
 use super::*;
 
+mod helpers;
+pub(super) mod nested;
+
+pub(in crate::runtime::commit) use helpers::{resolve_margin_len, resolve_stack_margins};
+use helpers::{apply_causal_pinned_deltas, merge_growth_order, rides_from_end};
+
 impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_growth_stacks(
@@ -12,7 +18,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -22,10 +28,12 @@ impl RuntimeCore {
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
         exit_parents: &mut HashSet<NodeId>,
     ) {
-        for &c in growth_indices {
+        // Process bottom-up so inner stacks publish their presented extents before enclosing rows
+        // compute `nested_deficits` and delegate nested motion to inner stacks.
+        for &c in growth_indices.iter().rev() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, unseen_ids,
+                c, nodes, taffy, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -40,7 +48,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -78,12 +86,13 @@ impl RuntimeCore {
                     })
             })
         });
-        let reader = self.commit.virtuals.get(nodes[c].path.as_str())
+        let (reader, viewport_pinned) = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
             .and_then(|v| {
                 let scroll_idx = std::iter::successors(Some(c), |&p| nodes[p].parent())
                     .find(|&p| nodes[p].path == v.scroll_path)?;
                 let s = self.scroll.scrolls.get(&nodes[scroll_idx].id)?;
+                let pinned = !v.horizontal && s.pinned();
                 let (_, list_pinned) = virtual_list::enclosing_growth::at_in_tree(
                     nodes,
                     c,
@@ -91,12 +100,17 @@ impl RuntimeCore {
                     Some(&self.motion),
                     v,
                     if v.horizontal { s.x.offset } else { s.offset },
-                    !v.horizontal && s.pinned(),
+                    pinned,
                     virtual_list::enclosing_growth::TreeGrowthMode::Applied,
                 );
-                Some(!list_pinned)
+                let tail_pinned = pinned
+                    && !v.passed()
+                    && (v.viewport <= 0.0 || v.tail < f64::from(v.viewport))
+                    && v.mounted_row_range().end >= v.row_count();
+                let reader = !(list_pinned || tail_pinned);
+                Some((reader, pinned))
             })
-            .unwrap_or(false);
+            .unwrap_or_default();
         let reading = reader && !revealed_now;
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
@@ -122,6 +136,32 @@ impl RuntimeCore {
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
+        let scale_changed = stack.pinned_scale != scale;
+        if first || !existed || concealing {
+            stack.nested_deficits.clear();
+        }
+        if first || !existed || concealing || scale_changed {
+            stack.pinned_lead = 0.0;
+            stack.pinned_after.clear();
+            stack.layout_slots.clear();
+            stack.prev_gap = 0.0;
+            stack.pinned_scale = scale;
+        }
+        let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
+            .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
+            .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
+            .filter(|st| st.pinned())
+            .and_then(|st| st.prev_layout_overflow);
+        let track_pinned_causal = pinned_budget.is_some()
+            && existed && !first && !concealing && !scale_changed && !self.reduced_motion;
+        let (mut local_spare, mut local_avail) = match pinned_budget {
+            Some(ov) if track_pinned_causal => ((-ov).max(0.0), ov.max(0.0)),
+            _ => (0.0, 0.0),
+        };
+        let prev_gap = stack.prev_gap;
+        let mut live_slot_count = stack.layout_slots.len();
+        let mut causal_deltas: Vec<(NodeId, f64)> = Vec::new();
         scratch.new_ids.clear();
         scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
         let new_ids = &scratch.new_ids;
@@ -163,7 +203,7 @@ impl RuntimeCore {
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
-        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
+        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old, prev_surviving| {
             // A refresh may cut new removals, but an exit already owns its space through
             // the last closing sample, even when the remaining ink has faded out.
             if existed && !replaced && !concealing && !self.reduced_motion && !is_mounted_out_of_flow(old)
@@ -171,32 +211,81 @@ impl RuntimeCore {
             {
                 return true;
             }
-            if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !is_mounted_out_of_flow(old) && !(is_virtual && unseen_ids.contains(&old)) {
+            let prev_d = if stack.nested_deficits.is_empty() {
+                0.0
+            } else {
+                stack.nested_deficits.get(&old).copied().unwrap_or(0.0)
+            };
+            let old_g = self.motion.grows.get(&old).map(|g| {
+                ((f64::from(g.h) - prev_d).max(0.0) as f32, g.glide().is_some())
+            });
+            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01)
+                && existed
+                && (!cut || live_rows.is_some())
+                && !replaced
+                && !is_mounted_out_of_flow(old)
+                && !(is_virtual
+                    && !drew_nothing.is_empty()
+                    && scratch
+                        .old_finder
+                        .find(&self.tree.nodes, old)
+                        .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false)))
+            {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
                 // something to fade; without ink under an unprompted commit nothing would show
                 // in the held space, so it starts closing at once.
-                let hold = if g.glide().is_some() || (cut && !ink) { 0.0 } else { 0.15 };
+                let hold = if has_glide || (cut && !ink) { 0.0 } else { 0.15 };
                 if hold > 0.0 && cut { exit_parents.insert(cid); }
                 let newly_closing = !stack.closing.contains_key(&old);
-                if g.glide().is_some() && newly_closing { shut.push(old); }
+                if has_glide && newly_closing { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
-                if newly_closing && !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
-                    let (eff_top, eff_bottom) = prev.effective(g.h);
-                    if eff_top != 0.0 || eff_bottom != 0.0 {
-                        stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, g.h));
-                    } else {
-                        stack.margins.remove(&old);
+                if newly_closing {
+                    if !stack.nested_deficits.is_empty()
+                        && let Some(d) = stack.nested_deficits.remove(&old)
+                        && d.abs() > 1e-6
+                        && let Some(gm) = self.motion.grows.get_mut(&old)
+                    {
+                        let presented = (gm.exact_h() - d).max(0.0);
+                        gm.set_exact_h(presented);
+                        gm.target = presented as f32;
+                        gm.v = 0.0;
+                    }
+                    if let Some(prev_slot) = stack.layout_slots.remove(&old) {
+                        let gap_term = if live_slot_count > 1 { f64::from(prev_gap) } else { 0.0 };
+                        live_slot_count = live_slot_count.saturating_sub(1);
+                        if track_pinned_causal {
+                            causal_deltas.push((old, -(prev_slot + gap_term)));
+                        }
+                    }
+                    if !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
+                        let (eff_top, eff_bottom) = prev.effective(eff_h);
+                        if eff_top != 0.0 || eff_bottom != 0.0 {
+                            stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, eff_h));
+                        } else {
+                            stack.margins.remove(&old);
+                        }
                     }
                 }
                 true
             } else {
-                self.motion.grows.remove(&old);
+                if self.motion.grows.remove(&old).is_some_and(|g| g.h <= 0.01)
+                    && !stack.shut_exits.contains(&old)
+                {
+                    stack.shut_exits.push(old);
+                }
                 stack.closing.remove(&old);
+                if !stack.nested_deficits.is_empty() {
+                    stack.nested_deficits.remove(&old);
+                }
+                if stack.layout_slots.remove(&old).is_some() {
+                    live_slot_count = live_slot_count.saturating_sub(1);
+                }
                 if !stack.margins.is_empty() {
                     stack.margins.remove(&old);
                 }
+                Stack::fold_retired_pinned_after(&mut stack.pinned_after, &mut stack.pinned_lead, old, prev_surviving);
                 false
             }
         });
@@ -205,7 +294,7 @@ impl RuntimeCore {
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
         stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
-        let mut resolved_margins = Vec::new();
+        let mut resolved_margins = apply_scratch::take_cleared(&mut scratch.resolved_margins);
         let (pad_top, pad_bottom) = resolve_stack_margins(
             c,
             rows,
@@ -233,11 +322,13 @@ impl RuntimeCore {
             || concealing
             || nodes[c].instant_changes();
         let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
+        let (mut any_nested_moving, mut any_nested_growing) = (false, false);
         for (k, &j) in rows.iter().enumerate() {
             let id = nodes[j].id;
             let layout_h = nodes[j].target[3] - nodes[j].target[1];
             let mut h = layout_h;
             let was_closing = stack.closing.remove(&id).is_some();
+            if !stack.shut_exits.is_empty() { stack.shut_exits.retain(|&s| s != id); }
             let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
             stack.tops.insert(id, nodes[j].target[1] - ctop);
             let streaming = nodes[j].streaming();
@@ -275,11 +366,29 @@ impl RuntimeCore {
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
             let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
-            let glide = nodes[j].glide.map(|s| (s, self.fold_limit(id, j, hidden.is_some(), &mut scratch.old_finder)));
+            let glide = nodes[j].glide.map(|s| (s, self.fold_limit_for(nodes, c, j, h, hidden.is_some(), &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
             let loop_lead = self.motion.loop_lead();
+            let prev_d = if stack.nested_deficits.is_empty() {
+                0.0
+            } else {
+                stack.nested_deficits.get(&id).copied().unwrap_or(0.0)
+            };
+            let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
+                nested::compute_nested_growth_deficit(
+                    nodes,
+                    nodes.len(),
+                    taffy,
+                    &self.commit.virtuals,
+                    &self.motion,
+                    |nid| self.is_exiting(nid),
+                    j,
+                )
+            } else {
+                (0.0, false, false)
+            };
             let is_new = !self.motion.grows.contains_key(&id);
             let grow_new_in_fold = is_new && in_active_fold && !explicit_instant && !resized && !row_reading;
             let g = self.motion.grows.entry(id).or_insert_with(|| {
@@ -295,20 +404,39 @@ impl RuntimeCore {
             // (`row_reading`), while explicit `Commit::Instant`, `Commit::Settle`, window resizes
             // (even at unchanged target height), concealing, and `reduced_motion` snap immediately.
             let active_fold = g.glide().is_some() && g.moving();
+            let nested_fold = !is_new && g.glide().is_some() && in_active_fold;
+            let pinned_fold = viewport_pinned && !is_new && g.glide().is_some();
             let preserve_unprompted = active_fold
                 || grow_new_in_fold
                 || (in_active_fold && g.moving())
+                || nested_moving
+                || cur_d.abs() > 1e-4
+                || prev_d.abs() > 1e-4
                 || (self.commit.watch.cause == CommitWhy::VIRTUAL && g.moving());
             let row_instant = if preserve_unprompted { explicit_instant } else { instant };
             let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             let snap_resized_fold = resized && active_fold;
-            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold);
+            let snapped = tx.commit.lands()
+                || !existed
+                || first
+                || self.reduced_motion
+                || snap_change
+                || snap_resized_fold
+                || (row_reading && !active_fold && !nested_fold && !pinned_fold);
             if snapped {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
                 stack.slides.land(id);
             } else {
+                // Delegate descendant growth-stack height deltas to the inner stack before
+                // retargeting `g`, so an enclosing row neither double-springs nor clips stationary
+                // siblings below an inner fold.
+                let delta_d = cur_d - prev_d;
+                if !is_new && delta_d.abs() > 1e-6 {
+                    g.set_exact_h((g.exact_h() + delta_d).max(0.0));
+                    g.target = (f64::from(g.target) + delta_d).max(0.0) as f32;
+                }
                 // Only a width/scale rewrap may shrink an active streaming row, including
                 // when fresh text arrives in the same frame as the resize.
                 let t = if streaming && !self.commit.relayout && stack.width_hold.may_shrink(now) { h.max(g.h.min(g.target)) } else { h };
@@ -324,7 +452,8 @@ impl RuntimeCore {
                     let lifted = g.lift() > 0.0;
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
-                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    let prev_delegated = (-prev_d).max(0.0) as f32;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 } + prev_delegated;
                     if (t - g.target).abs() > 1e-4
                         && !g.moving()
                         && g.paced()
@@ -344,13 +473,40 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
-                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
+                    if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5) {
+                        self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene);
+                    }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }
                 }
             }
+            if cur_d.abs() > 1e-6 {
+                stack.nested_deficits.insert(id, cur_d);
+            } else if !stack.nested_deficits.is_empty() {
+                stack.nested_deficits.remove(&id);
+            }
+            any_nested_moving |= nested_moving;
+            any_nested_growing |= nested_growing;
             let (resolved_mt, resolved_mb) = resolved_margins.get(k).copied().unwrap_or((0.0, 0.0));
+            let new_slot = f64::from(layout_h) + f64::from(resolved_mt) + f64::from(resolved_mb);
+            let prev_slot = stack.layout_slots.insert(id, new_slot);
+            if prev_slot.is_none() {
+                live_slot_count += 1;
+            }
+            if track_pinned_causal && !snapped {
+                let animated_new = is_new && !nodes[j].virtual_mount() && (!cut || live || grow_new_in_fold);
+                let dh = match prev_slot {
+                    Some(ps) => new_slot - ps,
+                    None if was_closing || animated_new => {
+                        new_slot + if live_slot_count > 1 { f64::from(stack.gap) } else { 0.0 }
+                    }
+                    None => 0.0,
+                };
+                if dh.abs() > 1e-6 {
+                    causal_deltas.push((id, dh));
+                }
+            }
             if resolved_mt == 0.0 && resolved_mb == 0.0 {
                 if !stack.margins.is_empty() {
                     stack.margins.remove(&id);
@@ -440,19 +596,30 @@ impl RuntimeCore {
         {
             self.scroll.requests.step(requests::Event::NewTail { viewport: &nodes[s].path, key: &nodes[last].path });
         }
-        stack.growing = order.iter().any(|r| {
-            self.motion.grows.get(r).is_some_and(|g| stack.row_growing(r, g))
-        });
+        stack.growing = any_nested_growing
+            || order.iter().any(|r| {
+                self.motion.grows.get(r).is_some_and(|g| stack.row_growing(r, g))
+            });
         stack.moving = stack.growing
+            || any_nested_moving
             || !stack.pending_heights.is_empty()
             || !stack.closing.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
+        if !stack.nested_deficits.is_empty() {
+            stack.nested_deficits.retain(|id, _| new_set.contains(id));
+        }
+        if !causal_deltas.is_empty() {
+            apply_causal_pinned_deltas(&order, &causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+        }
+        stack.layout_slots.retain(|id, _| new_set.contains(id));
+        stack.prev_gap = stack.gap;
         if !stack.margins.is_empty() {
             stack.margins.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         }
         let new_margins = &stack.margins;
+        let nested_deficits = &stack.nested_deficits;
         let old_order = &stack.order;
         let gap = stack.gap;
         stack.reorder.measure(
@@ -460,7 +627,12 @@ impl RuntimeCore {
             old_order,
             &order,
             gap,
-            |id| self.motion.grows.get(&id).map(|g| g.h),
+            |id| {
+                self.motion.grows.get(&id).map(|g| {
+                    let nested_d = nested_deficits.get(&id).copied().unwrap_or(0.0);
+                    (f64::from(g.h) - nested_d).max(0.0) as f32
+                })
+            },
             |id| {
                 if prev_margins.is_empty() {
                     return (0.0, 0.0);
@@ -500,261 +672,13 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
-        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear();
-        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds) = (opened, shut, reopened, held_folds);
+        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear(); resolved_margins.clear();
+        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds, scratch.resolved_margins) = (opened, shut, reopened, held_folds, resolved_margins);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }
 }
 
-#[inline]
-pub(in crate::runtime::commit) fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
-    match raw.tag() {
-        taffy::style::CompactLength::LENGTH_TAG => {
-            let v = raw.value();
-            (if v.is_finite() { v } else { 0.0 }, false)
-        }
-        taffy::style::CompactLength::PERCENT_TAG => {
-            let v = raw.value() * basis;
-            (if v.is_finite() { v } else { 0.0 }, false)
-        }
-        taffy::style::CompactLength::AUTO_TAG => (0.0, true),
-        _ => (0.0, false),
-    }
-}
-
-/// Resolves each in-flow row's vertical margins `(top, bottom)` against container `c`'s inner
-/// width, reconciles adjacent row separations (`margin: auto`, `space-between`/`around`/`evenly`,
-/// block margin collapse), and separates container `pad_top` / `pad_bottom` from outer child
-/// margins. Leaves `out` empty when every row resolves to `(0.0, 0.0)` so zero-margin stacks
-/// allocate nothing.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::commit) fn resolve_stack_margins(
-    c: usize,
-    rows: &[usize],
-    nodes: &[Node],
-    taffy: &LayoutEngine,
-    tables: &types::NodeTables,
-    gap: f32,
-    prev_pad_top: f32,
-    existed: bool,
-    out: &mut Vec<(f32, f32)>,
-) -> (f32, f32) {
-    out.clear();
-    let ctop = nodes[c].target[1];
-    let c_inset = tables.node_inset(&nodes[c]);
-    if rows.is_empty() {
-        let pad_top = if existed { prev_pad_top } else { c_inset[1] };
-        let pad_bottom = nodes[c].target[3] - ctop - pad_top;
-        return (pad_top, pad_bottom);
-    }
-    let margin_basis = (nodes[c].local.w - c_inset[0] - c_inset[2]).max(0.0);
-
-    let mut any_non_zero = false;
-    let mut prev_bottom = 0.0f32;
-    let mut prev_target_bottom = 0.0f32;
-    for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
-        let (mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
-        let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
-        if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
-            any_non_zero = true;
-            break;
-        }
-        if k > 0 {
-            let actual_sep = nodes[j].target[1] - prev_target_bottom;
-            let extra = actual_sep - (prev_bottom + gap + mt);
-            if extra.abs() > 1e-4 {
-                any_non_zero = true;
-                break;
-            }
-        }
-        prev_bottom = mb;
-        prev_target_bottom = nodes[j].target[3];
-    }
-
-    if !any_non_zero {
-        let pad_top = nodes[rows[0]].target[1] - ctop;
-        let pad_bottom = nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3];
-        return (pad_top, pad_bottom);
-    }
-
-    out.reserve(rows.len());
-    let mut prev_mb_auto = false;
-    for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
-        let (mut mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
-        let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
-        if k > 0 {
-            let actual_sep = nodes[j].target[1] - nodes[rows[k - 1]].target[3];
-            let extra = actual_sep - (out[k - 1].1 + gap + mt);
-            if extra.abs() > 1e-4 {
-                if prev_mb_auto && !mt_auto {
-                    out[k - 1].1 += extra;
-                } else {
-                    mt += extra;
-                }
-            }
-        }
-        out.push((mt, mb));
-        prev_mb_auto = mb_auto;
-    }
-
-    let first_mt = out[0].0;
-    let last_mb = out[rows.len() - 1].1;
-    let pad_top = (nodes[rows[0]].target[1] - ctop) - first_mt;
-    let pad_bottom = (nodes[c].target[3] - nodes[rows[rows.len() - 1]].target[3]) - last_mb;
-    (pad_top, pad_bottom)
-}
-
-/// Above this combined row count, `merge_growth_order` tracks emitted ids in `order_seen` to avoid
-/// O(R²) `Vec::contains` scans while preserving exact element order and duplicate semantics.
-const ORDER_SET_THRESHOLD: usize = 8;
-
-#[inline]
-fn push_unique_order(order: &mut Vec<NodeId>, seen: &mut Option<&mut HashSet<NodeId>>, id: NodeId) {
-    let novel = match seen {
-        Some(set) => set.insert(id),
-        None => !order.contains(&id),
-    };
-    if novel {
-        order.push(id);
-    }
-}
-
-/// Merges `old_order` with `new_ids`, keeping removed rows where `on_removed(old)` returns `true`
-/// (preserving the unconditional push of kept leaving rows) and deduplicating all present rows in
-/// first-seen order.
-fn merge_growth_order(
-    old_order: &[NodeId],
-    new_ids: &[NodeId],
-    new_set: &HashSet<NodeId>,
-    order: &mut Vec<NodeId>,
-    order_seen: &mut HashSet<NodeId>,
-    mut on_removed: impl FnMut(NodeId) -> bool,
-) {
-    order.clear();
-    order.reserve(new_ids.len() + 4);
-    let mut seen = if old_order.len() + new_ids.len() > ORDER_SET_THRESHOLD {
-        order_seen.clear();
-        order_seen.reserve(old_order.len() + new_ids.len());
-        Some(order_seen)
-    } else {
-        None
-    };
-    let mut ni = 0;
-    for &old in old_order {
-        if new_set.contains(&old) {
-            while ni < new_ids.len() && new_ids[ni] != old {
-                push_unique_order(order, &mut seen, new_ids[ni]);
-                ni += 1;
-            }
-            push_unique_order(order, &mut seen, old);
-            ni += 1;
-        } else if on_removed(old) {
-            if let Some(set) = seen.as_deref_mut() {
-                set.insert(old);
-            }
-            order.push(old);
-        }
-    }
-    for &id in &new_ids[ni.min(new_ids.len())..] {
-        push_unique_order(order, &mut seen, id);
-    }
-    if let Some(set) = seen {
-        set.clear();
-    }
-}
-
-/// Whether a row growing at a pinned end rides up from its bottom (`ride_from_end`): a fold
-/// opening from rest or again while lifted. A streaming row, or one still climbing off its
-/// stream, follows its fill from the top instead; riding it would fight the pace.
-fn rides_from_end(g: &GrowTrack) -> bool {
-    !g.streaming && !g.paced() && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::growth::{FoldGlide, GrowTrack};
-    use rune_motion::Spring;
-
-    fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<NodeId>) -> Vec<NodeId> {
-        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
-        let mut order = Vec::new();
-        let mut ni = 0;
-        for &old in old_order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if keep_removed.contains(&old) {
-                order.push(old);
-            }
-        }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
-        order
-    }
-
-    #[test]
-    fn a_streaming_or_paced_row_never_rides_the_end() {
-        let fold = Some((FoldGlide { spring: Spring::new(0.18, 0.0), feather: None }, 900.0));
-        let mut g = GrowTrack::settled(640.0);
-        g.set_kind(false, true, fold);
-        g.retarget(120.0);
-        g.hide_above(12.0);
-        assert!(g.lift() > 0.0 && rides_from_end(&g), "a lifted fold does ride the end");
-        g.set_kind(true, false, fold);
-        assert!(g.lift() > 0.0 && !rides_from_end(&g), "a streaming row keeps its lift but never rides the end: {g:?}");
-        g.set_kind(false, true, fold);
-        assert!(g.paced() && !rides_from_end(&g), "a row still climbing off its stream never rides the end");
-    }
-
-    #[test]
-    fn merge_growth_order_matches_linear_dedupe_across_threshold() {
-        let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
-        let cases: Vec<(Vec<NodeId>, Vec<NodeId>, Vec<NodeId>)> = vec![
-            // Empty / small (<= ORDER_SET_THRESHOLD)
-            (ids(&[]), ids(&[1, 2, 1, 3]), ids(&[])),
-            (ids(&[1, 2, 3, 4]), ids(&[4, 2, 5, 1]), ids(&[3])),
-            // Boundary (old + new == 8 vs 9)
-            (ids(&[1, 2, 3, 4]), ids(&[3, 1, 5, 4]), ids(&[2])),
-            (ids(&[1, 2, 3, 4, 5]), ids(&[4, 2, 6, 1]), ids(&[3, 5])),
-            // Duplicate leaving rows, duplicate new rows, and interleaved reorders (> threshold)
-            (
-                ids(&[10, 20, 30, 30, 40, 50, 60, 70]),
-                ids(&[99, 60, 20, 20, 88, 10, 40, 77, 10]),
-                ids(&[30, 70]),
-            ),
-            // Large reversed & interleaved stack with partial removals
-            (
-                (0u64..120).map(NodeId).collect(),
-                (0u64..120).rev().filter(|x| x % 3 != 0).chain(200..240).map(NodeId).collect(),
-                (0u64..120).filter(|x| x % 6 == 0).map(NodeId).collect(),
-            ),
-        ];
-        let mut order = Vec::new();
-        let mut order_seen = HashSet::default();
-        for (old_order, new_ids, kept) in cases {
-            let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
-            let keep_set: HashSet<NodeId> = kept.iter().copied().collect();
-            let expected = naive_merge(&old_order, &new_ids, &keep_set);
-            merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id| {
-                keep_set.contains(&id)
-            });
-            assert_eq!(order, expected, "mismatch for old={} new={}", old_order.len(), new_ids.len());
-            assert!(order_seen.is_empty(), "scratch set cleared after merge");
-        }
-    }
-}
+#[path = "growth_tests.rs"]
+mod tests;

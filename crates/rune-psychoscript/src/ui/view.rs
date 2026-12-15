@@ -426,19 +426,19 @@ fn hash_version(
 }
 
 pub(crate) fn mix(version: u64, salt: u64) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (version, salt).hash(&mut h);
     h.finish()
 }
 
 pub(crate) fn mix_version(version: u64, salt: u64, generation: u64) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (version, salt, generation).hash(&mut h);
     h.finish()
 }
 
 pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: Option<u64>) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (salt, dark, reduced_motion, event_tag).hash(&mut h);
     h.finish()
 }

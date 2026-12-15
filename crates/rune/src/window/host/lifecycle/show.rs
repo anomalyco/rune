@@ -131,7 +131,27 @@ impl Host {
                     if reveal == Reveal::Open && let Some(w) = &self.win {
                         restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
                     }
+                    #[cfg(x11)]
+                    if !self.wayland
+                        && self.linux_window.skip_taskbar
+                        && let Some(w) = &self.win
+                    {
+                        let level = if self.options.always_on_top {
+                            winit::window::WindowLevel::AlwaysOnTop
+                        } else {
+                            winit::window::WindowLevel::Normal
+                        };
+                        crate::platform::x11::skip_taskbar::apply_before_remap(&w.window, true, level);
+                    }
                     if let Some(w) = &mut self.win { w.show(focus); }
+                    #[cfg(x11)]
+                    if !self.wayland
+                        && self.linux_window.skip_taskbar
+                        && self.options.always_on_top
+                        && let Some(w) = &self.win
+                    {
+                        w.window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+                    }
                     #[cfg(target_os = "windows")]
                     if let Some(w) = &self.win {
                         crate::platform::win32::apply_window_skip_taskbar(&w.window, &self.windows_window);
@@ -246,11 +266,11 @@ impl Host {
     /// Whether `--inspect-background` currently locks this window out of foreground activation.
     #[inline]
     pub(in crate::window) fn inspect_background_locked(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         {
             self.inspect.background_lock
         }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             false
         }

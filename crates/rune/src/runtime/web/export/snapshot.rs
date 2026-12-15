@@ -27,6 +27,54 @@ pub(crate) type StaticHtmlReadFn = Box<
     ),
 >;
 
+type StaticHtmlSnapshotFn =
+    fn(&RuntimeCore, StaticHtmlOptions) -> Result<StaticHtmlSnapshot, StaticHtmlError>;
+
+static STATIC_HTML_SNAPSHOT_HOOK: std::sync::OnceLock<StaticHtmlSnapshotFn> =
+    std::sync::OnceLock::new();
+
+/// Registers the static-HTML snapshot builder on first [`Tx::snapshot_static_html`] /
+/// [`Tx::snapshot_static_html_erased`] use so `RuntimeCore::run_pick_reads` does not root
+/// `runtime::web::export` (and transitively `runtime::web::a11y`) into native apps that never
+/// capture static HTML snapshots.
+#[inline]
+pub(crate) fn register_static_html_snapshot() {
+    if STATIC_HTML_SNAPSHOT_HOOK.get().is_some() {
+        return;
+    }
+    register_static_html_snapshot_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_static_html_snapshot_cold() {
+    STATIC_HTML_SNAPSHOT_HOOK
+        .set(RuntimeCore::snapshot_static_html as StaticHtmlSnapshotFn)
+        .ok();
+}
+
+/// Dispatches a queued [`PickRead::StaticHtml`](crate::el::PickRead::StaticHtml) read through the
+/// lazily registered snapshot builder.
+#[inline]
+pub(crate) fn dispatch_static_html_snapshot(
+    rt: &RuntimeCore,
+    opts: StaticHtmlOptions,
+) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
+    let Some(run) = STATIC_HTML_SNAPSHOT_HOOK.get().copied() else {
+        debug_assert!(
+            false,
+            "PickRead::StaticHtml dispatched without STATIC_HTML_SNAPSHOT_HOOK registered"
+        );
+        return Err(StaticHtmlError::Empty);
+    };
+    run(rt, opts)
+}
+
+#[cfg(test)]
+pub(crate) fn static_html_snapshot_hook_registered() -> bool {
+    STATIC_HTML_SNAPSHOT_HOOK.get().is_some()
+}
+
 /// Configuration for capturing a static `[data-rune-static]` first-frame snapshot at runtime.
 ///
 /// Contents of [`El::secure`](crate::El::secure) elements (including password fields, whether

@@ -4,6 +4,8 @@ use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift}
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
+use crate::render::{KIND_LAYER, KIND_LAYER_END};
+#[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
@@ -16,15 +18,14 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 pub(in crate::runtime::paint::keep) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
-        if rec.capture_slot != owner_slot { continue; }
-        for v in rec.inst.iter_mut() { if *v as usize > start { *v -= 1; } }
-        if rec.inst[0] < rec.inst[1] && (rec.inst[1] as usize) > start { rec.keep = false; }
+        if rec.capture_slot() != owner_slot { continue; }
+        rec.unmark_inst_after(&mut k.rec_extras, start);
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
-    assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
+    assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
 impl PaintKeep {
@@ -40,13 +41,13 @@ impl PaintKeep {
 
     #[inline]
     pub(in crate::runtime::paint) fn recording_header(&self, i: usize) -> Option<(u32, u64)> {
-        self.recording.then(|| self.recs.get(i).map(|r| (r.inst[0], r.inh))).flatten()
+        self.recording.then(|| self.recs.get(i).map(|r| (r.inst_start, r.inh))).flatten()
     }
 
     #[inline]
     pub(in crate::runtime::paint) fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
         let r = self.recs.get(i)?;
-        Some((r.id, r.end, r.inst, r.inh, r.keep))
+        Some((r.id, r.end, r.inst(&self.rec_extras), r.inh, r.keep()))
     }
 
     /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
@@ -63,8 +64,8 @@ impl PaintKeep {
         let target = u32::try_from(instance_index).ok()?;
         let mut best: Option<(usize, u32)> = None;
         for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
-            if rec.id != node.id || rec.capture_slot != 0 { continue; }
-            let [start, end] = rec.inst;
+            if rec.id != node.id || rec.capture_slot() != 0 { continue; }
+            let [start, end] = rec.inst(&self.rec_extras);
             if start <= target && target < end {
                 let span = end - start;
                 if best.is_none_or(|(best_i, best_span)| span < best_span || (span == best_span && i > best_i)) {
@@ -91,16 +92,17 @@ impl RuntimeCore {
         let k = &mut self.paint.keep;
         if delta != 0 {
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
-                if rec.capture_slot != 0 { continue; }
+                if rec.capture_slot() != 0 { continue; }
                 if r_idx < i {
                     if rec.end as usize > i {
-                        rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                        let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
+                        rec.set_inst_end(&mut k.rec_extras, new_end);
                     }
                 } else if r_idx == i {
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                    let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
+                    rec.set_inst_end(&mut k.rec_extras, new_end);
                 } else {
-                    rec.inst[0] = (rec.inst[0] as isize + delta) as u32;
-                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                    rec.shift_inst(&mut k.rec_extras, delta);
                 }
             }
         }
@@ -121,9 +123,11 @@ impl RuntimeCore {
         }
         if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
+            k.recs[i].set_layout_vis(false);
             let mut cur = self.tree.nodes[i].parent();
             while let Some(p) = cur {
                 k.shift[p].flags &= !shift::SHIFT_VIS;
+                k.recs[p].set_layout_vis(false);
                 cur = self.tree.nodes[p].parent();
             }
         }
@@ -166,16 +170,20 @@ impl RuntimeCore {
             shift::check_shifted(self, r, o, plan);
             return;
         }
+        if let Some(plan) = self.paint.keep.verify_layout_shift.get(r).copied().flatten() {
+            super::layout_shift::check_layout_shifted(self, r, o, plan);
+            return;
+        }
         let k = &self.paint.keep;
         let (now, was) = (k.recs[r], k.prev[o]);
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
-        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst[0], &self.instances[range(now.inst)], prev.instances) { differ.push("instances"); }
+        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         let len = k.end[r] as usize - r;
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
-        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
+        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
         if self.tree.has_sticky && (0..len).any(|d| self.scroll.sticky_frame[r + d] != k.sticky_frame[o + d]) { differ.push("sticky frames"); }
         if self.hit.overlay_hits[range(now.overlay(&k.rec_extras))] != *prev.overlay { differ.push("overlay hits"); }
         self.check_kept_common_tails(r, now, was, &mut differ, false, true);
@@ -200,9 +208,9 @@ impl RuntimeCore {
     /// `keep_check` and `shift::check_shifted`, then records any mismatch.
     pub(in crate::runtime::paint::keep) fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        if self.track_marks && self.marks.get(range(now.inst)) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
         let k = &self.paint.keep;
-        if now.glyphs != was.glyphs { differ.push("glyph count"); }
+        if self.track_marks && self.marks.get(range(now.inst(&k.rec_extras))) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
+        if now.glyphs(&k.rec_extras) != was.glyphs(&k.prev_rec_extras) { differ.push("glyph count"); }
         if k.pages[range(now.pages(&k.rec_extras))] != k.prev_pages[range(was.pages(&k.prev_rec_extras))] { differ.push("atlas pages"); }
         let was_images = was.images(&k.prev_rec_extras);
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
@@ -210,6 +218,86 @@ impl RuntimeCore {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(shifted, path, differ);
         }
+    }
+
+    /// Debug builds: compares freshly painted instances byte-for-byte against a horizontally
+    /// layout-shifted subtree slice from `was`.
+    pub(in crate::runtime::paint::keep) fn instances_match_layout_shift(
+        &self,
+        o: usize,
+        len: usize,
+        now: PaintRec,
+        was: PaintRec,
+        sp: &shift::ShiftPlan,
+        outline_x_rebase: Option<(f32, f32, f32)>,
+    ) -> bool {
+        let prev_inst = prev_paint_slices(&self.paint, was).instances;
+        let resampled = self.resampled_was_instances_for_shift(o, len, was.inst_start, prev_inst);
+        let kept = resampled.as_deref().unwrap_or(prev_inst);
+        let now_inst = now.inst(&self.paint.keep.rec_extras);
+        let painted = &self.instances[now_inst[0] as usize..now_inst[1] as usize];
+        if painted.len() != kept.len() { return false; }
+        let has_inner = (sp.flags & shift::INNER_CLIP) != 0;
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        let mut depth = 0u32;
+        let ok = painted.iter().zip(kept).all(|(p, q)| {
+            let (mut exp, kind) = (*q, q.params[1]);
+            if kind == KIND_LAYER_END {
+                depth = depth.saturating_sub(1);
+            } else {
+                if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
+                    super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
+                }
+                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
+                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
+                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }
+                if kind == KIND_LAYER { depth += 1; }
+            }
+            bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
+        });
+        ok && depth == 0
+    }
+
+    /// Debug builds: strictly bit-exact (`to_bits()`) hit/wheel/overlay/help/drop rect verification
+    /// for horizontal layout-shifted reuse (no `near_rect` masking).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint::keep) fn check_layout_shifted_hits(
+        &self,
+        r: usize,
+        now: PaintRec,
+        was: PaintRec,
+        ddx: f32,
+        outer_clip: [f32; 4],
+        s: f32,
+        pow2: bool,
+        differ: &mut Vec<&'static str>,
+    ) {
+        let k = &self.paint.keep;
+        let prev = prev_paint_slices(&self.paint, was);
+        let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
+        let eq_node = |id: NodeId, a: [f32; 4], b: [f32; 4], for_hit: bool| {
+            let [x0, x1] = if pow2 {
+                [b[0] + ddx, b[2] + ddx]
+            } else {
+                match super::layout_shift::node_hit_x_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
+                    Some(bx) => bx,
+                    None => return false,
+                }
+            };
+            a.map(f32::to_bits) == [x0, b[1], x1, b[3]].map(f32::to_bits)
+        };
+        let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
+        let (ah, bh) = (&self.hit.hits[range(now_hits)], prev.hits);
+        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_node(i1, r1, r2, true)) { differ.push("hits"); }
+        let (aw, bw) = (&self.hit.wheel_hits[range(now.wheel(&k.rec_extras))], prev.wheel);
+        if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_node(i1, r1, r2, false)) { differ.push("wheel hits"); }
+        let (ao, bo) = (&self.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev.overlay);
+        if ao.len() != bo.len() || ao.iter().zip(bo).any(|(&r1, &r2)| r1.map(f32::to_bits) != [r2[0] + ddx, r2[1], r2[2] + ddx, r2[3]].map(f32::to_bits)) { differ.push("overlay hits"); }
+        let (ahp, bhp) = (&self.hit.help_hits[range(now.help(&k.rec_extras))], prev.help);
+        if ahp.len() != bhp.len() || ahp.iter().zip(bhp).any(|(&(i1, r1, s1, l1), &(i2, r2, s2, l2))| i1 != i2 || !eq_node(i1, r1, r2, false) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize || l1 != l2) { differ.push("help hits"); }
+        let (ad, bd) = (&self.hit.drop_hits[range(now.drop_hits(&k.rec_extras))], prev.drop);
+        if ad.len() != bd.len() || ad.iter().zip(bd).any(|(&(i1, r1, s1), &(i2, r2, s2))| i1 != i2 || !eq_node(i1, r1, r2, false) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize) { differ.push("drop hits"); }
     }
 
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.

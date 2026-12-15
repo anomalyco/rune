@@ -11,14 +11,14 @@ const WANTED: wgpu::Features = wgpu::Features::FLOAT32_FILTERABLE
     .union(wgpu::Features::SHADER_F16);
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
+    rune_core::task::block_on(instance().request_adapter(&Default::default())).expect("native Metal adapter")
 }
 
 fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
@@ -27,7 +27,7 @@ fn device_with(adapter: &wgpu::Adapter, required_features: wgpu::Features) -> (w
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with required features")
 }
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
@@ -122,6 +122,10 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     assert_eq!(features.contains(wgpu::Features::FLOAT32_FILTERABLE), supports_f32_filter);
     assert_eq!(features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE), supports_rg11);
     assert_eq!(features.contains(wgpu::Features::SHADER_F16), supports_f16);
+    assert_eq!(
+        features.contains(wgpu::Features::PIPELINE_CACHE),
+        super::device::supports_binary_archive(raw),
+    );
     assert_eq!(device.features(), features & WANTED);
     assert!(crate::backend::serves(&device, WANTED));
 
@@ -140,7 +144,7 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     assert_eq!(rg11.flags.contains(F::BLENDABLE | F::MULTISAMPLE_RESOLVE), supports_rg11);
 
     // Requesting a feature the native backend does not offer must fail cleanly.
-    let rejected = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let rejected = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::POLYGON_MODE_LINE,
         required_limits: adapter.limits(),
         ..Default::default()
@@ -701,9 +705,12 @@ fn run_f16_compute(device: &wgpu::Device, queue: &wgpu::Queue, input: &[u16]) ->
 
 #[test]
 fn shader_f16_msl_codegen_render_and_compute_match_wgpu_metal() {
-    let [vs_msl, fs_msl] = render_msl(F16_RENDER_WGSL, &[], (3, 0));
-    assert!(vs_msl.contains("half4"), "expected half4 in vertex MSL:\n{vs_msl}");
-    assert!(fs_msl.contains("half4"), "expected half4 in fragment MSL:\n{fs_msl}");
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        let [vs_msl, fs_msl] = render_msl(F16_RENDER_WGSL, &[], (3, 0));
+        assert!(vs_msl.contains("half4"), "expected half4 in vertex MSL:\n{vs_msl}");
+        assert!(fs_msl.contains("half4"), "expected half4 in fragment MSL:\n{fs_msl}");
+    }
 
     let native = native_adapter();
     let theirs = wgpu_metal_adapter();

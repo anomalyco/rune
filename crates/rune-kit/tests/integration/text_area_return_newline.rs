@@ -3,8 +3,10 @@
 
 use std::mem::size_of;
 
-use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, col};
-use rune_kit::{Button, Kit, TextArea, headless};
+use rune::{
+    Cx, El, EnterKeyHint, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, col,
+};
+use rune_kit::{Button, Kit, TextArea, TextInput, headless};
 
 struct ComposeApp {
     body: TextEdit,
@@ -294,4 +296,115 @@ fn text_area_default_mode_dynamic_override_model_opt_in_and_guards() {
     rt.frame(0.0);
     assert_eq!(rt.state.disabled_area.text, "Disabled");
     assert_eq!(rt.state.disabled_submits, 0);
+}
+
+#[test]
+fn text_area_and_text_input_expose_enter_key_hint() {
+    struct HintApp {
+        input: TextEdit,
+        area: TextEdit,
+        input_hint: Option<EnterKeyHint>,
+        area_hint: Option<EnterKeyHint>,
+        input_submits: usize,
+        area_submits: usize,
+        tick: u32,
+    }
+
+    fn hint_view(s: &HintApp, _: &mut Cx<HintApp>) -> El {
+        let _ = s.tick;
+        let k = Kit::neutral(true);
+        let input_memo = rune::memo("query_memo", &s.input, || {
+            let mut ti = TextInput::new(&s.input)
+                .label("Query")
+                .on_edit(|s: &mut HintApp| &mut s.input)
+                .on_submit(|s: &mut HintApp, _| s.input_submits += 1);
+            if let Some(hint) = s.input_hint {
+                ti = ti.enter_key_hint(hint);
+            }
+            ti.build(&k).key("query")
+        });
+        let area_memo = rune::memo("reply_memo", &s.area, || {
+            let mut ta = TextArea::new(&s.area)
+                .label("Reply")
+                .on_edit(|s: &mut HintApp| &mut s.area)
+                .on_submit(|s: &mut HintApp, _| s.area_submits += 1);
+            if let Some(hint) = s.area_hint {
+                ta = ta.enter_key_hint(hint);
+            }
+            ta.build(&k).key("reply")
+        });
+        col()
+            .size(320.0, 240.0)
+            .gap(8.0)
+            .child(input_memo)
+            .child(area_memo)
+    }
+
+    let mut app = HintApp {
+        input: TextEdit::new("rust"),
+        area: TextEdit::new("hi"),
+        input_hint: None,
+        area_hint: None,
+        input_submits: 0,
+        area_submits: 0,
+        tick: 0,
+    };
+    app.input.focused = true;
+    let mut rt = Runtime::new(app, hint_view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.verify_memos(rune::memo::MemoVerifyMode::WARN);
+    rt.frame(0.0);
+    assert!(rt.stale_memo_reuses().is_empty());
+
+    // Setting .enter_key_hint(EnterKeyHint::Send) on TextInput and
+    // .enter_key_hint(EnterKeyHint::Done) on TextArea must propagate into each inner
+    // text_input's InputSpec (detected structurally by memo verification on the inner /input).
+    rt.update(|s, _| {
+        s.input_hint = Some(EnterKeyHint::Send);
+        s.area_hint = Some(EnterKeyHint::Done);
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    #[cfg(debug_assertions)]
+    {
+        let warnings = rt.stale_memo_reuses();
+        assert!(
+            warnings.iter().any(|w| w.contains("query_memo") && w.contains("input")),
+            "TextInput::enter_key_hint(Send) must propagate to inner text_input: {warnings:?}",
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("reply_memo") && w.contains("input")),
+            "TextArea::enter_key_hint(Done) must propagate to inner text_input: {warnings:?}",
+        );
+    }
+
+    // Revert both hints back to None (matching the cached memo): stale warnings must clear,
+    // proving the mismatch above came strictly from enter_key_hint propagating into InputSpec.
+    rt.clear_stale_memo_reuses();
+    rt.update(|s, _| {
+        s.input_hint = None;
+        s.area_hint = None;
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.stale_memo_reuses().is_empty(),
+        "reverting enter_key_hint to cached None must clear stale warnings: {:?}",
+        rt.stale_memo_reuses(),
+    );
+
+    // Disable memo verification before testing normal submit behavior.
+    rt.verify_memos(rune::memo::MemoVerifyMode::OFF);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.input_submits, 1);
+
+    rt.update(|s, _| {
+        s.input.focused = false;
+        s.area.focused = true;
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.area_submits, 1);
+    assert_eq!(rt.state.area.text, "hi");
 }

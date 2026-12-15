@@ -30,7 +30,7 @@ impl types::TreeState {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
+                v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
         }
     }
@@ -70,7 +70,7 @@ impl types::TreeState {
 }
 
 impl RuntimeCore {
-    pub(in crate::runtime) fn virtual_window_changed(&self) -> bool {
+    pub(in crate::runtime) fn virtual_window_changed_impl(&self) -> bool {
         self.commit.virtuals.iter().any(|(path, v)| self.wants_window(path, v))
             || self.virtual_items_changed()
     }
@@ -140,7 +140,7 @@ impl RuntimeCore {
                             enclosing_growth::TreeGrowthMode::Applied,
                         );
                         if proj.unsettled {
-                            let top = f64::from(v_ref.top);
+                            let top = v_ref.top;
                             let eff_top = (top + proj.dy).max(0.0);
                             (s.offset - (eff_top - top), false)
                         } else if s.pinned() {
@@ -217,7 +217,7 @@ impl RuntimeCore {
         (reports, uncovered_eager)
     }
 
-    pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
+    pub(in crate::runtime) fn report_visible_rows_impl(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
         let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
@@ -228,21 +228,28 @@ impl RuntimeCore {
     }
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
-    pub(in crate::runtime) fn queue_reveal_selected(&mut self, tx: &mut Tx, pointer_hover: bool) {
+    pub(in crate::runtime) fn queue_reveal_selected_impl(&mut self, tx: &mut Tx, pointer_hover: bool) {
+        let mut took_reveal = false;
         for (path, v) in &mut self.commit.virtuals {
-            if let Some(key) = v.reveal_selected.take() && !pointer_hover {
-                // Use the keyed ancestor path so identical row keys in other lists do not
-                // intercept the reveal, including when this row is still virtual.
-                let scope = element_path::keyed_scope(path);
-                let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+            if let Some(key) = v.reveal_selected.take() {
+                took_reveal = true;
+                if !pointer_hover {
+                    // Use the keyed ancestor path so identical row keys in other lists do not
+                    // intercept the reveal, including when this row is still virtual.
+                    let scope = element_path::keyed_scope(path);
+                    let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
+                    tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+                }
             }
+        }
+        if took_reveal {
+            self.commit.sync_virtuals_gauge();
         }
     }
 
     /// Delivers changed `on_visible_rows` ranges in the same frame after commits and scroll
     /// requests settle, bounded to at most `layout_read::PASSES` follow-up commits.
-    pub(in crate::runtime) fn deliver_visible_rows(
+    pub(in crate::runtime) fn deliver_visible_rows_impl(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &Tx,
@@ -295,12 +302,52 @@ impl RuntimeCore {
         v.needs_window(offset, pinned)
     }
 
+    /// Whether any live virtual list still holds an unhydrated Frame-0 prefix key subset.
+    #[inline]
+    pub(in crate::runtime) fn has_unhydrated_virtual_prefix(&self) -> bool {
+        self.commit
+            .virtuals
+            .values()
+            .any(crate::el::virtual_list::VirtualList::has_unhydrated_prefix)
+    }
+
+    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
+    /// keyed scroll requests (`scroll_key_to`, `scroll_key_center_at`) that may target rows beyond
+    /// the initial prefix.
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_offsets(
+        &mut self,
+        app: &mut dyn AppDriver,
+        requests: &[crate::runtime::scroll::offset::ScrollRequest],
+    ) {
+        if self.has_unhydrated_virtual_prefix()
+            && requests
+                .iter()
+                .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
+        {
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+        }
+    }
+
+    /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
+    /// an unhydrated Frame-0 prefix always wakes Frame 1 to finish key hydration (even on
+    /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
+    fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        if v.has_unhydrated_prefix() {
+            return self.wants_window(path, v);
+        }
+        if v.fill_mode() == crate::el::VirtualFill::Lazy {
+            self.viewport_uncovered(path, v)
+        } else {
+            self.wants_window(path, v)
+        }
+    }
+
     /// Whether an index-built list wants its window moved, and whether one of those lists' own
     /// viewports moved this frame. Another viewport's motion invalidates nothing here.
     fn virtual_demand(&self) -> (bool, bool) {
         let (mut wanted, mut moved) = (false, false);
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
             moved |= self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
         }
@@ -312,9 +359,9 @@ impl RuntimeCore {
     fn virtual_unfilled(&self) -> usize {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
-            if !v.indexed || !self.wants_window(path, v) { continue; }
+            if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            unfilled += v.unfilled(offset, pinned);
+            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix()));
         }
         unfilled
     }
@@ -323,7 +370,7 @@ impl RuntimeCore {
     /// should draw another. Each such frame commits more rows; a few frames fill it. A list
     /// whose heights keep changing past those frames waits a few frames out and resumes, until
     /// the unfilled range stops shrinking.
-    pub(in crate::runtime) fn virtual_filling(&mut self) -> bool {
+    pub(in crate::runtime) fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
         let rows_draw = {
             let (wanted, moved) = self.virtual_demand();

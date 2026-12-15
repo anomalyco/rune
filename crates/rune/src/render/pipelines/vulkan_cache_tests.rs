@@ -144,7 +144,7 @@ fn encode_decode_round_trip_and_bounds() {
 
     let (decoded, hash) = decode_cache(&encoded, &key).expect("encoded payload decodes");
     assert_eq!(decoded, payload);
-    assert_eq!(hash, *blake3::hash(payload).as_bytes());
+    assert_eq!(hash, *rune_core::blake3::hash(payload).as_bytes());
 }
 
 #[test]
@@ -208,14 +208,14 @@ fn atomic_write_and_read_round_trip_replaces_existing_and_leaves_no_temp_files()
     assert_eq!(path1, cache_file_path_in_dir(&cache_dir, &key));
     let (read1, hash1) = read_cache_file(&path1, &key).expect("first read");
     assert_eq!(read1, first);
-    assert_eq!(hash1, *blake3::hash(first).as_bytes());
+    assert_eq!(hash1, *rune_core::blake3::hash(first).as_bytes());
 
     let second = b"updated-uber-plus-blur-pipeline-cache-longer";
     let path2 = write_cache_file_atomic_in_dir(&cache_dir, &key, second, policy).expect("second write");
     assert_eq!(path2, path1);
     let (read2, hash2) = read_cache_file(&path2, &key).expect("second read");
     assert_eq!(read2, second);
-    assert_eq!(hash2, *blake3::hash(second).as_bytes());
+    assert_eq!(hash2, *rune_core::blake3::hash(second).as_bytes());
 
     let entries: Vec<String> = fs::read_dir(&cache_dir)
         .expect("read cache dir")
@@ -362,8 +362,8 @@ fn shared_prune_caps_bin_count_and_preserves_recent_sibling_process_tmp() {
 
 #[test]
 fn save_coordinator_coalesces_skips_unchanged_and_recovers_on_abort() {
-    let h1 = *blake3::hash(b"v1").as_bytes();
-    let h2 = *blake3::hash(b"v2").as_bytes();
+    let h1 = *rune_core::blake3::hash(b"v1").as_bytes();
+    let h2 = *rune_core::blake3::hash(b"v2").as_bytes();
     let coord = SaveCoordinator::new(Some(h1));
 
     assert!(!coord.has_pending(), "clean coordinator has no pending work");
@@ -708,7 +708,7 @@ fn save_coordinator_deferred_release_borrows_pins_reopen_gen_and_fast_worker() {
     assert!(matches!(coord.try_begin_spawn_for(Some(0)), BeginSpawn::AlreadyCleanRelease(0)));
 
     // Dirty idle -> FlushThenRelease captures ticket atomically -> Spawn -> Persisted bumps reopen_gen.
-    let h1 = *blake3::hash(b"saved-1").as_bytes();
+    let h1 = *rune_core::blake3::hash(b"saved-1").as_bytes();
     coord.mark_dirty();
     let ReleaseDecision::FlushThenRelease { ticket: t1 } = coord.request_release() else {
         panic!("expected FlushThenRelease for dirty coordinator");
@@ -915,4 +915,61 @@ fn set_pipeline_cache_parked_gpu_invalidation_respects_platform_and_env_override
             String::from_utf8_lossy(&output.stderr),
         );
     }
+}
+
+#[test]
+fn macos_metal_cache_dir_filename_and_mtl_prefix_storage_round_trip() {
+    use super::{
+        MACOS_CACHE_APP_DIR, MACOS_CACHE_SUBDIR, METAL_FILE_PREFIX, metal_cache_file_path_in_dir,
+        metal_cache_filename, resolve_macos_cache_dir, sync_cache_payload_with_prefix,
+        write_cache_file_atomic_in_dir_with_prefix,
+    };
+
+    let base = std::env::temp_dir();
+    let home = base.join("sample-macos-home");
+    let home_str = home.to_str().expect("utf8 home path");
+    let expected = home
+        .join("Library")
+        .join("Caches")
+        .join(MACOS_CACHE_APP_DIR)
+        .join(MACOS_CACHE_SUBDIR);
+    assert_eq!(resolve_macos_cache_dir(Some(home_str)), Some(expected.clone()));
+    assert_eq!(resolve_macos_cache_dir(None), None);
+    assert_eq!(resolve_macos_cache_dir(Some("")), None);
+    assert_eq!(resolve_macos_cache_dir(Some("relative/home")), None);
+    let bad = format!("{home_str}\0tail");
+    assert_eq!(resolve_macos_cache_dir(Some(&bad)), None);
+
+    let key = compute_cache_key(&sample_key_input());
+    let name = metal_cache_filename(&key);
+    assert!(name.starts_with(METAL_FILE_PREFIX), "expected mtl- prefix, got {name}");
+    assert!(name.ends_with(".bin"), "expected .bin suffix, got {name}");
+    assert_eq!(name.len(), METAL_FILE_PREFIX.len() + 16 + 4);
+    assert_eq!(metal_cache_file_path_in_dir(&expected, &key), expected.join(&name));
+
+    let dir = TempDir::new("mtl-prefix");
+    let payload = b"RUNEMPC1sample-metal-binary-archive-bytes";
+    let written = write_cache_file_atomic_in_dir_with_prefix(
+        dir.path(),
+        METAL_FILE_PREFIX,
+        &key,
+        payload,
+        PrunePolicy::Shared { max_bins: 2 },
+    )
+    .expect("atomic mtl cache write");
+    assert_eq!(written, metal_cache_file_path_in_dir(dir.path(), &key));
+    let (loaded, hash) = read_cache_file(&written, &key).expect("read back mtl cache");
+    assert_eq!(loaded, payload);
+    let coord = SaveCoordinator::new(Some(hash));
+    assert_eq!(
+        sync_cache_payload_with_prefix(
+            dir.path(),
+            METAL_FILE_PREFIX,
+            &key,
+            payload,
+            PrunePolicy::Shared { max_bins: 2 },
+            &coord,
+        ),
+        super::SyncOutcome::Persisted { hash, wrote_disk: false },
+    );
 }

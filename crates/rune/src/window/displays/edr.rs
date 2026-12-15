@@ -251,7 +251,7 @@ pub(crate) enum EdrNotice {
 
 /// Reads verified per-window EDR headroom without inventing `> 1.0` values on platforms whose
 /// backend has not reported HDR luminance or headroom metadata.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn query_window_edr(
     win: Option<&crate::window::surface::Win>,
     gpu: Option<&(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
@@ -283,7 +283,7 @@ fn query_window_edr(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl crate::window::host::Host {
     #[inline]
     fn wants_edr_watch(&self) -> bool {

@@ -89,6 +89,13 @@ pub(super) fn app_ax_active() -> bool {
     REGISTRY.get().is_some_and(|registry| registry.is_active())
 }
 
+/// Whether app-level `AXEnhancedUserInterface` (or a deferred `NSWorkspace` AT hold) is
+/// active, without initializing the registry or hooking `NSApplication`. Returns `false` when
+/// only `AXManualAccessibility` is set.
+pub(super) fn enhanced_ui_active() -> bool {
+    REGISTRY.get().is_some_and(|registry| registry.screen_reader_active())
+}
+
 /// Probes `NSWorkspace.sharedWorkspace` for an active system assistive client
 /// (VoiceOver or Switch Control, macOS 10.13+).
 pub(super) fn workspace_at_active() -> bool {

@@ -1,0 +1,1 @@
+- Non-virtualized vertical `.scroll(..)` containers holding definite-height rows (`h(px)`) now defer offscreen interior Flexbox layout and Parley text shaping outside a generous viewport overscan window, materializing newly-entering rows before paint while keeping scroll extent, scrollbar geometry, hit-testing, focused inputs, and accessibility bit-exact.

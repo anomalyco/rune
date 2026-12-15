@@ -88,17 +88,60 @@ pub(super) fn collect_subtree_order(
 /// scaling flags, hover-group and press state, and layout offsets, while clearing ancestor clips,
 /// fades, blur, brightness, colour-matrix filters, opacity isolation, cache flags, and turns so
 /// the subtree renders cleanly on its own.
-fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
+fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, inh::InhMod, InhCold) {
     let mut pinh = core.tree.nodes[root_idx]
         .parent()
         .and_then(|pr| core.paint.inh_scratch.get(pr).copied())
         .unwrap_or_else(|| core.root_inh());
+    let mut pmod = *core.paint.inh_mod_of(&pinh);
     let mut pcold = *core.paint.inh_cold_of(&pinh);
-    (pinh.opacity, pinh.paint_opacity, pinh.hit_opacity, pinh.clip_id, pinh.turn) = (1.0, 1.0, 1.0, inh::CLIP_DEFAULT, 0);
+    (pinh.opacity, pinh.clip_id, pinh.mod_id) = (1.0, inh::CLIP_DEFAULT, 0);
+    (pmod.paint_opacity, pmod.hit_opacity, pmod.turn) = (1.0, 1.0, 0);
     pinh.set_in_cache(false); pinh.set_skip_paint(false); pinh.set_anchor_hidden(false);
     (pcold.first_fade, pcold.fade, pcold.fade_origin, pcold.paint_fade, pcold.paint_fade_origin) = (1.0, [0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
     (pcold.rounded, pcold.outer, pcold.blur, pcold.brightness, pcold.color_matrix, pcold.smart_invert_exempt, pcold.snap_parent, pcold.clip_spill) = (None, None, 0.0, 1.0, None, false, None, None);
-    (pinh, pcold)
+    (pinh, pmod, pcold)
+}
+
+/// Zero-allocation node traversal order for isolated scaled and subtree paint walks.
+#[derive(Clone, Copy)]
+pub(super) enum WalkOrder<'a> {
+    /// Storage order `0..len` without heap allocation.
+    Sequential(usize),
+    /// `PaintState::layer_paint_order[0..len]` indexed directly so `layer_paint_order` stays in
+    /// place for `close_layers_for_node`.
+    Indexed(usize),
+    /// Explicit subtree paint order slice.
+    Subtree(&'a [usize]),
+}
+
+impl WalkOrder<'_> {
+    #[inline]
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Sequential(n) | Self::Indexed(n) => n,
+            Self::Subtree(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn at(self, pos: usize, layer_order: &[u32]) -> usize {
+        match self {
+            Self::Sequential(_) => pos,
+            Self::Indexed(_) => layer_order[pos] as usize,
+            Self::Subtree(s) => s[pos],
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(self, pos: usize, layer_order: &[u32]) -> Option<usize> {
+        (pos < self.len()).then(|| self.at(pos, layer_order))
+    }
 }
 
 pub(super) struct SavedNodeScratch {
@@ -108,12 +151,16 @@ pub(super) struct SavedNodeScratch {
 
 pub(super) fn save_node_scratch(
     paint: &mut paint_state::PaintState,
-    order: &[usize],
+    order: WalkOrder<'_>,
     clear_drawn: bool,
 ) -> SavedNodeScratch {
     let drawn_scale_was_empty = paint.drawn_scale.is_empty();
-    let mut nodes = Vec::with_capacity(order.len());
-    for &idx in order {
+    let mut nodes = std::mem::take(&mut paint.isolated_node_scratch);
+    nodes.clear();
+    let len = order.len();
+    nodes.reserve(len);
+    for pos in 0..len {
+        let idx = order.at(pos, &paint.layer_paint_order);
         nodes.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale_at(idx), paint.seen[idx]));
         if clear_drawn {
             paint.drawn[idx] = [0.0; 4];
@@ -122,7 +169,7 @@ pub(super) fn save_node_scratch(
     SavedNodeScratch { nodes, drawn_scale_was_empty }
 }
 
-pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &SavedNodeScratch) {
+pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &mut SavedNodeScratch) {
     let n_nodes = paint.drawn.len();
     for &(idx, inh, drawn, drawn_scale, seen) in &saved.nodes {
         paint.inh_scratch[idx] = inh;
@@ -135,6 +182,11 @@ pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &
     if saved.drawn_scale_was_empty {
         paint.drawn_scale.clear();
     }
+    let mut buf = std::mem::take(&mut saved.nodes);
+    buf.clear();
+    if paint.isolated_node_scratch.capacity() < buf.capacity() {
+        paint.isolated_node_scratch = buf;
+    }
 }
 
 pub(super) struct IsolatedWalkOutput {
@@ -146,6 +198,7 @@ pub(super) struct IsolatedWalkOutput {
     pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
     pub(super) layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    pub(super) effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
 }
 
 impl IsolatedWalkOutput {
@@ -190,6 +243,9 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
         shift_draws!(self.layer_drop_shadows);
+        for d in &mut self.effect_backdrops {
+            d.translate(dx, dy);
+        }
     }
 }
 
@@ -197,7 +253,7 @@ impl RuntimeCore {
     pub(super) fn resolve_isolated_subtree(
         &self,
         key: &str,
-    ) -> Result<(usize, Vec<usize>, Inh, InhCold), String> {
+    ) -> Result<(usize, Vec<usize>, Inh, inh::InhMod, InhCold), String> {
         let Some(root_idx) = self.live_named(None, key) else {
             return Err(no_mounted_element(key));
         };
@@ -205,13 +261,13 @@ impl RuntimeCore {
         if order.is_empty() {
             return Err(no_mounted_element(key));
         }
-        let (root_pinh, root_pcold) = isolated_root_inh(self, root_idx);
-        Ok((root_idx, order, root_pinh, root_pcold))
+        let (root_pinh, root_pmod, root_pcold) = isolated_root_inh(self, root_idx);
+        Ok((root_idx, order, root_pinh, root_pmod, root_pcold))
     }
 
     pub(super) fn run_isolated_paint_walk(
         &mut self,
-        order: &[usize],
+        order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
         scope: WalkScope<'_>,
     ) -> Result<IsolatedWalkOutput, String> {
@@ -240,6 +296,7 @@ impl RuntimeCore {
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
                 layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
                 backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
+                effect_backdrops: std::mem::take(&mut carry.paint.effect_backdrops),
             })
         })
     }
@@ -251,7 +308,7 @@ impl RuntimeCore {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before capturing".into());
         }
-        let (root_idx, order, root_pinh, root_pcold) = self.resolve_isolated_subtree(key)?;
+        let (root_idx, order, root_pinh, root_pmod, root_pcold) = self.resolve_isolated_subtree(key)?;
 
         // Save all mutable paint outputs touched during the isolated walk so the live frame stays
         // byte-for-byte untouched.
@@ -260,10 +317,11 @@ impl RuntimeCore {
         let saved_surfaces = std::mem::take(&mut self.surfaces);
         let saved_marks = std::mem::take(&mut self.marks);
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
-        let saved_nodes = save_node_scratch(&mut self.paint, &order, false);
+        let walk_order = WalkOrder::Subtree(&order);
+        let mut saved_nodes = save_node_scratch(&mut self.paint, walk_order, false);
 
-        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pcold };
-        let walk_res = self.run_isolated_paint_walk(&order, IsolatedScaleMode::LiveNative, scope);
+        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold };
+        let walk_res = self.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope);
 
         let mut instances = std::mem::replace(&mut self.instances, saved_instances);
         self.paint.selection_rect_indices = saved_selection_rects;
@@ -271,7 +329,7 @@ impl RuntimeCore {
         self.surfaces = saved_surfaces;
         self.marks = saved_marks;
         self.track_marks = saved_track_marks;
-        restore_node_scratch(&mut self.paint, &saved_nodes);
+        restore_node_scratch(&mut self.paint, &mut saved_nodes);
 
         let mut out = walk_res?;
         out.translate_to_origin(&mut instances, &mut []);
@@ -289,6 +347,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
             layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
+            effect_backdrops: out.effect_backdrops,
         })
     }
 }

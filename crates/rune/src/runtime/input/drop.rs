@@ -224,6 +224,16 @@ impl RuntimeCore {
         self.drag_payload_with(DragPayload::Paths(paths.into()), at, mods, allowed, selected);
     }
 
+    /// Drops any pending positioned `FileEvent::Hover` for `id` superseded by an `at: None`
+    /// update before a frame could run it, preventing stale coordinates from painting a drop caret.
+    fn drop_superseded_hovers(&mut self, id: FileDragId) -> bool {
+        let before = self.frame.queue.len();
+        self.frame.queue.retain(|a| {
+            !matches!(a, Action::Files(FileEvent::Hover(h)) if h.id == id && h.at.is_some())
+        });
+        self.frame.queue.len() != before
+    }
+
     fn drag_payload_with(&mut self, payload: DragPayload, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>) {
         self.cancel_pending_ask();
         let meta = DragMeta { mods, allowed, selected };
@@ -232,6 +242,10 @@ impl RuntimeCore {
             .then(|| self.drop_target_in_chain(&chain, None, &payload).map(|t| self.target_aim(&t)));
         let within_aimed = self.chain_within_hover_paths(&chain, &payload);
         let id = self.pointer.file_drag.over.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
+        if at.is_none() {
+            self.edit.text_drag.set_external_caret(None);
+            self.drop_superseded_hovers(id);
+        }
         self.pointer.file_drag.over = Some(Over {
             id, payload: payload.clone(), at, meta, last_moved: None, aimed, within_aimed,
             checked_commit: self.commit.commits, move_queued: false, tx_op_override: None, tx_desc_override: None, feedback: None,
@@ -276,10 +290,16 @@ impl RuntimeCore {
                     || self.chain_has_move_within(&chain, &payload));
             (Some(target), !same, meta_changed || (moved && follows))
         };
+        let dropped_hover = if at.is_none() {
+            self.edit.text_drag.set_external_caret(None);
+            self.drop_superseded_hovers(id)
+        } else {
+            false
+        };
         let Some(over) = &mut self.pointer.file_drag.over else { return false };
         over.at = at;
         over.meta = meta;
-        if need_hover {
+        if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;
             self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
@@ -501,6 +521,9 @@ impl RuntimeCore {
         ran | self.notify_file_drag_leave(app, tx)
     }
 }
+
+#[cfg(test)]
+mod drop_tests;
 
 #[cfg(test)]
 #[path = "drop_hold_tests.rs"]

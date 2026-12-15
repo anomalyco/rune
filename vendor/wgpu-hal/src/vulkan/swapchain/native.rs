@@ -311,6 +311,7 @@ impl Surface for NativeSurface {
             next_acquire_index: 0,
             present_semaphores,
             next_present_time: None,
+            next_acquire_timeout: None,
             present_rects,
         }))
     }
@@ -379,6 +380,10 @@ pub(crate) struct NativeSwapchain {
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
 
+    /// Rune: one-shot cap on the next `acquire()` timeout so non-blocking covered commits fail
+    /// fast instead of stalling for wgpu's 1-second default.
+    next_acquire_timeout: Option<core::time::Duration>,
+
     /// Rune: pending `VK_KHR_incremental_present` rectangles for the next present.
     present_rects: PresentRects,
 }
@@ -428,7 +433,12 @@ impl Swapchain for NativeSwapchain {
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
         self.present_rects.on_acquire();
-        let mut timeout_ns = match timeout {
+        let effective_timeout = match (timeout, self.next_acquire_timeout.take()) {
+            (Some(t), Some(cap)) => Some(t.min(cap)),
+            (None, Some(cap)) => Some(cap),
+            (t, None) => t,
+        };
+        let mut timeout_ns = match effective_timeout {
             Some(duration) => duration.as_nanos() as u64,
             None => u64::MAX,
         };
@@ -495,6 +505,7 @@ impl Swapchain for NativeSwapchain {
             Err(error) => {
                 return match error {
                     vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
+                    vk::Result::NOT_READY if timeout_ns == 0 => Err(crate::SurfaceError::Timeout),
                     vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
                         Err(crate::SurfaceError::Outdated)
                     }
@@ -541,6 +552,7 @@ impl Swapchain for NativeSwapchain {
                 raw: self.images[index as usize],
                 drop_guard: None,
                 memory: crate::vulkan::TextureMemory::External,
+                dedicated_slot: false,
                 format: self.config.format,
                 copy_size: crate::CopyExtent {
                     width: self.config.extent.width,
@@ -672,6 +684,10 @@ impl NativeSwapchain {
 
     pub(crate) fn presents_rects(&self) -> bool {
         self.present_rects.supported()
+    }
+
+    pub(crate) fn set_next_acquire_timeout(&mut self, timeout: Option<core::time::Duration>) {
+        self.next_acquire_timeout = timeout;
     }
 
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {

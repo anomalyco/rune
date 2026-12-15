@@ -11,6 +11,8 @@ use crate::args::{NewArgs, error_fmt, usage_fmt};
 use crate::git_rev;
 use crate::{CliError, DEFAULT_REPO_URL, DEFAULT_REV, default_patches};
 
+const LOCAL_MANIFEST_DIR: &str = env!("RUNE_LOCAL_MANIFEST_DIR");
+
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
@@ -204,11 +206,12 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
         RuneSource::LocalPath(resolved)
     } else {
         let url = opts.git.as_deref().unwrap_or(DEFAULT_REPO_URL).to_owned();
-        let rev = git_rev::resolve_git_rev(
+        let rev = git_rev::resolve_git_rev_with_local(
             opts.rev.as_deref(),
             &url,
             DEFAULT_REPO_URL,
             DEFAULT_REV,
+            || resolve_local_checkout_rev(&cwd),
             git_rev::resolve_remote_dev_rev,
         );
         RuneSource::Git { url, rev }
@@ -685,6 +688,19 @@ fn cargo_invoke_err(err: &std::io::Error) -> String {
 #[inline(never)]
 fn lockfile_status_err(code: i32) -> String {
     format!("cargo generate-lockfile exited with status {code}")
+}
+
+fn resolve_local_checkout_rev(cwd: &Path) -> Option<String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(Path::new(LOCAL_MANIFEST_DIR));
+    candidates.push(cwd);
+    if let Some(dir) = exe_dir.as_deref() {
+        candidates.push(dir);
+    }
+    git_rev::resolve_local_upstream_dev_rev(&candidates)
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), CliError> {

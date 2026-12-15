@@ -250,6 +250,8 @@ pub struct StagedBundle {
     /// `.OpenCode-Rune.updates-<uid>`) when the bundle lives on a different volume than `updates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub exe_dev: u64,
     pub exe_ino: u64,
     #[serde(default)]
@@ -263,6 +265,15 @@ pub struct StagedBundle {
 }
 
 impl StagedBundle {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     /// Returns full O(1) verification metadata, or `None` for pre-O(1) `v1` receipts where
     /// `app_ino == 0` or `exe_size == 0` (triggering full `verify_bundle`).
     pub fn meta(&self) -> Option<StagedMeta> {
@@ -375,14 +386,31 @@ pub fn write_staged_receipt(
     version: &str,
     sha256: &str,
 ) -> Result<(), String> {
+    write_staged_receipt_with_channel(updates, stage_root, dir_name, meta, version, sha256, None)
+}
+
+pub fn write_staged_receipt_with_channel(
+    updates: &Path,
+    stage_root: &Path,
+    dir_name: &str,
+    meta: StagedMeta,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+) -> Result<(), String> {
     let root = (!same_dir(stage_root, updates))
         .then(|| stage_root.to_str().map(str::to_owned))
         .flatten();
+    let channel = channel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let json = serde_json::to_vec(&StagedBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dir: dir_name.to_owned(),
         root,
+        channel,
         exe_dev: meta.exe_dev,
         exe_ino: meta.exe_ino,
         exe_size: meta.exe_size,
@@ -607,7 +635,8 @@ pub fn resolve_stage_root(app: &Path, updates_dir: &Path, app_slug: &str) -> Pat
 
 /// O(1) receipt-backed pre-handoff check (zero subprocesses): confirms `ready_dir` is `0700`
 /// user-owned, `(dev, ino, size, ctime_nsec)` matches `expected`, and `Info.plist` (XML or
-/// binary `bplist00`) carries `(expected_bundle_id, expected_version)`.
+/// binary `bplist00`) carries `(expected_bundle_id, expected_version)` under
+/// [`super::bundle::DEFAULT_VERSION_KEY`].
 pub fn verify_quick_stage(
     ready_dir: &Path,
     app: &Path,
@@ -615,6 +644,27 @@ pub fn verify_quick_stage(
     expected: Option<StagedMeta>,
     expected_bundle_id: &str,
     expected_version: &str,
+) -> Result<(), String> {
+    verify_quick_stage_with_key(
+        ready_dir,
+        app,
+        exe_rel,
+        expected,
+        expected_bundle_id,
+        expected_version,
+        super::bundle::DEFAULT_VERSION_KEY,
+    )
+}
+
+/// Like [`verify_quick_stage`], reading the staged bundle version from `version_key`.
+pub fn verify_quick_stage_with_key(
+    ready_dir: &Path,
+    app: &Path,
+    exe_rel: &Path,
+    expected: Option<StagedMeta>,
+    expected_bundle_id: &str,
+    expected_version: &str,
+    version_key: &str,
 ) -> Result<(), String> {
     let Some(expected) = expected else {
         return Err("staged bundle has no O(1) metadata receipt".to_owned());
@@ -630,7 +680,7 @@ pub fn verify_quick_stage(
     if actual != expected {
         return Err("staged bundle inode, size, or ctime changed since verification".to_owned());
     }
-    let (id, version) = super::bundle::read_plist_identity(app)?;
+    let (id, version) = super::bundle::read_plist_identity_with_key(app, version_key)?;
     if id != expected_bundle_id {
         return Err(format!(
             "staged Info.plist bundle ID {id} did not match {expected_bundle_id}"

@@ -37,6 +37,18 @@ pub enum ReadyOwner {
 pub struct StageReceipt {
     pub dir: String,
     pub version: String,
+    pub channel: Option<String>,
+}
+
+impl StageReceipt {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
 }
 
 /// Inputs for deciding whether a staged sibling beside the install root is superseded.
@@ -125,6 +137,15 @@ pub(crate) fn lock_stage_receipt(root: &Path) -> Option<std::fs::File> {
 }
 
 pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version: &str) {
+    write_stage_receipt_with_channel_unlocked(root, dir_name, version, None);
+}
+
+pub(crate) fn write_stage_receipt_with_channel_unlocked(
+    root: &Path,
+    dir_name: &str,
+    version: &str,
+    channel: Option<&str>,
+) {
     if !valid_stage_sibling_name(root, dir_name) || version.trim().is_empty() {
         return;
     }
@@ -134,7 +155,13 @@ pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version:
     if std::fs::symlink_metadata(&path).is_ok_and(|m| is_reparse_or_symlink(&m)) {
         return;
     }
-    let payload = serde_json::json!({ "dir": dir_name, "version": version }).to_string();
+    let clean_channel = channel.map(str::trim).filter(|s| !s.is_empty());
+    let payload = match clean_channel {
+        Some(ch) => {
+            serde_json::json!({ "dir": dir_name, "version": version, "channel": ch }).to_string()
+        }
+        None => serde_json::json!({ "dir": dir_name, "version": version }).to_string(),
+    };
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     if std::fs::symlink_metadata(&tmp).is_ok_and(|m| is_reparse_or_symlink(&m)) {
         return;
@@ -146,10 +173,20 @@ pub(crate) fn write_stage_receipt_unlocked(root: &Path, dir_name: &str, version:
 
 /// Atomically writes the shared on-disk stage receipt beside `root` under `.{folder}.stage.lock`.
 pub fn write_stage_receipt(root: &Path, dir_name: &str, version: &str) {
+    write_stage_receipt_with_channel(root, dir_name, version, None);
+}
+
+/// Like [`write_stage_receipt`], also tagging the receipt with the active feed `channel`.
+pub fn write_stage_receipt_with_channel(
+    root: &Path,
+    dir_name: &str,
+    version: &str,
+    channel: Option<&str>,
+) {
     let Some(_lock) = lock_stage_receipt(root) else {
         return;
     };
-    write_stage_receipt_unlocked(root, dir_name, version);
+    write_stage_receipt_with_channel_unlocked(root, dir_name, version, channel);
 }
 
 /// Reads the shared on-disk stage receipt beside `root` when its referenced ready bundle directory
@@ -167,12 +204,22 @@ pub fn read_stage_receipt(root: &Path) -> Option<StageReceipt> {
     if version.is_empty() || !valid_stage_sibling_name(root, &dir) {
         return None;
     }
+    let channel = val
+        .get("channel")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let target = root.parent()?.join(&dir);
     let tmeta = std::fs::symlink_metadata(&target).ok()?;
     if is_reparse_or_symlink(&tmeta) || !tmeta.is_dir() {
         return None;
     }
-    Some(StageReceipt { dir, version })
+    Some(StageReceipt {
+        dir,
+        version,
+        channel,
+    })
 }
 
 pub(crate) fn clear_stage_receipt_unlocked(root: &Path, only_if_dir: Option<&str>) {

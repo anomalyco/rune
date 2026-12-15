@@ -4,8 +4,7 @@
 use super::text::{Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs};
 use super::{
     A11yFont, A11yItem, CheckedAttr, align_name, checked_attr, checked_str, clean_slice,
-    effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
-    text_transform_name,
+    effective_live, family_name, finite_range, flow_name, patch, round1, text_transform_name,
 };
 use crate::a11y::roles;
 use crate::el::Align;
@@ -26,18 +25,6 @@ fn is_mergeable_text(it: &A11yItem) -> bool {
 }
 
 impl RuntimeCore {
-    pub(crate) fn subtree_end(&self, root: usize) -> usize {
-        let mut j = root + 1;
-        while j < self.tree.nodes.len() {
-            if std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == root) {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        j
-    }
-
     /// Every live node's contiguous subtree end, in one pass. Exiting nodes sit after the live
     /// tree with `parent` pointing back into it, so they must not stretch a live ancestor's span
     /// past its later live siblings.
@@ -61,68 +48,6 @@ impl RuntimeCore {
         }
         for done in open { ends[done] = self.tree.nodes.len(); }
         ends
-    }
-
-    /// In a page, which nodes' text the browser selects without `El::selectable`, as a web page's
-    /// text selects: all of it but text inside something that takes the pointer (mirrored text
-    /// takes the pointer from the canvas, so it would swallow that control's press) or inside
-    /// `El::unselectable` or an `El::selection_enabled(false)` subtree (where only
-    /// `El::selectable` text a descendant's `true` reopens selects). Empty outside a page. A
-    /// parent always comes before its children.
-    pub(crate) fn page_text_selects(&self) -> Vec<bool> {
-        if self.host.page.is_none() { return Vec::new(); }
-        let mut out = vec![false; self.tree.nodes.len()];
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let inherited = n.parent().is_none_or(|p| out[p]);
-            out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
-        }
-        out
-    }
-
-    pub(crate) fn descendant_label(&self, root: usize, end: usize) -> String {
-        self.descendant_label_with_mask(root, end, None)
-    }
-
-    fn descendant_label_with_mask(&self, root: usize, end: usize, mask: Option<&crate::a11y::node::A11yModalMask>) -> String {
-        let mut out = String::new();
-        let mut j = root;
-        while j < end {
-            let n = &self.tree.nodes[j];
-            if n.is_secure() {
-                j = self.subtree_end(j).min(end);
-                continue;
-            }
-            let modal_ok = match mask {
-                Some(m) => !n.inert() && m.visible(j),
-                None => self.allowed(j),
-            };
-            if !modal_ok || n.hidden() || self.subtree_exiting(j) || n.vis.opacity <= 0.01
-                || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role() == "button" || roles::web_control_role(n.role()).is_some()))
-            {
-                j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
-                continue;
-            }
-            if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(lbl);
-                j += 1;
-                continue;
-            }
-            if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
-                let s = clean_slice(spec, 0, spec.content_str().len());
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    out.push_str(trimmed);
-                }
-            }
-            j += 1;
-        }
-        out
     }
 
     /// Node `i`'s drawn box in the mirror's coordinates (CSS pixels): the band's, plus where the
@@ -402,7 +327,7 @@ impl RuntimeCore {
             let button_like = raw_href.is_none()
                 && n.handlers.on_a11y_action.is_none()
                 && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
-                && !matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
+                && !n.window_drag().is_drag() && !matches!(n.window_drag(), crate::el::WindowDrag::Resize(_));
             // Only collapse a pressable container into one button when it doesn't wrap an entire
             // multi-block section with independent buttons inside, unless it has an explicit
             // control role (such as a closable tab or treeitem with row actions, whose child

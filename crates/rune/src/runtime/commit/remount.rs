@@ -23,6 +23,8 @@ mod boundary_scoping_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]
+mod scratch_tests;
+#[cfg(test)]
 mod tests;
 
 pub(in crate::runtime) use boundary::RemountBoundaryEnv;
@@ -65,6 +67,13 @@ fn list_children_match_mounted(
         if nodes[cur].key.as_deref() != Some(v.keys[row_i].as_str()) {
             return false;
         }
+        let mut row_end = cur + 1;
+        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
+            row_end += 1;
+        }
+        if !emit::subtree_taffy_live(nodes, taffy, cur..row_end) {
+            return false;
+        }
         if v.pinned_header == Some(row_i) {
             if nodes[cur].in_flow()
                 || taffy.style(nodes[cur].taffy).inset().top
@@ -75,10 +84,6 @@ fn list_children_match_mounted(
         } else if !nodes[cur].in_flow() {
             return false;
         }
-        let mut row_end = cur + 1;
-        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
-            row_end += 1;
-        }
         cur = row_end;
     }
     expected.next().is_none()
@@ -86,7 +91,11 @@ fn list_children_match_mounted(
 
 /// Whether a staged `virtual_items` container already has the exact same mounted direct children
 /// in the exact same order, so its entire subtree can move intact as a single `ReusedSpan`.
-fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool {
+fn items_plan_unchanged(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    plan: &virtual_items::ItemsPlan,
+) -> bool {
     let mut cur = plan.old_idx + 1;
     let mut idx = 0usize;
     while cur < plan.subtree_end {
@@ -102,16 +111,32 @@ fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool
         while item_end < plan.subtree_end && nodes[item_end].parent().is_some_and(|p| p >= cur) {
             item_end += 1;
         }
+        if !emit::subtree_taffy_live(nodes, taffy, cur..item_end) {
+            return false;
+        }
         cur = item_end;
     }
     idx == plan.next_mounted.len()
 }
 
 impl Measurement<'_> {
+    #[cfg(test)]
     pub(in crate::runtime) fn remount_virtuals(
         self,
         text: &mut TextSystem,
         boundary_env: RemountBoundaryEnv,
+        full_virtual_window: bool,
+    ) -> RemountOutcome {
+        self.remount_virtuals_pass(text, boundary_env, full_virtual_window, false, false)
+    }
+
+    pub(in crate::runtime) fn remount_virtuals_pass(
+        self,
+        text: &mut TextSystem,
+        boundary_env: RemountBoundaryEnv,
+        full_virtual_window: bool,
+        allow_retry_preserve: bool,
+        is_retry: bool,
     ) -> RemountOutcome {
         self.virtual_culled.clear();
         self.key_diagnostics.begin_commit();
@@ -152,7 +177,7 @@ impl Measurement<'_> {
             let overscroll = self.nodes[scroll_idx].scroll_edges.overscroll(horizontal);
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
+            let raw_offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
                 self.nodes,
@@ -160,12 +185,14 @@ impl Measurement<'_> {
                 scroll_idx,
                 self.motion,
                 v,
-                offset,
+                raw_offset,
                 held,
                 virtual_list::enclosing_growth::TreeGrowthMode::Applied,
             );
-            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
-            if held {
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
+            let v = self.virtuals.get_mut(&path).expect("virtual list");
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor { None } else { v.first_visible(offset, |_| true) };
+            if held || !can_anchor {
                 v.anchor_offset = None;
             }
             let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
@@ -175,7 +202,12 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
-            let budget = if pinned {
+            let instant_pose = v.take_instant_pose_fill();
+            let budget = if full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager {
+                crate::el::virtual_list::SelectBudget::None
+            } else if instant_pose && v.fits_instant_pose_overscan(offset, pinned) {
+                crate::el::virtual_list::SelectBudget::InstantPose(&shown)
+            } else if pinned {
                 if v.has_deferred_overscan_fill() {
                     crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
                 } else {
@@ -185,7 +217,7 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
-            if held {
+            if held || !can_anchor {
                 v.anchor = None;
                 v.anchor_offset = None;
             }
@@ -211,7 +243,8 @@ impl Measurement<'_> {
                 .collect();
 
             let window_unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
-            let unchanged = window_unchanged
+            let unchanged = !is_retry
+                && window_unchanged
                 && focused.is_none()
                 && pinned_rows.is_empty()
                 && v.selection.pins.texts().is_empty()
@@ -240,8 +273,8 @@ impl Measurement<'_> {
                 {
                     row_end += 1;
                 }
-                if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.to_string(), (cur, row_end));
+                if let Some(k) = self.nodes[cur].key.as_deref() {
+                    mounted_rows.insert(k.to_owned(), (cur, row_end));
                 }
                 cur = row_end;
             }
@@ -321,7 +354,7 @@ impl Measurement<'_> {
                     |path| eligible_items.contains(path),
                 );
                 for item_plan in item_plans {
-                    if items_plan_unchanged(self.nodes, &item_plan) {
+                    if !is_retry && items_plan_unchanged(self.nodes, self.layout, &item_plan) {
                         skipped.indices.push(item_plan.old_idx);
                         skipped.items.push(item_plan.path);
                     } else {
@@ -407,7 +440,9 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for (key, &(is, ie)) in &plan.mounted_items {
-                        if !plan.next_mounted.contains(key) && range_has_portal(is, ie) {
+                        let stays = plan.next_mounted.contains(key)
+                            && emit::can_reuse_item(self.nodes, self.layout, plan, key);
+                        if !stays && range_has_portal(is, ie) {
                             self.virtual_items.clear_staged();
                             return RemountOutcome::Fallback;
                         }
@@ -453,8 +488,9 @@ impl Measurement<'_> {
                         .next_mounted
                         .iter()
                         .filter_map(|key| {
-                            plan.mounted_items
-                                .get(key)
+                            emit::can_reuse_item(self.nodes, self.layout, plan, key)
+                                .then(|| plan.mounted_items.get(key))
+                                .flatten()
                                 .map(|&(is, _)| self.nodes[is].path.as_str())
                         })
                         .collect(),
@@ -489,7 +525,7 @@ impl Measurement<'_> {
             });
         }
 
-        self.apply_remount_plan(text, boundary_env, plans, &skipped)
+        self.apply_remount_plan(text, boundary_env, plans, &skipped, allow_retry_preserve)
     }
 }
 
@@ -501,7 +537,7 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split_mut();
         let (m, text) = core.measurement(&app, true);
         matches!(
-            m.remount_virtuals(text, RemountBoundaryEnv::default()),
+            m.remount_virtuals(text, RemountBoundaryEnv::default(), false),
             RemountOutcome::Fallback | RemountOutcome::FallbackBlocked(..)
         )
     }

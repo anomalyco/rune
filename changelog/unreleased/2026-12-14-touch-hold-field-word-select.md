@@ -1,0 +1,1 @@
+- **Touch long-press in `text_input` now selects the word under the finger on all hosts**, even when `host.text_menus` is `false` (touchscreen desktops, tablets, web touch, and `App::in_window_popup_menus(true)`), while desktop mouse right-click keeps its collapsed-caret behavior and secure fields never expose word boundaries.

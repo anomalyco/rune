@@ -180,10 +180,10 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
         let second = crate::tooling::test_alloc::allocs() - allocs;
         encoder.copy_buffer_to_buffer(&uniforms, 0, &readback, 16, 16);
         let created = live_buffers(device) - buffers;
-        renderer.submit(queue, encoder);
+        let idx = renderer.submit(queue, encoder);
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
         let words: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         readback.unmap();
         assert_eq!(words, [[frame; 4], [frame + 100; 4]].concat(), "frame {frame}: each write before the copy after it");

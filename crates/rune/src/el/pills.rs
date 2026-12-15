@@ -43,6 +43,9 @@ impl El {
             if !ok || t.cold.pills.iter().any(|p| p.start < end && start < p.end) {
                 continue;
             }
+            if st.icon.is_some() {
+                crate::runtime::hooks::register_icon();
+            }
             let at = t.cold.pills.partition_point(|p| p.start < start);
             t.cold.pills.insert(at, PillChip {
                 start,
@@ -88,7 +91,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_with_image(mut self, range: Range<usize>, style: PillStyle, image: crate::Pixels) -> Self {
-        let Some(t) = self.static_text_mut() else { return self };
+        rune_render::upload::register_block_image(); let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end
             && t.content.is_char_boundary(range.start)
             && t.content.is_char_boundary(range.end)
@@ -152,6 +155,9 @@ impl El {
         }
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let InlineIcon { icon, anim_rate, playback, image, size, gap, radius, color, label, help } = icon;
+        if icon.is_some() {
+            crate::runtime::hooks::register_icon();
+        }
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
         t.cold.pills.insert(at, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         self
@@ -173,7 +179,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_image(mut self, range: Range<usize>, image: InlineImage) -> Self {
-        let Some(t) = self.static_text_mut() else { return self };
+        rune_render::upload::register_block_image(); let Some(t) = self.static_text_mut() else { return self };
         let c = &t.content;
         let ok = range.start < range.end
             && range.end <= c.len()
@@ -216,7 +222,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_inline_image(mut self, image: impl Fn(&str) -> Option<InlineImage> + 'static) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        rune_render::upload::register_block_image(); if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_inline_image = Some(Rc::new(image));
             self.sync_input_pills();
             self.sync_input_rich();
@@ -500,7 +506,7 @@ fn points(v: f32) -> f32 {
 
 impl InlineImage {
     pub fn new(pixels: crate::Pixels, width: f32, ascent: f32, descent: f32) -> Self {
-        Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
+        rune_render::upload::register_block_image(); Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
     }
     /// Shifts the image vertically relative to the text baseline in points: positive values raise
     /// the box upward above the baseline and negative values lower it below. Non-finite values
@@ -558,11 +564,12 @@ pub struct InlineIcon {
 impl InlineIcon {
     /// `icon`, drawn in [`Self::color`] or the element's text colour.
     pub fn glyph(icon: &'static crate::Icon) -> Self {
+        crate::runtime::hooks::register_icon();
         Self { icon: Some(icon), anim_rate: None, playback: None, image: None, size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
     }
     /// An image (decoded pixels, such as a site's favicon), scaled to fit the square.
     pub fn image(pixels: crate::Pixels) -> Self {
-        Self { icon: None, anim_rate: None, playback: None, image: Some(pixels), size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
+        rune_render::upload::register_block_image(); Self { icon: None, anim_rate: None, playback: None, image: Some(pixels), size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
     }
     /// Its side in points.
     pub fn size(mut self, points: f32) -> Self {

@@ -1,0 +1,434 @@
+//! Zero-overhead API-compatible stubs for `render::cpu_boot` when the `cpu-boot` feature is
+//! disabled. Keeps every public and internal signature compiling across all targets and feature
+//! matrices while omitting the software rasterizer from the build.
+
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::PathBuf;
+
+use super::{NeedsGpu, Report, Target};
+use crate::pixels::ImageAtlas;
+use crate::render::{BackdropFilterDraw, Instance};
+use crate::text::{Atlas, FontSmoothing};
+
+const CPU_BOOT_DISABLED: &str =
+    "CPU renderer is disabled (enable the `cpu-boot` feature on `rune`)";
+
+/// What the GPU's frame changed: pixels compared, pixels with any channel different, pixels with
+/// a channel more than 2 apart, and the largest channel difference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drift {
+    pub pixels: u64,
+    pub differ: u64,
+    pub over_two: u64,
+    pub max: u8,
+}
+
+/// A frame's pixels in BGRA or RGBA order.
+#[derive(Clone, Copy)]
+pub struct Pixels<'a> {
+    _marker: PhantomData<&'a [u8]>,
+}
+
+impl<'a> Pixels<'a> {
+    pub fn bgra(_data: &'a [u8], _width: u32, _height: u32, _stride: usize) -> Self {
+        Pixels {
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn rgba(_data: &'a [u8], _width: u32, _height: u32, _stride: usize) -> Self {
+        Pixels {
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Whether the hand-over should measure its drift (`false` when `cpu-boot` is disabled).
+pub fn drift_wanted() -> bool {
+    false
+}
+
+/// No-op drift comparison when `cpu-boot` is disabled.
+pub fn drift(_cpu: Pixels<'_>, _gpu: Pixels<'_>) -> Drift {
+    Drift::default()
+}
+
+/// The drift the last hand-over measured (`None` when `cpu-boot` is disabled).
+pub fn last_drift() -> Option<Drift> {
+    None
+}
+
+/// How a `fill_masks` went.
+#[derive(Clone, Debug, Default)]
+pub struct FillReport {
+    pub threads: usize,
+    pub masks: usize,
+    pub texels: u64,
+    pub cover_ns: u64,
+    pub copy_ns: u64,
+}
+
+/// No-op when `cpu-boot` is disabled.
+pub fn attach_text(_atlas: &mut Atlas) {}
+
+/// No-op when `cpu-boot` is disabled.
+pub fn fill_masks(_atlas: &mut Atlas, _threads: usize) -> FillReport {
+    FillReport::default()
+}
+
+/// One validated self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)`
+/// to `(dst_x, dst_y)`. Both source and destination rectangles lie strictly within target bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBlit {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[allow(dead_code)]
+impl ScrollBlit {
+    #[cfg(test)]
+    pub(crate) const fn src_rect(self) -> [u32; 4] {
+        [
+            self.src_x,
+            self.src_y,
+            self.src_x + self.width,
+            self.src_y + self.height,
+        ]
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn dst_rect(self) -> [u32; 4] {
+        [
+            self.dst_x,
+            self.dst_y,
+            self.dst_x + self.width,
+            self.dst_y + self.height,
+        ]
+    }
+
+    pub(crate) const fn is_valid_for(self, size: (u32, u32)) -> bool {
+        match (
+            self.src_x.checked_add(self.width),
+            self.src_y.checked_add(self.height),
+            self.dst_x.checked_add(self.width),
+            self.dst_y.checked_add(self.height),
+        ) {
+            (Some(src_x1), Some(src_y1), Some(dst_x1), Some(dst_y1)) => {
+                self.width > 0
+                    && self.height > 0
+                    && (self.src_x != self.dst_x || self.src_y != self.dst_y)
+                    && src_x1 <= size.0
+                    && src_y1 <= size.1
+                    && dst_x1 <= size.0
+                    && dst_y1 <= size.1
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How a host with a retained surface updates it from a painted frame.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadPlan<'a> {
+    pub blit: Option<ScrollBlit>,
+    pub uploads: &'a [[u32; 4]],
+    pub present_rects: &'a [[u32; 4]],
+}
+
+/// An image atlas page stub when `cpu-boot` is disabled.
+#[derive(Clone, Default)]
+pub struct Image<'a> {
+    _marker: PhantomData<&'a [u8]>,
+}
+
+/// One frame's draw data stub when `cpu-boot` is disabled.
+pub struct Scene<'a> {
+    _marker: PhantomData<&'a [Instance]>,
+}
+
+#[allow(dead_code)]
+impl<'a> Scene<'a> {
+    pub fn new(
+        _instances: &'a [Instance],
+        _atlas: &'a Atlas,
+        _images: &'a ImageAtlas,
+        _size: (u32, u32),
+        _clear: [f32; 4],
+    ) -> Self {
+        Scene {
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn fade_stops(self, _stops: [f32; 2]) -> Self {
+        self
+    }
+
+    pub fn backdrop_filters(self, _filters: &'a [BackdropFilterDraw]) -> Self {
+        self
+    }
+
+    pub fn srgb_blend(self, _on: bool) -> Self {
+        self
+    }
+
+    pub fn native_surfaces(self, _any: bool) -> Self {
+        self
+    }
+
+    pub fn compositor(self, _has: bool) -> Self {
+        self
+    }
+
+    pub fn lcd(self, _on: bool) -> Self {
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn degraded(self, _allow: bool) -> Self {
+        self
+    }
+
+    pub fn font_smoothing(self, _mode: FontSmoothing) -> Self {
+        self
+    }
+
+    pub fn needs_gpu(&self) -> Option<NeedsGpu> {
+        Some(NeedsGpu::Target)
+    }
+
+    pub(crate) fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        Some((NeedsGpu::Target, None))
+    }
+
+    pub(crate) fn hard_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        Some((NeedsGpu::Target, None))
+    }
+
+    pub(crate) fn blocking_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        Some((NeedsGpu::Target, None))
+    }
+}
+
+/// Always reports [`NeedsGpu::Target`] when `cpu-boot` is disabled.
+pub fn paint(
+    _scene: &Scene<'_>,
+    _target: &mut Target<'_>,
+    _threads: usize,
+) -> Result<Report, NeedsGpu> {
+    Err(NeedsGpu::Target)
+}
+
+/// What a frame painted.
+#[derive(Clone, Debug, Default)]
+pub struct Painted {
+    pub report: Report,
+    pub dirty_tiles: usize,
+    pub tiles: usize,
+    pub rects: Vec<[u32; 4]>,
+    pub scrolled: Option<([u32; 4], (i32, i32))>,
+    pub hash_ns: u64,
+    pub plan_ns: u64,
+    pub move_ns: u64,
+    #[allow(dead_code)]
+    pub(crate) generation: u64,
+    #[allow(dead_code)]
+    pub(crate) size: (u32, u32),
+    #[allow(dead_code)]
+    pub(crate) stride: usize,
+}
+
+/// Snapshot of CPU layer-cache activity for tests when `cpu-boot` is disabled.
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerCacheStats {
+    pub entries: usize,
+    pub bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub rasterized_primitives: u64,
+    pub evictions: u64,
+}
+
+/// Zero-sized painter stub when `cpu-boot` is disabled.
+pub struct CpuPainter;
+
+#[allow(dead_code)]
+impl CpuPainter {
+    pub fn new(_threads: usize) -> CpuPainter {
+        CpuPainter
+    }
+
+    pub(crate) fn capture_prepared_subtree(
+        &mut self,
+        _capture: &crate::render::SubtreeCapture,
+        _key: &str,
+        _atlas: &mut Atlas,
+        _images: &ImageAtlas,
+    ) -> Result<crate::Pixels, String> {
+        Err(CPU_BOOT_DISABLED.to_owned())
+    }
+
+    pub fn forget(&mut self) {}
+
+    pub(crate) fn has_retained_size(&self, _size: (u32, u32)) -> bool {
+        false
+    }
+
+    pub(crate) fn sync_resident_caches(&self, _out: &mut HashMap<u64, u64>) {}
+
+    pub(crate) fn trim_unused(&mut self, _resident: &mut HashMap<u64, u64>) {}
+
+    pub(crate) fn give_back(&mut self, _all: bool, _resident: &mut HashMap<u64, u64>) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_budget(&mut self, _bytes: u64) {}
+
+    #[cfg(test)]
+    pub(crate) fn layer_cache_stats(&self) -> LayerCacheStats {
+        LayerCacheStats::default()
+    }
+
+    pub fn fill_masks(&self, _atlas: &mut Atlas) -> FillReport {
+        FillReport::default()
+    }
+
+    pub(crate) fn upload_plan_for<'a>(
+        &'a self,
+        painted: &'a Painted,
+        _size: (u32, u32),
+        _stride: usize,
+    ) -> UploadPlan<'a> {
+        UploadPlan {
+            blit: None,
+            uploads: &painted.rects,
+            present_rects: &painted.rects,
+        }
+    }
+
+    pub(crate) fn upload_plan<'a>(
+        &'a self,
+        painted: &'a Painted,
+        size: (u32, u32),
+    ) -> UploadPlan<'a> {
+        self.upload_plan_for(painted, size, painted.stride)
+    }
+
+    pub fn paint(
+        &mut self,
+        _scene: &Scene<'_>,
+        _target: &mut Target<'_>,
+    ) -> Result<Painted, NeedsGpu> {
+        Err(NeedsGpu::Target)
+    }
+}
+
+/// Stub for isolated CPU subtree capture when `cpu-boot` is disabled.
+pub(crate) mod subtree {
+    use super::CPU_BOOT_DISABLED;
+    use crate::pixels::ImageAtlas;
+    use crate::text::Atlas;
+
+    pub(crate) fn paint_prepared_subtree_pixels(
+        _capture: &crate::render::SubtreeCapture,
+        _key: &str,
+        _atlas: &mut Atlas,
+        _images: &ImageAtlas,
+        _pool: Option<&()>,
+    ) -> Result<crate::Pixels, String> {
+        Err(CPU_BOOT_DISABLED.to_owned())
+    }
+}
+
+/// Stub for `--cpu-boot` headless comparison tool when `cpu-boot` is disabled.
+pub(crate) mod tool {
+    use super::PathBuf;
+    use crate::runtime::RuntimeCore;
+
+    #[allow(dead_code)]
+    pub(crate) struct Tool;
+
+    #[allow(dead_code)]
+    impl Tool {
+        pub(crate) fn new(_dir: PathBuf, _threads: usize, _vendor: u32) -> Tool {
+            Tool
+        }
+
+        pub(crate) fn frame(
+            &mut self,
+            _rt: &mut RuntimeCore,
+            _size: (u32, u32),
+            _k: usize,
+            _update_ns: u64,
+            _snap: bool,
+        ) {
+        }
+
+        pub(crate) fn gpu(&mut self, _rgba: &[u8], _size: (u32, u32)) {}
+    }
+}
+
+/// Stub for `cpu_boot::record` when `cpu-boot` is disabled.
+#[doc(hidden)]
+pub mod record {
+    use std::marker::PhantomData;
+
+    use super::Scene;
+    use crate::render::Instance;
+
+    pub struct Recording;
+
+    pub fn encode(_scene: &Scene<'_>) -> Vec<u8> {
+        Vec::new()
+    }
+
+    impl Recording {
+        pub fn decode(_bytes: &[u8]) -> Option<Recording> {
+            None
+        }
+
+        pub fn scene(&self) -> Scene<'_> {
+            Scene {
+                _marker: PhantomData,
+            }
+        }
+
+        pub fn instances(&self) -> &[Instance] {
+            &[]
+        }
+
+        pub fn size(&self) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(in crate::render) mod bin {
+    use crate::render::Instance;
+
+    pub(in crate::render) struct Layer {
+        pub bounds: [i32; 4],
+    }
+
+    pub(in crate::render) fn pixel_bounds(i: &Instance, w: i32, h: i32) -> [i32; 4] {
+        i.pixel_bounds(w, h)
+    }
+
+    pub(in crate::render) fn plan_layers(
+        _instances: &[Instance],
+        _viewport: (u32, u32),
+    ) -> (Vec<Layer>, rune_core::fx::FxHashMap<u32, u32>) {
+        (Vec::new(), rune_core::fx::FxHashMap::default())
+    }
+}

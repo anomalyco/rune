@@ -75,7 +75,7 @@ fn defaults_off_leave_cells_visuals_and_accessibility_tree_unchanged() {
         .name("Plain")
         .scroll_wide(true);
         if s.explicit_defaults {
-            t = t.virtual_columns(false).frozen_columns(0);
+            t = t.virtual_columns(false).frozen_columns(0).frozen_trailing_columns(0);
         }
         for c in 0..12 {
             t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(COL_W));
@@ -113,7 +113,22 @@ fn defaults_off_leave_cells_visuals_and_accessibility_tree_unchanged() {
     let a11y_plain = rt_plain.accessibility_json();
     assert_eq!(a11y_plain, rt_explicit.accessibility_json());
     let grid = find_a11y(&a11y_plain, "grid", "grid").unwrap();
-    assert!(grid["columnCount"].is_null(), "defaults off must not alter a11y tree");
+    assert_eq!(grid["rowCount"], 7, "plain Table always emits 1-based ARIA rowCount (header + body)");
+    assert_eq!(grid["columnCount"], 12, "plain Table always emits 1-based ARIA columnCount");
+    let hdr_row = find_a11y(&a11y_plain, "row", "header").expect("header row");
+    assert_eq!(hdr_row["rowIndex"], 1, "header row carries 1-based ARIA rowIndex 1");
+    let h0 = find_a11y(&a11y_plain, "column-header", "c0").expect("c0 header");
+    let h11 = find_a11y(&a11y_plain, "column-header", "c11").expect("c11 header");
+    assert_eq!(h0["columnIndex"], 1);
+    assert_eq!(h11["columnIndex"], 12);
+    let r0 = find_a11y(&a11y_plain, "row", "r0").expect("r0 row");
+    let r5 = find_a11y(&a11y_plain, "row", "r5").expect("r5 row");
+    assert_eq!(r0["rowIndex"], 2);
+    assert_eq!(r5["rowIndex"], 7);
+    let cell_r0_c0 = find_a11y(r0, "grid-cell", "c0").expect("r0 c0 cell");
+    let cell_r5_c11 = find_a11y(r5, "grid-cell", "c11").expect("r5 c11 cell");
+    assert_eq!(cell_r0_c0["columnIndex"], 1);
+    assert_eq!(cell_r5_c11["columnIndex"], 12);
 }
 
 #[test]
@@ -243,8 +258,10 @@ fn wide_10k_by_200_table_windows_columns_aligns_headers_keeps_frozen_pinned_and_
     let a11y = rt.accessibility_json();
     assert!(!any_a11y_key(&a11y, "__rune_sp_"), "spacers stay hidden from accessibility tree");
     let grid = find_a11y(&a11y, "grid", "big").expect("grid a11y node");
-    assert_eq!(grid["rowCount"], 10_000);
+    assert_eq!(grid["rowCount"], 10_001);
     assert_eq!(grid["columnCount"], 200);
+    let a_hdr = find_a11y(&a11y, "row", "header").expect("header row in a11y");
+    assert_eq!(a_hdr["rowIndex"], 1);
     let a_h0 = find_a11y(&a11y, "column-header", "c0").expect("c0 header");
     let a_h1 = find_a11y(&a11y, "column-header", "c1").expect("c1 header");
     let a_h83 = find_a11y(&a11y, "column-header", "c83").expect("c83 header");
@@ -255,14 +272,14 @@ fn wide_10k_by_200_table_windows_columns_aligns_headers_keeps_frozen_pinned_and_
     let row_key = any_row.key.as_deref().unwrap();
     let row_num: u64 = row_key[1..].parse().unwrap();
     let a_row = find_a11y(&a11y, "row", row_key).expect("mounted row in a11y");
-    assert_eq!(a_row["rowIndex"], row_num + 1);
+    assert_eq!(a_row["rowIndex"], row_num + 2);
     let a_cell83 = find_a11y(a_row, "grid-cell", "c83").expect("c83 cell in a11y");
     assert_eq!(a_cell83["columnIndex"], 84);
 
     // Web mirror JSON carries rc, cc, ri, ci for ARIA parity.
     let web_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid web mirror json");
     let web_grid = web_items.iter().find(|v| v.get("o").and_then(Value::as_str) == Some("grid")).expect("web grid");
-    assert_eq!(web_grid["rc"], 10_000);
+    assert_eq!(web_grid["rc"], 10_001);
     assert_eq!(web_grid["cc"], 200);
     let web_h83 = web_items.iter().find(|v| v.get("o").and_then(Value::as_str) == Some("columnheader") && v["t"] == "Col 83").expect("web c83 header");
     assert_eq!(web_h83["ci"], 84);

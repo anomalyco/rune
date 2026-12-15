@@ -68,10 +68,12 @@ pub(super) fn finish_measured(
     proportions: &mut ResizeProportions,
     scrolls: &mut HashMap<NodeId, ScrollState>,
     touch_scroll: &mut Option<scroll_touch::TouchScroll>,
-    forced: bool,
+    pass: Pass,
     v: &mut VirtualList,
     input: ConfirmInput<'_>,
 ) -> bool {
+    let forced = pass.forced();
+    let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
@@ -106,6 +108,10 @@ pub(super) fn finish_measured(
                 nodes, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
+                || (allow_eager_overscan_retry
+                    && v.indexed
+                    && v.fill_mode() == crate::el::VirtualFill::Eager
+                    && v.unfilled(off, pinned) > 0)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
@@ -512,7 +518,7 @@ fn tx_targets_viewport_direct(tx: &Tx, scroll_path: &str) -> bool {
                 && r.anchor == ScrollKeyAnchor::None
                 && path_matches_selector(scroll_path, &r.key)
         })
-        || cold.scroll_flings.iter().any(|(k, [_, vy])| {
+        || cold.scroll_flings.iter().any(|(k, [_, vy], _)| {
             vy.is_finite() && *vy != 0.0 && path_matches_selector(scroll_path, k)
         })
 }

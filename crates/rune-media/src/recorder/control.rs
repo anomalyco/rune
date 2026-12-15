@@ -78,7 +78,7 @@ pub(super) enum StopOutcome {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
         )),
@@ -99,7 +99,7 @@ impl StoppedDevice {
     #[cfg_attr(
         not(any(
             all(target_os = "macos", feature = "macos-media"),
-            target_os = "windows",
+            all(target_os = "windows", feature = "windows-media"),
             target_os = "linux",
             test,
         )),

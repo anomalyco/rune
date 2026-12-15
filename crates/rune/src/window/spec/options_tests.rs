@@ -452,13 +452,17 @@ fn tabbing_eligibility_rejects_panels_borderless_disallowed_and_self() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn x11_defers_initial_show_only_off_wayland_with_transient_parent() {
+fn x11_defers_initial_show_only_off_wayland_with_transient_or_skip_taskbar() {
     use crate::window::host::create::x11_defers_initial_show;
 
-    assert!(!x11_defers_initial_show(false, false));
-    assert!(x11_defers_initial_show(false, true));
-    assert!(!x11_defers_initial_show(true, false));
-    assert!(!x11_defers_initial_show(true, true));
+    assert!(!x11_defers_initial_show(false, false, false));
+    assert!(x11_defers_initial_show(false, true, false));
+    assert!(x11_defers_initial_show(false, false, true));
+    assert!(x11_defers_initial_show(false, true, true));
+    assert!(!x11_defers_initial_show(true, false, false));
+    assert!(!x11_defers_initial_show(true, true, false));
+    assert!(!x11_defers_initial_show(true, false, true));
+    assert!(!x11_defers_initial_show(true, true, true));
 }
 
 #[test]
@@ -497,6 +501,7 @@ fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_lite
     from_app.options.apply_pending_extra(
         &mut from_app.app.macos_window,
         &mut from_app.app.windows_window,
+        &mut from_app.app.linux_window,
         &mut from_app.app.resize_edges,
         &mut from_app.app.transient,
     );
@@ -514,6 +519,7 @@ fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_lite
     literal.options.apply_pending_extra(
         &mut literal.app.macos_window,
         &mut literal.app.windows_window,
+        &mut literal.app.linux_window,
         &mut literal.app.resize_edges,
         &mut literal.app.transient,
     );
@@ -536,6 +542,7 @@ fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_lite
     overridden.options.apply_pending_extra(
         &mut overridden.app.macos_window,
         &mut overridden.app.windows_window,
+        &mut overridden.app.linux_window,
         &mut overridden.app.resize_edges,
         &mut overridden.app.transient,
     );
@@ -556,10 +563,83 @@ fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_lite
     modal_only.options.apply_pending_extra(
         &mut modal_only.app.macos_window,
         &mut modal_only.app.windows_window,
+        &mut modal_only.app.linux_window,
         &mut modal_only.app.resize_edges,
         &mut modal_only.app.transient,
     );
     assert_eq!(modal_only.app.macos_window.shadow, Some(false));
     assert!(modal_only.app.windows_window.no_activate);
     assert!(modal_only.app.transient.is_modal());
+}
+
+#[test]
+fn linux_window_options_defaults_builders_and_forwarding() {
+    fn assert_copy<T: Copy>(v: T) -> T { v }
+
+    let defaults = LinuxWindowOptions::default();
+    assert!(!defaults.skip_taskbar);
+    assert_eq!(assert_copy(defaults), defaults);
+
+    const _: () = assert!(LinuxWindowOptions { skip_taskbar: false }.skip_taskbar(true).skip_taskbar);
+
+    let enabled = LinuxWindowOptions::default().skip_taskbar(true);
+    assert!(enabled.skip_taskbar);
+    let cleared = enabled.skip_taskbar(false);
+    assert!(!cleared.skip_taskbar);
+
+    let via_opts = WindowOptions::default().linux(|l| l.skip_taskbar(true));
+    assert!(via_opts.linux_options().skip_taskbar);
+    let amended = via_opts.clone().linux(|l| l.skip_taskbar(false));
+    assert!(!amended.linux_options().skip_taskbar);
+    assert_eq!(WindowOptions::default().linux_options(), LinuxWindowOptions::default());
+
+    let make_spec = || crate::AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| crate::el());
+    let app = crate::App::new(make_spec()).linux_window(enabled);
+    assert_eq!(app.linux_window, enabled);
+
+    let from_app = crate::WindowSpec::from_app("panel", app);
+    assert_eq!(from_app.app.linux_window, enabled);
+
+    let via_window_opts = crate::App::new(make_spec()).window_options(via_opts.clone());
+    assert!(via_window_opts.window_options.extra.is_none());
+    assert_eq!(via_window_opts.linux_window, enabled);
+
+    let reset_app = via_window_opts.window_options(WindowOptions::default());
+    assert_eq!(reset_app.linux_window, LinuxWindowOptions::default());
+
+    let via_spec = crate::WindowSpec::new("panel", make_spec()).linux_window(enabled);
+    assert_eq!(via_spec.app.linux_window, enabled);
+    let reset_spec = via_spec.options(WindowOptions::default());
+    assert_eq!(reset_spec.app.linux_window, LinuxWindowOptions::default());
+    let spec_via_opts = crate::WindowSpec::new("panel", make_spec()).options(via_opts.clone());
+    assert_eq!(spec_via_opts.app.linux_window, enabled);
+
+    let mut literal = crate::WindowSpec {
+        key: "literal-linux".into(),
+        app: crate::App::new(make_spec()),
+        options: via_opts.clone(),
+        on_created: None,
+    }
+    .linux_window(cleared);
+    assert!(literal.options.extra.is_none());
+    literal.options.apply_pending_extra(
+        &mut literal.app.macos_window,
+        &mut literal.app.windows_window,
+        &mut literal.app.linux_window,
+        &mut literal.app.resize_edges,
+        &mut literal.app.transient,
+    );
+    assert_eq!(literal.app.linux_window, cleared);
+
+    let shared = crate::SharedWindowSpec::new("panel", "Panel", (320.0, 200.0), |_: &(), _| crate::el())
+        .linux_window(enabled);
+    assert_eq!(shared.linux_window, enabled);
+    let shared_via_opts = crate::SharedWindowSpec::new("panel", "Panel", (320.0, 200.0), |_: &(), _| crate::el())
+        .options(via_opts);
+    assert_eq!(shared_via_opts.linux_window, enabled);
+    let shared_reset = shared_via_opts.options(WindowOptions::default());
+    assert_eq!(shared_reset.linux_window, LinuxWindowOptions::default());
+
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<WindowOptions>() <= 64);
 }

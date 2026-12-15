@@ -414,10 +414,7 @@ impl RuntimeCore {
             let live_only = std::mem::take(&mut one.live_only);
             let stayed_local = live_only || one.local_only;
             if live_only {
-                one.commit = Commit::Animate;
-                one.motion = None;
-                one.follow_edge = false;
-                one.color_motion = None;
+                one.strip_live_only_motion();
             } else {
                 self.commit.dirty = true;
             }

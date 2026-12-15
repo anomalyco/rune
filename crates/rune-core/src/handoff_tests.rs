@@ -138,11 +138,18 @@ fn ready_receipt_formats_sanitizes_and_writes_atomically() {
         assert_eq!(path, dir.join("com.example_app_main.42"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.ends_with('\n') && text.lines().count() == 1);
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed["pid"], 42);
-        assert_eq!(parsed["bundle_id"], "com.example/app\\main");
-        assert_eq!(parsed["ready_ms"], 123);
-        assert_eq!(parsed["rune"], "0.1.0");
+        #[cfg(feature = "json")]
+        {
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["pid"], 42);
+            assert_eq!(parsed["bundle_id"], "com.example/app\\main");
+            assert_eq!(parsed["ready_ms"], 123);
+            assert_eq!(parsed["rune"], "0.1.0");
+        }
+        assert_eq!(
+            text.trim_end(),
+            r#"{"pid":42,"bundle_id":"com.example/app\\main","ready_ms":123,"rune":"0.1.0"}"#
+        );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {

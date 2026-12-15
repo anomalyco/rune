@@ -674,13 +674,17 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
 fn gpu_handle_builds_and_uploads_from_a_worker_thread() {
     for gpu in [Gpu::test_headless(), Gpu::test_headless_wgpu()].into_iter().flatten() {
         let backend = gpu.device.adapter_info().driver;
+        let supports_cache = gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE);
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         let native = crate::gpu::metal::raw_device(&gpu.device).is_some();
         #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
         let native = false;
         let (values, cached) = worker_builds_on(gpu);
         assert_eq!(values, [3, 5, 7, 9], "on {backend:?}");
-        assert!(cached || !native, "Rune's native Metal device has pipeline caches, saved from the worker");
+        assert!(
+            cached || !(native && supports_cache),
+            "Rune's native Metal device with PIPELINE_CACHE saves pipeline caches from the worker"
+        );
     }
 }
 

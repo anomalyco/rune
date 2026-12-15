@@ -7,6 +7,7 @@ mod configured;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DisplayIdInner {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     Monitor {
         handle: winit::monitor::MonitorHandle,
         native: Option<NativeDisplayId>,
@@ -39,7 +40,7 @@ impl NativeDisplayId {
     }
 
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) const fn virtual_id(self) -> i64 {
         match self {
             Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
@@ -69,7 +70,9 @@ impl DisplayId {
     pub const fn raw(&self) -> Option<u64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native: Some(native), .. } => Some((*native).raw_u64()),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native: None, .. } => None,
         }
     }
@@ -79,14 +82,16 @@ impl DisplayId {
     #[inline]
     pub const fn native_id(&self) -> Option<NativeDisplayId> {
         match &self.0 {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native, .. } => *native,
             DisplayIdInner::Synthetic(_) => None,
         }
     }
 
     /// The live winit monitor handle, when this [`DisplayId`] came from an OS monitor.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[inline]
-    #[cfg_attr(any(target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn monitor(&self) -> Option<&winit::monitor::MonitorHandle> {
         match &self.0 {
             DisplayIdInner::Monitor { handle, .. } => Some(handle),
@@ -96,10 +101,11 @@ impl DisplayId {
 
     /// The raw identifier when this [`DisplayId`] was constructed via [`DisplayId::from_raw`].
     #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn synthetic_id(&self) -> Option<u64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => Some(*id),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { .. } => None,
         }
     }
@@ -107,14 +113,16 @@ impl DisplayId {
     /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
     /// either a synthetic ID or a live monitor's native ID.
     #[inline]
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android", not(any(feature = "tooling", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
     pub(crate) fn virtual_id(&self) -> Option<i64> {
         match &self.0 {
             DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             DisplayIdInner::Monitor { native, .. } => (*native).map(NativeDisplayId::virtual_id),
         }
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn from_monitor(monitor: winit::monitor::MonitorHandle, _wayland: bool) -> Self {
         #[cfg(target_os = "macos")]
         let native = { use winit::platform::macos::MonitorHandleExtMacOS; Some(NativeDisplayId::MacOS(monitor.native_id())) };
@@ -653,13 +661,6 @@ pub(crate) fn place_at_pointer(
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
-}
-
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
-    place_at_pointer(size, offset, pointer, area, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)

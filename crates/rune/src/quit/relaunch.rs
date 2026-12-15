@@ -4,8 +4,9 @@
 //! process waits for this one to exit before it goes on ([`wait_for_previous`], from
 //! [`single_instance`](crate::single_instance) and the event loop's start), so it finds the
 //! app's single-instance claim, files and windows free, as Electron's relauncher waits for the
-//! old process. macOS starts an app bundle again through Launch Services (`open -n`), as the
-//! Finder does, so it comes forward as a launch does.
+//! old process. macOS starts an app bundle again through a detached post-exit helper that waits
+//! for this process to exit and retire its Launch Services ASN before calling `/usr/bin/open`
+//! without `-n`, so Launch Services reuses the Dock tile cleanly instead of duplicating it.
 
 /// The variable that tells a relaunched process the pid it waits for.
 const AFTER: &str = "RUNE_RELAUNCH_AFTER";
@@ -62,16 +63,142 @@ pub(crate) fn handed_from() -> Option<u32> {
     *HANDED_PID.get_or_init(|| parse_launch_pid(HANDED))
 }
 
+pub(super) const fn allows_relaunch(reason: Option<super::QuitReason>) -> bool {
+    !matches!(reason, Some(super::QuitReason::SessionEnd))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn strip_macos_psn_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    args.into_iter()
+        .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-psn_"))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLE_RELAUNCH_SCRIPT: &str = r#"
+pid="$1"
+bundle="$2"
+wait_env="$3"
+shift 3
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge 1500 ]; then
+        exit 1
+    fi
+    sleep 0.02
+    i=$((i + 1))
+done
+if [ -x /usr/bin/lsappinfo ]; then
+    j=0
+    while [ "$j" -lt 100 ]; do
+        case "$(/usr/bin/lsappinfo find "pid=$pid" 2>/dev/null)" in
+            *ASN:*)
+                sleep 0.02
+                j=$((j + 1))
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+fi
+if kill -0 "$pid" 2>/dev/null; then
+    exit 1
+fi
+k=0
+while [ "$k" -lt 10 ]; do
+    if [ "$#" -gt 0 ]; then
+        /usr/bin/open --env "$wait_env" "$bundle" --args "$@" && exit 0
+    else
+        /usr/bin/open --env "$wait_env" "$bundle" && exit 0
+    fi
+    sleep 0.1
+    k=$((k + 1))
+done
+exit 1
+"#;
+
+#[cfg(target_os = "macos")]
+fn build_macos_bundle_relaunch_command(
+    pid: u32,
+    bundle: &std::path::Path,
+    wait_var: &str,
+    args: Vec<std::ffi::OsString>,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let clean_args = strip_macos_psn_args(args);
+    let wait_env = format!("{wait_var}={pid}");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(MACOS_BUNDLE_RELAUNCH_SCRIPT)
+        .arg("rune-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle)
+        .arg(wait_env)
+        .args(clean_args)
+        .current_dir("/")
+        .env_remove(AFTER)
+        .env_remove(HANDED)
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_bundle_relaunch(
+    pid: u32,
+    bundle: &std::path::Path,
+    wait_var: &str,
+    args: Vec<std::ffi::OsString>,
+) -> std::io::Result<()> {
+    build_macos_bundle_relaunch_command(pid, bundle, wait_var, args)
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_launch_attempt_probe<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LAUNCH_ATTEMPTS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(0)));
+    let result = f();
+    let attempts = TEST_LAUNCH_ATTEMPTS.get().unwrap_or(0);
+    (result, attempts)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_var: &str, token: Option<&str>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
+    if !allows_relaunch(super::quit_reason()) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(count) = TEST_LAUNCH_ATTEMPTS.get() {
+        TEST_LAUNCH_ATTEMPTS.set(Some(count + 1));
+        return Ok(());
+    }
     let exe = std::env::current_exe()?;
-    let pid = std::process::id().to_string();
+    let pid_num = std::process::id();
     #[cfg(target_os = "macos")]
     if let Some(bundle) = crate::platform::macos::launch_policy::bundle_of(&exe) {
-        let status = Command::new("/usr/bin/open").arg("-n").arg(&bundle).arg("--env").arg(format!("{wait_var}={pid}")).arg("--args").args(&args).status()?;
-        return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
+        return spawn_macos_bundle_relaunch(pid_num, &bundle, wait_var, args);
     }
+    let pid = pid_num.to_string();
     let mut cmd = Command::new(&exe);
     // Only this launch's wait goes to the new process, not one this process was started with,
     // and never carry live inspector automation environment overrides across a relaunch.
@@ -118,7 +245,7 @@ pub(crate) fn wait_for_previous() {
 }
 
 /// The process this one was relaunched after (`Tx::relaunch`), if it isn't this one.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn relaunched_after() -> Option<u32> {
     relaunched_after_pid()
 }
@@ -350,101 +477,6 @@ fn alive(_pid: u32) -> bool {
     false
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::wait_for_relaunch_parent;
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    #[test]
-    fn kqueue_wait_wakes_promptly_on_child_exit() {
-        // Launch `/bin/cat -u` (unbuffered) and complete a 1-byte roundtrip so fork/exec and
-        // dyld startup finish before the timed 10 ms exit window begins.
-        let mut child = Command::new("/bin/cat")
-            .arg("-u")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn /bin/cat -u");
-        let pid = child.id();
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        stdin.write_all(b"r").expect("write readiness byte");
-        stdin.flush().expect("flush readiness byte");
-        let mut byte = [0u8; 1];
-        stdout.read_exact(&mut byte).expect("read readiness byte");
-        assert_eq!(byte, *b"r");
-
-        let (exit_tx, exit_rx) = mpsc::channel();
-        let started = crate::time::now();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            let closed_at = crate::time::now();
-            drop(stdin);
-            exit_tx.send(closed_at).expect("send child close timestamp");
-        });
-
-        wait_for_relaunch_parent(pid, Duration::from_millis(500));
-        let woke_at = crate::time::now();
-
-        closer.join().expect("closer thread");
-        let closed_at = exit_rx.recv().expect("receive child close timestamp");
-        let status = child.wait().expect("reap /bin/cat -u");
-        assert!(status.success(), "/bin/cat -u should exit cleanly on EOF: {status}");
-
-        let total = woke_at.saturating_duration_since(started);
-        let wake_latency = woke_at.saturating_duration_since(closed_at);
-        assert!(
-            total >= Duration::from_millis(8),
-            "wait_for_relaunch_parent returned before the 10 ms child exited: {total:?}",
-        );
-        assert!(
-            wake_latency < Duration::from_millis(100),
-            "kqueue EVFILT_PROC should wake promptly after child exit (well ahead of 500 ms deadline), got wake_latency={wake_latency:?}, total={total:?}",
-        );
-    }
-
-    #[test]
-    fn kqueue_wait_returns_immediately_for_exited_process_and_respects_timeout() {
-        let mut exited = Command::new("/usr/bin/true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn /usr/bin/true");
-        let exited_pid = exited.id();
-        let exited_status = exited.wait().expect("reap /usr/bin/true");
-        assert!(exited_status.success(), "/usr/bin/true should succeed: {exited_status}");
-
-        let t0 = crate::time::now();
-        wait_for_relaunch_parent(exited_pid, Duration::from_millis(500));
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "already-exited process should return immediately, got {:?}",
-            t0.elapsed(),
-        );
-
-        let mut live = Command::new("/bin/cat")
-            .arg("-u")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn live /bin/cat -u");
-        let live_pid = live.id();
-        let stdin = live.stdin.take();
-        let t1 = crate::time::now();
-        wait_for_relaunch_parent(live_pid, Duration::from_millis(20));
-        let waited = t1.elapsed();
-        drop(stdin);
-        let live_status = live.wait().expect("reap live /bin/cat -u");
-        assert!(live_status.success(), "live /bin/cat -u should exit cleanly on EOF: {live_status}");
-        assert!(
-            waited >= Duration::from_millis(15) && waited < Duration::from_millis(250),
-            "bounded timeout should return near 20 ms, got {waited:?}",
-        );
-    }
-}
+#[cfg(test)]
+#[path = "relaunch_tests.rs"]
+mod tests;

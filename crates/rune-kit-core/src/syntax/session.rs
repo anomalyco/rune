@@ -80,7 +80,7 @@ impl SyntaxSession {
 
     fn with_gauge(lang: Option<&str>, src: &str, config: SessionConfig, gauge: &'static procwatch::Gauge) -> Self {
         let mut session = Self {
-            inner: HighlightSession::with_config(resolve_lang(lang), src, config),
+            inner: HighlightSession::with_config_ungauged(resolve_lang(lang), src, config),
             scratch: Vec::new(),
             gauge: procwatch::Lease::empty(gauge),
         };

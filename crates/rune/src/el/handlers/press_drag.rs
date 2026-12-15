@@ -6,8 +6,8 @@ use super::{
     Drag, DragEndHandler, DragHandler, IntoPressHandler, PointerEvent, PointerHandler, PointerPress,
     SwipeEdge, TxHandler, into_press,
 };
-use crate::el::{El, RoleTag, Tx};
-use crate::states::downcast;
+use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
+use crate::states::{StateRef, downcast, downcast_ref};
 
 impl El {
     /// Installs a primary press handler, replacing any previously installed one and promoting a
@@ -42,7 +42,12 @@ impl El {
     /// allocation and promotes a default `"group"` role to `"button"`.
     #[inline]
     pub fn set_on_press<M>(&mut self, handler: impl IntoPressHandler<M>) -> &mut Self {
-        self.handlers.on_press = Some(handler.into_tx_handler().0);
+        self.set_on_press_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn set_on_press_inner(&mut self, handler: PressFn) -> &mut Self {
+        self.handlers.on_press = Some(handler);
         if self.role == RoleTag::GROUP {
             self.role = RoleTag::BUTTON;
         }
@@ -70,8 +75,13 @@ impl El {
     /// element's current role (it doesn't become a button), takes no keyboard focus and isn't a
     /// Tab stop; assistive technology can still press it.
     #[inline]
-    pub fn on_background_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        self.handlers.on_press = Some(handler.into_tx_handler().0);
+    pub fn on_background_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_background_press_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_background_press_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_press = Some(handler);
         self.focusable(false)
     }
     /// Runs on the second of two presses on this element, as a double-click does: the second
@@ -81,8 +91,13 @@ impl El {
     /// a new pair. Pointer only: the keyboard runs `on_press` (Space, and Return on a row).
     /// Accepts any [`IntoPressHandler`].
     #[inline]
-    pub fn on_double_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        self.handlers.on_double_press = Some(handler.into_tx_handler().0);
+    pub fn on_double_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_double_press_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_double_press_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_double_press = Some(handler);
         self
     }
     /// A middle click (a browser's `auxclick` with the wheel button): the middle button went
@@ -92,8 +107,13 @@ impl El {
     /// [`El::pointer_buttons`] names) and, where the platform has it, keeps the middle button's
     /// autoscroll from starting. Accepts any [`IntoPressHandler`].
     #[inline]
-    pub fn on_middle_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        self.handlers.on_middle_press = Some(handler.into_tx_handler().0);
+    pub fn on_middle_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_middle_press_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_middle_press_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_middle_press = Some(handler);
         self
     }
     /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
@@ -114,16 +134,20 @@ impl El {
     /// always wins). An empty [`Mods::NONE`](crate::Mods::NONE) is a no-op so it never intercepts
     /// plain clicks. Accepts any [`IntoPressHandler`].
     #[inline]
-    pub fn on_press_with<M>(mut self, mods: crate::Mods, handler: impl IntoPressHandler<M>) -> Self {
+    pub fn on_press_with<M>(self, mods: crate::Mods, handler: impl IntoPressHandler<M>) -> Self {
         if mods.is_empty() {
             return self;
         }
-        let f = handler.into_tx_handler().0;
+        self.on_press_with_inner(mods, handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_press_with_inner(mut self, mods: crate::Mods, handler: PressFn) -> Self {
         let list = self.handlers.modified_presses.get_or_insert_with(Box::default);
         if let Some(pos) = list.iter().position(|entry| entry.mods == mods) {
             list.remove(pos);
         }
-        list.push(crate::el::ModifiedPress { mods, handler: f });
+        list.push(crate::el::ModifiedPress { mods, handler });
         self
     }
 
@@ -133,12 +157,17 @@ impl El {
     /// element, one inside it, or a container naming it with [`El::active_descendant`] is
     /// focused and no key handler took the key, at that element's bottom-left.
     pub fn on_secondary_press<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.on_secondary_press = Some(Rc::new(move |s, p, tx| {
+        self.on_secondary_press_inner(Rc::new(move |s, p, tx| {
             f(downcast::<S>(s), p.window(), tx);
-        }));
+        }))
+    }
+
+    #[inline(never)]
+    fn on_secondary_press_inner(mut self, handler: PointerFn) -> Self {
+        self.handlers.on_secondary_press = Some(handler);
         self
     }
     /// [`El::on_secondary_press`] with the point in this element's own layout points too, as
@@ -169,12 +198,14 @@ impl El {
     /// Move commits are instant unless the handler calls [`Tx::animated`].
     #[inline]
     pub fn on_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         self.on_drag_handler(DragHandler::new(f))
     }
     /// [`El::on_drag`] for a component that doesn't read the app's state (a scroll bar that
     /// only scrolls through its `Tx`), so it works in any app.
     #[inline]
     pub fn on_drag_any(self, f: impl Fn(&mut Drag, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         self.on_drag_handler(DragHandler::any(f))
     }
     /// Drag this element out of the window into another app, as a file, image or text. Once
@@ -196,13 +227,37 @@ impl El {
     /// starts immediately on crossing the threshold. Without `on_drag_payload`, a `drag_out`
     /// element never runs its `on_drag`; a press released before the threshold still runs `on_press`.
     pub fn drag_out<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
     ) -> Self {
-        self.handlers.drag_out = Some(Rc::new(move |s| {
-            f(s.cast::<S>()
-                .expect("handler registered for a different state type than the app's"))
-        }));
+        self.drag_out_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
+    }
+
+    /// [`El::drag_out`] delivering read-only state via [`StateRef`] so non-generic component
+    /// builders can offer OS drag-out items without naming the app's state type `S`.
+    ///
+    /// Call [`StateRef::cast`] inside `f` to return `None` cleanly if a playground stage was
+    /// dropped, or [`StateRef::downcast`] when `S` is required.
+    pub fn drag_out_handler(
+        self,
+        f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |s| f(StateRef::new(s))))
+    }
+
+    /// [`El::drag_out`] for a component that doesn't read the app's state, so it works in any app.
+    pub fn drag_out_any(
+        self,
+        f: impl Fn() -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.drag_out_inner(Rc::new(move |_| f()))
+    }
+
+    #[inline(never)]
+    fn drag_out_inner(mut self, handler: DragOutFn) -> Self {
+        crate::drag_out::register_drag_out();
+        rune_render::layers::register_layer_effects();
+        self.handlers.drag_out = Some(handler);
         self
     }
     /// A finger on this [`El::on_drag`] element drags it from where it lands: no 8-point slop,

@@ -61,11 +61,10 @@ pub(super) enum Turn {
     Finished,
 }
 
-/// Carries out what `step` asked for. [`Effect::Placeholder`] is drawn by the pull itself.
+/// Carries out what `step` asked for.
 pub(super) fn carry(c: &mut Control, port: &mut impl Port, effects: Effects<Effect>) {
     for effect in effects {
         match effect {
-            Effect::Placeholder => {}
             Effect::AskPoster(at, attempt) => port.ask_poster(at, attempt),
             Effect::ShowPoster => match port.show_poster(&mut || c.next_frame_id()) {
                 Ok(Some(shown)) => {

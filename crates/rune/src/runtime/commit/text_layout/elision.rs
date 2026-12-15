@@ -48,7 +48,7 @@ impl Elision {
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
-        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail + (i - self.after()) }
+        if i <= self.head { i } else if i < self.after() { self.tail } else { self.tail.saturating_add(i - self.after()) }
     }
 
     /// The drawn byte at content byte `i`. A hidden byte lands before the ellipsis, or after it
@@ -111,14 +111,14 @@ impl Elision {
         } else if start < after {
             self.head
         } else {
-            self.tail + (start - after)
+            self.tail.saturating_add(start - after)
         };
         let b = if end <= self.head {
             end
         } else if end <= after {
             self.tail
         } else {
-            self.tail + (end - after)
+            self.tail.saturating_add(end - after)
         };
         (a, b.max(a))
     }
@@ -438,12 +438,12 @@ pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: 
     key = crate::text::mix_line_layouts(key, &spec.cold.line_layouts);
     let cb = spec.cold.code_block_style.layout();
     if !cb.is_default() && blocks.is_some_and(|b| b.contains(&crate::edit::Block::Code)) {
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         std::hash::Hash::hash(&(key, cb.pad_x.map(f32::to_bits), cb.pad_y.map(f32::to_bits), cb.margin_y.to_bits(), cb.line_numbers), &mut h);
         key = std::hash::Hasher::finish(&h);
     }
     if let Some(mt) = spec_middle_options(spec) {
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         std::hash::Hash::hash(&(key, 0x6d69_645f_7472_756eu64, mt.tail_graphemes, mt.ellipsis_str()), &mut h);
         key = std::hash::Hasher::finish(&h);
     }
@@ -505,7 +505,7 @@ impl CutScratch {
         if spec.cold.live.is_some() {
             text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align)
         } else {
-            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, true)
+            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, false)
         }
     }
 }
@@ -549,8 +549,7 @@ pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate
         push_checked(end);
         return out;
     }
-    use unicode_segmentation::UnicodeSegmentation;
-    let iter = slice.grapheme_indices(true).map(|(i, _)| start + i).chain([end]);
+    let iter = rune_text::segmenter::grapheme_indices(slice).map(|(i, _)| start + i).chain([end]);
     let mut out = Vec::with_capacity(slice.len() / 2 + 1);
     if pills.is_empty() {
         out.extend(iter);

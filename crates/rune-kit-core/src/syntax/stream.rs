@@ -415,6 +415,11 @@ impl CachedStream {
         }
     }
 
+    #[inline]
+    pub(super) fn is_faulted(&self) -> bool {
+        self.session.is_faulted()
+    }
+
     fn flush_and_collect(&mut self, code: &str) {
         let _ = self.session.flush();
         if self.session.is_faulted() {

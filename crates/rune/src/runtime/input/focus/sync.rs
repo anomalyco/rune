@@ -135,6 +135,7 @@ impl RuntimeCore {
         nodes: &mut Vec<Node>,
         reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
         no_focus_rescue: bool,
+        revalidating: bool,
     ) -> bool {
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let summary_ready = self.commit.summary_ready_for_apply(
@@ -174,10 +175,16 @@ impl RuntimeCore {
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
         let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
         let request = self.kbd.focus_request.take();
-        if request.is_some() { self.kbd.pending_virtual_focus = None; }
+        let had_explicit_request = request.is_some();
+        if had_explicit_request { self.kbd.pending_virtual_focus = None; }
         let blurred = matches!(request, Some(focus_machine::FocusRequest::Blur));
+        let mut step_in = None;
         let asked = match request {
             Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask)) => Some((scope, key, ring, ask)),
+            Some(focus_machine::FocusRequest::StepIn { scope, backward, ring }) => {
+                step_in = Some((scope, backward, ring));
+                None
+            }
             Some(focus_machine::FocusRequest::Blur) | None => owed,
         };
         if blurred { self.kbd.focus_before_commit = None; }
@@ -391,12 +398,21 @@ impl RuntimeCore {
             || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
         let kbd_active = self.kbd.focus.keyboard();
-        let next_with_select = first_newly_requested
-            .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p).map(|(p, _)| p))
+        let newly_requested_win = first_newly_requested
+            .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p).map(|(p, _)| p));
+        let keep_pending_step = revalidating
+            && !had_explicit_request
+            && newly_requested_win.is_none()
+            && asked.is_none()
+            && self.kbd.pending_focus_step.is_some();
+        let next_with_select = newly_requested_win
             .map(|p| (p.to_owned(), true))
             .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                 let sel = match ask {
-                    crate::el::FocusAsk::Focus | crate::el::FocusAsk::WhenShown => true,
+                    crate::el::FocusAsk::Focus
+                    | crate::el::FocusAsk::WhenShown
+                    | crate::el::FocusAsk::NextIn
+                    | crate::el::FocusAsk::PreviousIn => true,
                     crate::el::FocusAsk::Return => *ring || kbd_active,
                 };
                 (p.clone(), sel)
@@ -406,14 +422,14 @@ impl RuntimeCore {
             .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                    (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
+                    self.locally_focusable(n)
                         && (node_sized(nodes, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
                 }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
             })).flatten().map(|p| (p, false)))
             .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
         let (next, select_all) = match next_with_select {
             Some((p, sel)) => (Some(p), sel),
             None => (None, false),
@@ -433,14 +449,41 @@ impl RuntimeCore {
             || virtual_hit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring)| *ring),
             |(_, _, ring, _)| *ring,
         );
-        self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))));
+        let preserve_returned = revalidating
+            && !had_explicit_request
+            && asked.is_none()
+            && self.kbd.focus.path() == next.as_deref();
+        self.kbd.set_focus_returned(
+            matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return)))
+                || (preserve_returned && self.kbd.focus_returned()),
+        );
         if drop_return && next.is_none() { self.kbd.focus_before_commit = None; }
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
         let old_path = self.kbd.focus.owned();
+        if !keep_pending_step {
+            self.kbd.pending_focus_step = if newly_requested_win.is_none() {
+                step_in.map(|(scope, backward, ring)| {
+                    let lost_from = next.is_none().then(|| old_path.clone()).flatten();
+                    let lost_layer = lost_from.as_ref().and_then(|_| {
+                        self.active_key_layer()
+                            .filter(|&l| self.focus_inside_layer(l))
+                            .map(|l| self.tree.nodes[l].path.to_string())
+                    });
+                    let lost_modal = lost_from.as_ref().and_then(|_| {
+                        self.focused_modal_layer()
+                            .map(|m| self.tree.nodes[m].path.to_string())
+                    });
+                    (scope, backward, ring, lost_from, lost_layer, lost_modal)
+                })
+            } else {
+                None
+            };
+        }
         let moved = old_path.as_deref() != next.as_deref();
         let was_built = std::mem::replace(&mut self.tree.built, false);
         // `modal_scope` indexes the prior commit's `self.tree.nodes`; detach it while `nodes`
         // is temporarily swapped in so focus/keymap callbacks never read stale modal indices.
+        let before_swap_gen = self.tree.nodes_gen();
         let saved_modal_scope = self.kbd.modal_scope.take();
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
@@ -462,8 +505,11 @@ impl RuntimeCore {
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();
+        let after_swap_gen = self.tree.nodes_gen();
+        self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
+        self.paint.keep.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
         if summary_ready {
-            self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
+            self.commit.advance_summary_gen(after_swap_gen, true);
         }
         if let Some((dirty, cb_shared, mut cb_tx)) = cb {
             changed |= dirty;
@@ -588,3 +634,7 @@ impl focus_machine::KeyboardState {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "settle_focus_tests.rs"]
+mod settle_focus_tests;

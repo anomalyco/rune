@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use accesskit::{Action, CustomAction, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Action, CustomAction, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 
 use super::IosTreeState;
-use crate::a11y::ios::{IosAdapter, IosTraits};
+use crate::a11y::ios::{IosAdapter, IosTraits, traits_for_node};
 use crate::{
-    Cx, El, Env, Icon, InlineIcon, Link, PositionedText, Runtime, TextStyle, Waker, col, el,
-    positioned_text, text,
+    Cx, El, Env, Icon, InlineIcon, Link, PositionedText, Runtime, TextEdit, TextStyle, Waker, col,
+    el, positioned_text, text, text_input,
 };
 
 const INLINE_GLOBE: Icon = Icon { name: "globe", view: 16.0, body: "" };
@@ -77,12 +77,13 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, top_id);
 
     // Verify `has_interactive_descendant_cached` memoizes every visited node as `Some(false)`.
-    let mut cache = rustc_hash::FxHashMap::default();
+    let mut cache = rune_core::fx::FxHashMap::default();
     let top = state.nodes.get(&top_id.0).unwrap();
     assert!(!state.has_interactive_descendant_cached(top_id.0, top, &mut cache));
     assert_eq!(cache.len(), DEPTH as usize + 1);
@@ -103,6 +104,7 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, leaf_id);
@@ -125,6 +127,7 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, a);
@@ -141,8 +144,9 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
-    let mut cache = rustc_hash::FxHashMap::default();
+    let mut cache = rune_core::fx::FxHashMap::default();
     let node_b = state2.nodes.get(&b.0).unwrap();
     assert!(state2.has_interactive_descendant_cached(b.0, node_b, &mut cache));
 }
@@ -335,6 +339,7 @@ fn paragraph_with_text_run_or_value_prose_and_inline_link_preserves_paragraph_an
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let ids: Vec<NodeId> = state.elements().iter().map(|e| e.node_id).collect();
@@ -431,6 +436,7 @@ fn named_inline_icons_inside_label_heading_and_paragraph_are_preserved() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, btn_id);
@@ -553,6 +559,7 @@ fn actionable_or_focused_child_labels_and_list_items_do_not_double_read() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: focused_lbl_id,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let summary: Vec<(NodeId, Role, Option<&str>)> = state
@@ -640,6 +647,7 @@ fn named_images_preserve_nested_interactive_links_both_top_level_and_inline() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let summary: Vec<(NodeId, Role, Option<&str>)> = state
@@ -744,6 +752,7 @@ fn mixed_inline_icons_and_links_emit_in_visual_reading_order() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let labels: Vec<Option<&str>> = state.elements().iter().map(|e| e.label.as_deref()).collect();
@@ -760,4 +769,132 @@ fn mixed_inline_icons_and_links_emit_in_visual_reading_order() {
             Some("Second"),
         ]
     );
+}
+
+#[test]
+fn text_input_role_traits_matrix_covers_all_nine_input_roles() {
+    let cases: &[(Role, IosTraits)] = &[
+        (Role::TextInput, IosTraits::TEXT_ENTRY),
+        (Role::MultilineTextInput, IosTraits::TEXT_ENTRY),
+        (Role::EmailInput, IosTraits::TEXT_ENTRY),
+        (Role::NumberInput, IosTraits::TEXT_ENTRY),
+        (Role::PhoneNumberInput, IosTraits::TEXT_ENTRY),
+        (Role::UrlInput, IosTraits::TEXT_ENTRY),
+        (Role::EditableComboBox, IosTraits::TEXT_ENTRY),
+        (Role::SearchInput, IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD)),
+        (Role::PasswordInput, IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD)),
+    ];
+    for &(role, expected) in cases {
+        let mut node = Node::new(role);
+        assert_eq!(traits_for_node(&node), expected, "plain role {role:?}");
+        node.add_action(Action::Click);
+        assert_eq!(traits_for_node(&node), expected, "clickable role {role:?}");
+        assert!(!traits_for_node(&node).contains(IosTraits::BUTTON), "role {role:?}");
+    }
+}
+
+#[test]
+fn text_input_editability_and_password_value_redaction_matrix() {
+    let (root, t_edit, t_ro, t_dis) = (NodeId(700), NodeId(701), NodeId(702), NodeId(703));
+    let (pw_edit, pw_ro, pw_dis, search, btn) =
+        (NodeId(704), NodeId(705), NodeId(706), NodeId(707), NodeId(708));
+    let field = |role: Role, label: &str, value: &str, ro: bool, dis: bool| {
+        let mut n = rect_node(role, Some(label), vec![], false);
+        n.set_value(value);
+        n.add_action(Action::Focus);
+        if ro { n.set_read_only(); }
+        if dis { n.set_disabled(); }
+        n
+    };
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&TreeUpdate {
+        nodes: vec![
+            (root, rect_node(Role::Window, None, vec![t_edit, t_ro, t_dis, pw_edit, pw_ro, pw_dis, search, btn], false)),
+            (t_edit, field(Role::TextInput, "Name", "Ada", false, false)),
+            (t_ro, field(Role::TextInput, "Readonly", "Fixed", true, false)),
+            (t_dis, field(Role::TextInput, "Disabled", "Off", false, true)),
+            (pw_edit, field(Role::PasswordInput, "Password", "hunter2", false, false)),
+            (pw_ro, field(Role::PasswordInput, "Locked PW", "hunter2", true, false)),
+            (pw_dis, field(Role::PasswordInput, "Disabled PW", "hunter2", false, true)),
+            (search, field(Role::SearchInput, "Search", "rune", false, false)),
+            (btn, rect_node(Role::Button, Some("Submit"), vec![], true)),
+        ],
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus: root,
+        kind: rune_a11y::UpdateKind::Full,
+    });
+
+    let pw = IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD);
+    let expected: &[(NodeId, IosTraits, bool, bool, Option<&str>)] = &[
+        (t_edit, IosTraits::TEXT_ENTRY, true, true, Some("Ada")),
+        (t_ro, IosTraits::TEXT_ENTRY, false, true, Some("Fixed")),
+        (t_dis, IosTraits::TEXT_ENTRY.union(IosTraits::NOT_ENABLED), false, false, Some("Off")),
+        (pw_edit, pw, true, true, None),
+        (pw_ro, pw, false, true, None),
+        (pw_dis, pw.union(IosTraits::NOT_ENABLED), false, false, None),
+        (search, IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD), true, true, Some("rune")),
+        (btn, IosTraits::BUTTON, false, true, None),
+    ];
+    for &(id, traits, editable, activatable, value) in expected {
+        let el = state.elements().iter().find(|e| e.node_id == id).expect("exported element");
+        assert_eq!(el.traits, traits, "traits for {id:?}");
+        assert_eq!(el.editable, editable, "editable for {id:?}");
+        assert_eq!(el.activatable, activatable, "activatable for {id:?}");
+        assert_eq!(el.value.as_deref(), value, "value for {id:?}");
+    }
+}
+
+#[test]
+fn runtime_text_inputs_sync_traits_and_editability_to_ios_adapter() {
+    struct Form {
+        single: TextEdit,
+        multi: TextEdit,
+        secret_edit: TextEdit,
+        secret_ro: TextEdit,
+        search: TextEdit,
+    }
+    fn view(s: &Form, _cx: &mut Cx<Form>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(360.0, 320.0)
+            .child(text_input(&s.single, style).key("single").single_line().label("Username").size(200.0, 32.0).on_edit(|f: &mut Form| &mut f.single))
+            .child(text_input(&s.multi, style).key("multi").label("Bio").size(200.0, 64.0).on_edit(|f: &mut Form| &mut f.multi))
+            .child(text_input(&s.secret_edit, style).key("pw-edit").single_line().secure().label("Password").size(200.0, 32.0).on_edit(|f: &mut Form| &mut f.secret_edit))
+            .child(text_input(&s.secret_ro, style).key("pw-ro").single_line().secure().label("Recovery key").size(200.0, 32.0))
+            .child(text_input(&s.search, style).key("search").single_line().role("searchbox").label("Find").size(200.0, 32.0).on_edit(|f: &mut Form| &mut f.search))
+            .child(text("Help note").key("note").font(style))
+            .child(el().key("submit").role("button").label("Submit").size(100.0, 32.0).on_press(|_: &mut Form| {}))
+    }
+
+    let state = Form {
+        single: TextEdit::new("Ada"),
+        multi: TextEdit::new("Line one\nLine two"),
+        secret_edit: TextEdit::new("hunter2").secure(),
+        secret_ro: TextEdit::new("readonly-secret").secure(),
+        search: TextEdit::new("rune"),
+    };
+    let mut rt = Runtime::new(state, view, (360.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "TextInputs");
+
+    let pw = IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD);
+    let expected: &[(&str, Role, IosTraits, bool, Option<&str>)] = &[
+        ("single", Role::TextInput, IosTraits::TEXT_ENTRY, true, Some("Ada")),
+        ("multi", Role::MultilineTextInput, IosTraits::TEXT_ENTRY, true, Some("Line one\nLine two")),
+        ("pw-edit", Role::PasswordInput, pw, true, None),
+        ("pw-ro", Role::PasswordInput, pw, false, None),
+        ("search", Role::SearchInput, IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD), true, Some("rune")),
+        ("note", Role::Label, IosTraits::STATIC_TEXT, false, None),
+        ("submit", Role::Button, IosTraits::BUTTON, false, None),
+    ];
+    for &(key, role, traits, editable, value) in expected {
+        let el = adapter.elements().iter().find(|e| e.identifier.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"));
+        assert_eq!(adapter.element_by_node(el.node_id), Some(el), "lookup for {key}");
+        assert_eq!(el.role, role, "role for {key}");
+        assert_eq!(el.traits, traits, "traits for {key}");
+        assert_eq!(el.editable, editable, "editable for {key}");
+        assert_eq!(el.value.as_deref(), value, "value for {key}");
+    }
 }

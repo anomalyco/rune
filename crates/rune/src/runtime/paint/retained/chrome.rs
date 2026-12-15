@@ -10,8 +10,10 @@ use rune_present::{
     ArmedScrollChrome, EvaluatedScrollChrome, FrameId, PoseRejectReason, RetainedLayerContent,
 };
 
-use crate::present::{CapturedLayer, ScrollChromeDriver};
-use crate::runtime::RuntimeCore;
+mod fade;
+
+use crate::present::{CapturedLayer, FallbackReason, LayerTraits, ScrollChromeDriver};
+use crate::runtime::{AnimSource, RuntimeCore};
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
 /// Pre-paint structural and ancestor facts shared by `scroll_chrome_blocks_open` and
@@ -42,21 +44,31 @@ impl RuntimeCore {
             .present
             .as_deref()
             .map_or(0, |p| p.frame_captures.len());
-        let mut retry_ids = Vec::new();
+        let mut retry_entries = Vec::new();
         for idx in 0..n_captures {
-            let Some((layer_id, root_node)) = self.paint.present.as_deref().and_then(|p| {
-                match p.frame_captures.get(idx)? {
-                    CapturedLayer::Eligible { spec, content }
-                        if content.painted_coverage.fixed_viewport_box
-                            && spec.scroll.is_some()
-                            && spec.scroll_impulse.is_none()
-                            && !p.fallback_pose_for(spec).has_active_motion =>
-                    {
-                        Some((spec.id, content.root_node))
+            let Some((layer_id, root_node, base_scroll, half_span)) =
+                self.paint.present.as_deref().and_then(|p| {
+                    match p.frame_captures.get(idx)? {
+                        CapturedLayer::Eligible { spec, content }
+                            if content.painted_coverage.fixed_viewport_box
+                                && spec.scroll.is_some()
+                                && spec.scroll_impulse.is_none()
+                                && !p.fallback_pose_for(spec).has_active_motion =>
+                        {
+                            Some((
+                                spec.id,
+                                content.root_node,
+                                [content.base_scroll_offset.x, content.base_scroll_offset.y],
+                                [
+                                    content.base_bounds.w.max(1.0),
+                                    content.base_bounds.h.max(1.0),
+                                ],
+                            ))
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            }) else {
+                })
+            else {
                 continue;
             };
             let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
@@ -82,20 +94,31 @@ impl RuntimeCore {
                 }
             });
             if certified.is_none() {
-                retry_ids.push(layer_id);
+                let memo_key = self.scroll_chrome_memo_key(vp_idx);
+                retry_entries.push((layer_id, base_scroll, half_span, memo_key));
             }
         }
-        if !retry_ids.is_empty()
-            && let Some(bridge) = self.paint.present.as_deref_mut()
-        {
-            for id in retry_ids {
-                if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
-                    bridge
-                        .fallback_fresh_ids
-                        .push((id, crate::present::FallbackReason::StickyOverlap));
-                }
+        if !retry_entries.is_empty() {
+            for &(id, base_scroll, half_span, memo_key) in &retry_entries {
+                self.record_close_ineligible_memo(
+                    id,
+                    base_scroll,
+                    half_span,
+                    LayerTraits::SUPPORTED_2D,
+                    FallbackReason::StickyOverlap,
+                );
+                self.record_chrome_memo_key(id, memo_key);
             }
-            bridge.retry_fallback_build = true;
+            if let Some(bridge) = self.paint.present.as_deref_mut() {
+                for (id, _, _, _) in retry_entries {
+                    if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
+                        bridge
+                            .fallback_fresh_ids
+                            .push((id, FallbackReason::StickyOverlap));
+                    }
+                }
+                bridge.retry_fallback_build = true;
+            }
         }
     }
 
@@ -211,8 +234,9 @@ impl RuntimeCore {
         }
         let outer_inh = *self.paint.inh_scratch.get(outer_idx)?;
         let outer_cold = self.paint.inh_cold_of(&outer_inh);
-        if outer_inh.turn != 0
-            || (outer_inh.scale - 1.0).abs() > 1e-5
+        let outer_mod = self.paint.inh_mod_of(&outer_inh);
+        if outer_mod.turn != 0
+            || (outer_mod.scale - 1.0).abs() > 1e-5
             || outer_inh.in_cache()
             || outer_inh.skip_paint()
             || outer_inh.held_moving()
@@ -260,6 +284,15 @@ impl RuntimeCore {
             }
         }
         let track_idx = track_idx?;
+        if snap.visible && snap.overlay {
+            let track_opacity = self
+                .scene
+                .get(self.tree.nodes[track_idx].id, rune_motion::prop::OPACITY)
+                .unwrap_or(1.0);
+            if track_opacity <= 0.001 {
+                return None;
+            }
+        }
         let mut track_end = track_idx + 1;
         while track_end < n_nodes && self.is_descendant_of(track_end, track_idx) {
             track_end += 1;
@@ -271,7 +304,9 @@ impl RuntimeCore {
         let mut hover_strip_idx: Option<usize> = None;
         for j in track_idx..track_end {
             let node = &self.tree.nodes[j];
-            if self.subtree_exiting(j) || self.scene.store().is_node_animating(node.id) {
+            if self.subtree_exiting(j)
+                || self.chrome_node_has_blocking_anim(j == track_idx, node, snap.overlay)
+            {
                 return None;
             }
             match node.key.as_deref() {
@@ -342,9 +377,14 @@ impl RuntimeCore {
         ) = self.precheck_scroll_chrome_open(vp_idx, driver)?;
         let hit_start = content.hit_slot.min(self.hit.hits.len());
         let press_idx = if let Some(hsi) = hover_strip_idx
-            && self.hit.hits[hit_start..]
+            && (self.hit.hits[hit_start..]
                 .iter()
                 .any(|&(id, _)| id == self.tree.nodes[hsi].id)
+                || (snap.overlay
+                    && self
+                        .scene
+                        .store()
+                        .is_animating(self.tree.nodes[hsi].id, rune_motion::prop::OPACITY)))
         {
             hsi
         } else {
@@ -369,10 +409,11 @@ impl RuntimeCore {
             }
             let tr_rec = self.paint.keep.recs.get(track_idx)?;
             let th_rec = self.paint.keep.recs.get(thumb_idx)?;
-            if tr_rec.capture_slot != 0 || th_rec.capture_slot != 0 {
+            if tr_rec.capture_slot() != 0 || th_rec.capture_slot() != 0 {
                 return None;
             }
-            let (tr, th) = (tr_rec.inst, th_rec.inst);
+            let ex = &self.paint.keep.rec_extras;
+            let (tr, th) = (tr_rec.inst(ex), th_rec.inst(ex));
             if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
                 return None;
             }
@@ -461,9 +502,24 @@ impl RuntimeCore {
                 .iter()
                 .rev()
                 .find(|&&(id, _)| id == press_id)
-                .map(|&(_, r)| r)?;
-            if !(0..4).all(|k| (actual_hit[k] - eval.press_hit_rect_pt[k]).abs() <= 1e-2) {
-                return None;
+                .map(|&(_, r)| r);
+            match actual_hit {
+                Some(actual) => {
+                    if !(0..4).all(|k| (actual[k] - eval.press_hit_rect_pt[k]).abs() <= 1e-2) {
+                        return None;
+                    }
+                }
+                None => {
+                    let hit_gated_off = armed.overlay
+                        && self
+                            .paint
+                            .inh_scratch
+                            .get(press_idx)
+                            .is_some_and(|h| self.paint.inh_mod_of(h).hit_opacity <= 0.001);
+                    if !hit_gated_off {
+                        return None;
+                    }
+                }
             }
         }
 
@@ -532,6 +588,26 @@ impl RuntimeCore {
                 self.sync_retained_scroll_hold_wake();
             }
         }
+        if consume_scroll_mode
+            && chrome.overlay
+            && self
+                .scene
+                .store()
+                .target(chrome.track_node, rune_motion::prop::OPACITY)
+                .is_some_and(|t| t < 0.5)
+            && self
+                .scene
+                .get(chrome.track_node, rune_motion::prop::OPACITY)
+                .unwrap_or(0.0)
+                >= 0.999
+        {
+            self.scene
+                .snap(chrome.track_node, rune_motion::prop::OPACITY, 1.0);
+            if self.scene.store().active_len() == 0 {
+                let rem = self.motion.anim_sources() & !AnimSource::TRACKS;
+                self.motion.set_anim_sources(rem);
+            }
+        }
 
         self.scene.land_frame(
             chrome.slot_node,
@@ -566,21 +642,37 @@ impl RuntimeCore {
         self.paint
             .record_moved([chrome.slot_node, chrome.thumb_node, chrome.press_node]);
 
+        let mut drawn_changed = false;
         if let Some(&si) = self.tree.node_index.get(&chrome.slot_node)
             && let Some(d) = self.paint.drawn.get_mut(si)
         {
-            *d = eval.slot_drawn_xywh_pt;
+            if d.map(f32::to_bits) != eval.slot_drawn_xywh_pt.map(f32::to_bits) {
+                *d = eval.slot_drawn_xywh_pt;
+                drawn_changed = true;
+            }
         }
         if let Some(&ti) = self.tree.node_index.get(&chrome.thumb_node)
             && let Some(d) = self.paint.drawn.get_mut(ti)
         {
-            *d = eval.thumb_drawn_xywh_pt;
+            if d.map(f32::to_bits) != eval.thumb_drawn_xywh_pt.map(f32::to_bits) {
+                *d = eval.thumb_drawn_xywh_pt;
+                drawn_changed = true;
+            }
+        }
+        if !chrome.spec.thumb_only && drawn_changed {
+            self.paint.bump_drawn_gen();
         }
         if chrome.spec.thumb_only {
             if let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
                 && let Some(d) = self.paint.drawn.get_mut(pi)
             {
-                *d = eval.press_drawn_xywh_pt;
+                if d.map(f32::to_bits) != eval.press_drawn_xywh_pt.map(f32::to_bits) {
+                    *d = eval.press_drawn_xywh_pt;
+                    drawn_changed = true;
+                }
+            }
+            if drawn_changed {
+                self.paint.bump_drawn_gen();
             }
             let press_id = chrome.press_node;
             let hit_rect = eval.press_hit_rect_pt;
@@ -680,29 +772,4 @@ impl RuntimeCore {
         self.reconcile_retired_pose_frame();
     }
 
-    /// Returns `true` when any node inside viewport `viewport_idx`'s sibling `"scroll-bar"`
-    /// subtree currently has an active property animation or delayed pulse in `Scene`.
-    pub(super) fn scroll_chrome_animating(&self, viewport_idx: usize) -> bool {
-        let Some(outer_idx) = self.tree.nodes.get(viewport_idx).and_then(|n| n.parent()) else {
-            return false;
-        };
-        let n_nodes = self.tree.nodes.len();
-        for j in (outer_idx + 1)..n_nodes {
-            if !self.is_descendant_of(j, outer_idx) {
-                break;
-            }
-            if self.tree.nodes[j].parent() == Some(outer_idx)
-                && self.tree.nodes[j].key.as_deref() == Some("scroll-bar")
-            {
-                let mut k = j;
-                while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
-                    if self.scene.store().is_node_animating(self.tree.nodes[k].id) {
-                        return true;
-                    }
-                    k += 1;
-                }
-            }
-        }
-        false
-    }
 }

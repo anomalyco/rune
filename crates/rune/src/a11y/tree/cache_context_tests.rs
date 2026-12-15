@@ -598,7 +598,7 @@ fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
 
 #[test]
 fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keeps_world_bounds_identical() {
-    use accesskit::{Affine, Point, Rect};
+    use rune_a11y::{Affine, Point, Rect};
 
     fn world_transforms(mirror: &TreeMirror) -> FxHashMap<NodeId, Affine> {
         let mut out = FxHashMap::default();
@@ -671,8 +671,8 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     }
 
     fn view(s: &PaneApp, _: &mut Cx<PaneApp>) -> El {
-        let feed = memo("feed-memo", 1u64, || {
-            let mut list = col().key("feed").w(360.0);
+        let feed = memo("feed", 1u64, || {
+            let mut list = col().w(360.0);
             for i in 0..20 {
                 list = list.child(
                     col()
@@ -768,9 +768,9 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     let before_char0 = char_world_box(&mirror, &before_tfs, run0_id, 0);
     let before_char4 = char_world_box(&mirror, &before_tfs, run0_id, 4);
 
-    // Slide `main-content` rigidly right by +240 px (exact integer) and +123.45 px (fractional
-    // mid-spring offset) without changing `main-content`'s own width or internal layout.
-    for dx in [240.0_f32, 123.45_f32] {
+    // Slide `main-content` rigidly right by +240 px (exact integer) and +123.375 px (1/64-pt
+    // grid-exact fractional mid-spring offset) without changing `main-content`'s own width or layout.
+    for dx in [240.0_f32, 123.375_f32] {
         rt.update(|s, tx| {
             s.sidebar_w = dx;
             tx.instant();
@@ -842,9 +842,13 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
 
 #[test]
 fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_translate() {
-    use accesskit::Affine;
+    use rune_a11y::Affine;
 
-    fn view_clip_and_sticky(tick: &u32, _: &mut Cx<u32>) -> El {
+    struct ClipSticky {
+        tick: u32,
+        spacer_w: f32,
+    }
+    fn view_clip_and_sticky(s: &ClipSticky, _: &mut Cx<ClipSticky>) -> El {
         let mut inner_rows = col().key("inner-rows").w(180.0);
         for i in 0..8 {
             inner_rows = inner_rows.child(
@@ -853,7 +857,7 @@ fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_tr
                     .label(format!("Inner {i}"))
                     .size(160.0, 30.0)
                     .focusable(true)
-                    .on_press(|_: &mut u32| {}),
+                    .on_press(|_: &mut ClipSticky| {}),
             );
         }
         let mut clip_rows = col().key("clip-rows").w(160.0);
@@ -864,20 +868,20 @@ fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_tr
                     .label(format!("Clip {i}"))
                     .size(140.0, 28.0)
                     .focusable(true)
-                    .on_press(|_: &mut u32| {}),
+                    .on_press(|_: &mut ClipSticky| {}),
             );
         }
         row()
             .key("shell")
-            .size(460.0, 300.0)
-            .child(el().key("spacer").size(40.0, 300.0))
+            .size(560.0, 300.0)
+            .child(el().key("spacer").size(s.spacer_w, 300.0))
             .child(
                 col()
                     .key("pane")
                     .role("main")
                     .label("Pane")
                     .size(400.0, 300.0)
-                    .child(text(format!("tick {tick}")).key("tick").h(20.0))
+                    .child(text(format!("tick {}", s.tick)).key("tick").h(20.0))
                     // Descendant a11y_clip viewport wrapping a scroller inside a transform container.
                     .child(
                         col()
@@ -911,14 +915,19 @@ fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_tr
             )
     }
 
-    let mut rt = Runtime::new(0u32, view_clip_and_sticky, (460.0, 300.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        ClipSticky { tick: 0, spacer_w: 40.0 },
+        view_clip_and_sticky,
+        (560.0, 300.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
     // 1. Scroll inside the descendant `a11y_clip` viewport + commit: `WalkCache` must invalidate
     //    clipped bounds (via container-local `hash_clip`) and match `accessibility_tree()` exactly.
-    rt.update(|t, tx| {
-        *t += 1;
+    rt.update(|s, tx| {
+        s.tick += 1;
         tx.scroll_to_instant("clip-sc", 0.0, 45.0);
     });
     let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "scroll inside a11y_clip under transform");
@@ -947,4 +956,27 @@ fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_tr
         tf[4].abs() < 1e-6 && (tf[5] - (-35.0)).abs() < 1e-6,
         "sticky scroller transform must be pure scroll offset (-35), never double-translated: {tf:?}",
     );
+
+    // 3. Slide `pane` rigidly right by +60 px so `copy_subtree` reuses the clean `clip-vp`
+    //    subtree with non-zero `shift_delta = [-60.0, 0.0]`, rebasing `walk.clip` on both
+    //    cached slots and `clip-sc` scroller entries; then scroll `clip-sc` without a commit
+    //    and verify bit-exact parity with a fresh full walk.
+    rt.update(|s, tx| {
+        s.spacer_w = 100.0;
+        tx.instant();
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "rigid pane shift reuses clip-vp");
+    let stats = rt.core().a11y_last_walk_stats();
+    assert!(
+        stats.subtrees_skipped >= 1,
+        "rigidly shifted pane must reuse clean clip-vp subtree via WalkCache::copy_subtree: {stats:?}",
+    );
+    let (_, pane_node) = mirror.by_key("pane").unwrap();
+    let pane_tf = pane_node.transform().expect("pane transform").as_coeffs();
+    assert_eq!(pane_tf, [1.0, 0.0, 0.0, 1.0, 100.0, 0.0]);
+    let _ = rt.update_if(|_, tx| {
+        tx.scroll_to_instant("clip-sc", 0.0, 20.0);
+        false
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "post-shift clip-sc scroll parity");
 }

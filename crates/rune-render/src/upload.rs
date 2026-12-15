@@ -16,6 +16,7 @@ use super::*;
 pub mod block_hash;
 mod compressed;
 mod head_control;
+pub mod hooks;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -43,6 +44,9 @@ pub use head_control::PlainSubmitPinGuard;
 pub(crate) use head_control::on_wasm_device_teardown;
 #[doc(hidden)]
 pub use head_control::{clear_current_thread_head_textures, drain_pending_head_drops};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::{block_image_registered, image_upload_registered};
+pub use hooks::{register_block_image, register_image_upload};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
@@ -179,6 +183,7 @@ impl Renderer {
         if let Some(s) = &self.uploads.staging {
             s.flush(encoder);
         }
+        self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
         #[cfg(feature = "media")]
@@ -296,6 +301,37 @@ impl Renderer {
     /// Uploads instances, globals and any new glyphs. They land ahead of the renderer's next draw:
     /// recorded into the encoder it draws into, which must then be submitted, or submitted ahead
     /// of a `draw_range` and of `submit`.
+    /// Registers lazy render hooks on demand for direct `rune-render` callers (`prepare`,
+    /// `prepare_lists`, `prepare_with_precision`) when `instances` or pending shader slices
+    /// actually contain those effects. Never called on the `prepare_ui` path used by plain Rune apps.
+    fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
+        let need_layers = layers::hooks::get().is_none();
+        let need_bb = backdrop_blur::hooks::get().is_none();
+        if need_layers || need_bb {
+            let mut has_layer = false;
+            let mut has_bb = false;
+            for inst in instances {
+                match inst.kind() {
+                    Some(Kind::Layer) => has_layer = true,
+                    Some(Kind::BackdropBlur) => has_bb = true,
+                    _ => {}
+                }
+                if (!need_layers || has_layer) && (!need_bb || has_bb) {
+                    break;
+                }
+            }
+            if need_layers && (has_layer || !self.layers.blur_atlas.cohort.is_empty()) {
+                layers::register_layer_effects();
+            }
+            if need_bb && has_bb {
+                backdrop_blur::register_backdrop_blur();
+            }
+        }
+        if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
+            element_shader::register_element_shader_render();
+        }
+    }
+
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -304,6 +340,7 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
+        self.register_direct_prepare_hooks(instances);
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
         let _ = self.prepare_inner(
             device, queue, atlas, instances, viewport, false, false, false,
@@ -365,6 +402,7 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
+        self.register_direct_prepare_hooks(instances);
         self.prepare_inner(
             device,
             queue,
@@ -456,7 +494,8 @@ impl Renderer {
         self.maybe_drop_startup_shader_modules(device);
         #[cfg(feature = "frame-profile")]
         super::report_pinned();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         #[cfg(target_arch = "wasm32")]
@@ -529,11 +568,11 @@ impl Renderer {
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
         let fills_mutated = !self.is_software_adapter
             && atlas.has_pending_fills()
-            && self.fill_atlas(device, queue, &staging, atlas);
+            && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
-        // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
-        // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
-        let atlas_clock_after = atlas.clock();
+        // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
+        // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
+        let atlas_clock_after = atlas.global_clock();
         let atlas_evicted = atlas_clock_after != prev_atlas_clock;
         if atlas_evicted {
             self.uploads.atlas_clock = atlas_clock_after;
@@ -551,8 +590,9 @@ impl Renderer {
         }
         Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
         glyph_atlas_stage.end();
-        let buffer_reallocated = self.instances.ensure(device, instances.len());
+        let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
+            if unsubmitted_flush { self.rotate_compact_glyphs(); }
             self.forget_instances();
             crate::damaged::lock(&self.damage)
                 .scratch
@@ -725,48 +765,34 @@ impl Renderer {
         }
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
-            let has_layers = self.uploads.has_layers;
-            // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
-            // scope untouched under matching renderer state, keeps the last frame's layer plan.
-            let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
-                || (has_layers
-                    && if !write_out.layers_touched {
-                        self.can_keep_unchanged_layers(instances.len(), viewport, &staging)
-                    } else {
-                        write_out.same_layer_structure
-                            && self.try_keep_inline_only_layers(
-                                instances,
-                                viewport,
-                                &staging,
-                                write_out.first_changed.unwrap_or(0),
-                            )
-                    });
-            if !layers_kept {
-                let scoped = has_layers && write_out.same_layer_structure;
-                self.prepare_layers_inner(
-                    device,
-                    queue,
-                    if has_layers { instances } else { &[] },
-                    viewport,
-                    scoped,
-                );
-            } else {
-                self.tick_retained_age_and_expire_spares(device);
-                if atlas_changed || self.layers.binding_generation() != bindings_before {
-                    self.refresh_layer_bindings(device);
-                }
-                #[cfg(feature = "media")]
-                if self.surfaces.is_some() {
-                    self.position_layer_surfaces(queue);
-                }
-                self.sync_kept_layer_reuse(&staging);
-            }
-            self.sync_resident_caches(&mut atlas.resident_caches);
-            self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+            self.prepare_frame_layers(
+                device,
+                queue,
+                instances,
+                viewport,
+                &staging,
+                atlas,
+                write_out.layers_touched,
+                write_out.same_layer_structure,
+                write_out.first_changed,
+                atlas_changed,
+                bindings_before,
+            );
             let cull_root_blurs = is_ui && !self.layer_has_shader(None) && self.layer_blend(None) != Blend::PlusLighter;
+            // Harvest any in-flight `BACKDROP_BLUR` worker (including its `BackdropBlit` publish)
+            // before `prepare_backdrops` constructs `BackdropBlit` synchronously.
+            if self.backdrop_blur.is_none() && self.has_active_backdrop_blur(viewport, cull_root_blurs) {
+                let layer_fmt = self.layer_format();
+                if let Some(warmed) = self.harvest_warmed_backdrop_blur()
+                    && warmed.format == layer_fmt
+                {
+                    self.backdrop_blur = backdrop_blur::hooks::from_warmed(device, warmed);
+                }
+            }
             self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
             self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+            self.prepare_effect_backdrops(instances, viewport);
         }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {

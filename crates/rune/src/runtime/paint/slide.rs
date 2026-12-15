@@ -130,6 +130,7 @@ impl Slide {
     }
 
     /// Appends node indices in this slide whose `paint.drawn` moved and that carry a `Rewind` tag.
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -512,7 +513,7 @@ impl paint_state::PaintState {
         if n.scroll.is_some() || self.row_h_at(i) >= 0.0 || self.row_mask_at(i) >= 0.0 { return Err("a slide that scrolls or folds"); }
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
-        if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
+        if parent.in_cache() || parent.skip_paint() || self.inh_mod_of(&parent).turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
         let plain = (i..end).all(|j| {
             let m = &nodes[j];
             m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
@@ -706,6 +707,7 @@ impl paint_state::PaintState {
         let seen = &self.seen;
         let has_drawn = drawn.len() == nodes.len();
         let has_inh = inh_scratch.len() == nodes.len();
+        let mut drawn_changed = false;
         let c = &mut keep.cycles;
         for (sl, &pose) in c.slides.iter_mut().zip(&c.slide_poses) {
             match (pose, &mut sl.kind) {
@@ -744,12 +746,17 @@ impl paint_state::PaintState {
                             nodes[sl.window].local.w,
                             sl.s,
                         );
-                        drawn[sl.window][0] = dx0;
-                        drawn[sl.window][2] = dw;
+                        if drawn[sl.window][0].to_bits() != dx0.to_bits()
+                            || drawn[sl.window][2].to_bits() != dw.to_bits()
+                        {
+                            drawn[sl.window][0] = dx0;
+                            drawn[sl.window][2] = dw;
+                            drawn_changed = true;
+                        }
                     }
                 }
                 (SlidePose::Marquee { target_snap, ow_x }, SlideKind::Marquee { applied_snap, scene_x, .. }) => {
-                    marquee::apply(
+                    drawn_changed |= marquee::apply(
                         sl.window..sl.end,
                         sl.instances.clone(),
                         sl.s,
@@ -770,6 +777,9 @@ impl paint_state::PaintState {
                 }
                 _ => {}
             }
+        }
+        if drawn_changed {
+            self.bump_drawn_gen();
         }
     }
 }

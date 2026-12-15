@@ -4,14 +4,13 @@
 //! (`El::on_spellcheck`) and, where there are dictionaries to choose, its Spellcheck Languages
 //! (`El::on_spellcheck_languages`). A field with its own `on_secondary_press` shows that instead.
 //! The items read the app's names for them (`rune::set_labels`) each time the menu opens.
-use super::input_click::hit;
 use super::*;
 use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
 use crate::{Key, Label, Mods, PopupItem, PopupMenu};
 
 mod edit_action;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use edit_action::EditAction;
 
 /// What a field menu's items act on once one is picked.
@@ -53,6 +52,32 @@ impl RuntimeCore {
         self.host.in_window_popup_menus || !crate::popup_menu_supported()
     }
 
+    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range
+    /// `(ra, rb)` in `e` (never in blank space beside or below a field's text).
+    fn field_range_hit(
+        e: &crate::edit::TextEdit,
+        l: TextFlow<'_>,
+        (ra, rb): (usize, usize),
+        tx: f32,
+        ty: f32,
+        s: f32,
+        single: bool,
+    ) -> bool {
+        if ra >= rb || e.text.is_empty() {
+            return false;
+        }
+        let (da, db) = e.display_selection_range(ra, rb);
+        if da >= db {
+            return false;
+        }
+        let px = tx * s;
+        let max_y = (l.height() - 1e-3).max(0.0);
+        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
+        l.range_boxes(da, db, true)
+            .into_iter()
+            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+    }
+
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
     /// in the blank space beside or below a field's text).
     fn field_word_hit(
@@ -71,20 +96,10 @@ impl RuntimeCore {
         if wa >= wb || e.text[wa..wb].trim().is_empty() {
             return None;
         }
-        let (da, db) = e.display_selection_range(wa, wb);
-        if da >= db {
-            return None;
-        }
-        let px = tx * s;
-        let max_y = (l.height() - 1e-3).max(0.0);
-        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
-        l.range_boxes(da, db, true)
-            .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
-            .then_some((wa, wb))
+        Self::field_range_hit(e, l, (wa, wb), tx, ty, s, single).then_some((wa, wb))
     }
 
-    pub(in crate::runtime) fn build_field_menu(
+    pub(in crate::runtime) fn build_field_menu_impl(
         &self,
         app: &mut dyn AppDriver,
         i: usize,
@@ -184,7 +199,7 @@ impl RuntimeCore {
         Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
     }
 
-    pub(in crate::runtime) fn field_menu(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
         let field_key = self.tree.nodes[i].key.clone();
@@ -201,10 +216,13 @@ impl RuntimeCore {
         let (single, secure) = (input.single_line, input.edit.is_secure() || self.tree.node_is_secure(i));
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
+        let overrides = super::input_click::ViewEditOverrides::from_input(input);
+        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
         let layout = self.tree.nodes[i].text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
-        let select_word = self.host.text_menus;
+        let select_word = self.host.text_menus || from_touch;
         if access(app.states()).is_none() { return false; }
         let focus_changed = self.kbd.focus.path() != Some(path.as_str());
         if focus_changed {
@@ -213,33 +231,79 @@ impl RuntimeCore {
         let (changed_sel, hit_offset) = {
             let Some(e) = access(app.states()) else { return false };
             e.set_single_line(single);
+            let mut e = super::input_click::EditOverrideGuard::new(e, overrides);
             let before = (e.anchor, e.focus);
             let mut hit_offset = None;
-            if let (Some([tx, ty]), Some(l)) = (point, layout.as_ref().map(TextLayout::view))
-                && e.preedit().is_none()
-            {
-                let h = hit(e, l, tx, ty, s, single);
+            let geom_hit = e.preedit().is_none().then(|| {
+                geometry
+                    .as_deref()
+                    .zip(geom_point)
+                    .and_then(|(lines, [gx, gy])| {
+                        super::input_click::hit_input_geometry(&e, lines, gx, gy)
+                            .map(|h| (h, lines, gx, gy))
+                    })
+            }).flatten();
+            let resolved_hit = geom_hit.map(|(h, ..)| h).or_else(|| {
+                e.preedit().is_none().then(|| {
+                    super::input_click::resolve_input_hit(&e, None, layout.as_ref().zip(point), s, single)
+                }).flatten()
+            });
+            let point_in_range = |e: &crate::edit::TextEdit, ra: usize, rb: usize| -> bool {
+                if ra >= rb {
+                    return false;
+                }
+                if let Some((_, lines, gx, gy)) = geom_hit {
+                    crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
+                        .is_some_and(|glyph| glyph >= ra && glyph < rb)
+                } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
+                    Self::field_range_hit(e, l, (ra, rb), tx, ty, s, single)
+                } else {
+                    false
+                }
+            };
+            if let Some(h) = resolved_hit {
                 let caret = h.caret;
                 hit_offset = Some(caret);
                 let (a, b) = e.range();
-                // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
-                // there, selecting a misspelled word as Chromium does — and on a `host.text_menus`
-                // touch host, selecting the word under the finger while leaving blank space beside
-                // the text as a caret so the toolbar offers Paste.
-                if a == b || caret < a || caret > b {
+                // A press in the selection keeps it for Cut and Copy (for touch holds / text-menu
+                // hosts, only when the press lands inside the selected glyph boxes rather than
+                // blank trailing space). Elsewhere it moves the caret there, selecting a misspelled
+                // word when the press lands on its glyphs — and on a touch hold or `host.text_menus`
+                // host, selecting the word under the finger while leaving blank space beside the
+                // text as a caret so the menu offers Paste.
+                let keep_selection = a < b
+                    && if select_word {
+                        point_in_range(&e, a, b)
+                    } else {
+                        caret >= a && caret <= b
+                    };
+                if !keep_selection {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
                         .filter(|&(wa, wb)| {
-                            !self
-                                .tree
-                                .nodes
-                                .get(i)
-                                .and_then(|n| n.input.as_deref())
-                                .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
+                            (!select_word || point_in_range(&e, wa, wb))
+                                && !self
+                                    .tree
+                                    .nodes
+                                    .get(i)
+                                    .and_then(|n| n.input.as_deref())
+                                    .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
                         })
-                        .or_else(|| select_word.then(|| Self::field_word_hit(e, l, h, tx, ty, s, single)).flatten());
+                        .or_else(|| {
+                            (select_word && !secure)
+                                .then(|| {
+                                    if let Some((_, lines, gx, gy)) = geom_hit {
+                                        super::input_click::geometry_word_hit(&e, lines, h, gx, gy)
+                                    } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
+                                        Self::field_word_hit(&e, l, h, tx, ty, s, single)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .flatten()
+                        });
                     match word {
                         Some((wa, wb)) => e.set_selection(wa, wb),
                         None => {
@@ -256,7 +320,7 @@ impl RuntimeCore {
         }
         let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
             if focus_changed || changed_sel || has_custom_menu {
-                if self.host.text_menus && changed_sel {
+                if (self.host.text_menus || from_touch) && (changed_sel || focus_changed) {
                     self.edit.bump_touch_selection_rev();
                 }
                 one.commit = one.commit.instant();
@@ -264,7 +328,7 @@ impl RuntimeCore {
             }
             return false;
         };
-        if self.host.text_menus {
+        if self.host.text_menus || from_touch {
             self.edit.bump_touch_selection_rev();
         }
         one.commit = one.commit.instant();
@@ -295,7 +359,7 @@ impl RuntimeCore {
     /// Dismissals (`None`) cancel immediately. Picks (`Some(id)`) run immediately when the target
     /// field is currently reachable, or defer until right after the commit when an active modal
     /// (such as a closing in-window `rune_kit::Menu`) currently blocks `self.live(&field.path)`.
-    pub(in crate::runtime) fn latch_field_menu_resolution(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
+    pub(in crate::runtime) fn latch_field_menu_resolution_impl(&mut self, app: &mut dyn AppDriver, picked: Option<String>, one: &mut Tx) {
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
         if let Some(id) = picked.as_deref() {
             let Some(item) = pending.menu.find(id) else { return };
@@ -313,7 +377,7 @@ impl RuntimeCore {
     /// Resolves a deferred `Tx::resolve_field_menu(Some(id))` right after a commit unmounts the
     /// modal menu that covered the target field, latching its clipboard/focus effects and
     /// committing any state change in the same frame.
-    pub(in crate::runtime) fn finish_deferred_field_menu(
+    pub(in crate::runtime) fn finish_deferred_field_menu_impl(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
@@ -384,7 +448,7 @@ impl RuntimeCore {
     }
 
     /// Does what `picked` in field menu `menu` asks, on its field.
-    pub(in crate::runtime) fn field_menu_pick(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
+    pub(in crate::runtime) fn field_menu_pick_impl(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
         let menu_path = menu.path;
         if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
             self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);

@@ -116,6 +116,18 @@ pub(in crate::runtime::scroll) fn fling_distance_to(v: f32, stop_vel: f32) -> f6
     }
 }
 
+/// Exact natural coast distance (points) under constant linear deceleration `decel` (`pt/s²`)
+/// to exact rest (`v == 0.0`): `v * |v| / (2 * decel)`.
+#[inline]
+pub(in crate::runtime::scroll) fn fling_distance_decel(v: f32, decel: f32) -> f64 {
+    if !v.is_finite() || !decel.is_finite() || decel <= 0.0 || v == 0.0 {
+        0.0
+    } else {
+        let v64 = f64::from(v);
+        v64 * v64.abs() / (2.0 * f64::from(decel))
+    }
+}
+
 /// Exact natural coast distance (points) of Rune's exponential decay (`SCROLL_DECAY`, stopping at
 /// `|v| <= DEFAULT_END_COAST_VEL`) for an initial offset velocity `v` (points/sec).
 #[cfg(test)]

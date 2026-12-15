@@ -186,6 +186,7 @@ impl ScrollFadeBlurPipelines {
         bind_layout: &wgpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let pass1_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scroll fade blur pass1"),
             entries: &pass1_bind_entries(),

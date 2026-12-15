@@ -204,13 +204,25 @@ pub struct Progress {
     value: Option<f32>,
     show_value: bool,
     value_text: Option<String>,
+    height: Option<f32>,
+    color: Option<Color>,
+    track_color: Option<Color>,
     essential: bool,
 }
 
 impl Progress {
     /// `value` in 0..=1; `None` is indeterminate.
     pub fn new(value: Option<f32>) -> Progress {
-        Progress { label: None, value, show_value: false, value_text: None, essential: false }
+        Progress {
+            label: None,
+            value,
+            show_value: false,
+            value_text: None,
+            height: None,
+            color: None,
+            track_color: None,
+            essential: false,
+        }
     }
     /// Keeps an indeterminate bar's segment sweeping while the window reduces motion
     /// ([`rune_motion::LoopSpec::essential`]); a bar with a value has nothing to keep. Off by
@@ -232,6 +244,22 @@ impl Progress {
     /// in Turkish or `"3 / 5"`).
     pub fn value_text(mut self, text: impl Into<String>) -> Self {
         self.value_text = Some(text.into());
+        self
+    }
+    /// Track height in points (`ProgressMetrics::height`, 8 pt by default). Negative and
+    /// non-finite values clamp to `0.0`.
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = Some(non_neg(h));
+        self
+    }
+    /// Indicator fill colour; `k.c.border_active` by default.
+    pub fn color(mut self, c: Color) -> Self {
+        self.color = Some(c);
+        self
+    }
+    /// Background track colour; `k.c.surface_base` by default.
+    pub fn track_color(mut self, c: Color) -> Self {
+        self.track_color = Some(c);
         self
     }
     pub fn build(self, k: &Kit) -> El {
@@ -260,14 +288,17 @@ impl Progress {
         }
         root = report(root, self.value, self.value_text);
         let m = k.progress_metrics();
-        let (height, border_width, track_radius, fill_radius) =
-            (m.height, m.border_width, m.track_radius, m.fill_radius);
+        let height = self.height.unwrap_or(m.height);
+        let track_fill = self.track_color.unwrap_or(c.surface_base);
+        let indicator_fill = self.color.unwrap_or(c.border_active);
+        let (border_width, track_radius, fill_radius) =
+            (m.border_width, m.track_radius, m.fill_radius);
         let mut track = row()
             .key("track")
             .w_full()
             .h(height)
             .radius(track_radius)
-            .fill(c.surface_base);
+            .fill(track_fill);
         if border_width > 0.0 {
             track = track.border(border_width, c.border_weak);
         }
@@ -280,7 +311,7 @@ impl Progress {
         } else {
             track.clip_soft(0.0)
         };
-        let fill = el().key("fill").h_full().radius(fill_radius).fill(c.border_active);
+        let fill = el().key("fill").h_full().radius(fill_radius).fill(indicator_fill);
         track = track.child(match self.value {
             Some(v) => fill.w_frac(v.clamp(0.0, 1.0)),
             // A quarter-width segment crosses the whole track, then wraps from the left.
@@ -730,3 +761,7 @@ mod progress_tests {
 #[cfg(test)]
 #[path = "feedback/progress_circle_tests.rs"]
 mod progress_circle_tests;
+
+#[cfg(test)]
+#[path = "feedback/progress_overrides_tests.rs"]
+mod progress_overrides_tests;

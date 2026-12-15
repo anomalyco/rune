@@ -468,7 +468,7 @@ impl super::VirtualList {
         self.grid_row_map =
             super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
         let rows = self.row_count();
-        self.measured = vec![super::OptExtent::NONE; rows];
+        self.measured = std::collections::VecDeque::from(vec![super::OptExtent::NONE; rows]);
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
@@ -489,6 +489,13 @@ impl super::VirtualList {
 
     pub(crate) fn set_row_height(&mut self, row: usize, height: f32) {
         if row >= self.measured.len() { return; }
+        if height.is_finite()
+            && !self.extents.has_stale()
+            && !self.heights_cache.is_pending()
+            && self.measured[row].to_option().is_some_and(|prev| prev.to_bits() == height.to_bits())
+        {
+            return;
+        }
         self.set_measured_slot(row, Some(height));
         if height.is_finite() {
             self.extents.set_extent(row, f64::from(height));
@@ -496,5 +503,50 @@ impl super::VirtualList {
             self.sync_row_extent(row);
         }
         self.finish_reconcile_if_clean();
+    }
+
+    /// Highest `born` commit among currently mounted items, or `None` when no items are mounted.
+    #[inline]
+    pub(crate) fn max_mounted_born(&self) -> Option<u64> {
+        self.mounted_indices()
+            .filter_map(|i| self.born.get(i).copied())
+            .max()
+    }
+
+    /// Whether every currently mounted item is guaranteed to mount quietly at `commit`
+    /// (born strictly before `commit` and not in a view-replacing filter commit).
+    #[inline]
+    pub(crate) fn has_quiet_mounts_at(&self, commit: u64) -> bool {
+        !self.replaced_view() && self.max_mounted_born().is_none_or(|b| b < commit)
+    }
+
+    /// Updates `self.anchor` to the first anchor-eligible visible row at `offset`, reusing any
+    /// existing key `String` buffer so steady-state resize relayouts perform zero allocations.
+    pub(crate) fn update_first_visible_anchor(&mut self, offset: f64) {
+        if self.no_anchor {
+            self.anchor = None;
+            return;
+        }
+        let pad = self.pad_start_f64();
+        let rows = self.row_count();
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
+        for r in first_row..rows {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i)) {
+                let row_start = pad + self.prefix(r);
+                let key = self.keys[i].as_str();
+                match &mut self.anchor {
+                    Some((buf, pos)) => {
+                        if buf.as_str() != key {
+                            buf.clear();
+                            buf.push_str(key);
+                        }
+                        *pos = row_start;
+                    }
+                    slot => *slot = Some((key.to_owned(), row_start)),
+                }
+                return;
+            }
+        }
+        self.anchor = None;
     }
 }

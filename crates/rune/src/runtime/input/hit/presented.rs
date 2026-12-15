@@ -4,7 +4,7 @@
 //! `present_event_time_s()`, yielding to higher-z normal UI, popovers, portals, and modals.
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::grid::{GridKind, RevCursor};
 use super::presented_cursor::{HitRun, resolve_content_idx, valid_run_entries};
@@ -374,10 +374,11 @@ impl RuntimeCore {
     /// retained run table instead of cloning hit lists.
     #[cfg(target_os = "windows")]
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn window_drag_hit_at(&self, x: f32, y: f32) -> bool {
-        if self.has_window_modal() { return false; }
+    pub(crate) fn window_drag_hit_at(&self, x: f32, y: f32) -> crate::runtime::DragHitKind {
+        use crate::runtime::DragHitKind;
+        if self.has_window_modal() { return DragHitKind::Client; }
         let zoom = self.zoom();
-        if !(zoom > 0.0 && zoom.is_finite()) { return false; }
+        if !(zoom > 0.0 && zoom.is_finite()) { return DragHitKind::Client; }
         let (vx, vy) = (x / zoom, y / zoom);
         let exact_zoom = zoom == 1.0 || (vx * zoom == x && vy * zoom == y);
         let safe_hit_grid = if exact_zoom || !self.should_use_grid(self.hit.hits.len(), vx, vy) {
@@ -401,10 +402,13 @@ impl RuntimeCore {
             self.hit.hits.iter().enumerate().rev().find_map(|(k, &(id, r))| hit_pred(k, id, r))
         };
         let Some((hit_k, hit_i)) = top else {
-            return false;
+            return DragHitKind::Client;
         };
-        if !self.win32_bare_drag_region(hit_i) { return false; }
-        if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return true; }
+        if !self.win32_bare_drag_region(hit_i) { return DragHitKind::Client; }
+        let hit = DragHitKind::Caption {
+            double_click: self.tree.nodes[hit_i].window_drag() == crate::el::WindowDrag::Drag,
+        };
+        if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return hit; }
         let mut help_pred = |hid: NodeId, hr: [f32; 4], link: Option<usize>| {
             let Some(&j) = self.tree.node_index.get(&hid) else { return false };
             if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() {
@@ -426,7 +430,7 @@ impl RuntimeCore {
                 .find(|&&(id, r, _, link)| help_pred(id, r, link))
                 .is_some_and(|&(_, _, seq, _)| seq > hit_k)
         };
-        !covered_by_help
+        if covered_by_help { DragHitKind::Client } else { hit }
     }
 
     /// Walks merged base `wheel_hits` and retained `wheel_targets` at `(x, y)` in reverse painter

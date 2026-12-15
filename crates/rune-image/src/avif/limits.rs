@@ -36,7 +36,7 @@ pub(super) fn dimensions_with(bytes: &[u8], limits: ImageLimits) -> Result<(u32,
 #[cfg(test)]
 pub(super) fn inspect(bytes: &[u8]) -> Result<Option<&[u8]>, ImageError> { inspect_with(bytes, ImageLimits::new()) }
 
-#[cfg_attr(not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
 pub(super) fn inspect_with(bytes: &[u8], limits: ImageLimits) -> Result<Option<&[u8]>, ImageError> {
     inspect_with_dims(bytes, limits).map(|(icc, _)| icc)
 }

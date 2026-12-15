@@ -4,7 +4,8 @@
 
 use crate::el::virtual_list::SCENE_ORIGIN_SPAN;
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, el, oklch, row, text,
+    Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, oklch,
+    row, text,
 };
 
 fn first_row_index<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Option<usize> {
@@ -45,13 +46,13 @@ fn list_is_rebased<S: 'static>(rt: &Runtime<S>, list_key: &str) -> bool {
         .is_some_and(|(_, v)| v.is_rebased())
 }
 
-fn list_window_start<S: 'static>(rt: &Runtime<S>, list_key: &str) -> usize {
+fn list_window_range<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
     let suffix = format!("/{list_key}");
     rt.commit
         .virtuals
         .iter()
         .find(|(path, _)| path.as_str() == list_key || path.ends_with(&suffix))
-        .map_or(0, |(_, v)| v.range.start)
+        .map_or(0..0, |(_, v)| v.range.clone())
 }
 
 #[test]
@@ -251,6 +252,7 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut rt = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let mut fresh = Runtime::new((), view, (360.0, VIEW_H), Env::new(true, scale));
         let jump_and_settle = |r: &mut Runtime<()>| {
+            r.set_wheel_glide(false);
             settle(r);
             r.update(|_, tx| tx.scroll_to_instant_f64("table", 0.0, 160_000.0));
             settle(r);
@@ -268,9 +270,9 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
         let mut copied_window_moves = 0usize;
         let mut saw_origin_step = false;
         for step in 0..55 {
-            rt.wheel(180.0, VIEW_H * 0.5, -128.0);
+            rt.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, -128.0);
+            fresh.wheel_event(WheelEvent::new(0.0, -128.0).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -385,6 +387,7 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut rt = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     let mut fresh = Runtime::new(State::initial(), view, (360.0, VIEW_H), Env::new(true, 1.5));
     for r in [&mut rt, &mut fresh] {
+        r.set_wheel_glide(false);
         settle(r);
         r.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 6_000.0));
         settle(r);
@@ -475,9 +478,9 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
     let mut prev_origin = list_scene_origin(&rt, "rows");
     let mut copied_moves = 0usize;
     for step in 0..35 {
-        rt.wheel(180.0, VIEW_H * 0.5, -100.0);
+        rt.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         rt.frame(1.0 / 120.0);
-        fresh.wheel(180.0, VIEW_H * 0.5, -100.0);
+        fresh.wheel_event(WheelEvent::new(0.0, -100.0).at(180.0, VIEW_H * 0.5).notch(true));
         fresh.paint.keep.off_once = true;
         fresh.frame(1.0 / 120.0);
         super::tests::assert_matches_fresh(&mut rt, &mut fresh, &format!("post-mutation step={step}"));
@@ -555,7 +558,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
         settle(&mut fresh);
         rt.paint.keep.force_copy = true;
 
-        let mut prev_start = list_window_start(&rt, "rows");
+        let mut prev_range = list_window_range(&rt, "rows");
         let mut prev_origin = list_scene_origin(&rt, "rows");
         let mut copied_window_moves = 0usize;
         let mut saw_sec0_stuck = false;
@@ -564,9 +567,9 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
 
         for step in 0..80 {
             let delta = if step < 60 { -100.0 } else { 100.0 };
-            rt.wheel(180.0, VIEW_H * 0.5, delta);
+            rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             rt.frame(1.0 / 120.0);
-            fresh.wheel(180.0, VIEW_H * 0.5, delta);
+            fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
@@ -604,20 +607,26 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
                 saw_sec1_stuck = true;
             }
 
-            let now_start = list_window_start(&rt, "rows");
+            let now_range = list_window_range(&rt, "rows");
             let now_origin = list_scene_origin(&rt, "rows");
             if now_origin != prev_origin {
                 saw_origin_step = true;
-            } else if now_start != prev_start {
+            } else if now_range.start != prev_range.start {
                 copied_window_moves += 1;
+                let boundary_rows = 2 * ((delta.abs() / 40.0_f32).ceil() as usize + 1) + 1;
+                let interior_surviving_rows = now_range
+                    .clone()
+                    .filter(|r| prev_range.contains(r) && r % 100 != 0)
+                    .count()
+                    .saturating_sub(boundary_rows);
+                let min_copied = interior_surviving_rows * 4;
                 assert!(
-                    rt.paint.keep.last_kept * 2 >= rt.stats.layout_nodes,
-                    "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({prev_start} -> {now_start}), got {} of {}",
-                    rt.paint.keep.last_kept,
-                    rt.stats.layout_nodes
+                    rt.paint.keep.last_kept >= min_copied && rt.paint.keep.last_kept >= 24,
+                    "sticky scale={scale} step={step}: expected interior surviving nested rows copied on window move ({:?} -> {:?}), got {} (min {min_copied}, {} total)",
+                    prev_range, now_range, rt.paint.keep.last_kept, rt.stats.layout_nodes
                 );
             }
-            prev_start = now_start;
+            prev_range = now_range;
             prev_origin = now_origin;
         }
         assert!(saw_sec0_stuck, "scale={scale}: expected section 0 header to stick");
@@ -704,11 +713,11 @@ fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh
             let mut nodes_total = 0usize;
             for step in 0..24 {
                 let delta = if step < 18 { -60.0 } else { 60.0 };
-                strict.wheel(180.0, VIEW_H * 0.5, delta);
+                strict.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 strict.frame(1.0 / 120.0);
-                rt.wheel(180.0, VIEW_H * 0.5, delta);
+                rt.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 rt.frame(1.0 / 120.0);
-                fresh.wheel(180.0, VIEW_H * 0.5, delta);
+                fresh.wheel_event(WheelEvent::new(0.0, delta).at(180.0, VIEW_H * 0.5).notch(true));
                 fresh.paint.keep.off_once = true;
                 fresh.frame(1.0 / 120.0);
 
@@ -762,13 +771,13 @@ fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh
 
 #[test]
 fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
-    use crate::runtime::paint::inh::{Inh, InhCold, inh_keys, quantize_rigid_y};
+    use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys, quantize_rigid_y};
     use crate::runtime::paint::pixel_snap::quantize_px;
 
     let inh = Inh { dy: -120.0, rigid: [0.0, -120.0], ..Inh::default() };
     let base_cold = InhCold { in_scroll: true, snap_phase: 0.25, snap_phase_err: -0.003, ..InhCold::DEFAULT };
     let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
-    let (full0, base0) = inh_keys(&inh, &base_cold, false, no_clips);
+    let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, false, no_clips);
 
     // Equal small scroll_dy_err and scroll_rigid_err keep inh_base invariant across scroll steps,
     // while inh_full differs so unshifted keep_copy never aliases sub-ULP residual mutations.
@@ -777,7 +786,7 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: 1.5e-5,
         ..base_cold
     };
-    let (shifted_full, shifted_base) = inh_keys(&inh, &shifted_cold, false, no_clips);
+    let (shifted_full, shifted_base) = inh_keys(&inh, &InhMod::DEFAULT, &shifted_cold, false, no_clips);
     assert_eq!(shifted_base, base0);
     assert_ne!(shifted_full, full0);
 
@@ -793,9 +802,9 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: -3.2e-5,
         ..base_cold
     };
-    assert_eq!(inh_keys(&inh, &sub1, false, no_clips).1, inh_keys(&inh, &sub2, false, no_clips).1);
-    assert_ne!(inh_keys(&inh, &sub1, false, no_clips).0, inh_keys(&inh, &sub2, false, no_clips).0);
-    assert_ne!(inh_keys(&inh, &sub1, false, no_clips).1, base0);
+    assert_eq!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).1);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).0, inh_keys(&inh, &InhMod::DEFAULT, &sub2, false, no_clips).0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &sub1, false, no_clips).1, base0);
 
     // Large residuals (>= 1/1024 pt) still hash verbatim so sub-ULP steps at huge offsets never
     // alias in unshifted keep_copy.
@@ -804,11 +813,11 @@ fn inh_keys_scroll_err_invariance_and_quantize_rigid_y_parity() {
         scroll_rigid_err: 1.0 / 256.0,
         ..base_cold
     };
-    assert_ne!(inh_keys(&inh, &large_cold, false, no_clips).1, base0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &large_cold, false, no_clips).1, base0);
 
     // Changing snap_phase_err still invalidates inh_base.
     let diff_phase = InhCold { snap_phase_err: -0.004, ..base_cold };
-    assert_ne!(inh_keys(&inh, &diff_phase, false, no_clips).1, base0);
+    assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &diff_phase, false, no_clips).1, base0);
 
     // quantize_rigid_y matches legacy quantize_px when residuals are zero.
     for scale in [1.1_f32, 1.25, 1.5, 1.8, 2.0] {

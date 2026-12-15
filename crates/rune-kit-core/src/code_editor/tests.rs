@@ -923,3 +923,40 @@ fn code_editor_defaults_multi_caret_click_primary_and_allows_override() {
     click_at(&mut rt, 56.0, 42.0, alt);
     assert_eq!(rt.state.code.carets().len(), 2, "CodeEditor::multi_caret_click(Alt) enables Alt+click");
 }
+
+#[test]
+fn swar_count_newlines_matches_scalar_across_alignments_and_utf8() {
+    let cases: [&[u8]; 9] = [
+        b"",
+        b"\n",
+        b"\n\x0babcdef",
+        b"\n\x0b\n\x0b\n\x0b\n\x0b",
+        b"\n\n\n\n\n\n\n\n\n",
+        b"no newlines at all",
+        b"a\nb\nc\nd\ne\nf\ng\nh\ni",
+        b"1234567\n12345678\n123456789\n",
+        "日本語\nemoji 🙂\nfn main() {\n    println!(\"hi\");\n}\n".as_bytes(),
+    ];
+    for bytes in cases {
+        let want = bytes.iter().filter(|&&b| b == b'\n').count();
+        assert_eq!(super::view::count_newlines(bytes), want, "case {bytes:?}");
+    }
+    // Exhaustively test every adjacent byte `(b'\n', x)` and `(x, b'\n')` across all 8 lanes.
+    for x in 0u8..=255 {
+        for pos in 0..7 {
+            let mut w1 = [b'a'; 8];
+            w1[pos] = b'\n';
+            w1[pos + 1] = x;
+            let want1 = w1.iter().filter(|&&b| b == b'\n').count();
+            assert_eq!(super::view::count_newlines(&w1), want1, "pair (\\n, {x:#04x}) at {pos}");
+
+            let mut w2 = [b'a'; 8];
+            w2[pos] = x;
+            w2[pos + 1] = b'\n';
+            let want2 = w2.iter().filter(|&&b| b == b'\n').count();
+            assert_eq!(super::view::count_newlines(&w2), want2, "pair ({x:#04x}, \\n) at {pos}");
+        }
+    }
+    let big = "let x = 42;\n".repeat(4099);
+    assert_eq!(super::view::count_newlines(big.as_bytes()), 4099);
+}

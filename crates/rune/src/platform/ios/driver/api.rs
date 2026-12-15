@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use std::sync::Arc;
 
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
@@ -16,7 +16,7 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use crate::ColorScheme;
 use crate::{Haptic, KeyModifierState, Mods, SystemAccent, TouchPhase};
 
@@ -139,6 +139,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
+    /// Runs a non-drawing background `poll` turn (zero Metal / layout work) and returns
+    /// `(dirty, wake_after_secs)` from `poll_wake_deadline`.
+    fn background_tick(&mut self) -> (bool, Option<f64>);
     /// Drains queued remote-notification callbacks without drawing or touching Metal (used when
     /// UIKit wakes the app in the background for a silent push or APNs token callback).
     fn drain_background_remote_notifications(&mut self);
@@ -156,7 +159,7 @@ pub(in crate::platform::ios) trait IosApp {
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
     #[cfg(feature = "accessibility")]
-    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool;
+    fn perform_magic_tap(&mut self, target: Option<rune_a11y::NodeId>) -> bool;
     fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
@@ -168,19 +171,19 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_inspect_socket(&mut self) -> Option<String>;
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_key(&self) -> &str;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_input_denied(&self) -> bool;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_has_surface(&self) -> bool;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64>;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore>;
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver));
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn inspect_set_color_scheme(&mut self, scheme: ColorScheme);
     fn shutdown(&mut self);
 }

@@ -110,6 +110,18 @@ fn gpu_init_panic(error: String) -> ! {
     panic!("{error}")
 }
 
+/// Outlined error when a wgpu Metal instance is requested on an Apple build compiled without
+/// `wgpu-metal-fallback`.
+#[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+#[cold]
+#[inline(never)]
+fn wgpu_metal_fallback_disabled() -> ! {
+    #[cfg(feature = "metal-backend")]
+    panic!("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets");
+    #[cfg(not(feature = "metal-backend"))]
+    panic!("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)")
+}
+
 impl Gpu {
     /// Adopts an app-owned wgpu `instance`, `adapter`, `device`, and `queue` after validating
     /// adapter/device consistency and Rune's minimum renderer limits. Installs Rune's device-lost
@@ -174,11 +186,13 @@ impl Gpu {
 
     /// Active DX12 swap-chain presentation system on Windows: DirectComposition (`DxgiFromVisual`)
     /// by default, overridden explicitly by `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`).
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     pub(crate) fn dx12_swapchain_kind() -> wgpu::Dx12SwapchainKind {
         wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
     /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable, else FXC.
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     pub(crate) fn dx12_compiler() -> wgpu::Dx12Compiler { crate::gpu::dx12_compiler::pick() }
 
     /// Whether this process has fallen back from direct Linux Vulkan driver loading to an
@@ -317,8 +331,8 @@ impl Gpu {
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         Gpu::from_device(instance, adapter, device, queue)
     }
 
@@ -348,15 +362,36 @@ impl Gpu {
     /// 40 ms on a Mac's first launch after an install or update). Indirect draws a compositor
     /// records on Rune's device still work; wgpu just doesn't check their argument buffers.
     pub fn instance() -> wgpu::Instance {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-        if crate::gpu::metal::enabled() { return crate::gpu::metal::instance(); }
-        Self::wgpu_instance()
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            #[cfg(feature = "metal-backend")]
+            {
+                if !crate::gpu::metal::enabled() {
+                    wgpu_metal_fallback_disabled();
+                }
+                crate::gpu::metal::instance()
+            }
+            #[cfg(not(feature = "metal-backend"))]
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            if crate::gpu::metal::enabled() { return crate::gpu::metal::instance(); }
+            Self::wgpu_instance()
+        }
     }
 
     /// `instance`, or wgpu's when the native Metal backend is only the default and lacks one of
     /// the features a compositor wants (`Compositor::features`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn instance_for(wanted: wgpu::Features) -> wgpu::Instance {
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = wanted;
+            Self::instance()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         if crate::gpu::backend::wgpu_for(wanted) { Self::wgpu_instance() } else { Self::instance() }
     }
 
@@ -366,7 +401,7 @@ impl Gpu {
     }
 
     /// The default wgpu backends for this target: DX12 alone on Windows, all backends elsewhere.
-    #[cfg_attr(all(target_arch = "wasm32", not(test)), allow(dead_code))]
+    #[cfg_attr(any(all(target_arch = "wasm32", not(test)), all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test))), allow(dead_code))]
     pub(crate) const fn default_backends() -> wgpu::Backends {
         crate::gpu::backend::default_wgpu_backends()
     }
@@ -381,26 +416,33 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
-        #[cfg(target_os = "windows")]
-        let instance = {
-            // Windows uses DX12 exclusively (`active_backends() == Backends::DX12`), so instance
-            // creation never touches Vulkan loaders or D3D12 device-removal serialization. Keep
-            // both `GPU_INIT` and `MADE_INSTANCES` unlocked across `wgpu::Instance::new` so
-            // `wgpu-hal` `log::*` callbacks and diagnostic hooks never run under internal GPU locks.
-            let instance = Self::wgpu_instance_on(Self::active_backends(), false);
-            crate::marks::mark("gpu.instance");
-            crate::gpu::dx12_compiler::flush_fallback_notice();
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            #[cfg(target_os = "windows")]
+            let instance = {
+                // Windows uses DX12 exclusively (`active_backends() == Backends::DX12`), so instance
+                // creation never touches Vulkan loaders or D3D12 device-removal serialization. Keep
+                // both `GPU_INIT` and `MADE_INSTANCES` unlocked across `wgpu::Instance::new` so
+                // `wgpu-hal` `log::*` callbacks and diagnostic hooks never run under internal GPU locks.
+                let instance = Self::wgpu_instance_on(Self::active_backends(), false);
+                crate::marks::mark("gpu.instance");
+                crate::gpu::dx12_compiler::flush_fallback_notice();
+                instance
+            };
+            #[cfg(not(target_os = "windows"))]
+            let instance = {
+                let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                Self::wgpu_instance_on(
+                    Self::active_backends(),
+                    Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
+                )
+            };
             instance
-        };
-        #[cfg(not(target_os = "windows"))]
-        let instance = {
-            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::wgpu_instance_on(
-                Self::active_backends(),
-                Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
-            )
-        };
-        instance
+        }
     }
 
     /// Cached wgpu instance for a specific backend mask, keyed by `(backends, display_gen)` so
@@ -409,6 +451,40 @@ impl Gpu {
     pub(crate) fn wgpu_instance_for(backends: wgpu::Backends) -> wgpu::Instance {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         Self::wgpu_instance_on(backends, false)
+    }
+
+    /// Cached adapter device type (avoids per-frame `adapter.get_info()` String clones).
+    #[cfg_attr(
+        not(any(test, all(target_os = "windows", feature = "windows-system-material"))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn device_type(&self) -> wgpu::DeviceType {
+        self.cached_meta().device_type
+    }
+
+    /// Cached 2D texture dimension limit (avoids per-frame `device.limits()` struct copies).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn max_texture_dimension_2d(&self) -> u32 {
+        self.cached_meta().max_texture_dim_2d
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    fn cached_meta(&self) -> CachedGpuMeta {
+        let key = self.device_key.as_u64();
+        GPU_META_CACHE.with(|cache| {
+            if let Some(meta) = cache.borrow().get(key) {
+                return meta;
+            }
+            let meta = CachedGpuMeta {
+                device_type: self.adapter.get_info().device_type,
+                max_texture_dim_2d: self.device.limits().max_texture_dimension_2d,
+            };
+            cache.borrow_mut().insert(key, meta);
+            meta
+        })
     }
 
     /// An unlimited wgpu instance with every installed Vulkan driver and GL fallback loaded.
@@ -427,7 +503,12 @@ impl Gpu {
 
     /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: wgpu::Backends, unlimited_vulkan: bool) -> wgpu::Instance {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = (backends, unlimited_vulkan);
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
         {
             policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
@@ -452,6 +533,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     fn new_wgpu_instance(backends: wgpu::Backends, unlimited_vulkan: bool) -> (wgpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -463,7 +545,7 @@ impl Gpu {
                 || {
                     Self::select_wgpu_instance(
                         |allow_noncompliant| wgpu::Instance::new(Self::instance_descriptor(backends, allow_noncompliant)),
-                        |instance| !pollster::block_on(instance.enumerate_adapters(probe)).is_empty(),
+                        |instance| !rune_core::task::block_on(instance.enumerate_adapters(probe)).is_empty(),
                     )
                 },
             )
@@ -482,7 +564,12 @@ impl Gpu {
             );
             (instance, false)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = (backends, unlimited_vulkan);
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
         {
             (wgpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }
@@ -495,6 +582,7 @@ impl Gpu {
     /// remain unchanged from wgpu's build-config defaults. When `allow_noncompliant` is true,
     /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
     /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     fn instance_descriptor(
         backends: wgpu::Backends,
         allow_noncompliant: bool,
@@ -552,6 +640,54 @@ impl Gpu {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedGpuMeta {
+    device_type: wgpu::DeviceType,
+    max_texture_dim_2d: u32,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct GpuMetaCache {
+    slots: [Option<(u64, CachedGpuMeta)>; 4],
+    next_evict: usize,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl GpuMetaCache {
+    const fn new() -> Self {
+        Self { slots: [None; 4], next_evict: 0 }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<CachedGpuMeta> {
+        for slot in &self.slots {
+            if let Some((k, meta)) = *slot
+                && k == key
+            {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, meta: CachedGpuMeta) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.is_none() || matches!(s, Some((k, _)) if *k == key)) {
+            *slot = Some((key, meta));
+            return;
+        }
+        let idx = self.next_evict % self.slots.len();
+        self.next_evict = self.next_evict.wrapping_add(1);
+        self.slots[idx] = Some((key, meta));
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+thread_local! {
+    static GPU_META_CACHE: std::cell::RefCell<GpuMetaCache> =
+        const { std::cell::RefCell::new(GpuMetaCache::new()) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn emit_device_fallbacks(pending: Vec<(rune_core::diagnostic::DiagnosticCode, String)>) {
     use rune_core::diagnostic::{DiagnosticSeverity::Degraded, DiagnosticSubsystem::Gpu};
@@ -570,3 +706,27 @@ mod power_tests;
 #[cfg(test)]
 #[path = "device_gl_tests.rs"]
 mod gl_tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::{CachedGpuMeta, GpuMetaCache};
+
+    #[test]
+    fn gpu_meta_cache_handles_zero_key_updates_and_bounded_eviction() {
+        let mut cache = GpuMetaCache::new();
+        let m0 = CachedGpuMeta { device_type: wgpu::DeviceType::DiscreteGpu, max_texture_dim_2d: 16_384 };
+        let m1 = CachedGpuMeta { device_type: wgpu::DeviceType::IntegratedGpu, max_texture_dim_2d: 8_192 };
+        assert_eq!(cache.get(0), None);
+        cache.insert(0, m0);
+        assert_eq!(cache.get(0), Some(m0), "DeviceKey(0) must cache cleanly");
+        cache.insert(1, m1);
+        cache.insert(2, m0);
+        cache.insert(3, m1);
+        assert_eq!(cache.get(0), Some(m0));
+        assert_eq!(cache.get(3), Some(m1));
+        let m4 = CachedGpuMeta { device_type: wgpu::DeviceType::Cpu, max_texture_dim_2d: 4_096 };
+        cache.insert(4, m4);
+        assert_eq!(cache.get(4), Some(m4));
+        assert_eq!(cache.get(0), None, "round-robin eviction replaces oldest slot");
+    }
+}

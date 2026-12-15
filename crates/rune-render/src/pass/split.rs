@@ -25,6 +25,17 @@ pub enum SplitFailure {
 }
 
 impl SplitFailure {
+    /// Whether this failure stems from the render target texture missing
+    /// `wgpu::TextureUsages::COPY_SRC` (or, on Metal, `wgpu::TextureUsages::TEXTURE_BINDING`)
+    /// rather than a caller-owned pass, unallocated backdrop pool, or parked pass.
+    #[inline]
+    pub const fn is_missing_target_copy_usage(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedCopyPath { .. } | Self::UnpackableBlitOffset { .. }
+        )
+    }
+
     /// Formats a single-line diagnostic summary describing why `ActivePass::split` returned `None`.
     pub fn describe(
         self,
@@ -71,6 +82,113 @@ struct SplitPlan<'r, 'c> {
 
 #[cold]
 #[inline(never)]
+fn claim_missing_copy_console_warning(fingerprint: u64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_WARNED_KEYS: usize = 256;
+    static WARNED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = warned.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() < MAX_WARNED_KEYS && guard.insert(fingerprint)
+}
+
+pub(super) const MAX_THREAD_DEDUP_KEYS: usize = 64;
+
+#[cold]
+#[inline(never)]
+pub(crate) fn should_emit_diagnostic_for_epoch(fingerprint: u64, epoch: u64) -> bool {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN_DIAG: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    if epoch == 0 {
+        return false;
+    }
+    SEEN_DIAG.with(|cell| {
+        let mut seen = cell.borrow_mut();
+        if let Some((_, prev_epoch)) = seen.iter_mut().find(|(fp, _)| *fp == fingerprint) {
+            if *prev_epoch == epoch {
+                return false;
+            }
+            *prev_epoch = epoch;
+            return true;
+        }
+        if seen.len() >= MAX_THREAD_DEDUP_KEYS {
+            seen.retain(|&(_, e)| e == epoch);
+            if seen.len() >= MAX_THREAD_DEDUP_KEYS {
+                return false;
+            }
+        }
+        seen.push((fingerprint, epoch));
+        true
+    })
+}
+
+/// Surfaces a missing target copy usage (`COPY_SRC`, or `TEXTURE_BINDING` on Metal) during a
+/// backdrop pass split via a bounded one-time console warning and a per-listener-epoch
+/// `DiagnosticCode::SurfaceFeatureFallback` diagnostic with zero steady-state allocations.
+#[cold]
+#[inline(never)]
+pub(crate) fn report_missing_backdrop_copy_usage(
+    what: &'static str,
+    err: SplitFailure,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    backdrops: &[Backdrop],
+) {
+    if !err.is_missing_target_copy_usage() {
+        return;
+    }
+    let fingerprint = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        (what, err, format, in_layer).hash(&mut hasher);
+        hasher.finish()
+    };
+    let emit_console = claim_missing_copy_console_warning(fingerprint);
+    let emit_diag =
+        should_emit_diagnostic_for_epoch(fingerprint, rune_core::diagnostic::listener_epoch());
+    if !emit_console && !emit_diag {
+        return;
+    }
+    let pool: Vec<wgpu::TextureFormat> = backdrops.iter().map(|b| b.format).collect();
+    let detail = err.describe(format, in_layer, &pool);
+    let hint = match err {
+        SplitFailure::UnsupportedCopyPath { prefer_blit: true, .. } => {
+            "include wgpu::TextureUsages::COPY_SRC or TEXTURE_BINDING on the render target texture"
+        }
+        _ => "include wgpu::TextureUsages::COPY_SRC on the render target texture",
+    };
+    let msg = format!(
+        "{what}: backdrop copy skipped because render target lacks required copy usage ({detail}); {hint}"
+    );
+    if emit_console {
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("rune: {msg} (further identical warnings suppressed)");
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::warn_1(
+            &format!("rune: {msg} (further identical warnings suppressed)").into(),
+        );
+    }
+    if emit_diag {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+            None,
+            &msg,
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn log_split_fallback(
     err: SplitFailure,
     format: wgpu::TextureFormat,
@@ -95,27 +213,57 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         size: [u32; 2],
         in_layer: bool,
         scissor: [u32; 4],
+        copy: Option<&[[f32; 4]]>,
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
-            let site = EffectSite {
-                index: at,
-                instance,
-                mark: crate::effect_mark(instance),
-                data: instance.uv,
-                scale: instance.params[3],
-                opacity: instance.fill[3],
-                slant: instance.border[2],
-                format,
-                origin,
-                size,
-                scissor,
-                in_layer,
-                srgb_blend: renderer.srgb_blend,
-                backdrop: Some(&bd.view),
-                fade_stops: renderer.fade_stops,
-            };
-            hook(EffectPhase::Backdrop(encoder), &site);
+        self.split_for_backdrop_batch(
+            renderer,
+            &[(at, instance, scissor)],
+            format,
+            origin,
+            size,
+            in_layer,
+            copy,
+            hook,
+        )
+    }
+
+    /// Ends the pass once, copies `copy` (or the full target when `None`) into the pooled
+    /// backdrop of `format`, invokes `EffectPhase::Backdrop(encoder)` for every slot in `slots`
+    /// in painter order, and re-opens the pass with `LoadOp::Load`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_for_backdrop_batch<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        slots: &[(u32, &Instance, [u32; 4])],
+        format: wgpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        in_layer: bool,
+        copy: Option<&[[f32; 4]]>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) -> Option<&'r wgpu::TextureView> {
+        let bd = self.split(renderer, format, origin, size, in_layer, copy, |encoder, bd| {
+            for &(at, instance, scissor) in slots {
+                let site = EffectSite {
+                    index: at,
+                    instance,
+                    mark: crate::effect_mark(instance),
+                    data: instance.uv,
+                    scale: instance.params[3],
+                    opacity: instance.fill[3],
+                    slant: instance.border[2],
+                    format,
+                    origin,
+                    size,
+                    scissor,
+                    in_layer,
+                    srgb_blend: renderer.srgb_blend,
+                    backdrop: Some(&bd.view),
+                    fade_stops: renderer.fade_stops,
+                };
+                hook(EffectPhase::Backdrop(encoder), &site);
+            }
         })?;
         Some(&bd.view)
     }
@@ -143,8 +291,16 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
             return Some(bd);
         }
-        if crate::gpu_log_enabled() {
-            let err = self.diagnose_split_failure(renderer, format, origin, size, copy);
+        let err = self.diagnose_split_failure(renderer, format, origin, size, copy);
+        if err.is_missing_target_copy_usage() {
+            report_missing_backdrop_copy_usage(
+                "ActivePass::split",
+                err,
+                format,
+                in_layer,
+                &renderer.backdrops,
+            );
+        } else if crate::gpu_log_enabled() {
             log_split_fallback(err, format, in_layer, &renderer.backdrops);
         }
         None

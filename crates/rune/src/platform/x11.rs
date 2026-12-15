@@ -9,6 +9,7 @@ pub(crate) mod overlay;
 pub(crate) mod pointer;
 pub(crate) mod query;
 pub(crate) mod resize_sync;
+pub(crate) mod skip_taskbar;
 pub(crate) mod transient;
 pub(crate) mod window_menu;
 pub(crate) mod wm_state;

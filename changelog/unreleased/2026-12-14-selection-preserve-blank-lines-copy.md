@@ -1,0 +1,1 @@
+- Selection: preserved blank lines from empty selectable text rows during multi-line copy across mounted, `virtual_rows`, incremental copy, and host virtual selections (including auto-width `.truncate()` rows) without adding leading/trailing newlines or disturbing table cell tab joins (#7054).

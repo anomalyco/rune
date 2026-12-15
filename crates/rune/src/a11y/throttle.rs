@@ -13,7 +13,7 @@
 //! modal/`a11y_modal` toggle, live-region update, focused input edit, caret-browse selection,
 //! `Tx::announce`) always flush immediately (0 ms), while geometry-only drag/hover input commits
 //! stay deferred during active motion.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#![cfg_attr(not(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))), allow(dead_code))]
 
 use std::time::Duration;
 
@@ -76,6 +76,7 @@ impl State {
     /// Wake deadline for a held update, so the event loop flushes even when frames stop arriving
     /// or remain `FrameOutcome::Unchanged`. In [`State::Defer`] this is strictly the
     /// [`MOTION_MAX_DEFER`] (1000 ms) safety cap — never an 80 ms mid-animation timer.
+    #[cfg(any(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")), test))]
     #[inline]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match *self {
@@ -87,6 +88,7 @@ impl State {
     }
 
     /// True while geometry-only updates are held in [`State::Defer`] waiting for motion to settle.
+    #[cfg(any(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")), test))]
     #[inline]
     pub(crate) fn is_deferred(&self) -> bool {
         matches!(*self, Self::Defer { .. })
