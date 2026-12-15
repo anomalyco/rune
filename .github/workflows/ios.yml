@@ -11,6 +11,7 @@ on:
       - "ios/**"
       - "examples/ios-hello/**"
       - "scripts/ios-*"
+      - "crates/rune/src/platform/ios.rs"
       - "crates/rune/src/platform/ios/**"
       - ".github/workflows/ios.yml"
   schedule:
@@ -43,12 +44,14 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
+          # pull_request and workflow_dispatch intentionally bypass SHA dedup so manual re-runs always execute.
           if [ "$EVENT" != "schedule" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Only skip when a previous run on dev succeeded at this SHA; failed runs retry on the next 2-hourly tick.
           last=$(gh api "repos/$REPO/actions/workflows/ios.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
           if [ "$last" = "$SHA" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last iOS run already checked." >> "$GITHUB_STEP_SUMMARY"

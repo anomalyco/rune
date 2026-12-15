@@ -37,10 +37,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          # The commit the last run that finished its tests (green or red) tested: rerunning the
-          # same commit tells nothing new. A cancelled run doesn't count.
+          # Only skip on schedule when a prior run on dev succeeded at this SHA (failed runs retry
+          # on the next 2-hourly tick); workflow_dispatch intentionally bypasses SHA dedup so manual re-runs always execute.
           last=$(gh api "repos/$REPO/actions/workflows/macos-tests.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
           if [ "$EVENT" = schedule ] && [ "$last" = "$SHA" ]; then
             echo "test=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last run tested." >> "$GITHUB_STEP_SUMMARY"

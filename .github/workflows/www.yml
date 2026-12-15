@@ -6,7 +6,7 @@ name: www
 # - Pushes to `production` ALWAYS build and deploy immediately (`cancel-in-progress: false`).
 # - Pushes to `dev` deploy immediately only when `www/**` or `scripts/web-build.sh` changed; `crates/**` changes
 #   deploy to `dev` on the SHA-gated 2-hourly schedule so rapid crate merges never trigger cancel storms.
-# - Pull requests touching the page build the dev page and deploy nothing.
+# - Pull requests touching the page build the dev page without requesting a protected deployment environment.
 # - Unit tests for `rune-www` and `kit-gallery` run on the 2-hourly sharded test cron (Shard 3).
 on:
   push:
@@ -61,6 +61,7 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # pull_request and workflow_dispatch intentionally bypass SHA dedup so manual re-runs always execute.
           if [ "$EVENT" = "pull_request" ] || [ "$EVENT" = "workflow_dispatch" ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -70,8 +71,8 @@ jobs:
               echo "deploy=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            changed=$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq '.files[].filename' 2>/dev/null || echo "www/")
-            if echo "$changed" | grep -Eq '^(www/|scripts/web-build\.sh|\.github/workflows/www\.yml)$'; then
+            changed=$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq '.files[].filename' 2>/dev/null || echo "www/app")
+            if echo "$changed" | grep -Eq '(^www/|^scripts/web-build\.sh$|^\.github/workflows/www\.yml$)'; then
               echo "deploy=true" >> "$GITHUB_OUTPUT"
             else
               echo "deploy=false" >> "$GITHUB_OUTPUT"
@@ -79,30 +80,96 @@ jobs:
             fi
             exit 0
           fi
+          # Only skip on schedule when a prior run on dev succeeded at this SHA; failed deploys retry on the next 2-hourly tick.
           deployed_sha=""
           while IFS=$'\t' read -r rid rsha; do
             [ -n "$rid" ] || continue
             bconcl=$(gh api "repos/$REPO/actions/runs/$rid/jobs" \
-              --jq '[.jobs[] | select(.name == "build")][0].conclusion // empty' 2>/dev/null || true)
-            if [ "$bconcl" = "success" ] || [ "$bconcl" = "failure" ]; then
+              --jq '[.jobs[] | select(.name == "deploy" or .name == "build")][0].conclusion // empty' 2>/dev/null || true)
+            if [ "$bconcl" = "success" ]; then
               deployed_sha="$rsha"
               break
             fi
           done < <(gh api "repos/$REPO/actions/workflows/www.yml/runs?branch=dev&per_page=20" \
-            --jq ".workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.id)\t\(.head_sha)\"" || true)
+            --jq ".workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\") | \"\(.id)\t\(.head_sha)\"" || true)
           if [ "$deployed_sha" = "$SHA" ]; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "dev is still at ${SHA:0:9}, which the last www build already deployed." >> "$GITHUB_STEP_SUMMARY"
+            echo "dev is still at ${SHA:0:9}, which the last www deploy already published." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build:
+  build-pr:
     needs: gate
-    if: needs.gate.outputs.deploy == 'true'
+    if: github.event_name == 'pull_request' && needs.gate.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     concurrency:
-      group: www-${{ github.head_ref || github.ref_name }}
+      group: www-pr-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: www
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        working-directory: .
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustup component add rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: www
+          save-if: false
+      - name: wasm-bindgen version from Cargo.lock
+        id: bindgen
+        working-directory: .
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - uses: actions/cache@v4
+        id: binaryen
+        with:
+          path: ~/.binaryen
+          key: binaryen-${{ env.BINARYEN_VERSION }}
+      - name: Install binaryen
+        if: steps.binaryen.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.binaryen
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" \
+            | tar -xz -C ~/.binaryen --strip-components=1
+      - run: echo "$HOME/.binaryen/bin" >> "$GITHUB_PATH"
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - uses: actions/cache@v4
+        id: debs
+        with:
+          path: ~/.debs
+          key: debs-libxkbcommon-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}
+      - name: Native libraries
+        run: |
+          if [ "${{ steps.debs.outputs.cache-hit }}" != true ]; then
+            mkdir -p ~/.debs
+            for attempt in 1 2 3; do
+              sudo apt-get -o Acquire::Retries=3 update &&
+                (cd ~/.debs && apt-get -o Acquire::Retries=3 download libxkbcommon-dev libxkbcommon0) && break
+              [ "$attempt" = 3 ] && exit 1
+              sleep $((attempt * 20))
+            done
+          fi
+          sudo dpkg -i ~/.debs/*.deb
+      - name: Build
+        run: bun run build --mode dev
+
+  deploy:
+    needs: gate
+    if: github.event_name != 'pull_request' && needs.gate.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: www-${{ github.ref_name }}
       cancel-in-progress: ${{ github.ref_name != 'production' }}
     environment: ${{ github.ref_name == 'production' && 'release' || 'dev' }}
     permissions:
@@ -113,9 +180,7 @@ jobs:
         working-directory: www
     steps:
       - uses: actions/checkout@v5
-      # Pull requests build and deploy nothing, so they never assume the role.
       - name: Configure AWS credentials
-        if: github.event_name != 'pull_request'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::604439173067:role/github/rune-${{ github.ref_name == 'production' && 'release' || 'dev' }}
@@ -132,7 +197,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: www
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: true
       - name: wasm-bindgen version from Cargo.lock
         id: bindgen
         working-directory: .
@@ -178,13 +243,11 @@ jobs:
         run: bun run build --mode "$MODE"
       - name: Cloudflare token
         id: cloudflare-token
-        if: github.event_name != 'pull_request'
         run: bash "$GITHUB_WORKSPACE/.github/release/cloudflare-token.sh"
         env:
           CLOUDFLARE_TOKEN_URL: ${{ vars.CLOUDFLARE_TOKEN_URL }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       - name: Deploy
-        if: github.event_name != 'pull_request'
         run: bunx cf deploy --prebuilt --mode "$MODE"
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare-token.outputs.token }}

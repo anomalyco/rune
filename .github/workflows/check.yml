@@ -40,7 +40,7 @@ jobs:
       - name: Check workspace (lib, bins, tests, unified feature set)
         run: >-
           cargo check --workspace --lib --bins --tests
-          --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui
+          --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
       - name: Check Web/Wasm targets (WebGPU, WebGL2, companion crates, guest modules)
         run: |
           cargo check-wasm
@@ -68,4 +68,4 @@ jobs:
           cargo check
           -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update
           --lib --bins --tests
-          --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui
+          --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
