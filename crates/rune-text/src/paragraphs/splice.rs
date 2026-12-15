@@ -129,6 +129,7 @@ impl TextSystem {
             }
             None => None,
         };
+        let epoch_start = self.shaped_epoch;
         let probe_ascii = if classify_defer {
             prev_ref
                 .lazy
@@ -139,7 +140,6 @@ impl TextSystem {
         } else {
             None
         };
-        let epoch_start = self.shaped_epoch;
         let probe_runs = probe_ascii.as_deref().map(|m| Runs {
             ascii: m,
             max_width,

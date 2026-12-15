@@ -315,17 +315,19 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
         let mut ts_c = local_text_system();
         let h0 = keying::fx_hash_bytes(doc0.as_bytes());
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-        let mk = |d: &str| TextInput { by_line, ..editor_input(d, &[], st) };
-        let pl0 = expect_pl(ts_c.layout_text_owned(&mk(&doc0), true, 1.0, max_w, Alignment::Start, None), label);
+        fn mk_input<'a>(d: &'a str, by_line: bool, st: TextStyle) -> TextInput<'a> {
+            TextInput { by_line, ..editor_input(d, &[], st) }
+        }
+        let pl0 = expect_pl(ts_c.layout_text_owned(&mk_input(&doc0, by_line, st), true, 1.0, max_w, Alignment::Start, None), label);
         assert!(!pl0.waiting());
         let at = ranges[20].0 + "café ".len();
         let doc1 = splice_str(&doc0, at, at, &short28);
         let _ = note_splice_edit(&doc1, model, 1, h0, at, 0, short28.len());
         let _ = layout::take_staged_found_stats();
-        let pl1 = expect_pl(ts_c.layout_text_owned(&mk(&doc1), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
+        let pl1 = expect_pl(ts_c.layout_text_owned(&mk_input(&doc1, by_line, st), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
         assert!(layout::take_staged_found_stats().0 > 0, "{label}: must fall back");
         let filled = settle(&mut ts_c, pl1);
-        assert_layouts_bit_exact(&filled, &cold_settled_input(&mk(&doc1), 1.0, max_w), label);
+        assert_layouts_bit_exact(&filled, &cold_settled_input(&mk_input(&doc1, by_line, st), 1.0, max_w), label);
     }
 }
 
@@ -454,7 +456,8 @@ fn deferred_classified_splice_short_breaks_large_settled_doc_owned_and_borrowed(
         let mut ts = local_text_system();
         let (model, h0) = (76550 + breaks as u64, keying::fx_hash_bytes(doc0.as_bytes()));
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "base"));
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "base");
+        let pl0 = settle(&mut ts, pl0_raw);
         let (head_ptr, tail_ptr) = (Rc::as_ptr(&pl0.paragraphs[0].layout), Rc::as_ptr(&pl0.paragraphs.last().unwrap().layout));
 
         let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste.len());
@@ -496,7 +499,8 @@ fn deferred_classified_splice_short_breaks_large_settled_doc_owned_and_borrowed(
         // Borrowed CoW path (`layout_text`) with held external `Rc<ParagraphLayout>` snapshots.
         if matches!(breaks, 28 | 64) {
             let mut ts_b = local_text_system();
-            let b0 = settle(&mut ts_b, expect_pl(ts_b.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "cow-base"));
+            let b0_raw = expect_pl(ts_b.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "cow-base");
+            let b0 = settle(&mut ts_b, b0_raw);
             let b0_cost = b0.cache_cost_fast();
             let b0_len = b0.paragraphs.len();
             let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
@@ -537,7 +541,8 @@ fn deferred_classified_splice_partial_fill_edit_drain_undo_redo_and_snapshots() 
         let mut ts = local_text_system();
         let (model, h0) = (76560 + steps as u64, keying::fx_hash_bytes(doc0.as_bytes()));
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "pf-base"));
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "pf-base");
+        let pl0 = settle(&mut ts, pl0_raw);
         let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste.len());
         let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
         let mut pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "pf-paste");
@@ -617,7 +622,8 @@ fn deferred_classified_splice_fractional_scales_selection_and_blank_replacements
         let mut ts = local_text_system();
         let (model, h0) = (76570 + scale.to_bits() as u64, keying::fx_hash_bytes(doc0.as_bytes()));
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style_rel), true, scale, max_w, Alignment::Start, None), "frac-base"));
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style_rel), true, scale, max_w, Alignment::Start, None), "frac-base");
+        let pl0 = settle(&mut ts, pl0_raw);
 
         let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste32.len());
         let _ = layout::take_staged_found_stats();
@@ -655,7 +661,8 @@ fn deferred_classified_splice_fractional_scales_selection_and_blank_replacements
         let mut ts = local_text_system();
         let h0 = keying::fx_hash_bytes(doc0.as_bytes());
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), 76580, 1, h0, None);
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "sel-base"));
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "sel-base");
+        let pl0 = settle(&mut ts, pl0_raw);
         let h1 = note_splice_edit(&doc1, 76580, 1, h0, sel_a, sel_b - sel_a, paste36.len());
         let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
         let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "sel-paste");
@@ -677,7 +684,7 @@ fn deferred_classified_splice_fractional_scales_selection_and_blank_replacements
     // 3. Blank-paragraph replacements: self-heals cost_units/cost_shaped/cost_stats, then next edit is O(1).
     {
         let style = TextStyle::new(14.0, 400.0).lh(20.0);
-        let (doc0, ranges) = build_doc(100, "\n", |i| if (10..=13).contains(&i) { String::new() } else { format!("blank test row {i:03}") });
+        let (doc0, ranges) = build_doc(260, "\n", |i| if (10..=13).contains(&i) { String::new() } else { format!("blank test row {i:03}") });
         let paste_with_blank = format!("\n{}\n", short_paste(30, "\n"));
         let (sel_a, sel_b) = (ranges[10].0, ranges[12].1);
         let doc1 = splice_str(&doc0, sel_a, sel_b, &paste_with_blank);
@@ -686,7 +693,8 @@ fn deferred_classified_splice_fractional_scales_selection_and_blank_replacements
         let mut ts = local_text_system();
         let h0 = keying::fx_hash_bytes(doc0.as_bytes());
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), 76581, 1, h0, None);
-        let pl0 = settle(&mut ts, expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "blank-base"));
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "blank-base");
+        let pl0 = settle(&mut ts, pl0_raw);
         let h1 = note_splice_edit(&doc1, 76581, 1, h0, sel_a, sel_b - sel_a, paste_with_blank.len());
         let _ = layout::take_staged_found_stats();
         let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "blank-paste");

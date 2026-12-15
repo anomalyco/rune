@@ -414,8 +414,11 @@ impl ParagraphLayout {
     /// O(1) header clone updating `disjoint_spans` / `span_proof` with a fresh id while sharing
     /// `paragraphs` via `Rc::clone` so existing snapshots stay immutable.
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
-        let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
-        Self { id: ParagraphLayoutId::next(), paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
+        let Self { id: old_id, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
+        let new_id = ParagraphLayoutId::next();
+        let mut next_lazy = lazy.clone();
+        Lazy::roll_owner_id(&mut next_lazy, *old_id, new_id);
+        Self { id: new_id, paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: next_lazy }
     }
 
     #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }

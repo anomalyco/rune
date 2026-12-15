@@ -581,10 +581,15 @@ impl TextSystem {
             k.cost_units.set(0);
             k.cost_shaped.set(None);
         }
-        Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
-
-        let cost = pl_rc.cache_cost_fast();
-        if let Some(k) = pl_rc.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
+        if let Some(lz) = pl.lazy.as_mut() && lz.waiting_stats.0 == old_id {
+            Rc::make_mut(lz).waiting_stats.0 = new_id;
+        }
+        let (cost, sb, sc, extra_bytes) = pl.cache_cost_parts();
+        if extra_bytes == 0 {
+            if let Some(lz) = pl.lazy.as_mut() { Rc::make_mut(lz).cost_stats = (new_id, sb, sc); }
+            if let Some(k) = pl.keyed.as_ref() { k.cost_shaped.set(Some((sb, sc))); }
+        }
+        if let Some(k) = pl.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
         let pl_whole = pl_rc.whole;
         self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_promoted(was_promoted));
         if in_last { self.last_paragraphs = Some(pl_rc.clone()); }
