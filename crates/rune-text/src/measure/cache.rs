@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rune_core::fx::{FxHashMap, FxHasher};
 use rune_core::tok::TextStyle;
 
-use crate::layout::cache::CacheLease;
+use crate::layout::cache::{CacheLease, hashbrown_map_bytes};
 use crate::{RichLayoutOptions, TextSystem};
 
 const MAX_ENTRIES: usize = 1024;
@@ -169,7 +169,7 @@ impl MeasureCache {
     #[inline]
     fn heap_bytes(&self) -> usize {
         let front = self.last.as_ref().map_or(0, |l| l.text.capacity());
-        let map_bytes = self.entries.capacity().saturating_mul(SLOT_BYTES);
+        let map_bytes = hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES);
         let order_bytes = self.order.capacity().saturating_mul(size_of::<u64>());
         self.text_bytes
             .saturating_add(front)
@@ -261,14 +261,14 @@ impl MeasureCache {
         if text.len().saturating_add(SLOT_BYTES).saturating_add(size_of::<u64>()) > MAX_BYTES / 2 {
             return;
         }
-        // Keep `entries` and `order` container capacities bounded inside `MAX_BYTES / 2` by
-        // evicting before a growth that would push table overhead past half the byte budget.
+        // Keep `entries` bucket + control-byte overhead bounded inside `5/8 * MAX_BYTES` by
+        // evicting before a growth that would crowd out text payloads inside the 128 KiB budget.
         if !self.entries.contains_key(&hash)
             && self.entries.capacity() > 0
             && self.entries.len() >= self.entries.capacity()
         {
-            let next_map_bytes = self.entries.capacity().saturating_mul(2).saturating_mul(SLOT_BYTES);
-            if next_map_bytes > MAX_BYTES / 2 {
+            let next_map_bytes = hashbrown_map_bytes(self.entries.capacity().saturating_mul(2), SLOT_BYTES);
+            if next_map_bytes > (MAX_BYTES * 5) / 8 {
                 self.evict_oldest(hash);
             }
         }
