@@ -412,3 +412,54 @@ fn blur_manual_release_kill_switch_hide_reset_and_force_zero() {
     let _ = step_idle_surface(&mut big, IdleSurfaceEvent::Presented { now: base, configure_gen: 1 }, huge);
     assert!(matches!(big, IdleSurfaceState::Armed { .. }));
 }
+
+#[test]
+fn pending_reclaim_survives_same_gen_non_raf_present_until_begin_raf_reclaim() {
+    let base = t0();
+
+    // Under MultiBufferUntimed (e.g. App::web_idle_surface_reconfigure(None) + explicit
+    // release_surface_buffers()), a same-generation non-rAF resize microtask Present must NOT
+    // discard PendingReclaim before the next actual rAF runs BeginRafReclaim.
+    let manual = cfg_manual_only();
+    let mut state = IdleSurfaceState::Cold;
+    let _ = step_idle_surface(&mut state, IdleSurfaceEvent::Presented { now: base, configure_gen: 4 }, manual);
+    let _ = step_idle_surface(&mut state, IdleSurfaceEvent::Presented { now: base, configure_gen: 4 }, manual);
+    assert_eq!(state, IdleSurfaceState::MultiBufferUntimed { configure_gen: 4 });
+
+    let rel: Vec<_> = step_idle_surface(&mut state, IdleSurfaceEvent::ReleaseRequested, manual)
+        .into_iter()
+        .collect();
+    assert_eq!(rel, vec![IdleSurfaceEffect::RequestRedraw]);
+    assert_eq!(state, IdleSurfaceState::PendingReclaim { configure_gen: 4 });
+
+    // Non-rAF resize microtask presents on the same configure_gen (4): PendingReclaim stays intact.
+    let mid = step_idle_surface(
+        &mut state,
+        IdleSurfaceEvent::Presented { now: base + Duration::from_millis(8), configure_gen: 4 },
+        manual,
+    );
+    assert!(mid.is_empty());
+    assert_eq!(state, IdleSurfaceState::PendingReclaim { configure_gen: 4 });
+
+    // Next actual rAF executes ReconfigureNow as expected.
+    let raf: Vec<_> = step_idle_surface(
+        &mut state,
+        IdleSurfaceEvent::BeginRafReclaim { current_gen: 4 },
+        manual,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(raf, vec![IdleSurfaceEffect::ReconfigureNow]);
+    assert_eq!(state, IdleSurfaceState::Cold);
+
+    // If a non-rAF present arrived on a *newer* configure_gen (external reconfigure), it supersedes
+    // PendingReclaim and lands cleanly in SingleBuffer { configure_gen: 9 }.
+    let mut state2 = IdleSurfaceState::PendingReclaim { configure_gen: 4 };
+    let eff = step_idle_surface(
+        &mut state2,
+        IdleSurfaceEvent::Presented { now: base, configure_gen: 9 },
+        manual,
+    );
+    assert!(eff.is_empty());
+    assert_eq!(state2, IdleSurfaceState::SingleBuffer { configure_gen: 9 });
+}

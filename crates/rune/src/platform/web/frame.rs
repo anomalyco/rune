@@ -30,6 +30,7 @@ impl<'a> WebFrameHost<'a> {
         r: &'a mut Running,
         window: &'a Arc<Window>,
         proxy: &'a EventLoopProxy<Wake>,
+        in_raf: bool,
         reclaimed_in_raf: bool,
         reclaim_was_untouched: bool,
     ) -> Self {
@@ -41,7 +42,7 @@ impl<'a> WebFrameHost<'a> {
             frame_decision: web_math::present::WebFrameDecision::Full,
             pose_plan: None, encoded_present_frame_id: None, pose_only_drawn: false,
             drawn: false, flip_synced_gpu: false, handover_gpu_error: false, retry_handover: false,
-            reclaimed_in_raf, reclaim_was_untouched, pure_reclaim_stepped: false, gpu_presented_gen: None,
+            in_raf, reclaimed_in_raf, reclaim_was_untouched, pure_reclaim_stepped: false, gpu_presented_gen: None,
             cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
         }
     }
@@ -74,6 +75,7 @@ struct WebFrameHost<'a> {
     flip_synced_gpu: bool,
     handover_gpu_error: bool,
     retry_handover: bool,
+    in_raf: bool,
     reclaimed_in_raf: bool,
     reclaim_was_untouched: bool,
     pure_reclaim_stepped: bool,
@@ -674,7 +676,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             self.r.publish_gpu_snapshots();
         }
-        let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented();
+        let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || (!self.in_raf && self.r.idle_surface.is_pending_reclaim());
         if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);
         } else if wants_frame || rest_redraw || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
@@ -705,7 +707,7 @@ pub(super) fn redraw_island(
         } else {
             (false, false)
         };
-        let mut host = WebFrameHost::new(r, window, proxy, reclaimed_in_raf, reclaim_was_untouched);
+        let mut host = WebFrameHost::new(r, window, proxy, in_raf, reclaimed_in_raf, reclaim_was_untouched);
         let saved = host.frame_scope.saved_attempt();
         let _ = host_step::run(&mut host);
         host.frame_scope.end();
@@ -739,7 +741,7 @@ impl Browser {
                 } else {
                     (false, false)
                 };
-                let mut host = WebFrameHost::new(r, window, &self.proxy, reclaimed_in_raf, reclaim_was_untouched);
+                let mut host = WebFrameHost::new(r, window, &self.proxy, in_raf, reclaimed_in_raf, reclaim_was_untouched);
                 let saved = host.frame_scope.saved_attempt();
                 let _ = host_step::run(&mut host);
                 host.frame_scope.end();

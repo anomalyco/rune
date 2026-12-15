@@ -353,8 +353,7 @@ pub(crate) fn step_idle_surface(
         }
         (
             IdleSurfaceState::SingleBuffer { configure_gen: prev_gen }
-            | IdleSurfaceState::MultiBufferUntimed { configure_gen: prev_gen }
-            | IdleSurfaceState::PendingReclaim { configure_gen: prev_gen },
+            | IdleSurfaceState::MultiBufferUntimed { configure_gen: prev_gen },
             IdleSurfaceEvent::Presented { now, configure_gen },
         ) => {
             *state = if prev_gen == configure_gen {
@@ -362,6 +361,15 @@ pub(crate) fn step_idle_surface(
             } else {
                 IdleSurfaceState::SingleBuffer { configure_gen }
             };
+            Effects::none()
+        }
+        (
+            IdleSurfaceState::PendingReclaim { configure_gen: prev_gen },
+            IdleSurfaceEvent::Presented { configure_gen, .. },
+        ) => {
+            if prev_gen != configure_gen {
+                *state = IdleSurfaceState::SingleBuffer { configure_gen };
+            }
             Effects::none()
         }
         (
