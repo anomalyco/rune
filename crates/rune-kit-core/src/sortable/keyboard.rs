@@ -79,6 +79,7 @@ impl SortableState {
         &mut self,
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
     ) -> Effects<SortableEffect> {
         self.reset_drag_tracking();
         let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
@@ -94,6 +95,18 @@ impl SortableState {
         };
         if mv.is_noop() {
             let msg = format_kept_announcement(&item_label, &target, layout, from_group.as_deref(), labels);
+            self.set_announcement(&msg);
+            return Effects::one(SortableEffect::Announce(msg));
+        }
+        let target_allowed = allowed_groups.is_none_or(|mask| {
+            layout
+                .groups
+                .iter()
+                .position(|g| g.id == target.group)
+                .is_some_and(|idx| mask.get(idx).copied().unwrap_or(false))
+        });
+        if !target_allowed {
+            let msg = format_cancel_announcement(&item_label, labels);
             self.set_announcement(&msg);
             return Effects::one(SortableEffect::Announce(msg));
         }

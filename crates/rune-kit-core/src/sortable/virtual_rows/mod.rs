@@ -344,6 +344,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             build_row: spec.build_row.clone(),
             selected: opts.selected.clone(),
             draggable: opts.draggable.clone(),
+            omits_container: item_role.omits_container(),
         })
     });
 
@@ -392,6 +393,11 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             build_measure.mark_scroll_resync_pending();
         }
 
+        let is_kbd_lifted = build_snapshot.keyboard_lifted_id() == Some(item_id.as_str());
+        let can_move_row = ctx
+            .as_ref()
+            .and_then(|c| c.core.can_move.as_ref())
+            .is_none_or(|pred| pred(s, std::slice::from_ref(&item_id), None));
         let has_handle = item.content.has_handle();
         let handle = if has_handle {
             if let Some(ref c) = ctx {
@@ -403,6 +409,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     item.label.clone(),
                     is_selected,
                     is_draggable,
+                    is_kbd_lifted,
+                    can_move_row,
                     kit.c.border_focus,
                 )
             } else {
@@ -427,7 +435,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             && !is_in_drag_group
             && pointer_drag_info.is_some()
             && build_snapshot.is_drop_onto_target(None, &item_id);
-        let is_kbd_lifted = build_snapshot.keyboard_lifted_id() == Some(item_id.as_str());
         let meta = ItemA11yMeta {
             label: item.label.clone(),
             description: item.description,
@@ -459,6 +466,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     item.label,
                     is_selected,
                     is_draggable,
+                    is_kbd_lifted,
+                    can_move_row,
                 );
             }
             let inner = style_item_inner(
@@ -556,6 +565,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
                     is_draggable,
                     held,
                     is_pointer_dragging,
+                    is_kbd_lifted,
+                    can_move_row,
                 );
             }
         }

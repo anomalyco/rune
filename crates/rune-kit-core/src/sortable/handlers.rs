@@ -586,7 +586,9 @@ fn attach_keyboard_and_a11y<S: 'static>(
                     None
                 }?;
                 let allowed = match &event {
-                    SortableEvent::KeyboardStep(_) => ctx.compute_allowed_groups(s, layout, cross_group, group_locked),
+                    SortableEvent::KeyboardStep(_) | SortableEvent::KeyboardCommit => {
+                        ctx.compute_allowed_groups(s, layout, cross_group, group_locked)
+                    }
                     SortableEvent::KeyboardDirectMove { .. } => allowed_groups_for(
                         s,
                         layout,

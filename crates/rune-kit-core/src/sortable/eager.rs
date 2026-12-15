@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::{El, LayoutHandler, Live, Spring, col, el};
 
 use super::confinement::{
-    CanMoveFn, collect_selected_ids_for_group, group_locked_flags, static_allowed_groups,
+    CanMoveFn, allowed_groups_for, collect_selected_ids_for_group, group_locked_flags, static_allowed_groups,
 };
 use super::ghost::{GhostPayload, finalize_eager_ghost};
 use super::handlers::{
@@ -60,19 +60,27 @@ pub(crate) struct EagerBuildArgs<S: 'static> {
     pub content: EagerContent,
 }
 
-#[derive(Clone, Copy)]
-struct BuildCtx<'a> {
+struct BuildCtx<'a, S> {
     measure: &'a Rc<SortableMeasure>,
     scroll_key: &'a Option<String>,
     static_layout: &'a SortableLayout,
     group_locked: &'a [bool],
+    view_state: Option<&'a S>,
     list_spring: Spring,
     k: &'a Kit,
 }
 
+impl<S> Clone for BuildCtx<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for BuildCtx<'_, S> {}
+
 /// Builds an eager (flat or grouped) [`SortableList`](super::SortableList) container and optional
 /// floating drag ghost.
-pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, k: &Kit) -> (El, Option<El>) {
+pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_state: Option<&S>, k: &Kit) -> (El, Option<El>) {
     let content = std::mem::replace(&mut args.content, EagerContent::Flat(Vec::new()));
     let (group_cap, static_layout, group_locked, per_group_selected) = match &content {
         EagerContent::Flat(items) => {
@@ -95,6 +103,7 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, k: &Kit)
         scroll_key: &args.active_scroll_key,
         static_layout: &static_layout,
         group_locked: &group_locked,
+        view_state,
         list_spring: args.list_spring,
         k,
     };
@@ -184,7 +193,7 @@ fn build_group<S: 'static>(
     args: &EagerBuildArgs<S>,
     group: SortableGroup,
     selected_ids: &Option<Rc<[String]>>,
-    ctx: &BuildCtx<'_>,
+    ctx: &BuildCtx<'_, S>,
     ghost_payload: &mut Option<GhostPayload>,
 ) -> (El, MeasuredGroup) {
     let (k, gid, glabel, collapsed, locked) = (ctx.k, group.id, group.label, group.collapsed, group.locked);
@@ -260,10 +269,10 @@ fn build_items_column<S: 'static>(
     items: Vec<SortableItem>,
     selected_ids: &Option<Rc<[String]>>,
     body_rect: &Live<[f32; 4]>,
-    ctx: &BuildCtx<'_>,
+    ctx: &BuildCtx<'_, S>,
     ghost_payload: &mut Option<GhostPayload>,
 ) -> (El, Vec<MeasuredItem>) {
-    let BuildCtx { measure, scroll_key, static_layout, group_locked, list_spring, k } = *ctx;
+    let BuildCtx { measure, scroll_key, static_layout, group_locked, view_state, list_spring, k } = *ctx;
     let count = items.len();
     let mut measured_items = Vec::with_capacity(count);
     let mut children = Vec::with_capacity(count);
@@ -306,6 +315,23 @@ fn build_items_column<S: 'static>(
             && args.snapshot.is_drop_onto_target(group_id, &item.id);
         let is_kbd_lifted = lifted_kbd_id == Some(item.id.as_str());
         let has_handle = item.content.has_handle();
+        let dynamic_allowed = if let (Some(s), Some(pred)) = (view_state, args.can_move.as_ref()) {
+            Some(allowed_groups_for(
+                s,
+                static_layout,
+                group_id,
+                std::slice::from_ref(&item.id),
+                args.cross_group,
+                group_locked,
+                Some(pred),
+            ))
+        } else {
+            None
+        };
+        let effective_allowed = match &dynamic_allowed {
+            Some(mask) => mask.as_deref(),
+            None => static_allowed.as_deref(),
+        };
 
         let handle = if has_handle {
             if let Some(ref access) = args.access {
@@ -334,7 +360,7 @@ fn build_items_column<S: 'static>(
                         measure,
                         scroll_key,
                         static_layout,
-                        static_allowed: static_allowed.as_deref(),
+                        static_allowed: effective_allowed,
                     },
                     k.c.border_focus,
                 )
@@ -401,7 +427,7 @@ fn build_items_column<S: 'static>(
                         measure,
                         scroll_key,
                         static_layout,
-                        static_allowed: static_allowed.as_deref(),
+                        static_allowed: effective_allowed,
                     },
                 );
             }
@@ -505,7 +531,7 @@ fn build_items_column<S: 'static>(
                             measure,
                             scroll_key,
                             static_layout,
-                            static_allowed: static_allowed.as_deref(),
+                            static_allowed: effective_allowed,
                         },
                     );
                 }

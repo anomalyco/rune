@@ -74,11 +74,18 @@ impl SortableItemRole {
         matches!(self, Self::Host | Self::Custom { .. })
     }
 
+    /// Returns `true` when the list container itself is omitted (`role("none")`) so neither the
+    /// list container nor built-in scroll wrappers should emit a container role or take focus.
+    #[inline]
+    pub(crate) const fn omits_container(self) -> bool {
+        self.container_role().is_none()
+    }
+
     /// Returns `true` when built-in scroll host/viewport wrappers should carry `role("none")` so
     /// host containers own the rows directly.
     #[inline]
     pub(crate) const fn transparent_scroll_wrappers(self) -> bool {
-        self.container_role().is_none()
+        self.omits_container()
     }
 }
 

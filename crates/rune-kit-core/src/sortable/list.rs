@@ -262,9 +262,14 @@ impl<S: 'static> SortableList<S> {
         /// `SortableItem::allow_drop_onto(false)` opt-outs.
         [rc] can_drop_onto(f: impl Fn(&S, &[String], &str) -> bool + 'static) => can_drop_onto;
         /// Evaluates `f(state, dragged_ids, to_group)` live during pointer drag, scroll resync,
-        /// keyboard lift/step, `Alt+Arrow`, and AccessKit move resolution to allow or reject
+        /// keyboard lift/step/commit, `Alt+Arrow`, and AccessKit move resolution to allow or reject
         /// landing in `to_group` (`None` in flat lists). Intersects with [`Self::cross_group`] and
         /// [`SortableGroup::locked`].
+        ///
+        /// For eager lists, pair with [`Self::build_for`] (or [`Self::build_with_ghost_for`] /
+        /// [`Self::build_layered_for`]) passing `&S` so dynamically forbidden boundary AccessKit
+        /// `"Move up"` / `"Move down"` actions are omitted at build time (in [`Self::virtual_rows`]
+        /// mode, `can_move` is evaluated automatically during row building).
         [rc] can_move(f: impl Fn(&S, &[String], Option<&str>) -> bool + 'static) => can_move;
         /// Overrides the spring used for sibling displacement and drop settling in
         /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
@@ -346,7 +351,15 @@ impl<S: 'static> SortableList<S> {
     /// Builds the sortable list element.
     pub fn build(self, k: &Kit) -> El {
         let inline = self.inline_ghost;
-        self.build_inner(k, inline, !inline).0
+        self.build_inner(None, k, inline, !inline).0
+    }
+
+    /// Builds the sortable list element with read-only access to app state `s` so dynamic
+    /// [`Self::can_move`] predicates are also evaluated when advertising `"Move up"` / `"Move down"`
+    /// AccessKit actions on eager items.
+    pub fn build_for(self, s: &S, k: &Kit) -> El {
+        let inline = self.inline_ghost;
+        self.build_inner(Some(s), k, inline, !inline).0
     }
 
     /// Builds the sortable list and returns any active floating drag ghost separately as
@@ -356,13 +369,29 @@ impl<S: 'static> SortableList<S> {
     /// as [`crate::root`], or on an offset panel wrapped with
     /// [`watch_ghost_host`](super::watch_ghost_host)).
     pub fn build_with_ghost(self, k: &Kit) -> (El, Option<El>) {
-        self.build_inner(k, false, false)
+        self.build_inner(None, k, false, false)
+    }
+
+    /// Like [`Self::build_with_ghost`], passing `&S` to evaluate [`Self::can_move`] when
+    /// advertising AccessKit move actions on eager items.
+    pub fn build_with_ghost_for(self, s: &S, k: &Kit) -> (El, Option<El>) {
+        self.build_inner(Some(s), k, false, false)
     }
 
     /// Like [`Self::build_with_ghost`], pushing any active floating drag ghost onto `layer` for
     /// mounting at the view root with [`crate::root`].
     pub fn build_layered(self, k: &Kit, layer: &mut Vec<El>) -> El {
         let (list, ghost) = self.build_with_ghost(k);
+        if let Some(g) = ghost {
+            layer.push(g);
+        }
+        list
+    }
+
+    /// Like [`Self::build_layered`], passing `&S` to evaluate [`Self::can_move`] when advertising
+    /// AccessKit move actions on eager items.
+    pub fn build_layered_for(self, s: &S, k: &Kit, layer: &mut Vec<El>) -> El {
+        let (list, ghost) = self.build_with_ghost_for(s, k);
         if let Some(g) = ghost {
             layer.push(g);
         }
@@ -385,7 +414,7 @@ impl<S: 'static> SortableList<S> {
         )
     }
 
-    fn build_inner(mut self, k: &Kit, inline_ghost: bool, cache_detached: bool) -> (El, Option<El>) {
+    fn build_inner(mut self, view_state: Option<&S>, k: &Kit, inline_ghost: bool, cache_detached: bool) -> (El, Option<El>) {
         let is_virtual = matches!(self.content, ListContent::Virtual(_));
         let effective_scroll = self.resolve_scroll(is_virtual);
         let measure = for_list(&self.key);
@@ -472,6 +501,7 @@ impl<S: 'static> SortableList<S> {
                     cache_detached,
                     content: EagerContent::Flat(items),
                 },
+                view_state,
                 k,
             ),
             ListContent::Grouped(groups) => build_eager_list(
@@ -501,6 +531,7 @@ impl<S: 'static> SortableList<S> {
                     cache_detached,
                     content: EagerContent::Grouped(groups),
                 },
+                view_state,
                 k,
             ),
         };

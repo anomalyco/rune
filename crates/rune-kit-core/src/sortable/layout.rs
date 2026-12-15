@@ -479,6 +479,12 @@ pub fn step_keyboard_target(
     step_keyboard_target_allowed(layout, from_group, from_index, current, step, None)
 }
 
+#[inline]
+fn target_order_key(layout: &SortableLayout, target: &SortableTarget) -> Option<(usize, usize, bool)> {
+    let group_idx = layout.groups.iter().position(|g| g.id == target.group)?;
+    Some((group_idx, target.index, target.on_header))
+}
+
 pub(crate) fn step_keyboard_target_allowed(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -489,18 +495,29 @@ pub(crate) fn step_keyboard_target_allowed(
 ) -> Option<SortableTarget> {
     let slots = valid_keyboard_targets(layout, from_group, from_index, allowed_groups);
     if slots.is_empty() { return None; }
-    let pos = slots
+    match step {
+        KeyboardStep::Start => return slots.into_iter().next(),
+        KeyboardStep::End => return slots.into_iter().next_back(),
+        KeyboardStep::Up | KeyboardStep::Down => {}
+    }
+    if let Some(pos) = slots
         .iter()
         .position(|s| s.group == current.group && s.index == current.index && s.on_header == current.on_header)
         .or_else(|| slots.iter().position(|s| s.group == current.group && s.index == current.index))
-        .unwrap_or(0);
-    let next = match step {
-        KeyboardStep::Up => pos.saturating_sub(1),
-        KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
-        KeyboardStep::Start => 0,
-        KeyboardStep::End => slots.len() - 1,
-    };
-    slots.into_iter().nth(next)
+    {
+        let next = match step {
+            KeyboardStep::Up => pos.saturating_sub(1),
+            KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
+            KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+        };
+        return slots.into_iter().nth(next);
+    }
+    let cur_key = target_order_key(layout, current)?;
+    match step {
+        KeyboardStep::Down => slots.into_iter().find(|s| target_order_key(layout, s).is_some_and(|k| k > cur_key)),
+        KeyboardStep::Up => slots.into_iter().rfind(|s| target_order_key(layout, s).is_some_and(|k| k < cur_key)),
+        KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+    }
 }
 
 /// Returns whether an item at `(from_group, from_index)` has a valid move in `step`'s direction.

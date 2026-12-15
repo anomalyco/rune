@@ -98,19 +98,22 @@ fn menu_host_view(s: &MenuHostApp, _: &mut Cx<MenuHostApp>) -> El {
         let checked = r.checked;
         let explicit = r.explicit_host_label;
         let mut item = if s.use_handle {
-            SortableItem::with_handle(&id, &label, move |handle| {
+            let (row_id, row_label) = (id.clone(), label.clone());
+            SortableItem::with_handle(id, label, move |handle| {
                 let mut content = row()
-                    .key(format!("mi-{id}"))
+                    .key(format!("mi-{row_id}"))
                     .role("menuitemcheckbox")
                     .checked(checked)
                     .focusable(true)
                     .w_full()
                     .h(28.0)
                     .on_press(|s: &mut MenuHostApp| s.host_presses += 1)
-                    .child(text(&label))
-                    .child(handle.bind(el().key(format!("h-{id}")).label(format!("Reorder {label}")).size(16.0, 16.0)));
+                    .child(text(&row_label))
+                    .child(
+                        handle.bind(el().key(format!("h-{row_id}")).label(format!("Reorder {row_label}")).size(16.0, 16.0)),
+                    );
                 if explicit {
-                    content = content.label(label.clone());
+                    content = content.label(row_label.clone());
                 }
                 content
             })
@@ -298,6 +301,9 @@ struct ListBoxHostApp {
     version: u64,
     use_virtual: bool,
     use_handle: bool,
+    keyboard_mode: SortableKeyboardMode,
+    block_move: bool,
+    use_can_move: bool,
     sortable: SortableState,
 }
 
@@ -338,7 +344,7 @@ fn listbox_host_view(s: &ListBoxHostApp, _: &mut Cx<ListBoxHostApp>) -> El {
 
     let mut list = SortableList::new("lb-sort")
         .item_role(SortableItemRole::Host)
-        .keyboard_mode(SortableKeyboardMode::AltArrowsOnly)
+        .keyboard_mode(s.keyboard_mode)
         .state(&s.sortable, |s: &mut ListBoxHostApp| &mut s.sortable)
         .on_move_tx(|s: &mut ListBoxHostApp, mv, tx| {
             let item = s.rows.remove(mv.from_index);
@@ -346,6 +352,9 @@ fn listbox_host_view(s: &ListBoxHostApp, _: &mut Cx<ListBoxHostApp>) -> El {
             s.version += 1;
             tx.instant();
         });
+    if s.use_can_move {
+        list = list.can_move(|s: &ListBoxHostApp, _, _| !s.block_move);
+    }
 
     if s.use_virtual {
         list = list.virtual_rows_version(s.version).virtual_rows(
@@ -373,6 +382,9 @@ fn host_role_listbox_eager_and_virtual_preserves_edges_and_alt_arrow_focus() {
             version: 0,
             use_virtual,
             use_handle,
+            keyboard_mode: SortableKeyboardMode::AltArrowsOnly,
+            block_move: false,
+            use_can_move: false,
             sortable: SortableState::new(),
         };
         let mut rt = Runtime::new(app, listbox_host_view, (260.0, 200.0), Env::new(true, 1.0));
@@ -584,7 +596,7 @@ fn confine_view(s: &ConfineApp, _: &mut Cx<ConfineApp>) -> El {
             tx.instant();
         });
     }
-    col().size(260.0, 420.0).child(list.build(&k))
+    col().size(260.0, 420.0).child(list.build_for(s, &k))
 }
 
 fn two_group_app(cross_group: bool) -> ConfineApp {
@@ -744,6 +756,10 @@ fn can_move_dynamic_predicate_clamps_pointer_drop_onto_and_keyboard() {
     assert_eq!(rt.state.ids("a"), vec!["a2", "a1"]);
     assert_eq!(rt.state.ids("b"), vec!["b1", "b2"]);
 
+    // Dynamic can_move omits forbidden boundary AccessKit actions at build time (build_for).
+    assert_eq!(a11y_actions_by_label(&rt, "A1"), vec!["Move up"], "A1 at bottom of A must omit Move down while B is blocked");
+    assert_eq!(a11y_actions_by_label(&rt, "B1"), vec!["Move up"], "B1 must omit Move down while B is blocked");
+
     // Alt+Down on a1 (at end of A) is blocked while block_group_b=true, then succeeds once unblocked.
     rt.update(|_, tx| tx.focus(item_key("conf", "a1"), true));
     step_frames(&mut rt, 1);
@@ -751,6 +767,23 @@ fn can_move_dynamic_predicate_clamps_pointer_drop_onto_and_keyboard() {
     rt.key(alt_key(Key::Down));
     step_frames(&mut rt, 2);
     assert_eq!(rt.state.ids("a"), vec!["a2", "a1"]);
+    assert_eq!(rt.state.ids("b"), vec!["b1", "b2"]);
+
+    // Unblocking B restores A1's Move down action; lifting into B then re-blocking before Enter rejects commit!
+    rt.update(|s, _| s.block_group_b = false);
+    step_frames(&mut rt, 1);
+    assert_eq!(a11y_actions_by_label(&rt, "A1"), vec!["Move up", "Move down"]);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Down));
+    step_frames(&mut rt, 1);
+    assert_eq!(rt.state.sortable.target().and_then(|t| t.group.as_deref()), Some("b"));
+    rt.update(|s, _| s.block_group_b = true);
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Enter));
+    step_frames(&mut rt, 2);
+    assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle);
+    assert_eq!(rt.state.ids("a"), vec!["a2", "a1"], "post-lift disallowed commit must be rejected");
     assert_eq!(rt.state.ids("b"), vec!["b1", "b2"]);
 
     rt.update(|s, _| s.block_group_b = false);
@@ -830,4 +863,107 @@ fn multi_select_confinement_excludes_locked_out_peer_groups() {
     lrt.pointer_up(ra1[0] + 40.0, ra2[1] + 24.0);
     step_frames(&mut lrt, 2);
     assert_eq!(lrt.state.ids("a"), vec!["a2", "a1"]);
+}
+
+#[test]
+fn directional_keyboard_stepping_never_jumps_backward_when_current_group_disallowed() {
+    use super::layout::step_keyboard_target_allowed;
+    let mk_group = |id: &str, items: &[&str]| SortableGroupLayout {
+        id: Some(id.into()),
+        label: id.into(),
+        header_rect: None,
+        body_rect: None,
+        collapsed: false,
+        items: items.iter().map(|&s| SortableItemLayout { id: s.into(), label: s.into(), rect: [0.0; 4] }).collect(),
+    };
+    let layout = SortableLayout {
+        groups: vec![mk_group("a", &["a1", "a2"]), mk_group("b", &["b1"]), mk_group("c", &["c1"])],
+        ..SortableLayout::default()
+    };
+    let cur_b = SortableTarget { group: Some("b".into()), index: 0, gap: 0, on_header: false };
+    // Only A allowed: Down from B must return None (never jump backward into A); Up steps to end of A.
+    assert_eq!(step_keyboard_target_allowed(&layout, Some("b"), 0, &cur_b, KeyboardStep::Down, Some(&[true, false, false])), None);
+    let up = step_keyboard_target_allowed(&layout, Some("b"), 0, &cur_b, KeyboardStep::Up, Some(&[true, false, false])).unwrap();
+    assert_eq!((up.group.as_deref(), up.index), (Some("a"), 2));
+    // A and C allowed (B disallowed): Down enters C[0], Up enters A[2], Start -> A[0], End -> C[1].
+    let down = step_keyboard_target_allowed(&layout, Some("b"), 0, &cur_b, KeyboardStep::Down, Some(&[true, false, true])).unwrap();
+    assert_eq!((down.group.as_deref(), down.index), (Some("c"), 0));
+    let start = step_keyboard_target_allowed(&layout, Some("b"), 0, &cur_b, KeyboardStep::Start, Some(&[true, false, true])).unwrap();
+    assert_eq!((start.group.as_deref(), start.index), (Some("a"), 0));
+    let end = step_keyboard_target_allowed(&layout, Some("b"), 0, &cur_b, KeyboardStep::End, Some(&[true, false, true])).unwrap();
+    assert_eq!((end.group.as_deref(), end.index), (Some("c"), 1));
+    // Only C allowed from A[0]: Up returns None (never jumps forward into C); Down enters C[0].
+    let cur_a = SortableTarget { group: Some("a".into()), index: 0, gap: 0, on_header: false };
+    assert_eq!(step_keyboard_target_allowed(&layout, Some("a"), 0, &cur_a, KeyboardStep::Up, Some(&[false, false, true])), None);
+    let down_a = step_keyboard_target_allowed(&layout, Some("a"), 0, &cur_a, KeyboardStep::Down, Some(&[false, false, true])).unwrap();
+    assert_eq!((down_a.group.as_deref(), down_a.index), (Some("c"), 0));
+}
+
+#[test]
+fn virtual_host_keyboard_lift_avoids_group_promotion_and_rechecks_can_move_on_commit() {
+    let app = ListBoxHostApp {
+        rows: vec![("c1".into(), "Name".into()), ("c2".into(), "Size".into()), ("c3".into(), "Date".into())],
+        version: 0,
+        use_virtual: true,
+        use_handle: false,
+        keyboard_mode: SortableKeyboardMode::Standard,
+        block_move: true,
+        use_can_move: true,
+        sortable: SortableState::new(),
+    };
+    let mut rt = Runtime::new(app, listbox_host_view, (260.0, 200.0), Env::new(true, 1.0));
+    step_frames(&mut rt, 2);
+
+    // Virtual row builder evaluates live can_move: blocked rows advertise zero move actions.
+    assert!(a11y_actions_by_label(&rt, "Name").is_empty());
+    assert!(a11y_actions_by_label(&rt, "Size").is_empty());
+
+    // Unblock, verify actions appear, focus opt-c1, and lift with Space.
+    rt.update(|s, _| {
+        s.block_move = false;
+        s.version += 1;
+    });
+    step_frames(&mut rt, 2);
+    assert_eq!(a11y_actions_by_label(&rt, "Name"), vec!["Move down"]);
+
+    rt.key(KeyEvent::from(Key::Tab));
+    step_frames(&mut rt, 1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-c1"));
+
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    step_frames(&mut rt, 2);
+    assert_eq!(rt.state.sortable.keyboard_lifted_id(), Some("c1"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-c1"), "focus must stay on host option while lifted");
+
+    // While lifted, transparent virtual list wrapper must NOT become focusable or promote to Role::Group!
+    let list_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lb-sort")).unwrap();
+    assert_eq!(list_el.role, "none");
+    assert!(!list_el.focusable, "transparent virtual list wrapper must not take focus while lifted");
+    let nodes = a11y_map(&rt);
+    assert!(!nodes.values().any(|n| matches!(n.role(), Role::Group | Role::List | Role::ListItem)));
+    let (_, lb) = find_a11y(&nodes, Role::ListBox, "Columns");
+    let (name_id, _) = find_a11y(&nodes, Role::ListBoxOption, "Name");
+    assert!(lb.children().contains(&name_id), "ListBox must still directly own ListBoxOption while lifted");
+
+    // Step down, then flip block_move=true BEFORE Enter: commit must be rejected cleanly.
+    rt.key(KeyEvent::from(Key::Down));
+    step_frames(&mut rt, 1);
+    rt.update(|s, _| s.block_move = true);
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Enter));
+    step_frames(&mut rt, 2);
+    assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle);
+    assert_eq!(rt.state.rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["c1", "c2", "c3"]);
+
+    // Unblock, lift, step down, and commit: reorders and retains focus on opt-c1.
+    rt.update(|s, _| s.block_move = false);
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Down));
+    step_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Enter));
+    step_frames(&mut rt, 3);
+    assert_eq!(rt.state.rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["c2", "c1", "c3"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-c1"));
 }

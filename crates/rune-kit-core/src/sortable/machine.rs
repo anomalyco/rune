@@ -372,7 +372,7 @@ impl SortableState {
                 self.step_keyboard_direct(item_id, item_label, group, index, step, layout, labels, allowed_groups)
             }
 
-            SortableEvent::KeyboardCommit => self.step_keyboard_commit(layout, labels),
+            SortableEvent::KeyboardCommit => self.step_keyboard_commit(layout, labels, allowed_groups),
 
             SortableEvent::Cancel => self.step_cancel(labels),
         }
