@@ -33,6 +33,26 @@ impl Tx {
         self.file_dialog(FileDialogKind::Open, options, on_answer);
     }
 
+    #[inline(never)]
+    fn push_file_dialog(
+        &mut self,
+        kind: FileDialogKind,
+        multiple: bool,
+        handles: bool,
+        options: FileDialogOptions,
+        on_answer: AnswerFn,
+    ) {
+        register_file_dialog();
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+            kind,
+            multiple,
+            handles,
+            options,
+            photos: None,
+            on_answer,
+        })))));
+    }
+
     /// [`Tx::open_file`] with multiple selection enabled: the user can pick several files at
     /// once. `on_answer` receives `Ok(Some(paths))` with every chosen file, `Ok(None)` on
     /// cancellation (or when the window hides or closes), or an error when no dialog could show.
@@ -56,19 +76,10 @@ impl Tx {
     /// # ;
     /// ```
     pub fn open_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(FileDialogKind::Open, true, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind: FileDialogKind::Open,
-            multiple: true,
-            handles: false,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 
     /// [`Tx::open_file`] for a Save dialog: the path to write, which may not exist yet.
@@ -80,34 +91,18 @@ impl Tx {
     /// selected from [`FileDialogOptions::filters`] via [`SaveFileChoice`], when reported by the
     /// platform or headless resolver ([`crate::Runtime::resolve_save_file_dialog`]).
     pub fn save_file_with_filter<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, SaveFileDialogResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(FileDialogKind::Save, false, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_save_choice), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind: FileDialogKind::Save,
-            multiple: false,
-            handles: false,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 
     /// State-independent Save dialog for Rune's built-in image context menu.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |_, result, tx| on_answer(result.map(DialogAnswer::into_single), tx));
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind: FileDialogKind::Save,
-            multiple: false,
-            handles: false,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        self.push_file_dialog(FileDialogKind::Save, false, false, options, Box::new(move |_, result, tx| {
+            on_answer(result.map(DialogAnswer::into_single), tx);
+        }));
     }
 
     /// [`Tx::open_file`] for a folder: an Open dialog that picks an existing folder, as an app
@@ -142,19 +137,10 @@ impl Tx {
     /// # ;
     /// ```
     pub fn open_folders<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(FileDialogKind::Folder, true, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind: FileDialogKind::Folder,
-            multiple: true,
-            handles: false,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 
     /// Show an Open dialog that delivers a platform-neutral [`FileHandle`] instead of a
@@ -167,18 +153,9 @@ impl Tx {
     /// [`Tx::pick_file`] with multiple selection enabled: `on_answer` receives
     /// `Ok(Some(handles))` with every chosen file, `Ok(None)` on cancellation, or an error.
     pub fn pick_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandlesResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(FileDialogKind::Open, true, true, options, Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handles), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind: FileDialogKind::Open,
-            multiple: true,
-            handles: true,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 
     /// [`Tx::pick_file`] for a Save dialog: delivers a writable [`FileHandle`] whose writer
@@ -188,33 +165,15 @@ impl Tx {
     }
 
     fn file_handle_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(kind, false, true, options, Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handle), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind,
-            multiple: false,
-            handles: true,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 
     fn file_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
-        let on_answer: AnswerFn = Box::new(move |s, result, tx| {
+        self.push_file_dialog(kind, false, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_single), tx); }
-        });
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind,
-            multiple: false,
-            handles: false,
-            options,
-            photos: None,
-            on_answer,
-        })))));
+        }));
     }
 }

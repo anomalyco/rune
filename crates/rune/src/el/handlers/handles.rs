@@ -218,7 +218,7 @@ impl EditLens {
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         let Some(edit) = self.try_call(state) else {
-            panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
+            edit_lens_none_panic();
         };
         edit
     }
@@ -235,6 +235,13 @@ impl EditLens {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn edit_lens_none_panic() -> ! {
+    panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
 }
 
 impl_erased_handler_debug!(EditLens);
