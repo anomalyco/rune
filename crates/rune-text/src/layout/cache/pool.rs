@@ -1,4 +1,4 @@
-//! Byte-bounded single-owner `parley::BrokenParagraph` recycle pool accounted to `LAYOUTS_GAUGE`.
+//! Byte-bounded single-owner `BrokenParagraph` recycle pool accounted to `LAYOUTS_GAUGE`.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -8,10 +8,12 @@ use rune_core::HashMap;
 use std::sync::Arc;
 
 use super::tracker::{shaped_heap_bytes, stage2_heap_bytes};
-use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex, layout_heap_bytes};
+#[cfg(test)]
+use super::layout_heap_bytes;
+use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
 use crate::{BrokenParagraph, ParagraphLayout};
 
-/// Maximum single-owner `Rc<parley::BrokenParagraph>` boxes held in the recycle pool.
+/// Maximum single-owner `Rc<BrokenParagraph>` boxes held in the recycle pool.
 pub(super) const RECYCLE_POOL_MAX_SLOTS: usize = 256;
 /// Total retained capacity byte ceiling for `BrokenParagraphPool`, accounted to `LAYOUTS_GAUGE`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -19,11 +21,11 @@ pub(super) const RECYCLE_POOL_MAX_BYTES: usize = 512 << 10;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(super) const RECYCLE_POOL_MAX_BYTES: usize = 128 << 10;
 /// Floor used when rejecting disproportionate recycled buffers (`cap > 4 * est.max(4096)`).
-const RECYCLE_MIN_EST_BYTES: usize = 4096;
+const RECYCLE_MIN_EST_BYTES: usize = 5120;
 /// Bound on tracked oversized `Keep::Owned` retained capacities so standalone owned drops never grow unbounded.
 const OWNED_CAPS_MAX: usize = 512;
 
-/// Byte-bounded scratch pool of single-owner `parley::BrokenParagraph` backing buffers recycled from
+/// Byte-bounded scratch pool of single-owner `BrokenParagraph` backing buffers recycled from
 /// superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE` and cleared on
 /// `ColdTrim` / `IdleRest`.
 pub(super) struct BrokenParagraphPool {
@@ -51,7 +53,7 @@ impl BrokenParagraphPool {
         _text_len: usize,
         cap: usize,
     ) {
-        let est = layout_heap_bytes(rc);
+        let est = stage2_heap_bytes(rc);
         if cap <= est {
             return;
         }
@@ -73,34 +75,34 @@ impl BrokenParagraphPool {
     /// `Vec` capacities, admitting it into the byte-bounded pool without bumping `gauge` yet so
     /// the caller can release active-cache gauge bytes first (zero double-counting).
     ///
-    /// Callers MUST forget `layout_ids` and `glyph_cache` entries for `rc` BEFORE calling this so
+    /// Callers MUST forget `layout_ids` entries for `rc` BEFORE calling this so
     /// reusing the same `Rc` pointer address can never hit stale pointer-keyed cache entries.
     pub(super) fn push_rc_deferred(
         pool: &mut Option<Box<Self>>,
         mut rc: Rc<BrokenParagraph>,
-        cost: usize,
+        _cost: usize,
     ) -> bool {
-        if cost == 0 || cost > RECYCLE_POOL_MAX_BYTES {
-            return false;
-        }
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return false;
         };
         layout.clear();
+        let retained = stage2_heap_bytes(layout);
+        if retained == 0 || retained > RECYCLE_POOL_MAX_BYTES {
+            return false;
+        }
         pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(rc, cost);
+            .push_deferred(rc, retained);
         true
     }
 
     /// Unwraps an evicted single-owner `Rc<ParagraphLayout>`, forgets each exclusively owned
-    /// shaped paragraph's `LayoutId` and `GlyphCache` entries, and recycles up to
+    /// shaped paragraph's `LayoutId` entries, and recycles up to
     /// `RECYCLE_POOL_MAX_SLOTS` / `RECYCLE_POOL_MAX_BYTES` of its single-owner inner
     /// `Rc<BrokenParagraph>` boxes without bumping `gauge` yet.
     pub(super) fn push_paragraph_deferred(
         pool: &mut Option<Box<Self>>,
         para: Rc<ParagraphLayout>,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) {
         let Ok(para_layout) = Rc::try_unwrap(para) else {
             return;
@@ -116,11 +118,10 @@ impl BrokenParagraphPool {
             }
             let retained = Self::take_owned_cap(pool, &p.layout);
             layout_ids.forget(&p.layout);
-            glyph_cache.forget_deferred(&p.layout);
             if count >= RECYCLE_POOL_MAX_SLOTS || budget == 0 {
                 continue;
             }
-            let cost = layout_heap_bytes(&p.layout).max(retained);
+            let cost = stage2_heap_bytes(&p.layout).max(retained);
             if cost <= budget && Self::push_rc_deferred(pool, p.layout, cost) {
                 budget -= cost;
                 count += 1;
@@ -230,7 +231,7 @@ impl Cache<Rc<BrokenParagraph>> {
         }
         let retained = BrokenParagraphPool::take_owned_cap(&mut self.recycle, &rc);
         layout_ids.forget(&rc);
-        let cost = layout_heap_bytes(&rc).max(retained);
+        let cost = stage2_heap_bytes(&rc).max(retained);
         if BrokenParagraphPool::push_rc_deferred(&mut self.recycle, rc, cost) {
             self.sync_recycled_gauge();
         }
@@ -344,7 +345,6 @@ impl Cache<Rc<BrokenParagraph>> {
         k: &u64,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) -> bool {
         let Some(e) = self.map.remove(k) else {
             return false;
@@ -357,9 +357,6 @@ impl Cache<Rc<BrokenParagraph>> {
         self.bytes -= e.cost as u64;
         shapes.note_evicted(e.shape, *k);
         layout_ids.forget(&e.value);
-        if Rc::strong_count(&e.value) == 1 {
-            glyph_cache.forget_deferred(&e.value);
-        }
         self.tracker.with_mut(|tr| e.value.tracker_release(tr));
         let hint = shapes.get(&e.shape).copied();
         self.transfer_stage1_if_owned(&e.value, e.cost, e.shape, hint);
@@ -370,12 +367,10 @@ impl Cache<Rc<BrokenParagraph>> {
     #[inline]
     pub(super) fn finish_recycling_batch(
         &mut self,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) {
         self.prune_detached();
         self.sync_gauge();
         self.sync_recycled_gauge();
-        glyph_cache.sync_gauge();
     }
 
     pub(super) fn remove_recycling(
@@ -383,31 +378,27 @@ impl Cache<Rc<BrokenParagraph>> {
         k: &u64,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) {
-        if self.remove_recycling_deferred(k, shapes, layout_ids, glyph_cache) {
+        if self.remove_recycling_deferred(k, shapes, layout_ids) {
             self.sync_gauge();
             self.sync_recycled_gauge();
-            glyph_cache.sync_gauge();
-        }
+            }
     }
 
     pub(super) fn retain_evicting(
         &mut self,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
     ) {
-        self.retain_evicting_with_ghost(shapes, layout_ids, glyph_cache, recycle, false, keep);
+        self.retain_evicting_with_ghost(shapes, layout_ids, recycle, false, keep);
     }
 
     pub(super) fn retain_evicting_with_ghost(
         &mut self,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
@@ -443,9 +434,6 @@ impl Cache<Rc<BrokenParagraph>> {
                 }
                 shapes.note_evicted(e.shape, k);
                 layout_ids.forget(&e.value);
-                if Rc::strong_count(&e.value) == 1 {
-                    glyph_cache.forget_deferred(&e.value);
-                }
                 if let Some(tr) = tr.as_deref_mut() {
                     e.value.tracker_release(tr);
                 }
@@ -495,8 +483,7 @@ impl Cache<Rc<BrokenParagraph>> {
             if recycle {
                 self.sync_recycled_gauge();
             }
-            glyph_cache.sync_gauge();
-        }
+            }
     }
 }
 
@@ -505,18 +492,16 @@ impl Cache<Rc<ParagraphLayout>> {
         &mut self,
         layouts: &mut Cache<Rc<BrokenParagraph>>,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
-        self.retain_evicting_with_ghost(layouts, layout_ids, glyph_cache, recycle, false, keep);
+        self.retain_evicting_with_ghost(layouts, layout_ids, recycle, false, keep);
     }
 
     pub(super) fn retain_evicting_with_ghost(
         &mut self,
         layouts: &mut Cache<Rc<BrokenParagraph>>,
         layout_ids: &mut crate::layout::id::LayoutIds,
-        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         record_ghost: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
@@ -574,7 +559,6 @@ impl Cache<Rc<ParagraphLayout>> {
                     &mut layouts.recycle,
                     para,
                     layout_ids,
-                    glyph_cache,
                 );
             }
             layouts.sync_recycled_gauge();
@@ -587,13 +571,11 @@ impl Cache<Rc<ParagraphLayout>> {
                         if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
                             let _ = BrokenParagraphPool::take_owned_cap(&mut layouts.recycle, &p.layout);
                             layout_ids.forget(&p.layout);
-                            glyph_cache.forget_deferred(&p.layout);
-                        }
+                                        }
                     }
                 }
             }
         }
-        glyph_cache.sync_gauge();
         self.prune_detached();
     }
 }

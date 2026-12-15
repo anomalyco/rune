@@ -125,7 +125,7 @@ fn laid_row_invalidates_and_drops_stale_layout_on_text_epoch_bump() {
     // Trigger `TextSystem::drop_shaped()` on this runtime (same `text_epoch()` bump path as async
     // font arrival via `follow_async_fallbacks` / `follow_full_faces`) without rebuilding `GridRow`
     // or manually clearing `row.laid` / `row.drawn`.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     let epoch1 = rt.text.text_epoch();
     assert_ne!(epoch1, epoch0, "set_language must advance text_epoch via drop_shaped");
@@ -458,7 +458,7 @@ fn drawn_row_invalidates_on_subpixel_phase_scale_clip_and_text_epoch() {
     assert_eq!(placed_full(&rt), placed_full(&fresh), "scale change must match fresh paint");
 
     // 6. text_epoch() advance: must invalidate DrawnRow and LaidRow without rebuilding GridRow.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::text::Language::parse("ja").ok();
     assert!(rt.core_mut().text.set_language(ja));
     rt.invalidate();
     rt.frame(8.0 / 60.0);

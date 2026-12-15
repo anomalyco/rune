@@ -384,7 +384,7 @@ fn shared_blank_paragraphs_charge_layouts_gauge_once_and_leave_zero_detached_on_
 }
 
 #[test]
-fn recycled_rc_address_reuse_forgets_glyph_cache_with_zero_aba_hits() {
+fn recycled_rc_address_reuse_resets_inline_masks_with_zero_aba_hits() {
     let mut ts = TextSystem::default();
     ts.set_glyph_inks(crate::Color::WHITE, &[]);
     let style = TextStyle::new(14.0, 400.0);
@@ -393,20 +393,17 @@ fn recycled_rc_address_reuse_forgets_glyph_cache_with_zero_aba_hits() {
     let quad_sig = |quads: &[crate::GlyphQuad]| -> Vec<(u32, u32, u32, u32, u32, u32)> {
         quads
             .iter()
-            .map(|q| {
-                (
-                    q.rect[0].to_bits(),
-                    q.rect[1].to_bits(),
-                    q.rect[2].to_bits(),
-                    q.rect[3].to_bits(),
-                    q.uv[0].to_bits(),
-                    q.uv[1].to_bits(),
-                )
-            })
+            .map(|q| (
+                q.rect[0].to_bits(),
+                q.rect[1].to_bits(),
+                q.rect[2].to_bits(),
+                q.rect[3].to_bits(),
+                q.uv[0].to_bits(),
+                q.uv[1].to_bits(),
+            ))
             .collect()
     };
 
-    // Frame 1 / commit 0: shape and paint string A, caching it in both `layouts` and `glyph_cache`.
     ts.begin_frame();
     let text_a = "Row alpha 0001 - virtual list item";
     let shape_a = shape_key(text_a, &[], style, 1.0, false, &[]);
@@ -416,34 +413,21 @@ fn recycled_rc_address_reuse_forgets_glyph_cache_with_zero_aba_hits() {
     ts.glyphs_in_band_cached(&layout_a, [0.0, 0.0], 1.0, false, all.clone(), &mut quads_a);
     let sig_a = quad_sig(&quads_a);
     assert!(!sig_a.is_empty());
-    assert_eq!(ts.glyph_cache.len(), 1);
+    assert!(layout_a.has_inline_mask_stamp());
     drop(layout_a);
     ts.end_commit();
 
-    // Commit 1: supersede A so `end_commit` forgets A's `GlyphCache` entry into `spare_ring`
-    // BEFORE pooling A's `Rc<BrokenParagraph>` box into `LayoutPool`.
     ts.supersede(shape_a);
     ts.end_commit();
-    assert_eq!(ts.glyph_cache.len(), 0, "evicted layout must forget its GlyphCache entry immediately");
-    assert_eq!(ts.glyph_cache.spare_ring_len(), 1, "forgotten GlyphCache entry must enter spare_ring");
     assert_eq!(ts.layouts.recycled_count(), 1, "evicted Rc<BrokenParagraph> must enter LayoutPool");
 
-    // Frame 2: commit-retired spare survives `begin_frame()` for this frame's paint.
     ts.begin_frame();
-    assert_eq!(ts.glyph_cache.spare_ring_len(), 1, "commit-retired spare must survive begin_frame");
-
-    // Shape distinct string B into the exact same pooled `Rc<BrokenParagraph>` address.
     let text_b = "Row omega 9999 - replacement text!";
     let layout_b = ts.layout_rich(text_b, &[], style, 1.0, None);
-    assert_eq!(
-        Rc::as_ptr(&layout_b).addr(),
-        ptr_a,
-        "pooled Rc<BrokenParagraph> must reuse exact RcBox allocation",
-    );
+    assert_eq!(Rc::as_ptr(&layout_b).addr(), ptr_a, "pooled Rc<BrokenParagraph> must reuse exact RcBox allocation");
     assert_eq!(ts.layouts.recycled_count(), 0, "pooled Rc<BrokenParagraph> must be consumed");
+    assert!(!layout_b.has_inline_mask_stamp(), "recycled layout must start with fresh MaskEpochStamp");
 
-    // Paint B via `glyphs_in_band_cached`: must NEVER replay stale A glyphs (zero ABA) and must
-    // match direct `glyphs_in_band` bit-for-bit while consuming the recycled `spare_ring` entry.
     let mut cached_b = Vec::new();
     ts.glyphs_in_band_cached(&layout_b, [0.0, 0.0], 1.0, false, all.clone(), &mut cached_b);
     let mut direct_b = Vec::new();
@@ -452,7 +436,6 @@ fn recycled_rc_address_reuse_forgets_glyph_cache_with_zero_aba_hits() {
     let sig_direct_b = quad_sig(&direct_b);
     assert_eq!(sig_cached_b, sig_direct_b, "reused Rc address must emit bit-identical B glyphs");
     assert_ne!(sig_cached_b, sig_a, "reused Rc address must never hit stale A glyphs (ABA)");
-    assert_eq!(ts.glyph_cache.spare_ring_len(), 0, "new layout paint must consume recycled spare_ring entry");
     drop(layout_b);
 }
 

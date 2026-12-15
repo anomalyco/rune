@@ -538,7 +538,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert!(overlay.rt.text.has_masks(), "shown frame populates glyph masks");
         assert!(overlay.rt.text.atlas.page_rows(0) > 0, "shown frame allocates atlas shelf rows");
         assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-        assert!(overlay.rt.text.glyph_cache.len() > 0);
         assert!(overlay.rt.paint.text_quad_count() > 0);
         if gpu.is_none() {
             assert_eq!(overlay.rt.text.atlas.backing(), crate::text::AtlasBacking::Cpu);
@@ -574,7 +573,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert_eq!(atlas.glyph_entries(), 0);
         assert!(!atlas.has_pending_fills() && !atlas.has_sparse_masks(0) && !atlas.outlines.has_records());
         assert!(atlas.resets() > resets_before_hide, "hide resets atlas generation");
-        assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
         assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
         // Next show re-attaches a fresh renderer, re-places masks cleanly and draws identically.
@@ -590,7 +588,6 @@ fn hidden_overlay_releases_glyph_masks_on_hide_and_restores_them_on_show() {
         assert!(overlay.rt.text.has_masks(), "show places glyph masks again");
         assert!(overlay.rt.text.atlas.page_rows(0) > 0, "show allocates atlas shelf rows again");
         assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-        assert!(overlay.rt.text.glyph_cache.len() > 0);
         assert!(overlay.rt.paint.text_quad_count() > 0);
         if gpu.is_none() {
             assert!(!overlay.rt.text.atlas.data.is_empty(), "CPU-backed show allocates glyph mask page again");
@@ -650,7 +647,6 @@ fn hidden_handler_rebuild_leaves_released_overlay_masks_dropped() {
     assert_eq!(overlay.rt.state.blurs, 1);
     assert!(overlay.rt.text.atlas.data.is_empty(), "blur commit on hide leaves masks released");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
     // A key release arriving while hidden runs its handler and commits, then drops masks again.
@@ -661,7 +657,6 @@ fn hidden_handler_rebuild_leaves_released_overlay_masks_dropped() {
     assert!(overlay.rt.stats.commits > commits_before, "hidden handler rebuilt the view");
     assert!(overlay.rt.text.atlas.data.is_empty(), "hidden commit drops re-placed masks");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 }
 
@@ -725,7 +720,6 @@ fn release_gpu_after_keeps_masks_until_due_and_keep_or_prewarm_retains_them() {
     after.presence_due(at);
     assert!(after.rt.text.atlas.data.is_empty(), "masks release when release_gpu_after fires");
     assert_eq!(after.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(after.rt.text.glyph_cache.len(), 0);
     assert_eq!(after.rt.paint.text_quad_count(), 0);
 }
 
@@ -781,7 +775,6 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     assert!(overlay.rt.text.atlas.data.is_empty(), "text flight does not hold atlas masks");
     assert!(!overlay.rt.text.atlas.outlines.has_records(), "hide releases outline records too");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
-    assert_eq!(overlay.rt.text.glyph_cache.len(), 0);
     assert_eq!(overlay.rt.paint.text_quad_count(), 0);
 
     // Showing again draws cleanly without stale flight quads, and once the destination's

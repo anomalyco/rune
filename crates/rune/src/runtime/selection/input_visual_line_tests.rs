@@ -1,5 +1,5 @@
 use crate::edit::Affinity as EditAffinity;
-use crate::text::parley::Affinity;
+use crate::text::Affinity;
 use crate::{
     Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextGeometryLine, TextStyle, col,
     text_input,

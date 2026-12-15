@@ -102,7 +102,6 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
     cached.frame(0.0);
     uncached.frame(0.0);
 
-    assert_eq!(cached.text.glyph_cache.len(), 0);
     assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256);
     assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
     assert_eq!(cached.paint.text_quads.len(), 1);

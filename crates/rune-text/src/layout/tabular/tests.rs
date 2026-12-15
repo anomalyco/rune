@@ -166,7 +166,7 @@ fn assert_bit_identical(
         if !value.is_char_boundary(b) {
             continue;
         }
-        for aff in [parley::layout::Affinity::Downstream, parley::layout::Affinity::Upstream] {
+        for aff in [crate::Affinity::Downstream, crate::Affinity::Upstream] {
             let cf = crate::Cursor::from_byte_index(&fast_layout, b, aff);
             let cr = crate::Cursor::from_byte_index(&ref_layout, b, aff);
             assert_eq!(

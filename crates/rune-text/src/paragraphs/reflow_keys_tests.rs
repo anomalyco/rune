@@ -178,8 +178,8 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),

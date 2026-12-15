@@ -64,7 +64,7 @@ impl TextSystem {
         self.preferred_emoji.hash(&mut h);
         self.script_fallbacks.hash(&mut h);
         self.family_features_hash.hash(&mut h);
-        self.language.map(crate::fonts::locale::Language::from).hash(&mut h);
+        self.language.hash(&mut h);
         self.faces_taken.hash(&mut h);
         self.has_embedded_inter.hash(&mut h);
         self.allows_system_fonts().hash(&mut h);

@@ -14,14 +14,14 @@ use std::ops::Range;
 use icu_properties::CodePointMapData;
 use icu_properties::props::Script as UScript;
 use icu_properties::script::ScriptWithExtensions;
-use parley::fontique::Script;
+use super::locale::Script;
 
 use crate::{TextSystem, fonts::fallback, measure};
 
 /// Normalized ISO 15924 4-byte script tag (Title Case ASCII, such as `*b"Hebr"`, `*b"Arab"`,
 /// `*b"Hani"`, `*b"Deva"`, `*b"Grek"`, `*b"Syrc"`, `*b"Ethi"`, or `*b"Zmth"`).
 ///
-/// Accepts `[u8; 4]`, `&[u8; 4]`, or [`parley::fontique::Script`] via `From` / `Into`.
+/// Accepts `[u8; 4]`, `&[u8; 4]`, or [`crate::Script`] via `From` / `Into`.
 ///
 /// ```
 /// use rune_text::ScriptTag;
@@ -58,7 +58,7 @@ impl ScriptTag {
         self.0
     }
 
-    /// Converts to [`parley::fontique::Script`].
+    /// Converts to [`crate::Script`].
     pub fn to_script(self) -> Script {
         Script::from_bytes(self.0)
     }
@@ -82,11 +82,6 @@ impl From<Script> for ScriptTag {
     }
 }
 
-impl From<super::locale::Script> for ScriptTag {
-    fn from(script: super::locale::Script) -> Self {
-        Self::new(script.to_bytes())
-    }
-}
 
 /// Canonical per-script fallback map: ISO 15924 4-byte tag -> ordered, deduplicated family names.
 #[doc(hidden)]
@@ -98,7 +93,7 @@ pub type ScriptFallbackMap = BTreeMap<[u8; 4], Vec<String>>;
 pub fn parse_script_families(list: &str) -> Vec<String> {
     let mut out = Vec::new();
     for entry in super::system_fonts::emoji_family_list(list) {
-        if let parley::FontFamilyName::Named(name) = entry {
+        if let crate::fonts::css::FontFamilyName::Named(name) = entry {
             let trimmed = name.trim();
             if !trimmed.is_empty() && !out.iter().any(|s: &String| s == trimmed) {
                 out.push(trimmed.to_owned());

@@ -21,7 +21,7 @@ fn point_in_cluster<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f
     let s = rt.env.scale;
     let vc = l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().contains(&shaped_byte)).unwrap();
     let (x0, adv) = (vc.x0, vc.x1 - vc.x0);
-    let cur = crate::text::Cursor::from_byte_index(l, shaped_byte, parley::Affinity::Downstream);
+    let cur = crate::text::Cursor::from_byte_index(l, shaped_byte, crate::text::Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let r = rect_of(rt, key);
     let ins = rt.tree.tables.node_inset(n);

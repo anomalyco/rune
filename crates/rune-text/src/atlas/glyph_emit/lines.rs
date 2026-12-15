@@ -120,12 +120,6 @@ pub fn certified_run_x_limits(
 }
 
 impl TextSystem {
-    /// Drops any cached [`GlyphCache`](super::super::glyph_cache::GlyphCache) entry for `layout`
-    /// so partially culled horizontal emission never leaves stale or half-flattened lines behind.
-    #[doc(hidden)]
-    pub fn forget_glyph_cache(&mut self, layout: &Rc<BrokenParagraph>) {
-        self.glyph_cache.forget(layout);
-    }
 
     /// Glyph quads for a cached [`Layout`] with its top-left at `origin` (device px). When
     /// `bytes` is set, each quad carries the byte offset of its cluster. The layout already
@@ -280,7 +274,7 @@ impl TextSystem {
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 let platform = crate::fonts::platform_face::is(&face.font);
                 let pen_x = |rel: f32, x: f32| {
-                    if k == 1.0 { origin[0] + rel + (x + shift_x) } else { origin[0] + (rel + (x + shift_x)) * k }
+                    if k == 1.0 { origin[0] + (rel + (x + shift_x)) } else { origin[0] + (rel + (x + shift_x)) * k }
                 };
                 let position = |at: [f32; 2], byte| {
                     let Some(offset) = offset else { return (at, glide) };

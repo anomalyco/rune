@@ -213,7 +213,7 @@ impl RuntimeCore {
         } else {
             self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         }
-        self.land_caret(first_text, 0, parley::Affinity::Downstream, None, None);
+        self.land_caret(first_text, 0, crate::text::Affinity::Downstream, None, None);
         self.edit.caret_blink.activity();
     }
 

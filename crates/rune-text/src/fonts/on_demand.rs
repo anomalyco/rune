@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 mod matching;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::TextStyle;
 
 use crate::{Span, TextSystem};

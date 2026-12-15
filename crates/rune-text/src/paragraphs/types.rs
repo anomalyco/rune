@@ -5,6 +5,7 @@ use super::*;
 mod piece;
 mod pool;
 pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, shaped, span_boxes_in, span_styles_in, spans_in};
+#[cfg(test)]
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 
@@ -762,7 +763,7 @@ pub enum TextFlow<'a> {
 pub struct Hit {
     pub index: usize,
     /// Which side of `index` the press was on, where two runs meet.
-    pub side: parley::layout::Affinity,
+    pub side: crate::Affinity,
     /// The cluster before a caret that ends a line's text, when it's not the line break.
     pub before: Option<usize>,
 }

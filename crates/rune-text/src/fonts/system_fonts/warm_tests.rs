@@ -241,7 +241,7 @@ fn fontconfig_zh_hits_prewarmed_cjk_synchronously_without_async_dispatch() {
         return;
     }
     use std::sync::Arc;
-    use parley::fontique::Language;
+    use crate::fonts::locale::Language;
     use rune_core::tok::TextStyle;
     use crate::TextSystem;
 

@@ -29,7 +29,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
 Rune's other forks — the AccessKit adapters

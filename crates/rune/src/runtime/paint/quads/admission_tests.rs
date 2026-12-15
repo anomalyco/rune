@@ -142,7 +142,6 @@ fn arrow_keys_horizontally_cull_and_hit_windowed_cache_across_64k_to_96k() {
             instance_bytes(&uncached),
             "{kib} KiB initial frame must match uncached bit-for-bit"
         );
-        assert_eq!(cached.text.glyph_cache.len(), 0, "{kib} KiB horizontally culled must bypass GlyphCache");
         assert!(
             cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256,
             "{kib} KiB miss must build < 256 quads, got {}",
@@ -279,7 +278,6 @@ fn space_heavy_long_line_admitted_when_visible_quads_fit() {
 
     cached.frame(0.0);
     uncached.frame(0.0);
-    assert_eq!(cached.text.glyph_cache.len(), 0, "100,000 total glyphs bypass GlyphCache");
     assert!(
         cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256,
         "horizontally culled space-heavy line must build < 256 quads, got {}",

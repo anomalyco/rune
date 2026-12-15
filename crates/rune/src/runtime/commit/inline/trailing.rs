@@ -27,7 +27,7 @@ fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, 
     saw_run && all_rtl
 }
 
-fn parley_last_line_metrics(
+fn engine_last_line_metrics(
     layout: &BrokenParagraph,
     spec: &TextSpec,
     node_flow: Flow,
@@ -113,8 +113,8 @@ pub(in crate::runtime) fn trailing_layout(
     scale: f32,
 ) -> TrailingPlacement {
     let (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match flow {
-        TextFlow::Single(layout) => parley_last_line_metrics(layout, spec, node_flow, content, scale),
-        TextFlow::Columns(cols) => parley_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
+        TextFlow::Single(layout) => engine_last_line_metrics(layout, spec, node_flow, content, scale),
+        TextFlow::Columns(cols) => engine_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
         TextFlow::Custom(custom) => custom_last_line_metrics(custom, spec, node_flow, content, scale),
         TextFlow::Paragraphs(_) => {
             let text_h = text_layout::text_height(spec, flow, scale) / scale;

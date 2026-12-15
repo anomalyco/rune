@@ -710,8 +710,8 @@ impl TextSystem {
         if !emoji_mode { self.installed_list_parses = self.installed_list_parses.saturating_add(1); }
         let parsed = if emoji_mode { super::emoji_family_list(list) } else { super::css_or_named(list) };
         let names: Vec<String> = parsed.into_iter().filter_map(|f| match f {
-            parley::FontFamilyName::Named(name) => Some(name.into_owned()),
-            parley::FontFamilyName::Generic(_) => None,
+            crate::fonts::css::FontFamilyName::Named(name) => Some(name.into_owned()),
+            crate::fonts::css::FontFamilyName::Generic(_) => None,
         }).collect();
         let mut changed = false;
         for name in names {

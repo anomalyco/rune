@@ -55,7 +55,7 @@ pub(super) fn snap_out_of_pill(pills: &[(usize, usize)], byte: usize, forward: b
 }
 
 pub(super) enum StepOut {
-    Mounted(usize, usize, parley::Affinity),
+    Mounted(usize, usize, crate::text::Affinity),
     Seek(pending::Target),
 }
 
@@ -192,7 +192,7 @@ impl RuntimeCore {
 
     /// Focused caret-browsing host's mounted focus text node, clamped focus byte and affinity in
     /// `nodes`, when a caret-browsing host holds focus.
-    pub(crate) fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, parley::Affinity)> {
+    pub(crate) fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
         let focus_path = self.kbd.focus.path()?;
         let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         // Only the committed tree's ids index `nodes`; a fresh slice is scanned.
@@ -245,7 +245,7 @@ impl RuntimeCore {
 
     /// The collapsed caret `(byte, affinity)` to paint on selectable text node `i`, if node `i`
     /// holds a collapsed caret inside the currently focused caret-browsing host.
-    pub(in crate::runtime) fn caret_browse_collapsed_on(&self, i: usize) -> Option<(usize, parley::Affinity)> {
+    pub(in crate::runtime) fn caret_browse_collapsed_on(&self, i: usize) -> Option<(usize, crate::text::Affinity)> {
         let sel = self.edit.selectable.phase.selection()?;
         if sel.far.is_some() || sel.anchor != sel.focus {
             return None;
@@ -301,7 +301,7 @@ impl RuntimeCore {
         nodes: &[Node],
         i: usize,
         byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text()?;
@@ -347,7 +347,7 @@ impl RuntimeCore {
     }
 
     /// Unscrolled root-space `[caret_x, caret_mid_y, line_h]` in points for `(i, byte, affinity)`.
-    pub(super) fn caret_unscrolled_pos(&self, i: usize, byte: usize, affinity: parley::Affinity) -> Option<[f32; 3]> {
+    pub(super) fn caret_unscrolled_pos(&self, i: usize, byte: usize, affinity: crate::text::Affinity) -> Option<[f32; 3]> {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;
         if let Some(pt) = spec.positioned() {
@@ -367,16 +367,16 @@ impl RuntimeCore {
     }
 
     /// Hit-tests unscrolled point `(x, y)` against node `i`'s laid-out text.
-    pub(super) fn hit_unscrolled(&self, i: usize, x: f32, y: f32) -> (usize, parley::Affinity) {
+    pub(super) fn hit_unscrolled(&self, i: usize, x: f32, y: f32) -> (usize, crate::text::Affinity) {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text() else { return (0, parley::Affinity::Downstream) };
+        let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
             let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
-            let Some([sx, sy]) = tf.to_source(x, y) else { return (0, parley::Affinity::Downstream) };
-            return (pt.hit(sx, sy).0, parley::Affinity::Downstream);
+            let Some([sx, sy]) = tf.to_source(x, y) else { return (0, crate::text::Affinity::Downstream) };
+            return (pt.hit(sx, sy).0, crate::text::Affinity::Downstream);
         }
-        let Some(laid) = n.text_layout() else { return (0, parley::Affinity::Downstream) };
-        let Some([ox, oy]) = self.text_unscrolled_origin(i) else { return (0, parley::Affinity::Downstream) };
+        let Some(laid) = n.text_layout() else { return (0, crate::text::Affinity::Downstream) };
+        let Some([ox, oy]) = self.text_unscrolled_origin(i) else { return (0, crate::text::Affinity::Downstream) };
         let s = self.env.scale;
         let hit = laid.view().hit((x - ox) * s, (y - oy) * s);
         let byte = n.elided.map_or(hit.index, |e| e.content(hit.index)).min(spec.content.len());
@@ -384,19 +384,19 @@ impl RuntimeCore {
     }
 
     /// Hit-tests unscrolled x on node `i`'s first (`first`) or last (`!first`) visual line.
-    pub(super) fn edge_hit_unscrolled(&self, i: usize, x: f32, first: bool) -> (usize, parley::Affinity) {
+    pub(super) fn edge_hit_unscrolled(&self, i: usize, x: f32, first: bool) -> (usize, crate::text::Affinity) {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text() else { return (0, parley::Affinity::Downstream) };
+        let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
             let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let sx = if tf.sx > 1e-6 { (x - tf.ox) / tf.sx } else { 0.0 };
-            return (pt.edge_line_hit(sx, first), parley::Affinity::Downstream);
+            return (pt.edge_line_hit(sx, first), crate::text::Affinity::Downstream);
         }
         let Some(laid) = n.text_layout() else {
-            return (if first { 0 } else { spec.content_str().len() }, parley::Affinity::Downstream);
+            return (if first { 0 } else { spec.content_str().len() }, crate::text::Affinity::Downstream);
         };
         let Some([ox, _]) = self.text_unscrolled_origin(i) else {
-            return (if first { 0 } else { spec.content.len() }, parley::Affinity::Downstream);
+            return (if first { 0 } else { spec.content.len() }, crate::text::Affinity::Downstream);
         };
         let s = self.env.scale;
         let (idx, aff) = laid.view().edge_line_hit((x - ox) * s, first);
@@ -406,7 +406,7 @@ impl RuntimeCore {
 
     /// Mounted focus `(node, byte, affinity)` of an active selectable text selection, for
     /// `follow_caret` to scroll the moving selection end into view without exposing a caret.
-    pub(in crate::runtime) fn selectable_focus_mounted(&self) -> Option<(usize, usize, parley::Affinity)> {
+    pub(in crate::runtime) fn selectable_focus_mounted(&self) -> Option<(usize, usize, crate::text::Affinity)> {
         let sel = self.edit.selectable.phase.selection()?;
         let h = self.selection_holder_end()?;
         let EndRef::Mounted(fi) = self.focus_holder_end(h)? else { return None };
@@ -595,7 +595,7 @@ impl RuntimeCore {
                     one.live_only();
                     return true;
                 }
-                (texts[0], 0, parley::Affinity::Downstream, None)
+                (texts[0], 0, crate::text::Affinity::Downstream, None)
             }
             CaretMove::DocEnd => {
                 if let Some(target) = self.virtual_doc_edge_target(host, &texts, true, shift) {
@@ -604,7 +604,7 @@ impl RuntimeCore {
                     return true;
                 }
                 let last = texts.last().copied().unwrap_or(texts[0]);
-                (last, self.content_of(last).len(), parley::Affinity::Downstream, None)
+                (last, self.content_of(last).len(), crate::text::Affinity::Downstream, None)
             }
             CaretMove::Up | CaretMove::Down => {
                 let down = mov == CaretMove::Down;
@@ -666,7 +666,7 @@ impl RuntimeCore {
     /// Puts the caret at `dest_byte` of text `dest_node` (clamped to the text it has now) with
     /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
     /// replacing the selection otherwise; then it follows the caret.
-    pub(super) fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: parley::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
+    pub(super) fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: crate::text::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
         let dest_path = self.tree.nodes[dest_node].path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));

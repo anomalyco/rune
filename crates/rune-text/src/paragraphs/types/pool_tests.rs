@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 use crate::{Alignment, BrokenParagraph};
 use rune_core::color::Color;
 use rune_core::tok::TextStyle;

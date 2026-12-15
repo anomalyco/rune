@@ -56,7 +56,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 wgpu = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 ```
 
 Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Cargo does not inherit

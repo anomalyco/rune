@@ -5,14 +5,13 @@ use std::rc::Rc;
 #[cfg(test)]
 use super::LAYOUT_CX_RESETS;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use super::LayoutCxScratch;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::evict::{
     COLD_TRIM_ELISION_BYTES, COLD_TRIM_RUN_BYTES, COLD_TRIM_STALE_BYTES, TRIM_MAX_AGE_COMMITS,
     evict_stale_to,
 };
 use super::{
-    Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
+    Cache, CachedElision, Entry, PREPARED_MASK,
     SHAPES_RETAIN_DEBT, STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, evict_shared_slru,
     evict_to, retain_shapes,
 };
@@ -44,12 +43,12 @@ enum TrimMode {
     /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
     IdleRestHeldOnly,
     /// Periodic active soft trim (`TextSystem::trim_unused`): enforces stale byte budgets and
-    /// commit-age bounds while keeping normal `layout_cx` / `parley_engine` caches warm on native
+    /// commit-age bounds while keeping normal `engine_scratch` caches warm on native
     /// desktop; drops unreferenced stale entries aggressively on `wasm32`, `ios`, and `android`.
     ActiveSoft,
     /// Explicit post-close cold trim (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`):
     /// immediately evicts unreferenced stale layouts down to `COLD_TRIM_STALE_BYTES` (`512 KiB` on
-    /// desktop, `0` on mobile/web) and resets oversized `layout_cx` scratch while keeping mounted
+    /// desktop, `0` on mobile/web) and resets oversized `engine_scratch` while keeping mounted
     /// and last-commit layouts warm.
     ColdTrim,
     /// Thread-local fallback worker measurer (`TextSystem::trim_unused_local`): drops
@@ -112,7 +111,6 @@ impl TextSystem {
                                         &key,
                                         &mut self.shape_index,
                                         &mut self.layout_ids,
-                                        &mut self.glyph_cache,
                                     )
                                 {
                                     evicted = true;
@@ -125,7 +123,7 @@ impl TextSystem {
                         }
                     }
                     if evicted {
-                        self.layouts.finish_recycling_batch(&mut self.glyph_cache);
+                        self.layouts.finish_recycling_batch();
                     }
                     used_direct = !desynced;
                 }
@@ -133,7 +131,6 @@ impl TextSystem {
                     self.layouts.retain_evicting(
                         &mut self.shape_index,
                         &mut self.layout_ids,
-                        &mut self.glyph_cache,
                         true,
                         |_, e| e.used == g || !gone.contains(&e.shape),
                     );
@@ -153,7 +150,6 @@ impl TextSystem {
                 self.paragraphs.retain_evicting(
                     &mut self.layouts,
                     &mut self.layout_ids,
-                    &mut self.glyph_cache,
                     true,
                     |_, e| e.used == g || !gone.contains(&e.shape),
                 );
@@ -178,7 +174,6 @@ impl TextSystem {
             &mut self.paragraphs,
             &mut self.shape_index,
             &mut self.layout_ids,
-            &mut self.glyph_cache,
             g,
             STALE_BYTES,
             None,
@@ -191,12 +186,9 @@ impl TextSystem {
         }
         evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
         evict_to(&mut self.runs, g, STALE_RUN_BYTES);
-        if self.layout_cx_scratch.step(LayoutCxScratchEvent::EndCommit)
-            == LayoutCxScratchEffect::ResetLayoutCx
-        {
+        if self.engine_scratch.end_commit() {
             #[cfg(test)]
             LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
-            self.engine_scratch.reset();
         } else {
             shaper_gauge::sync_shaper_gauge();
         }
@@ -207,23 +199,6 @@ impl TextSystem {
     /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
     /// the latest frame, and caps retained glyph cache storage. Active stale LRU retention stays
     /// in `end_commit` within `STALE_BYTES`; at rest only what redraws the current screen stays cached.
-    /// Marks cached glyph runs belonging to `layout` as used on the current frame so an upcoming
-    /// [`Self::rest`] preserves them even when the last frame reused `PaintKeep` or `TextQuads`.
-    #[doc(hidden)]
-    pub fn touch_glyph_cache_layout(&mut self, layout: &crate::TextLayout) {
-        self.glyph_cache.touch_text_layouts(std::iter::once(layout));
-    }
-
-    /// Marks cached glyph runs belonging to any visible `TextLayout` in `layouts` as used on the
-    /// current frame in a single pass before [`Self::rest`].
-    #[doc(hidden)]
-    pub fn touch_glyph_cache_layouts<'a>(
-        &mut self,
-        layouts: impl Iterator<Item = &'a crate::TextLayout>,
-    ) {
-        self.glyph_cache.touch_text_layouts(layouts);
-    }
-
     #[doc(hidden)]
     pub fn rest(&mut self) -> bool {
         self.trim_caches(TrimMode::IdleRest)
@@ -260,7 +235,7 @@ impl TextSystem {
     /// Explicit post-close cold trim (`Tx::request_cold_trim` / `RuntimeCore::trim_after_view_close`):
     /// immediately evicts unreferenced stale layouts down to `512 KiB` on desktop (`0` on
     /// mobile/web) while keeping last-commit and live mounted (`Rc::strong_count > 1`) layouts
-    /// intact, resets oversized `parley::LayoutContext` scratch, and trims sparse tables and glyph
+    /// intact, resets oversized `EngineScratch`, and trims sparse tables and glyph
     /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
     #[doc(hidden)]
     pub fn trim_after_view_close(&mut self) -> bool {
@@ -367,7 +342,6 @@ impl TextSystem {
                         &mut self.paragraphs,
                         &mut self.shape_index,
                         &mut self.layout_ids,
-                        &mut self.glyph_cache,
                         g,
                         shared_budget,
                         Some(TRIM_MAX_AGE_COMMITS),
@@ -458,16 +432,12 @@ impl TextSystem {
             self.superseded.shrink_to(0);
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        if !matches!(mode, TrimMode::ActiveSoft | TrimMode::ColdTrim)
-            || self.layout_cx_scratch != LayoutCxScratch::Normal
-        {
+        if !matches!(mode, TrimMode::ActiveSoft | TrimMode::ColdTrim) || self.engine_scratch.is_oversized() {
             self.engine_scratch.reset();
-            self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
             self.engine_scratch.reset();
-            self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
         }
         self.cluster_scratch.clear();
         self.ink_spans.clear();
@@ -494,7 +464,6 @@ impl TextSystem {
         self.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
-            parley_engine::trim_thread_caches();
             crate::icon::area::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
         }
@@ -504,28 +473,6 @@ impl TextSystem {
         self.color_icons.trim();
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
-        if idle_rest || self.glyph_cache.is_empty() {
-            self.glyph_cache.trim(idle_rest);
-        } else {
-            let mut cache_only = rune_core::HashSet::default();
-            for e in self.layouts.values() {
-                if Rc::strong_count(&e.value) == 1 && Rc::weak_count(&e.value) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value).addr());
-                }
-            }
-            for e in self.elisions.values() {
-                if Rc::strong_count(&e.value.layout) == 1 && Rc::weak_count(&e.value.layout) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value.layout).addr());
-                }
-            }
-            for e in self.grid_layouts.values() {
-                if Rc::strong_count(&e.value) == 1 && Rc::weak_count(&e.value) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value).addr());
-                }
-            }
-            self.glyph_cache
-                .trim_with(false, |ptr| cache_only.contains(&ptr));
-        }
         if idle_rest {
             self.feature_cache.clear();
             self.color_faces.clear();
@@ -596,8 +543,7 @@ impl TextSystem {
                 &k,
                 &mut self.shape_index,
                 &mut self.layout_ids,
-                &mut self.glyph_cache,
-            );
+                );
             total -= cost;
         }
         if self.shape_index.evict_debt() >= SHAPES_RETAIN_DEBT {

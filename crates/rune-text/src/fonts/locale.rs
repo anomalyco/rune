@@ -24,10 +24,6 @@ impl Script {
         std::str::from_utf8(&self.0).ok()
     }
 
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::Script {
-        parley::fontique::Script::from_bytes(self.0)
-    }
 }
 
 impl fmt::Debug for Script {
@@ -43,20 +39,6 @@ impl From<[u8; 4]> for Script {
     #[inline]
     fn from(bytes: [u8; 4]) -> Self {
         Self(bytes)
-    }
-}
-
-impl From<parley::fontique::Script> for Script {
-    #[inline]
-    fn from(script: parley::fontique::Script) -> Self {
-        Self(script.to_bytes())
-    }
-}
-
-impl From<Script> for parley::fontique::Script {
-    #[inline]
-    fn from(script: Script) -> Self {
-        script.into_fontique()
     }
 }
 
@@ -130,11 +112,6 @@ impl Language {
         }
     }
 
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::Language {
-        parley::fontique::Language::parse(self.as_str())
-            .expect("canonical Language always parses into fontique::Language")
-    }
 }
 
 impl FromStr for Language {
@@ -188,7 +165,7 @@ impl FromStr for Language {
                     has_region = true;
                     continue;
                 }
-                // Reject 3-letter extlang subtags right after language (matches parlance).
+                // Reject 3-letter extlang subtags right after language (CSS/BCP-47 canonical form).
                 if !has_script && !has_region && b.len() == 3 && b.iter().all(|c| c.is_ascii_alphabetic()) {
                     return Err(ParseLanguageError::InvalidRegion);
                 }
@@ -211,20 +188,7 @@ impl fmt::Debug for Language {
     }
 }
 
-impl From<parley::fontique::Language> for Language {
-    fn from(lang: parley::fontique::Language) -> Self {
-        Self::parse(lang.as_str()).unwrap_or(Self::UND)
-    }
-}
-
-impl From<Language> for parley::fontique::Language {
-    #[inline]
-    fn from(lang: Language) -> Self {
-        lang.into_fontique()
-    }
-}
-
-/// Canonical `(script, locale)` fallback selector matching `fontique::FallbackKey` semantics.
+/// Canonical `(script, locale)` fallback selector for script and locale fallback resolution.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FallbackKey {
     script: Script,
@@ -268,11 +232,6 @@ impl FallbackKey {
         self.is_tracked
     }
 
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::FallbackKey {
-        let lang = self.locale.map(Language::into_fontique);
-        parley::fontique::FallbackKey::new(self.script.into_fontique(), lang.as_ref())
-    }
 }
 
 impl From<Script> for FallbackKey {
@@ -398,46 +357,8 @@ impl GenericFamily {
         self as usize
     }
 
-    #[inline]
-    pub(crate) const fn into_fontique(self) -> parley::fontique::GenericFamily {
-        match self {
-            Self::Serif => parley::fontique::GenericFamily::Serif,
-            Self::SansSerif => parley::fontique::GenericFamily::SansSerif,
-            Self::Monospace => parley::fontique::GenericFamily::Monospace,
-            Self::Cursive => parley::fontique::GenericFamily::Cursive,
-            Self::Fantasy => parley::fontique::GenericFamily::Fantasy,
-            Self::SystemUi => parley::fontique::GenericFamily::SystemUi,
-            Self::UiSerif => parley::fontique::GenericFamily::UiSerif,
-            Self::UiSansSerif => parley::fontique::GenericFamily::UiSansSerif,
-            Self::UiMonospace => parley::fontique::GenericFamily::UiMonospace,
-            Self::UiRounded => parley::fontique::GenericFamily::UiRounded,
-            Self::Emoji => parley::fontique::GenericFamily::Emoji,
-            Self::Math => parley::fontique::GenericFamily::Math,
-            Self::FangSong => parley::fontique::GenericFamily::FangSong,
-        }
-    }
 }
 
-impl From<parley::fontique::GenericFamily> for GenericFamily {
-    #[inline]
-    fn from(g: parley::fontique::GenericFamily) -> Self {
-        match g {
-            parley::fontique::GenericFamily::Serif => Self::Serif,
-            parley::fontique::GenericFamily::SansSerif => Self::SansSerif,
-            parley::fontique::GenericFamily::Monospace => Self::Monospace,
-            parley::fontique::GenericFamily::Cursive => Self::Cursive,
-            parley::fontique::GenericFamily::Fantasy => Self::Fantasy,
-            parley::fontique::GenericFamily::SystemUi => Self::SystemUi,
-            parley::fontique::GenericFamily::UiSerif => Self::UiSerif,
-            parley::fontique::GenericFamily::UiSansSerif => Self::UiSansSerif,
-            parley::fontique::GenericFamily::UiMonospace => Self::UiMonospace,
-            parley::fontique::GenericFamily::UiRounded => Self::UiRounded,
-            parley::fontique::GenericFamily::Emoji => Self::Emoji,
-            parley::fontique::GenericFamily::Math => Self::Math,
-            parley::fontique::GenericFamily::FangSong => Self::FangSong,
-        }
-    }
-}
 
 /// Visual weight of a font face (`1.0..=1000.0`, default `400.0`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -457,23 +378,12 @@ impl FontWeight {
         self.0
     }
 
-    #[inline]
-    pub(crate) const fn into_fontique(self) -> parley::fontique::FontWeight {
-        parley::fontique::FontWeight::new(self.0)
-    }
 }
 
 impl Default for FontWeight {
     #[inline]
     fn default() -> Self {
         Self::NORMAL
-    }
-}
-
-impl From<parley::fontique::FontWeight> for FontWeight {
-    #[inline]
-    fn from(w: parley::fontique::FontWeight) -> Self {
-        Self(w.value())
     }
 }
 
@@ -499,23 +409,12 @@ impl FontWidth {
         self.0 * 100.0
     }
 
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::FontWidth {
-        parley::fontique::FontWidth::from_ratio(self.0)
-    }
 }
 
 impl Default for FontWidth {
     #[inline]
     fn default() -> Self {
         Self::NORMAL
-    }
-}
-
-impl From<parley::fontique::FontWidth> for FontWidth {
-    #[inline]
-    fn from(w: parley::fontique::FontWidth) -> Self {
-        Self(w.ratio())
     }
 }
 
@@ -528,27 +427,6 @@ pub enum FontStyle {
     Oblique(Option<f32>),
 }
 
-impl FontStyle {
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::FontStyle {
-        match self {
-            Self::Normal => parley::fontique::FontStyle::Normal,
-            Self::Italic => parley::fontique::FontStyle::Italic,
-            Self::Oblique(angle) => parley::fontique::FontStyle::Oblique(angle),
-        }
-    }
-}
-
-impl From<parley::fontique::FontStyle> for FontStyle {
-    #[inline]
-    fn from(s: parley::fontique::FontStyle) -> Self {
-        match s {
-            parley::fontique::FontStyle::Normal => Self::Normal,
-            parley::fontique::FontStyle::Italic => Self::Italic,
-            parley::fontique::FontStyle::Oblique(angle) => Self::Oblique(angle),
-        }
-    }
-}
 
 /// Synthesized variation coordinates and faux bold/oblique flags produced during face matching.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -575,20 +453,6 @@ impl Synthesis {
         if self.skew != 0 { Some(self.skew as f32) } else { None }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn from_fontique(s: parley::fontique::Synthesis) -> Self {
-        let mut out = Self {
-            vars: [([0; 4], 0.0); 3],
-            len: 0,
-            embolden: s.embolden(),
-            skew: s.skew().map_or(0, |d| d.round().clamp(-90.0, 90.0) as i8),
-        };
-        for &(tag, val) in s.variation_settings().iter().take(3) {
-            out.vars[usize::from(out.len)] = (tag.to_be_bytes(), val);
-            out.len += 1;
-        }
-        out
-    }
 }
 
 /// Requested font matching attributes (`width`, `style`, `weight`).
@@ -605,24 +469,4 @@ impl Attributes {
         Self { width, style, weight }
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::Attributes {
-        parley::fontique::Attributes::new(
-            self.width.into_fontique(),
-            self.style.into_fontique(),
-            self.weight.into_fontique(),
-        )
-    }
-}
-
-impl From<parley::fontique::Attributes> for Attributes {
-    #[inline]
-    fn from(a: parley::fontique::Attributes) -> Self {
-        Self {
-            width: a.width.into(),
-            style: a.style.into(),
-            weight: a.weight.into(),
-        }
-    }
 }

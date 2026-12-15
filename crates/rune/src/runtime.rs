@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::text::BrokenParagraph;
 #[cfg(test)]
 use crate::text::Cursor;
-use parley::layout::Affinity;
+use crate::text::Affinity;
 use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
     Spring, Transition, prop, snap::grid,

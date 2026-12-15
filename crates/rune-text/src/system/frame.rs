@@ -20,7 +20,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn forget_raster_state(&mut self) {
         self.paths = Default::default();
-        self.glyph_cache = Default::default();
+        self.atlas.bump_global_clock();
     }
 
     /// Evicts cached RGBA colour glyphs that were not painted on the latest frame, compacting
@@ -62,7 +62,6 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn has_masks(&self) -> bool {
         self.atlas.has_masks()
-            || !self.glyph_cache.is_empty()
             || !self.color_glyphs.is_empty()
             || !self.color_pixels.is_empty()
             || self.color_icons.has_images()
@@ -92,7 +91,6 @@ impl TextSystem {
         } else {
             self.atlas.release_masks_keeping_backing();
         }
-        self.glyph_cache.release();
         self.color_glyphs = GlyphMap::default();
         self.color_faces = Default::default();
         self.color_pixels = Vec::new();
@@ -103,6 +101,7 @@ impl TextSystem {
         self.color_icons.release_images();
         self.animated_icons.release_slots();
         self.outline_coords = Default::default();
+        self.fonts.clear_retired_blobs();
     }
 
     /// Drops CPU glyph/icon mask storage (`Self::release_masks`) and frees all rest-retained
@@ -135,7 +134,6 @@ impl TextSystem {
         self.family_feature_blobs = Default::default();
         self.layout_ids = Default::default();
         self.engine_scratch.reset();
-        self.layout_cx_scratch.step(crate::layout::cache::LayoutCxScratchEvent::Cleared);
         self.cluster_scratch = Vec::new();
         self.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
@@ -182,7 +180,7 @@ impl TextSystem {
         self.atlas.begin_frame_with_pins(pinned_pages, pin_outlines || !self.paths.is_empty());
         let wake = self.mask_cache_frame(true);
         self.paths.begin_frame();
-        self.glyph_cache.begin_frame();
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         self.ink_spans.clear();
         self.glyph_effect = None;
         if self.color_bytes > COLOR_GLYPH_BUDGET {

@@ -17,7 +17,7 @@ use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo,
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontOrientation,
 };
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob as Blob;
 use zeno::Placement;
 
 /// The widest and tallest image drawn, in pixels, as for a COLR glyph: a larger glyph has none.
@@ -33,26 +33,26 @@ pub(crate) struct Face {
     descriptor: CFRetained<CTFontDescriptor>,
 }
 
-/// Takes a count on the `Arc<Blob<u8>>` behind `info` for the allocator being made.
+/// Takes a count on the `Arc<Blob>` behind `info` for the allocator being made.
 unsafe extern "C-unwind" fn retain_blob(info: *const c_void) -> *const c_void {
     // SAFETY: `info` is the pointer `Arc::into_raw` gave `font_data`, whose count is still
     // held while Core Foundation makes the allocator.
-    unsafe { Arc::increment_strong_count(info.cast::<Blob<u8>>()) };
+    unsafe { Arc::increment_strong_count(info.cast::<Blob>()) };
     info
 }
 
-/// Gives back the allocator's count on the `Arc<Blob<u8>>` behind `info`.
+/// Gives back the allocator's count on the `Arc<Blob>` behind `info`.
 unsafe extern "C-unwind" fn release_blob(info: *const c_void) {
     // SAFETY: `info` is the pointer `retain_blob` took a count on for this allocator, and an
     // allocator releases its context once, when it is destroyed.
-    unsafe { Arc::decrement_strong_count(info.cast::<Blob<u8>>()) };
+    unsafe { Arc::decrement_strong_count(info.cast::<Blob>()) };
 }
 
 /// Frees nothing: the bytes belong to the blob, which goes when the allocator does.
 unsafe extern "C-unwind" fn leave_bytes(_bytes: *mut c_void, _info: *mut c_void) {}
 
 /// `blob`'s bytes as a `CFData` that points at them where they are.
-fn font_data(blob: &Blob<u8>) -> Option<CFRetained<CFData>> {
+fn font_data(blob: &Blob) -> Option<CFRetained<CFData>> {
     let bytes: &[u8] = blob.as_ref();
     let length = CFIndex::try_from(bytes.len()).ok().filter(|&length| length > 0)?;
     let info = Arc::into_raw(Arc::new(blob.clone()));
@@ -86,7 +86,7 @@ fn font_data(blob: &Blob<u8>) -> Option<CFRetained<CFData>> {
 
 impl Face {
     /// Face `index` of the font file in `blob`, or `None` when Core Text finds no such face in it.
-    pub(super) fn open(blob: &Blob<u8>, index: u32) -> Option<Face> {
+    pub(super) fn open(blob: &Blob, index: u32) -> Option<Face> {
         let data = font_data(blob)?;
         // SAFETY: `data` is a live `CFData`, which Core Text keeps for as long as a descriptor
         // or font made from it reads the bytes. What comes back is an array of font

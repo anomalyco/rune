@@ -109,7 +109,7 @@ debug = "line-tables-only"
 debug = false
 ```
 
-That drops DWARF from dependencies (`rune`, `wgpu`, `parley`, …) to shrink `target/` and speed up linking while keeping app-crate `file:line` tables for host symbolication (and `core::panic::Location` panic file/line strings, `.symtab` function names, `debug_assert!`, and logcat remain intact).
+That drops DWARF from dependencies (`rune`, `wgpu`, `harfrust`, …) to shrink `target/` and speed up linking while keeping app-crate `file:line` tables for host symbolication (and `core::panic::Location` panic file/line strings, `.symtab` function names, `debug_assert!`, and logcat remain intact).
 
 #### Opt-in compact packaging flags
 

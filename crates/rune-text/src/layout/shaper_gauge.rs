@@ -48,20 +48,68 @@ impl Drop for ShaperGaugeDrop {
 
 /// [`EngineScratch`] wrapper that refreshes `rune.text.shaper` across active shaping, reset, and
 /// drop with zero overhead on layout cache hits and when gauges are disabled.
+/// Text byte length above which shaping in [`EngineScratch`] can leave multi-MiB scratch
+/// buffers behind.
+pub(crate) const OVERSIZED_SCRATCH_TEXT_BYTES: usize = 16 << 10;
+
+const OVERSIZED_QUIET_COMMITS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScratchTrim {
+    #[default]
+    Normal,
+    Oversized { touched_this_commit: bool, quiet_commits: u8 },
+}
+
 pub(crate) struct TrackedEngineScratch {
     scratch: EngineScratch,
     dirty: bool,
+    trim: ScratchTrim,
     _sync_on_drop: ShaperGaugeDrop,
 }
 
 impl TrackedEngineScratch {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { scratch: EngineScratch::new(), dirty: false, _sync_on_drop: ShaperGaugeDrop }
+        Self { scratch: EngineScratch::new(), dirty: false, trim: ScratchTrim::Normal, _sync_on_drop: ShaperGaugeDrop }
+    }
+
+    #[inline]
+    pub(crate) fn note_oversized_shape(&mut self) {
+        self.trim = ScratchTrim::Oversized { touched_this_commit: true, quiet_commits: 0 };
+    }
+
+    #[cfg(any(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
+    #[inline]
+    pub(crate) fn is_oversized(&self) -> bool {
+        !matches!(self.trim, ScratchTrim::Normal)
+    }
+
+    /// Advances quiet-commit tracking after an oversized shape, resetting caches once
+    /// `OVERSIZED_QUIET_COMMITS` consecutive quiet commits pass. Returns `true` if reset.
+    pub(crate) fn end_commit(&mut self) -> bool {
+        match self.trim {
+            ScratchTrim::Normal => false,
+            ScratchTrim::Oversized { touched_this_commit: true, .. } => {
+                self.trim = ScratchTrim::Oversized { touched_this_commit: false, quiet_commits: 0 };
+                false
+            }
+            ScratchTrim::Oversized { touched_this_commit: false, quiet_commits } => {
+                let next = quiet_commits.saturating_add(1);
+                if next >= OVERSIZED_QUIET_COMMITS {
+                    self.reset();
+                    true
+                } else {
+                    self.trim = ScratchTrim::Oversized { touched_this_commit: false, quiet_commits: next };
+                    false
+                }
+            }
+        }
     }
 
     #[inline]
     pub(crate) fn reset(&mut self) {
+        self.trim = ScratchTrim::Normal;
         if !self.dirty {
             return;
         }

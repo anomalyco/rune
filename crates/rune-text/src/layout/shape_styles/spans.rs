@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use parley::{FontFamilyName, FontFeature};
+use crate::engine::Feature as FontFeature;
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::{Family, TextStyle};
 
-use crate::layout::span::merge_parley_features;
+use crate::layout::span::merge_features;
 use crate::layout::span_map::SpanMap;
 use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
@@ -237,17 +238,17 @@ impl TextSystem {
             if let Some(fam) = s.span_family() {
                 if !s.span_features().is_empty() || fam.is_mono() {
                     let base = if fam.is_mono() { unligated } else { prose_base };
-                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
+                    resolved.features.push((range.clone(), merge_features(base, s.span_features())));
                 }
             } else if !s.span_features().is_empty() {
                 if mono_style || !mono_spans.overlaps(range.clone()) {
                     let base = if mono_style { unligated } else { prose_base };
-                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
+                    resolved.features.push((range.clone(), merge_features(base, s.span_features())));
                 } else {
                     mono_spans.for_each_in(range.clone(), |sub, cov| {
                         if text.is_char_boundary(sub.start) && text.is_char_boundary(sub.end) {
                             let base = if cov.is_some() { unligated } else { prose_base };
-                            resolved.features.push((sub, merge_parley_features(base, s.span_features())));
+                            resolved.features.push((sub, merge_features(base, s.span_features())));
                         }
                     });
                 }

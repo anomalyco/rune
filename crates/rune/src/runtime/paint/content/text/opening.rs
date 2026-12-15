@@ -131,7 +131,7 @@ impl Opening {
         // line: it has an inline box but no glyph masks to carry it.
         let byte = at as usize;
         let p = flow.piece_at(byte);
-        let (li, _) = flow.visual_line(byte, parley::layout::Affinity::Downstream);
+        let (li, _) = flow.visual_line(byte, crate::text::Affinity::Downstream);
         let shift = p.layout.get(li.saturating_sub(flow.piece_line_offset(&p)))
             .map_or(0.0, |l| self.shift(&l, p.layout.is_rtl()));
         let [x, y, w, h] = rect;

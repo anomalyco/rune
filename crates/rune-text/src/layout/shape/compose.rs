@@ -1,43 +1,25 @@
 //! Direct `SpanInput` sweep-line compositor converting Rune's [`ShapeScratch`] and pass overrides
 //! into first-party [`crate::engine::SpanInput`]s and [`crate::engine::InlineBox`]es with zero
-//! `parley::RangedBuilder` allocations on plain text.
+//! builder allocations on plain text.
 
 #![forbid(unsafe_code)]
 
 use std::ops::Range;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::TextStyle;
 
 use crate::engine::{
-    self, FamilyStack, Feature, InlineBox as EngineInlineBox, InlineBoxKind, LineHeight,
+    FamilyStack, Feature, InlineBox as EngineInlineBox, InlineBoxKind, LineHeight,
     SpanInput, Variation, VerticalAlign,
 };
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::collection::FontCollection;
-use crate::fonts::locale::{FontStyle, FontWeight, GenericFamily, Language};
+use crate::fonts::locale::{FontStyle, FontWeight, Language};
 use crate::layout::shape_styles::{ShapeScratch, resolve_variations};
 use crate::layout::span::LIGATURES_OFF;
 use crate::{HIDDEN_SIZE, INLINE_BOX, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
 
-#[inline]
-pub(super) fn map_generic(g: parley::GenericFamily) -> GenericFamily {
-    match g {
-        parley::GenericFamily::Serif => GenericFamily::Serif,
-        parley::GenericFamily::SansSerif => GenericFamily::SansSerif,
-        parley::GenericFamily::Monospace => GenericFamily::Monospace,
-        parley::GenericFamily::Cursive => GenericFamily::Cursive,
-        parley::GenericFamily::Fantasy => GenericFamily::Fantasy,
-        parley::GenericFamily::SystemUi => GenericFamily::SystemUi,
-        parley::GenericFamily::UiSerif => GenericFamily::UiSerif,
-        parley::GenericFamily::UiSansSerif => GenericFamily::UiSansSerif,
-        parley::GenericFamily::UiMonospace => GenericFamily::UiMonospace,
-        parley::GenericFamily::UiRounded => GenericFamily::UiRounded,
-        parley::GenericFamily::Emoji => GenericFamily::Emoji,
-        parley::GenericFamily::Math => GenericFamily::Math,
-        parley::GenericFamily::FangSong => GenericFamily::FangSong,
-    }
-}
 
 /// Resolves a CSS family list into a stack-inline [`FamilyStack`] (`[FamilyId; 8]`).
 pub(crate) fn resolve_family_stack(
@@ -57,7 +39,7 @@ pub(crate) fn resolve_family_stack(
                 }
             }
             FontFamilyName::Generic(g) => {
-                for id in fonts.generic_families(map_generic(*g)) {
+                for id in fonts.generic_families(*g) {
                     if !out.as_slice().contains(&id) {
                         out.push(id);
                     }
@@ -68,52 +50,6 @@ pub(crate) fn resolve_family_stack(
     out
 }
 
-#[inline]
-pub(super) fn map_language(lang: Option<parley::fontique::Language>) -> Option<Language> {
-    let l = lang?;
-    Language::parse(l.to_string().as_str()).ok()
-}
-
-#[inline]
-pub(super) fn map_feature(f: parley::FontFeature) -> Feature {
-    Feature::new(f.tag.to_bytes(), f.value)
-}
-
-#[inline]
-pub(super) fn map_variation(v: parley::FontVariation) -> Variation {
-    Variation::new(v.tag.to_bytes(), v.value)
-}
-
-#[inline]
-pub(super) fn map_features_vec(feats: &[parley::FontFeature]) -> Vec<Feature> {
-    feats.iter().copied().map(map_feature).collect()
-}
-
-#[inline]
-pub(super) fn map_variations_vec(vars: &[parley::FontVariation]) -> Vec<Variation> {
-    vars.iter().copied().map(map_variation).collect()
-}
-
-/// Converts a `parley::VerticalAlign` (already in points; `scale` converts `Length` to device px)
-/// into [`engine::VerticalAlign`].
-#[inline]
-pub(super) fn map_vertical_align(va: parley::VerticalAlign, scale: f32) -> VerticalAlign {
-    let alignment = match va.alignment {
-        parley::AlignmentBaseline::Baseline => engine::AlignmentBaseline::Baseline,
-        parley::AlignmentBaseline::TextTop => engine::AlignmentBaseline::TextTop,
-        parley::AlignmentBaseline::TextBottom => engine::AlignmentBaseline::TextBottom,
-        parley::AlignmentBaseline::Middle => engine::AlignmentBaseline::Middle,
-    };
-    let shift = match va.shift {
-        parley::BaselineShift::Length(0.0) => engine::BaselineShift::Zero,
-        parley::BaselineShift::Length(px) => engine::BaselineShift::Length(px * scale),
-        parley::BaselineShift::Sub => engine::BaselineShift::Sub,
-        parley::BaselineShift::Super => engine::BaselineShift::Super,
-        parley::BaselineShift::Top => engine::BaselineShift::Top,
-        parley::BaselineShift::Bottom => engine::BaselineShift::Bottom,
-    };
-    VerticalAlign { alignment, shift }
-}
 
 /// Single property override pushed in exact `RangedBuilder` order (later pushes win per property).
 pub(super) enum Prop {
@@ -337,7 +273,7 @@ pub(super) fn push_inline_boxes(
             width,
             height,
             baseline,
-            vertical_align: map_vertical_align(vertical_align, 1.0),
+            vertical_align,
         });
     }
     out.sort_by_key(|b| b.index);
@@ -350,33 +286,33 @@ pub(super) fn resolve_default_features(
     mono_style: bool,
     reenable_ligatures: bool,
     has_explicit_or_stripped: bool,
-    features: &[parley::FontFeature],
+    features: &[Feature],
     explicit_trak: Option<bool>,
-    ligated_features: Option<&[parley::FontFeature]>,
-    unligated: &[parley::FontFeature],
+    ligated_features: Option<&[Feature]>,
+    unligated: &[Feature],
     predicted_family_defaults: Option<&[([u8; 4], u16)]>,
 ) -> Vec<Feature> {
     let Some(defaults) = predicted_family_defaults.filter(|d| !d.is_empty()) else {
         if mono_style {
-            return map_features_vec(unligated);
+            return unligated.to_vec();
         }
         if reenable_ligatures {
             return match ligated_features {
-                Some(slice) => map_features_vec(slice),
+                Some(slice) => slice.to_vec(),
                 None => [b"liga", b"clig"]
                     .into_iter()
                     .map(|tag| Feature::new(*tag, 1))
-                    .chain(features.iter().copied().map(map_feature))
+                    .chain(features.iter().copied())
                     .collect(),
             };
         }
         if has_explicit_or_stripped {
-            return map_features_vec(features);
+            return features.to_vec();
         }
         return Vec::new();
     };
     let merged = if mono_style {
-        crate::fonts::family_features::merge_family_and_parley(
+        crate::fonts::family_features::merge_family_features(
             defaults,
             features,
             explicit_trak,
@@ -384,7 +320,7 @@ pub(super) fn resolve_default_features(
             &[],
         )
     } else {
-        crate::fonts::family_features::merge_family_and_parley(
+        crate::fonts::family_features::merge_family_features(
             defaults,
             features,
             explicit_trak,
@@ -395,15 +331,14 @@ pub(super) fn resolve_default_features(
     if !mono_style && reenable_ligatures {
         let mut out = Vec::with_capacity(merged.len() + 2);
         for tag in [b"liga", b"clig"] {
-            let ptag = parley::setting::Tag::new(tag);
-            if !merged.iter().any(|f| f.tag == ptag) {
+            if !merged.iter().any(|f| f.tag == *tag) {
                 out.push(Feature::new(*tag, 1));
             }
         }
-        out.extend(merged.into_iter().map(map_feature));
+        out.extend(merged);
         out
     } else {
-        merged.into_iter().map(map_feature).collect()
+        merged
     }
 }
 
@@ -411,11 +346,11 @@ pub(super) fn resolve_default_features(
 pub(super) fn resolve_engine_variations(
     style: TextStyle,
     size_pt: f32,
-    axes: &[parley::FontVariation],
+    axes: &[Variation],
 ) -> Vec<Variation> {
     match resolve_variations(style, size_pt, axes) {
-        (Some(one), _) => vec![map_variation(one)],
-        (None, list) => map_variations_vec(&list),
+        (Some(one), _) => vec![one],
+        (None, list) => list,
     }
 }
 
@@ -499,7 +434,7 @@ pub(super) fn push_span_props(
     rel_ratio: f32,
     mono_stack_idx: Option<usize>,
     mono_feats_idx: Option<usize>,
-    base_axes: &[parley::FontVariation],
+    base_axes: &[Variation],
     base_spacing: f32,
     mono_style: bool,
     corrected: bool,
@@ -565,13 +500,12 @@ pub(super) fn push_span_props(
         let mut mapped = Vec::with_capacity(feats.len() + 2);
         if !mono_style && style.tracking == 0.0 && corrected {
             for tag in [b"liga", b"clig"] {
-                let ptag = parley::setting::Tag::new(tag);
-                if !feats.iter().any(|f| f.tag == ptag) {
+                if !feats.iter().any(|f| f.tag == *tag) {
                     mapped.push(Feature::new(*tag, 1));
                 }
             }
         }
-        mapped.extend(feats.iter().copied().map(map_feature));
+        mapped.extend_from_slice(feats);
         let fi = arena.intern_features(mapped);
         arena.push(range.clone(), Prop::Features(fi));
     }

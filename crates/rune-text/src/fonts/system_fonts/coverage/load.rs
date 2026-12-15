@@ -74,7 +74,7 @@ impl TextSystem {
         mono_spans: &crate::layout::span_map::SpanMap<()>,
         span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
-        language: Option<parley::fontique::Language>,
+        language: Option<crate::fonts::locale::Language>,
     ) {
         if text.is_ascii() || !self.allows_system_fonts() {
             return;
@@ -527,7 +527,7 @@ impl TextSystem {
         &mut self,
         text: &str,
         style: rune_core::tok::TextStyle,
-        overrides: &[(std::ops::Range<usize>, Option<parley::fontique::Language>)],
+        overrides: &[(std::ops::Range<usize>, Option<crate::fonts::locale::Language>)],
     ) {
         if overrides.is_empty() || !self.allows_system_fonts() {
             return;

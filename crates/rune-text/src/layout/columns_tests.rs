@@ -184,8 +184,8 @@ fn hit_testing_caret_and_vertical_navigation_across_columns() {
     assert!(flow.hit(gutter_right, 10.0).index >= break_byte);
 
     // Caret at soft-wrapped column break respects Upstream (end of col 0) vs Downstream (start of col 1).
-    let up = flow.caret(break_byte, parley::layout::Affinity::Upstream, 1.5);
-    let down = flow.caret(break_byte, parley::layout::Affinity::Downstream, 1.5);
+    let up = flow.caret(break_byte, crate::Affinity::Upstream, 1.5);
+    let down = flow.caret(break_byte, crate::Affinity::Downstream, 1.5);
     assert!(up.x0 <= c0.x + c0.col_width + 1.0, "upstream caret stays in col 0: {up:?}");
     assert!(down.x0 >= c1.x - 1.0, "downstream caret moves to col 1: {down:?}");
     assert!(up.y0 > down.y0, "col 0 bottom line is below col 1 top line");
@@ -410,7 +410,7 @@ fn constrained_partitions_enforce_orphans_widows_and_degrade_gracefully() {
 
 #[test]
 fn layout_columns_orphans_widows_and_hit_testing_across_adjusted_breaks() {
-    use parley::layout::Affinity;
+    use crate::Affinity;
 
     let mut ts = TextSystem::default();
     let p0 = "Alpha beta gamma delta epsilon zeta eta theta.";

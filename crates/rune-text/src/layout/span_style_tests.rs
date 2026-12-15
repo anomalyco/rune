@@ -277,7 +277,7 @@ fn script_fallbacks_route_each_script_and_keep_latin_primary() {
 
     assert!(ts.set_script_fallback(*b"hebr", "App Hebrew"));
     assert!(!ts.set_script_fallback(*b"Hebr", "App Hebrew"), "repeating same fallback must be a no-op");
-    assert!(ts.set_script_fallback(parley::fontique::Script::from_bytes(*b"Arab"), "App Arabic"));
+    assert!(ts.set_script_fallback(crate::Script::from_bytes(*b"Arab"), "App Arabic"));
     assert!(ts.set_script_fallback(*b"Hani", "App CJK"));
     assert!(ts.set_script_fallback(*b"Hira", "App CJK"));
     assert!(ts.set_script_fallback(*b"Deva", "App Devanagari"));

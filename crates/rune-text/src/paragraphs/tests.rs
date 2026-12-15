@@ -1,5 +1,5 @@
 use super::*;
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextDir) -> TextInput<'a> {

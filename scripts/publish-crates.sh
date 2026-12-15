@@ -158,12 +158,11 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 28-crate publish closure (core + public companion crates) in topological publish order:
+# 29-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
   "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
-  "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
   "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
@@ -173,6 +172,7 @@ CRATES=(
   "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
   "crates/rune-present|rune-present|rune-ui-present|rune_ui_present|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
+  "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
   "crates/rune-image|rune-image|rune-ui-image|rune_ui_image|MIT"
   "crates/rune-spell|rune-spell|rune-ui-spell|rune_ui_spell|MIT"
   "crates/rune-speech|rune-speech|rune-ui-speech|rune_ui_speech|MIT"
@@ -182,6 +182,7 @@ CRATES=(
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
   "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
+  "crates/rune-split-macro|rune-split-macro|rune-ui-split-macro|rune_split_macro|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
   "crates/rune-register|rune-register|rune-ui-register|rune_register|MIT"
   "crates/rune-highlights|rune-highlights|rune-ui-highlights|rune_highlights|MIT AND Apache-2.0"
@@ -456,8 +457,10 @@ rewrite_crate_manifest() {
       section = ""
       skip_section = 0
       pkg_flushed = 0
+      saw_lib = 0
       default_lib = pub_name
       gsub(/-/, "_", default_lib)
+      need_lib = (lib_name != "" && lib_name != default_lib)
       is_public_crate = (pub_name == "rune-ui" || \
         pub_name == "rune-ui-register" || \
         pub_name == "rune-ui-highlights" || \
@@ -491,11 +494,6 @@ rewrite_crate_manifest() {
           print "exclude = [\"tests/*\", \"examples/*\", \"benches/*\"]"
         }
       }
-      if (lib_name != "" && lib_name != default_lib) {
-        print ""
-        print "[lib]"
-        print "name = \"" lib_name "\""
-      }
     }
     {
       sub(/\r$/, "")
@@ -510,10 +508,19 @@ rewrite_crate_manifest() {
           next
         }
         skip_section = 0
+        if ($0 ~ /^\[lib\][ \t]*$/) {
+          saw_lib = 1
+          print
+          if (need_lib) {
+            print "name = \"" lib_name "\""
+          }
+          next
+        }
         print
         next
       }
       if (skip_section) { next }
+      if (section ~ /^\[lib\][ \t]*$/ && need_lib && $0 ~ /^name[ \t]*=/) { next }
       if (section == "[package]") {
         if ($0 ~ /^name[ \t]*=/) { print "name = \"" pub_name "\""; next }
         if ($0 ~ /^version[ \t]*=/) { print "version = \"" ver "\""; next }
@@ -535,19 +542,15 @@ rewrite_crate_manifest() {
           next
         }
       }
-      # Upstream crates.io parley_engine 0.12.0 does not define the patch-only
-      # `line-dictionaries` feature; Cargo rejects publishing a crate that requests an
-      # unknown feature from crates.io. Dropping it in the staged manifest lets
-      # rune-ui-text publish cleanly while vendor/parley_engine still uses Windows icu.dll
-      # for word and SA line boundaries (and `segmenter-dictionaries` still opts into ICU4X).
-      if (pub_name == "rune-ui-text" && $0 ~ /^parley_engine[ \t]*=.*line-dictionaries/) {
-        print "parley_engine = { workspace = true }"
-        next
-      }
       print
     }
     END {
       if (section == "[package]") { flush_pkg() }
+      if (need_lib && !saw_lib) {
+        print ""
+        print "[lib]"
+        print "name = \"" lib_name "\""
+      }
     }
   ' "$manifest" > "$manifest.tmp"
   mv "$manifest.tmp" "$manifest"
@@ -686,7 +689,9 @@ scan_tree() {
         -print0 \
       | xargs -0 grep -HnE -- "$HYGIENE_RE" 2>/dev/null \
       | grep -Fv 'host.example.ts.net' \
-      | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' || true
+      | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' \
+      | grep -Ev '(^|/)src/platform/macos/drop/staging\.rs:[0-9]+:.*(/private/var/folders)' \
+      | grep -Ev '(^|/)src/platform/macos/drop_tests\.rs:[0-9]+:.*(/Users/alice/|/private/var/folders/)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \

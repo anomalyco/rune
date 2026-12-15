@@ -297,7 +297,7 @@ fn caret_hit_test_and_selection_pass_over_inline_box_like_inline_block() {
     assert!(link_right[0].0.x0 >= (b.x + b.width));
 
     // Caret geometry at byte 5 is finite and sits at the box boundary.
-    let cur = crate::Cursor::from_byte_index(&l, 5, parley::layout::Affinity::Downstream);
+    let cur = crate::Cursor::from_byte_index(&l, 5, crate::Affinity::Downstream);
     let bb = cursor_geometry(&cur, &l, 1.5);
     assert!(bb.x0.is_finite() && (bb.x0 - (b.x)).abs() <= 1.5);
 
