@@ -225,6 +225,7 @@ impl RuntimeCore {
                 &self.pointer.hover_within,
                 &self.pointer.hover_delays,
                 self.pointer.link_hover.as_deref().map(|h| h.node_id),
+                self.pointer.text_hover.active_node_id(),
                 &mut pruned,
                 tracing.then_some(&mut self.motion.landed),
             );

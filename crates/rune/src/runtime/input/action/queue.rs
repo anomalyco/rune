@@ -94,6 +94,7 @@ impl RuntimeCore {
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
             | Action::LinkHover(p, ..)
+            | Action::TextHoverOffset(p, ..)
             | Action::SecondaryPress(p, ..)
             | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
@@ -215,6 +216,7 @@ impl Action {
             | Action::Link(..)
             | Action::LinkSecondary(..)
             | Action::LinkHover(..)
+            | Action::TextHoverOffset(..)
             | Action::SecondaryPress(..)
             | Action::SecondaryRepost { .. }
             | Action::Drag(..)
@@ -485,6 +487,7 @@ pub(in crate::runtime) fn live_only_handler_for(
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
         Action::LinkHover(..) => "on_link_hover",
+        Action::TextHoverOffset(..) => "on_hover_offset",
         Action::SecondaryPress(..) => "on_secondary_press",
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
@@ -544,6 +547,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
         | Action::LinkHover(path, ..)
+        | Action::TextHoverOffset(path, ..)
         | Action::SecondaryPress(path, ..)
         | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
@@ -638,6 +642,7 @@ pub(super) fn handler_name_for(action: &Action, app_ime: bool) -> &'static str {
         | Action::Link(..)
         | Action::LinkSecondary(..)
         | Action::LinkHover(..)
+        | Action::TextHoverOffset(..)
         | Action::SecondaryPress(..)
         | Action::Drag(..)
         | Action::DragRepeat(..)

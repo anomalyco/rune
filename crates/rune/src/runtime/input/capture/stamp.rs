@@ -99,6 +99,14 @@ impl crate::runtime::RuntimeCore {
         } else {
             false.hash(&mut hh);
         }
+        if let Some(t) = self.pointer.text_hover.active.as_deref() {
+            true.hash(&mut hh);
+            t.path.hash(&mut hh);
+            t.node_id.0.hash(&mut hh);
+            t.offset.hash(&mut hh);
+        } else {
+            false.hash(&mut hh);
+        }
         self.kbd.armed_space.node().map(|id| id.0).hash(&mut hh);
         let focus_keyboard = self.kbd.focus.keyboard();
         let pos_opt = self.pointer.pos.map(|(x, y)| (x.to_bits(), y.to_bits()));

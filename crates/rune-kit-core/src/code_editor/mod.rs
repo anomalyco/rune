@@ -19,6 +19,8 @@
 
 mod anchor;
 mod brackets;
+#[cfg(test)]
+mod decoration_tests;
 mod edit;
 #[cfg(test)]
 mod enter_passthrough_tests;
@@ -35,6 +37,8 @@ mod gutter_press_tests;
 mod highlight;
 #[cfg(test)]
 mod highlight_large_tests;
+#[cfg(test)]
+mod hover_offset_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;

@@ -168,7 +168,7 @@ pub use el::{
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
-    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, GestureArenaHandler,
+    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, GestureArenaHandler, HoverOffsetHandler,
     GridAutoFlow, GridRow, GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCopyHandler, InputMode,
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,

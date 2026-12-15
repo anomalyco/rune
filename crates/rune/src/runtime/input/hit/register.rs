@@ -18,7 +18,7 @@ impl RuntimeCore {
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && !n.inert() && effective_opacity > 0.001 && visible
         {

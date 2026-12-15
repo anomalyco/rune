@@ -94,7 +94,7 @@ pub use handlers::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler,
     ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
-    FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
+    FieldMenuPickHandler, GestureArenaHandler, HoverOffsetHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
     LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
@@ -133,7 +133,7 @@ pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, Text
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
-pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub(crate) use tx::{AnchorReadFn, Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickFn, PickRead, PickStackFn, PresentedReadFn, ScrollOffsetReadFn, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TextLineFn, TextOffsetFn, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -221,6 +221,8 @@ link_fn_newtype! {
     LinkHoverFn(LinkHoverHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
     /// [`El::on_link_focus`]'s handler.
     LinkFocusFn(LinkFocusHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
+    /// [`El::on_hover_offset`]'s handler.
+    HoverOffsetFn(HoverOffsetHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 }
 
 /// Default `truncate_fade` edge, in ems.
@@ -367,82 +369,6 @@ pub(crate) type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::Clip
 pub(crate) type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
 pub(crate) type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 pub(crate) type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
-pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::Picked>, &mut Tx)>;
-pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Picked>, &mut Tx)>;
-pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
-pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
-pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
-pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
-pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
-pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
-pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
-pub(crate) type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::ScrollPos>, &mut Tx)>;
-
-#[derive(Clone)]
-pub(crate) enum PickRead {
-    Element {
-        within: Option<String>,
-        x: f32,
-        y: f32,
-        pick: crate::Pick,
-        f: Rc<std::cell::Cell<Option<PickFn>>>,
-    },
-    Stack {
-        within: Option<String>,
-        x: f32,
-        y: f32,
-        pick: crate::Pick,
-        f: Rc<std::cell::Cell<Option<PickStackFn>>>,
-    },
-    TextOffset {
-        key: String,
-        x: f32,
-        y: f32,
-        f: Rc<std::cell::Cell<Option<TextOffsetFn>>>,
-    },
-    TextLine {
-        key: String,
-        byte: usize,
-        f: Rc<std::cell::Cell<Option<TextLineFn>>>,
-    },
-    Elements {
-        f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
-    },
-    FrameDamage {
-        f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
-    },
-    Layout {
-        key: String,
-        f: Rc<std::cell::Cell<Option<LayoutReadFn>>>,
-    },
-    Presented {
-        key: String,
-        f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
-    },
-    RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
-    Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
-    ScrollOffset { key: String, f: Rc<std::cell::Cell<Option<ScrollOffsetReadFn>>> },
-    StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
-}
-impl std::fmt::Debug for PickRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Element { .. } => f.write_str("PickRead::Element"),
-            Self::Stack { .. } => f.write_str("PickRead::Stack"),
-            Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
-            Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
-            Self::Elements { .. } => f.write_str("PickRead::Elements"),
-            Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
-            Self::Layout { .. } => f.write_str("PickRead::Layout"),
-            Self::Presented { .. } => f.write_str("PickRead::Presented"),
-            Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
-            Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
-            Self::ScrollOffset { .. } => f.write_str("PickRead::ScrollOffset"),
-            Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
-        }
-    }
-}
-
 /// What an `El::selection_copy` element copies for a selection inside it.
 pub(crate) type SelectionCopy = Rc<dyn Fn(&crate::TextSelection) -> Option<String>>;
 /// What an `El::virtual_document_copy` element copies from logical virtual-row endpoints.

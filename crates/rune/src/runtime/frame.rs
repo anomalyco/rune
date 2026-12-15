@@ -368,6 +368,7 @@ impl RuntimeCore {
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
                         | Action::LinkHover(..)
+                        | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
                         | Action::ScreenLayout(..)
