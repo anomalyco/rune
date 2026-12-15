@@ -21,6 +21,10 @@ impl RuntimeCore {
     /// Arms unmodified Space key-down on opted-in focused control `i`, engaging press tracks and
     /// delivering `on_pressing_change(true)` without firing `on_press`.
     pub(in crate::runtime) fn arm_space(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> FocusKeyOutcome {
+        if self.pointer.press.is_held() || self.pointer.gesture_arena.has_mouse_contact() {
+            tx.local_only = true;
+            return FocusKeyOutcome::Local;
+        }
         let node = self.tree.nodes[i].id;
         let link_index = self.focused_link_index_on(i);
         if self.kbd.armed_space.target() == Some((node, link_index)) {
@@ -40,6 +44,7 @@ impl RuntimeCore {
             .and_then(|h| h.on_pressing_change.clone())
             .map(|f| (f, self.is_node_local_only(i)));
         self.kbd.armed_space = focus_machine::ArmedSpace::Held { node, link_index, on_pressing_change: pressing_cb.clone() };
+        self.pointer.hover_dirty = true;
         let next_ran = if let Some((f, node_local)) = pressing_cb {
             f(app.states(), true, tx);
             if node_local { tx.local_only = true; }
@@ -79,6 +84,7 @@ impl RuntimeCore {
         let focus_machine::ArmedSpace::Held { node, on_pressing_change, .. } = std::mem::take(&mut self.kbd.armed_space) else {
             return None;
         };
+        self.pointer.hover_dirty = true;
         self.tree.node_index.get(&node).copied()
             .filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == node))
             .and_then(|i| {
@@ -86,6 +92,52 @@ impl RuntimeCore {
                     .map(|f| (f, self.is_node_local_only(i)))
             })
             .or(on_pressing_change)
+    }
+
+    /// Disarms any held Space activation when a pointer press begins, marking press visuals dirty.
+    /// When `adopt_target` matches the armed `(node, link_index)` and `on_pressing_change(true)`
+    /// was already delivered, returns `true` so `begin_pressing_observer` adopts the active press
+    /// (`delivered: true`) without queuing a duplicate `PressingChange(_, true, _)`. Otherwise
+    /// queues `Action::PressingChange(path, false, id)` ahead of the new pointer press.
+    pub(in crate::runtime) fn disarm_space_for_pointer(
+        &mut self,
+        adopt_target: Option<(NodeId, Option<usize>)>,
+    ) -> bool {
+        let focus_machine::ArmedSpace::Held {
+            node,
+            link_index,
+            on_pressing_change,
+        } = std::mem::take(&mut self.kbd.armed_space)
+        else {
+            return false;
+        };
+        self.pointer.hover_dirty = true;
+        if adopt_target == Some((node, link_index)) && on_pressing_change.is_some() {
+            return true;
+        }
+        if let Some((fallback, _)) = on_pressing_change {
+            let live_idx = self
+                .tree
+                .node_index
+                .get(&node)
+                .copied()
+                .filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == node));
+            let handler = live_idx
+                .and_then(|i| self.tree.nodes[i].handlers.get()?.on_pressing_change.clone())
+                .unwrap_or(fallback);
+            let path = live_idx.map_or_else(String::new, |i| self.tree.nodes[i].path.to_string());
+            let id = self.pointer.next_pressing_id();
+            self.pointer.push_pressing_gone(capture::PressingGone {
+                id,
+                path: path.clone(),
+                handler,
+                delivered: true,
+            });
+            self.frame
+                .queue
+                .push_press(Action::PressingChange(path, false, id), None);
+        }
+        false
     }
 
     /// Transitions `armed_space` to `Idle` and delivers `on_pressing_change(false)` using `tx`.

@@ -314,13 +314,14 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { self.pointer.clear_press_clicks(); return; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
         if let Some(i) = self.modal_blocking_point(x, y) {
+            let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
@@ -346,6 +347,7 @@ impl RuntimeCore {
         self.tint_down(x, y, crate::PointerButton::Secondary);
         let had_press_held = self.pointer.press.is_held();
         let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
+        if !secondary_drag { let _ = self.disarm_space_for_pointer(None); }
         let path = self.secondary_target_for(x, y, touch).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         if !secondary_drag
