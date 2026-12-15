@@ -369,7 +369,7 @@ impl VerifiedCache {
             }
         } else {
             let cap = (self.map.len().saturating_mul(2)).max(4);
-            if self.map.capacity() > cap {
+            if self.map.capacity() > crate::budget::hash_usable_cap(cap) {
                 self.map.shrink_to(cap);
             }
         }

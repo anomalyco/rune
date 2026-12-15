@@ -11,6 +11,7 @@ pub use companion::{
     is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
 };
+pub(crate) use overscan::hash_usable_cap;
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -24,12 +25,12 @@ pub(in crate::runtime) fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
 
 pub(in crate::runtime) fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
     let cap = (m.len().saturating_mul(2)).max(floor);
-    if m.capacity() > cap { m.shrink_to(cap); }
+    if m.capacity() > hash_usable_cap(cap) { m.shrink_to(cap); }
 }
 
 pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
     let cap = (s.len().saturating_mul(2)).max(floor);
-    if s.capacity() > cap { s.shrink_to(cap); }
+    if s.capacity() > hash_usable_cap(cap) { s.shrink_to(cap); }
 }
 
 impl paint_state::PaintState {
