@@ -19,6 +19,9 @@ pub enum CanvasBounds {
     /// centred on axes that fit.
     #[default]
     Bounded,
+    /// Fits content inside the padded viewport (`room()`), while clamping panning and testing
+    /// overflow against the full unpadded viewport (`[viewport[0].max(1.0), viewport[1].max(1.0)]`).
+    BoundedToViewport,
     /// Leaves panning unclamped in all directions (infinite canvas / node graph editor).
     Unbounded,
 }
@@ -182,6 +185,10 @@ impl ZoomPanGeom {
         ]
     }
 
+    fn viewport_room(&self) -> [f32; 2] {
+        [self.viewport[0].max(1.0), self.viewport[1].max(1.0)]
+    }
+
     /// Effective content `[width, height]` after applying `turn`.
     pub const fn rotated_content(&self, turn: QuarterTurn) -> [f32; 2] {
         turn.rotated_size(self.content)
@@ -232,8 +239,9 @@ impl ZoomPanGeom {
         (scale, self.clamp_pan_rotated(scale, pan, turn))
     }
 
-    /// Clamps `pan` when [`CanvasBounds::Bounded`], or passes it through unchanged when
-    /// [`CanvasBounds::Unbounded`].
+    /// Clamps `pan` when [`CanvasBounds::Bounded`] (against padded [`Self::room`]) or
+    /// [`CanvasBounds::BoundedToViewport`] (against the full unpadded viewport), or passes it
+    /// through unchanged when [`CanvasBounds::Unbounded`].
     pub fn clamp_pan(&self, scale: f32, pan: [f32; 2]) -> [f32; 2] {
         self.clamp_pan_rotated(scale, pan, QuarterTurn::Zero)
     }
@@ -243,6 +251,14 @@ impl ZoomPanGeom {
         match self.bounds {
             CanvasBounds::Bounded => {
                 let room = self.room();
+                let size = self.rotated_content(turn);
+                [
+                    clamp_axis(pan[0], size[0] * scale, room[0]),
+                    clamp_axis(pan[1], size[1] * scale, room[1]),
+                ]
+            }
+            CanvasBounds::BoundedToViewport => {
+                let room = self.viewport_room();
                 let size = self.rotated_content(turn);
                 [
                     clamp_axis(pan[0], size[0] * scale, room[0]),
@@ -383,8 +399,9 @@ impl ZoomPanGeom {
         Some((next, self.clamp_pan_rotated(next, raw_pan, turn)))
     }
 
-    /// Whether the view can currently pan (always `true` for [`CanvasBounds::Unbounded`], or when
-    /// scaled content overflows the padded viewport on either axis for [`CanvasBounds::Bounded`]).
+    /// Whether the view can currently pan (always `true` for [`CanvasBounds::Unbounded`], when
+    /// scaled content overflows the padded viewport on either axis for [`CanvasBounds::Bounded`],
+    /// or when it overflows the full unpadded viewport for [`CanvasBounds::BoundedToViewport`]).
     pub fn overflows(&self, scale: f32) -> bool {
         self.overflows_rotated(scale, QuarterTurn::Zero)
     }
@@ -395,6 +412,18 @@ impl ZoomPanGeom {
             CanvasBounds::Unbounded => true,
             CanvasBounds::Bounded => {
                 let room = self.room();
+                let size = self.rotated_content(turn);
+                size[0] * scale > room[0] + 0.5 || size[1] * scale > room[1] + 0.5
+            }
+            CanvasBounds::BoundedToViewport => {
+                if !self.viewport[0].is_finite()
+                    || !self.viewport[1].is_finite()
+                    || self.viewport[0] <= 0.0
+                    || self.viewport[1] <= 0.0
+                {
+                    return false;
+                }
+                let room = self.viewport_room();
                 let size = self.rotated_content(turn);
                 size[0] * scale > room[0] + 0.5 || size[1] * scale > room[1] + 0.5
             }

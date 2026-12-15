@@ -27,6 +27,10 @@ pub struct ZoomBounds {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub max_scale: f32,
+    /// Offset `[dx, dy]` of the fit inset centre from the viewport centre, in points.
+    /// Applied while an axis fits inside the viewport (clamped to remaining slack so it fades
+    /// smoothly to `0.0` at the viewport boundary without clipping or jumping).
+    pub fit_bias: [f32; 2],
 }
 
 /// The largest fitted-relative scale, given how far the fitted image is shrunk from its natural
@@ -49,13 +53,13 @@ pub fn pan_by(view: ZoomView, delta: [f32; 2], bounds: &ZoomBounds) -> ZoomView 
     clamp_view(ZoomView { scale: view.scale, x: view.x + delta[0], y: view.y + delta[1] }, bounds)
 }
 
-/// Keeps the zoomed image covering the viewport on each axis it overflows, and centred on each
-/// axis it fits.
+/// Keeps the zoomed image covering the viewport on each axis it overflows, and centred inside
+/// the fit inset (`bounds.fit_bias`) on each axis it fits.
 pub fn clamp_view(view: ZoomView, bounds: &ZoomBounds) -> ZoomView {
     ZoomView {
         scale: view.scale,
-        x: clamp_axis(view.x, bounds.width * view.scale, bounds.viewport_width),
-        y: clamp_axis(view.y, bounds.height * view.scale, bounds.viewport_height),
+        x: clamp_axis_biased(view.x, bounds.width * view.scale, bounds.viewport_width, bounds.fit_bias[0]),
+        y: clamp_axis_biased(view.y, bounds.height * view.scale, bounds.viewport_height, bounds.fit_bias[1]),
     }
 }
 
@@ -78,4 +82,18 @@ pub fn clamp_axis(offset: f32, size: f32, viewport: f32) -> f32 {
     let limit = ((size - viewport) / 2.0).max(0.0);
     // Adding zero turns -0 into 0.
     offset.clamp(-limit, limit) + 0.0
+}
+
+/// Like [`clamp_axis`], but biases a non-overflowing axis toward `bias` (clamped to the
+/// remaining viewport slack so the image never clips before it overflows and meets `0.0`
+/// continuously when `size == viewport`).
+pub(crate) fn clamp_axis_biased(offset: f32, size: f32, viewport: f32, bias: f32) -> f32 {
+    if size > viewport {
+        let limit = (size - viewport) / 2.0;
+        offset.clamp(-limit, limit) + 0.0
+    } else {
+        let slack = (viewport - size) / 2.0;
+        let bias = if bias.is_finite() { bias } else { 0.0 };
+        bias.clamp(-slack, slack) + 0.0
+    }
 }
