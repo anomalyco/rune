@@ -1,0 +1,1 @@
+- Fixed pinned-bottom scroll landing precision on fractional viewport heights, redundant zero-Y glyph quad cache misses, nested virtual list row measurement and tail/inset geometry invalidation, and spurious view commits during plain keyboard Tab focus moves.

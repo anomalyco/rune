@@ -202,7 +202,7 @@ impl RuntimeCore {
                 .or_else(|| {
                     lost_from.as_deref().and_then(|p| {
                         self.tree
-                            .find_path(p, |_| true)
+                            .find_path(p, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
                             .filter(|&k| k != scope && node_in_subtree(&self.tree.nodes, k, scope))
                     })
                 })

@@ -321,25 +321,44 @@ impl RuntimeCore {
         } else {
             order[next]
         };
-        let local_target = if let Some(host) = self
+        let prev_is_input = self
+            .focused_index()
+            .is_some_and(|fi| self.tree.nodes[fi].input.is_some())
+            || self
+                .kbd
+                .focus
+                .path()
+                .is_some_and(|p| self.commit.virtual_inputs.contains_key(p));
+        let target_is_input = self.tree.nodes[target].input.is_some();
+        let input_focus_changed = if let Some(host) = self
             .caret_row_stops_host_of(target)
             .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
-            true
+            let after_is_input = self
+                .focused_index()
+                .is_some_and(|ni| self.tree.nodes[ni].input.is_some());
+            prev_is_input || after_is_input
         } else {
-            let target_local = self.is_node_local_only(target);
             self.kbd
                 .native_view_focus
                 .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(shift));
-            self.focus_and_reveal_links(app, target, shift, tx);
-            target_local
+            let (changed, _) = self.focus_and_reveal_inner(
+                app,
+                target,
+                true,
+                link_focus::LinkFocusEntry::Enter { backward: shift },
+                tx,
+            );
+            changed && (prev_is_input || target_is_input)
         };
-        tx.local_only = true;
-        if local_target {
-            FocusKeyOutcome::Local
-        } else {
+        if !input_focus_changed || self.is_node_local_only(target) {
+            tx.local_only = true;
+        }
+        if input_focus_changed {
             FocusKeyOutcome::Handled
+        } else {
+            FocusKeyOutcome::Local
         }
     }
 

@@ -15,7 +15,7 @@
 mod blit;
 mod edge;
 
-use tiny_skia_path::Path;
+use crate::path_stroke::PathBuf as Path;
 
 use blit::{blit_trapezoid_row, fixed_to_alpha};
 use edge::{ACCURACY, Edge, Fixed, MAX, ONE, build_edges, ceil_to_fixed, ceil_to_int, floor_to_int};
