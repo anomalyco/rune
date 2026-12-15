@@ -35,6 +35,15 @@ pub const OVERLAY_FOOTER_SIZE: usize = 80;
 /// Maximum permitted `SetupMeta` JSON payload length (256 KiB).
 pub const MAX_SETUP_META_BYTES: u64 = 256 * 1024;
 
+/// Maximum ZIP entry count accepted by `rune-update`'s `win_install` overlay extractor.
+pub const MAX_SETUP_ZIP_ENTRIES: usize = 32_768;
+
+/// Maximum uncompressed size per ZIP entry accepted by `rune-update` (1 GiB).
+pub const MAX_SETUP_ZIP_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Maximum total uncompressed ZIP payload size accepted by `rune-update` (2 GiB).
+pub const MAX_SETUP_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// 16-byte marker embedded in Windows binaries compiled with `rune-update`'s `win-install` CLI.
 pub const WIN_INSTALL_MARKER: [u8; 16] = *b"RNWININSTALL_V1\0";
 
@@ -468,14 +477,94 @@ fn validate_overlay_bounds(
     Ok(())
 }
 
-/// Packs `win_dir` into deterministic flat-root ZIP bytes for an `RNWINSETUP_V1` overlay.
+/// Validates entry count, per-entry uncompressed size, and total uncompressed size against
+/// `rune-update`'s `win_install` overlay extractor limits (`<= 32,768` entries, `<= 1 GiB`
+/// per entry, `<= 2 GiB` total uncompressed payload).
+pub fn validate_setup_archive_limits<'a, I>(entries: I) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = (&'a str, u64)>,
+{
+    let mut count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    for (path, size) in entries {
+        count += 1;
+        if count > MAX_SETUP_ZIP_ENTRIES {
+            return Err(error_fmt(format_args!(
+                "win-setup payload exceeds maximum {MAX_SETUP_ZIP_ENTRIES} ZIP entries supported by the Windows overlay installer"
+            )));
+        }
+        if size > MAX_SETUP_ZIP_ENTRY_BYTES {
+            return Err(error_fmt(format_args!(
+                "win-setup entry `{path}` ({size} bytes) exceeds maximum single-entry size ({MAX_SETUP_ZIP_ENTRY_BYTES} bytes) supported by the Windows overlay installer"
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(size)
+            .filter(|&total| total <= MAX_SETUP_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| {
+                error_fmt(format_args!(
+                    "win-setup payload exceeds maximum total uncompressed size ({MAX_SETUP_ZIP_TOTAL_BYTES} bytes) supported by the Windows overlay installer"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+fn validate_win_dir_limits(root: &Path) -> Result<(), CliError> {
+    let mut sizes = Vec::new();
+    collect_file_sizes_recursive(root, root, &mut sizes)?;
+    validate_setup_archive_limits(sizes.iter().map(|(rel, sz)| (rel.as_str(), *sz)))
+}
+
+fn collect_file_sizes_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), CliError> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to read directory {}: {err}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|err| {
+            error_fmt(format_args!(
+                "failed to enumerate {}: {err}",
+                dir.display()
+            ))
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for path in children {
+        let meta = fs::metadata(&path)
+            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+        if meta.is_dir() {
+            collect_file_sizes_recursive(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+/// Packs `win_dir` into deterministic flat-root ZIP bytes for an `RNWINSETUP_V1` overlay,
+/// enforcing `rune-update`'s extractor entry and byte caps before reading or writing.
 pub fn build_win_setup_archive(
     cfg: &ResolvedBundleConfig,
     win_dir: &Path,
 ) -> Result<Vec<u8>, CliError> {
+    validate_win_dir_limits(win_dir)?;
     let mut exec_paths = BTreeSet::new();
     exec_paths.insert(windows_exe_name(&cfg.bin));
     let entries = collect_dir_entries(win_dir, "", &exec_paths)?;
+    validate_setup_archive_limits(entries.iter().map(|e| (e.path.as_str(), e.data.len() as u64)))?;
     write_bundle_zip(&entries)
 }
 

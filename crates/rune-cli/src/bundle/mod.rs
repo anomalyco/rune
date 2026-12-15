@@ -229,9 +229,10 @@ impl BundleFormat {
         }
     }
 
-    /// Canonical `rune-update` target slug emitted in `<stem>.bundle.json` (`None` for
-    /// non-downloadable staging directories).
-    pub fn update_target(self, arch: BundleArch) -> Option<String> {
+    /// Canonical `rune-update` manifest `target_key` emitted in `<stem>.bundle.json`
+    /// (`None` for non-downloadable staging directories), matching
+    /// `crates/rune-update/src/packaging/bundle_receipt.rs`.
+    pub fn target_key(self, arch: BundleArch) -> Option<String> {
         let canon = arch.as_str();
         let short = arch.short_arch();
         let slug = match self {
@@ -279,7 +280,7 @@ pub struct BundleArtifact {
     pub bytes: u64,
     pub sha256: Option<String>,
     pub blake3: Option<String>,
-    pub update_target: Option<String>,
+    pub target_key: Option<String>,
 }
 
 impl BundleArtifact {
@@ -290,7 +291,7 @@ impl BundleArtifact {
             "bytes": self.bytes,
             "sha256": self.sha256,
             "blake3": self.blake3,
-            "update_target": self.update_target,
+            "target_key": self.target_key,
         })
     }
 }

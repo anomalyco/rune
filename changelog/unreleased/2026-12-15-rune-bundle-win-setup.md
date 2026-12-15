@@ -1,1 +1,1 @@
-- Add `rune bundle --format win-setup` to assemble Authenticode-safe `RNWINSETUP_V1` self-extracting Windows installers with two-stage signing, cross-OS signing hooks (`osslsigncode`, `jsign`, `WINDOWS_SIGN_CMD`), and canonical `update_target` receipt metadata (#7720).
+- Add `rune bundle --format win-setup` to assemble Authenticode-safe `RNWINSETUP_V1` self-extracting Windows installers with two-stage signing, cross-OS signing hooks (`osslsigncode`, `jsign`, `WINDOWS_SIGN_CMD`), and canonical `target_key` receipt metadata (#7720).

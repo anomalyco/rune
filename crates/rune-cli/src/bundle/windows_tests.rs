@@ -1,6 +1,7 @@
 //! Cross-OS unit tests for Windows `win-setup` (`RNWINSETUP_V1` PE overlay) packaging,
-//! `<stem>.bundle.json` `update_target` receipts, cross-OS signing command builders
-//! (`signtool`, `osslsigncode`, `jsign`, `WINDOWS_SIGN_CMD`), and two-stage mock signing.
+//! `<stem>.bundle.json` `target_key` receipts, updater ZIP limit enforcement, cross-OS signing
+//! command builders (`signtool`, `osslsigncode`, `jsign`, `WINDOWS_SIGN_CMD`), and two-stage
+//! mock signing.
 
 use std::fs;
 use std::io::Cursor;
@@ -13,12 +14,13 @@ use crate::bundle::archive::sha256;
 use crate::bundle::config::{BundleEnv, resolve_bundle_config_with_env};
 use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
 use crate::bundle::windows::{
+    MAX_SETUP_ZIP_ENTRIES, MAX_SETUP_ZIP_ENTRY_BYTES, MAX_SETUP_ZIP_TOTAL_BYTES,
     OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, WIN_INSTALL_MARKER, WindowsSignMethod, WindowsSignTool,
     append_setup_overlay, build_custom_sign_command, build_jsign_command,
     build_osslsigncode_command, build_signtool_command, collect_win_dir_sign_targets,
     has_win_install_marker, parse_command_template, parse_pe_layout_reader, read_setup_overlay,
     resolve_windows_sign_method, resolve_windows_sign_tool, sign_windows_file,
-    staged_unsigned_path, strip_pe_cert_table,
+    staged_unsigned_path, strip_pe_cert_table, validate_setup_archive_limits,
 };
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
 
@@ -148,7 +150,7 @@ fn write_mock_signer(dir: &Path, log_path: &Path) -> String {
 }
 
 #[test]
-fn cli_parses_win_setup_format_shortcut_basename_and_update_targets() {
+fn cli_parses_win_setup_format_shortcut_basename_and_target_keys() {
     let help = help_text(Some("bundle"));
     assert!(help.contains("win-setup"));
     assert!(help.contains("--shortcut-basename"));
@@ -183,36 +185,36 @@ fn cli_parses_win_setup_format_shortcut_basename_and_update_targets() {
     }
 
     assert_eq!(
-        BundleFormat::WinSetup.update_target(BundleArch::X86_64).as_deref(),
+        BundleFormat::WinSetup.target_key(BundleArch::X86_64).as_deref(),
         Some("windows-x64-setup")
     );
     assert_eq!(
-        BundleFormat::WinSetup.update_target(BundleArch::Aarch64).as_deref(),
+        BundleFormat::WinSetup.target_key(BundleArch::Aarch64).as_deref(),
         Some("windows-arm64-setup")
     );
     assert_eq!(
-        BundleFormat::WinZip.update_target(BundleArch::X86_64).as_deref(),
+        BundleFormat::WinZip.target_key(BundleArch::X86_64).as_deref(),
         Some("windows-x86_64")
     );
     assert_eq!(
-        BundleFormat::WinZip.update_target(BundleArch::Aarch64).as_deref(),
+        BundleFormat::WinZip.target_key(BundleArch::Aarch64).as_deref(),
         Some("windows-aarch64")
     );
     assert_eq!(
-        BundleFormat::Msix.update_target(BundleArch::X86_64).as_deref(),
+        BundleFormat::Msix.target_key(BundleArch::X86_64).as_deref(),
         Some("windows-x86_64-msix")
     );
     assert_eq!(
-        BundleFormat::AppZip.update_target(BundleArch::Aarch64).as_deref(),
+        BundleFormat::AppZip.target_key(BundleArch::Aarch64).as_deref(),
         Some("darwin-aarch64")
     );
     assert_eq!(
-        BundleFormat::AppImage.update_target(BundleArch::X86_64).as_deref(),
+        BundleFormat::AppImage.target_key(BundleArch::X86_64).as_deref(),
         Some("linux-x86_64")
     );
-    assert_eq!(BundleFormat::WinDir.update_target(BundleArch::X86_64), None);
-    assert_eq!(BundleFormat::App.update_target(BundleArch::Aarch64), None);
-    assert_eq!(BundleFormat::LinuxDir.update_target(BundleArch::X86_64), None);
+    assert_eq!(BundleFormat::WinDir.target_key(BundleArch::X86_64), None);
+    assert_eq!(BundleFormat::App.target_key(BundleArch::Aarch64), None);
+    assert_eq!(BundleFormat::LinuxDir.target_key(BundleArch::X86_64), None);
 }
 
 #[test]
@@ -233,7 +235,7 @@ shortcut_basename = "Orbit From Cargo"
     let extra_res = td.path().join("README.txt");
     fs::write(&extra_res, b"hello from win-setup payload\n").unwrap();
 
-    for (pe32_plus, target_triple, expected_update_target, expected_file) in [
+    for (pe32_plus, target_triple, expected_target_key, expected_file) in [
         (
             true,
             "x86_64-pc-windows-msvc",
@@ -288,17 +290,29 @@ shortcut_basename = "Orbit From Cargo"
         let art = &receipt.artifacts[0];
         assert_eq!(art.format, BundleFormat::WinSetup);
         assert_eq!(art.path, out_dir.join(expected_file));
-        assert_eq!(art.update_target.as_deref(), Some(expected_update_target));
+        assert_eq!(art.target_key.as_deref(), Some(expected_target_key));
         assert!(art.sha256.is_some());
 
-        // Verify <stem>.bundle.json records `update_target`.
+        // Producer-to-consumer check: verify `<stem>.bundle.json` matches
+        // `crates/rune-update/src/packaging/bundle_receipt.rs` (`BundleReceiptDoc` +
+        // `BundleReceiptArtifact`, including exact `target_key` field name).
         let receipt_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(receipt_path(&cfg)).unwrap()).unwrap();
+        assert_eq!(receipt_json["schema"].as_u64(), Some(1));
+        assert_eq!(receipt_json["app_id"].as_str(), Some("com.acme.orbit"));
+        assert_eq!(receipt_json["name"].as_str(), Some("Orbit Studio"));
+        assert_eq!(receipt_json["executable"].as_str(), Some("orbit"));
+        assert_eq!(receipt_json["version"].as_str(), Some("2.4.0"));
+        assert_eq!(receipt_json["target"].as_str(), Some(target_triple));
+        let art_obj = receipt_json["artifacts"][0].as_object().expect("artifact object");
+        assert_eq!(art_obj.get("format").and_then(|v| v.as_str()), Some("win-setup"));
         assert_eq!(
-            receipt_json["artifacts"][0]["update_target"].as_str(),
-            Some(expected_update_target)
+            art_obj.get("target_key").and_then(|v| v.as_str()),
+            Some(expected_target_key)
         );
-        assert_eq!(receipt_json["artifacts"][0]["format"].as_str(), Some("win-setup"));
+        assert!(art_obj.get("bytes").and_then(|v| v.as_u64()).is_some_and(|b| b > 0));
+        assert!(art_obj.get("sha256").and_then(|v| v.as_str()).is_some_and(|s| s.len() == 64));
+        assert!(!art_obj.contains_key("update_target"));
 
         // Verify unsigned overlay layout, 8-byte alignment, footer magic, SetupMeta, and ZIP contents.
         let setup_bytes = fs::read(&art.path).unwrap();
@@ -347,7 +361,7 @@ shortcut_basename = "Orbit From Cargo"
         let names: Vec<&str> = zip_entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["docs/README.txt", "orbit.exe"]);
         assert_eq!(
-            read_zip_entry_data(payload_slice, &zip_entries[0]).unwrap(),
+            read_zip_entry_data(payload_slice, &zip_entries[0].name).unwrap(),
             b"hello from win-setup payload\n"
         );
 
@@ -660,8 +674,8 @@ fn mock_signer_executes_two_stage_signing_order_on_simulated_linux_host() {
     let entries = read_zip_entries(payload).unwrap();
     let inner_exe = entries.iter().find(|e| e.name == "orbit.exe").unwrap();
     let inner_dll = entries.iter().find(|e| e.name == "companion.dll").unwrap();
-    let inner_exe_bytes = read_zip_entry_data(payload, inner_exe).unwrap();
-    let inner_dll_bytes = read_zip_entry_data(payload, inner_dll).unwrap();
+    let inner_exe_bytes = read_zip_entry_data(payload, &inner_exe.name).unwrap();
+    let inner_dll_bytes = read_zip_entry_data(payload, &inner_dll.name).unwrap();
     assert!(
         inner_exe_bytes.ends_with(b"SIGNED-INNER-STAGE1"),
         "inner exe inside win-setup ZIP must be signed in Stage 1 before overlay packing"
@@ -687,7 +701,142 @@ fn mock_signer_executes_two_stage_signing_order_on_simulated_linux_host() {
     let dry_receipt = execute_bundle_for_host(&dry_cfg, BundleTargetOs::Linux).unwrap();
     assert!(dry_receipt.signed);
     assert_eq!(
-        dry_receipt.artifacts[0].update_target.as_deref(),
+        dry_receipt.artifacts[0].target_key.as_deref(),
         Some("windows-arm64-setup")
     );
+}
+
+#[test]
+fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
+    // Boundary pass: exact entry count, exact 1 GiB single entry, and exact 2 GiB total.
+    let at_entry_limit: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES];
+    assert!(validate_setup_archive_limits(at_entry_limit).is_ok());
+    assert!(
+        validate_setup_archive_limits([
+            ("part1.bin", MAX_SETUP_ZIP_ENTRY_BYTES),
+            ("part2.bin", MAX_SETUP_ZIP_ENTRY_BYTES),
+        ])
+        .is_ok()
+    );
+
+    // Over 32,768 entries fails clearly.
+    let over_entries: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES + 1];
+    let err = validate_setup_archive_limits(over_entries).unwrap_err();
+    assert!(err.message.contains("32768"), "unexpected error: {}", err.message);
+
+    // Over 1 GiB single entry fails clearly.
+    let err = validate_setup_archive_limits([("huge.dll", MAX_SETUP_ZIP_ENTRY_BYTES + 1)])
+        .unwrap_err();
+    assert!(err.message.contains("huge.dll"), "unexpected error: {}", err.message);
+
+    // Over 2 GiB total across multiple valid-sized entries fails clearly.
+    let third = (MAX_SETUP_ZIP_TOTAL_BYTES / 3) + 1;
+    let err = validate_setup_archive_limits([
+        ("chunk1.pak", third),
+        ("chunk2.pak", third),
+        ("chunk3.pak", third),
+    ])
+    .unwrap_err();
+    assert!(
+        err.message.contains("total uncompressed size"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn apple_signing_identity_never_overrides_or_breaks_windows_signing() {
+    let td = TempDir::new("apple-win-isolation");
+    write_test_project(
+        td.path(),
+        r#"[package]
+name = "orbit"
+version = "1.0.0"
+
+[package.metadata.rune.bundle]
+sign_identity = "Developer ID Application: Acme (TEAM123)"
+"#,
+        None,
+    );
+
+    // 1. Apple identity in TOML + env alongside Windows PFX + osslsigncode resolves PFX cleanly.
+    let ossl_env = BundleEnv {
+        apple_sign_identity: Some("Developer ID Application: Acme (ENV)".to_string()),
+        windows_sign_tool: Some("osslsigncode".to_string()),
+        windows_sign_pfx: Some(PathBuf::from("certs/win.pfx")),
+        windows_sign_pfx_pass: Some("secret".to_string()),
+        ..BundleEnv::default()
+    };
+    let ossl_cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            formats: vec![BundleFormat::WinSetup],
+            dry_run: true,
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &ossl_env,
+    )
+    .unwrap();
+    assert!(matches!(
+        resolve_windows_sign_method(&ossl_cfg).unwrap(),
+        Some(WindowsSignMethod::Pfx { ref pfx_path, has_password: true, .. })
+            if pfx_path == Path::new("certs/win.pfx")
+    ));
+
+    // 2. Same isolation holds for jsign and WINDOWS_SIGN_CMD.
+    let jsign_env = BundleEnv {
+        apple_sign_identity: Some("Developer ID Application: Acme (ENV)".to_string()),
+        windows_sign_tool: Some("jsign".to_string()),
+        windows_sign_pfx: Some(PathBuf::from("certs/win.pfx")),
+        ..BundleEnv::default()
+    };
+    let jsign_cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            formats: vec![BundleFormat::WinSetup],
+            dry_run: true,
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &jsign_env,
+    )
+    .unwrap();
+    assert!(matches!(
+        resolve_windows_sign_method(&jsign_cfg).unwrap(),
+        Some(WindowsSignMethod::Pfx { .. })
+    ));
+
+    // 3. With ONLY Apple signing identity set and no Windows credentials, Windows stays unsigned
+    //    (and `--sign` fails rather than passing the Apple identity as a Windows SHA1 thumbprint).
+    let apple_only_env = BundleEnv {
+        apple_sign_identity: Some("Developer ID Application: Acme (ENV)".to_string()),
+        ..BundleEnv::default()
+    };
+    let unsigned_cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            formats: vec![BundleFormat::WinSetup],
+            dry_run: true,
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &apple_only_env,
+    )
+    .unwrap();
+    assert_eq!(resolve_windows_sign_method(&unsigned_cfg).unwrap(), None);
+
+    let require_sign_cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            formats: vec![BundleFormat::WinSetup],
+            sign: true,
+            dry_run: true,
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &apple_only_env,
+    )
+    .unwrap();
+    assert!(resolve_windows_sign_method(&require_sign_cfg).is_err());
 }

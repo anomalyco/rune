@@ -187,7 +187,7 @@ fn build_dry_run_receipt(
                 bytes: 0,
                 sha256: None,
                 blake3: None,
-                update_target: format.update_target(cfg.arch),
+                target_key: format.target_key(cfg.arch),
             }
         })
         .collect();
@@ -250,7 +250,7 @@ fn measure_artifact(
     arch: BundleArch,
     path: PathBuf,
 ) -> Result<BundleArtifact, CliError> {
-    let update_target = format.update_target(arch);
+    let target_key = format.target_key(arch);
     if path.is_dir() {
         let bytes = dir_byte_size(&path)?;
         Ok(BundleArtifact {
@@ -259,7 +259,7 @@ fn measure_artifact(
             bytes,
             sha256: None,
             blake3: None,
-            update_target,
+            target_key,
         })
     } else {
         let (bytes, sha256, blake3) = hash_file(&path)?;
@@ -269,7 +269,7 @@ fn measure_artifact(
             bytes,
             sha256: Some(sha256),
             blake3: Some(blake3),
-            update_target,
+            target_key,
         })
     }
 }

@@ -105,12 +105,7 @@ pub fn resolve_windows_sign_method(
         return Err(CliError::new(
             "Azure Trusted Signing requires both `WINDOWS_SIGN_DLIB` and `WINDOWS_SIGN_DMDF`",
         ));
-    } else if let Some(sha1) = cfg
-        .env
-        .windows_sign_sha1
-        .clone()
-        .or_else(|| cfg.sign_identity.clone().filter(|s| s != "-"))
-    {
+    } else if let Some(sha1) = cfg.env.windows_sign_sha1.clone() {
         Some(WindowsSignMethod::Sha1Thumbprint {
             sha1,
             timestamp_url: ts,
