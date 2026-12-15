@@ -141,25 +141,41 @@ impl RuntimeCore {
     }
 }
 
-fn flow_glyph_byte(drawn: &str, flow: TextFlow<'_>, px: f32, py: f32, da_hint: usize) -> Option<(usize, usize)> {
+#[inline]
+fn is_whitespace_cluster(drawn: &str, a: usize, b: usize) -> bool {
+    drawn.get(a..b).is_some_and(|s| s.chars().all(char::is_whitespace))
+}
+
+fn flow_glyph_byte(
+    drawn: &str,
+    flow: TextFlow<'_>,
+    px: f32,
+    py: f32,
+    da_hint: usize,
+    reject_whitespace: bool,
+) -> Option<(usize, usize)> {
     let contains = |a: usize, b: usize| -> bool {
         flow.range_boxes(a, b, true)
             .into_iter()
             .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
     };
-    if da_hint < drawn.len()
-        && drawn.is_char_boundary(da_hint)
-        && !drawn[da_hint..].starts_with(['\n', '\r'])
-    {
+    let rejected = |a: usize, b: usize| -> bool {
+        if reject_whitespace {
+            is_whitespace_cluster(drawn, a, b)
+        } else {
+            drawn[a..].starts_with(['\n', '\r'])
+        }
+    };
+    if da_hint < drawn.len() && drawn.is_char_boundary(da_hint) {
         let db = rune_text::segmenter::next_grapheme_boundary(drawn, da_hint);
         if db > da_hint && contains(da_hint, db) {
-            return Some((da_hint, db));
+            return (!rejected(da_hint, db)).then_some((da_hint, db));
         }
     }
     if da_hint > 0 && da_hint <= drawn.len() && drawn.is_char_boundary(da_hint) {
         let prev = rune_text::segmenter::prev_grapheme_boundary(drawn, da_hint);
-        if prev < da_hint && !drawn[prev..].starts_with(['\n', '\r']) && contains(prev, da_hint) {
-            return Some((prev, da_hint));
+        if prev < da_hint && contains(prev, da_hint) {
+            return (!rejected(prev, da_hint)).then_some((prev, da_hint));
         }
     }
     None
@@ -177,7 +193,7 @@ pub(super) fn input_glyph_offset(
     if edit.is_secure() || edit.text.is_empty() || display.is_empty() {
         return None;
     }
-    let (da, _) = flow_glyph_byte(display, flow, tx * s, ty * s, h.display_cluster)?;
+    let (da, _) = flow_glyph_byte(display, flow, tx * s, ty * s, h.display_cluster, false)?;
     Some(edit.replacement_at_display(da).map_or_else(|| edit.model_index(da), |r| r.start))
 }
 
@@ -185,11 +201,11 @@ impl RuntimeCore {
     /// Strict glyph-box source byte offset under window point `(x, y)` for text or `text_input`
     /// node `i`.
     ///
-    /// Returns `None` for secure/redacted text, non-finite coordinates, active IME preedit, blank
-    /// trailing space, empty lines/newlines, elision ellipsis, or any point outside a real glyph's
-    /// shaped box. Projects folded/concealed `text_input` and static `text` (`CaseSource`) back to
-    /// the authored UTF-8 source byte offset without snapping a glyph's trailing half to the next
-    /// byte.
+    /// Returns `None` for secure/redacted text, non-finite coordinates, active IME preedit,
+    /// whitespace clusters (spaces, tabs, newlines, Unicode whitespace), blank trailing space,
+    /// elision ellipsis, or any point outside a real glyph's shaped box. Projects folded/concealed
+    /// `text_input` and static `text` (`CaseSource`) back to the authored UTF-8 source byte offset
+    /// without snapping a glyph's trailing half to the next byte.
     pub(in crate::runtime) fn node_glyph_offset_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
         if !x.is_finite() || !y.is_finite() {
             return None;
@@ -203,7 +219,13 @@ impl RuntimeCore {
                 return None;
             }
             if let Some((lines, [gx, gy])) = inp.geometry.as_deref().zip(self.input_geometry_point(i, x, y)) {
-                return super::field_lines::geometry_glyph_offset(&inp.edit, lines, gx, gy);
+                return super::field_lines::geometry_glyph_offset(&inp.edit, lines, gx, gy).filter(|&b| {
+                    inp.edit
+                        .text
+                        .get(b..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|c| !c.is_whitespace())
+                });
             }
             let (spec, laid, [tx, ty]) = (n.text()?, n.text_layout()?, self.input_text_point(i, x, y)?);
             let display = spec.display_str(Some(inp));
@@ -213,7 +235,8 @@ impl RuntimeCore {
             let flow = laid.view();
             let s = self.env.scale;
             let h = super::click::hit(&inp.edit, flow, tx, ty, s, inp.single_line);
-            return input_glyph_offset(&inp.edit, display, flow, h, tx, ty, s);
+            let (da, _) = flow_glyph_byte(display, flow, tx * s, ty * s, h.display_cluster, true)?;
+            return Some(inp.edit.replacement_at_display(da).map_or_else(|| inp.edit.model_index(da), |r| r.start));
         }
         let spec = n.text()?;
         if spec.redacted {
@@ -232,11 +255,11 @@ impl RuntimeCore {
             let (_, Some(da)) = pt.hit(sx, sy) else {
                 return None;
             };
-            if da >= content.len() || !content.is_char_boundary(da) || content[da..].starts_with(['\n', '\r']) {
+            if da >= content.len() || !content.is_char_boundary(da) {
                 return None;
             }
             let db = rune_text::segmenter::next_grapheme_boundary(content, da);
-            if db <= da {
+            if db <= da || is_whitespace_cluster(content, da, db) {
                 return None;
             }
             let mut inside = false;
@@ -259,21 +282,21 @@ impl RuntimeCore {
         let da_hint = at.before.unwrap_or(at.index);
         let (ca, cb) = if let Some(elision) = n.elided {
             let drawn = elision.drawn_text(spec, content);
-            let (da, _) = flow_glyph_byte(&drawn, flow, px, py, da_hint)?;
+            let (da, _) = flow_glyph_byte(&drawn, flow, px, py, da_hint, true)?;
             if da >= elision.head && da < elision.after() {
                 return None;
             }
             let ca = elision.content(da);
-            if ca >= content.len() || !content.is_char_boundary(ca) || content[ca..].starts_with(['\n', '\r']) {
+            if ca >= content.len() || !content.is_char_boundary(ca) {
                 return None;
             }
             let cb = rune_text::segmenter::next_grapheme_boundary(content, ca);
-            if cb <= ca {
+            if cb <= ca || is_whitespace_cluster(content, ca, cb) {
                 return None;
             }
             (ca, cb)
         } else {
-            flow_glyph_byte(content, flow, px, py, da_hint)?
+            flow_glyph_byte(content, flow, px, py, da_hint, true)?
         };
         project_static_source_byte(spec, ca, cb)
     }

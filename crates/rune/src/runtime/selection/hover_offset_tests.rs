@@ -6,8 +6,8 @@ use std::rc::Rc;
 use super::links;
 use crate::el::TextCold;
 use crate::{
-    Cx, El, Env, HoverOffsetHandler, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, TouchPhase,
-    Transition, Tx, col, el, text, text_input,
+    Cx, El, Env, HoverOffsetHandler, Ime, Link, Runtime, ScrollSpec, TextEdit, TextStyle,
+    TouchPhase, Transition, Tx, col, el, text, text_input,
 };
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
@@ -319,4 +319,123 @@ fn hover_offset_suppresses_touch_and_drag_handles_scroll_leave_and_unmount() {
     rt.update(|s, _| s.show = false);
     settle(&mut rt);
     assert_eq!(rt.state.events, [None], "exiting unmount must emit None exactly once");
+}
+
+#[test]
+fn hover_offset_rejects_whitespace_clusters_with_zero_redraws_and_hits_linked_non_selectable_text() {
+    #[derive(Default)]
+    struct State {
+        edit: TextEdit,
+        static_ws: Vec<Option<usize>>,
+        input_ws: Vec<Option<usize>>,
+        linked_offsets: Vec<Option<usize>>,
+        linked_hovers: Vec<Option<String>>,
+    }
+
+    // Leading spaces (0..4), tab (4..5), Unicode NBSP (5..7), then "foo" (7..10), space (10..11), "bar" (11..14).
+    const WS_TEXT: &str = "    \t\u{00A0}foo bar";
+    // Non-selectable static text containing an inline link at "docs" (4..8).
+    const LINKED: &str = "See docs here";
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(360.0, 200.0).padding(12.0).gap(8.0)
+            .child(
+                text(WS_TEXT)
+                    .key("ws-static")
+                    .font(style)
+                    .w(300.0)
+                    .on_hover_offset(|s: &mut State, off, tx| {
+                        tx.live_only();
+                        s.static_ws.push(off);
+                    }),
+            )
+            .child(
+                text_input(&s.edit, style)
+                    .key("ws-input")
+                    .w(300.0)
+                    .h(32.0)
+                    .on_edit(|s: &mut State| &mut s.edit)
+                    .on_hover_offset(|s: &mut State, off, tx| {
+                        tx.live_only();
+                        s.input_ws.push(off);
+                    }),
+            )
+            .child(
+                text(LINKED)
+                    .key("linked")
+                    .font(style)
+                    .w(300.0)
+                    .link(Link::new(4..8, "https://example.com"))
+                    .on_link_hover(|s: &mut State, id, _, tx| {
+                        tx.live_only();
+                        s.linked_hovers.push(id.map(str::to_owned));
+                    })
+                    .on_hover_offset(|s: &mut State, off, tx| {
+                        tx.live_only();
+                        s.linked_offsets.push(off);
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { edit: TextEdit::new(WS_TEXT), ..State::default() },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let foo_byte = WS_TEXT.find("foo").unwrap();
+    let mid_space = foo_byte + 3;
+    let nbsp_byte = WS_TEXT.find('\u{00A0}').unwrap();
+    let nbsp_end = nbsp_byte + '\u{00A0}'.len_utf8();
+
+    // 1. Static text & text_input reject spaces, tabs, and Unicode whitespace with zero redraws.
+    for (key, is_input) in [("ws-static", false), ("ws-input", true)] {
+        let sp0 = glyph_box(&rt, key, 0, 1);
+        let tab = glyph_box(&rt, key, 4, 5);
+        let nbsp = glyph_box(&rt, key, nbsp_byte, nbsp_end);
+        let sp_mid = glyph_box(&rt, key, mid_space, mid_space + 1);
+        let foo = glyph_box(&rt, key, foo_byte, foo_byte + 1);
+
+        assert!(!rt.observe_pointer(mid(sp0).0, mid(sp0).1), "{key}: space indentation stays quiet");
+        assert!(!rt.observe_pointer(mid(tab).0, mid(tab).1), "{key}: tab indentation stays quiet");
+        assert!(!rt.observe_pointer(mid(nbsp).0, mid(nbsp).1), "{key}: Unicode NBSP stays quiet");
+        assert!(!rt.observe_pointer(mid(sp_mid).0, mid(sp_mid).1), "{key}: inter-word space stays quiet");
+        rt.frame(1.0 / 60.0);
+        let log = if is_input { &rt.state.input_ws } else { &rt.state.static_ws };
+        assert!(log.is_empty(), "{key}: whitespace must not fire on_hover_offset, got {log:?}");
+
+        // Entering 'f' of "foo" fires Some(foo_byte), then moving onto inter-word space fires None.
+        assert!(rt.observe_pointer(mid(foo).0, mid(foo).1));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.observe_pointer(mid(sp_mid).0, mid(sp_mid).1));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.observe_pointer(sp_mid[0] + 0.5, mid(sp_mid).1), "{key}: staying in space needs no redraw");
+        let log = if is_input { &rt.state.input_ws } else { &rt.state.static_ws };
+        assert_eq!(log.as_slice(), &[Some(foo_byte), None], "{key}: glyph -> space transitions cleanly to None");
+    }
+
+    // 2. Non-selectable static text with inline Link still reports on_hover_offset over ordinary
+    //    text before and after the link, while keeping link hover strictly on the link span.
+    let see_s = glyph_box(&rt, "linked", 0, 1);
+    let link_d = glyph_box(&rt, "linked", 4, 5);
+    let here_h = glyph_box(&rt, "linked", 9, 10);
+
+    rt.pointer_move(mid(see_s).0, mid(see_s).1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.linked_offsets, [Some(0)], "ordinary text before link fires on_hover_offset");
+    assert!(rt.state.linked_hovers.is_empty(), "ordinary text before link must not fire on_link_hover");
+
+    rt.pointer_move(mid(link_d).0, mid(link_d).1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.linked_offsets, [Some(0), Some(4)]);
+    assert_eq!(rt.state.linked_hovers, [Some("https://example.com".to_owned())]);
+
+    rt.pointer_move(mid(here_h).0, mid(here_h).1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.linked_offsets, [Some(0), Some(4), Some(9)], "ordinary text after link fires on_hover_offset");
+    assert_eq!(rt.state.linked_hovers, [Some("https://example.com".to_owned()), None]);
 }

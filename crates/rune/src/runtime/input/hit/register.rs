@@ -53,7 +53,10 @@ impl RuntimeCore {
                 let rect = if n.parent().is_some() { cr } else { rect_pt };
                 let node_id = n.id;
                 if modal_ok {
-                    if !self.push_link_hits(i, rect_pt, rect) {
+                    let full_text_hit = self.tree.nodes[i]
+                        .text()
+                        .is_some_and(|t| t.cold.on_hover_offset.is_some());
+                    if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
                         self.hit.push_hit(node_id, rect);
                     }
                     let hits_after = self.hit.hits_len();

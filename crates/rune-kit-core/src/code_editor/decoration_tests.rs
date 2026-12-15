@@ -1,8 +1,10 @@
 //! Headless tests for `CodeEditor` and `CodeView` paint-only `text_decoration` /
 //! `text_decorations` forwarding (styles, folds, IME preedit, and masked secure fields).
 
+use rune::render::KIND_DASHED;
+use rune::text::DecoPattern;
 use rune::{
-    Color, Cx, DecorationStyle, Env, FrameSnapshot, Ime, PaintCommand, Runtime, TextDecoration,
+    Color, Cx, DecorationStyle, El, Env, FrameSnapshot, Ime, PaintCommand, Runtime, TextDecoration,
     TextEdit, col,
 };
 
@@ -28,6 +30,14 @@ fn approx_color(a: Color, b: Color) -> bool {
         && (a.g - b.g).abs() < 0.03
         && (a.b - b.b).abs() < 0.03
         && (a.a - b.a).abs() < 0.03
+}
+
+fn approx_premul(inst: &[f32; 4], c: Color) -> bool {
+    let want = c.premul_srgb(1.0);
+    (inst[0] - want[0]).abs() < 0.03
+        && (inst[1] - want[1]).abs() < 0.03
+        && (inst[2] - want[2]).abs() < 0.03
+        && (inst[3] - want[3]).abs() < 0.03
 }
 
 fn deco_fills(snap: &FrameSnapshot) -> Vec<DecoFill> {
@@ -62,11 +72,9 @@ fn find_by_style_and_color<'a>(
         .collect()
 }
 
-#[test]
 #[allow(clippy::reversed_empty_ranges)]
-fn code_editor_and_code_view_emit_all_five_decoration_styles() {
-    const SRC: &str = "wavy dotted dashed double solid";
-    let extra = [
+fn five_style_extra_decorations() -> [TextDecoration; 6] {
+    [
         TextDecoration::underline(5..11).dotted().color(BLUE),
         TextDecoration::underline(12..18).dashed().color(GREEN),
         TextDecoration::underline(19..25).double().color(AMBER),
@@ -74,39 +82,38 @@ fn code_editor_and_code_view_emit_all_five_decoration_styles() {
         // Empty and reversed ranges are ignored cleanly.
         TextDecoration::underline(4..4).wavy().color(RED),
         TextDecoration::underline(9..2).wavy().color(RED),
-    ];
+    ]
+}
 
-    let mut rt_ed = Runtime::new(
-        TextEdit::new(SRC),
-        move |edit: &TextEdit, _: &mut Cx<TextEdit>| {
-            let k = Kit::neutral(true);
-            col().w(420.0).h(120.0).child(
-                CodeEditor::new(edit)
-                    .text_decoration(TextDecoration::underline(0..4).wavy().color(RED))
-                    .text_decorations(extra)
-                    .on_edit(|e: &mut TextEdit| e)
-                    .build(&k),
-            )
-        },
-        (420.0, 120.0),
-        Env::new(true, 1.0),
-    );
+#[test]
+fn code_editor_and_code_view_emit_all_five_decoration_styles() {
+    const SRC: &str = "wavy dotted dashed double solid";
+
+    fn ed_view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        col().w(420.0).h(120.0).child(
+            CodeEditor::new(edit)
+                .text_decoration(TextDecoration::underline(0..4).wavy().color(RED))
+                .text_decorations(five_style_extra_decorations())
+                .on_edit(|e: &mut TextEdit| e)
+                .build(&k),
+        )
+    }
+
+    fn cv_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col().w(420.0).h(120.0).child(
+            CodeView::new(SRC)
+                .text_decoration(TextDecoration::underline(0..4).wavy().color(RED))
+                .text_decorations(five_style_extra_decorations())
+                .build(&k),
+        )
+    }
+
+    let mut rt_ed = Runtime::new(TextEdit::new(SRC), ed_view, (420.0, 120.0), Env::new(true, 1.0));
     let ed_fills = deco_fills(&rt_ed.frame_snapshot(0.0).snapshot);
 
-    let mut rt_cv = Runtime::new(
-        (),
-        move |_: &(), _: &mut Cx<()>| {
-            let k = Kit::neutral(true);
-            col().w(420.0).h(120.0).child(
-                CodeView::new(SRC)
-                    .text_decoration(TextDecoration::underline(0..4).wavy().color(RED))
-                    .text_decorations(extra)
-                    .build(&k),
-            )
-        },
-        (420.0, 120.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt_cv = Runtime::new((), cv_view, (420.0, 120.0), Env::new(true, 1.0));
     let cv_fills = deco_fills(&rt_cv.frame_snapshot(0.0).snapshot);
 
     for (label, fills) in [("CodeEditor", &ed_fills), ("CodeView", &cv_fills)] {
@@ -153,37 +160,46 @@ fn decorations_follow_collapsed_and_reexpanded_folds_in_editor_and_view() {
     struct EdState {
         edit: TextEdit,
         collapsed: bool,
+        decos: [TextDecoration; 3],
+    }
+
+    struct CvState {
+        collapsed: bool,
+        decos: [TextDecoration; 3],
+    }
+
+    fn ed_view(s: &EdState, _: &mut Cx<EdState>) -> El {
+        let k = Kit::neutral(true);
+        let fold = if s.collapsed { FoldRange::collapsed(0, 3) } else { FoldRange::expanded(0, 3) };
+        col().w(420.0).h(200.0).child(
+            CodeEditor::new(&s.edit)
+                .fold(fold)
+                .text_decorations(s.decos)
+                .on_edit(|s: &mut EdState| &mut s.edit)
+                .build(&k),
+        )
+    }
+
+    fn cv_view(s: &CvState, _: &mut Cx<CvState>) -> El {
+        let k = Kit::neutral(true);
+        let fold = if s.collapsed { FoldRange::collapsed(0, 3) } else { FoldRange::expanded(0, 3) };
+        col().w(420.0).h(200.0).child(
+            CodeView::new(SRC)
+                .fold(fold)
+                .text_decorations(s.decos)
+                .build(&k),
+        )
     }
 
     let mut rt_ed = Runtime::new(
-        EdState { edit: TextEdit::new(SRC), collapsed: false },
-        move |s: &EdState, _: &mut Cx<EdState>| {
-            let k = Kit::neutral(true);
-            let fold = if s.collapsed { FoldRange::collapsed(0, 3) } else { FoldRange::expanded(0, 3) };
-            col().w(420.0).h(200.0).child(
-                CodeEditor::new(&s.edit)
-                    .fold(fold)
-                    .text_decorations(decos)
-                    .on_edit(|s: &mut EdState| &mut s.edit)
-                    .build(&k),
-            )
-        },
+        EdState { edit: TextEdit::new(SRC), collapsed: false, decos },
+        ed_view,
         (420.0, 200.0),
         Env::new(true, 1.0),
     );
-
     let mut rt_cv = Runtime::new(
-        false,
-        move |collapsed: &bool, _: &mut Cx<bool>| {
-            let k = Kit::neutral(true);
-            let fold = if *collapsed { FoldRange::collapsed(0, 3) } else { FoldRange::expanded(0, 3) };
-            col().w(420.0).h(200.0).child(
-                CodeView::new(SRC)
-                    .fold(fold)
-                    .text_decorations(decos)
-                    .build(&k),
-            )
-        },
+        CvState { collapsed: false, decos },
+        cv_view,
         (420.0, 200.0),
         Env::new(true, 1.0),
     );
@@ -198,7 +214,7 @@ fn decorations_follow_collapsed_and_reexpanded_folds_in_editor_and_view() {
 
     // Collapse lines 0..=3: hidden line decoration vanishes; trailing beta decoration shifts up.
     rt_ed.update(|s, _| s.collapsed = true);
-    rt_cv.update(|c, _| *c = true);
+    rt_cv.update(|s, _| s.collapsed = true);
     let ed_col = deco_fills(&rt_ed.frame_snapshot(1.0 / 60.0).snapshot);
     let cv_col = deco_fills(&rt_cv.frame_snapshot(1.0 / 60.0).snapshot);
 
@@ -226,7 +242,7 @@ fn decorations_follow_collapsed_and_reexpanded_folds_in_editor_and_view() {
 
     // Re-expand: all three decorations return to their original rows.
     rt_ed.update(|s, _| s.collapsed = false);
-    rt_cv.update(|c, _| *c = false);
+    rt_cv.update(|s, _| s.collapsed = false);
     let ed_re = deco_fills(&rt_ed.frame_snapshot(1.0 / 60.0).snapshot);
     let cv_re = deco_fills(&rt_cv.frame_snapshot(1.0 / 60.0).snapshot);
 
@@ -252,17 +268,35 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     let gamma_start = SRC.find("gamma").unwrap();
     let deco = TextDecoration::underline(gamma_start..gamma_start + 5).wavy().color(RED);
 
+    struct ImeSecureState {
+        edit: TextEdit,
+        deco: TextDecoration,
+    }
+
+    fn view(s: &ImeSecureState, _: &mut Cx<ImeSecureState>) -> El {
+        let k = Kit::neutral(true);
+        col().w(460.0).h(120.0).child(
+            CodeEditor::new(&s.edit)
+                .text_decoration(s.deco)
+                .on_edit(|s: &mut ImeSecureState| &mut s.edit)
+                .build(&k),
+        )
+    }
+
+    let count_wavy_instances = |rt: &Runtime<ImeSecureState>| -> usize {
+        rt.instances
+            .iter()
+            .filter(|q| {
+                q.params[1] == KIND_DASHED
+                    && q.uv[3] == DecoPattern::WAVY
+                    && approx_premul(&q.fill, RED)
+            })
+            .count()
+    };
+
     let mut rt = Runtime::new(
-        TextEdit::new(SRC),
-        move |edit: &TextEdit, _: &mut Cx<TextEdit>| {
-            let k = Kit::neutral(true);
-            col().w(460.0).h(120.0).child(
-                CodeEditor::new(edit)
-                    .text_decoration(deco)
-                    .on_edit(|e: &mut TextEdit| e)
-                    .build(&k),
-            )
-        },
+        ImeSecureState { edit: TextEdit::new(SRC), deco },
+        view,
         (460.0, 120.0),
         Env::new(true, 1.0),
     );
@@ -271,11 +305,12 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     let base_wavy = find_by_style_and_color(&base_fills, DecorationStyle::Wavy, RED);
     assert_eq!(base_wavy.len(), 1);
     let base_x = base_wavy[0].rect[0];
+    assert_eq!(count_wavy_instances(&rt), 1);
 
     // Active IME preedit at byte 0 shifts the trailing decoration rightward.
-    rt.update(|edit, _| {
-        edit.set_selection(0, 0);
-        edit.ime(&Ime::Preedit("PREEDIT".into(), Some((7, 7)), Vec::new()));
+    rt.update(|s, _| {
+        s.edit.set_selection(0, 0);
+        s.edit.ime(&Ime::Preedit("PREEDIT".into(), Some((7, 7)), Vec::new()));
     });
     let ime_fills = deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot);
     let ime_wavy = find_by_style_and_color(&ime_fills, DecorationStyle::Wavy, RED);
@@ -287,27 +322,21 @@ fn code_editor_decorations_shift_across_ime_preedit_and_clear_when_masked_secure
     );
 
     // Clearing IME preedit restores the original x coordinate.
-    rt.update(|edit, _| {
-        edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+    rt.update(|s, _| {
+        s.edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
     });
     let cleared_fills = deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot);
     let cleared_wavy = find_by_style_and_color(&cleared_fills, DecorationStyle::Wavy, RED);
     assert_eq!(cleared_wavy.len(), 1);
     assert!((cleared_wavy[0].rect[0] - base_x).abs() < 1.0);
 
-    // Masked secure field clears mapped decorations; revealing restores them.
-    rt.update(|edit, _| edit.set_secure(true));
-    let masked_fills = deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot);
-    assert!(
-        find_by_style_and_color(&masked_fills, DecorationStyle::Wavy, RED).is_empty(),
-        "masked secure CodeEditor must clear mapped decorations",
-    );
+    // Masked secure field clears mapped decorations; revealing restores them in live paint
+    // (`frame_snapshot` stays redacted for secure nodes, so verify via `rt.instances`).
+    rt.update(|s, _| s.edit.set_secure(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_wavy_instances(&rt), 0, "masked secure CodeEditor must clear mapped decorations");
 
-    rt.update(|edit, _| edit.set_revealed(true));
-    let revealed_fills = deco_fills(&rt.frame_snapshot(1.0 / 60.0).snapshot);
-    assert_eq!(
-        find_by_style_and_color(&revealed_fills, DecorationStyle::Wavy, RED).len(),
-        1,
-        "revealed secure CodeEditor restores decorations",
-    );
+    rt.update(|s, _| s.edit.set_revealed(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(count_wavy_instances(&rt), 1, "revealed secure CodeEditor restores decorations in live paint");
 }
