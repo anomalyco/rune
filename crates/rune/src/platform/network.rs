@@ -509,7 +509,7 @@ pub(crate) fn classify_web_status(
     NetworkStatus::new(true, expensive, save_data, kind)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants own RAII platform monitors for their Drop impls.
 enum PlatformNetworkWatch {
@@ -529,7 +529,7 @@ enum PlatformNetworkWatch {
 /// or commits a view that reads [`Cx::network_status`](crate::Cx::network_status), caches the
 /// latest observed status atomically for newly opened hosts, and tears down cleanly when no live
 /// host watches network status or when the event loop exits.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct NetworkWatch {
     started: bool,
@@ -537,7 +537,7 @@ pub(crate) struct NetworkWatch {
     platform: PlatformNetworkWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl NetworkWatch {
     /// Returns the most recent OS-reported [`NetworkStatus`], if the monitor has reported one.
     #[inline]

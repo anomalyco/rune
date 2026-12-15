@@ -9,29 +9,28 @@
 //! window queries, and apps that register it perform zero queries on idle or animating turns when
 //! the window did not move or change state.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position, Size};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::event_loop::ActiveEventLoop;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::Window;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::WindowAttributes;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::host::Host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::state::reopen::RestoredSize;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::surface::Win;
 use crate::el::Tx;
 use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod visibility;
-#[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use visibility::{
-    event_loop_display_areas, filter_reopen_position, size_for_plan,
-};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::window) use visibility::{event_loop_display_areas, filter_reopen_position, size_for_plan};
 
 /// `App::on_placement`'s hook.
 #[cfg(not(target_arch = "wasm32"))]
@@ -374,14 +373,14 @@ fn apply_spec_window_placement_core(options: &mut WindowOptions, placement: &Win
 }
 
 /// Dirty-flagged coalescing watcher for `App::on_placement`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(in crate::window) struct PlacementWatch {
     dirty: bool,
     last: Option<WindowPlacement>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl PlacementWatch {
     /// Marks placement dirty so the next idle turn samples and notifies if it changed.
     #[inline]
@@ -416,6 +415,7 @@ impl PlacementWatch {
 }
 
 /// Usable work area for `monitor` in physical desktop pixels, falling back to full monitor bounds.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn monitor_work_area_for(
     monitor: &winit::monitor::MonitorHandle,
     #[cfg_attr(not(x11), allow(unused_variables))] wayland: bool,
@@ -446,6 +446,7 @@ fn monitor_work_area_for(
 
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
 /// `Host::idle_placement`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn sample_native_placement(
     window: &Window,
     panel: bool,
@@ -513,7 +514,7 @@ pub(in crate::window) fn sample_native_placement(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
     let panel = w.is_panel();
     let flags = if panel {
@@ -524,7 +525,7 @@ fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
     sample_native_placement(&w.window, panel, Some(flags))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Host {
     /// At idle: samples and delivers `App::on_placement` when dirty and changed. Returns true
     /// when the hook finished the window (for example via `Tx::close_window`).
@@ -562,7 +563,7 @@ impl Host {
 /// Converts a saved [`WindowPlacement`] into platform-native `ReopenState` creation bounds:
 /// logical points on macOS, physical pixels (preferring `restore` on Windows/X11) elsewhere,
 /// and logical size with no position on Wayland.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn placement_to_reopen_state(
     placement: WindowPlacement,
     macos: bool,
@@ -587,7 +588,7 @@ pub(in crate::window) fn placement_to_reopen_state(
 }
 
 /// One macOS display's global top-left point bounds (`CGDisplayBounds`) and backing scale factor.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MacScreenBounds {
@@ -596,7 +597,7 @@ pub(crate) struct MacScreenBounds {
     pub scale: f64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 impl MacScreenBounds {
     fn valid(self) -> bool {
@@ -643,7 +644,7 @@ impl MacScreenBounds {
 /// Logical global-point position (and optional logical size) resolved from physical coordinates on
 /// macOS so winit passes them to AppKit without dividing by `NSScreen::mainScreen` or the
 /// window's current screen scale.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ResolvedMacPlacement {
@@ -663,7 +664,7 @@ pub(crate) struct ResolvedMacPlacement {
 ///    if multiple screens overlap at `position`).
 /// 3. The nearest display in physical space (preferring `fallback_scale` on ties).
 /// 4. `fallback_scale` (or `1.0` if invalid) when no valid screens are available.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn resolve_mac_physical_position(
     position: (i32, i32),
@@ -701,7 +702,7 @@ pub(crate) fn resolve_mac_physical_position(
 
 /// Applies an explicit logical position or macOS screen-resolved physical position onto creation
 /// `WindowAttributes`, before `ReopenState`'s create plan overrides it if present.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn apply_initial_position_attrs(
     mut attrs: WindowAttributes,
     logical_position: Option<(f64, f64)>,
@@ -726,7 +727,7 @@ pub(in crate::window) fn apply_initial_position_attrs(
 /// Active only when `.centered()` was requested and no explicit position (`WindowOptions::position`,
 /// `App::logical_position`), overlay `PlaceRequest`, or saved/reopened position (`CreatePlan::position`)
 /// overrides it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(in crate::window) fn should_center_on_create(
     centered: bool,
     options_position: Option<(i32, i32)>,
@@ -747,7 +748,7 @@ pub(in crate::window) fn should_center_on_create(
 /// height above, clamped to the work area). Used on X11 before `map_window`, where WM decoration
 /// extents are not yet available (exact for borderless windows, approximate by frame borders for
 /// server-decorated windows).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(x11, test)), allow(dead_code))]
 pub(in crate::window) fn centered_physical_position(
     inner_size: Option<Size>,

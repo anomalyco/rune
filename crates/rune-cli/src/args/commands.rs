@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use super::{
-    CheckArgs, Command, DevArgs, DevMode, DoctorArgs, NewArgs, ReplayArgs, SyncArgs,
-    parse_bool_flag, split_flag, usage_fmt, value_or_next,
+    CheckArgs, Command, DevArgs, DevMode, DoctorArgs, NewArgs, ReplayArgs, SplitArgs, SplitMode,
+    SyncArgs, parse_bool_flag, split_flag, usage_fmt, value_or_next,
 };
 use crate::CliError;
 
@@ -404,5 +404,75 @@ pub(super) fn parse_replay(args: &[String]) -> Result<Command, CliError> {
         actual_revisions,
         validate_only,
         json,
+    }))
+}
+
+pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
+    let mut input: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut pre_opt = false;
+    let mut manifest: Option<PathBuf> = None;
+    let mut finalize_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(Some("split".to_string()))),
+            "-o" | "--out-dir" => {
+                out_dir = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--pre-opt" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--pre-opt does not take a value"));
+                }
+                pre_opt = true;
+            }
+            "--manifest" => {
+                manifest = Some(PathBuf::from(value_or_next(args, &mut i, "--manifest", inline)?));
+            }
+            "--finalize-manifest" => {
+                finalize_dir = Some(PathBuf::from(value_or_next(
+                    args, &mut i, "--finalize-manifest", inline,
+                )?));
+            }
+            other if other.starts_with('-') => {
+                return Err(usage_fmt(format_args!(
+                    "unknown flag for `rune split`: {other}"
+                )));
+            }
+            positional => {
+                if input.is_some() {
+                    return Err(usage_fmt(format_args!(
+                        "unexpected extra argument for `rune split`: {positional}"
+                    )));
+                }
+                input = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(dir) = finalize_dir {
+        if input.is_some() || out_dir.is_some() || pre_opt {
+            return Err(CliError::usage(
+                "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, or --pre-opt",
+            ));
+        }
+        return Ok(Command::Split(SplitArgs {
+            mode: SplitMode::FinalizeManifest { dir },
+            manifest,
+        }));
+    }
+
+    let input = input.ok_or_else(|| {
+        CliError::usage("`rune split` requires <input.wasm> --out-dir <dir> (or --finalize-manifest <dir>)")
+    })?;
+    let out_dir = out_dir.ok_or_else(|| {
+        CliError::usage("`rune split` requires --out-dir <dir>")
+    })?;
+    Ok(Command::Split(SplitArgs {
+        mode: SplitMode::Split { input, out_dir, pre_opt },
+        manifest,
     }))
 }

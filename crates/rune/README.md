@@ -27,14 +27,12 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together: Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`. Rune's other forks — the AccessKit adapters
+Rune's other forks — the AccessKit adapters
 (`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
 patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
 

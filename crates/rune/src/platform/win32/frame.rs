@@ -347,6 +347,7 @@ impl State {
             mirrored: crate::labels::rtl(),
             layout: None,
             edges: crate::titlebar::linux::Sides::NONE,
+            system_bar: false,
         }
     }
 }

@@ -540,7 +540,7 @@ pub(crate) fn resolve_linux_dark(theme_arg: Option<&str>, desktop_dark: Option<b
 pub(crate) fn resolved_linux_dark(theme_arg: Option<&str>) -> bool { resolve_linux_dark(theme_arg, dark()) }
 
 /// [`dark`] for platforms tracked independently of `Window::theme` (Linux, macOS, Windows).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn desktop_dark(window: &winit::window::Window) -> Option<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))] { let _ = window; dark() }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))] { dark().filter(|_| window.theme().is_none()) }
@@ -549,7 +549,7 @@ pub(crate) fn desktop_dark(window: &winit::window::Window) -> Option<bool> {
 /// A new window's appearance: `--theme` when given, else the platform's OS theme ([`dark`] on
 /// Linux, macOS, and Windows, decoupled from `ColorScheme` overrides; falling back to
 /// `Window::theme` when unavailable), else dark.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme: Option<&str>) -> bool {
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     crate::platform::portal_appearance::follow(window);

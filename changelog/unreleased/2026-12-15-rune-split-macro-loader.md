@@ -1,0 +1,1 @@
+- Added the opt-in `rune-split-macro` (`#[rune::split]`, gated behind the off-by-default `split` feature on `rune`) and the `rune::split` chunk-loader runtime (`SplitError`, pure `rune::machine` `SplitLoader` with single-flight deduplication, virtual-clock deadlines, and `build_id` verification, zero-cost `hook::dispatch`, and the `wasm32` `window.__runeSplitLoad` bridge).

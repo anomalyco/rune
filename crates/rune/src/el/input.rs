@@ -133,12 +133,26 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
 /// Fits a multi-line [`text_input`] to its text: `min_lines` tall at least, growing with each
 /// wrapped line up to `max_lines`, then scrolling inside with the caret kept in view. The height
 /// springs on the element's motion. Returns `field` inside a scroll viewport keyed `"scroll"`, so
-/// key the field and attach its handlers first. A smaller `.max_h(..)` caps it in points.
+/// key the field and attach its handlers first; any [`El::on_scroll_offset`] attached to `field`
+/// is lifted onto the outer `"scroll"` viewport. A smaller `.max_h(..)` caps it in points.
 #[cfg_attr(debug_assertions, track_caller)]
-pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
+pub fn auto_grow(mut field: El, min_lines: usize, max_lines: usize) -> El {
     let line = field.text.as_ref().map_or(0.0, |t| t.style.line_px());
     let (min, max) = (min_lines.max(1), max_lines.max(min_lines.max(1)));
-    col()
+    let on_scroll_offset = field
+        .handlers
+        .get()
+        .and_then(|h| h.rare.get())
+        .is_some_and(|r| r.on_scroll_offset.is_some())
+        .then(|| {
+            field
+                .handlers
+                .get_mut_if_some()
+                .and_then(|h| h.rare.get_mut_if_some())
+                .and_then(|r| r.on_scroll_offset.take())
+        })
+        .flatten();
+    let mut scroll = col()
         .key("scroll")
         .w_full()
         .shrink()
@@ -146,8 +160,11 @@ pub fn auto_grow(field: El, min_lines: usize, max_lines: usize) -> El {
         .max_h(max as f32 * line)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(field.animate_edit_layout())
+        });
+    if let Some(f) = on_scroll_offset {
+        scroll.handlers.on_scroll_offset = Some(f);
+    }
+    scroll.child(field.animate_edit_layout())
 }
 
 /// Pins a closure to the signature [`El::on_edit`] needs, so Rust ties the returned borrow to

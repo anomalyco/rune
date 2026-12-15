@@ -34,6 +34,7 @@ mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
+mod path_stroke;
 mod positioned;
 #[doc(hidden)]
 pub mod profile;
