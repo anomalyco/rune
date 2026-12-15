@@ -56,7 +56,35 @@ use super::{SendHwnd, encode_wide, get_instance_handle, ignore, set_window_long}
 
 pub(crate) type PanicError = Box<dyn Any + Send + 'static>;
 pub(crate) type EventLoopRunnerShared = Rc<EventLoopRunner>;
-pub(crate) type ThreadExecFn = Box<Box<dyn FnMut()>>;
+pub(crate) type ThreadExecTask = Box<dyn FnOnce() + Send>;
+pub(crate) type ThreadExecQueue = Arc<Mutex<Option<VecDeque<(u64, ThreadExecTask)>>>>;
+
+static NEXT_EXEC_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn new_exec_queue() -> ThreadExecQueue { Arc::new(Mutex::new(Some(VecDeque::new()))) }
+
+#[cfg(test)]
+pub(crate) fn closed_exec_queue() -> ThreadExecQueue { Arc::new(Mutex::new(None)) }
+
+/// Closes the UI-thread execution queue and drops pending closures outside the lock.
+pub(crate) fn close_exec_queue(tasks: &ThreadExecQueue) {
+    let cancelled = tasks.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(cancelled);
+}
+
+/// Drains and executes all queued UI-thread closures without holding the queue lock.
+pub(crate) fn drain_exec_queue(tasks: &ThreadExecQueue) {
+    loop {
+        let batch = {
+            let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(queue) if !queue.is_empty() => mem::take(queue),
+                _ => break,
+            }
+        };
+        for (_, task) in batch { task(); }
+    }
+}
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -348,16 +376,12 @@ impl EventLoopRunner {
 pub(crate) struct EventLoopThreadExecutor {
     thread_id: u32,
     target_window: SendHwnd,
-    loop_running: Arc<AtomicBool>,
+    tasks: ThreadExecQueue,
 }
 
 impl EventLoopThreadExecutor {
-    pub(crate) fn new(
-        thread_id: u32,
-        target_window: HWND,
-        loop_running: Arc<AtomicBool>,
-    ) -> Self {
-        Self { thread_id, target_window: SendHwnd(target_window), loop_running }
+    pub(crate) fn new(thread_id: u32, target_window: HWND, tasks: ThreadExecQueue) -> Self {
+        Self { thread_id, target_window: SendHwnd(target_window), tasks }
     }
 
     #[inline]
@@ -366,40 +390,43 @@ impl EventLoopThreadExecutor {
         self.thread_id == unsafe { GetCurrentThreadId() }
     }
 
-    /// Runs `function` inline on the UI thread or posts it while the loop is running.
-    /// Returns `false` if rejected after loop exit or `PostMessageW` failure, dropping `function`
-    /// immediately so channel senders never hang callers or leak boxed closures.
-    pub(crate) fn execute_in_thread_checked<F>(&self, mut function: F) -> bool
-    where
-        F: FnMut() + Send + 'static,
-    {
+    /// Runs `function` inline on the UI thread or queues it while the loop is open.
+    /// Returns `false` if rejected after loop close or `PostMessageW` failure, dropping `function`
+    /// outside the queue lock so channel senders never hang callers or leak.
+    pub(crate) fn execute_in_thread_checked<F: FnOnce() + Send + 'static>(&self, function: F) -> bool {
         if self.in_event_loop_thread() {
             function();
             return true;
         }
-        if !self.loop_running.load(Ordering::Acquire) {
-            return false;
+        let task_id = NEXT_EXEC_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(queue) = guard.as_mut() else { return false };
+            queue.push_back((task_id, Box::new(function)));
         }
-        let boxed: ThreadExecFn = Box::new(Box::new(function));
-        let raw_ptr = Box::into_raw(boxed);
-        let raw = raw_ptr.expose_provenance();
-        // SAFETY: `thread_event_target_callback` reclaims `raw_ptr` on success; on failure we
-        // reclaim and drop `raw_ptr` immediately to avoid leaks and unblock channel waiters.
+        // SAFETY: posts a payload-free wake signal (`WPARAM(0)`) to the helper HWND.
         let posted = unsafe {
-            PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(raw), LPARAM(0))
+            PostMessageW(Some(self.target_window.raw()), EXEC_MSG_ID.get(), WPARAM(0), LPARAM(0))
         };
         if posted.is_err() {
-            // SAFETY: `PostMessageW` failed, so we retain unique ownership of `raw_ptr`.
-            drop(unsafe { Box::from_raw(raw_ptr) });
-            return false;
+            let mut cancelled: Option<ThreadExecTask> = None;
+            let rejected = {
+                let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(q) => q.iter().rposition(|(id, _)| *id == task_id).is_some_and(|pos| {
+                        cancelled = q.remove(pos).map(|(_, task)| task);
+                        true
+                    }),
+                    None => true,
+                }
+            };
+            drop(cancelled);
+            if rejected { return false; }
         }
         true
     }
 
-    pub(crate) fn execute_in_thread<F>(&self, function: F)
-    where
-        F: FnMut() + Send + 'static,
-    {
+    pub(crate) fn execute_in_thread<F: FnOnce() + Send + 'static>(&self, function: F) {
         ignore(self.execute_in_thread_checked(function));
     }
 }
@@ -460,16 +487,12 @@ pub(crate) struct Win32ActiveLoop {
     pub(crate) thread_id: u32,
     pub(crate) thread_msg_target: HWND,
     pub(crate) runner_shared: EventLoopRunnerShared,
-    pub(crate) loop_running: Arc<AtomicBool>,
+    pub(crate) exec_tasks: ThreadExecQueue,
 }
 
 impl Win32ActiveLoop {
     pub(crate) fn create_thread_executor(&self) -> EventLoopThreadExecutor {
-        EventLoopThreadExecutor::new(
-            self.thread_id,
-            self.thread_msg_target,
-            Arc::clone(&self.loop_running),
-        )
+        EventLoopThreadExecutor::new(self.thread_id, self.thread_msg_target, Arc::clone(&self.exec_tasks))
     }
 }
 
@@ -535,19 +558,15 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
     if builder.windows.dpi_aware { become_dpi_aware(); }
     let thread_msg_target = create_event_target_window();
     let runner_shared = Rc::new(EventLoopRunner::new());
-    insert_event_target_window_data(thread_msg_target, Rc::clone(&runner_shared));
+    let exec_tasks = new_exec_queue();
+    insert_event_target_window_data(thread_msg_target, Rc::clone(&runner_shared), Arc::clone(&exec_tasks));
     let _ = raw_input::register_all_mice_and_keyboards(thread_msg_target, DeviceEvents::default());
 
     Ok(EventLoop::from_platform(Box::new(Win32EventLoop {
         user_events: Arc::new(Mutex::new(VecDeque::new())),
         next_event_id: Arc::new(AtomicU64::new(1)),
         closed: Arc::new(AtomicBool::new(false)),
-        active: Win32ActiveLoop {
-            thread_id,
-            thread_msg_target,
-            runner_shared,
-            loop_running: Arc::new(AtomicBool::new(true)),
-        },
+        active: Win32ActiveLoop { thread_id, thread_msg_target, runner_shared, exec_tasks },
         high_resolution_timer: None,
     })))
 }
@@ -626,10 +645,10 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
         };
 
         self.closed.store(true, Ordering::Release);
-        self.active.loop_running.store(false, Ordering::Release);
+        // Close and cancel pending cross-thread tasks BEFORE `loop_destroyed()` exit callbacks.
+        close_exec_queue(&self.active.exec_tasks);
         runner.loop_destroyed();
         self.drain_pending_user_events();
-        drain_queued_exec_messages(self.active.thread_msg_target);
         let exit_panic = runner.take_panic_error();
         runner.reset_runner();
         if let Err(payload) = exit_panic { panic::resume_unwind(payload); }
@@ -640,22 +659,10 @@ impl<T: Send + 'static> PlatformEventLoop<T> for Win32EventLoop<T> {
 impl<T: Send + 'static> Drop for Win32EventLoop<T> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        self.active.loop_running.store(false, Ordering::Release);
+        close_exec_queue(&self.active.exec_tasks);
         self.drain_pending_user_events();
-        drain_queued_exec_messages(self.active.thread_msg_target);
         // SAFETY: destroys the event-loop's private helper HWND on loop teardown.
         ignore(unsafe { DestroyWindow(self.active.thread_msg_target) });
-    }
-}
-
-fn drain_queued_exec_messages(target: HWND) {
-    let mut msg = MSG::default();
-    let exec_msg = EXEC_MSG_ID.get();
-    // SAFETY: removes queued `EXEC_MSG_ID` closures for `target` so none leak on shutdown.
-    while unsafe { PeekMessageW(&mut msg, Some(target), exec_msg, exec_msg, PM_REMOVE) }.as_bool() {
-        let fn_ptr = std::ptr::with_exposed_provenance_mut::<Box<dyn FnMut()>>(msg.wParam.0);
-        // SAFETY: reclaims closure boxed by `EventLoopThreadExecutor` without executing it.
-        drop(unsafe { Box::from_raw(fn_ptr) });
     }
 }
 
@@ -709,11 +716,9 @@ pub(super) fn create_event_target_window() -> HWND {
     hwnd
 }
 
-pub(super) fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared) {
+pub(super) fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunnerShared, exec_tasks: ThreadExecQueue) {
     let data = Box::into_raw(Box::new(ThreadMsgTargetData {
-        event_loop_runner: runner,
-        userdata_removed: Cell::new(false),
-        recurse_depth: Cell::new(0),
+        event_loop_runner: runner, exec_tasks, userdata_removed: Cell::new(false), recurse_depth: Cell::new(0),
     }));
     // SAFETY: stores owned `ThreadMsgTargetData` pointer reclaimed once after `WM_NCDESTROY`.
     unsafe { set_window_long(hwnd, GWL_USERDATA, data.expose_provenance() as isize) };

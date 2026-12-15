@@ -226,7 +226,7 @@ impl Win32Window {
             thread_executor: EventLoopThreadExecutor::new(
                 thread_id,
                 HWND::default(),
-                Arc::new(AtomicBool::new(false)),
+                super::event_loop::closed_exec_queue(),
             ),
         }
     }

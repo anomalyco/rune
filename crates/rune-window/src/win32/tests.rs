@@ -405,22 +405,23 @@ impl TestWin32Loop {
     fn new() -> Self {
         use std::rc::Rc;
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use windows::Win32::System::Threading::GetCurrentThreadId;
 
         // SAFETY: `GetCurrentThreadId` takes no arguments.
         let thread_id = unsafe { GetCurrentThreadId() };
         let thread_msg_target = super::event_loop::create_event_target_window();
         let runner_shared = Rc::new(super::event_loop::EventLoopRunner::new());
+        let exec_tasks = super::event_loop::new_exec_queue();
         super::event_loop::insert_event_target_window_data(
             thread_msg_target,
             Rc::clone(&runner_shared),
+            Arc::clone(&exec_tasks),
         );
         let active = super::event_loop::Win32ActiveLoop {
             thread_id,
             thread_msg_target,
             runner_shared,
-            loop_running: Arc::new(AtomicBool::new(true)),
+            exec_tasks,
         };
         Self { active, hwnds: Vec::new() }
     }
@@ -453,11 +454,10 @@ impl TestWin32Loop {
 
 impl Drop for TestWin32Loop {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-        self.active.loop_running.store(false, Ordering::Release);
         self.pump_messages();
+        super::event_loop::close_exec_queue(&self.active.exec_tasks);
         for hwnd in self.hwnds.drain(..) {
             // SAFETY: destroys any live test HWND owned by this thread (no-op if already destroyed).
             super::ignore(unsafe { DestroyWindow(hwnd) });
@@ -816,7 +816,6 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
 
 #[test]
 fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
-    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -855,9 +854,9 @@ fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
     assert!(matches!(destroyed_res, Err(ExternalError::Ignored)));
     t_grab.join().expect("destroyed grab worker panicked");
 
-    // 3. Live HWND whose event loop has exited immediately rejects off-thread grab cleanly.
+    // 3. Live HWND whose event loop has closed immediately rejects off-thread grab cleanly.
     let win2 = Arc::new(lp.create_window(WindowAttributes::default()));
-    lp.active.loop_running.store(false, Ordering::Release);
+    super::event_loop::close_exec_queue(&lp.active.exec_tasks);
     let (closed_tx, closed_rx) = mpsc::channel();
     let win2_bg = Arc::clone(&win2);
     let t_closed = thread::spawn(move || {
@@ -868,4 +867,102 @@ fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
         .expect("closed-loop set_cursor_grab must not block background caller");
     assert!(matches!(closed_res, Err(ExternalError::Ignored)));
     t_closed.join().expect("closed-loop grab worker panicked");
+}
+
+#[test]
+fn concurrent_shutdown_cancels_queued_tasks_before_exit_callbacks_without_hanging() {
+    use std::cell::Cell;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+
+    use crate::backend::PlatformWindow;
+    use crate::event_loop::ExternalError;
+    use crate::window::{CursorGrabMode, WindowAttributes};
+
+    // 1. A task queued before shutdown is cancelled BEFORE `LoopExiting` runs so joining the
+    //    blocked worker inside an exit callback never deadlocks.
+    let mut lp = TestWin32Loop::new();
+    let win = Arc::new(lp.create_window(WindowAttributes::default()));
+    let (done_tx, done_rx) = mpsc::channel();
+    let win_bg = Arc::clone(&win);
+    let worker = thread::spawn(move || {
+        super::ignore(done_tx.send(win_bg.set_cursor_grab(CursorGrabMode::Confined)));
+    });
+    let deadline = now() + Duration::from_secs(3);
+    loop {
+        let queued = lp
+            .active
+            .exec_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|q| !q.is_empty());
+        if queued {
+            break;
+        }
+        assert!(now() < deadline, "timed out waiting for background grab task to enqueue");
+        thread::yield_now();
+    }
+
+    let exited_cleanly = Cell::new(false);
+    {
+        let _guard = TestHandlerGuard(&lp.active.runner_shared);
+        // SAFETY: `_guard` clears the handler before `done_rx` and `exited_cleanly` drop.
+        unsafe {
+            lp.active.runner_shared.set_event_handler(|event| {
+                if matches!(event, super::event_loop::InternalEvent::LoopExiting) {
+                    let res = done_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("queued grab task must wake before LoopExiting");
+                    assert!(matches!(res, Err(ExternalError::Ignored)));
+                    exited_cleanly.set(true);
+                }
+            });
+        }
+        // Mirror `Win32EventLoop::run_app_dyn`: close exec queue strictly BEFORE `loop_destroyed()`.
+        super::event_loop::close_exec_queue(&lp.active.exec_tasks);
+        lp.active.runner_shared.loop_destroyed();
+    }
+    assert!(exited_cleanly.get(), "LoopExiting callback must observe cancelled worker");
+    worker.join().expect("shutdown worker panicked");
+
+    // 2. Concurrent worker storm racing `execute_in_thread_checked` and `set_cursor_grab` against
+    //    `close_exec_queue` always terminates cleanly with zero hangs.
+    let mut lp2 = TestWin32Loop::new();
+    let win2 = Arc::new(lp2.create_window(WindowAttributes::default()));
+    let exec = lp2.active.create_thread_executor();
+    let barrier = Arc::new(Barrier::new(5));
+    let (storm_tx, storm_rx) = mpsc::channel();
+    let mut threads = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let b = Arc::clone(&barrier);
+        let w = Arc::clone(&win2);
+        let ex = exec.clone();
+        let tx = storm_tx.clone();
+        threads.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..32 {
+                if !ex.execute_in_thread_checked(|| {}) {
+                    break;
+                }
+                if matches!(w.set_cursor_grab(CursorGrabMode::Confined), Err(ExternalError::Ignored)) {
+                    break;
+                }
+            }
+            super::ignore(tx.send(()));
+        }));
+    }
+    drop(storm_tx);
+    barrier.wait();
+    lp2.pump_messages();
+    lp2.pump_messages();
+    super::event_loop::close_exec_queue(&lp2.active.exec_tasks);
+    for _ in 0..4 {
+        storm_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("concurrent shutdown worker must not hang");
+    }
+    for t in threads {
+        t.join().expect("concurrent shutdown storm worker panicked");
+    }
 }

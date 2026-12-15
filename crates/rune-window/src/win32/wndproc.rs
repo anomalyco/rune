@@ -40,7 +40,8 @@ use super::dark_mode::try_theme;
 use super::dpi::{handle_dpichanged, handle_getminmaxinfo, handle_sizing};
 use super::event_loop::{
     DESTROY_MSG_ID, EXEC_MSG_ID, EventLoopRunnerShared, InternalEvent,
-    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_CREATED_MSG_ID, ThreadExecFn, USER_EVENT_MSG_ID,
+    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_CREATED_MSG_ID, ThreadExecQueue, USER_EVENT_MSG_ID,
+    drain_exec_queue,
 };
 use super::fullscreen::{handle_windowposchanging, set_skip_taskbar};
 use super::icon::SelectedCursor;
@@ -89,6 +90,7 @@ impl WindowData {
 /// Userdata stored in `GWL_USERDATA` on the cloaked thread-event-target helper HWND.
 pub(crate) struct ThreadMsgTargetData {
     pub(crate) event_loop_runner: EventLoopRunnerShared,
+    pub(crate) exec_tasks: ThreadExecQueue,
     pub(crate) userdata_removed: Cell<bool>,
     pub(crate) recurse_depth: Cell<u32>,
 }
@@ -689,10 +691,7 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
                 0
             }
             _ if msg == EXEC_MSG_ID.get() => {
-                let fn_ptr = std::ptr::with_exposed_provenance_mut::<Box<dyn FnMut()>>(wparam.0);
-                // SAFETY: reclaims closure boxed by `EventLoopThreadExecutor::execute_in_thread`.
-                let mut func: ThreadExecFn = unsafe { Box::from_raw(fn_ptr) };
-                func();
+                drain_exec_queue(&userdata.exec_tasks);
                 0
             }
             // SAFETY: default processing for unhandled helper messages.
