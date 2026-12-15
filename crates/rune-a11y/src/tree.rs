@@ -340,6 +340,9 @@ impl A11yTree {
         &self.tree_info
     }
 
+    #[inline] pub fn toolkit_name(&self) -> &str { self.tree_info.toolkit_name.as_deref().unwrap_or("Rune") }
+    #[inline] pub fn toolkit_version(&self) -> Option<&str> { self.tree_info.toolkit_version.as_deref().filter(|_| self.tree_info.toolkit_name.is_some()) }
+
     #[inline]
     pub fn is_host_focused(&self) -> bool {
         self.is_host_focused

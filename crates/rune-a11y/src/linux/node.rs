@@ -1,0 +1,492 @@
+//! `PlatformNode` and `PlatformRoot` AT-SPI2 object implementations (non-text interfaces).
+
+use core::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
+
+use crate::filter::{FilterResult, common_filter as filter};
+use crate::geometry::Point;
+use crate::model::{NodeId, TreeId};
+use crate::roles::{Action, ActionData, ActionRequest};
+use crate::tree::{A11yTree, NodeRef};
+
+use super::context::{AdapterContext, AppContext};
+use super::table::{TableHeaderAxis, cell_row_index, enclosing_table, table_cell_headers};
+use super::wire::{
+    AtspiAction, AtspiRect, AtspiRole, CacheNode, CoordType, Error, Interface, InterfaceSet, Layer,
+    NodeIdOrRoot, RelationType, Result, ScrollType, State, StateSet,
+    atspi_scroll_type_to_scroll_hint,
+};
+use super::wrapper::NodeWrapper;
+
+#[derive(Clone)]
+pub(crate) struct PlatformNode {
+    context: Weak<AdapterContext>,
+    adapter_id: usize,
+    id: NodeId,
+}
+
+impl PlatformNode {
+    pub(crate) fn new(context: &Arc<AdapterContext>, adapter_id: usize, id: NodeId) -> Self {
+        Self { context: Arc::downgrade(context), adapter_id, id }
+    }
+
+    pub(crate) fn upgrade_context(&self) -> Result<Arc<AdapterContext>> {
+        self.context.upgrade().ok_or(Error::Defunct)
+    }
+
+    pub(crate) fn with_tree_and_context<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&A11yTree, &AdapterContext) -> Result<T>,
+    {
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        f(&tree, &context)
+    }
+
+    pub(crate) fn resolve_with_context<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        self.with_tree_and_context(|tree, context| {
+            let node = tree.node_by_id(self.id).ok_or(Error::Defunct)?;
+            f(node, tree, context)
+        })
+    }
+
+    pub(crate) fn resolve<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve_with_context(|node, _, _| f(node))
+    }
+
+    fn resolve_for_selection_with_context<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, context| {
+            if NodeWrapper(&node).supports_selection() { f(node, tree, context) } else { Err(Error::UnsupportedInterface) }
+        })
+    }
+
+    fn resolve_for_selection<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if NodeWrapper(&node).supports_selection() { f(node) } else { Err(Error::UnsupportedInterface) }
+        })
+    }
+
+    fn do_action_internal<F>(&self, target: NodeId, f: F) -> Result<()>
+    where
+        F: FnOnce(&A11yTree, &AdapterContext, NodeId, TreeId) -> ActionRequest,
+    {
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        let (target_node, target_tree) = tree.locate_node(target).ok_or(Error::Defunct)?;
+        let request = f(&tree, &context, target_node, target_tree);
+        drop(tree);
+        context.do_action(request);
+        Ok(())
+    }
+
+    pub(crate) fn adapter_id(&self) -> usize { self.adapter_id }
+    pub(crate) fn id(&self) -> NodeId { self.id }
+    pub(crate) fn name(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).name().unwrap_or_default())) }
+    pub(crate) fn description(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).description().unwrap_or_default())) }
+    pub(crate) fn accessible_id(&self) -> Result<String> { self.resolve(|n| Ok(n.author_id().unwrap_or_default().to_string())) }
+    pub(crate) fn role(&self) -> Result<AtspiRole> { self.resolve(|n| Ok(NodeWrapper(&n).role())) }
+    pub(crate) fn localized_role_name(&self) -> Result<String> { self.resolve(|n| Ok(n.role_description().unwrap_or_default().to_string())) }
+    pub(crate) fn attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).attributes())) }
+    pub(crate) fn document_attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).document_attributes())) }
+    pub(crate) fn document_attribute_value(&self, name: &str) -> Result<String> {
+        self.resolve(|n| Ok(NodeWrapper(&n).document_attribute_value(name).unwrap_or_default()))
+    }
+    #[cfg(test)] pub(crate) fn supports_editable_text(&self) -> Result<bool> { self.resolve(|n| Ok(NodeWrapper(&n).supports_editable_text())) }
+    #[cfg(test)] pub(crate) fn supports_text(&self) -> Result<bool> { self.resolve(|n| Ok(NodeWrapper(&n).supports_text())) }
+    pub(crate) fn interfaces(&self) -> Result<InterfaceSet> { self.resolve(|n| Ok(NodeWrapper(&n).interfaces())) }
+    pub(crate) fn n_actions(&self) -> Result<i32> { self.resolve(|n| Ok(NodeWrapper(&n).n_actions())) }
+    pub(crate) fn action_name(&self, index: i32) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).get_action_name(index))) }
+
+    pub(crate) fn parent(&self) -> Result<NodeIdOrRoot> {
+        self.resolve(|node| {
+            Ok(node.filtered_parent(&filter).map_or(NodeIdOrRoot::Root, |p| NodeIdOrRoot::Node(p.id())))
+        })
+    }
+
+    pub(crate) fn child_count(&self) -> Result<i32> {
+        self.resolve(|node| i32::try_from(node.filtered_children(&filter).count()).map_err(|_| Error::TooManyChildren))
+    }
+
+    pub(crate) fn table_cell_position(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let to_i32 = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
+            Ok((to_i32(cell_row_index(&node)), to_i32(node.data().column_index())))
+        })
+    }
+
+    pub(crate) fn table_cell_span(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let to_i32 = |v: Option<usize>| i32::try_from(v.unwrap_or(1).max(1)).unwrap_or(i32::MAX);
+            Ok((to_i32(d.row_span()), to_i32(d.column_span())))
+        })
+    }
+
+    pub(crate) fn table_cell_table(&self) -> Result<Option<NodeId>> {
+        self.resolve(|node| Ok(enclosing_table(&node).map(|t| t.id())))
+    }
+
+    pub(crate) fn table_cell_column_header_cells(&self) -> Result<Vec<NodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Column)))
+    }
+
+    pub(crate) fn table_cell_row_header_cells(&self) -> Result<Vec<NodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
+    }
+
+    pub(crate) fn child_at_index(&self, index: usize) -> Result<Option<NodeId>> {
+        self.resolve(|node| Ok(node.filtered_children(&filter).nth(index).map(|c| c.id())))
+    }
+
+    pub(crate) fn map_children<T, I>(&self, f: impl Fn(NodeId) -> I) -> Result<T>
+    where
+        T: FromIterator<I>,
+    {
+        self.resolve(|node| Ok(node.filtered_children(&filter).map(|c| f(c.id())).collect()))
+    }
+
+    pub(crate) fn index_in_parent(&self) -> Result<i32> {
+        self.resolve_with_context(|node, _, context| {
+            if node.filtered_parent(&filter).is_some() {
+                i32::try_from(node.preceding_filtered_siblings(&filter).count()).map_err(|_| Error::IndexOutOfRange)
+            } else {
+                let idx = context.read_app_context().adapter_index(self.adapter_id).map_err(|_| Error::Defunct)?;
+                i32::try_from(idx).map_err(|_| Error::IndexOutOfRange)
+            }
+        })
+    }
+
+    pub(crate) fn cache_node(&self) -> Result<CacheNode> {
+        self.resolve_with_context(|node, tree, context| {
+            let index_in_parent = if node.filtered_parent(&filter).is_some() {
+                i32::try_from(node.preceding_filtered_siblings(&filter).count()).map_err(|_| Error::IndexOutOfRange)?
+            } else {
+                let idx = context.read_app_context().adapter_index(self.adapter_id).map_err(|_| Error::Defunct)?;
+                i32::try_from(idx).map_err(|_| Error::IndexOutOfRange)?
+            };
+            let child_count = i32::try_from(node.filtered_children(&filter).count()).map_err(|_| Error::TooManyChildren)?;
+            Ok(NodeWrapper(&node).cache_node(self.adapter_id, index_in_parent, child_count, tree.focus().is_some()))
+        })
+    }
+
+    pub(crate) fn relation_set<T>(&self, f: impl Fn(NodeId) -> T) -> Result<HashMap<RelationType, Vec<T>>> {
+        self.resolve(|node| {
+            let mut relations = HashMap::new();
+            let controls: Vec<_> = node
+                .controls()
+                .filter(|c| filter(c) == FilterResult::Include)
+                .map(|c| f(c.id()))
+                .collect();
+            if !controls.is_empty() {
+                relations.insert(RelationType::ControllerFor, controls);
+            }
+            Ok(relations)
+        })
+    }
+
+    pub(crate) fn state(&self) -> StateSet {
+        self.resolve_with_context(|node, tree, _| Ok(NodeWrapper(&node).state(tree.focus().is_some())))
+            .unwrap_or_else(|_| State::Defunct.into())
+    }
+
+    pub(crate) fn actions(&self) -> Result<Vec<AtspiAction>> {
+        self.resolve(|node| {
+            let wrapper = NodeWrapper(&node);
+            let n = wrapper.n_actions().max(0) as usize;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(AtspiAction {
+                    localized_name: wrapper.get_action_name(i as i32),
+                    description: String::new(),
+                    key_binding: String::new(),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub(crate) fn do_action(&self, index: i32) -> Result<bool> {
+        if index < 0 { return Ok(false); }
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        let node = tree.node_by_id(self.id).ok_or(Error::Defunct)?;
+        let clickable = node.is_clickable(&filter);
+        let request = if clickable && index == 0 {
+            let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
+            ActionRequest { action: Action::Click, target_tree, target_node, data: None }
+        } else if node.supports_action(Action::CustomAction, &filter) {
+            let custom_idx = (index - i32::from(clickable)) as usize;
+            let Some(ca) = node.data().custom_actions().get(custom_idx) else { return Ok(false); };
+            let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
+            ActionRequest { action: Action::CustomAction, target_tree, target_node, data: Some(ActionData::CustomAction(ca.id)) }
+        } else {
+            return Ok(false);
+        };
+        drop(tree);
+        context.do_action(request);
+        Ok(true)
+    }
+
+    pub(crate) fn contains(&self, x: i32, y: i32, coord_type: CoordType) -> Result<bool> {
+        self.resolve_with_context(|node, _, context| {
+            let wb = context.read_root_window_bounds();
+            Ok(NodeWrapper(&node)
+                .extents(&wb, coord_type)
+                .is_some_and(|e| e.contains(Point::new(f64::from(x), f64::from(y)))))
+        })
+    }
+
+    pub(crate) fn accessible_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<Option<NodeId>> {
+        self.resolve_with_context(|node, _, context| {
+            let wb = context.read_root_window_bounds();
+            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let pt = node.transform().inverse() * pt;
+            Ok(node.node_at_point(pt, &filter).map(|hit| hit.id()))
+        })
+    }
+
+    pub(crate) fn extents(&self, coord_type: CoordType) -> Result<AtspiRect> {
+        self.resolve_with_context(|node, _, context| {
+            let wb = context.read_root_window_bounds();
+            Ok(NodeWrapper(&node).extents(&wb, coord_type).map_or(AtspiRect::INVALID, AtspiRect::from))
+        })
+    }
+
+    pub(crate) fn layer(&self) -> Result<Layer> {
+        self.resolve(|node| Ok(if NodeWrapper(&node).role() == AtspiRole::Window { Layer::Window } else { Layer::Widget }))
+    }
+
+    pub(crate) fn grab_focus(&self) -> Result<bool> {
+        self.do_action_internal(self.id, |_, _, target_node, target_tree| {
+            ActionRequest { action: Action::Focus, target_tree, target_node, data: None }
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn scroll_to(&self, scroll_type: ScrollType) -> Result<bool> {
+        self.do_action_internal(self.id, |_, _, target_node, target_tree| ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree,
+            target_node,
+            data: atspi_scroll_type_to_scroll_hint(scroll_type).map(ActionData::ScrollHint),
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn scroll_to_point(&self, coord_type: CoordType, x: i32, y: i32) -> Result<bool> {
+        self.resolve_with_context(|node, tree, context| {
+            let wb = context.read_root_window_bounds();
+            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), node.filtered_parent(&filter), coord_type);
+            let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest { action: Action::ScrollToPoint, target_tree, target_node, data: Some(ActionData::ScrollToPoint(pt)) });
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn set_text_contents(&self, value: &str) -> Result<bool> {
+        self.resolve_with_context(|node, tree, context| {
+            if node.is_read_only() { return Ok(false); }
+            let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest { action: Action::SetValue, target_tree, target_node, data: Some(ActionData::Value(value.into())) });
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn n_anchors(&self) -> Result<i32> { self.resolve(|n| Ok(i32::from(n.url().is_some()))) }
+    pub(crate) fn hyperlink_start_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
+    pub(crate) fn hyperlink_end_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
+    pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> { self.resolve(|_| Ok((index == 0).then_some(self.id))) }
+    pub(crate) fn uri(&self, index: i32) -> Result<String> {
+        self.resolve(|n| Ok(if index == 0 { n.url().map(str::to_string).unwrap_or_default() } else { String::new() }))
+    }
+    pub(crate) fn hyperlink_is_valid(&self) -> Result<bool> { self.resolve(|n| Ok(n.url().is_some())) }
+
+    pub(crate) fn image_description(&self) -> Result<String> { self.description() }
+    pub(crate) fn image_extents(&self, coord_type: CoordType) -> Result<AtspiRect> { self.extents(coord_type) }
+    pub(crate) fn image_position(&self, coord_type: CoordType) -> Result<(i32, i32)> { let e = self.image_extents(coord_type)?; Ok((e.x, e.y)) }
+    pub(crate) fn image_size(&self) -> Result<(i32, i32)> { let e = self.image_extents(CoordType::Window)?; Ok((e.width, e.height)) }
+
+    pub(crate) fn n_selected_children(&self) -> Result<i32> {
+        self.resolve_for_selection(|node| {
+            i32::try_from(node.items(filter).filter(|i| i.is_selected() == Some(true)).count()).map_err(|_| Error::TooManyChildren)
+        })
+    }
+
+    pub(crate) fn selected_child(&self, idx: usize) -> Result<Option<NodeId>> {
+        self.resolve_for_selection(|node| Ok(node.items(filter).filter(|i| i.is_selected() == Some(true)).nth(idx).map(|i| i.id())))
+    }
+
+    pub(crate) fn select_child(&self, child_index: usize) -> Result<bool> {
+        self.resolve_for_selection_with_context(|node, tree, context| {
+            let child = node.filtered_children(filter).nth(child_index).ok_or(Error::Defunct)?;
+            if child.is_selected() == Some(true) {
+                Ok(true)
+            } else if child.is_selectable() && child.is_clickable(&filter) {
+                let (target_node, target_tree) = tree.locate_node(child.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub(crate) fn deselect_selected_child(&self, selected_child_index: usize) -> Result<bool> {
+        self.resolve_for_selection_with_context(|node, tree, context| {
+            let child = node.items(filter).filter(|c| c.is_selected() == Some(true)).nth(selected_child_index).ok_or(Error::Defunct)?;
+            if child.is_clickable(&filter) {
+                let (target_node, target_tree) = tree.locate_node(child.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub(crate) fn is_child_selected(&self, child_index: usize) -> Result<bool> {
+        self.resolve_for_selection(|node| {
+            node.filtered_children(filter).nth(child_index).map(|c| c.is_item_like() && c.is_selected() == Some(true)).ok_or(Error::Defunct)
+        })
+    }
+
+    pub(crate) fn select_all(&self) -> Result<bool> { Ok(false) }
+    pub(crate) fn clear_selection(&self) -> Result<bool> { Ok(false) }
+
+    pub(crate) fn deselect_child(&self, child_index: usize) -> Result<bool> {
+        self.resolve_for_selection_with_context(|node, tree, context| {
+            let child = node.filtered_children(filter).nth(child_index).ok_or(Error::Defunct)?;
+            if child.is_selected() == Some(false) {
+                Ok(true)
+            } else if child.is_selectable() && child.is_clickable(&filter) {
+                let (target_node, target_tree) = tree.locate_node(child.id()).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub(crate) fn minimum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.min_numeric_value().unwrap_or(f64::MIN))) }
+    pub(crate) fn maximum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.max_numeric_value().unwrap_or(f64::MAX))) }
+    pub(crate) fn minimum_increment(&self) -> Result<f64> { self.resolve(|n| Ok(n.numeric_value_step().unwrap_or(0.0))) }
+    pub(crate) fn current_value(&self) -> Result<f64> { self.resolve(|n| Ok(NodeWrapper(&n).current_value().unwrap_or(0.0))) }
+    pub(crate) fn set_current_value(&self, value: f64) -> Result<()> {
+        self.do_action_internal(self.id, |_, _, target_node, target_tree| ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(ActionData::NumericValue(value)),
+        })
+    }
+}
+
+impl PartialEq for PlatformNode {
+    fn eq(&self, other: &Self) -> bool { self.adapter_id == other.adapter_id && self.id == other.id }
+}
+impl Eq for PlatformNode {}
+impl Hash for PlatformNode {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.adapter_id.hash(state); self.id.hash(state); }
+}
+
+#[derive(Clone)]
+pub(crate) struct PlatformRoot {
+    app_context: Weak<RwLock<AppContext>>,
+}
+
+impl PlatformRoot {
+    pub(crate) fn new(app_context: &Arc<RwLock<AppContext>>) -> Self {
+        Self { app_context: Arc::downgrade(app_context) }
+    }
+
+    fn resolve_app_context<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(RwLockReadGuard<'a, AppContext>) -> Result<T>,
+    {
+        let app_context = self.app_context.upgrade().ok_or(Error::Defunct)?;
+        let guard = app_context.read().unwrap();
+        f(guard)
+    }
+
+    pub(crate) fn name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.name.clone().unwrap_or_default())) }
+    pub(crate) fn description(&self) -> Result<String> { Ok(String::new()) }
+    pub(crate) fn child_count(&self) -> Result<i32> {
+        self.resolve_app_context(|c| i32::try_from(c.adapters.len()).map_err(|_| Error::TooManyChildren))
+    }
+    pub(crate) fn interfaces(&self) -> InterfaceSet { InterfaceSet::new(Interface::Accessible) | InterfaceSet::new(Interface::Application) }
+    pub(crate) fn role(&self) -> AtspiRole { AtspiRole::Application }
+    pub(crate) fn index_in_parent(&self) -> i32 { -1 }
+    pub(crate) fn state(&self) -> StateSet { StateSet::empty() }
+    pub(crate) fn toolkit_name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_name.clone().unwrap_or_default())) }
+    pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.clone().unwrap_or_default())) }
+    pub(crate) fn id(&self) -> Result<i32> { self.resolve_app_context(|c| Ok(c.id.unwrap_or(-1))) }
+
+    pub(crate) fn set_id(&mut self, id: i32) -> Result<()> {
+        let app_context = self.app_context.upgrade().ok_or(Error::Defunct)?;
+        app_context.write().unwrap().id = Some(id);
+        Ok(())
+    }
+
+    pub(crate) fn child_id_at_index(&self, index: usize) -> Result<Option<(usize, NodeId)>> {
+        self.resolve_app_context(|c| Ok(c.adapters.get(index).map(|(id, ctx)| (*id, ctx.read_tree().root_id()))))
+    }
+
+    pub(crate) fn map_child_ids<T, I>(&self, f: impl Fn((usize, NodeId)) -> I) -> Result<T>
+    where
+        T: FromIterator<I>,
+    {
+        self.resolve_app_context(|c| Ok(c.adapters.iter().map(|(id, ctx)| f((*id, ctx.read_tree().root_id()))).collect()))
+    }
+
+    pub(crate) fn map_descendant_cache_nodes<T, I>(&self, f: impl Fn(CacheNode) -> I) -> Result<T>
+    where
+        T: FromIterator<I>,
+    {
+        fn collect<I>(
+            node: NodeRef<'_>,
+            index_in_parent: i32,
+            adapter_id: usize,
+            window_focused: bool,
+            f: &impl Fn(CacheNode) -> I,
+            out: &mut Vec<Result<I>>,
+        ) {
+            let children: Vec<_> = node.filtered_children(&filter).collect();
+            let Ok(child_count) = i32::try_from(children.len()) else { out.push(Err(Error::TooManyChildren)); return; };
+            out.push(Ok(f(NodeWrapper(&node).cache_node(adapter_id, index_in_parent, child_count, window_focused))));
+            for (i, child) in children.into_iter().enumerate() {
+                let Ok(idx) = i32::try_from(i) else { out.push(Err(Error::IndexOutOfRange)); return; };
+                collect(child, idx, adapter_id, window_focused, f, out);
+            }
+        }
+        self.resolve_app_context(|context| {
+            let mut results = Vec::new();
+            for (slot, (adapter_id, ctx)) in context.adapters.iter().enumerate() {
+                let tree = ctx.read_tree();
+                let idx = i32::try_from(slot).map_err(|_| Error::IndexOutOfRange)?;
+                collect(tree.root(), idx, *adapter_id, tree.focus().is_some(), &f, &mut results);
+            }
+            results.into_iter().collect()
+        })
+    }
+}
+
+impl PartialEq for PlatformRoot {
+    fn eq(&self, other: &Self) -> bool { self.app_context.ptr_eq(&other.app_context) }
+}
+impl Hash for PlatformRoot {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.app_context.as_ptr().hash(state); }
+}
