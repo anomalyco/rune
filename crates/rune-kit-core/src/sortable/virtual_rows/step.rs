@@ -12,6 +12,7 @@ use super::measure::{VirtualDragSnapshot, VirtualMeasure};
 pub(super) struct VirtualDragSource<'a> {
     pub snap: VirtualDragSnapshot,
     pub vm: &'a VirtualMeasure,
+    pub allowed: bool,
 }
 
 impl DragSource for VirtualDragSource<'_> {
@@ -51,6 +52,9 @@ impl DragSource for VirtualDragSource<'_> {
         check_drop_onto: bool,
         hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget {
+        if !self.allowed {
+            return ResolvedDragTarget::Gap { target: None, noop: true };
+        }
         self.vm.resolve_drag_target(
             from_index,
             item_id,

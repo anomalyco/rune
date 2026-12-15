@@ -317,6 +317,16 @@ impl SortableState {
         layout: &SortableLayout,
         labels: Option<&LabelsFn>,
     ) -> Effects<SortableEffect> {
+        self.step_with_confinement(event, layout, labels, None)
+    }
+
+    pub(crate) fn step_with_confinement(
+        &mut self,
+        event: SortableEvent,
+        layout: &SortableLayout,
+        labels: Option<&LabelsFn>,
+        allowed_groups: Option<&[bool]>,
+    ) -> Effects<SortableEffect> {
         match event {
             SortableEvent::PointerDown { item_id, item_label, group, index, point, grab_offset } => {
                 let rect = find_item_rect(layout, group.as_deref(), index, &item_id);
@@ -356,13 +366,13 @@ impl SortableState {
                 Effects::one(SortableEffect::Announce(msg))
             }
 
-            SortableEvent::KeyboardStep(step) => self.step_keyboard_move(step, layout, labels),
+            SortableEvent::KeyboardStep(step) => self.step_keyboard_move(step, layout, labels, allowed_groups),
 
             SortableEvent::KeyboardDirectMove { item_id, item_label, group, index, step } => {
-                self.step_keyboard_direct(item_id, item_label, group, index, step, layout, labels)
+                self.step_keyboard_direct(item_id, item_label, group, index, step, layout, labels, allowed_groups)
             }
 
-            SortableEvent::KeyboardCommit => self.step_keyboard_commit(layout, labels),
+            SortableEvent::KeyboardCommit => self.step_keyboard_commit(layout, labels, allowed_groups),
 
             SortableEvent::Cancel => self.step_cancel(labels),
         }
