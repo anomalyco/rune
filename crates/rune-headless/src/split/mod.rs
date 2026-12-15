@@ -1,10 +1,10 @@
 //! Deterministic headless control and call recording for `#[rune::split]` boundaries.
 //!
 //! On native targets, `#[rune::split]` functions normally execute their bodies immediately through
-//! [`rune::split::hook::dispatch`]. This module installs a thread-scoped async split hook so
-//! headless [`rune::Runtime`] tests can hold split points pending, inject typed [`SplitError`]
-//! failures, release held calls, and assert which logical split chunks a flow touched — all on the
-//! headless virtual clock with zero browser or wall-clock sleeps.
+//! [`rune::split::hook::dispatch`]. This module installs a thread-scoped async split hook via
+//! [`scope`] so headless [`rune::Runtime`] tests can hold split points pending, inject typed
+//! [`SplitError`] failures, release held calls, and assert which logical split chunks a flow
+//! touched — all on the headless virtual clock with zero browser or wall-clock sleeps.
 //!
 //! ```no_run
 //! use rune_headless::split::{self, SplitError};
@@ -51,7 +51,6 @@ struct SplitController {
     pending: HashMap<String, VecDeque<ParkedCall>>,
     calls: Vec<&'static str>,
     runtime_waker: Option<rune::Waker>,
-    hook_guard: Option<SplitHookGuard>,
 }
 
 impl SplitController {
@@ -63,7 +62,6 @@ impl SplitController {
             pending: HashMap::new(),
             calls: Vec::new(),
             runtime_waker: None,
-            hook_guard: None,
         }
     }
 
@@ -159,12 +157,22 @@ impl Future for HookCallFuture {
                 Poll::Ready(result.take().expect("split hook future polled after completion"))
             }
             Self::Parked { slot, settled, .. } => {
-                let mut inner = slot.borrow_mut();
-                if let Some(result) = inner.result.take() {
+                // Clone before borrowing and drop any replaced waker after releasing the borrow so
+                // re-entrant `Waker::clone` / `Waker::drop` implementations cannot panic.
+                let new_waker = cx.waker().clone();
+                let (outcome, prev_waker) = {
+                    let mut inner = slot.borrow_mut();
+                    if let Some(result) = inner.result.take() {
+                        (Some(result), None)
+                    } else {
+                        (None, inner.waker.replace(new_waker))
+                    }
+                };
+                drop(prev_waker);
+                if let Some(result) = outcome {
                     *settled = true;
                     Poll::Ready(result)
                 } else {
-                    inner.waker = Some(cx.waker().clone());
                     Poll::Pending
                 }
             }
@@ -205,59 +213,80 @@ fn on_split_call(logical_name: &'static str) -> HookCallFuture {
     CONTROLLER.with(|cell| cell.borrow_mut().on_call(logical_name))
 }
 
-fn ensure_hook_installed() {
-    let installed = CONTROLLER.with(|cell| cell.borrow().hook_guard.is_some());
-    if installed {
-        return;
+fn settle_calls_ok(calls: impl IntoIterator<Item = ParkedCall>, wake_rt: Option<rune::Waker>) {
+    let mut task_wakers = Vec::new();
+    let mut settled_any = false;
+    for call in calls {
+        settled_any = true;
+        let waker = {
+            let mut slot = call.slot.borrow_mut();
+            slot.result = Some(Ok(()));
+            slot.waker.take()
+        };
+        if let Some(waker) = waker {
+            task_wakers.push(waker);
+        }
     }
-    let guard = hook::install_async(on_split_call);
-    let prev = CONTROLLER.with(|cell| cell.borrow_mut().hook_guard.replace(guard));
-    drop(prev);
+
+    for waker in task_wakers {
+        waker.wake();
+    }
+    if settled_any {
+        if let Some(waker) = wake_rt {
+            waker();
+        }
+    }
 }
 
 /// Thread-scoped RAII guard installed by [`scope`].
 ///
-/// Dropping the guard — including while unwinding from a test panic — calls [`reset`], clearing all
-/// held names, queued failures, pending calls, recorded call history, and the active split hook.
+/// Owns the underlying [`SplitHookGuard`] on the stack so it is always dropped before thread-local
+/// storage teardown, including while unwinding from a test panic. Dropping the guard calls
+/// [`reset`] and then restores the previous split hook.
 pub struct SplitScope {
+    hook_guard: Option<SplitHookGuard>,
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
 impl fmt::Debug for SplitScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SplitScope").finish()
+        f.debug_struct("SplitScope")
+            .field("installed", &self.hook_guard.is_some())
+            .finish()
     }
 }
 
 impl Drop for SplitScope {
     fn drop(&mut self) {
+        let guard = self.hook_guard.take();
         reset();
+        drop(guard);
     }
 }
 
-/// Resets any prior thread-local split state, installs the headless async split hook, and returns
-/// a [`SplitScope`] guard that cleans up automatically on drop.
+/// Resets any prior thread-local split state, installs the headless async split hook for the
+/// lifetime of the returned [`SplitScope`], and cleans up automatically on drop.
+///
+/// Hold the returned guard for the duration of the test before calling [`hold`], [`fail`],
+/// [`fail_next`], or [`release`].
 #[must_use = "hold the scope guard for the duration of the test"]
 pub fn scope() -> SplitScope {
     reset();
-    ensure_hook_installed();
+    let hook_guard = hook::install_async(on_split_call);
     SplitScope {
+        hook_guard: Some(hook_guard),
         _not_send_sync: PhantomData,
     }
 }
 
-/// Holds future calls to `name` in a pending state until settled by [`fail`] or [`release`].
+/// Holds future calls to `name` in a pending state until settled by [`fail`], [`release`], or
+/// [`reset`].
 ///
-/// Calling `hold` while no [`scope`] is active installs the headless split hook automatically.
+/// Requires an active [`SplitScope`] from [`scope`] to intercept `#[rune::split]` calls.
 pub fn hold(name: &str) {
-    let needs_hook = CONTROLLER.with(|cell| {
-        let mut ctrl = cell.borrow_mut();
-        ctrl.held.insert(name.to_owned());
-        ctrl.hook_guard.is_none()
+    CONTROLLER.with(|cell| {
+        cell.borrow_mut().held.insert(name.to_owned());
     });
-    if needs_hook {
-        ensure_hook_installed();
-    }
 }
 
 /// Fails `name` with `error`.
@@ -266,25 +295,23 @@ pub fn hold(name: &str) {
 /// `Err(error)` and wakes its task waker plus any registered runtime waker outside the controller
 /// borrow (leaving `name` held for subsequent retries). Otherwise queues `error` so the next call
 /// to `name` fails immediately without running its body.
+///
+/// Requires an active [`SplitScope`] from [`scope`] to intercept `#[rune::split]` calls.
 pub fn fail(name: &str, error: SplitError) {
     let mut pending_err = Some(error);
     let mut settled_call: Option<ParkedCall> = None;
     let mut wake_rt: Option<rune::Waker> = None;
 
-    let needs_hook = CONTROLLER.with(|cell| {
+    CONTROLLER.with(|cell| {
         let mut ctrl = cell.borrow_mut();
         if let Some(call) = ctrl.pop_pending(name) {
             settled_call = Some(call);
             wake_rt = ctrl.runtime_waker.clone();
-            false
-        } else {
-            if let Some(err) = pending_err.take() {
-                ctrl.queued_failures
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push_back(err);
-            }
-            ctrl.hook_guard.is_none()
+        } else if let Some(err) = pending_err.take() {
+            ctrl.queued_failures
+                .entry(name.to_owned())
+                .or_default()
+                .push_back(err);
         }
     });
 
@@ -303,24 +330,20 @@ pub fn fail(name: &str, error: SplitError) {
         if let Some(waker) = wake_rt {
             waker();
         }
-    } else if needs_hook {
-        ensure_hook_installed();
     }
 }
 
 /// Queues `error` to fail the next call to `name` without disturbing any currently held calls.
+///
+/// Requires an active [`SplitScope`] from [`scope`] to intercept `#[rune::split]` calls.
 pub fn fail_next(name: &str, error: SplitError) {
-    let needs_hook = CONTROLLER.with(|cell| {
-        let mut ctrl = cell.borrow_mut();
-        ctrl.queued_failures
+    CONTROLLER.with(|cell| {
+        cell.borrow_mut()
+            .queued_failures
             .entry(name.to_owned())
             .or_default()
             .push_back(error);
-        ctrl.hook_guard.is_none()
     });
-    if needs_hook {
-        ensure_hook_installed();
-    }
 }
 
 /// Clears the hold on `name`, settles every waiting call to `name` with `Ok(())`, and wakes all
@@ -336,24 +359,11 @@ pub fn release(name: &str) {
         (calls, wake_rt)
     });
 
-    let mut task_wakers = Vec::with_capacity(calls.len());
-    for call in calls {
-        let mut slot = call.slot.borrow_mut();
-        slot.result = Some(Ok(()));
-        if let Some(waker) = slot.waker.take() {
-            task_wakers.push(waker);
-        }
-    }
-
-    for waker in task_wakers {
-        waker.wake();
-    }
-    if let Some(waker) = wake_rt {
-        waker();
-    }
+    settle_calls_ok(calls, wake_rt);
 }
 
-/// Registers a [`rune::Waker`] invoked whenever [`fail`] or [`release`] settles a parked call.
+/// Registers a [`rune::Waker`] invoked whenever [`fail`], [`release`], or [`reset`] settles a
+/// parked call.
 pub fn set_waker(waker: rune::Waker) {
     let prev = CONTROLLER.with(|cell| cell.borrow_mut().runtime_waker.replace(waker));
     drop(prev);
@@ -380,13 +390,14 @@ pub fn clear_calls() {
     CONTROLLER.with(|cell| cell.borrow_mut().calls.clear());
 }
 
-/// Returns `true` if `name` has been invoked at least once since the last [`scope`] or
-/// [`clear_calls`].
+/// Returns `true` if `name` has been invoked at least once since the last [`scope`], [`reset`],
+/// or [`clear_calls`].
 pub fn called(name: &str) -> bool {
     CONTROLLER.with(|cell| cell.borrow().calls.iter().any(|&entry| entry == name))
 }
 
-/// Returns how many times `name` has been invoked since the last [`scope`] or [`clear_calls`].
+/// Returns how many times `name` has been invoked since the last [`scope`], [`reset`], or
+/// [`clear_calls`].
 pub fn call_count(name: &str) -> usize {
     CONTROLLER.with(|cell| {
         cell.borrow()
@@ -407,27 +418,28 @@ pub fn pending_count(name: &str) -> usize {
     CONTROLLER.with(|cell| cell.borrow().pending.get(name).map_or(0, VecDeque::len))
 }
 
-/// Resets all thread-local split state and uninstalls the active headless split hook.
+/// Resets all thread-local split state (`held`, queued failures, pending calls, call history, and
+/// runtime waker).
+///
+/// Any parked futures that are still alive are settled with `Ok(())` and woken outside the
+/// controller borrow so they resolve cleanly instead of hanging indefinitely. Active
+/// [`SplitScope`] guards keep the hook installed until dropped.
 pub fn reset() {
-    let (old_pending, old_waker, guard) = CONTROLLER
+    let (old_pending, old_waker) = CONTROLLER
         .try_with(|cell| {
             let Ok(mut ctrl) = cell.try_borrow_mut() else {
-                return (HashMap::new(), None, None);
+                return (HashMap::new(), None);
             };
             ctrl.held.clear();
             ctrl.queued_failures.clear();
             ctrl.calls.clear();
             let old_pending = std::mem::take(&mut ctrl.pending);
             let old_waker = ctrl.runtime_waker.take();
-            let guard = ctrl.hook_guard.take();
-            (old_pending, old_waker, guard)
+            (old_pending, old_waker)
         })
         .unwrap_or_default();
 
-    // Drop parked futures, user wakers, and the hook guard strictly outside the RefCell borrow.
-    drop(old_pending);
-    drop(old_waker);
-    drop(guard);
+    settle_calls_ok(old_pending.into_values().flatten(), old_waker);
 }
 
 #[cfg(test)]

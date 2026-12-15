@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker as TaskWaker};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use crate::split;
 
 const INSPECTOR_WAKE: WakeKey = WakeKey::new(901);
 const PREQUEUED_WAKE: WakeKey = WakeKey::new(902);
+const UNWIND_SENTINEL: &str = "intentional split scope unwind";
 
 static PREQUEUED_BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
 
@@ -39,6 +40,22 @@ struct CountingTaskWake(Arc<AtomicUsize>);
 impl Wake for CountingTaskWake {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct ReentrantReleaseWake {
+    target: &'static str,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Wake for ReentrantReleaseWake {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for ReentrantReleaseWake {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        split::release(self.target);
     }
 }
 
@@ -99,6 +116,39 @@ impl TestApp {
         }
     }
 
+    fn start(&mut self, tx: &mut Tx) -> bool {
+        let mut started = None;
+        let changed = start_slot(&mut self.inspector, self.wake_key, tx, |_, completer| {
+            started = Some(completer);
+        });
+        if let Some(completer) = started {
+            self.launch(completer);
+        }
+        changed
+    }
+
+    fn retry(&mut self, tx: &mut Tx) -> bool {
+        let mut started = None;
+        let changed = retry_slot(&mut self.inspector, self.wake_key, tx, |_, completer| {
+            started = Some(completer);
+        });
+        if let Some(completer) = started {
+            self.launch(completer);
+        }
+        changed
+    }
+
+    fn drive(&mut self, tx: &mut Tx) -> bool {
+        let mut started = None;
+        let changed = drive_slot(&mut self.inspector, self.wake_key, tx, |_, completer| {
+            started = Some(completer);
+        });
+        if let Some(completer) = started {
+            self.launch(completer);
+        }
+        changed
+    }
+
     fn launch(&mut self, completer: LazyCompleter<String, SplitError>) {
         self.starts += 1;
         // Dropping any superseded future cancels its parked split entry immediately.
@@ -154,10 +204,7 @@ fn test_view(s: &TestApp, _: &mut Cx<TestApp>) -> El {
                     el().key("retry")
                         .size(80.0, 28.0)
                         .on_press(|s: &mut TestApp, tx: &mut Tx| {
-                            let wake_key = s.wake_key;
-                            retry_slot(&mut s.inspector, wake_key, tx, |_, completer| {
-                                s.launch(completer);
-                            });
+                            let _changed = s.retry(tx);
                         }),
                 )
         })
@@ -168,10 +215,7 @@ fn test_view(s: &TestApp, _: &mut Cx<TestApp>) -> El {
 
 fn test_poll(s: &mut TestApp, _now: f64, tx: &mut Tx) -> bool {
     s.poll_in_flight();
-    let wake_key = s.wake_key;
-    let changed = drive_slot(&mut s.inspector, wake_key, tx, |_, completer| {
-        s.launch(completer);
-    });
+    let changed = s.drive(tx);
     if s.in_flight
         .as_ref()
         .is_some_and(|job| !job.completer.is_current())
@@ -219,10 +263,7 @@ fn headless_split_held_fail_retry_release_and_call_recording() {
 
     // Open inspector while held -> renders placeholder and parks attempt 1.
     rt.update(|s, tx| {
-        let changed = start_slot(&mut s.inspector, INSPECTOR_WAKE, tx, |_, completer| {
-            s.launch(completer);
-        });
-        assert!(changed);
+        assert!(s.start(tx));
     });
     rt.frame(0.25);
     assert_eq!(status_text(&rt).as_deref(), Some("loading inspector..."));
@@ -320,10 +361,7 @@ fn headless_split_virtual_clock_deadline_and_exponential_backoff() {
 
     rt.frame(0.0);
     rt.update(|s, tx| {
-        let changed = start_slot(&mut s.inspector, INSPECTOR_WAKE, tx, |_, completer| {
-            s.launch(completer);
-        });
-        assert!(changed);
+        assert!(s.start(tx));
     });
     rt.frame(0.0);
     assert_eq!(status_text(&rt).as_deref(), Some("loading inspector..."));
@@ -381,55 +419,62 @@ fn headless_split_virtual_clock_deadline_and_exponential_backoff() {
 }
 
 #[test]
-fn prequeued_compile_error_skips_body_and_scope_unwind_restores_hook() {
+fn prequeued_compile_error_skips_body_without_running_split_fn() {
     PREQUEUED_BODY_RUNS.store(0, Ordering::SeqCst);
 
+    let _split = split::scope();
+    assert!(hook::is_installed());
+
+    // Pre-queue a Compile failure before any call starts.
+    split::fail("prequeued", SplitError::Compile);
+
+    let (slot_waker, _) = counting_runtime_waker();
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(2)))
+        .with_max_retries(0);
+    let mut rt = Runtime::new(
+        TestApp::new_prequeued(opts, slot_waker),
+        test_view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(test_poll);
+
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        assert!(s.start(tx));
+    });
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.inspector.error(),
+        Some(&LazyError::Load(SplitError::Compile))
+    );
+    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(
+        PREQUEUED_BODY_RUNS.load(Ordering::SeqCst),
+        0,
+        "pre-queued failure must short-circuit before running the split body"
+    );
+    assert_eq!(split::take_calls(), vec!["prequeued"]);
+    assert!(split::calls().is_empty());
+}
+
+#[test]
+fn split_scope_drop_on_panic_unwind_restores_hook_and_clears_state() {
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _split = split::scope();
         assert!(hook::is_installed());
-
-        // Pre-queue a Compile failure before any call starts.
-        split::fail("prequeued", SplitError::Compile);
-
-        let (slot_waker, _) = counting_runtime_waker();
-        let opts = LazyOptions::default()
-            .with_deadline(Some(Duration::from_secs(2)))
-            .with_max_retries(0);
-        let mut rt = Runtime::new(
-            TestApp::new_prequeued(opts, slot_waker),
-            test_view,
-            (320.0, 120.0),
-            Env::new(true, 1.0),
-        );
-        rt.poll = Some(test_poll);
-
-        rt.frame(0.0);
-        rt.update(|s, tx| {
-            let changed = start_slot(&mut s.inspector, PREQUEUED_WAKE, tx, |_, completer| {
-                s.launch(completer);
-            });
-            assert!(changed);
-        });
-        rt.frame(0.0);
-
-        assert_eq!(
-            rt.state.inspector.error(),
-            Some(&LazyError::Load(SplitError::Compile))
-        );
-        assert_eq!(rt.wake_deadline(), None);
-        assert_eq!(
-            PREQUEUED_BODY_RUNS.load(Ordering::SeqCst),
-            0,
-            "pre-queued failure must short-circuit before running the split body"
-        );
-        assert_eq!(split::take_calls(), vec!["prequeued"]);
-        assert!(split::calls().is_empty());
-
-        // Hold a chunk and then panic to verify SplitScope::drop cleans up during unwind.
         split::hold("inspector");
-        panic!("intentional unwind check");
+        panic!("{UNWIND_SENTINEL}");
     }));
-    assert!(unwind.is_err());
+
+    let payload = unwind.expect_err("scope unwind test must panic with sentinel");
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(msg, Some(UNWIND_SENTINEL));
 
     // After unwinding, hook and thread-local controller state are completely restored.
     assert!(!hook::is_installed());
@@ -443,6 +488,62 @@ fn prequeued_compile_error_skips_body_and_scope_unwind_restores_hook() {
     assert_eq!(
         poll_once(direct.as_mut(), &wakes),
         Poll::Ready(Ok("admin-console".to_owned()))
+    );
+}
+
+#[test]
+fn reset_settles_and_wakes_surviving_parked_futures() {
+    let _split = split::scope();
+    let task_wakes = Arc::new(AtomicUsize::new(0));
+    let (rt_waker, rt_wakes) = counting_runtime_waker();
+    split::set_waker(rt_waker);
+    split::hold("inspector");
+
+    let mut held = pin!(load_inspector("after-reset".to_owned()));
+    assert_eq!(poll_once(held.as_mut(), &task_wakes), Poll::Pending);
+    assert_eq!(split::pending_count("inspector"), 1);
+
+    split::reset();
+    assert!(!split::is_held("inspector"));
+    assert_eq!(split::pending_count("inspector"), 0);
+    assert_eq!(task_wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(rt_wakes.load(Ordering::SeqCst), 1);
+
+    // Surviving future must resolve cleanly instead of hanging in Poll::Pending.
+    assert_eq!(
+        poll_once(held.as_mut(), &task_wakes),
+        Poll::Ready(Ok("inspector:after-reset".to_owned()))
+    );
+}
+
+#[test]
+fn poll_drops_replaced_waker_outside_slot_borrow() {
+    let _split = split::scope();
+    split::hold("inspector");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let reentrant_waker = TaskWaker::from(Arc::new(ReentrantReleaseWake {
+        target: "inspector",
+        dropped: Arc::clone(&dropped),
+    }));
+    let fallback_wakes = Arc::new(AtomicUsize::new(0));
+
+    let mut fut = pin!(load_inspector("reentrant".to_owned()));
+    {
+        let mut cx = Context::from_waker(&reentrant_waker);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    }
+    drop(reentrant_waker);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    // Polling with a new waker replaces and drops `reentrant_waker`, whose `Drop` re-entrantly
+    // calls `split::release("inspector")` without panicking on a double `RefCell` borrow.
+    assert_eq!(poll_once(fut.as_mut(), &fallback_wakes), Poll::Pending);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!split::is_held("inspector"));
+    assert_eq!(
+        poll_once(fut.as_mut(), &fallback_wakes),
+        Poll::Ready(Ok("inspector:reentrant".to_owned()))
     );
 }
 
