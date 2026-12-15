@@ -69,6 +69,14 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 /// overscan above the viewport.
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 
+/// Unhydrated tail metadata kept while a Frame-0 prefix-bootstrapped uniform virtual list or
+/// grid holds `0..keys.len()` out of `total_items` pending Frame-1 hydration.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PrefixBootstrap {
+    pub(crate) total_items: usize,
+    pub(crate) tail_extent: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
@@ -216,12 +224,14 @@ pub(crate) struct VirtualList {
     pub mounted: Option<Mounted>,
     /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
     overscan_fill: OverscanFill,
+    /// Unhydrated Frame-0 prefix tail metadata (`None` once all `rows.count` keys are hydrated).
+    pub(crate) prefix_bootstrap: Option<PrefixBootstrap>,
     /// Per-list one-shot hint set by `scroll_to_offsets` on the jumped viewport's virtual list(s)
     /// so `remount` can fill small indexed overscans without overriding unrelated sibling lists.
     instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u64, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -367,9 +377,22 @@ impl VirtualList {
         keys.len() == self.keys.len() && keys.zip(&self.keys).all(|(a, b)| a == Some(b.as_str()))
     }
 
-    /// The rows' extent, their padding included.
+    /// Whether this list still holds a Frame-0 prefix subset of keys awaiting full hydration.
+    #[inline]
+    pub(crate) fn has_unhydrated_prefix(&self) -> bool {
+        self.prefix_bootstrap.is_some()
+    }
+
+    /// Full logical item count, preserving the true `rows.count` during Frame-0 prefix bootstrap.
+    #[inline]
+    pub(crate) fn logical_item_count(&self) -> usize {
+        self.prefix_bootstrap.map_or(self.keys.len(), |p| p.total_items)
+    }
+
+    /// The rows' extent, their padding (and any unhydrated Frame-0 uniform tail) included.
     pub(crate) fn extent(&self) -> f64 {
-        f64::from(self.pad_start()) + self.prefix(self.row_count()) + f64::from(self.pad_end())
+        let tail = self.prefix_bootstrap.map_or(0.0, |p| p.tail_extent);
+        f64::from(self.pad_start()) + self.prefix(self.row_count()) + tail + f64::from(self.pad_end())
     }
 
     pub fn set_estimate(&mut self, estimate: f32) {
@@ -556,7 +579,7 @@ impl VirtualList {
     #[inline]
     pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
         use std::hash::Hasher as _;
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         self.hash_key_range(range, &mut h);
         h.finish()
     }

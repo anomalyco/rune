@@ -342,7 +342,8 @@ impl RuntimeCore {
         if let Some(clip) = n.vis.clip {
             let clip = self.motion_fade(i, clip, r, inh.scale * self.env.scale);
             let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
-            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
+            let inh_scale = self.paint.inh_mod_of(inh).scale;
+            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh_scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
         if self.paint.row_mask_at(i) >= 0.0 {
             inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);

@@ -6,10 +6,11 @@
 //! `Drop` is strictly non-blocking: it marks shutdown, wakes the worker `Condvar`, and returns
 //! without joining so the UI thread never stalls on OS audio driver teardown.
 
+mod device;
 mod driver;
 
 #[cfg(target_arch = "wasm32")]
-use super::ReopenSpec;
+use super::{ReopenSpec, SinkWaker};
 use super::buffer::{PcmBuffer, bounded_capacity_frames};
 use super::machine::{Effect, Event, Phase, step};
 use super::render::{RenderState, resolve_quantum_frames};
@@ -38,6 +39,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct Inner {
     pub(super) phase: Phase,
+    pub(super) pull_mode: bool,
     pub(super) buffer: PcmBuffer,
     pub(super) render: RenderState,
     pub(super) volume: f32,
@@ -45,6 +47,7 @@ pub(super) struct Inner {
     /// Monotonic counter incremented on every `flush()` so an in-flight `device.write` started
     /// before the flush does not commit stale samples into the cleared buffer or render cursor.
     pub(super) flush_seq: u64,
+    pub(super) resume_requested: bool,
     pub(super) events: VecDeque<AudioEvent>,
     pub(super) event_generation: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -164,11 +167,13 @@ impl Shared {
         };
         let inner = Inner {
             phase: Phase::default(),
+            pull_mode,
             buffer,
             render: RenderState::default(),
             volume: spec.volume,
             muted: spec.muted,
             flush_seq: 0,
+            resume_requested: false,
             events: VecDeque::new(),
             event_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -200,7 +205,14 @@ impl Shared {
             let (device, reopen, reopen_spec) = inline_init;
             let buffers =
                 WorkerBuffers::new(q_frames, frame_bytes, channels, spec.render.is_some());
-            Mutex::new(DriverState::new(device, reopen, reopen_spec, buffers))
+            let sink_waker = SinkWaker::new(Arc::new(AtomicBool::new(false)));
+            Mutex::new(DriverState::new(
+                device,
+                reopen,
+                reopen_spec,
+                buffers,
+                sink_waker,
+            ))
         };
         Arc::new(Self {
             format: spec.format,
@@ -449,11 +461,29 @@ impl Shared {
         for _ in 0..64 {
             match driver.step_once(self) {
                 Work::Again => {}
-                Work::Device(_) | Work::Write { .. } | Work::Pull { .. } | Work::Poll { .. } => {}
+                Work::Device(_)
+                | Work::Resume
+                | Work::Interrupted
+                | Work::Write { .. }
+                | Work::Pull { .. }
+                | Work::Poll { .. } => {}
                 Work::Wait | Work::Park | Work::Exit => break,
             }
         }
     }
+}
+
+/// Elevates the audio output worker thread on macOS and iOS so locked-screen / background
+/// playback keeps feeding CoreAudio without low-priority timer coalescing or throttling.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+fn set_audio_worker_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: sets the calling thread's own QoS class.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -461,7 +491,11 @@ fn spawn_worker_thread(run: impl FnOnce() + Send + 'static) -> Result<(), AudioO
     drop(
         std::thread::Builder::new()
             .name("rune-audio-output".into())
-            .spawn(run)
+            .spawn(move || {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                set_audio_worker_qos();
+                run();
+            })
             .map_err(|e| {
                 AudioOutputError::OpenFailed(format!("couldn't spawn audio worker: {e}"))
             })?,
@@ -505,6 +539,7 @@ fn clamp_channels(candidate: u16, fallback: u16) -> u16 {
 }
 
 pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> StepOutcome {
+    let is_finish = matches!(event, Event::Finish { .. });
     let mut wake_worker = false;
     let mut tell_waker = None;
     for effect in step(&mut g.phase, sample_rate, event) {
@@ -515,13 +550,27 @@ pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> Step
                 g.render.reset();
             }
             Effect::RewindTail(unheard) => {
-                let _ = g.buffer.rewind_tail(unheard);
+                if g.pull_mode {
+                    g.render.rollback_to(g.phase.heard_floor());
+                    if unheard > 0 {
+                        g.phase.clear_draining_for_pull_rewind();
+                    }
+                } else {
+                    let _ = g.buffer.rewind_tail(unheard);
+                }
             }
             Effect::Emit(audio_event) => {
                 g.push_event(audio_event);
                 tell_waker = Some(g.event_generation);
             }
         }
+    }
+    if is_finish
+        && g.pull_mode
+        && g.phase.rejects_push_draining()
+        && !matches!(g.phase, Phase::Ended { .. })
+    {
+        g.render.set_drain_end(g.phase.total_written_frames());
     }
     StepOutcome {
         wake_worker,

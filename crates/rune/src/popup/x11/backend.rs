@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::WindowHandle;
 use crate::popup::{

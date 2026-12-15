@@ -12,7 +12,7 @@
 
 use std::collections::hash_map::Entry;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wayland_backend::client::WaylandError;
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_fixes::WlFixes;

@@ -1,0 +1,1 @@
+- `rune-headless`, `rune-kit`: scroll the active option into view within the listbox scope when opening a long `Select` without disturbing outer viewports or user wheel scroll, and report disabled selects with an open `SelectState` as collapsed both in accessibility and trigger chrome (Fixes #7488, Fixes #7489).

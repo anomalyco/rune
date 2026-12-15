@@ -78,7 +78,9 @@ pub(super) const INSET_MODE_MASK: u32 = 0b11 << INSET_MODE_SHIFT;
 pub(super) const INSET_ZERO: u32 = 0 << INSET_MODE_SHIFT;
 pub(super) const INSET_INLINE_PAD: u32 = 1 << INSET_MODE_SHIFT;
 pub(super) const INSET_SIDE: u32 = 2 << INSET_MODE_SHIFT;
-pub(super) const CHILD_LEN_MASK: u32 = !(HAS_CTX_BIT | MUTATED_BIT | INSET_MODE_MASK);
+pub(super) const COMMIT_DIRTY_BIT: u32 = 1 << 27;
+pub(super) const CHILD_LEN_MASK: u32 =
+    !(HAS_CTX_BIT | MUTATED_BIT | INSET_MODE_MASK | COMMIT_DIRTY_BIT);
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetainedSlot {
@@ -126,6 +128,11 @@ impl RetainedSlot {
     #[inline(always)]
     pub(super) fn has_mutated(&self) -> bool {
         (self.child_len_and_flags & MUTATED_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn is_commit_dirty(&self) -> bool {
+        (self.child_len_and_flags & COMMIT_DIRTY_BIT) != 0
     }
 
     #[inline(always)]

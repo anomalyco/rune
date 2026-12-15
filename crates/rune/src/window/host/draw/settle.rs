@@ -747,26 +747,6 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
     }
 }
 
-/// Per-frame memo of a synchronous `PollType::wait_indefinitely()` drain after submit/present so
-/// sequential post-present gates poll the device at most once in the same frame.
-#[derive(Default)]
-pub(in crate::window::host) struct FrameIdleWait {
-    polled_ok: Option<bool>,
-}
-
-impl FrameIdleWait {
-    pub(in crate::window::host) fn wait_live(
-        &mut self,
-        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
-        is_lost: impl FnOnce() -> bool,
-    ) -> bool {
-        let ok = *self
-            .polled_ok
-            .get_or_insert_with(|| should_commit_rebind(&poll(), false));
-        ok && !is_lost()
-    }
-}
-
 /// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
 /// may be committed over the window's previous content.
 pub(in crate::window::host) fn should_commit_rebind(

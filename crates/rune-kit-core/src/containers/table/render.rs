@@ -72,7 +72,7 @@ pub(super) fn build_row_el(
     let mut r = rune_headless::table::aria_row(
         row().key(id.to_owned()),
         Some(selected),
-        spec.plan.grid_coords.then_some(i + 1),
+        Some(i + 2),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
     .w_full();
@@ -111,10 +111,8 @@ pub(super) fn build_row_el(
         if let Some(c) = spec.cols.get(tv.column_index) {
             let mut el = spanned_cell_el(c, cell(&c.id), stretch_cells, spec, tv, rt)
                 .key(c.id.clone())
-                .column_span(spec.cols.len());
-            if spec.plan.grid_coords {
-                el = el.column_index(1);
-            }
+                .column_span(spec.cols.len())
+                .column_index(1);
             if spec.plan.windowing_active {
                 el = bind_focus(el, &c.id, true);
             }
@@ -130,10 +128,9 @@ pub(super) fn build_row_el(
             &ColumnItem::Col { index: j, frozen, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
-                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree).key(c.id.clone());
-                if spec.plan.grid_coords {
-                    el = el.column_index(j + 1);
-                }
+                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
+                    .key(c.id.clone())
+                    .column_index(j + 1);
                 if let Some(pin) = frozen {
                     el = window::apply_frozen(el, pin, frozen_fill, style.rule);
                 }
@@ -219,7 +216,7 @@ pub(super) fn header_row(
         rule = rule.paint_order(1);
     }
     let mut h = bind.bind_header_row_layout(
-        rune_headless::table::aria_row(row().key("header"), None, None, None)
+        rune_headless::table::aria_row(row().key("header"), None, Some(1), None)
             .w_full()
             .h(style.header_height)
             .child(rule),
@@ -262,7 +259,7 @@ pub(super) fn header_row(
         }
         let mut cell = justify(
             sized(
-                rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, None).h_full().px(style.cell_pad).center_y(),
+                rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, Some(j + 1)).h_full().px(style.cell_pad).center_y(),
                 c,
                 sizes[j],
             ),
@@ -270,9 +267,6 @@ pub(super) fn header_row(
         )
         .key(c.id.clone())
         .child(inner);
-        if plan.grid_coords {
-            cell = cell.column_index(j + 1);
-        }
         cell = bind.bind_header_layout(cell, c.id.clone(), plan.windowing_active);
         if let Some(pin) = frozen {
             cell = window::apply_frozen(cell, pin, header_bg, style.rule);

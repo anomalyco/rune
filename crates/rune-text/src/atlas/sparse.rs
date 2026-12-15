@@ -466,7 +466,7 @@ impl SparsePage {
             self.entries.shrink_to(entries_keep);
         }
         let idx_keep = self.index.len().saturating_mul(2).max(32);
-        if self.index.capacity() > idx_keep {
+        if self.index.capacity() > crate::hash_usable_cap(idx_keep) {
             self.index.shrink_to(idx_keep);
         }
     }

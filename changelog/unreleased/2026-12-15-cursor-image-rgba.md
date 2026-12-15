@@ -1,0 +1,1 @@
+- Add `CursorImage::rgba(width, height, rgba, hot, scale)` for runtime custom cursors without requiring `'static` PNG bytes or the `png` feature, backed by a bounded content-addressed BLAKE3 LRU pool and cached PNG `Blob` URLs on web.

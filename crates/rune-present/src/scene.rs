@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rune_motion::Vec2;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::frame::PresentedFrame;
 use super::geom::{ClampedEdges, PresentRect};

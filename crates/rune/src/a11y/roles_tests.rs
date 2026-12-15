@@ -466,7 +466,7 @@ fn separator_role_mapping_keeps_interactive_labelled_or_keyed_and_omits_bare() {
 fn separator_nodes_in_accesskit_tree_cover_static_interactive_and_excluded_cases() {
     use super::super::tests_support::{actions, ak_node, find};
     use crate::{Cx, El, Env, Orientation, Runtime, col, el, text};
-    use accesskit::{Action as Ak, Orientation as AkOrientation};
+    use rune_a11y::{Action as Ak, Orientation as AkOrientation};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()

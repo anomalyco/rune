@@ -450,7 +450,7 @@ fn gpu_backing_holds_zero_cpu_page_bytes_and_uploads_dirty_rects_and_full_rebuil
 
     assert_eq!(atlas.pages.len(), 2);
     assert!(atlas.pages[0].is_active() && atlas.pages[1].is_active());
-    assert_eq!(atlas.pages[0].height, 512, "shelf page 0 grew to hold 200-row band");
+    assert_eq!(atlas.pages[0].height, 384, "shelf page 0 grew in 128-row steps to hold 200-row band");
     assert_eq!(atlas.cpu_bytes(), 0, "GPU backing must allocate zero ImagePage::data bytes");
     assert!(atlas.pages.iter().all(|p| p.data().is_empty() && p.data_capacity() == 0));
 
@@ -954,4 +954,34 @@ fn second_and_subsequent_shelf_pages_start_full_while_page_zero_starts_small() {
     heavy.rest();
     assert_eq!(heavy.pages.len(), 1);
     assert_eq!(heavy.pages[0].height, 512);
+}
+
+#[test]
+fn idle_rest_shrinks_reloadable_shelf_pages_to_tight_64_row_fit() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let kept = Pixels::new();
+    kept.set(640, 140, [30, 140, 210, 255].repeat(640 * 140));
+    let drop_me = Pixels::new();
+    drop_me.set(640, 420, [200, 60, 40, 255].repeat(640 * 420));
+
+    let p_kept = atlas.place(&kept, [640.0, 140.0]).unwrap();
+    let _ = atlas.place(&drop_me, [640.0, 420.0]).unwrap();
+    atlas.end_frame();
+    // 140 + 420 = 560 used rows -> 128-row quantized active height 640.
+    assert_eq!(atlas.pages[0].height, 640);
+
+    // Frame 2 keeps only the 140-row image; idle rest shrinks to tight 64-row fit (192, not 256).
+    assert_eq!(atlas.place(&kept, [640.0, 140.0]).unwrap(), p_kept);
+    atlas.end_frame();
+    atlas.rest();
+    assert_eq!(atlas.pages[0].height, 192, "idle rest must shrink 140 live rows to tight 192");
+    assert!(atlas.pages[0].full_upload);
+    assert_eq!(atlas.pages[0].dirty, Some((0, 192)));
+
+    let mut uploads = Vec::new();
+    atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+        uploads.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+    });
+    assert_eq!(uploads, vec![(p_kept.rect, [30, 140, 210, 255])]);
 }

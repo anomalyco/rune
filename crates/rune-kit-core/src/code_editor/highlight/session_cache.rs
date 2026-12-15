@@ -607,6 +607,32 @@ pub(in crate::code_editor) fn rest_editor_syntax_cache() { with_cache(EditorSynt
 pub(in crate::code_editor) fn trim_editor_syntax_cache() { with_cache(EditorSyntaxCache::trim_unused); }
 
 #[cfg(test)]
+pub(in crate::code_editor) fn peek_editor_spans(
+    edit: &TextEdit,
+    lang: &str,
+    theme: &SyntaxTheme,
+) -> Option<(SharedSpans, bool)> {
+    let canonical = Lang::from_name_or_auto(lang);
+    if canonical == Lang::PLAIN {
+        return Some((SharedSpans::EMPTY, true));
+    }
+    let key = EditorSyntaxKey { model_id: edit.model_id(), lang: canonical };
+    let rev = edit.content_revision();
+    let text_len = edit.text.len();
+    let text_hash = edit.certified_text_hash().unwrap_or_else(|| TextEdit::hash_bytes(edit.text.as_bytes()));
+    let theme_hash = hash_of(*theme);
+    EDITOR_SYNTAX_CACHE.with_borrow(|c| {
+        let mi = c.meta_index(key)?;
+        let cur = c.meta[mi].1.current.as_ref()?;
+        (cur.content_rev == rev
+            && cur.text_len == text_len
+            && cur.text_hash == text_hash
+            && cur.theme_hash == theme_hash)
+            .then(|| (cur.spans.clone(), cur.settled))
+    })
+}
+
+#[cfg(test)]
 pub(in crate::code_editor) fn editor_syntax_cache_stats() -> (usize, usize, usize, usize) {
     EDITOR_SYNTAX_CACHE.with_borrow(|c| {
         let has_prev = c.meta.iter().filter(|(_, m)| m.prev.is_some()).count();

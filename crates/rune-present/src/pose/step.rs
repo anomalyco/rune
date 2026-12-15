@@ -43,17 +43,17 @@ pub fn step_pose_fast_path(
             PoseFastPathEffect::None
         }
         PoseFastPathEvent::BeginPose(input) => {
-            let armed = match *state {
+            let armed = match core::mem::replace(state, PoseFastPathState::Full) {
                 PoseFastPathState::Armed(a) => a,
                 PoseFastPathState::PosePending { plan, .. } => {
                     telemetry.record_rejected(PoseRejectReason::SubmitFailed);
-                    *state = PoseFastPathState::Full;
                     return PoseFastPathEffect::RetireEncodedPose {
                         encoded_frame_id: plan.encoded_frame_id,
                         release_gpu: true,
                     };
                 }
-                PoseFastPathState::Full | PoseFastPathState::Reconcile { .. } => {
+                prev @ (PoseFastPathState::Full | PoseFastPathState::Reconcile { .. }) => {
+                    *state = prev;
                     telemetry.record_rejected(PoseRejectReason::NoArmedLayer);
                     return PoseFastPathEffect::RequestFullCommit {
                         authoritative_offset: None,
@@ -163,7 +163,7 @@ pub fn step_pose_fast_path(
             reason,
         } => {
             telemetry.record_rejected(reason);
-            let retire_id = match *state {
+            let retire_id = match &*state {
                 PoseFastPathState::PosePending { plan, .. } => plan.encoded_frame_id,
                 _ => encoded_frame_id,
             };
@@ -179,7 +179,7 @@ pub fn step_pose_fast_path(
             residual_delta,
         } => {
             telemetry.record_rejected(reason);
-            let pending_id = match *state {
+            let pending_id = match &*state {
                 PoseFastPathState::PosePending { plan, .. } => Some(plan.encoded_frame_id),
                 _ => None,
             };
@@ -213,7 +213,7 @@ fn settle_pose_submit(
     explicit_submit: Option<PoseSubmit>,
     telemetry: &mut PoseTelemetry,
 ) -> PoseFastPathEffect {
-    match *state {
+    match core::mem::replace(state, PoseFastPathState::Full) {
         PoseFastPathState::PosePending {
             mut armed,
             plan,
@@ -252,7 +252,10 @@ fn settle_pose_submit(
                 release_gpu: true,
             }
         }
-        _ => PoseFastPathEffect::None,
+        prev => {
+            *state = prev;
+            PoseFastPathEffect::None
+        }
     }
 }
 

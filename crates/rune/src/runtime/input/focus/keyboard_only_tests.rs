@@ -474,7 +474,7 @@ fn cx_keyboard_focus_only_with_web_focus_covers_primary_and_secondary_clicks() {
 
 #[test]
 fn cx_keyboard_focus_only_keeps_tab_tx_focus_modal_and_a11y_working() {
-    use accesskit::{Action as Ak, ActionRequest, TreeId};
+    use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 
     #[derive(Default)]
     struct State {

@@ -160,7 +160,7 @@ impl RuntimeCore {
             prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
             eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
-            wm_state: self.host.wm_state, wm_state_read: false,
+            wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
@@ -186,7 +186,7 @@ impl RuntimeCore {
             motion: full.then_some(&self.motion),
         });
         if !full {
-            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
+            (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
             m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
@@ -240,7 +240,7 @@ impl Measurement<'_> {
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
             double_click_interval: self.double_click_interval,
-            pointer_locked: self.pointer_locked,
+            pointer_locked: self.pointer_locked, window_focused: self.window_focused, window_focused_read: std::cell::Cell::new(false),
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,
             time_scale: self.time_scale,
@@ -315,16 +315,11 @@ impl Measurement<'_> {
     }
 
     fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
-        // The Windows caption buttons go over everything the view drew, in a frame around it.
+        // Caption buttons (and Rune's Linux GPU system headerbar) wrap the view's root.
         if let Some(caption) = &self.caption {
             let symbol = cx.caption_color.unwrap_or(if self.caption_dark { Color::WHITE } else { Color::BLACK });
-            // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
-            // window's frame takes it after, and drawing the old one first would spring the buttons
-            // to the new one, at launch and on every zoom step.
-            let height = cx.titlebar.height.or(cx.titlebar.titlebar.map(|t| t.height())).unwrap_or(caption.height);
-            let hidden = caption.hidden || cx.titlebar.titlebar.is_some_and(|t| !t.has_controls());
-            let caption = crate::titlebar::Caption { height, hidden, ..*caption };
-            return (crate::titlebar::frame(root, &caption, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
+            let caption = caption.with_view_titlebar(cx.titlebar);
+            return (crate::titlebar::frame(root, &caption, self.window_title, self.caption_dark, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
         }
         if let Some(sides) = self.server_resize_edges {
             return (crate::titlebar::resize_edges_frame(root, sides, self.zoom, self.content_sizing.fits_height()), cx);
@@ -363,7 +358,7 @@ impl Measurement<'_> {
             cache, self.env, self.system_accent, self.system_reduced_motion,
             self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
             crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
-            self.viewport_metrics, cx.caret.clone(), cx.layout.clone(),
+            self.viewport_metrics, self.window_focused, cx.caret.clone(), cx.layout.clone(),
         )
     }
 
@@ -525,7 +520,7 @@ impl Measurement<'_> {
             titlebar: self.titlebar,
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
-            wm_state_read: Some(self.wm_state_read),
+            wm_state_read: Some(self.wm_state_read), window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
@@ -634,6 +629,7 @@ impl Measurement<'_> {
             self.caret_read = cx.caret_read.get() || replayed.caret;
             self.window_size_read = cx.window_size_read.get().merge(replayed.window_size);
             self.wm_state_read = cx.wm_state_read.get();
+            self.window_focused_read = cx.window_focused_read.get() || replayed.window_focused;
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
             let mut shader_reads = cx.shader_status_reads.into_inner();
@@ -760,7 +756,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
-    pub(in crate::runtime) wm_state_read: Option<bool>,
+    pub(in crate::runtime) wm_state_read: Option<bool>, pub(in crate::runtime) window_focused_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,

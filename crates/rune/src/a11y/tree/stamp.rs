@@ -373,6 +373,10 @@ pub(super) fn focus_hash(view: SemanticView<'_>) -> u64 {
 /// flushes immediately (0 ms) even while layout or spring animations run.
 #[inline]
 pub(super) fn focused_input_hash(view: SemanticView<'_>) -> u64 {
+    crate::runtime::hooks::a11y_focused_input_hash(view)
+}
+
+pub(crate) fn focused_input_hash_impl(view: SemanticView<'_>) -> u64 {
     let Some(i) = view.focused_index() else {
         return 0;
     };

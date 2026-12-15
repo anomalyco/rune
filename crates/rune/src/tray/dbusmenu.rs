@@ -4,7 +4,7 @@
 //! Kept free of D-Bus handles so layout, nesting depth bounds, disabled-submenu propagation, and
 //! shortcut formatting compile and run under unit tests on every platform.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayItem};
 use crate::{PhysicalKeyCode, Shortcut};

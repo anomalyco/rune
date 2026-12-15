@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::ScrollPos;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::ui::Callback;
 

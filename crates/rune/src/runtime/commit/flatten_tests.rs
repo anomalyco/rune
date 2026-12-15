@@ -725,7 +725,17 @@ fn assert_instances_bit_identical(
         assert_eq!(ia.fill.map(f32::to_bits), ib.fill.map(f32::to_bits), "{label}[{idx}].fill");
         assert_eq!(ia.border.map(f32::to_bits), ib.border.map(f32::to_bits), "{label}[{idx}].border");
         assert_eq!(ia.params.map(f32::to_bits), ib.params.map(f32::to_bits), "{label}[{idx}].params");
-        assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+            // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
+            // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
+            assert_eq!(
+                [ia.uv[2], ia.uv[3]].map(f32::to_bits),
+                [ib.uv[2], ib.uv[3]].map(f32::to_bits),
+                "{label}[{idx}].uv[2..4]"
+            );
+        } else {
+            assert_eq!(ia.uv.map(f32::to_bits), ib.uv.map(f32::to_bits), "{label}[{idx}].uv");
+        }
         assert_eq!(ia.clip.map(f32::to_bits), ib.clip.map(f32::to_bits), "{label}[{idx}].clip");
         assert_eq!(ia.fade, ib.fade, "{label}[{idx}].fade");
     }
@@ -810,15 +820,16 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     let mut rt = crate::Runtime::new(base_state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    // Switch active pair [0, 1] -> [2, 3] (4 cells change fill, 196 unchanged): 196 cells reuse.
+    // Switch active pair [0, 1] -> [2, 3]: 196 untouched cells reuse + 4 unchanged unkeyed text
+    // children inside fill-mutated cells reuse (200 total), while mutated wrappers bump epoch.
+    let epoch_of = |rt: &crate::Runtime<GridS>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().epoch();
+    let epochs_before = [0, 1, 2, 3, 4].map(|i| epoch_of(&rt, &format!("c-{i}")));
     plain_reuse::reset_plain_slot_reuse_hits();
-    rt.update(|s, tx| {
-        tx.instant();
-        s.active = [2, 3];
-    });
+    rt.update(|s, tx| { tx.instant(); s.active = [2, 3]; });
     rt.frame(1.0 / 60.0);
-    let hits = plain_reuse::plain_slot_reuse_hits();
-    assert_eq!(hits, 196, "expected exact 196 reused cells when switching [0, 1] -> [2, 3]");
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 200, "196 reused cells + 4 reused unkeyed text children");
+    for i in 0..4 { assert_ne!(epoch_of(&rt, &format!("c-{i}")), epochs_before[i], "c-{i} must miss wrapper reuse"); }
+    assert_eq!(epoch_of(&rt, "c-4"), epochs_before[4], "untouched c-4 must keep its epoch");
 
     let mut fresh = crate::Runtime::new(rt.state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
     fresh.frame(0.0);
@@ -832,13 +843,16 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     }
 
     // Mutating text, padding, opacity, or key must NOT reuse the mutated cell and must match fresh.
-    let mutations: [(&str, fn(&mut GridS)); 4] = [
-        ("mutate-text", |s| s.custom_text = Some((12, "UPDATED"))),
-        ("mutate-padding", |s| s.custom_pad = Some((13, 10.0))),
-        ("mutate-opacity", |s| s.custom_opacity = Some((14, 0.4))),
-        ("mutate-key", |s| s.renamed_key = Some((15, "c-15-renamed"))),
+    // Style/opacity mutations on a wrapper still allow its unchanged unkeyed text child to reuse
+    // (200 hits), whereas text and key mutations also invalidate the child (199 hits).
+    let mutations: [(&str, &str, u64, fn(&mut GridS)); 4] = [
+        ("mutate-text", "c-12", 199, |s| s.custom_text = Some((12, "UPDATED"))),
+        ("mutate-padding", "c-13", 200, |s| s.custom_pad = Some((13, 10.0))),
+        ("mutate-opacity", "c-14", 200, |s| s.custom_opacity = Some((14, 0.4))),
+        ("mutate-key", "c-15-renamed", 199, |s| s.renamed_key = Some((15, "c-15-renamed"))),
     ];
-    for (step, (label, mutate)) in mutations.into_iter().enumerate() {
+    for (step, (label, target_key, expected_hits, mutate)) in mutations.into_iter().enumerate() {
+        let prev_epoch = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).map(Node::epoch);
         plain_reuse::reset_plain_slot_reuse_hits();
         rt.update(|s, tx| {
             tx.instant();
@@ -846,21 +860,28 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
         });
         rt.frame((step + 2) as f64 / 60.0);
         let hits = plain_reuse::plain_slot_reuse_hits();
-        assert!(hits < 200 && hits >= 190, "{label}: expected mutated cell to miss reuse (hits={hits})");
+        assert_eq!(hits, expected_hits, "{label}: unexpected reuse hit count (hits={hits})");
+        if let Some(before) = prev_epoch && label != "mutate-text" {
+            assert_ne!(epoch_of(&rt, target_key), before, "{label}: mutated wrapper {target_key} must miss reuse");
+        }
         let mut ref_rt = crate::Runtime::new(rt.state.clone(), view, (700.0, 640.0), Env::new(true, 2.0));
         ref_rt.frame(0.0);
         assert_instances_bit_identical(rt.instances(), ref_rt.instances(), label);
         assert_eq!(rt.a11y_json(), ref_rt.a11y_json(), "{label} a11y");
     }
 
-    // Adding an on_click handler must fail closed (no reuse) and deliver real click hits.
+    // Adding an on_click handler must fail closed on the wrapper (unchanged unkeyed text child
+    // still reuses) and deliver real click hits.
+    let c16_epoch_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
     plain_reuse::reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
         s.clickable = Some(16);
     });
     rt.frame(7.0 / 60.0);
-    assert!(plain_reuse::plain_slot_reuse_hits() < 200);
+    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 200);
+    let c16_epoch_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
+    assert_ne!(c16_epoch_after, c16_epoch_before, "clickable c-16 must miss wrapper reuse");
     rt.click("c-16");
     rt.frame(8.0 / 60.0);
     assert_eq!(rt.state.clicks, 1, "added on_click handler must fire after mutation");
@@ -913,7 +934,11 @@ fn plain_same_slot_reuse_handles_multi_leaf_rows() {
         s.revs[7] = 1;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(plain_reuse::plain_slot_reuse_hits(), 39, "39 untouched 2-leaf rows must reuse");
+    assert_eq!(
+        plain_reuse::plain_slot_reuse_hits(),
+        40,
+        "39 untouched 2-leaf rows + 1 unchanged unkeyed label child in r-7 must reuse"
+    );
 
     let mut fresh = crate::Runtime::new(rt.state.clone(), view, (400.0, 600.0), Env::new(true, 2.0));
     fresh.frame(0.0);

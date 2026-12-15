@@ -877,10 +877,10 @@ fn subtree_rejects_has_outline_glyph_landing_to_still_and_non_zero_capture_slot(
     rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(false);
     assert!(!kept(&rt));
     rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(true);
-    rt.core_mut().paint.keep.recs[list_idx].capture_slot = 1;
+    rt.core_mut().paint.keep.recs[list_idx].set_capture_slot(1);
     assert!(!kept(&rt));
-    rt.core_mut().paint.keep.recs[list_idx].capture_slot = 0;
-    rt.core_mut().paint.keep.prev[list_idx].capture_slot = 1;
+    rt.core_mut().paint.keep.recs[list_idx].set_capture_slot(0);
+    rt.core_mut().paint.keep.prev[list_idx].set_capture_slot(1);
     assert!(!kept(&rt));
 }
 

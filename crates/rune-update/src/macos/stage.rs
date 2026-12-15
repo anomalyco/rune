@@ -24,8 +24,9 @@ impl MacPlatform {
         zip_path: &Path,
     ) -> Result<(), String> {
         bundle::check_replaceable(&self.bundle.path, &self.config.app_name)?;
+        let active_ch = self.active_feed_channel();
         let staged = self
-            .stage_in_dir(version, sha256, |_dir, unpacked| {
+            .stage_in_dir(version, sha256, Some(&active_ch), |_dir, unpacked| {
                 bundle::unpack_zip(zip_path, unpacked).map_err(UpdateError::io)?;
                 let app = bundle::find_app_bundle(unpacked).map_err(UpdateError::verification)?;
                 self.verify_full_with_version(&app, version, self.check_gatekeeper())?;
@@ -41,6 +42,10 @@ impl MacPlatform {
         let Some(r) = receipt::read_staged_receipt(&self.updates_dir) else {
             return Ok(false);
         };
+        let active_ch = self.active_feed_channel();
+        if !r.matches_channel(&active_ch) {
+            return Ok(false);
+        }
         let Some(ready_dir) = r.ready_dir(&self.updates_dir) else {
             receipt::clear_staged_receipt(&self.updates_dir);
             return Ok(false);
@@ -84,6 +89,7 @@ impl MacPlatform {
                     app,
                     sha256: r.sha256,
                     meta,
+                    channel: r.channel,
                 });
                 Ok(true)
             }
@@ -92,6 +98,33 @@ impl MacPlatform {
                 receipt::clear_staged_receipt(&self.updates_dir);
                 std::fs::remove_dir_all(&ready_dir).ok();
                 Ok(false)
+            }
+        }
+    }
+
+    pub(super) fn discard_mismatched_stage(&self, previous: &str, next: &str) {
+        let switched = previous.trim() != next.trim();
+        let prev = self.staged.lock().ok().and_then(|mut slot| {
+            let drop_it = slot.as_ref().is_some_and(|st| {
+                switched
+                    || st
+                        .channel
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|ch| ch != next.trim())
+            });
+            drop_it.then(|| slot.take()).flatten()
+        });
+        if let Some(st) = prev {
+            std::fs::remove_dir_all(&st.dir).ok();
+        }
+        if let Some(r) = receipt::read_staged_receipt(&self.updates_dir)
+            && (switched || !r.matches_channel(next))
+        {
+            receipt::clear_staged_receipt(&self.updates_dir);
+            if let Some(dir) = r.ready_dir(&self.updates_dir) {
+                std::fs::remove_dir_all(&dir).ok();
             }
         }
     }
@@ -147,9 +180,11 @@ impl MacPlatform {
                 .ok()
                 .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(sha)))
         };
+        let active_ch = self.active_feed_channel();
         if let Ok(slot) = self.staged.lock()
             && let Some(st) = slot.as_ref()
             && st.version == cand.offer.version
+            && st.channel.as_deref().is_none_or(|ch| ch == active_ch)
             && st.app.exists()
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&target_sha);
@@ -222,7 +257,12 @@ impl MacPlatform {
         report: Report<'_>,
     ) -> Result<Staged, UpdateError> {
         let used_sha = used_payload.checksum.to_hex();
-        self.stage_in_dir(&cand.offer.version, &used_sha, |dir, unpacked| {
+        let stage_ch = if cand.channel.trim().is_empty() {
+            self.active_feed_channel()
+        } else {
+            cand.channel.clone()
+        };
+        self.stage_in_dir(&cand.offer.version, &used_sha, Some(&stage_ch), |dir, unpacked| {
             let _ = dir;
             let app = if let Some((patch, base_root)) = delta {
                 #[cfg(feature = "delta")]
@@ -307,8 +347,10 @@ impl MacPlatform {
         &self,
         version: &str,
         sha256: &str,
+        channel: Option<&str>,
         build: impl FnOnce(&Path, &Path) -> Result<PathBuf, UpdateError>,
     ) -> Result<Staged, UpdateError> {
+        let cancel_gen = self.engine.as_ref().map(|e| e.cancellation_generation());
         let root = self.stage_root();
         std::fs::create_dir_all(&root)
             .map_err(|e| UpdateError::io(format!("could not create update dir: {e}")))?;
@@ -336,6 +378,9 @@ impl MacPlatform {
                     UpdateError::verification("staged app bundle escaped stage directory")
                 })?
                 .to_path_buf();
+            if let (Some(engine), Some(expected_gen)) = (self.engine.as_ref(), cancel_gen) {
+                engine.check_cancelled(expected_gen)?;
+            }
             if std::fs::symlink_metadata(&ready_dir).is_ok() {
                 return Err(UpdateError::io(format!(
                     "could not promote staged bundle: {} already exists",
@@ -354,13 +399,14 @@ impl MacPlatform {
                         ready_app.display()
                     ))
                 })?;
-            receipt::write_staged_receipt(
+            receipt::write_staged_receipt_with_channel(
                 &self.updates_dir,
                 &root,
                 &ready_name,
                 meta,
                 version,
                 sha256,
+                channel,
             )
             .map_err(UpdateError::io)?;
             Ok(Staged {
@@ -369,6 +415,10 @@ impl MacPlatform {
                 app: ready_app,
                 sha256: sha256.to_owned(),
                 meta: Some(meta),
+                channel: channel
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
             })
         })();
         if result.is_err() {

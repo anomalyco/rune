@@ -59,31 +59,20 @@ pub(crate) fn reader_has_color_table(r: &mut (impl std::io::Read + std::io::Seek
 }
 
 /// Whether family `id`'s first face has a colour glyph table (`COLR`, `CBDT` or `sbix`).
-pub(super) fn family_has_color_table(collection: &mut Collection, id: FamilyId) -> bool {
+pub(super) fn family_has_color_table(collection: &Collection, id: FamilyId) -> bool {
     let Some(family) = collection.family(id) else { return false };
-    family.fonts().first().is_some_and(|font| match &font.source().kind {
-        parley::fontique::SourceKind::Memory(blob) => {
-            reader_has_color_table(&mut std::io::Cursor::new(blob.as_ref()), Some(font.index()))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        parley::fontique::SourceKind::Path(path) => {
-            std::fs::File::open(path).ok().is_some_and(|mut f| reader_has_color_table(&mut f, Some(font.index())))
-        }
-        #[cfg(target_arch = "wasm32")]
-        parley::fontique::SourceKind::Path(_) => false,
-    })
+    family.fonts().first().is_some_and(|font| font.is_color())
 }
 
 /// First family in `collection`'s `GenericFamily::Emoji` list whose font data has a colour glyph
 /// table (`COLR`, `CBDT` or `sbix`).
-#[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
-pub(crate) fn first_color_emoji_family(collection: &mut Collection) -> Option<(FamilyId, String)> {
-    let ids: Vec<FamilyId> = collection.generic_families(parley::GenericFamily::Emoji).collect();
-    for id in ids {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn first_color_emoji_family(collection: &Collection) -> Option<(FamilyId, String)> {
+    for id in collection.generic_families(crate::fonts::locale::GenericFamily::Emoji) {
         if family_has_color_table(collection, id)
             && let Some(name) = collection.family_name(id)
         {
-            return Some((id, name.to_owned()));
+            return Some((id, name.to_string()));
         }
     }
     None

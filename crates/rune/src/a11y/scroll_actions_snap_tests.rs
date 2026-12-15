@@ -3,7 +3,7 @@
 //! and never skipping a `ScrollSnapStop::Always` stop) while accumulating from `target_y` across
 //! sequential same-frame and mid-glide calls.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, ScrollUnit, TreeId};
+use rune_a11y::{Action as Ak, ActionData, ActionRequest, ScrollUnit, TreeId};
 
 use crate::{Cx, El, Env, Runtime, ScrollSnapAlign, ScrollSnapStop, ScrollSnapType, ScrollSpec, col, el};
 
@@ -16,7 +16,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
     }
 }
 
-fn page_req(target_node: accesskit::NodeId, action: Ak) -> ActionRequest {
+fn page_req(target_node: rune_a11y::NodeId, action: Ak) -> ActionRequest {
     ActionRequest {
         action,
         target_tree: TreeId::ROOT,

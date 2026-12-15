@@ -129,13 +129,6 @@ impl RuntimeCore {
         })
     }
 
-    /// Takes up runtime-added faces (including a web app's fetched faces) and families chosen
-    /// since this runtime last looked. On a change, everything sized in the old fonts rebuilds on
-    /// the next commit: memoized subtrees and every measured leaf's layout result. The text system
-    /// has already dropped its caches and bumped its shaped epoch so stale `ParagraphLayout`s are
-    /// not reused, while the presented tree keeps its `text_layout`s intact until the commit
-    /// replaces them so pre-commit reads (`Tx::read_elements`, input, a11y, flights) stay
-    /// consistent. True when the next frame must build.
     /// Enables non-blocking background system fallback font loading for this live runtime,
     /// waking it through its live wake lane when uncached fallback faces arrive. Headless
     /// runtimes, snapshot captures, and tests never call this so layout stays synchronous and
@@ -168,6 +161,18 @@ impl RuntimeCore {
         self.commit.commits > 0 && self.commit.text_epoch != self.text.text_epoch()
     }
 
+    /// Takes up runtime-added faces (including a web app's fetched faces), explicit family or
+    /// feature changes, and arrived async system fallback faces since this runtime last looked.
+    ///
+    /// Explicit `faces || chosen` updates set `commit.dirty = true` so the next commit runs
+    /// `view()` in addition to clearing memos, dirtying Taffy measurements, and scheduling
+    /// `commit.relayout = true`. Arrived async system fallbacks clear memos, dirty Taffy
+    /// measurements, and schedule `commit.relayout = true` without dirtying `commit.dirty`: the
+    /// presented tree keeps its `text_layout`s intact for pre-commit reads (`Tx::read_elements`,
+    /// input, a11y, flights), an idle arrival frame commits via `CommitKind::Relayout` without
+    /// rebuilding `view()` or re-allocating composing editor buffers, and `settle_layout_reads`
+    /// still re-runs `view()` in Pass 2 if a read layout box moved. Returns `true` when the next
+    /// frame must commit.
     pub(crate) fn follow_font_families(&mut self) -> bool {
         let faces = self.text.follow_full_faces();
         let chosen = self.text.follow_chosen();
@@ -175,7 +180,7 @@ impl RuntimeCore {
         if faces || chosen || fallbacks {
             self.commit.clear_memo();
             self.commit.layout.mark_all_dirty();
-            self.commit.dirty = true;
+            self.commit.dirty |= faces || chosen;
             self.commit.relayout = true;
             return true;
         }

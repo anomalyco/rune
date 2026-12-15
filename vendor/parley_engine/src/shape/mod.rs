@@ -3,6 +3,7 @@
 
 //! Text shaping utilities.
 
+pub(crate) mod ascii_segmented;
 pub(crate) mod ascii_table;
 pub(crate) mod atom;
 mod cache;

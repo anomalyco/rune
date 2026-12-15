@@ -12,7 +12,7 @@ This is a pre-release 30-crate development snapshot (`{{VERSION}}`, commit `{{RE
 
 ## Building with `rune-ui`
 
-Because Cargo does not inherit `[patch.crates-io]` from dependencies, add `rune-ui` (and any companion crates you need) plus the matching patch entries at commit `{{REV}}` to your workspace root `Cargo.toml` (`winit` and `sctk-adwaita` must come from the same revision):
+Because Cargo does not inherit `[patch.crates-io]` from dependencies, add `rune-ui` (and any companion crates you need) plus the matching patch entries at commit `{{REV}}` to your workspace root `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -22,7 +22,6 @@ rune-ui = "={{VERSION}}"
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "{{REV}}" }
 ```
 

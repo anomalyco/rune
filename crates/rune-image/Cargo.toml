@@ -32,6 +32,11 @@ png = ["dep:png"]
 # Off on native targets, JPEG bytes resolve to an `ImageError` naming `jpeg`. No effect on browser
 # `wasm32`, where the browser decodes JPEG.
 jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+# Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
+# (`encode_jpeg_rgb8`) with zero external codec dependencies across native and `wasm32`. Off by
+# default (and not implied by `jpeg` decode) so decoder-only builds omit the encoder tables and
+# DCT code; when off, `encode_jpeg_rgb8` returns an `ImageError` naming `jpeg-encode`.
+jpeg-encode = []
 # Native GIF (still and animated) decoding directly via `gif` (zero `image` crate dependency).
 # Off on native targets, GIF bytes resolve to an `ImageError` naming `gif`. No effect on browser
 # `wasm32`, where the browser decodes GIF.
@@ -67,6 +72,11 @@ svg-raster = ["svg", "resvg/raster-images"]
 # `svg_rgba_with_options`) via `resvg/text`, isolated from host system fonts. Off by default
 # so vector-only builds avoid linking the SVG text shaping stack.
 svg-text = ["svg", "resvg/text"]
+# Opt-in pure-Rust `rune-svg` backend (exposes `svg::native` alongside `resvg` for differential
+# parity verification before default switchover).
+native-svg = ["dep:rune-svg", "rune-svg/svg"]
+# Opt-in isolated SFNT/TTC `<text>` shaping via `rune-svg/text` (`harfrust` + `skrifa`).
+native-svg-text = ["native-svg", "rune-svg/text"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d (a pure-Rust port of
 # dav1d) with per-load pixel budgets enforced in rav1d (`frame_size_limit`), in preflight, and
 # before RGBA conversion; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to
@@ -104,6 +114,7 @@ moxcms = { version = "0.8", default-features = false, features = ["lut", "sse_sh
 png = { workspace = true, optional = true }
 procwatch = { workspace = true }
 resvg = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 rune-core = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]

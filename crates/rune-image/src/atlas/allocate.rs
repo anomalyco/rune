@@ -27,11 +27,13 @@ impl ImageAtlas {
         }
         if !reclaim_stale { return None; }
         let is_shelf_req = w <= IMAGE_ATLAS_SIZE && h <= IMAGE_ATLAS_SIZE;
-        // At or past the atlas bound: start over an idle shelf page before reallocating or
-        // evicting individual stale slots.
-        if is_shelf_req && let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
-            !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
-        }) {
+        // At or past the atlas bound: start over the least-recently-used idle shelf page before
+        // reallocating or evicting individual stale slots.
+        if is_shelf_req
+            && let Some(i) = self.lru_idle_page(limit, |i, p| {
+                !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
+            })
+        {
             let mut reloads = Vec::new();
             self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
@@ -44,9 +46,10 @@ impl ImageAtlas {
             Self::notify_gpu_only_reloads(reloads);
             return Some((i, x, y, disjoint));
         }
-        // Still over the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
+        // Still over the atlas bound: reclaim the least-recently-used idle page or stale unshown
+        // slots on shelf pages.
         let budget_active = self.gpu_budget_active();
-        if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
+        if let Some(i) = self.lru_idle_page(limit, |i, p| {
             !p.shown
                 && !p.touched
                 && !(budget_active && (p.is_standalone_image() || p.is_tail_page()))
@@ -90,6 +93,41 @@ impl ImageAtlas {
             Self::notify_gpu_only_reloads(reloads);
         }
         None
+    }
+
+    /// Picks the least-recently-used idle page in `0..limit` matching `pred`: pages with no live
+    /// slots first, then the lowest newest-live-slot `last_frame` (tie-broken by page index).
+    fn lru_idle_page(
+        &self,
+        limit: usize,
+        mut pred: impl FnMut(usize, &ImagePage) -> bool,
+    ) -> Option<usize> {
+        let mut eligible = vec![false; limit];
+        let mut first = None;
+        let mut count = 0usize;
+        for (i, p) in self.pages[..limit].iter().enumerate() {
+            if pred(i, p) {
+                eligible[i] = true;
+                if first.is_none() {
+                    first = Some(i);
+                }
+                count += 1;
+            }
+        }
+        if count <= 1 {
+            return first;
+        }
+        let mut page_rank: Vec<(bool, u64)> = vec![(false, 0); limit];
+        for s in self.slots.values() {
+            if s.page < limit && eligible[s.page] && s.live.strong_count() > 0 {
+                let (has_live, max_last) = &mut page_rank[s.page];
+                *max_last = if *has_live { (*max_last).max(s.last_frame) } else { s.last_frame };
+                *has_live = true;
+            }
+        }
+        (0..limit)
+            .filter(|&i| eligible[i])
+            .min_by_key(|&i| (page_rank[i].0, page_rank[i].1, i))
     }
 
     #[inline]

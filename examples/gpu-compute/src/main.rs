@@ -67,7 +67,7 @@ mod tests {
         assert_ne!(at(&shown), background, "the slot shows the compute shader's output");
         let later = frame(&mut pattern, &mut rt, &gpu, &mut ui, &off, 0.5);
         assert_ne!(at(&later), at(&shown), "and it moves");
-        let cached = gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let cached = gpu.device.features().contains(rune_gpu::Features::PIPELINE_CACHE);
         assert_eq!(file.exists(), cached, "the worker saved the pipeline cache where the device has one");
         std::fs::remove_dir_all(dir).ok();
     }

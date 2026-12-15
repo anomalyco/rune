@@ -301,7 +301,7 @@ fn accessibility_tree_html_export_and_dir_by_paragraph_respect_hanging_indent() 
     // Accessibility tree reflects line 0 flush and continuation line shifted by 36pt.
     let tree = rt.accessibility_tree();
     let runs: Vec<_> = tree.nodes.iter()
-        .filter(|(_, n)| n.role() == accesskit::Role::TextRun)
+        .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
         .filter(|(_, n)| n.value().is_some_and(|v| v.contains("web |") || v.contains("continuation") || v.contains("indented")))
         .collect();
     let first_run = runs.iter().find(|(_, n)| n.value().is_some_and(|v| v.starts_with("web |"))).unwrap();

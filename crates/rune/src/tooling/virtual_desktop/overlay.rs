@@ -210,6 +210,9 @@ impl Member for DesktopOverlay {
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_files(paths)
     }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> {
+        self.overlay.rt_mut().resolve_file_dialog_choice(choice)
+    }
 
     fn user_presence_open(&self) -> bool { self.overlay.rt().user_presence().is_some() }
 

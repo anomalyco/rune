@@ -111,7 +111,7 @@ impl RuntimeCore {
         max: f64, initialized: bool, layout_changed: bool, touch: Option<TouchScroll>, instant: bool,
     ) -> (bool, bool, bool) {
         match TouchScroll::hold_for(touch, id, h) {
-            TouchHold::Active => return (false, false, true),
+            TouchHold::Active(_) => return (false, false, true),
             TouchHold::Coasting => {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.set_was_coasting(h, true); }
                 return (false, false, false);

@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 
-use accesskit::Action;
+use rune_a11y::Action;
 use serde_json::Value;
 
 use super::dump::ACTIONS;
 use crate::{Cx, El, Env, Link, Runtime, TextEdit, col, el, rich, row, text, text_input};
 
-/// Every variant of `accesskit::Action`, kept exhaustive by the match below so an
+/// Every variant of `rune_a11y::Action`, kept exhaustive by the match below so an
 /// upgrade that adds a new action variant cannot silently escape the check.
 const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
     Action::Click,

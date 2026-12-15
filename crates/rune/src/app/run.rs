@@ -1,17 +1,210 @@
 //! Startup, lifetime flags, and event-loop entry points on [`App`].
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::*;
+
+/// Explicit lifecycle state machine for an [`App::init_send`] background prewarm task.
+enum PrewarmInitState<T> {
+    /// Prewarm closure has not been spawned yet (headless runs, invalid `--scene` exits,
+    /// `wasm32`, or before the native event loop begins building).
+    Cold(Box<dyn FnOnce() -> T + Send>),
+    /// Prewarm closure is executing on `"rune-app-init"` in parallel with event-loop startup.
+    #[cfg(not(target_arch = "wasm32"))]
+    Running(std::thread::JoinHandle<T>),
+    /// Prewarm result has been consumed by [`App::try_into_parts`].
+    Taken,
+}
+
+impl<T: Send + 'static> PrewarmInitState<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(&mut self) {
+        let prev = std::mem::replace(self, Self::Taken);
+        match prev {
+            Self::Cold(prewarm) => {
+                // Keep the closure recoverable if `Builder::spawn` fails (e.g. OS thread limit)
+                // so `take()` can still run it synchronously rather than losing the initializer.
+                let slot = Arc::new(std::sync::Mutex::new(Some(prewarm)));
+                let worker_slot = Arc::clone(&slot);
+                match std::thread::Builder::new()
+                    .name("rune-app-init".into())
+                    .spawn(move || {
+                        #[cfg(target_os = "macos")]
+                        crate::platform::macos::launch::interactive();
+                        let f = worker_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .expect("prewarm init closure taken once");
+                        f()
+                    })
+                {
+                    Ok(handle) => *self = Self::Running(handle),
+                    Err(_) => {
+                        if let Some(f) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            *self = Self::Cold(f);
+                        }
+                    }
+                }
+            }
+            Self::Running(handle) => *self = Self::Running(handle),
+            Self::Taken => {}
+        }
+    }
+
+    fn take(&mut self) -> T {
+        match std::mem::replace(self, Self::Taken) {
+            Self::Cold(prewarm) => prewarm(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Running(handle) => match handle.join() {
+                Ok(value) => value,
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+            Self::Taken => unreachable!("PrewarmInitState::take called after Taken"),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Running(_))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}
+
+/// RAII wrapper around [`PrewarmInitState`] that joins and reaps any still-`Running`
+/// `"rune-app-init"` worker when dropped before [`PrewarmInitState::take`] (e.g. `EventLoop::build()`
+/// failure, invalid `--scene`, or early drop) without double-panicking on unwind.
+struct PrewarmInitSlot<T>(PrewarmInitState<T>);
+
+impl<T> Drop for PrewarmInitSlot<T> {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let PrewarmInitState::Running(handle) =
+            std::mem::replace(&mut self.0, PrewarmInitState::Taken)
+        {
+            let _reaped = handle.join().is_ok();
+        }
+    }
+}
+
+pub(super) trait PrewarmInit<S> {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn start(&mut self);
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn starter(&self) -> Box<dyn FnOnce()>;
+    fn finish(self: Box<Self>) -> S;
+    #[cfg(test)]
+    fn is_running(&self) -> bool;
+}
+
+struct TypedPrewarmInit<T, F> {
+    state: Rc<RefCell<PrewarmInitSlot<T>>>,
+    finish: Option<F>,
+}
+
+impl<S, T, F> PrewarmInit<S> for TypedPrewarmInit<T, F>
+where
+    T: Send + 'static,
+    F: FnOnce(T) -> S + 'static,
+{
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn start(&mut self) {
+        self.state.borrow_mut().0.start();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn starter(&self) -> Box<dyn FnOnce()> {
+        let state = Rc::clone(&self.state);
+        Box::new(move || state.borrow_mut().0.start())
+    }
+
+    fn finish(mut self: Box<Self>) -> S {
+        let finish = self.finish.take().expect("PrewarmInit::finish called once");
+        let prewarmed = self.state.borrow_mut().0.take();
+        finish(prewarmed)
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        self.state.borrow().0.is_running()
+    }
+}
+
+pub(super) enum AppInit<S> {
+    Spec,
+    Sync(Box<dyn FnOnce() -> S>),
+    Prewarm(Box<dyn PrewarmInit<S>>),
+}
 
 impl<S: 'static> App<S> {
     /// Build the first state with `f` instead of [`AppSpec::init`], so it can capture and move
     /// handles the host already made (such as a channel, observer, or [`AppHandle`]) without
     /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
     ///
-    /// See also [`App::new_with`], [`App::with_state`], [`AppSpec::without_init`], and
-    /// [`AppSpec::with_init`].
+    /// See also [`App::init_send`], [`App::new_with`], [`App::with_state`],
+    /// [`AppSpec::without_init`], and [`AppSpec::with_init`].
     pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
-        self.init = Some(Box::new(f));
+        self.init = AppInit::Sync(Box::new(f));
         self
+    }
+
+    /// Split state initialization into a `Send` `prewarm` stage that overlaps native event-loop
+    /// startup on a dedicated worker thread (`"rune-app-init"`) and a main-thread `finish` stage
+    /// that assembles the final state `S` (allowing `!Send` handles such as `Rc` or `AppHandle`).
+    ///
+    /// On native windowed runs, `prewarm` begins right before the OS event loop initializes;
+    /// headless runs, `--scene` failures, and `wasm32` keep `prewarm` lazy (running it
+    /// synchronously only after scene validation succeeds, or dropping it unused on error).
+    /// Panics inside `prewarm` propagate onto the main thread when `finish` joins it; if startup
+    /// fails before `finish` runs (for example `EventLoop::build()` returns an error), dropping
+    /// `App` joins and reaps the in-flight worker cleanly without double-panicking. Scenes
+    /// (`--scene`) and saved-state restoration still apply on top.
+    pub fn init_send<T, P, F>(mut self, prewarm: P, finish: F) -> Self
+    where
+        T: Send + 'static,
+        P: FnOnce() -> T + Send + 'static,
+        F: FnOnce(T) -> S + 'static,
+    {
+        self.init = AppInit::Prewarm(Box::new(TypedPrewarmInit {
+            state: Rc::new(RefCell::new(PrewarmInitSlot(PrewarmInitState::Cold(Box::new(prewarm))))),
+            finish: Some(finish),
+        }));
+        self
+    }
+
+    /// Starts any [`App::init_send`] prewarm closure on `"rune-app-init"` if still `Cold`.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn start_prewarm_init(&mut self) {
+        if let AppInit::Prewarm(prewarm) = &mut self.init {
+            prewarm.start();
+        }
+    }
+
+    /// Captures a main-thread starter closure that transitions an [`App::init_send`] state from
+    /// `Cold` to `Running` right before `EventLoop::build()` blocks on platform startup.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn prewarm_init_starter(&self) -> Option<Box<dyn FnOnce()>> {
+        match &self.init {
+            AppInit::Prewarm(prewarm) => Some(prewarm.starter()),
+            AppInit::Spec | AppInit::Sync(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prewarm_init_is_running(&self) -> bool {
+        match &self.init {
+            AppInit::Prewarm(prewarm) => prewarm.is_running(),
+            AppInit::Spec | AppInit::Sync(_) => false,
+        }
     }
 
     /// Seed the app with an already-constructed initial `state` instead of calling
@@ -42,9 +235,13 @@ impl<S: 'static> App<S> {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn opens_at_launch(&self) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let has_launch_overlay = false;
         self.open
             || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
-            || self.overlays.iter().any(|o| o.opens_at_launch())
+            || has_launch_overlay
     }
 
     /// Closing the window, or a failed window creation, keeps the app and event loop running
@@ -206,8 +403,9 @@ impl<S: 'static> App<S> {
         let (state, scene_setup, scene_windows) = crate::with_scene_setup_windows(|| {
             crate::tooling::perf_warn::launch::init(|| {
                 let mut state = Box::new(match self.init {
-                    Some(init) => init(),
-                    None => (self.spec.init)(),
+                    AppInit::Spec => (self.spec.init)(),
+                    AppInit::Sync(init) => init(),
+                    AppInit::Prewarm(prewarm) => prewarm.finish(),
                 });
                 if let Some(bytes) = self.saved_state.take_initial() {
                     let _ = self.saved_state.restore(&mut state, &bytes);

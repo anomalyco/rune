@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{ClassType, Message, define_class, msg_send};
+use objc2_foundation::NSString;
 
 #[cfg(feature = "metal-wgsl-compiler")]
 use super::cache::PipelineCache;
@@ -239,6 +240,128 @@ define_class!(
 
 define_class!(
     #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNoNameArchitectureDevice"]
+    struct NoNameArchitectureDevice;
+
+    unsafe impl NSObjectProtocol for NoNameArchitectureDevice {}
+
+    impl NoNameArchitectureDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method_id(architecture))]
+        fn architecture(&self) -> Option<Retained<NSObject>> {
+            Some(Retained::into_super(self.retain()))
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNilNameArchitecture"]
+    struct NilNameArchitecture;
+
+    unsafe impl NSObjectProtocol for NilNameArchitecture {}
+
+    impl NilNameArchitecture {
+        #[unsafe(method_id(name))]
+        fn name(&self) -> Option<Retained<NSString>> {
+            None
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestEmptyNameArchitecture"]
+    struct EmptyNameArchitecture;
+
+    unsafe impl NSObjectProtocol for EmptyNameArchitecture {}
+
+    impl EmptyNameArchitecture {
+        #[unsafe(method_id(name))]
+        fn name(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(""))
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestValidNameArchitecture"]
+    struct ValidNameArchitecture;
+
+    unsafe impl NSObjectProtocol for ValidNameArchitecture {}
+
+    impl ValidNameArchitecture {
+        #[unsafe(method_id(name))]
+        fn name(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("applegpu_g15s"))
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNilNameArchitectureDevice"]
+    struct NilNameArchitectureDevice;
+
+    unsafe impl NSObjectProtocol for NilNameArchitectureDevice {}
+
+    impl NilNameArchitectureDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method_id(architecture))]
+        fn architecture(&self) -> Option<Retained<NSObject>> {
+            // SAFETY: `NilNameArchitecture` inherits `NSObject`'s `+new`.
+            let arch: Retained<NSObject> = unsafe { msg_send![NilNameArchitecture::class(), new] };
+            Some(arch)
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestEmptyNameArchitectureDevice"]
+    struct EmptyNameArchitectureDevice;
+
+    unsafe impl NSObjectProtocol for EmptyNameArchitectureDevice {}
+
+    impl EmptyNameArchitectureDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method_id(architecture))]
+        fn architecture(&self) -> Option<Retained<NSObject>> {
+            // SAFETY: `EmptyNameArchitecture` inherits `NSObject`'s `+new`.
+            let arch: Retained<NSObject> =
+                unsafe { msg_send![EmptyNameArchitecture::class(), new] };
+            Some(arch)
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
     #[name = "RuneGpuTestValidArchitectureDevice"]
     struct ValidArchitectureDevice;
 
@@ -256,7 +379,10 @@ define_class!(
 
         #[unsafe(method_id(architecture))]
         fn architecture(&self) -> Option<Retained<NSObject>> {
-            Some(Retained::into_super(self.retain()))
+            // SAFETY: `ValidNameArchitecture` inherits `NSObject`'s `+new`.
+            let arch: Retained<NSObject> =
+                unsafe { msg_send![ValidNameArchitecture::class(), new] };
+            Some(arch)
         }
     }
 );
@@ -264,7 +390,10 @@ define_class!(
 #[test]
 fn binary_archive_probe_guards_missing_selector_and_nil_architecture() {
     // SAFETY: Each test class inherits `NSObject`'s `+new` and returns a newly allocated instance.
-    let (no_archive, legacy, nil_arch, valid_arch): (
+    let (no_archive, legacy, nil_arch, no_name_arch, nil_name_arch, empty_name_arch, valid_arch): (
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+        Retained<AnyObject>,
         Retained<AnyObject>,
         Retained<AnyObject>,
         Retained<AnyObject>,
@@ -274,22 +403,32 @@ fn binary_archive_probe_guards_missing_selector_and_nil_architecture() {
             msg_send![NoBinaryArchiveDevice::class(), new],
             msg_send![LegacyBinaryArchiveDevice::class(), new],
             msg_send![NilArchitectureDevice::class(), new],
+            msg_send![NoNameArchitectureDevice::class(), new],
+            msg_send![NilNameArchitectureDevice::class(), new],
+            msg_send![EmptyNameArchitectureDevice::class(), new],
             msg_send![ValidArchitectureDevice::class(), new],
         )
     };
-    assert_eq!(super::device::probe_binary_archive_obj(&no_archive), Some(false));
-    if objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
-        assert_eq!(super::device::probe_binary_archive_obj(&legacy), None);
-        if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(true));
-        } else {
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), None);
-            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), None);
-        }
+    // SAFETY: Every mock device class above defines `MTLDevice`-compatible `architecture` and
+    // `MTLArchitecture`-compatible `name` getter signatures whenever it responds to them.
+    let probe = |obj: &AnyObject| unsafe { super::device::probe_binary_archive_obj(obj) };
+    assert_eq!(probe(&no_archive), Some(false));
+    if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+        // Fail closed whenever `architecture` or its non-empty `name` is absent.
+        assert_eq!(probe(&legacy), Some(false));
+        assert_eq!(probe(&nil_arch), Some(false));
+        assert_eq!(probe(&no_name_arch), Some(false));
+        assert_eq!(probe(&nil_name_arch), Some(false));
+        assert_eq!(probe(&empty_name_arch), Some(false));
+        assert_eq!(probe(&valid_arch), Some(true));
     } else {
-        assert_eq!(super::device::probe_binary_archive_obj(&legacy), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(false));
+        // Fail closed on OS versions below macOS 13 / iOS 16 / tvOS 16 / visionOS 1 where
+        // `-[MTLDevice architecture]` cannot be verified.
+        assert_eq!(probe(&legacy), Some(false));
+        assert_eq!(probe(&nil_arch), Some(false));
+        assert_eq!(probe(&no_name_arch), Some(false));
+        assert_eq!(probe(&nil_name_arch), Some(false));
+        assert_eq!(probe(&empty_name_arch), Some(false));
+        assert_eq!(probe(&valid_arch), Some(false));
     }
 }

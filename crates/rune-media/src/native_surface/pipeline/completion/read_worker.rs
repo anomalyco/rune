@@ -83,7 +83,7 @@ impl<T> ReadStopProbe<T> {
 }
 
 /// Background thread that processes queued GPU waits in FIFO order and stops and joins cleanly
-/// before its `wgpu::Device` is torn down.
+/// before its `rune_gpu::Device` is torn down.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) struct ReadWorker<T: Send + 'static> {
     shared: Arc<ReadShared<T>>,
@@ -104,7 +104,7 @@ impl<T: Send + 'static> ReadWorker<T> {
         let thread = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                // Declared first so `run` (and any `wgpu::Device` it owns) drops before
+                // Declared first so `run` (and any `rune_gpu::Device` it owns) drops before
                 // `ReadExitGuard::drop` transitions to `Stopped` and notifies waiters, on both
                 // normal exit and panic unwind.
                 let _exit = ReadExitGuard(worker_shared.clone());
@@ -177,20 +177,20 @@ impl<T: Send + 'static> Drop for ReadWorker<T> {
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-impl ReadWorker<(wgpu::SubmissionIndex, OnRead)> {
+impl ReadWorker<(rune_gpu::SubmissionIndex, OnRead)> {
     /// Spawns a worker named `name` that waits on `device` for each queued submission (up to
     /// `timeout`) and calls its `OnRead` callback, exiting if the device is lost.
     pub(crate) fn spawn_device(
         name: &str,
-        device: wgpu::Device,
+        device: rune_gpu::Device,
         timeout: Duration,
     ) -> std::io::Result<Self> {
         Self::spawn(
             name,
-            move |(submission, f): (wgpu::SubmissionIndex, OnRead)| {
+            move |(submission, f): (rune_gpu::SubmissionIndex, OnRead)| {
                 let done = rune_gpu::health::poll(
                     &device,
-                    wgpu::PollType::Wait {
+                    rune_gpu::PollType::Wait {
                         submission_index: Some(submission),
                         timeout: Some(timeout),
                     },

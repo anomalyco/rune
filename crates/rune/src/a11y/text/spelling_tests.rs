@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use accesskit::{Node as AkNode, NodeId as AkId, Role};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Role};
 use serde_json::Value;
 
 use super::runs;
@@ -35,7 +35,7 @@ fn fake_checker(s: &str) -> Vec<(usize, usize)> {
 }
 
 fn text_runs_for<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
 ) -> (&'a AkNode, Vec<(AkId, &'a AkNode)>) {
     let (_, node) = tree
@@ -601,7 +601,7 @@ fn spellcheck_field_menu_skips_excluded_ranges_and_pills() {
 }
 
 fn long_field_line_nodes<'a>(
-    tree: &'a accesskit::TreeUpdate,
+    tree: &'a rune_a11y::TreeUpdate,
     key: &str,
 ) -> (&'a AkNode, Vec<(AkId, &'a AkNode)>) {
     let (_, node) = tree
@@ -749,8 +749,7 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
 
 #[test]
 fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
-    const MACOS_NODE: &str = include_str!("../../../../../vendor/accesskit_macos/src/node.rs");
-    const MACOS_PATCH: &str = include_str!("../../../../../vendor/accesskit_macos.patch");
+    const MACOS_NODE_TEXT: &str = include_str!("../../../../rune-a11y/src/macos/node/text.rs");
     const WIN_TEXT: &str = include_str!("../../../../../vendor/accesskit_windows/src/text.rs");
     const WIN_UTIL: &str = include_str!("../../../../../vendor/accesskit_windows/src/util.rs");
     const WIN_PATCH: &str = include_str!("../../../../../vendor/accesskit_windows.patch");
@@ -762,8 +761,7 @@ fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
         include_str!("../../../../../vendor/accesskit_atspi_common.patch");
 
     for (src, patch, needle) in [
-        (MACOS_NODE, MACOS_PATCH, "NSAccessibilityMarkedMisspelledTextAttribute"),
-        (MACOS_NODE, MACOS_PATCH, "NSAccessibilityMisspelledTextAttribute"),
+
         (WIN_TEXT, WIN_PATCH, "UIA_AnnotationTypesAttributeId"),
         (WIN_TEXT, WIN_PATCH, "AnnotationType_SpellingError"),
         (WIN_UTIL, WIN_PATCH, "pub(crate) struct AnnotationTypes"),
@@ -772,6 +770,13 @@ fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
     ] {
         assert!(src.contains(needle), "vendored adapter missing `{needle}`");
         assert!(patch.contains(needle), "vendored patch missing `{needle}`");
+    }
+
+    for needle in [
+        "NSAccessibilityMarkedMisspelledTextAttribute",
+        "NSAccessibilityMisspelledTextAttribute",
+    ] {
+        assert!(MACOS_NODE_TEXT.contains(needle), "crates/rune-a11y/src/macos/node/text.rs missing `{needle}`");
     }
 
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");

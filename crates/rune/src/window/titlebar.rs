@@ -17,7 +17,7 @@ pub(crate) mod linux;
 
 #[cfg(test)]
 pub(crate) use caption::SERVER_EDGES_KEY;
-pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame, resize_edges_frame};
+pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY, frame, resize_edges_frame, system_bar_height};
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
 /// (`App::titlebar`, `WindowSpec::titlebar`). Plain data, the same on every platform:
@@ -163,69 +163,7 @@ impl TitlebarSet {
 }
 
 #[cfg(test)]
-mod set_tests {
-    use super::*;
-
-    #[test]
-    fn a_view_that_sets_the_titlebar_the_window_opened_with_changes_nothing() {
-        let base = Titlebar::new(36.0).traffic_lights(14.0, 15.0);
-        let unset = TitlebarSet::default();
-        let same = TitlebarSet { titlebar: Some(base), height: None };
-        assert!(!same.changes(unset, Some(base)));
-        assert!(!TitlebarSet { titlebar: None, height: Some(36.0) }.changes(unset, Some(base)));
-        assert!(!unset.changes(unset, Some(base)));
-    }
-
-    #[test]
-    fn another_height_or_other_traffic_lights_change_it() {
-        let base = Titlebar::new(48.0).traffic_lights(20.0, 25.0);
-        let unset = TitlebarSet::default();
-        assert!(TitlebarSet { titlebar: Some(Titlebar::new(36.0).traffic_lights(14.0, 15.0)), height: None }.changes(unset, Some(base)));
-        assert!(TitlebarSet { titlebar: Some(Titlebar::new(48.0).traffic_lights(14.0, 15.0)), height: None }.changes(unset, Some(base)));
-        assert!(TitlebarSet { titlebar: None, height: Some(52.0) }.changes(unset, Some(base)));
-        // Lights the titlebar leaves to `App::chrome` against lights it places itself.
-        assert!(TitlebarSet { titlebar: Some(Titlebar::new(48.0)), height: None }.changes(unset, Some(base)));
-    }
-
-    #[test]
-    fn a_window_without_a_titlebar_of_its_own_never_changes() {
-        let set = TitlebarSet { titlebar: Some(Titlebar::new(36.0)), height: Some(40.0) };
-        assert!(!set.changes(TitlebarSet::default(), None));
-    }
-
-    #[test]
-    fn controls_builder_defaults_true_and_is_tracked_by_titlebar_set() {
-        let base = Titlebar::new(36.0);
-        assert!(base.has_controls());
-        let hidden = base.controls(false);
-        assert!(!hidden.has_controls());
-        assert!(hidden.controls(true).has_controls());
-
-        let unset = TitlebarSet::default();
-        let hide_set = TitlebarSet { titlebar: Some(hidden), height: None };
-        assert!(hide_set.changes(unset, Some(base)));
-        assert!(!hide_set.changes(unset, Some(hidden)));
-        assert!(!TitlebarSet { titlebar: None, height: Some(44.0) }.over(hidden).has_controls());
-        assert_eq!(hidden.mac_chrome(Chrome::DEFAULT), Chrome { full_size_content: true, drag_regions: true, traffic_lights: None });
-    }
-
-    #[test]
-    fn own_frame_builder_defaults_false_and_is_pinned_to_creation_base_by_titlebar_set() {
-        let base = Titlebar::new(40.0);
-        assert!(!base.has_own_frame());
-        let owned = base.own_frame(true);
-        assert!(owned.has_own_frame());
-        assert!(!owned.own_frame(false).has_own_frame());
-
-        let unset = TitlebarSet::default();
-        // Flipping only `own_frame` through `Cx::set_titlebar` does not change the live titlebar.
-        assert!(!TitlebarSet { titlebar: Some(owned), height: None }.changes(unset, Some(base)));
-        assert!(!TitlebarSet { titlebar: Some(base), height: None }.changes(unset, Some(owned)));
-        assert!(!TitlebarSet { titlebar: Some(owned), height: None }.over(base).has_own_frame());
-        assert!(TitlebarSet { titlebar: Some(Titlebar::new(52.0)), height: None }.over(owned).has_own_frame());
-        assert_eq!(TitlebarSet { titlebar: Some(Titlebar::new(52.0)), height: None }.over(owned).height(), 52.0);
-    }
-}
+mod set_tests;
 
 /// What the window's own controls take of the app's titlebar, in points
 /// (`Cx::chrome_insets`). The view re-runs when it changes: entering or leaving full screen,
@@ -361,11 +299,26 @@ pub(crate) struct Caption {
     /// a Linux frame's, on a resizable window that is neither maximized nor full screen, less
     /// the sides the compositor tiled.
     pub edges: linux::Sides,
+    /// Linux/Wayland default system CSD headerbar (no custom `App::titlebar`): reserves a
+    /// compact headerbar strip (`linux::SYSTEM_HEADERBAR_HEIGHT`) above the view with window
+    /// title text, `.window_drag()`, desktop `ButtonLayout` buttons, and resize edges.
+    pub system_bar: bool,
 }
 
 impl Caption {
     pub(crate) fn new(height: f32) -> Self {
-        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE }
+        Self { height, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: crate::labels::rtl(), layout: None, edges: linux::Sides::NONE, system_bar: false }
+    }
+
+    /// Applies per-commit `Cx::set_titlebar` / `Cx::titlebar_height` overrides to a custom
+    /// titlebar caption; leaves Rune's default system headerbar untouched.
+    pub(crate) fn with_view_titlebar(self, set: TitlebarSet) -> Self {
+        if self.system_bar {
+            return self;
+        }
+        let height = set.height.or(set.titlebar.map(|t| t.height())).unwrap_or(self.height);
+        let hidden = self.hidden || set.titlebar.is_some_and(|t| !t.has_controls());
+        Self { height, hidden, ..self }
     }
 
     /// The caption of Rune's own frame on Linux (`linux`) for a window in this state:
@@ -390,6 +343,19 @@ impl Caption {
                 left: free(window.tiled.left),
             },
             ..Self::new(height)
+        }
+    }
+
+    /// Rune's compact 36 pt GPU system headerbar on Linux/Wayland compositors without server-side
+    /// decorations (default system chrome without custom `App::titlebar`).
+    #[cfg_attr(
+        not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn system_headerbar(layout: linux::ButtonLayout, window: linux::WindowState) -> Self {
+        Self {
+            system_bar: true,
+            ..Self::own_frame(linux::SYSTEM_HEADERBAR_HEIGHT, layout, window)
         }
     }
 

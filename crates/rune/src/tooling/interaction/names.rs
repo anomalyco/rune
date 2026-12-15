@@ -7,7 +7,7 @@
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rune_core::fx::{FxHashMap, FxHasher};
 
 /// Segments a control name keeps, from the end.
 const CONTROL_SEGMENTS: usize = 4;

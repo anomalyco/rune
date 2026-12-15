@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Cx, El, Tx};
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::bridge::{HostCtx, Session, Val};
 use crate::options::{EventRouter, ScriptOptions, Shadows};

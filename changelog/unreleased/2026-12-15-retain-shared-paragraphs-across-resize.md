@@ -1,0 +1,1 @@
+- Retain shared `Rc<Layout<Ink>>` layouts across width and alignment resizes in `ParagraphLayout` via a 4-slot pass-local `RebreakReuseCache` in `crates/rune-text/src/paragraphs/layout/rebreak_reuse.rs`, avoiding redundant rebreaks for repeated plain rows while detaching private copies when wrapped rows land on fractional vertical offsets.

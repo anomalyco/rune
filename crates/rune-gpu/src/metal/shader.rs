@@ -385,10 +385,37 @@ impl Ir {
     }
 }
 
+/// Parses a pre-hashed `"b3:<64 hex>"` sentinel emitted by WGSL-compiler-free Apple builds
+/// directly into its 32-byte BLAKE3 digest so built-in `.metallib` lookups match identically
+/// without embedding raw `.wgsl` text in `__TEXT,__const`.
+fn parse_prebuilt_blake3(source: &str) -> Option<rune_core::blake3::Hash> {
+    let hex = source.strip_prefix("b3:")?.as_bytes();
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(rune_core::blake3::Hash::from_bytes(out))
+}
+
 /// BLAKE3 of `source` with each `\r\n` read as `\n`: a built-in shader's WGSL from a checkout
 /// with CRLF line endings (one made before `.gitattributes`, or an archive) keys the same
 /// precompiled function as an LF one. LF text, the usual case, costs one scan for `\r`.
+/// Pre-hashed `"b3:<64 hex>"` sentinels decode straight into their 32-byte digest.
 pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
+    if let Some(prehashed) = parse_prebuilt_blake3(source) {
+        return prehashed;
+    }
     if !source.as_bytes().contains(&b'\r') {
         return rune_core::blake3::hash(source.as_bytes());
     }
@@ -567,4 +594,42 @@ pub(super) fn translate_with_hooks(
         return Err(missing_wgsl_compiler_error(&ir.label));
     };
     (hooks.translate_raw)(parsed, &ir.checks, point, resources, binding_array_lengths, points, lang)
+}
+
+#[cfg(test)]
+mod prebuilt_hash_tests {
+    use super::{parse_prebuilt_blake3, source_hash};
+
+    #[test]
+    fn prebuilt_b3_prefix_matches_blake3_hash_byte_for_byte() {
+        let src = crate::mipmap::DOWNSAMPLE_WGSL;
+        let expected = rune_core::blake3::hash(src.replace("\r\n", "\n").as_bytes());
+        let sentinel = format!("b3:{}", expected.to_hex());
+        assert_eq!(source_hash(&sentinel), expected);
+        assert_eq!(source_hash(&sentinel).as_bytes(), expected.as_bytes());
+        assert_eq!(source_hash(src), expected);
+
+        let upper = format!("b3:{}", expected.to_hex().to_ascii_uppercase());
+        assert_eq!(source_hash(&upper), expected);
+
+        let crlf = "struct Foo {\r\n    x: f32,\r\n}\r\n";
+        let lf_hash = rune_core::blake3::hash(b"struct Foo {\n    x: f32,\n}\n");
+        assert_eq!(source_hash(crlf), lf_hash);
+        assert_eq!(source_hash(&format!("b3:{}", lf_hash.to_hex())), lf_hash);
+    }
+
+    #[test]
+    fn malformed_b3_strings_fall_back_to_raw_hashing() {
+        let short = "b3:0123456789abcdef";
+        assert!(parse_prebuilt_blake3(short).is_none());
+        assert_eq!(source_hash(short), rune_core::blake3::hash(short.as_bytes()));
+
+        let bad_hex = format!("b3:{}z", "0".repeat(63));
+        assert!(parse_prebuilt_blake3(&bad_hex).is_none());
+        assert_eq!(source_hash(&bad_hex), rune_core::blake3::hash(bad_hex.as_bytes()));
+
+        let too_long = format!("b3:{}", "a".repeat(65));
+        assert!(parse_prebuilt_blake3(&too_long).is_none());
+        assert_eq!(source_hash(&too_long), rune_core::blake3::hash(too_long.as_bytes()));
+    }
 }

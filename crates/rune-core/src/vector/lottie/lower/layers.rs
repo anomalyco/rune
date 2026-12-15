@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rustc_hash::FxHashMap;
+use crate::fx::FxHashMap;
 use serde_json::{Map, Value};
 
 use crate::color::Color;

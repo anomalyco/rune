@@ -4,7 +4,7 @@ use crate::{Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FL
 
 #[test]
 fn wgsl_uniform_storage_and_flags_match_rust() {
-    use wgpu::naga::{Expression, Literal, Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use rune_gpu::naga::{Expression, Literal, Module, TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
     let parse = |label: &str, source: &str| -> (Module, Layouter) {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
@@ -106,7 +106,7 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
         .iter()
         .find(|e| e.name == "main")
         .expect("field.wgsl must define compute entry point main");
-    assert_eq!(field_ep.stage, wgpu::naga::ShaderStage::Compute);
+    assert_eq!(field_ep.stage, rune_gpu::naga::ShaderStage::Compute);
     assert_eq!(field_ep.workgroup_size, [16, 16, 1]);
     assert_eq!(
         field_ep.workgroup_size[0] * field_ep.workgroup_size[1] * field_ep.workgroup_size[2],
@@ -214,7 +214,7 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
         matches!(
             &pyr_mod.types[arg.ty].inner,
             TypeInner::Struct { members, .. }
-                if members.iter().any(|m| matches!(m.binding, Some(wgpu::naga::Binding::Location { location: 0, .. })))
+                if members.iter().any(|m| matches!(m.binding, Some(rune_gpu::naga::Binding::Location { location: 0, .. })))
         )
     });
     assert!(has_uv_input, "fs_down must accept interpolated @location(0) uv from vs_down");

@@ -315,6 +315,7 @@ impl RichLayoutOptions {
 
 impl TextSystem {
     /// A layout in device pixels, wrapped at `max_width` device px when given.
+    #[inline]
     pub fn layout_rich(
         &mut self,
         text: &str,

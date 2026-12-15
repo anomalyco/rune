@@ -1,11 +1,12 @@
 //! macOS `.app`, `.app.zip`, and `.dmg` packaging, deterministic XML 1.0 `Info.plist`
-//! generation, and testable command-spec builders for `codesign`, `ditto`, `notarytool`,
-//! `stapler`, and `hdiutil`.
+//! generation, and testable command-spec builders for `actool`, `codesign`, `ditto`,
+//! `notarytool`, `stapler`, and `hdiutil`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -37,6 +38,17 @@ pub enum NotaryAuth {
         key_id: String,
         issuer_id: String,
     },
+}
+
+static ACTOOL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the icon stem when `path` points to an Apple Icon Composer `.icon` bundle.
+pub fn icon_composer_stem(path: &Path) -> Option<&str> {
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("icon") {
+        return None;
+    }
+    path.file_stem()?.to_str().filter(|s| !s.is_empty())
 }
 
 /// Output produced by [`package_macos`].
@@ -93,7 +105,10 @@ pub fn render_info_plist(cfg: &ResolvedBundleConfig) -> Result<String, CliError>
     out.push_str("  <key>NSHighResolutionCapable</key>\n  <true/>\n");
     out.push_str("  <key>NSSupportsAutomaticGraphicsSwitching</key>\n  <true/>\n");
 
-    if let Some(icon) = &cfg.icon
+    if let Some(stem) = cfg.icon.as_deref().and_then(icon_composer_stem) {
+        push_plist_kv(&mut out, "  ", "CFBundleIconFile", stem)?;
+        push_plist_kv(&mut out, "  ", "CFBundleIconName", stem)?;
+    } else if let Some(icon) = &cfg.icon
         && let Some(file_name) = icon.file_name().and_then(|s| s.to_str())
     {
         push_plist_kv(&mut out, "  ", "CFBundleIconFile", file_name)?;
@@ -204,6 +219,34 @@ pub fn resolve_sign_mode(
         return Ok(Some(MacSignMode::AdHoc));
     }
     Ok(None)
+}
+
+/// Builds the `xcrun actool` command spec for compiling an Icon Composer `.icon` bundle.
+pub fn build_actool_command(
+    icon_bundle: &Path,
+    resources_dir: &Path,
+    app_icon: &str,
+    min_macos: &str,
+    partial_plist: &Path,
+) -> CommandSpec {
+    CommandSpec::new(
+        "xcrun",
+        vec![
+            "actool".to_string(),
+            icon_bundle.to_string_lossy().into_owned(),
+            "--compile".to_string(),
+            resources_dir.to_string_lossy().into_owned(),
+            "--platform".to_string(),
+            "macosx".to_string(),
+            "--minimum-deployment-target".to_string(),
+            min_macos.to_string(),
+            "--app-icon".to_string(),
+            app_icon.to_string(),
+            "--include-all-app-icons".to_string(),
+            "--output-partial-info-plist".to_string(),
+            partial_plist.to_string_lossy().into_owned(),
+        ],
+    )
 }
 
 /// Builds the `codesign` command spec. Explicit identities ALWAYS use `--options runtime --timestamp`.
@@ -339,8 +382,65 @@ pub fn planned_output_path(cfg: &ResolvedBundleConfig, fmt: BundleFormat) -> Pat
     }
 }
 
+fn compile_icon_composer_bundle(
+    cfg: &ResolvedBundleConfig,
+    icon: &Path,
+    stem: &str,
+    res_dir: &Path,
+    host_os: BundleTargetOs,
+) -> Result<(), CliError> {
+    if !icon.is_dir() {
+        return Err(error_fmt(format_args!(
+            "Icon Composer icon must be a `.icon` directory bundle: {}",
+            icon.display()
+        )));
+    }
+    let icon_json = icon.join("icon.json");
+    if !icon_json.is_file() {
+        return Err(error_fmt(format_args!(
+            "Icon Composer bundle `{}` is missing required `icon.json`",
+            icon.display()
+        )));
+    }
+    if host_os != BundleTargetOs::MacOs {
+        return Err(CliError::new(
+            "compiling Icon Composer `.icon` bundles requires a macOS host with `xcrun actool`",
+        ));
+    }
+
+    let seq = ACTOOL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial_plist = std::env::temp_dir().join(format!(
+        "rune-actool-partial-{}-{seq}.plist",
+        std::process::id()
+    ));
+    let spec = build_actool_command(icon, res_dir, stem, &cfg.min_macos, &partial_plist);
+    let result = run_command_spec(&spec, "xcrun actool");
+    fs::remove_file(&partial_plist).ok();
+    result?;
+
+    let assets_car = res_dir.join("Assets.car");
+    if !assets_car.is_file() {
+        return Err(error_fmt(format_args!(
+            "`xcrun actool` succeeded for `{}` but did not produce `{}`",
+            icon.display(),
+            assets_car.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Assembles `<out_dir>/<name>.app` with `Info.plist`, `PkgInfo`, executable, icon, and resources.
 pub fn assemble_app_bundle(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<PathBuf, CliError> {
+    let host_os = BundleTargetOs::current().unwrap_or(BundleTargetOs::Linux);
+    assemble_app_bundle_for_host(cfg, binary, host_os)
+}
+
+/// Testable `.app` bundle assembly allowing an explicit `host_os` to be injected.
+pub fn assemble_app_bundle_for_host(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    host_os: BundleTargetOs,
+) -> Result<PathBuf, CliError> {
     let app_dir = planned_output_path(cfg, BundleFormat::App);
     if app_dir.exists() {
         fs::remove_dir_all(&app_dir).map_err(|err| {
@@ -370,10 +470,12 @@ pub fn assemble_app_bundle(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<
     })?;
     set_executable_permissions(&exe_dst)?;
 
-    if let Some(icon) = &cfg.icon
-        && let Some(file_name) = icon.file_name()
-    {
-        copy_path_recursive(icon, &res_dir.join(file_name))?;
+    if let Some(icon) = &cfg.icon {
+        if let Some(stem) = icon_composer_stem(icon) {
+            compile_icon_composer_bundle(cfg, icon, stem, &res_dir, host_os)?;
+        } else if let Some(file_name) = icon.file_name() {
+            copy_path_recursive(icon, &res_dir.join(file_name))?;
+        }
     }
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_dir.join(&res.dst))?;
@@ -407,7 +509,7 @@ pub fn package_macos(
         None
     };
 
-    let app_dir = assemble_app_bundle(cfg, binary)?;
+    let app_dir = assemble_app_bundle_for_host(cfg, binary, host_os)?;
     let mut signed = false;
     if let Some(mode) = &sign_mode {
         if host_os != BundleTargetOs::MacOs {

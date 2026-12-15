@@ -349,6 +349,11 @@ pub(super) fn run_headless_pool(
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| script_failed("file dialog", e))?;
                 }
+                Kind::FileDialogChoice(choice) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_file_dialog_choice(Some(choice.clone()))
+                        .map_err(|e| script_failed("file dialog", e))?;
+                }
                 Kind::UserPresence(res) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().user_presence().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_user_presence(res.clone())

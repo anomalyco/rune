@@ -5,7 +5,9 @@
 # variant's crates/rune-render/src/shaders/uber_windfoil{,_native}.metallib and crates/rune-render/src/uber/windfoil_hash.rs, then
 # the split native Metal libraries and tables:
 # - Core:       crates/rune-gpu/src/shaders/builtin_native{,_ios,_ios_sim}.metallib + crates/rune-gpu/src/metal/builtin_table.rs
-#               (macOS excludes duplicate uber_classic/uber_windfoil; iOS keeps them)
+#               (flat-frame shaders only; macOS excludes duplicate uber_classic/uber_windfoil; iOS keeps them)
+# - Effects:    crates/rune-gpu/src/shaders/effects_native{,_ios,_ios_sim}.metallib + crates/rune-gpu/src/metal/effects_table.rs
+#               (lazily registered offscreen layer effects, blur-atlas, drop-shadow, scroll-fade-blur, backdrop-blur, and mipmap shaders)
 # - rune-fx:    crates/rune-fx/src/shaders/fx_native{,_ios,_ios_sim}.metallib + crates/rune-fx/src/metal_table.rs
 # - rune-light: crates/rune-light/src/shaders/light_native{,_ios,_ios_sim}.metallib + crates/rune-light/src/metal_table.rs
 # - rune-media: crates/rune-media/shaders/metal/video_native{,_ios,_ios_sim}.metallib + crates/rune-media/src/native_surface/metal_table.rs
@@ -188,20 +190,32 @@ if not groups_tsv.exists():
     raise SystemExit("missing groups.tsv in capture directory")
 
 source_to_group = {}
+source_names = {}
 for line in groups_tsv.read_text().splitlines():
     if not line.strip():
         continue
-    h, grp, _name = line.split("\t", 2)
+    h, grp, name = line.split("\t", 2)
     source_to_group[h] = grp
+    source_names[h] = name
 
 captured_sources = sorted(p.stem for p in cap.glob("*.source"))
 unknown = [h for h in captured_sources if h not in source_to_group]
 if unknown:
     raise SystemExit(f"captured unclassified shader hashes (add to builtin_shader_inventory): {unknown}")
+captured_set = set(captured_sources)
+missing_sources = sorted(
+    (grp, source_names[h], h)
+    for h, grp in source_to_group.items()
+    if h not in captured_set
+)
+if missing_sources:
+    summary = ", ".join(f"{grp}:{name} ({h})" for grp, name, h in missing_sources)
+    raise SystemExit(f"expected shaders from groups.tsv were not captured: {summary}")
 
 buckets = {
     "core_macos": {"sources": set(), "rows": [], "spaces": set()},
     "core_ios": {"sources": set(), "rows": [], "spaces": set()},
+    "effects": {"sources": set(), "rows": [], "spaces": set()},
     "fx": {"sources": set(), "rows": [], "spaces": set()},
     "light": {"sources": set(), "rows": [], "spaces": set()},
     "media": {"sources": set(), "rows": [], "spaces": set()},
@@ -214,11 +228,12 @@ for h in captured_sources:
         buckets["core_ios"]["sources"].add(h)
     elif grp == "uber":
         buckets["core_ios"]["sources"].add(h)
-    elif grp in ("fx", "light", "media"):
+    elif grp in ("effects", "fx", "light", "media"):
         buckets[grp]["sources"].add(h)
     else:
         raise SystemExit(f"unknown shader group {grp!r} for {h}")
 
+sources_with_rows = set()
 for row_path in sorted(cap.glob("*.row")):
     key = row_path.stem
     meta_path = cap / f"{key}.meta"
@@ -228,12 +243,13 @@ for row_path in sorted(cap.glob("*.row")):
     grp = source_to_group.get(src_hash)
     if grp is None:
         raise SystemExit(f"pipeline {key} references unclassified source {src_hash}")
+    sources_with_rows.add(src_hash)
     row = row_path.read_text()
     if grp == "core":
         target_buckets = ("core_macos", "core_ios")
     elif grp == "uber":
         target_buckets = ("core_ios",)
-    elif grp in ("fx", "light", "media"):
+    elif grp in ("effects", "fx", "light", "media"):
         target_buckets = (grp,)
     else:
         raise SystemExit(f"unknown shader group {grp!r} for pipeline {key}")
@@ -241,10 +257,29 @@ for row_path in sorted(cap.glob("*.row")):
         buckets[b]["rows"].append(row)
         buckets[b]["spaces"].add(space)
 
+missing_pipelines = sorted(
+    (grp, source_names[h], h)
+    for h, grp in source_to_group.items()
+    if h not in sources_with_rows
+)
+if missing_pipelines:
+    summary = ", ".join(f"{grp}:{name} ({h})" for grp, name, h in missing_pipelines)
+    raise SystemExit(f"expected shaders emitted zero precompiled pipelines: {summary}")
+
+for bucket_name, data in buckets.items():
+    if not data["sources"] or not data["rows"] or not data["spaces"]:
+        raise SystemExit(
+            f"incomplete bucket {bucket_name!r}: sources={len(data['sources'])}, "
+            f"rows={len(data['rows'])}, spaces={len(data['spaces'])}"
+        )
+
 link_plan = [
     ("macosx", "core_macos", "crates/rune-gpu/src/shaders/builtin_native.metallib"),
     ("iphoneos", "core_ios", "crates/rune-gpu/src/shaders/builtin_native_ios.metallib"),
     ("iphonesimulator", "core_ios", "crates/rune-gpu/src/shaders/builtin_native_ios_sim.metallib"),
+    ("macosx", "effects", "crates/rune-gpu/src/shaders/effects_native.metallib"),
+    ("iphoneos", "effects", "crates/rune-gpu/src/shaders/effects_native_ios.metallib"),
+    ("iphonesimulator", "effects", "crates/rune-gpu/src/shaders/effects_native_ios_sim.metallib"),
     ("macosx", "fx", "crates/rune-fx/src/shaders/fx_native.metallib"),
     ("iphoneos", "fx", "crates/rune-fx/src/shaders/fx_native_ios.metallib"),
     ("iphonesimulator", "fx", "crates/rune-fx/src/shaders/fx_native_ios_sim.metallib"),
@@ -310,6 +345,25 @@ core_table_path.write_text(
     "const FUNCTIONS: &[Function] = IOS_FUNCTIONS;\n"
 )
 
+effects_table_path = pathlib.Path("crates/rune-gpu/src/metal/effects_table.rs")
+effects_table_path.write_text(
+    "// Generated by scripts/precompile-metal-shaders.sh: lazy offscreen layer-effects,\n"
+    "// backdrop-blur, and mipmap precompiled Metal shaders' WGSL hashes and pipeline\n"
+    "// entries, sorted by key.\n"
+    "pub(crate) const SOURCES: &[&str] = &[\n"
+    f"{fmt_sources(buckets['effects']['sources'])}"
+    "];\n\n"
+    "type Function = crate::BuiltinMetalFunction;\n\n"
+    "#[rustfmt::skip]\n"
+    "pub(crate) const FUNCTIONS: &[Function] = &[\n"
+    f"{fmt_rows(buckets['effects']['rows'])}"
+    "];\n"
+)
+print(
+    f"wrote {effects_table_path} ({len(buckets['effects']['sources'])} shaders, "
+    f"{len(buckets['effects']['rows'])} pipelines)"
+)
+
 crate_tables = [
     ("fx", "rune-fx", pathlib.Path("crates/rune-fx/src/metal_table.rs")),
     ("light", "rune-light", pathlib.Path("crates/rune-light/src/metal_table.rs")),
@@ -347,6 +401,7 @@ PY
 if command -v rustfmt >/dev/null 2>&1; then
     rustfmt --edition 2024 \
         crates/rune-gpu/src/metal/builtin_table.rs \
+        crates/rune-gpu/src/metal/effects_table.rs \
         crates/rune-fx/src/metal_table.rs \
         crates/rune-light/src/metal_table.rs \
         crates/rune-media/src/native_surface/metal_table.rs

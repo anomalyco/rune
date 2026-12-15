@@ -11,7 +11,7 @@ fn bundled_font(name: &str) -> PathBuf {
 /// by both sans and mono slots and deduplicating repeated calls.
 #[test]
 fn register_system_cjk_registers_already_loaded_files() {
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut collection = Collection::new();
     let mut aliases = crate::fonts::aliases::FamilyAliases::default();
     let mut loaded = LoadedFiles::new();
     let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
@@ -38,7 +38,7 @@ fn register_system_cjk_registers_already_loaded_files() {
     assert_eq!(all, vec![mono_id], "cached non-primary family should be added to CJK fallbacks while shared sans+mono primary is excluded");
     assert_eq!(collection.family(mono_id).expect("loaded family").fonts().len(), faces_before, "already-loaded file must not be reloaded");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
-        let registered: Vec<FamilyId> = collection.fallback_families(FallbackKey::new(Script::from_bytes(*script), None)).collect();
+        let registered: Vec<FamilyId> = collection.fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![mono_id], "script {} should register cached family", std::str::from_utf8(script).unwrap());
     }
 
@@ -342,15 +342,13 @@ fn installed_families_round_trip_through_text_system_set_families() {
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[test]
 fn fontconfig_extracts_names_weights_and_monospace_from_collection_paths() {
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-    collection.load_fonts_from_paths([
-        bundled_font("Inter-Regular.ttf"),
-        bundled_font("Inter-Medium.ttf"),
-        bundled_font("Inter-SemiBold.ttf"),
-        bundled_font("IBMPlexMono-Regular.ttf"),
-    ]);
+    let mut collection = Collection::new();
+    for name in ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "IBMPlexMono-Regular.ttf"] {
+        let blob = super::blobs::load_blob(&bundled_font(name)).expect("bundled font blob");
+        collection.register_fonts(blob, None);
+    }
 
-    let families = installed::finalize(fontconfig::installed_families_from_collection(&mut collection));
+    let families = installed::finalize(fontconfig::installed_families_from_collection(&collection));
     let names: Vec<&str> = families.iter().map(|f| f.name()).collect();
     assert_eq!(names, vec!["IBM Plex Mono", "Inter"]);
 
@@ -410,7 +408,8 @@ fn covered_punctuation_skips_fallback_and_math_for_bundled_and_collection_fonts(
 
     // 2. Collection-loaded font with empty `own` (mirrors --no-default-features / installed / runtime fonts).
     let mut col_ts = TextSystem::empty();
-    col_ts.font_cx.collection.load_fonts_from_paths([bundled_font("Inter-Regular.ttf")]);
+    let inter_blob = super::blobs::load_blob(&bundled_font("Inter-Regular.ttf")).expect("bundled Inter");
+    col_ts.fonts.register_fonts(inter_blob, None);
     col_ts.apply_families("Inter", "ui-monospace");
     assert!(col_ts.emoji.is_none(), "resolved collection font must not load emoji at setup");
     let (col_glyphs, col_color, col_w) = glyph_signature(&mut col_ts, sample, &[], style);
@@ -693,8 +692,8 @@ pub(crate) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
 
 /// Registers synthetic font bytes into `ts.font_cx.collection`, returning its `FamilyId`.
 pub(crate) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
-    let blob = parley::fontique::Blob::new(std::sync::Arc::new(bytes));
-    let added = super::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
+    let blob = crate::fonts::blob::FontBlob::from_vec(bytes);
+    let added = super::register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
     assert_eq!(added.len(), 1, "synthetic font must register one family");
     added[0]
 }
@@ -790,7 +789,7 @@ fn selected_color_emoji_precedes_system_emoji_in_families_and_named() {
     let (before_swap, _, _) = glyph_signature(&mut rt_ts, "Launch 🚀", &[], style);
     assert!(before_swap.iter().any(|(fam, gid)| fam == "Sys Emoji" && *gid != 0), "monochrome Swapped Emoji must not win before swap: {before_swap:?}");
     // Swap in the colour face for the same family: cache invalidates and Swapped Emoji now wins.
-    rt_ts.swap_faces(&[parley::fontique::Blob::new(std::sync::Arc::new(color_slot))]);
+    rt_ts.swap_faces(&[crate::fonts::blob::FontBlob::from_vec(color_slot)]);
     rt_ts.drop_shaped();
     for sample in ["Launch 🚀", "Brazil 🇧🇷"] {
         let (glyphs, _, _) = glyph_signature(&mut rt_ts, sample, &[], style);

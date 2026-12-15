@@ -163,34 +163,27 @@ pub fn family_maps(family: &str, ch: char) -> Option<bool> {
     family_coverage(family, &[ch]).map(|n| n > 0)
 }
 
-/// Resolved default face of an installed family: either an in-memory `Blob<u8>` or a file path
-/// plus its collection face index (and optional precomputed fontique `CharmapIndex` when resolved
-/// from a `fontique::Collection`).
+/// Resolved default face of an installed family: either an in-memory `FontBlob` or a file path
+/// plus its collection face index (and optional precomputed `CharmapIndex` when resolved
+/// from a `FontCollection`).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct FamilyFace {
     source: FamilyFaceSource,
     index: u32,
-    charmap_index: Option<parley::fontique::CharmapIndex>,
+    charmap_index: Option<crate::fonts::collection::CharmapIndex>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 enum FamilyFaceSource {
-    #[cfg_attr(
-        not(any(all(unix, not(target_vendor = "apple"), not(target_os = "android")), test)),
-        allow(dead_code)
-    )]
-    Memory(parley::fontique::Blob<u8>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Memory(crate::fonts::blob::FontBlob),
     Path(std::path::PathBuf),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FamilyFace {
-    #[cfg_attr(
-        all(unix, not(target_vendor = "apple"), not(target_os = "android"), not(test)),
-        allow(dead_code)
-    )]
     pub(super) fn from_path(path: std::path::PathBuf, index: u32) -> Self {
         Self { source: FamilyFaceSource::Path(path), index, charmap_index: None }
     }
@@ -241,23 +234,16 @@ pub(super) fn count_mapped_chars(data: &[u8], index: u32, chars: &[char]) -> Opt
 /// Selects the default (regular, or first available) face of `name` inside `collection`, matching
 /// `fontique`'s case-insensitive family lookup and carrying the face's `.ttc` index and
 /// precomputed `CharmapIndex`.
-#[cfg(any(
-    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
-    all(test, not(target_arch = "wasm32")),
-))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn default_face_in_collection(
-    collection: &mut parley::fontique::Collection,
+    collection: &crate::fonts::collection::FontCollection,
     name: &str,
 ) -> Option<FamilyFace> {
     let id = collection.family_id(name)?;
     let family = collection.family(id)?;
     let font = family.default_font().or_else(|| family.fonts().first())?;
-    let source = match &font.source().kind {
-        parley::fontique::SourceKind::Memory(blob) => FamilyFaceSource::Memory(blob.clone()),
-        parley::fontique::SourceKind::Path(path) => FamilyFaceSource::Path(path.to_path_buf()),
-    };
     Some(FamilyFace {
-        source,
+        source: FamilyFaceSource::Memory(font.blob().clone()),
         index: font.index(),
         charmap_index: Some(font.charmap_index()),
     })

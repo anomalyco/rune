@@ -16,7 +16,7 @@
 //!   event-loop turn, so pointer motion and `wl_keyboard.keymap` fds never accumulate for
 //!   layer-shell-only apps that rarely read a serial.
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::platform::wayland::drop::machine::SurfaceId;
 

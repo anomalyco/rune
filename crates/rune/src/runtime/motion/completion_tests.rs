@@ -470,11 +470,15 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
                 .transition_motion(Curve::tween(0.14, Easing::LINEAR).completion(77), Curve::tween(0.14, Easing::LINEAR))
                 .transition_opacity_motion(fx_enter, Curve::tween(0.14, Easing::LINEAR));
         }
+        let mut spacer = el().size(200.0, 40.0);
+        if s.instant_mount {
+            spacer = spacer.transition(Transition::none());
+        }
         let mut root = crate::el::row().size(240.0, 60.0);
         if s.right {
-            root = root.child(el().size(200.0, 40.0)).child(hero);
+            root = root.child(spacer).child(hero);
         } else {
-            root = root.child(hero).child(el().size(200.0, 40.0));
+            root = root.child(hero).child(spacer);
         }
         root
     }
@@ -534,6 +538,8 @@ fn matched_motion_completion_fires_once_at_settle_normal_and_reduced_motion() {
         tx.on_anim_complete(77, |st: &mut App, finished, _| st.tx_log.push((77, finished)));
     });
     assert!(inst.frame(0.0), "instant Reduce Motion matched fallback queues completion");
+    let hero_b = inst.elements().into_iter().find(|e| e.key.as_deref() == Some("hero-b")).expect("hero-b mounted");
+    assert!((hero_b.opacity - 0.85).abs() < 1e-4, "Transition::none() must not fade in under Reduce Motion: {}", hero_b.opacity);
     assert!(!inst.frame(0.0), "callbacks deliver and rest immediately");
     assert_eq!(inst.state.el_log, [(77, true)]);
     assert_eq!(inst.state.tx_log, [(77, true)]);

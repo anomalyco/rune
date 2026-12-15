@@ -374,6 +374,7 @@ pub(super) fn open_turned_layer(
 pub(super) fn screen_clip_of(
     parent: Option<usize>,
     inh: &[Inh],
+    mods: &[paint::inh::InhMod],
     clips: &[([f32; 4], [f32; 4])],
     cold: &[InhCold],
     turns: &[Turn],
@@ -381,7 +382,7 @@ pub(super) fn screen_clip_of(
     let Some(pi) = parent else { return NO_CLIP };
     let Some(h) = inh.get(pi) else { return NO_CLIP };
     let clip = paint::inh::resolve_inh_clips(h, clips, cold).0;
-    if let Some(&t) = h.turn.checked_sub(1).and_then(|k| turns.get(k as usize)) {
+    if let Some(&t) = paint::inh::resolve_inh_mod(h, mods).turn.checked_sub(1).and_then(|k| turns.get(k as usize)) {
         if t.is_singular() {
             return [0.0; 4];
         }
@@ -399,12 +400,13 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn effective_element_scale(&self, i: usize, fallback: f32) -> f32 {
         self.paint.inh_scratch.get(i).map_or(fallback, |h| {
-            let turn_scale = h
+            let m = self.paint.inh_mod_of(h);
+            let turn_scale = m
                 .turn
                 .checked_sub(1)
                 .and_then(|k| self.paint.turn_scratch.get(k as usize))
                 .map_or(1.0, |t| t.presence_scale);
-            h.scale * turn_scale
+            m.scale * turn_scale
         })
     }
 }

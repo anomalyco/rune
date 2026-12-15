@@ -39,7 +39,7 @@ impl RuntimeCore {
                         rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
                 } else { rect_pt };
                 let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() && !n.vis.screen_box() {
-                    let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
+                    let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| self.paint.inh_mod_of(h).turn);
                     self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
                 } else { rect_pt };
                 let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
@@ -133,7 +133,7 @@ impl RuntimeCore {
         let mut cur = start;
         while let Some(p) = cur {
             let pn = &self.tree.nodes[p];
-            if self.paint.inh_scratch.get(p).map_or(0, |h| h.turn) != turn_k {
+            if self.paint.inh_scratch.get(p).map_or(0, |h| self.paint.inh_mod_of(h).turn) != turn_k {
                 break;
             }
             let hk = pn.vis.cold.get().map_or(1.0, |vc| {

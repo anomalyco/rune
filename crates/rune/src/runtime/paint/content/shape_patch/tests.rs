@@ -457,7 +457,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                     "{label}: single-primitive opacity layer must fold during build"
                 );
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep,
+                    !rt.core().paint.keep.recs[chart_idx].keep(),
                     "{label}: folded single-primitive chart must have rec.keep == false"
                 );
             }
@@ -465,10 +465,10 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 let chart_idx = node_idx_of(&rt, "chart");
                 let rec = rt.core().paint.keep.recs[chart_idx];
                 let slot = rt.core().paint.fast.shape_slots[&rec.id];
-                let start = (rec.inst[0] + slot.rel_inst[0]) as usize;
-                let end = (rec.inst[0] + slot.rel_inst[1]) as usize;
+                let start = (rec.inst_start + slot.rel_inst[0]) as usize;
+                let end = (rec.inst_start + slot.rel_inst[1]) as usize;
                 assert!(
-                    rec.keep,
+                    rec.keep(),
                     "{label}: cutout-wrapped chart must keep rec.keep == true"
                 );
                 assert_eq!(end - start, 1, "{label}: expected 1-primitive chart");
@@ -479,7 +479,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 let chart_idx = node_idx_of(&rt, "chart");
                 let chart_id = rt.core().tree.nodes[chart_idx].id;
                 assert!(
-                    !rt.core().paint.keep.recs[chart_idx].keep,
+                    !rt.core().paint.keep.recs[chart_idx].keep(),
                     "{label}: Pass-1 lifted chart must have rec.keep == false"
                 );
                 assert!(

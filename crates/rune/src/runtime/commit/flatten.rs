@@ -10,7 +10,9 @@ mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
 use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
-use plain_reuse::try_reuse_plain_same_slot;
+use plain_reuse::{
+    try_flatten_plain_container_owned, try_flatten_plain_container_ref, try_reuse_plain_same_slot,
+};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -41,12 +43,40 @@ pub(in crate::runtime) fn flatten_with_buf(
 // so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
 #[inline(never)]
 fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
+    rune_taffy::maybe_grow(|| {
+        if at.parent.is_some()
+            && at.parent_sx.is_none()
+            && t.memo_ctx.committing
+            && el.text.is_none()
+            && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
+            && el.cold.is_empty()
+            && !el.cold.has_memo()
+        {
+            match try_flatten_plain_container_owned(el, at, t) {
+                Ok(reused) => return reused,
+                Err(el) => return flatten_node(el, at, t),
+            }
+        }
+        flatten_node(el, at, t)
+    })
 }
 
 #[inline(never)]
 fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
+    rune_taffy::maybe_grow(|| {
+        if at.parent.is_some()
+            && at.parent_sx.is_none()
+            && t.memo_ctx.committing
+            && el.text.is_none()
+            && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
+            && el.cold.is_empty()
+            && !el.cold.has_memo()
+            && let Some(reused) = try_flatten_plain_container_ref(el, at, t)
+        {
+            return reused;
+        }
+        flatten_node(el, at, t)
+    })
 }
 
 #[inline(always)]
@@ -70,7 +100,6 @@ fn flatten_node<E: FlattenEl>(
         && t.memo_ctx.committing
         && el_ref.cold.is_empty()
         && !el_ref.cold.has_memo()
-        && el_ref.key.as_deref().is_some()
         && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
     {
         return reused;

@@ -1,6 +1,6 @@
 //! Rest and trim of `PaintKeep` and paint-state scratch buffers: `1.125×` small/medium headroom
-//! and power-of-two large-allocation (`>= 128 KiB`) bucket helpers, retained byte accounting, and
-//! hidden-window release.
+//! and `1.25×` quarter-octave large-allocation (`>= 128 KiB`) bucket helpers, retained byte
+//! accounting, and hidden-window release.
 
 use super::super::PaintKeep;
 use crate::runtime::paint::state::PaintState;
@@ -8,8 +8,8 @@ use crate::runtime::paint::state::PaintState;
 /// Byte threshold (`128 KiB`) where system allocators (notably Darwin `libmalloc`'s
 /// `SMALL_MAX` / `LARGE_THRESHOLD`) switch from small/medium bins to per-allocation VM regions
 /// (`Malloc Large`). Buffers below this threshold keep tight `1.125×` quantized headroom; buffers
-/// at or above it snap to coarse power-of-two buckets so oscillating multi-megabyte twin buffers
-/// settle in a single VM region instead of churning exact-sized regions.
+/// at or above it snap to 3-bit mantissa quarter-octave (`1.25×`) 4 KiB-page-aligned buckets so
+/// multi-megabyte twin buffers avoid both 2× power-of-two overshoot and VM-region churn.
 pub(in crate::runtime::paint) const LARGE_ALLOC_BYTES: usize = 128 * 1024;
 
 /// Quantizes `len` to `1.125×` headroom (`len + max(len >> 3, min(floor / 4, 16))`), rounded up
@@ -31,9 +31,10 @@ pub(in crate::runtime::paint) fn headroom_1_125(len: usize, floor: usize) -> usi
 /// Active headroom capacity target for a `Vec<T>` of live length `len` and minimum `floor`:
 /// - Below [`LARGE_ALLOC_BYTES`] (`128 KiB`), uses tight `1.125×` quantized [`headroom_1_125`]
 ///   so typical UI views avoid `RawVec` 2× doubling.
-/// - At or above [`LARGE_ALLOC_BYTES`], snaps up to the next power of two so large buffers match
-///   `RawVec`'s coarse buckets and never step through exact-sized multi-megabyte allocations
-///   during panning or scrolling.
+/// - At or above [`LARGE_ALLOC_BYTES`], rounds `len + (len >> 4)` up to a 3-bit binary-mantissa
+///   quarter-octave bucket (`step = 1 << (msb - 2)`, e.g. `131,072 -> 163,840 -> 196,608 ->
+///   229,376 -> 262,144`) and 4096-byte page multiple so large twin buffers save up to 37.5%
+///   over power-of-two doubling while preserving hysteresis against VM-region churn.
 ///
 /// Shared by `reserve_twin_headroom`, `shrink_live_vec`, `shrink_tight_vec`, and
 /// `PaintKeep::rest_with_side_tables` so active trimming never fights the next swap.
@@ -47,10 +48,18 @@ pub(in crate::runtime::paint) fn headroom_for<T>(len: usize, floor: usize) -> us
     let max_cap = (isize::MAX as usize) / elem_bytes;
     let tight = tight.min(max_cap);
     if len > 0 && tight.saturating_mul(elem_bytes) >= LARGE_ALLOC_BYTES {
-        let bucket = tight
-            .checked_next_power_of_two()
-            .filter(|&pow2| pow2 <= max_cap)
-            .unwrap_or(tight);
+        let min_large = LARGE_ALLOC_BYTES.div_ceil(elem_bytes);
+        let margin = (len >> 4).max((floor >> 2).min(16));
+        let raw = len.saturating_add(margin).max(min_large).min(max_cap);
+        let msb = (usize::BITS - 1 - raw.leading_zeros()) as usize;
+        let step = 1usize << msb.saturating_sub(2);
+        let page_elems = 1usize << 12usize.saturating_sub(elem_bytes.trailing_zeros() as usize);
+        let align = step.max(page_elems);
+        let bucket = raw
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .filter(|&b| b <= max_cap)
+            .unwrap_or(max_cap);
         bucket.max(floor.min(max_cap))
     } else {
         tight
@@ -103,7 +112,7 @@ fn shrink_tight_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let target = headroom_1_125(m.len(), floor);
-    if m.capacity() > target {
+    if m.capacity() > crate::runtime::hash_usable_cap(target) {
         m.shrink_to(target);
     }
 }
@@ -126,7 +135,7 @@ impl PaintKeep {
         live_marks: usize,
         idle_rest: bool,
     ) {
-        let side = (self.inh_clips.len(), self.inh_cold.len(), self.sticky_frame.frames_len());
+        let side = (self.inh_clips.len(), self.inh_cold.len(), self.sticky_frame.frames_len(), self.inh_mods.len());
         let hits = [live_hits.0, live_hits.1, 0, 0, 0];
         self.rest_with_side_tables(live_nodes, live_inst, hits, live_marks, side, idle_rest);
     }
@@ -137,18 +146,20 @@ impl PaintKeep {
         live_inst: usize,
         live_hits: [usize; 5],
         live_marks: usize,
-        live_side: (usize, usize, usize),
+        live_side: (usize, usize, usize, usize),
         idle_rest: bool,
     ) {
         let recs_live = self.recs.len().max(live_nodes);
         let extras_live = self.rec_extras.len();
         let shift_live = self.shift.len().max(live_nodes);
+        let origins_live = self.shift_origins.len();
         let pages_live = self.pages.len();
         let images_live = self.images.len();
         let dot_live = self.dot_cycles.len();
         shrink_live_vec(&mut self.recs, 64, idle_rest);
         shrink_live_vec(&mut self.rec_extras, 64, idle_rest);
         shrink_live_vec(&mut self.shift, 64, idle_rest);
+        shrink_live_vec(&mut self.shift_origins, 32, idle_rest);
         shrink_live_vec(&mut self.pages, 64, idle_rest);
         shrink_live_vec(&mut self.images, 64, idle_rest);
         shrink_live_vec(&mut self.dot_cycles, 16, idle_rest);
@@ -156,6 +167,8 @@ impl PaintKeep {
         shrink_twin_clear(&mut self.prev, recs_live, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_rec_extras, extras_live, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_shift, shift_live, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_shift_origins, origins_live, 32, idle_rest);
+        shrink_twin_clear(&mut self.origin_remap, origins_live, 32, idle_rest);
         shrink_twin_clear(&mut self.prev_pages, pages_live, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_images, images_live, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_dot_cycles, dot_live, 16, idle_rest);
@@ -175,6 +188,7 @@ impl PaintKeep {
         shrink_twin_clear(&mut self.inh, live_nodes, 64, idle_rest);
         shrink_twin_clear(&mut self.inh_clips, live_side.0, 32, idle_rest);
         shrink_twin_clear(&mut self.inh_cold, live_side.1, 32, idle_rest);
+        shrink_twin_clear(&mut self.inh_mods, live_side.3, 32, idle_rest);
         let sticky_node_floor = if idle_rest { 32 } else { headroom_for::<u16>(live_nodes, 64) };
         let sticky_frames_floor = if idle_rest { 16 } else { headroom_for::<[f32; 8]>(live_side.2, 16) };
         self.sticky_frame.shrink_clear(sticky_node_floor, sticky_frames_floor);
@@ -188,6 +202,7 @@ impl PaintKeep {
         shrink_tight_clear(&mut self.open_starts, 64);
         shrink_twin_clear(&mut self.clip_remap, live_side.0, 32, idle_rest);
         shrink_twin_clear(&mut self.cold_remap, live_side.1, 32, idle_rest);
+        shrink_twin_clear(&mut self.mod_remap, live_side.3, 32, idle_rest);
         shrink_twin_clear(&mut self.sticky_remap, live_side.2, 16, idle_rest);
         self.fits_stamp = None;
         self.base_cache = None;
@@ -220,10 +235,11 @@ impl PaintKeep {
         vb(&self.instances) + vb(&self.marks)
             + vb(&self.recs) + vb(&self.prev) + vb(&self.rec_extras) + vb(&self.prev_rec_extras)
             + vb(&self.shift) + vb(&self.prev_shift)
+            + vb(&self.shift_origins) + vb(&self.prev_shift_origins) + vb(&self.origin_remap)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
             + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes()
-            + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + self.sticky_frame.retained_bytes()
-            + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.sticky_remap)
+            + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
+            + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)
@@ -291,7 +307,7 @@ impl PaintState {
             .unresolved_anchor_warnings
             .capacity()
             .saturating_mul(std::mem::size_of::<(String, String)>() + 1);
-        vb(&self.inh_scratch) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.drawn)
+        vb(&self.inh_scratch) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + vb(&self.drawn)
             + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact)
@@ -338,6 +354,8 @@ impl PaintState {
         self.inh_scratch = Vec::new();
         self.inh_clips = Vec::new();
         self.inh_cold = Vec::new();
+        self.inh_mods = Vec::new();
+        self.inh_mods_anim_base = None;
         self.drawn = Vec::new();
         self.bump_drawn_gen();
         self.element_shaders = Vec::new();
@@ -429,6 +447,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.inh_scratch, 64, idle_rest);
     shrink_live_vec(&mut ps.inh_clips, 32, idle_rest);
     shrink_live_vec(&mut ps.inh_cold, 32, idle_rest);
+    shrink_live_vec(&mut ps.inh_mods, 32, idle_rest);
     shrink_live_vec(&mut ps.drawn, 64, idle_rest);
     shrink_live_vec(&mut ps.element_shaders, 16, idle_rest);
     shrink_live_vec(&mut ps.layer_masks, 16, idle_rest);
@@ -527,6 +546,6 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     }
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
-    let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames);
+    let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
     ps.keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
 }

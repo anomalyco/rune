@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val, ValHandle};
 use crate::error::{JsError, JsResult};

@@ -156,5 +156,15 @@ impl Engine {
 }
 
 impl Drop for Engine {
-    fn drop(&mut self) { self.release(); }
+    fn drop(&mut self) {
+        // No native shortcut can be registered unless `SHORTCUTS_HOOK` was installed; gating here
+        // lets Thin LTO dead-strip `Engine::release` and the platform shortcut backends when an app
+        // registers zero global shortcuts.
+        if let Some(h) = super::SHORTCUTS_HOOK.get() {
+            (h.release)(self);
+        } else {
+            #[cfg(test)]
+            self.release();
+        }
+    }
 }

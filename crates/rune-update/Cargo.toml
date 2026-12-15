@@ -3,6 +3,7 @@ name = "rune-update"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
+autobins = false
 description = "Cross-platform self-updater core, feeds, Ed25519 trust, verified transport, explicit state machines, safe streaming .tar.zst unpacker/packer, dual-magic delta engine, and OS transaction primitives for Rune apps."
 
 [features]
@@ -18,6 +19,7 @@ delta = ["runtime", "dep:bipatch", "dep:zstd"]
 diff = ["delta", "dep:bidiff", "zstd?/zstdmt"]
 ed25519 = ["runtime", "dep:ed25519-dalek", "dep:base64"]
 ed25519-sign = ["ed25519"]
+manifest-sign = ["ed25519-sign", "dep:getrandom", "dep:zeroize"]
 local-tx = [
     "runtime",
     "dep:libc",
@@ -29,7 +31,7 @@ local-tx = [
     "dep:objc2-foundation",
     "dep:windows-sys",
 ]
-packaging = ["local-tx", "tar-zst", "diff", "ed25519-sign", "dep:getrandom", "dep:zeroize"]
+packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:base64"]
 native-dialog = ["dep:windows-sys"]
 authenticode = ["runtime", "dep:windows-sys"]
@@ -46,6 +48,11 @@ required-features = ["test-hooks"]
 name = "rune-update-thin-probe"
 path = "src/bin/rune_update_thin_probe.rs"
 required-features = ["test-hooks"]
+
+[[bin]]
+name = "rune-update-sign"
+path = "src/bin/rune_update_sign.rs"
+required-features = ["manifest-sign"]
 
 [dependencies]
 rune-core = { workspace = true, optional = true }
