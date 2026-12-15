@@ -166,6 +166,10 @@ impl RuntimeCore {
 
     /// [`Runtime::key`]; `stage` routes it to the open playground's stage, for `Play::press`.
     pub(in crate::runtime) fn queue_key(&mut self, ev: KeyEvent, stage: bool) {
+        self.queue_key_inner(ev, stage, false);
+    }
+
+    fn queue_key_inner(&mut self, ev: KeyEvent, stage: bool, ime_commit: bool) {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
@@ -184,6 +188,7 @@ impl RuntimeCore {
             ev,
             repeat: false,
             stage,
+            ime_commit,
         });
         if self.has_active_pointer_or_touch_contact()
             && let Some(q) = self.frame.queue.last_queued_mut()
@@ -202,6 +207,7 @@ impl RuntimeCore {
             ev,
             repeat: true,
             stage: false,
+            ime_commit: false,
         });
     }
 
@@ -528,10 +534,14 @@ impl RuntimeCore {
         {
             return false;
         }
-        self.key(crate::KeyEvent {
-            key: crate::Key::Text(text),
-            mods: crate::Mods::default(),
-        });
+        self.queue_key_inner(
+            crate::KeyEvent {
+                key: crate::Key::Text(text),
+                mods: crate::Mods::default(),
+            },
+            false,
+            true,
+        );
         true
     }
 
@@ -622,4 +632,125 @@ impl RuntimeCore {
     pub(crate) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
         self.kbd.take_tab_exit()
     }
+}
+
+impl RuntimeCore {
+    /// Like [`Self::route_key`], preserving an explicit [`crate::InputCause`] override (such as
+    /// [`crate::InputCause::ImeCommit`] for secure-field IME commits routed as `Key::Text`) with a
+    /// panic-safe guard so the override never leaks to later events.
+    pub(in crate::runtime) fn route_key_with_cause(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        cause: crate::InputCause,
+        one: &mut Tx,
+    ) -> input::KeyOutcome {
+        struct Guard<'a> {
+            rt: &'a mut RuntimeCore,
+            prev: Option<crate::InputCause>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.rt.edit.key_cause_override = self.prev;
+            }
+        }
+        let prev = self.edit.key_cause_override.replace(cause);
+        let mut guard = Guard { rt: self, prev };
+        guard.rt.route_key(app, ev, repeat, one)
+    }
+}
+
+/// Maps a keyboard event routed into a focused text field to its [`crate::InputCause`].
+pub(super) fn key_input_cause(
+    ev: &KeyEvent,
+    platform: crate::KeyPlatform,
+    single_line: bool,
+) -> crate::InputCause {
+    use crate::InputCause;
+    if let Some(c) = ev.control_binding_on(platform) {
+        return match c {
+            'd' | 'h' | 'k' => InputCause::Delete,
+            _ => InputCause::Other,
+        };
+    }
+    if let Some(cmd) = ev.edit_command_on(platform) {
+        return match cmd {
+            'z' if ev.mods.shift => InputCause::Redo,
+            'z' => InputCause::Undo,
+            'y' if platform != crate::KeyPlatform::Mac => InputCause::Redo,
+            'x' => InputCause::Cut,
+            _ => InputCause::Other,
+        };
+    }
+    match &ev.key {
+        crate::edit::Key::Text(s) if !single_line && s.contains(['\r', '\n']) => {
+            InputCause::LineBreak
+        }
+        crate::edit::Key::Text(_) | crate::edit::Key::Tab => InputCause::Typed,
+        crate::edit::Key::Enter | crate::edit::Key::Right | crate::edit::Key::Down => {
+            InputCause::LineBreak
+        }
+        crate::edit::Key::Backspace | crate::edit::Key::Delete => InputCause::Delete,
+        _ => InputCause::Other,
+    }
+}
+
+fn edit_cmd_cause(cmd: crate::edit::EditCmd) -> crate::InputCause {
+    use crate::InputCause;
+    use crate::edit::EditCmd;
+    match cmd {
+        EditCmd::DeleteBackward
+        | EditCmd::DeleteForward
+        | EditCmd::DeleteWordBackward
+        | EditCmd::DeleteWordForward
+        | EditCmd::DeleteToBeginningOfLine
+        | EditCmd::DeleteToBeginningOfParagraph
+        | EditCmd::DeleteToEndOfLine
+        | EditCmd::DeleteToEndOfParagraph => InputCause::Delete,
+        EditCmd::InsertNewline
+        | EditCmd::InsertNewlineIgnoringFieldEditor
+        | EditCmd::InsertLineBreak => InputCause::LineBreak,
+        EditCmd::InsertTab | EditCmd::InsertBacktab => InputCause::Typed,
+        EditCmd::Yank => InputCause::Paste,
+        _ => InputCause::Other,
+    }
+}
+
+/// Runs a sequence of platform [`crate::edit::EditCmd`]s in order, latching the
+/// [`crate::InputCause`] of the first command that actually mutates the buffer (so a leading
+/// no-op such as `DeleteBackward` at offset 0 never masks a subsequent `InsertLineBreak`).
+pub(super) fn apply_commands_with_cause(
+    edit: &mut crate::edit::TextEdit,
+    cmds: &[crate::edit::EditCmd],
+    mut layout: Option<TextFlow<'_>>,
+    read_only: bool,
+    mut kill_buffer: Option<&mut String>,
+    page_lines: usize,
+) -> (EditOutcome, crate::InputCause) {
+    let mut combined = EditOutcome::default();
+    let mut cause = None;
+    let secure = edit.is_secure();
+    for &cmd in cmds {
+        let rev_before = edit.content_revision();
+        let fp_before = secure.then(|| edit.text_fingerprint());
+        let out = edit.apply_command(cmd, layout, read_only, kill_buffer.as_deref_mut(), page_lines);
+        combined.submit |= out.submit;
+        combined.blur |= out.blur;
+        if out.copy.is_some() {
+            combined.copy = out.copy;
+        }
+        let modified = if secure {
+            fp_before != Some(edit.text_fingerprint())
+        } else {
+            edit.content_revision() != rev_before
+        };
+        if modified {
+            layout = None;
+            if cause.is_none() {
+                cause = Some(edit_cmd_cause(cmd));
+            }
+        }
+    }
+    (combined, cause.unwrap_or(crate::InputCause::Other))
 }
