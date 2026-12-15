@@ -317,6 +317,7 @@ impl RuntimeCore {
                         screen: self.screen_at(x, y),
                         velocity,
                         time,
+                        frame_id: self.frame.active_frame_id(),
                         telemetry,
                         ..d
                     };
@@ -368,6 +369,7 @@ impl RuntimeCore {
                 screen: self.screen_at(x, y),
                 velocity,
                 time,
+                frame_id: self.frame.active_frame_id(),
                 telemetry,
                 ..d
             };

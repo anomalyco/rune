@@ -1,6 +1,9 @@
 //! Line-number gutter layout, soft-wrap row alignment, and active-line band geometry.
 
 mod caches;
+mod fills;
+#[cfg(test)]
+mod fills_tests;
 mod plan;
 mod wrap_rows;
 #[cfg(test)]
@@ -18,11 +21,18 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Span, Spring,
-    StateAccess, TextEdit, TextStyle, Tx, TxHandler, col, el, text,
+    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Spring, StateAccess,
+    TextEdit, TextStyle, Tx, TxHandler, col, el, text,
 };
 
 pub(crate) use self::caches::{GutterCaches, gutter_caches_slot};
+use self::fills::{
+    build_aligned_gutter_lines, build_gutter_fills, build_gutter_number_spans, resolve_gutter_number_colors,
+};
+pub use self::fills::GutterLineFill;
+pub(super) use self::fills::{
+    ProjectedRowFill, build_code_pane_row_fills, project_display_line_fills, project_line_fills,
+};
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 #[cfg(test)]
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
@@ -395,6 +405,8 @@ pub(super) fn build_gutter(
     pad_y: f32,
     min_inner_h: f32,
     active_bg: Option<Color>,
+    row_fills: &[ProjectedRowFill],
+    gutter_fills: &[GutterLineFill],
     on_fold_toggle: Option<&FoldToggleFn>,
     fold_labels: Option<&FoldLabelsFn>,
     on_gutter_press: Option<&GutterPressFn>,
@@ -402,6 +414,9 @@ pub(super) fn build_gutter(
     disabled: bool,
 ) -> El {
     let has_aligned = !plan.aligned_lines.is_empty();
+    let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
+    let number_colors = resolve_gutter_number_colors(&plan, active_vis, k.c.text_base, gutter_fills);
+    let number_spans = if has_aligned { Vec::new() } else { build_gutter_number_spans(&plan, &number_colors) };
     let gutter_text = std::mem::take(&mut plan.gutter_text);
     let mut numbers = text(gutter_text)
         .key("gutter-numbers")
@@ -418,9 +433,8 @@ pub(super) fn build_gutter(
     } else if plan.total_height > 0.0 {
         numbers = numbers.min_h(plan.total_height);
     }
-    if !has_aligned && active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
-        numbers =
-            numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);
+    if !number_spans.is_empty() {
+        numbers = numbers.spans(number_spans);
     }
 
     let mut gutter = col()
@@ -467,10 +481,13 @@ pub(super) fn build_gutter(
         gutter = gutter.child(band);
     }
 
+    for fill_el in build_gutter_fills(&plan, row_fills, gutter_fills, pad_l, pad_y) {
+        gutter = gutter.child(fill_el);
+    }
+
     gutter = gutter.child(numbers);
     if has_aligned {
-        let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
-        for line_el in plan::build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, active_vis) {
+        for line_el in build_aligned_gutter_lines(k, &plan.aligned_lines, style, pad_l, pad_r, pad_y, &number_colors) {
             gutter = gutter.child(line_el);
         }
     }
@@ -526,6 +543,7 @@ pub struct LineNumberGutter<'a> {
     pad_y: f32,
     min_inner_height: f32,
     folds: Vec<FoldRange>,
+    gutter_line_fills: Vec<GutterLineFill>,
     on_fold_toggle: Option<FoldToggleFn>,
     fold_labels: Option<FoldLabelsFn>,
     on_gutter_press: Option<GutterPressFn>,
@@ -547,6 +565,7 @@ impl<'a> LineNumberGutter<'a> {
             pad_y: 0.0,
             min_inner_height: 0.0,
             folds: Vec::new(),
+            gutter_line_fills: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
             on_gutter_press: None,
@@ -630,6 +649,18 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Adds a gutter-only [`GutterLineFill`] decoration over an inclusive 0-based logical line range.
+    pub fn gutter_line_fill(mut self, fill: GutterLineFill) -> Self {
+        self.gutter_line_fills.push(fill);
+        self
+    }
+
+    /// Adds multiple gutter-only [`GutterLineFill`]s.
+    pub fn gutter_line_fills(mut self, fills: impl IntoIterator<Item = GutterLineFill>) -> Self {
+        self.gutter_line_fills.extend(fills);
+        self
+    }
+
     /// Invoked with the 0-based `start_line` when a gutter fold disclosure button is pressed.
     pub fn on_fold_toggle<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
         self.on_fold_toggle = Some(erase_fold_toggle(f));
@@ -700,6 +731,8 @@ impl<'a> LineNumberGutter<'a> {
             self.pad_y,
             self.min_inner_height,
             active_bg,
+            &[],
+            &self.gutter_line_fills,
             self.on_fold_toggle.as_ref(),
             self.fold_labels.as_ref(),
             self.on_gutter_press.as_ref(),

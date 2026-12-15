@@ -29,6 +29,8 @@ pub(crate) struct EffectWarmHooks {
         fn(&mut Renderer) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
     pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &rune_gpu::Device) -> bool,
     pub(crate) drop_active: fn(&mut EffectWarm),
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) run_worker_for_cache: fn(super::WarmJob, bool),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -60,6 +62,8 @@ fn register_effect_warm_cold() {
         harvest_warmed_scroll_fade_blur: Renderer::harvest_warmed_scroll_fade_blur_impl,
         try_harvest_warmed_blur_atlas: Renderer::try_harvest_warmed_blur_atlas_impl,
         drop_active: EffectWarm::drop_active_impl,
+        #[cfg(any(target_os = "android", test))]
+        run_worker_for_cache: super::worker::run_worker,
     };
     #[cfg(target_arch = "wasm32")]
     let hooks = EffectWarmHooks;
@@ -118,6 +122,10 @@ pub fn effect_warm_registered() -> bool {
 impl Renderer {
     pub fn warm_effects(&mut self, device: &rune_gpu::Device) {
         if self.is_host_lost_or_terminal_failed() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.defer_effects_for_android_windfoil(device) {
             return;
         }
         self.warm_element_shaders(device);

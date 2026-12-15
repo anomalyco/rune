@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::{Color, HoverOffsetHandler, LineFill, SelectionStyle, Span, TextDecoration, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::{GutterCaches, GutterPressFn, resolve_gutter_width_with_folds};
+use super::gutter::{GutterCaches, GutterLineFill, GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_editor_shared_spans, resolve_shared_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
@@ -55,6 +55,8 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) wrap_width: Option<f32>,
     pub(crate) extra_spans: Vec<Span>,
     pub(crate) line_fills: Vec<LineFill>,
+    pub(crate) gutter_line_fills: Vec<GutterLineFill>,
+    pub(crate) line_fills_include_gutter: bool,
     pub(crate) text_highlights: Vec<TextHighlight>,
     pub(crate) text_decorations: Vec<TextDecoration>,
     pub(crate) selection_color: Option<Color>,
@@ -92,6 +94,8 @@ impl CodeSurfaceOpts {
             wrap_width: None,
             extra_spans: Vec::new(),
             line_fills: Vec::new(),
+            gutter_line_fills: Vec::new(),
+            line_fills_include_gutter: false,
             text_highlights: Vec::new(),
             text_decorations: Vec::new(),
             selection_color: None,
@@ -509,6 +513,33 @@ macro_rules! impl_code_surface_builders {
         /// Adds multiple full-width [`LineFill`](rune::LineFill)s.
         pub fn line_fills(mut self, fills: impl IntoIterator<Item = rune::LineFill>) -> Self {
             self.surface.line_fills.extend(fills);
+            self
+        }
+
+        /// Adds a gutter-only [`GutterLineFill`](crate::code_editor::GutterLineFill) decoration over
+        /// an inclusive 0-based logical line range.
+        pub fn gutter_line_fill(mut self, fill: crate::code_editor::GutterLineFill) -> Self {
+            self.surface.gutter_line_fills.push(fill);
+            self
+        }
+
+        /// Adds multiple gutter-only [`GutterLineFill`](crate::code_editor::GutterLineFill)s.
+        pub fn gutter_line_fills(
+            mut self,
+            fills: impl IntoIterator<Item = crate::code_editor::GutterLineFill>,
+        ) -> Self {
+            self.surface.gutter_line_fills.extend(fills);
+            self
+        }
+
+        /// Extends [`Self::line_fill`] / [`Self::line_fills`] full-bleed across both the line-number
+        /// gutter and code pane (`false` by default).
+        ///
+        /// When `false`, `line_fills` pass directly to the inner code text element unchanged. When
+        /// `true`, visible `LineFill`s are projected onto visible logical lines as aligned full-bleed
+        /// bands across both panes, with any `left_bar` drawn once along the outer left edge.
+        pub fn line_fills_include_gutter(mut self, on: bool) -> Self {
+            self.surface.line_fills_include_gutter = on;
             self
         }
 

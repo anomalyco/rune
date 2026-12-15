@@ -111,7 +111,9 @@ impl FillPass {
                 device,
                 super::pipelines::fullscreen::FullscreenPipeline::shaders(
                     "atlas fill", layout, s, rune_gpu::TextureFormat::R8Unorm,
-                ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+                )
+                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                .uber_cache(),
             )
         };
         // Prefer the Windfoil `Kind::Glyph`-pinned DXBC fragment (`uber.fs-k2.dxbc`) when fresh
