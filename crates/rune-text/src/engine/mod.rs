@@ -33,21 +33,13 @@ use crate::fonts::collection::{FamilyId, FontCollection};
 
 pub use analyze::{Analysis, Analyzer, LineBreakConfig, LineBreakStrictness, WordBreakMode};
 pub use breaker::{BreakParams, BrokenParagraph, TotalFitConfig};
+pub use rune_core::Affinity;
 pub use shaped::{
     Glyph, LogicalItem, ShapedCluster, ShapedFace, ShapedInlineBox, ShapedParagraph, ShapedRun,
 };
 pub use shaper::Shaper;
 pub use spans::{SpanInput, SpanStyleMetrics, StyleRun};
 pub use unicode::Whitespace;
-
-/// Caret affinity when a byte offset maps to a line-wrap boundary.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Affinity {
-    Upstream = 0,
-    #[default]
-    Downstream = 1,
-}
 
 /// Horizontal alignment of lines within a paragraph container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
