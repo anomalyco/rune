@@ -12,6 +12,7 @@ impl RuntimeCore {
             crate::recorder::headless_reset();
             crate::video::headless_reset();
         }
+        crate::platform::foreground::headless_reset();
         let host = window_requests::HostState::new(viewport, &env);
         RuntimeCore {
             env,
