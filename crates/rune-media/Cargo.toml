@@ -25,14 +25,18 @@ audio-decode = [
     "symphonia?/wav",
 ]
 # iOS: video playback (`Player`), media probing (`probe_media`), and thumbnail extraction
-# (`Thumbnails`) via AVFoundation and CoreMedia. Off, AVFoundation and CoreMedia are not linked
-# and those operations report unsupported (like platforms without a native media backend). No
-# effect on other platforms.
+# (`Thumbnails`) via AVFoundation and CoreMedia. Off, those operations report unsupported
+# (like platforms without a native media backend). Shares the optional `dispatch2`,
+# `objc2-av-foundation`, and `objc2-core-media` dependencies with `macos-media` (so those
+# crates are only omitted when both features are off; iOS `voice` also links `AVFoundation`
+# independently for `AVAudioSession`). No effect on other platforms.
 ios-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off,
-# AVFoundation and CoreMedia are not linked and those operations report unsupported (like
-# platforms without a native media backend). No effect on other platforms.
+# those operations report unsupported (like platforms without a native media backend). Shares
+# the optional `dispatch2`, `objc2-av-foundation`, and `objc2-core-media` dependencies with
+# `ios-media` (so those crates are only omitted when both features are off). No effect on other
+# platforms.
 macos-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]

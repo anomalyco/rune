@@ -31,15 +31,15 @@ mod pip {
         false
     }
 
-    pub(super) fn can_enter_picture_in_picture(_: &Shared) -> bool {
+    pub(in crate::video) fn can_enter_picture_in_picture(_: &Arc<Shared>) -> bool {
         false
     }
 
-    pub(super) fn request_picture_in_picture(_: &Arc<Shared>) {}
+    pub(in crate::video) fn request_picture_in_picture(_: &Arc<Shared>) {}
 
-    pub(super) fn exit_picture_in_picture(_: &Arc<Shared>) {}
+    pub(in crate::video) fn exit_picture_in_picture(_: &Arc<Shared>) {}
 
-    pub(super) fn is_picture_in_picture(_: &Shared) -> bool {
+    pub(in crate::video) fn is_picture_in_picture(_: &Shared) -> bool {
         false
     }
 }
