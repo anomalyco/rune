@@ -1,0 +1,210 @@
+use super::*;
+use super::super::{
+    advance, content_widths, content_widths_with, lend, measure, measure_with, rest,
+    with_families, with_fonts,
+};
+use crate::{Direction, FontConfig, LineHeightMode};
+
+const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+struct PrettyWrapRestore(bool);
+impl Drop for PrettyWrapRestore {
+    fn drop(&mut self) {
+        crate::set_pretty_wrap(self.0);
+    }
+}
+
+#[test]
+fn scalar_cache_matches_cold_measurements_bit_for_bit() {
+    clear_cache();
+    let style = TextStyle::new(14.0, 400.0);
+    let mono = TextStyle::new(13.0, 500.0).mono();
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut ts_a = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let mut ts_b = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+
+    let opts_cases = [
+        RichLayoutOptions::default(),
+        RichLayoutOptions::new().wrap_anywhere(),
+        RichLayoutOptions::new().align(parley::Alignment::Center),
+        RichLayoutOptions::new().direction(Direction::Rtl),
+        RichLayoutOptions::new().line_height_mode(LineHeightMode::FontMetrics),
+    ];
+    let texts = [
+        "",
+        "Layer 01",
+        "Measured width across wrapped lines with long_unbreakable_token_1234567890",
+        "col_a\tcol_b\tcol_c",
+    ];
+
+    for &t in &texts {
+        for &st in &[style, mono] {
+            for &max_w in &[None, Some(0.0), Some(110.0)] {
+                for &opts in &opts_cases {
+                    clear_cache();
+                    let cold = lend(&mut ts_a, || measure_with(t, &[], st, max_w, opts));
+                    let shaped_before = ts_b.shaped;
+                    let warm = lend(&mut ts_b, || measure_with(t, &[], st, max_w, opts));
+                    assert_eq!(ts_b.shaped, shaped_before, "shared sibling must hit MeasureCache");
+                    assert_eq!(
+                        (cold.0.to_bits(), cold.1.to_bits()),
+                        (warm.0.to_bits(), warm.1.to_bits()),
+                        "measure_with parity for {t:?} max_w={max_w:?} opts={opts:?}",
+                    );
+                }
+            }
+
+            clear_cache();
+            let cold_adv = lend(&mut ts_a, || advance(t, st));
+            let shaped_before = ts_b.shaped;
+            let warm_adv = lend(&mut ts_b, || advance(t, st));
+            assert_eq!(ts_b.shaped, shaped_before);
+            assert_eq!(cold_adv.to_bits(), warm_adv.to_bits(), "advance parity for {t:?}");
+
+            clear_cache();
+            let cold_cw = lend(&mut ts_a, || content_widths(t, &[], st));
+            let shaped_before = ts_b.shaped;
+            let warm_cw = lend(&mut ts_b, || content_widths(t, &[], st));
+            assert_eq!(ts_b.shaped, shaped_before);
+            assert_eq!(
+                (cold_cw.0.to_bits(), cold_cw.1.to_bits()),
+                (warm_cw.0.to_bits(), warm_cw.1.to_bits()),
+                "content_widths parity for {t:?}",
+            );
+
+            let wrap_opts = RichLayoutOptions::new().wrap_anywhere();
+            clear_cache();
+            let cold_cww = lend(&mut ts_a, || content_widths_with(t, &[], st, wrap_opts));
+            let shaped_before = ts_b.shaped;
+            let warm_cww = lend(&mut ts_b, || content_widths_with(t, &[], st, wrap_opts));
+            assert_eq!(ts_b.shaped, shaped_before);
+            assert_eq!(
+                (cold_cww.0.to_bits(), cold_cww.1.to_bits()),
+                (warm_cww.0.to_bits(), warm_cww.1.to_bits()),
+                "content_widths_with parity for {t:?}",
+            );
+        }
+    }
+
+    // Default-options measure misses use `layout_rich` (`plain_layout_keys`), populating layouts cache.
+    clear_cache();
+    let mut plain_ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let got = lend(&mut plain_ts, || measure("Plain key path", &[], style, Some(200.0)));
+    assert!(got.0 > 0.0 && got.1 > 0.0);
+    assert!(plain_ts.cached_layout_count() >= 1);
+}
+
+#[test]
+fn invalidates_on_families_emoji_add_font_pretty_wrap_guards_and_isolation() {
+    clear_cache();
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let mono_style = TextStyle::new(14.0, 400.0).mono();
+    let sans_style = TextStyle::new(14.0, 400.0);
+
+    // 1. set_families invalidates immediately.
+    let s0 = scope_of(&ts);
+    let _ = lend(&mut ts, || measure("iiiiiiiiii", &[], mono_style, None));
+    assert!(cache_len_for_test() > 0);
+    assert!(ts.set_families("Inter", "Inter"));
+    let s1 = scope_of(&ts);
+    assert_ne!(s0, s1, "set_families must change shared scope");
+    let shaped0 = ts.shaped;
+    let _ = lend(&mut ts, || measure("iiiiiiiiii", &[], mono_style, None));
+    assert!(ts.shaped > shaped0, "set_families must miss stale scalar cache");
+
+    // 2. set_emoji_family invalidates immediately.
+    assert!(ts.set_emoji_family(Some("Twemoji")));
+    assert_ne!(scope_of(&ts), s1, "set_emoji_family must change shared scope");
+    let shaped1 = ts.shaped;
+    let _ = lend(&mut ts, || measure("iiiiiiiiii", &[], mono_style, None));
+    assert!(ts.shaped > shaped1, "set_emoji_family must miss stale scalar cache");
+    assert!(ts.set_emoji_family(None));
+
+    // 3. Adding font bytes bumps shared mutation_epoch and invalidates sibling TextSystems.
+    let mut sibling = TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let _ = lend(&mut ts, || measure("Font add probe", &[], sans_style, None));
+    let _ = lend(&mut sibling, || measure("Font add probe", &[], sans_style, None));
+    assert_eq!(sibling.shaped, 0, "sibling must hit warm scalar cache before font addition");
+    let before_add = scope_of(&sibling);
+    let added = ts.add_static_font_bytes(PLEX);
+    assert!(!added.is_empty());
+    assert_ne!(scope_of(&sibling), before_add, "add_static_font_bytes must bump shared mutation_epoch");
+    let _ = lend(&mut sibling, || measure("Font add probe", &[], sans_style, None));
+    assert!(sibling.shaped > 0, "added font must invalidate sibling scalar cache");
+
+    // 4. set_pretty_wrap invalidates immediately (restored via Drop guard).
+    {
+        let orig = crate::pretty_wrap();
+        let _restore = PrettyWrapRestore(orig);
+        let mut sib_pw = TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+        let _ = lend(&mut ts, || measure("Pretty wrap probe", &[], sans_style, Some(120.0)));
+        let _ = lend(&mut sib_pw, || measure("Pretty wrap probe", &[], sans_style, Some(120.0)));
+        assert_eq!(sib_pw.shaped, 0, "sibling must hit warm scalar cache before set_pretty_wrap");
+        let before_pw = scope_of(&sib_pw);
+        crate::set_pretty_wrap(!orig);
+        assert_ne!(scope_of(&sib_pw), before_pw, "set_pretty_wrap must change scope");
+        let _ = lend(&mut sib_pw, || measure("Pretty wrap probe", &[], sans_style, Some(120.0)));
+        assert!(sib_pw.shaped > 0, "set_pretty_wrap must miss stale scalar cache");
+    }
+
+    // 5. with_families and with_fonts guards do not mix stale widths.
+    {
+        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
+        let with_plex = [base[0], base[1], base[2], PLEX];
+        let _g_fonts = with_fonts(&with_plex, ("Inter", "Inter"));
+        let w_inter = measure("iiiiiiiiii", &[], mono_style, None).0;
+        {
+            let _g_fam = with_families("Inter", "IBM Plex Mono");
+            let w_plex = measure("iiiiiiiiii", &[], mono_style, None).0;
+            assert_ne!(w_inter.to_bits(), w_plex.to_bits(), "with_families must invalidate cache");
+        }
+        let w_restored = measure("iiiiiiiiii", &[], mono_style, None).0;
+        assert_eq!(w_inter.to_bits(), w_restored.to_bits(), "dropping with_families restores width");
+    }
+
+    // 6. FontConfig isolated TextSystems never share scope with shared or other isolated systems.
+    let mut iso_a = TextSystem::with_config(FontConfig::new().families("Inter", "Inter").system_fonts(false));
+    let mut iso_b = TextSystem::with_config(FontConfig::new().families("Inter", "Inter").system_fonts(false));
+    assert_ne!(scope_of(&iso_a), scope_of(&iso_b));
+    let _ = lend(&mut iso_a, || measure("Isolated probe", &[], sans_style, None));
+    let iso_b_shaped = iso_b.shaped;
+    let _ = lend(&mut iso_b, || measure("Isolated probe", &[], sans_style, None));
+    assert!(iso_b.shaped > iso_b_shaped, "isolated TextSystem must not read another system's cache");
+}
+
+#[test]
+fn rest_reclaims_cache_and_bounds_stay_enforced() {
+    clear_cache();
+    let style = TextStyle::new(14.0, 400.0);
+    let mut cache = MeasureCache::default();
+    let meta = MeasureKey {
+        kind: MeasureKind::Measure,
+        max_width_bits: None,
+        options_bits: encode_options(RichLayoutOptions::default()),
+        style,
+    };
+    for i in 0..MAX_ENTRIES + 64 {
+        let s = format!("row-{i}");
+        let h = MeasureCache::hash_key(&s, meta);
+        cache.insert(h, &s, meta, (i as f32, 18.0));
+    }
+    assert_eq!(cache.entries.len(), MAX_ENTRIES);
+    assert_eq!(cache.order.len(), MAX_ENTRIES);
+    assert!(cache.bytes <= MAX_BYTES);
+    assert!(cache.lease.bytes() >= cache.bytes);
+    assert_eq!(cache.get(MeasureCache::hash_key("row-0", meta), "row-0", meta), None);
+
+    let huge = "x".repeat(MAX_BYTES);
+    let huge_h = MeasureCache::hash_key(&huge, meta);
+    cache.insert(huge_h, &huge, meta, (999.0, 18.0));
+    assert_eq!(cache.get(huge_h, &huge, meta), None);
+
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let _ = measure("Before rest", &[], style, None);
+    assert!(cache_len_for_test() > 0);
+    assert!(cache_gauge_bytes_for_test() > 0);
+    rest();
+    assert_eq!(cache_len_for_test(), 0, "measure::rest must drop cached entries");
+    assert_eq!(cache_gauge_bytes_for_test(), 0, "measure::rest must release CACHES_GAUGE lease");
+}

@@ -22,6 +22,8 @@ pub(crate) struct PaintState {
     pub(in crate::runtime) inh_clips: Vec<([f32; 4], [f32; 4])>,
     /// Cold inherited paint fields indexed by `Inh::cold` (1-based; 0 = `InhCold::DEFAULT`).
     pub(in crate::runtime) inh_cold: Vec<InhCold>,
+    /// Per-frame 1-slot cache `(parent_cold, cleared_cold)` for leaf children clearing `snap_parent`.
+    pub(in crate::runtime::paint) cleared_snap_parent_cold: Option<(u32, u32)>,
     /// Non-default inherited modifier tuples indexed by `Inh::mod_id` (1-based; 0 = `InhMod::DEFAULT`).
     pub(in crate::runtime) inh_mods: Vec<inh::InhMod>,
     /// Start index of per-node unshared animation-only modifier slots allocated after `build()`.
@@ -265,6 +267,7 @@ impl PaintState {
             inh_scratch: Vec::new(),
             inh_clips: Vec::new(),
             inh_cold: Vec::new(),
+            cleared_snap_parent_cold: None,
             inh_mods: Vec::new(),
             inh_mods_anim_base: None,
             drawn: Vec::new(),

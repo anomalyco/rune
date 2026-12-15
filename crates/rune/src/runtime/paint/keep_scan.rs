@@ -9,7 +9,7 @@ mod invalidation;
 mod records;
 
 pub(super) use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
-pub(super) use records::unmark_after;
+pub(super) use records::{classify_unfit_node, unmark_after};
 
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
@@ -626,7 +626,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
-            && vc.effect.is_none()
+            && vc.effect.is_none_or(|e| !e.backdrop_bounded)
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
@@ -642,7 +642,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
         && !n.scale_track()
-        && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok
         && text_cold_ok

@@ -419,6 +419,7 @@ impl TextSystem {
 
     /// CSS min-content and max-content widths of `text` (with `spans`) in `style` at scale 1.0,
     /// reusing the measured pair without inserting throwaway widths into the display cache.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn content_widths(
         &mut self,
         text: &str,
@@ -429,6 +430,7 @@ impl TextSystem {
     }
 
     /// Like [`Self::content_widths`], applying [`RichLayoutOptions`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn content_widths_with(
         &mut self,
         text: &str,

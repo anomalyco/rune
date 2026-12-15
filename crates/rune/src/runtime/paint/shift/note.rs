@@ -1,16 +1,38 @@
-//! Per-node `ShiftRec` classification recorded after painting a node (`note_painted`).
+//! Per-node `ShiftRec` and `PaintKeep` instance classification recorded after painting a node
+//! (`note_painted`).
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END};
 
 use super::*;
 
-/// Populates `ShiftRec` for node `i` after it painted itself.
+/// Single-pass per-node summary returned by [`note_painted`] to `keep_painted`.
+#[derive(Clone, Copy)]
+pub(in crate::runtime::paint::keep) struct NotePainted {
+    pub(in crate::runtime::paint::keep) layout_vis: bool,
+    pub(in crate::runtime::paint::keep) inst_keep_ok: bool,
+    pub(in crate::runtime::paint::keep) has_marker: bool,
+    pub(in crate::runtime::paint::keep) img_insts: usize,
+    pub(in crate::runtime::paint::keep) has_outlines: bool,
+}
+
+impl NotePainted {
+    pub(in crate::runtime::paint::keep) const EMPTY: Self = Self {
+        layout_vis: false,
+        inst_keep_ok: true,
+        has_marker: false,
+        img_insts: 0,
+        has_outlines: false,
+    };
+}
+
+/// Populates `ShiftRec` and classifies emitted instances for node `i` in a single pass.
 pub(in crate::runtime::paint::keep) fn note_painted(
     rt: &mut RuntimeCore,
     i: usize,
     info: ShiftNode,
     shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
-) {
+    pages_from: usize,
+) -> NotePainted {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
     let cull = [
@@ -32,15 +54,13 @@ pub(in crate::runtime::paint::keep) fn note_painted(
 
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
-    let common_ok = n.vis.cutouts.is_empty()
+    let base_common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
         && n.growth.is_none()
-        && !(rt.paint.row_phase_pt_at(i) != 0.0
-            && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()))
         && !(n.virtual_list()
             && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
@@ -48,28 +68,35 @@ pub(in crate::runtime::paint::keep) fn note_painted(
         && c.snap_phase_err.is_finite()
         && !(c.growth_bottom.is_some()
             && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()));
+    let common_ok = base_common_ok
+        && !(rt.paint.row_phase_pt_at(i) != 0.0
+            && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()));
 
     let snapped_grid = (info.r[2] - info.r[0]).fract() == 0.0
         && (info.r[3] - info.r[1]).fract() == 0.0
         && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
-    let mut shift_vis = common_ok
-        && !shape_flags.unquantized_tri
+    let base_vis_ok = !shape_flags.unquantized_tri
         && info.can_snap
-        && !info.gliding
         && (!info.isolate || info.visible)
         && (!has_round || (info.visible && snapped_grid))
         && n.vis.grid.is_none()
         && !(rt.paint.native_dot_cycles
             && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
-        && !n.deferred_offscreen()
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
-    let shift_off = common_ok
+    let mut shift_vis = common_ok && base_vis_ok && !info.gliding && !n.deferred_offscreen();
+    let mut layout_vis = base_common_ok
+        && base_vis_ok
+        && !n.vis_flags.no_pixel_snap()
+        && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
+        && !(n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
+        && !rt.scene.store().is_node_animating(n.id);
+    let mut shift_off = common_ok
         && !info.isolate
         && (!has_round
             || (n.text().is_none()
                 && info.r == info.screen_r
-                && rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]).rounded.is_none()));
+                && c.rounded.is_none()));
 
     if info.visible
         && let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout())
@@ -104,10 +131,16 @@ pub(in crate::runtime::paint::keep) fn note_painted(
     let mut self_layer = false;
     let mut has_atlas_glyph = false;
     let mut has_outline_glyph = false;
+    let mut inst_keep_ok = true;
+    let mut has_marker = false;
+    let mut img_insts = 0usize;
+    let mut has_outlines = false;
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let start = rt.paint.keep.recs[i].inst_start as usize;
+    let rec = rt.paint.keep.recs[i];
+    let start = rec.inst_start as usize;
+    let capture_slot = rec.capture_slot();
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -118,16 +151,51 @@ pub(in crate::runtime::paint::keep) fn note_painted(
             self_layer = true;
             if !layers::shift_layer_ok(q) {
                 shift_vis = false;
+                layout_vis = false;
             }
+        } else if kind == KIND_IMAGE {
+            img_insts += 1;
+        } else if kind == KIND_EFFECT {
+            has_marker = true;
+            shift_vis = false;
+            shift_off = false;
+            layout_vis = false;
+            if capture_slot != 0 {
+                inst_keep_ok = false;
+            }
+        } else if kind == KIND_BACKDROP_BLUR {
+            inst_keep_ok = false;
         } else if kind == KIND_GLYPH {
             if q.radii[3] > 0.0 {
                 has_outline_glyph = true;
+                if q.radii[3] == 1.0 {
+                    has_outlines = true;
+                } else {
+                    inst_keep_ok = false;
+                }
             } else {
                 has_atlas_glyph = true;
+                let (page, texels) = (
+                    q.params[2] as u16,
+                    (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32,
+                );
+                match rt.paint.keep.pages[pages_from..].iter_mut().find(|p| p.0 == page) {
+                    Some(p) => p.1 += texels,
+                    None => rt.paint.keep.pages.push((page, texels)),
+                }
             }
         }
         bounds = union_bounds(bounds, reach(q));
     }
+    if !has_marker
+        && rt.track_marks
+        && rt.instances.len() > start
+        && rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).mark != 0
+    {
+        has_marker = true;
+    }
+
+    let n = &rt.tree.nodes[i];
     let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some()
         || n.scroll.is_some()
@@ -160,10 +228,19 @@ pub(in crate::runtime::paint::keep) fn note_painted(
     if has_atlas_glyph { flags |= HAS_ATLAS_GLYPH; }
     if has_outline_glyph { flags |= HAS_OUTLINE_GLYPH; }
 
+    let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);
     let sr = &mut rt.paint.keep.shift[i];
     sr.bounds = bounds;
     sr.cull = cull;
     sr.flags = flags;
     sr.contain = contain;
+
+    NotePainted {
+        layout_vis,
+        inst_keep_ok,
+        has_marker,
+        img_insts,
+        has_outlines,
+    }
 }
