@@ -554,4 +554,165 @@ fn append_only_prefix_version_stays_incremental_and_unverified_version_bump_fail
     );
 }
 
+#[test]
+fn frame0_prefix_bootstrap_versioned_update_skips_full_key_scan_until_version_or_count_changes() {
+    struct S {
+        tick: u32,
+        version: u32,
+        prefix: &'static str,
+        count: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key("rows-prefix-ver").w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.count,
+                    20.0,
+                    |s: &S, i| {
+                        KEY_CALLS.set(KEY_CALLS.get() + 1);
+                        Cow::Owned(format!("{}{i}", s.prefix))
+                    },
+                    |s: &S, i| text(format!("{} {i}", s.tick)).h(20.0),
+                )
+                .virtual_rows_version(s.version),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S { tick: 0, version: 0, prefix: "a", count: 10_000 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let v0 = &rt.commit.virtuals()["scroll/rows-prefix-ver"];
+    assert!(v0.has_unhydrated_prefix() && v0.keys.len() < 64);
+
+    // Same version + same count on a state update lazily extends only the needed window slice.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        KEY_CALLS.get() < 200,
+        "same-version update on prefix-bootstrapped list must skip full key scan (got {})",
+        KEY_CALLS.get(),
+    );
+    assert!(rt.find("a0").is_some());
+    assert!(rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+
+    // A second same-version update once overscan keys are hydrated makes zero key calls.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(KEY_CALLS.get(), 0, "covered prefix window should make zero key calls");
+
+    // Bumping version hydrates and refreshes all keys cleanly.
+    rt.update(|s, _| {
+        s.prefix = "b";
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("b0").is_some() && rt.find("a0").is_none());
+    assert!(!rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+    assert_eq!(rt.commit.virtuals()["scroll/rows-prefix-ver"].keys.len(), 10_000);
+
+    // Count change without a version bump also refreshes keys cleanly.
+    rt.update(|s, _| {
+        s.prefix = "c";
+        s.count = 10_001;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("c0").is_some() && rt.find("b0").is_none());
+    assert_eq!(rt.commit.virtuals()["scroll/rows-prefix-ver"].keys.len(), 10_001);
+}
+
+#[test]
+fn frame0_prefix_bootstrap_append_only_hydrates_cleanly_and_detects_middle_row_mutation() {
+    #[cfg(debug_assertions)]
+    crate::tooling::perf_warn::take_log();
+
+    struct S {
+        tick: u32,
+        list_key: &'static str,
+        keys: Vec<String>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key(s.list_key).w_full().growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.keys.len(),
+                    20.0,
+                    |s: &S, i| Cow::Borrowed(s.keys[i].as_str()),
+                    |s: &S, i| text(format!("{} {}", s.tick, s.keys[i])).h(20.0),
+                )
+                .virtual_rows_version(0u32)
+                .virtual_rows_append_only(),
+        )
+    }
+
+    // 1. Clean Frame-1 append directly after Frame-0 prefix bootstrap hydrates 0..1000 and appends 1000.
+    let keys = (0..1_000).map(|i| format!("r{i}")).collect();
+    let mut ok_rt = Runtime::new(
+        S { tick: 0, list_key: "rows-prefix-append-ok", keys },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    ok_rt.frame(0.0);
+    assert!(ok_rt.commit.virtuals()["scroll/rows-prefix-append-ok"].has_unhydrated_prefix());
+    ok_rt.update(|s, _| s.keys.push("r1000".into()));
+    ok_rt.frame(1.0 / 60.0);
+    let v_ok = &ok_rt.commit.virtuals()["scroll/rows-prefix-append-ok"];
+    assert!(!v_ok.has_unhydrated_prefix());
+    assert_eq!(v_ok.keys.len(), 1_001);
+    assert_eq!(v_ok.index_of("r500"), Some(500));
+    assert_eq!(v_ok.index_of("r1000"), Some(1_000));
+    #[cfg(debug_assertions)]
+    {
+        let log: Vec<_> = crate::tooling::perf_warn::take_log()
+            .into_iter()
+            .filter(|m| m.contains("rows-prefix-append-ok"))
+            .collect();
+        assert!(log.is_empty(), "valid append after prefix bootstrap must not warn: {log:?}");
+    }
+
+    // 2. Same-version tick while prefix-bootstrapped followed by middle-row mutation + append still warns.
+    let keys = (0..1_000).map(|i| format!("r{i}")).collect();
+    let mut broken_rt = Runtime::new(
+        S { tick: 0, list_key: "rows-prefix-append-broken", keys },
+        view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    broken_rt.frame(0.0);
+    broken_rt.update(|s, _| s.tick += 1);
+    broken_rt.frame(1.0 / 60.0);
+    assert!(broken_rt.commit.virtuals()["scroll/rows-prefix-append-broken"].has_unhydrated_prefix());
+
+    broken_rt.update(|s, _| {
+        s.keys[500] = "broken-500".into();
+        s.keys.push("r1000".into());
+    });
+    broken_rt.frame(1.0 / 60.0);
+    let v_broken = &broken_rt.commit.virtuals()["scroll/rows-prefix-append-broken"];
+    assert_eq!(v_broken.keys.len(), 1_001);
+    assert_eq!(v_broken.index_of("broken-500"), Some(500));
+    assert_eq!(v_broken.index_of("r1000"), Some(1_000));
+    #[cfg(debug_assertions)]
+    {
+        let log: Vec<_> = crate::tooling::perf_warn::take_log()
+            .into_iter()
+            .filter(|m| m.contains("rows-prefix-append-broken"))
+            .collect();
+        assert_eq!(log.len(), 1, "expected one debug warning: {log:?}");
+        assert!(
+            log[0].contains("row 500")
+                && log[0].contains("r500")
+                && log[0].contains("broken-500"),
+            "{}",
+            log[0],
+        );
+    }
+}
+
 

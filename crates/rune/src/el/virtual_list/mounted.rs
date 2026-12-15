@@ -58,6 +58,7 @@ impl<'a> SelectBudget<'a> {
         spreads: bool,
         budgets_fresh_retry: bool,
         rescaled: bool,
+        relayout_resize: bool,
         pinned: bool,
         no_anchor: bool,
         lands: bool,
@@ -79,7 +80,7 @@ impl<'a> SelectBudget<'a> {
                 return Self::UnpinnedFirst(shown);
             }
         }
-        if !spreads {
+        if !spreads || (!fresh_window && relayout_resize) {
             Self::None
         } else if pinned && committing && deferred_overscan_fill {
             Self::PinnedFill(shown)
