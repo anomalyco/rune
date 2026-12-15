@@ -300,7 +300,7 @@ impl Slots {
     /// Releases excess bucket capacity after a burst of evicted slots while keeping 2x headroom.
     pub(crate) fn shrink_sparse(&mut self) {
         let cap = (self.map.len().saturating_mul(2)).max(64);
-        if self.map.capacity() > cap {
+        if self.map.capacity() > hash_usable_cap(cap) {
             self.map.shrink_to(cap);
         }
     }
@@ -365,4 +365,26 @@ impl Visits {
     fn counted<'a, I: Iterator + 'a>(&'a self, it: I) -> impl Iterator<Item = I::Item> + 'a {
         it.inspect(move |_| self.tick())
     }
+}
+
+/// Usable element capacity `hashbrown` allocates for `shrink_to(cap)`, keeping repeated sparse
+/// trims idempotent with zero reallocations.
+#[inline]
+const fn hash_usable_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    if cap <= 3 {
+        return 3;
+    }
+    if cap <= 7 {
+        return 7;
+    }
+    let Some(scaled) = cap.checked_mul(8) else {
+        return usize::MAX;
+    };
+    let Some(buckets) = (scaled / 7).checked_next_power_of_two() else {
+        return usize::MAX;
+    };
+    (buckets / 8) * 7
 }

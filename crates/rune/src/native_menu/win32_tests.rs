@@ -125,7 +125,7 @@ fn plan_groups_orders_anchors_and_propagates_disabled_submenus() {
         MenuItem::new("Minimize", |_, _| {}).id("min").menu("Window"),
     ];
     let descriptions = split_items(items);
-    let plan = plan_menu_bar(&descriptions, |name| {
+    let plan = plan_menu_bar(&descriptions, None, |name| {
         if name == "View" { "Ansicht & Layout".into() } else { name.into() }
     });
 
@@ -167,7 +167,7 @@ fn plan_groups_orders_anchors_and_propagates_disabled_submenus() {
         MenuItem::about("About", |_, _| {}),
         MenuItem::new("Dock", |_, _| {}).dock(),
     ]);
-    let empty_plan = plan_menu_bar(&mac_only, str::to_owned);
+    let empty_plan = plan_menu_bar(&mac_only, None, str::to_owned);
     assert!(empty_plan.tops.is_empty());
     assert_eq!(empty_plan.commands.len(), 0);
 }
@@ -198,7 +198,7 @@ fn accelerator_matching_respects_keys_first_enabled_and_layouts() {
             .enabled(false)
             .key_equivalent(win_shortcut("ctrl+d")),
     ];
-    let plan = plan_menu_bar(&split_items(items), str::to_owned);
+    let plan = plan_menu_bar(&split_items(items), None, str::to_owned);
 
     let ctrl = Mods { ctrl: true, cmd: !cfg!(target_os = "macos"), ..Mods::default() };
     let ctrl_shift = Mods { shift: true, ..ctrl };
@@ -266,7 +266,7 @@ fn win32_hmenu_tree_builds_popups_labels_flags_and_command_ids() {
         )
         .menu("View"),
     ];
-    let plan = plan_menu_bar(&split_items(items), |name| crate::labels::label(crate::Label::Menu(name)));
+    let plan = plan_menu_bar(&split_items(items), None, |name| crate::labels::label(crate::Label::Menu(name)));
     // SAFETY: builds a Win32 menu bar on this thread and inspects it with standard read-only APIs;
     // `OwnedMenu` destroys the entire tree on drop without creating any window.
     unsafe {
@@ -374,7 +374,7 @@ fn plan_menu_bar_applies_top_level_item_and_submenu_access_keys() {
         // Menu without menu_access_key keeps literal escaping.
         MenuItem::new("Copy & Paste", |_, _| {}).menu("Edit & More"),
     ];
-    let plan = plan_menu_bar(&split_items(items), |name| name.to_owned());
+    let plan = plan_menu_bar(&split_items(items), None, |name| name.to_owned());
     assert_eq!(plan.tops.len(), 2);
     assert_eq!(plan.tops[0].title, "&File");
     assert!(matches!(&plan.tops[0].entries[0], EntryPlan::Action { label, .. } if label == "&New"));
@@ -456,8 +456,16 @@ fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
     // SAFETY: read-only query on the live test window.
     assert!(unsafe { GetMenu(win.0) }.is_null());
 
-    // macOS-only App/Dock entries produce an empty Win32 plan: still no attached HMENU.
+    // Without `app_menu_title`, App/Dock entries produce an empty Win32 plan: no attached HMENU.
     handle.set_menu([MenuItem::new("About", |_, _| {})]).unwrap();
+    guard.drain();
+    assert!(!guard.has_native_menubar());
+
+    // Opting in via `set_app_menu_title` attaches a live slot-0 HMENU; blank clears it again.
+    handle.set_app_menu_title(Some("MyApp".into()));
+    guard.drain();
+    assert!(guard.has_native_menubar());
+    handle.set_app_menu_title(Some("   ".into()));
     guard.drain();
     assert!(!guard.has_native_menubar());
 
@@ -494,4 +502,40 @@ fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
 
     drop(guard);
     drop(win);
+}
+
+#[test]
+fn plan_menu_bar_app_menu_title_places_app_items_at_slot_zero() {
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
+    let items = vec![
+        MenuItem::about("About App", |_, _| {}).id("about").menu_access_key('a'),
+        MenuItem::new("Settings", |_, _| {})
+            .id("settings")
+            .key_equivalent(win_shortcut("ctrl+p")),
+        MenuItem::new("Dock Action", |_, _| {}).id("dock").dock(),
+        MenuItem::new("Undo", |_, _| {}).id("edit-undo").menu("Edit"),
+        MenuItem::new("Open", |_, _| {}).id("file-open").menu("File"),
+    ];
+    let descriptions = split_items(items);
+
+    // Default None and empty/whitespace titles omit Location::App unchanged.
+    for title in [None, Some(""), Some("  \t ")] {
+        let plan = plan_menu_bar(&descriptions, title, str::to_owned);
+        let names: Vec<&str> = plan.tops.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["File", "Edit"]);
+        assert!(plan.accelerators.is_empty());
+    }
+
+    // Opt-in title places Location::App at index 0 ahead of File and Edit, keeping shortcuts and
+    // access keys while still omitting Location::Dock.
+    let plan = plan_menu_bar(&descriptions, Some("App"), str::to_owned);
+    let names: Vec<&str> = plan.tops.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["App", "File", "Edit"]);
+    assert_eq!(plan.tops[0].title, "&App");
+    assert_eq!(plan.tops[0].entries.len(), 2);
+    assert!(matches!(&plan.tops[0].entries[0], EntryPlan::Action { label, .. } if label == "About App"));
+    assert_eq!(plan.accelerators.len(), 1);
+    assert_eq!(plan.accelerators[0].id, "settings");
 }

@@ -221,6 +221,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
             self.rt.update_if(f);
             menus.drain();
         });
+        menus.sync_app_menu_title(self.rt.core_mut());
         self.rt.sync_shared_revision();
         reqs
     }
@@ -373,12 +374,13 @@ impl Window {
         runtime.respect_user_font_smoothing = false;
         if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, true);
+        let mut menus = crate::native_menu::MenuGuard::attach(&shared, true);
         let mut size = own.size.unwrap_or(spec.size);
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
         rt.core_mut().set_window_key(Some(&key));
+        menus.sync_app_menu_title(rt.core_mut());
         own.apply_accessibility_preferences_with(args, rt.core_mut());
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)

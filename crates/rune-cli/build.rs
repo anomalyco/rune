@@ -13,7 +13,6 @@ use std::path::PathBuf;
 const FALLBACK_PATCHES: &[&str] = &[
     "wgpu-hal",
     "naga",
-    "winit",
     "parley_engine",
 ];
 

@@ -383,10 +383,17 @@ impl CompactStyle {
     /// touching `seen` (so `seen` stays zero-allocation when no cold styles are shared).
     /// Shared styles insert `Rc::as_ptr(rc) as usize` into `seen` and report their size once.
     pub fn heap_bytes_dedup<S: BuildHasher>(&self, seen: &mut HashSet<usize, S>) -> usize {
+        self.heap_bytes_dedup_with(|ptr| seen.insert(ptr))
+    }
+
+    /// Like [`Self::heap_bytes_dedup`], delegating shared `Rc<ColdStyle>` deduplication to
+    /// `mark_seen` so callers can deduplicate small sets on the stack without allocating.
+    #[inline]
+    pub(crate) fn heap_bytes_dedup_with(&self, mark_seen: impl FnOnce(usize) -> bool) -> usize {
         let Some(rc) = &self.extra else {
             return 0;
         };
-        if Rc::strong_count(rc) == 1 || seen.insert(Rc::as_ptr(rc) as usize) {
+        if Rc::strong_count(rc) == 1 || mark_seen(Rc::as_ptr(rc) as usize) {
             rc.heap_bytes()
         } else {
             0

@@ -54,7 +54,7 @@ pub(crate) fn warm_layout(thread_id: u32) {
 
 #[inline]
 pub(crate) fn hkl_from_u64(locale_id: u64) -> HKL {
-    HKL(locale_id as usize as *mut c_void)
+    HKL(std::ptr::without_provenance_mut::<c_void>(locale_id as usize))
 }
 
 fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
@@ -217,10 +217,31 @@ impl LayoutCache {
     }
 
     /// Reads current modifier and lock states (`SHIFT`, `CONTROL`, `ALT`, `SUPER`, `CAPS_LOCK`,
-    /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`), suppressing synthetic Ctrl+Alt when AltGr is held.
-    pub(crate) fn get_mods(&mut self) -> ModifiersState {
-        let (_, layout) = self.get_current_layout();
-        let filter_out_altgr = layout.has_alt_graph && key_pressed(VK_RMENU);
+    /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`) without holding `LAYOUT_CACHE` across Win32 calls.
+    pub(crate) fn current_mods() -> ModifiersState {
+        // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active HKL without locking.
+        let locale_id = unsafe { GetKeyboardLayout(0) }.0 as usize as u64;
+        let cached_altgr = layout_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .layouts
+            .get(&locale_id)
+            .map(|l| l.has_alt_graph);
+        let has_alt_graph = match cached_altgr {
+            Some(v) => v,
+            None => {
+                let prepared = Self::prepare_layout(locale_id);
+                let v = prepared.has_alt_graph;
+                layout_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .layouts
+                    .entry(locale_id)
+                    .or_insert(prepared);
+                v
+            }
+        };
+        let filter_out_altgr = has_alt_graph && key_pressed(VK_RMENU);
         let mut mods = ModifiersState::empty();
         mods.set(ModifiersState::SHIFT, key_pressed(VK_SHIFT));
         mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);
