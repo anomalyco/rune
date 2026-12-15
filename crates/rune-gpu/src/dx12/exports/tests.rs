@@ -337,7 +337,9 @@ fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
 
     use crate::types::{Dx12UseFrameLatencyWaitableObject, PresentMode};
 
-    use super::super::swapchain::{swapchain_flags, swapchain_flags_with_waitable};
+    use super::super::swapchain::{
+        can_resize_swapchain, mode_uses_waitable, swapchain_flags, swapchain_flags_with_waitable,
+    };
 
     let none = DXGI_SWAP_CHAIN_FLAG(0);
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -386,6 +388,18 @@ fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
             );
         }
     }
+
+    // DXGI forbids adding or removing FRAME_LATENCY_WAITABLE_OBJECT via ResizeBuffers.
+    let w_none = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::None);
+    let w_wait = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::Wait);
+    let w_dont_wait = mode_uses_waitable(&Dx12UseFrameLatencyWaitableObject::DontWait);
+    assert!(!w_none && w_wait && w_dont_wait);
+    assert!(can_resize_swapchain(false, false, w_wait, false, false, w_dont_wait));
+    assert!(can_resize_swapchain(false, false, w_none, false, false, w_none));
+    assert!(!can_resize_swapchain(false, false, w_wait, false, false, w_none));
+    assert!(!can_resize_swapchain(false, false, w_none, false, false, w_dont_wait));
+    assert!(!can_resize_swapchain(false, false, w_wait, true, false, w_wait));
+    assert!(!can_resize_swapchain(false, false, w_wait, false, true, w_wait));
 }
 
 #[test]

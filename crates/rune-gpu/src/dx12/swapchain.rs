@@ -70,6 +70,21 @@ pub fn ensure_factory_has_adapter_luid(
     }
 }
 
+#[inline]
+pub(crate) const fn mode_uses_waitable(mode: &types::Dx12UseFrameLatencyWaitableObject) -> bool {
+    !matches!(mode, types::Dx12UseFrameLatencyWaitableObject::None)
+}
+
+/// Returns whether `ResizeBuffers` can reuse an existing swapchain; DXGI forbids toggling
+/// `ALLOW_TEARING`, composition hosting, or `FRAME_LATENCY_WAITABLE_OBJECT` in place.
+#[inline]
+pub(crate) const fn can_resize_swapchain(
+    cur_tearing: bool, cur_comp: bool, cur_waitable: bool,
+    new_tearing: bool, new_comp: bool, new_waitable: bool,
+) -> bool {
+    cur_tearing == new_tearing && cur_comp == new_comp && cur_waitable == new_waitable
+}
+
 /// Computes DXGI swapchain flags for `present_mode` and `waitable_mode`:
 /// omits `FRAME_LATENCY_WAITABLE_OBJECT` under `None` and enables `ALLOW_TEARING`
 /// strictly for `PresentMode::Immediate`.
@@ -78,12 +93,10 @@ pub fn swapchain_flags_with_waitable(
     present_mode: types::PresentMode,
     waitable_mode: &types::Dx12UseFrameLatencyWaitableObject,
 ) -> DXGI_SWAP_CHAIN_FLAG {
-    let mut flags = match waitable_mode {
-        types::Dx12UseFrameLatencyWaitableObject::None => DXGI_SWAP_CHAIN_FLAG(0),
-        types::Dx12UseFrameLatencyWaitableObject::Wait
-        | types::Dx12UseFrameLatencyWaitableObject::DontWait => {
-            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-        }
+    let mut flags = if mode_uses_waitable(waitable_mode) {
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
     };
     if supports_allow_tearing && present_mode == types::PresentMode::Immediate {
         flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
@@ -208,6 +221,7 @@ pub struct ConfiguredSwapchain {
     pub present_mode: types::PresentMode,
     pub allow_tearing: bool,
     pub is_composition: bool,
+    pub(crate) has_waitable: bool,
     waitable: Option<WaitableHandle>,
 }
 
@@ -270,6 +284,16 @@ impl SwapchainState {
         }
     }
 
+    pub(crate) fn step_configure(&mut self, allow_tearing: bool, is_composition: bool, has_waitable: bool) -> SwapchainEffect {
+        if let Self::Configured(sc) = &*self {
+            if can_resize_swapchain(sc.allow_tearing, sc.is_composition, sc.has_waitable, allow_tearing, is_composition, has_waitable) {
+                return SwapchainEffect::ResizeExisting;
+            }
+        }
+        *self = Self::Unconfigured;
+        SwapchainEffect::CreateFresh
+    }
+
     pub fn is_configured(&self) -> bool {
         matches!(self, Self::Configured(_))
     }
@@ -305,22 +329,26 @@ pub struct Dx12Surface {
 }
 
 impl Dx12Surface {
-    pub(crate) fn for_hwnd(
+    fn new_surface(
         factory: IDXGIFactory4,
         supports_allow_tearing: bool,
-        hwnd: HWND,
+        target: SurfaceTargetKind,
     ) -> Self {
         Self {
             factory,
             supports_allow_tearing,
             waitable_mode: types::Dx12UseFrameLatencyWaitableObject::Wait,
-            target: SurfaceTargetKind::Hwnd(hwnd),
+            target,
             inner: Arc::new(Mutex::new(SurfaceInner {
                 state: SwapchainState::Unconfigured,
                 dcomp: DCompState::Cold,
                 dirty_rects: Vec::new(),
             })),
         }
+    }
+
+    pub(crate) fn for_hwnd(factory: IDXGIFactory4, supports_allow_tearing: bool, hwnd: HWND) -> Self {
+        Self::new_surface(factory, supports_allow_tearing, SurfaceTargetKind::Hwnd(hwnd))
     }
 
     pub fn for_composition_visual(
@@ -328,26 +356,16 @@ impl Dx12Surface {
         supports_allow_tearing: bool,
         visual: IDCompositionVisual,
     ) -> Self {
-        Self {
-            factory,
-            supports_allow_tearing,
-            waitable_mode: types::Dx12UseFrameLatencyWaitableObject::Wait,
-            target: SurfaceTargetKind::ExternalVisual(visual),
-            inner: Arc::new(Mutex::new(SurfaceInner {
-                state: SwapchainState::Unconfigured,
-                dcomp: DCompState::Cold,
-                dirty_rects: Vec::new(),
-            })),
-        }
+        Self::new_surface(factory, supports_allow_tearing, SurfaceTargetKind::ExternalVisual(visual))
     }
 
-    /// Sets the frame-latency waitable-object policy used by [`Self::configure`] and
-    /// [`Self::get_current_texture`].
+    /// Construction-only helper setting the waitable policy before [`Self::configure`].
     #[must_use]
-    pub fn with_waitable_mode(
-        mut self,
-        mode: types::Dx12UseFrameLatencyWaitableObject,
-    ) -> Self {
+    pub(crate) fn with_waitable_mode(mut self, mode: types::Dx12UseFrameLatencyWaitableObject) -> Self {
+        debug_assert!(
+            !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured(),
+            "Dx12Surface::with_waitable_mode must only be called before configure"
+        );
         self.waitable_mode = mode;
         self
     }
@@ -390,6 +408,7 @@ impl Dx12Surface {
             self.supports_allow_tearing && config.present_mode == types::PresentMode::Immediate;
         let is_composition = matches!(self.target, SurfaceTargetKind::ExternalVisual(_))
             || config.alpha_mode == types::CompositeAlphaMode::PreMultiplied;
+        let has_waitable = mode_uses_waitable(&self.waitable_mode);
         let flags = swapchain_flags_with_waitable(
             self.supports_allow_tearing,
             config.present_mode,
@@ -416,10 +435,7 @@ impl Dx12Surface {
             let _ = guard.dcomp.step(DCompEvent::Reset);
         }
 
-        let effect = guard.state.step(SwapchainEvent::Configure {
-            allow_tearing,
-            is_composition,
-        });
+        let effect = guard.state.step_configure(allow_tearing, is_composition, has_waitable);
 
         let swapchain3: IDXGISwapChain3 = match effect {
             SwapchainEffect::ResizeExisting => {
@@ -534,20 +550,15 @@ impl Dx12Surface {
         // SAFETY: `swapchain3` is a live `IDXGISwapChain3` and `color_space` is validated.
         unsafe { swapchain3.SetColorSpace1(color_space) }
             .map_err(|e| SurfaceError::Other(format!("SetColorSpace1: {}", e.message())))?;
-        let waitable =
-            if matches!(self.waitable_mode, types::Dx12UseFrameLatencyWaitableObject::None) {
-                None
-            } else {
-                // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
-                unsafe { swapchain3.SetMaximumFrameLatency(max_latency) }.ok();
-                // SAFETY: returns owned waitable handle for this swapchain.
-                let waitable_raw = unsafe { swapchain3.GetFrameLatencyWaitableObject() };
-                if waitable_raw.is_invalid() {
-                    None
-                } else {
-                    Some(WaitableHandle(waitable_raw))
-                }
-            };
+        let waitable = if has_waitable {
+            // SAFETY: `max_latency` is clamped to `1..=15` and `FRAME_LATENCY_WAITABLE_OBJECT` is set.
+            unsafe { swapchain3.SetMaximumFrameLatency(max_latency) }.ok();
+            // SAFETY: returns owned waitable handle for this swapchain.
+            let raw = unsafe { swapchain3.GetFrameLatencyWaitableObject() };
+            if raw.is_invalid() { None } else { Some(WaitableHandle(raw)) }
+        } else {
+            None
+        };
 
         let mut buffers = Vec::with_capacity(buffer_count as usize);
         let tex_desc = types::TextureDescriptor {
@@ -580,6 +591,7 @@ impl Dx12Surface {
             present_mode: config.present_mode,
             allow_tearing,
             is_composition,
+            has_waitable,
             waitable,
         }));
         Ok(())
