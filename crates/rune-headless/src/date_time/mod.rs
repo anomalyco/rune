@@ -44,7 +44,8 @@ pub use range::{CalendarRangeState, DateRange, DateSelectionMode, RangeRole};
 pub use time_field::TimeField;
 pub use time_state::TimeFieldState;
 pub use value::{
-    DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeValue, Weekday,
+    DateFieldFormat, DateOrder, DateSep, DateTimeValue, DateValue, HourCycle, ParseDateTimeError,
+    TimeValue, Weekday,
 };
 
 #[cfg(test)]
@@ -58,3 +59,7 @@ mod widget_tests;
 #[cfg(test)]
 #[path = "range_tests.rs"]
 mod range_tests;
+
+#[cfg(test)]
+#[path = "locale_paste_tests.rs"]
+mod locale_paste_tests;

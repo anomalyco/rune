@@ -350,7 +350,9 @@ impl DateTimeFieldState {
     ) -> FormattedSegment {
         let typing = self.phase.typing_for(seg);
         match seg {
-            DateTimeSegment::Date(dseg) => self.slots.format_segment(dseg, typing, labels),
+            DateTimeSegment::Date(dseg) => {
+                self.slots.format_segment(dseg, typing, &spec.format, labels)
+            }
             DateTimeSegment::Time(tseg) => {
                 self.time.format_segment(tseg, spec.time.cycle, typing, labels)
             }

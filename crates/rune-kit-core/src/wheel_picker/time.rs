@@ -253,6 +253,7 @@ pub struct TimeWheel<'a> {
     state: &'a TimeWheelState,
     key: String,
     hour_cycle: Option<HourCycle>,
+    locale_cycle: Option<HourCycle>,
     minute_step: u8,
     minute_rollover: bool,
     am_label: String,
@@ -280,6 +281,7 @@ impl<'a> TimeWheel<'a> {
             state,
             key: "time-wheel".to_owned(),
             hour_cycle: None,
+            locale_cycle: None,
             minute_step: 1,
             minute_rollover: false,
             am_label: "AM".to_owned(),
@@ -310,6 +312,14 @@ impl<'a> TimeWheel<'a> {
     /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
     pub fn hour_12(mut self, use_12_hour: bool) -> Self {
         self.hour_cycle = Some(if use_12_hour { HourCycle::H12 } else { HourCycle::H24 });
+        self
+    }
+
+    /// Derives the 12-hour vs. 24-hour clock cycle from a BCP 47 or POSIX locale tag (honoring
+    /// `-u-hc-*`). Explicit [`Self::hour_cycle`] / [`Self::hour_12`] calls take precedence
+    /// regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.locale_cycle = rune::hour_cycle::from_locale_tag(locale);
         self
     }
 
@@ -410,7 +420,8 @@ impl<'a> TimeWheel<'a> {
         fallback: impl Fn(T) -> TimeValue + 'static,
     ) -> El {
         let (min_t, max_t) = resolve_time_bounds(self.min, self.max);
-        let (cycle, step) = (self.hour_cycle.unwrap_or_else(|| k.hour_cycle()), normalize_minute_step(self.minute_step));
+        let cycle = self.hour_cycle.or(self.locale_cycle).unwrap_or_else(|| k.hour_cycle());
+        let step = normalize_minute_step(self.minute_step);
         let mut w = self
             .chrome
             .apply_to_picker(WheelPicker::new(col_state, items))
@@ -447,7 +458,7 @@ impl<'a> TimeWheel<'a> {
         let (min_t, max_t) = resolve_time_bounds(self.min, self.max);
         let cur = clamp_time(self.state.value(), min_t, max_t);
         let step = normalize_minute_step(self.minute_step);
-        let cycle = self.hour_cycle.unwrap_or_else(|| k.hour_cycle());
+        let cycle = self.hour_cycle.or(self.locale_cycle).unwrap_or_else(|| k.hour_cycle());
         let rollover = self.minute_rollover;
         let (cur_h12, cur_pm) = cur.hour12();
         let (_, cur_m_snapped) = snap_minute_step(cur.minute(), step);

@@ -20,8 +20,8 @@ use crate::{Kit, State, glyphs};
 
 pub use date_time::DateTimeField;
 pub use rune_headless::{
-    DateOrder, DateTimeFieldState, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeFieldState, TimeValue,
-    Weekday,
+    DateFieldFormat, DateOrder, DateSep, DateTimeFieldState, DateTimeValue, DateValue, HourCycle,
+    ParseDateTimeError, TimeFieldState, TimeValue, Weekday,
 };
 
 /// Shared `Kit` presentation and accessibility state for [`TimeField`], [`DateTimeField`], and
@@ -305,19 +305,19 @@ macro_rules! impl_segmented_field_builders {
         }
     };
     (time) => {
-        /// Sets the 12-hour or 24-hour display and entry cycle. When unset, follows
-        /// [`crate::Kit::hour_cycle`] (the window's [`rune::Cx::system_hour_cycle`] via
-        /// [`crate::KitCx::kit`], or [`crate::HourCycle::H24`] on a standalone [`crate::Kit`]).
+        /// Sets the 12-hour or 24-hour display and entry cycle (overrides any `locale`). When
+        /// unset and no recognized `locale` was provided, follows [`crate::Kit::hour_cycle`]
+        /// (the window's [`rune::Cx::system_hour_cycle`] via [`crate::KitCx::kit`], or
+        /// [`crate::HourCycle::H24`] on a standalone [`crate::Kit`]).
         pub fn hour_cycle(mut self, cycle: crate::HourCycle) -> Self {
             self.inner = self.inner.hour_cycle(cycle);
-            self.hour_cycle_set = true;
             self
         }
 
-        /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
+        /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode (overrides any
+        /// `locale`).
         pub fn hour_12(mut self, use_12_hour: bool) -> Self {
             self.inner = self.inner.hour_12(use_12_hour);
-            self.hour_cycle_set = true;
             self
         }
 
@@ -346,8 +346,27 @@ macro_rules! impl_segmented_field_builders {
             self
         }
 
-        /// Sets the date segment order from a BCP 47 locale tag via
-        /// [`DateOrder::from_locale`](crate::DateOrder::from_locale).
+        /// Sets the complete date segment order, gap separators, trailing literal, and padding.
+        pub fn format(mut self, format: crate::DateFieldFormat) -> Self {
+            self.inner = self.inner.format(format);
+            self
+        }
+
+        /// Sets both gap separators between date segments and clears any trailing literal.
+        pub fn separator(mut self, sep: &str) -> Self {
+            self.inner = self.inner.separator(sep);
+            self
+        }
+
+        /// Sets both gap separators and an optional trailing literal after the third date segment.
+        pub fn separators(mut self, separators: [&str; 2], trailing: &str) -> Self {
+            self.inner = self.inner.separators(separators, trailing);
+            self
+        }
+
+        /// Derives date formatting (order, separators, padding), calendar `first_day_of_week`,
+        /// and (on `DateTimeField`) 12/24-hour clock cycle from a BCP 47 or POSIX locale tag.
+        /// Explicit overrides take precedence regardless of call order.
         pub fn locale(mut self, locale: &str) -> Self {
             self.inner = self.inner.locale(locale);
             self
@@ -421,7 +440,6 @@ pub(crate) use impl_segmented_field_builders;
 /// ```
 pub struct TimeField {
     inner: rune_headless::TimeField,
-    hour_cycle_set: bool,
     leading_icon: bool,
     chrome: SegmentedFieldChrome,
 }
@@ -433,7 +451,6 @@ impl TimeField {
     pub fn new(state: &TimeFieldState) -> TimeField {
         TimeField {
             inner: rune_headless::TimeField::new(state),
-            hour_cycle_set: false,
             leading_icon: true,
             chrome: SegmentedFieldChrome::new(140.0),
         }
@@ -441,6 +458,14 @@ impl TimeField {
 
     impl_segmented_field_builders!(common: TimeValue);
     impl_segmented_field_builders!(time);
+
+    /// Derives the 12-hour vs. 24-hour clock cycle from a BCP 47 or POSIX locale tag (honoring
+    /// `-u-hc-*`). Explicit [`Self::hour_cycle`] / [`Self::hour_12`] calls take precedence
+    /// regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.inner = self.inner.locale(locale);
+        self
+    }
 
     /// Shows or hides the leading clock icon (default `true`).
     pub fn leading_icon(mut self, show: bool) -> Self {
@@ -464,7 +489,7 @@ impl TimeField {
         let style = prep.style;
         let sep_color = prep.sep_color;
 
-        let base = if self.hour_cycle_set {
+        let base = if self.inner.has_hour_cycle_override() {
             self.inner
         } else {
             self.inner.hour_cycle(k.hour_cycle())

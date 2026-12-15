@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use rune::{
-    BoolHandler, El, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler, row, text,
+    BoolHandler, El, Key, KeyEvent, KeyHandler, StateAccess, StepHandler, Tx, TxHandler,
+    ValueHandler, row, text,
 };
 
 use super::bind::{ValueFn, notify, notify_change};
@@ -289,6 +290,23 @@ pub(super) trait FieldBackend: 'static {
     ) -> Option<Change<Self::Value>> {
         None
     }
+    fn apply_paste(&self, _state: &mut Self::State, _text: &str) -> Outcome<Self::Value> {
+        None
+    }
+}
+
+fn is_paste_key(ev: &KeyEvent) -> bool {
+    let no_cmd = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+    if ev.key == Key::Insert && ev.mods.shift && no_cmd {
+        return true;
+    }
+    if ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    if ev.is_command('v') {
+        return true;
+    }
+    matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("v")) && (ev.mods.cmd || ev.mods.ctrl)
 }
 
 struct WiringInner<B: FieldBackend> {
@@ -387,6 +405,27 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             if let Some(hook) = &w.on_key
                 && hook.call(s.reborrow(), ev, tx)
             {
+                return true;
+            }
+            if is_paste_key(ev) {
+                if !w.read_only {
+                    let w_paste = Rc::clone(&w);
+                    tx.read_clipboard_erased(move |mut s, content, tx| {
+                        let state = (w_paste.lens)(s.reborrow());
+                        if let Some((changed, committed)) =
+                            w_paste.backend.apply_paste(state, content.text())
+                        {
+                            notify(
+                                s,
+                                tx,
+                                changed,
+                                committed,
+                                &w_paste.on_change,
+                                &w_paste.on_commit,
+                            );
+                        }
+                    });
+                }
                 return true;
             }
             let mut ops = FieldOps { s: &mut s, w: &w };

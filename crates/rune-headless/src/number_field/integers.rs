@@ -3,18 +3,24 @@
 
 use std::ops::RangeInclusive;
 
+use rune::DecimalSymbols;
+
 use super::codec::{CodecDraft, NumberFieldCodec};
+use super::grouping::{
+    GroupedInt, format_grouped_digits, sanitize_grouping_separator, strip_grouping_int,
+};
 
 enum AsciiInt {
     Empty,
     SignOnly { neg: bool },
+    TrailingGroup,
     Value(i128),
     OverflowPos,
     OverflowNeg,
     Invalid,
 }
 
-fn parse_ascii_int(raw: &str) -> AsciiInt {
+fn parse_ascii_int(raw: &str, group: Option<char>) -> AsciiInt {
     let s = raw.trim();
     if s.is_empty() {
         return AsciiInt::Empty;
@@ -29,12 +35,14 @@ fn parse_ascii_int(raw: &str) -> AsciiInt {
     if body.is_empty() {
         return AsciiInt::SignOnly { neg };
     }
+    let digits = match strip_grouping_int(body, sanitize_grouping_separator(group), false) {
+        GroupedInt::Digits(d) => d,
+        GroupedInt::TrailingGroup => return AsciiInt::TrailingGroup,
+        GroupedInt::Invalid => return AsciiInt::Invalid,
+    };
     let mut mag: u128 = 0;
     let mut overflow = false;
-    for b in body.bytes() {
-        if !b.is_ascii_digit() {
-            return AsciiInt::Invalid;
-        }
+    for b in digits.bytes() {
         let d = u128::from(b - b'0');
         match mag.checked_mul(10).and_then(|v| v.checked_add(d)) {
             Some(v) => mag = v,
@@ -93,6 +101,7 @@ macro_rules! impl_integer_codec {
             step: $int,
             page_steps: i64,
             allow_empty: bool,
+            grouping_separator: Option<char>,
         }
 
         impl Default for $name {
@@ -104,7 +113,14 @@ macro_rules! impl_integer_codec {
         impl $name {
             #[doc = $new_doc]
             pub const fn new() -> Self {
-                Self { min: None, max: None, step: 1, page_steps: 10, allow_empty: true }
+                Self {
+                    min: None,
+                    max: None,
+                    step: 1,
+                    page_steps: 10,
+                    allow_empty: true,
+                    grouping_separator: None,
+                }
             }
 
             /// Sets the inclusive minimum bound.
@@ -156,17 +172,37 @@ macro_rules! impl_integer_codec {
                 self
             }
 
+            /// Sets the optional thousands-grouping separator used when formatting and accepted
+            /// during parsing (default `None`).
+            pub const fn grouping_separator(mut self, sep: Option<char>) -> Self {
+                self.grouping_separator = sanitize_grouping_separator(sep);
+                self
+            }
+
+            /// Applies the thousands-grouping separator from `symbols`.
+            pub const fn decimal_symbols(mut self, symbols: DecimalSymbols) -> Self {
+                self.grouping_separator = sanitize_grouping_separator(symbols.grouping);
+                self
+            }
+
+            /// Derives the thousands-grouping separator from a BCP 47 or POSIX locale tag via
+            /// [`DecimalSymbols::from_locale`].
+            pub fn locale(self, locale: &str) -> Self {
+                self.decimal_symbols(DecimalSymbols::from_locale(locale))
+            }
+
             #[doc = $parse_doc]
             pub fn parse(&self, text: &str) -> Option<$int> {
-                match parse_ascii_int(text) {
+                match parse_ascii_int(text, self.grouping_separator) {
                     AsciiInt::Value(v) => <$int>::try_from(v).ok(),
                     _ => None,
                 }
             }
 
-            /// Formats `value` into its canonical decimal string.
+            /// Formats `value` into its canonical decimal string (grouped when
+            /// `grouping_separator` is configured).
             pub fn format(&self, value: $int) -> String {
-                value.to_string()
+                format_grouped_digits(&value.to_string(), self.grouping_separator)
             }
 
             const fn effective_min(&self) -> $int {
@@ -197,7 +233,7 @@ macro_rules! impl_integer_codec {
                 previous.map(|p| {
                     self.parse(p).map_or_else(
                         || p.to_owned(),
-                        |v| self.clamp_i128(i128::from(v)).to_string(),
+                        |v| self.format(self.clamp_i128(i128::from(v))),
                     )
                 })
             }
@@ -205,11 +241,12 @@ macro_rules! impl_integer_codec {
 
         impl NumberFieldCodec for $name {
             fn parse_draft(&self, text: &str) -> CodecDraft {
-                match parse_ascii_int(text) {
+                match parse_ascii_int(text, self.grouping_separator) {
                     AsciiInt::Empty => CodecDraft::Empty,
                     AsciiInt::SignOnly { neg } => sign_only_draft(neg, $allow_neg),
+                    AsciiInt::TrailingGroup => CodecDraft::Intermediate,
                     AsciiInt::Value(v) => match <$int>::try_from(v) {
-                        Ok(n) if self.in_bounds(n) => CodecDraft::Valid(n.to_string()),
+                        Ok(n) if self.in_bounds(n) => CodecDraft::Valid(self.format(n)),
                         _ => CodecDraft::Invalid,
                     },
                     AsciiInt::OverflowPos | AsciiInt::OverflowNeg | AsciiInt::Invalid => {
@@ -219,14 +256,15 @@ macro_rules! impl_integer_codec {
             }
 
             fn commit(&self, text: &str, previous: Option<&str>) -> Option<String> {
-                match parse_ascii_int(text) {
+                match parse_ascii_int(text, self.grouping_separator) {
                     AsciiInt::Empty if self.allow_empty => None,
-                    AsciiInt::Value(v) => Some(self.clamp_i128(v).to_string()),
-                    AsciiInt::OverflowPos => Some(self.effective_max().to_string()),
-                    AsciiInt::OverflowNeg => Some(self.effective_min().to_string()),
-                    AsciiInt::Empty | AsciiInt::SignOnly { .. } | AsciiInt::Invalid => {
-                        self.revert(previous)
-                    }
+                    AsciiInt::Value(v) => Some(self.format(self.clamp_i128(v))),
+                    AsciiInt::OverflowPos => Some(self.format(self.effective_max())),
+                    AsciiInt::OverflowNeg => Some(self.format(self.effective_min())),
+                    AsciiInt::Empty
+                    | AsciiInt::SignOnly { .. }
+                    | AsciiInt::TrailingGroup
+                    | AsciiInt::Invalid => self.revert(previous),
                 }
             }
 
@@ -234,7 +272,7 @@ macro_rules! impl_integer_codec {
                 let base = current.and_then(|t| self.parse(t)).unwrap_or(0);
                 let delta = i128::from(steps).saturating_mul(i128::from(self.step));
                 let raw = i128::from(base).saturating_add(delta);
-                Some(self.clamp_i128(raw).to_string())
+                Some(self.format(self.clamp_i128(raw)))
             }
 
             fn allow_empty(&self) -> bool {
@@ -280,7 +318,7 @@ macro_rules! impl_integer_codec {
                 } else {
                     self.clamp_i128(i128::from(r as $int))
                 };
-                Some(clamped.to_string())
+                Some(self.format(clamped))
             }
         }
     };

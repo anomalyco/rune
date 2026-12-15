@@ -6,6 +6,7 @@ mod codec;
 mod controlled;
 mod decimal;
 mod draft;
+mod grouping;
 mod handles;
 mod integers;
 mod scrub;
@@ -22,6 +23,7 @@ pub use self::codec::{
     commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
 };
 pub use self::decimal::FixedDecimalCodec;
+pub use rune::DecimalSymbols;
 pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
 pub use self::handles::{
     NumberFieldLens, NumberFieldScrubHandler, NumberFieldScrubTextHandler, NumberFieldTextHandler,
@@ -306,6 +308,7 @@ pub struct NumberField {
     allow_empty: bool,
     decimal_separator: char,
     alternate_decimal_separator: Option<char>,
+    grouping_separator: Option<char>,
     controlled: Option<self::controlled::Controlled>,
     select_all_on_focus: Option<bool>,
     label: Option<String>,
@@ -347,6 +350,7 @@ impl NumberField {
             allow_empty: true,
             decimal_separator: '.',
             alternate_decimal_separator: None,
+            grouping_separator: None,
             controlled: None,
             select_all_on_focus: None,
             label: None,
@@ -426,6 +430,26 @@ impl NumberField {
     pub fn alternate_decimal_separator(mut self, sep: char) -> Self {
         self.alternate_decimal_separator = self::spec::sanitize_alternate_decimal_separator(sep);
         self
+    }
+
+    /// Sets the optional thousands-grouping separator formatted on commit/step/scrub/idle sync
+    /// and accepted during input (default `None`).
+    pub fn grouping_separator(mut self, sep: Option<char>) -> Self {
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(sep);
+        self
+    }
+
+    /// Applies both decimal and grouping separators from `symbols`.
+    pub fn decimal_symbols(mut self, symbols: DecimalSymbols) -> Self {
+        self.decimal_separator = self::spec::sanitize_decimal_separator(symbols.decimal);
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(symbols.grouping);
+        self
+    }
+
+    /// Derives decimal and grouping separators from a BCP 47 or POSIX locale tag via
+    /// [`DecimalSymbols::from_locale`].
+    pub fn locale(self, locale: &str) -> Self {
+        self.decimal_symbols(DecimalSymbols::from_locale(locale))
     }
 
     /// Binds a canonical external numeric value while leaving app-owned [`NumberFieldState`]
@@ -561,7 +585,8 @@ impl NumberField {
             self.fixed_decimals,
             self.allow_empty,
         )
-        .decimal_separator(self.decimal_separator);
+        .decimal_separator(self.decimal_separator)
+        .grouping_separator(self.grouping_separator);
         if let Some(alt) = self.alternate_decimal_separator {
             spec = spec.alternate_decimal_separator(alt);
         }
@@ -685,3 +710,7 @@ mod controlled_tests;
 #[cfg(test)]
 #[path = "opt_tests.rs"]
 mod opt_tests;
+
+#[cfg(test)]
+#[path = "locale_tests.rs"]
+mod locale_tests;

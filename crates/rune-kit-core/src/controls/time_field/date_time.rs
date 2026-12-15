@@ -35,7 +35,6 @@ use crate::{Kit, glyphs};
 /// ```
 pub struct DateTimeField {
     inner: rune_headless::DateTimeField,
-    hour_cycle_set: bool,
     bind_popover: Option<BindPopover>,
     leading_icon: Option<bool>,
     chrome: SegmentedFieldChrome,
@@ -48,7 +47,6 @@ impl DateTimeField {
     pub fn new(state: &DateTimeFieldState) -> DateTimeField {
         DateTimeField {
             inner: rune_headless::DateTimeField::new(state),
-            hour_cycle_set: false,
             bind_popover: None,
             leading_icon: None,
             chrome: SegmentedFieldChrome::new(260.0),
@@ -102,7 +100,7 @@ impl DateTimeField {
         let sep_color = prep.sep_color;
         let kit_btn = k.clone();
 
-        let base = if self.hour_cycle_set {
+        let base = if self.inner.has_hour_cycle_override() {
             self.inner
         } else {
             self.inner.hour_cycle(k.hour_cycle())

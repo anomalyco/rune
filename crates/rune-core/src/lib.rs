@@ -26,6 +26,7 @@ pub mod languages;
 pub mod latest;
 pub mod lazy;
 pub mod live;
+pub mod locale;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
@@ -68,6 +69,11 @@ pub use hour_cycle::HourCycle;
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use locale::DateFieldFormat;
+pub use locale::DateOrder;
+pub use locale::DateSep;
+pub use locale::DecimalSymbols;
+pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
