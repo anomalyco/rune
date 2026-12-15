@@ -256,7 +256,7 @@ impl RuntimeCore {
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
         self.paint.fast.last_idle_quiet_skip = false;
         let headless = self.paint.fast.headless_step;
-        if self.paint.fast.snapshot.is_some()
+        if self.paint.fast.has_snapshot_recorder()
             || (!headless && self.paint.fast.headless_geom_only)
             || !motion_clean
             || !self.frame.queue.is_empty()
@@ -278,9 +278,17 @@ impl RuntimeCore {
             }
             return self.try_skip_quiet_loop_build(prev);
         }
-        let all_images_current = self.images.all_shown_current();
+        let all_images_current = if self.paint.fast.headless_geom_only {
+            self.headless_shown_pixels_current()
+        } else {
+            self.images.all_shown_current()
+        };
         let mode = self.paint.passive_shape_mode;
-        let dirty_shape = self.has_dirty_shape_for_mode();
+        let dirty_shape = if self.paint.fast.headless_geom_only {
+            self.has_dirty_headless_shape(mode != crate::el::PassiveShapeMode::Live)
+        } else {
+            self.has_dirty_shape_for_mode()
+        };
         let idle_quiet = self.paint.fast.frame_quiet
             && all_images_current
             && matches!(
@@ -553,14 +561,24 @@ impl RuntimeCore {
         build_anim: bool,
     ) {
         let is_snap = self.paint.is_snapshot();
+        let dirty_active_shape = if self.paint.fast.headless_geom_only {
+            self.has_dirty_headless_shape(true)
+        } else {
+            self.has_dirty_active_shape()
+        };
+        let images_current = if self.paint.fast.headless_geom_only {
+            self.headless_shown_pixels_current()
+        } else {
+            self.images.all_shown_current()
+        };
         let base_ok = (!is_snap
             || self.paint.fast.headless_step
-            || self.paint.fast.snapshot.is_some())
+            || self.paint.fast.has_snapshot_recorder())
             && !build_anim
             && self.frame.queue.is_empty()
-            && !self.has_dirty_active_shape()
+            && !dirty_active_shape
             && !self.text.has_pending_smoothing_change()
-            && self.images.all_shown_current();
+            && images_current;
         let quiet_allowed_sources =
             AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
         let only_quiet_anim = !other_anim

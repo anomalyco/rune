@@ -1,22 +1,24 @@
 //! Deterministic unit tests for [`Runtime::step_headless`] (`#7882`): zero atlas rasterization,
 //! exact geometry/hit-testing/`clip_rounded` parity with [`Runtime::frame_snapshot`], TUI idle
-//! skip and exit/spring landing semantics, and GPU `PaintKeep` preservation.
+//! skip and exit/spring landing semantics, same-size `Pixels::set()`, animated SVG wake across
+//! `frame_snapshot`, versioned-shape settling, and GPU `PaintKeep` preservation.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::render::Instance;
 use crate::{
-    Color, Cx, El, Env, Icon, Pick, Runtime, ScrollSpec, SecretInput, SecretVisibility, TextEdit,
-    TextStyle, Transition, col, el, icon, row, secret_input, text, text_input,
+    Color, Cx, El, Env, Icon, LiveShape, Pick, Pixels, Runtime, ScrollSpec, SecretInput,
+    SecretVisibility, Shape, TextEdit, TextStyle, Transition, canvas_live, col, el, icon, row,
+    secret_input, text, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
 
-fn elem_geom(rt: &Runtime<impl 'static>) -> Vec<(Option<String>, [f32; 4], [f32; 4], [f32; 4], bool)> {
+fn elem_geom<S: 'static>(rt: &Runtime<S>) -> Vec<(Option<String>, [f32; 4], [f32; 4], [f32; 4])> {
     rt.elements()
         .into_iter()
-        .map(|e| (e.key, e.rect, e.visible, e.inset, e.material_fallback))
+        .map(|e| (e.key, e.rect, e.visible, e.inset))
         .collect()
 }
 
@@ -131,7 +133,6 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
             "interactive hit-test at ({x}, {y}) must match frame_snapshot"
         );
     }
-    // Point (3, 40) sits on the 8 pt left border outside the inset child clip; (20, 20) sits inside.
     assert!(
         rt_step.elements_at_with(3.0, 40.0, pick).is_empty(),
         "point on 8 pt clip_rounded border must not hit clipped child"
@@ -234,11 +235,7 @@ fn tui_loop_idle_skip_mutation_and_exit_landing_frame() {
         !rt.step_headless(DT),
         "quiet step_headless immediately after frame_snapshot(0.0) must return false"
     );
-    assert_eq!(
-        rt.core().tree.build_gen,
-        bg_after_snap,
-        "quiet step_headless after frame_snapshot must skip build()"
-    );
+    assert_eq!(rt.core().tree.build_gen, bg_after_snap);
     assert_eq!(rt.core().idle_skip_counts().0, skips0 + 1);
     assert_eq!(rt.core().text.atlas.rasterized(), 0);
 
@@ -274,10 +271,7 @@ fn tui_loop_idle_skip_mutation_and_exit_landing_frame() {
 
     let _snap_landed = rt.frame_snapshot(0.0);
     let bg_landed = rt.core().tree.build_gen;
-    assert!(
-        !rt.step_headless(DT),
-        "first quiet step after landed exit snapshot must return false"
-    );
+    assert!(!rt.step_headless(DT), "first quiet step after landed exit snapshot must return false");
     assert_eq!(rt.core().tree.build_gen, bg_landed);
     assert_eq!(rt.core().text.atlas.rasterized(), 0);
     assert!(rt.core().instances.is_empty());
@@ -312,7 +306,6 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     let mut rt = Runtime::new(State { count: 0 }, view, (220.0, 120.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { count: 0 }, view, (220.0, 120.0), Env::new(true, 1.0));
 
-    // Initial GPU paint populates instances and arms idle_stamp with PaintKeep clean.
     assert!(!rt.frame(0.0));
     assert!(!rt.core().instances.is_empty());
     assert!(!rt.core().paint.keep.off_once);
@@ -343,7 +336,7 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert!(rt.core().paint.keep.off_once);
     assert!(rt.core().paint.fast.headless_geom_only);
 
-    // Next GPU frame(0.0) must rebuild bit-identical GPU instances (never skipping with empty buffer).
+    // Next GPU frame(0.0) must rebuild bit-identical GPU instances.
     assert!(!rt.frame(0.0));
     fresh.core_mut().paint.keep.off_once = true;
     assert!(!fresh.frame(0.0));
@@ -357,7 +350,42 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
 }
 
 #[test]
-fn animated_svg_icon_keeps_step_headless_awake_without_atlas_rasterization() {
+fn same_size_pixels_set_triggers_rebuild_after_step_headless_and_frame_snapshot() {
+    let red = vec![255u8, 0, 0, 255].repeat(16);
+    let green = vec![0u8, 255, 0, 255].repeat(16);
+    let blue = vec![0u8, 0, 255, 255].repeat(16);
+    let pixels = Pixels::from_rgba(4, 4, red);
+
+    let mut rt = Runtime::new(
+        pixels.clone(),
+        |px, _| el().key("img").size(32.0, 32.0).pixels(px),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+
+    assert!(rt.step_headless(0.0));
+    assert!(!rt.step_headless(DT), "unchanged Pixels must idle-skip");
+
+    // Same-size mutation after step_headless must NOT idle-skip.
+    pixels.set(4, 4, green);
+    let bg_before = rt.core().tree.build_gen;
+    assert!(rt.step_headless(DT), "same-size Pixels::set() after step_headless must return true");
+    assert!(rt.core().tree.build_gen > bg_before);
+    assert!(!rt.step_headless(DT), "steady Pixels must idle-skip again");
+
+    // Same-size mutation after frame_snapshot(0.0) must also NOT idle-skip.
+    let _snap = rt.frame_snapshot(0.0);
+    assert!(!rt.step_headless(DT), "unchanged Pixels after frame_snapshot must idle-skip");
+    pixels.set(4, 4, blue);
+    let bg_snap = rt.core().tree.build_gen;
+    assert!(rt.step_headless(DT), "same-size Pixels::set() after frame_snapshot must return true");
+    assert!(rt.core().tree.build_gen > bg_snap);
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+    assert!(rt.core().instances.is_empty());
+}
+
+#[test]
+fn animated_svg_stays_awake_across_frame_snapshot_without_atlas_rasterization() {
     let svg = r#"<svg viewBox="0 0 16 16"><rect x="2" y="2" width="4" height="4" fill="currentColor"><animate attributeName="opacity" values="0.2;1;0.2" dur="0.4s" repeatCount="1"/></rect></svg>"#;
     let anim = Icon::from_restricted_svg("test/headless-step-anim", svg).expect("valid anim svg");
 
@@ -375,21 +403,87 @@ fn animated_svg_icon_keeps_step_headless_awake_without_atlas_rasterization() {
     rt.set_live_visible(true);
 
     assert!(rt.step_headless(0.0));
-    assert!(rt.core().paint.animated_icons_shown(), "animated SVG icon must report shown");
-    assert!(rt.core().paint.animated_icons(), "live animated SVG icon must request next frame");
-    assert!(rt.core().animating);
-    assert_eq!(rt.core().text.atlas.rasterized(), 0, "animated SVG must not rasterize in step_headless");
-    assert!(rt.core().instances.is_empty());
+    assert!(rt.core().paint.animated_icons_shown());
+    assert!(rt.core().paint.animated_icons());
+    assert!(rt.core().paint.fast.idle_stamp.is_none());
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+
+    // Calling frame_snapshot while the animated SVG is active must preserve wake state and MUST
+    // NOT arm idle_stamp (preventing the next step_headless from freezing the animation).
+    let snap = rt.frame_snapshot(0.05);
+    assert!(snap.animating, "frame_snapshot must report animating for active animated SVG");
+    assert!(rt.core().paint.animated_icons());
+    assert!(
+        rt.core().paint.fast.idle_stamp.is_none(),
+        "idle_stamp must not be armed while animated SVG is active"
+    );
+    assert!(rt.step_headless(0.05), "step_headless after frame_snapshot must keep advancing SVG");
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
 
     // Advance past the 0.4s finite clip so the icon settles and step_headless goes quiet.
     let mut settled = false;
     for _ in 0..60 {
-        let changed = rt.step_headless(0.05);
-        if !changed {
+        if !rt.step_headless(0.05) {
             settled = true;
             break;
         }
     }
     assert!(settled, "finite animated SVG icon must settle to quiet step_headless == false");
     assert_eq!(rt.core().text.atlas.rasterized(), 0);
+}
+
+#[test]
+fn versioned_live_shape_settles_and_wakes_on_mutation_under_step_headless() {
+    let shape = LiveShape::new(Shape::new().rect([4.0, 4.0, 20.0, 12.0], Color::WHITE));
+
+    let mut rt = Runtime::new(
+        shape.clone(),
+        |s, _| {
+            col()
+                .key("root")
+                .size(120.0, 60.0)
+                .fill(Color::BLACK)
+                .child(canvas_live(s).key("chart").size(100.0, 40.0))
+        },
+        (120.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    let mut fresh = Runtime::new(
+        shape.clone(),
+        |s, _| {
+            col()
+                .key("root")
+                .size(120.0, 60.0)
+                .fill(Color::BLACK)
+                .child(canvas_live(s).key("chart").size(100.0, 40.0))
+        },
+        (120.0, 60.0),
+        Env::new(true, 1.0),
+    );
+
+    // Cold step_headless -> settles to false on quiet tick (even with versioned LiveShape).
+    assert!(rt.step_headless(0.0));
+    let bg0 = rt.core().tree.build_gen;
+    assert!(!rt.step_headless(DT), "resting LiveShape must settle to changed == false");
+    assert_eq!(rt.core().tree.build_gen, bg0);
+
+    // Mutating LiveShape wakes step_headless (changed == true), then settles again.
+    shape.update(|buf| buf.rect([12.0, 4.0, 32.0, 12.0], Color::WHITE));
+    assert!(rt.step_headless(DT), "mutating LiveShape must return changed == true");
+    assert!(rt.core().tree.build_gen > bg0);
+    let bg1 = rt.core().tree.build_gen;
+    assert!(!rt.step_headless(DT), "LiveShape must settle after observing updated rev");
+    assert_eq!(rt.core().tree.build_gen, bg1);
+    assert!(rt.core().instances.is_empty());
+
+    // Subsequent GPU frame rebuilds bit-identical GPU instances for the updated LiveShape.
+    assert!(!rt.frame(0.0));
+    fresh.core_mut().paint.keep.off_once = true;
+    assert!(!fresh.frame(0.0));
+    assert!(!rt.core().instances.is_empty());
+    assert_eq!(
+        instance_bytes(&rt.core().instances),
+        instance_bytes(&fresh.core().instances),
+        "GPU frame after LiveShape step_headless must rebuild bit-identical instances"
+    );
 }

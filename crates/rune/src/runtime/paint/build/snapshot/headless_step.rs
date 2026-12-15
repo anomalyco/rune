@@ -8,6 +8,56 @@
 use super::*;
 use super::super::*;
 
+#[allow(clippy::too_many_arguments)]
+fn observe_animated_icon_state(
+    text: &mut crate::text::TextSystem,
+    paint: &mut paint_state::PaintState,
+    node_id: NodeId,
+    ic: &crate::text::IconSource,
+    icon_playback: crate::AnimPlayback,
+    live_visible: bool,
+    t: f64,
+    time_scale: f32,
+    reduced_motion: bool,
+) {
+    if reduced_motion && icon_playback.is_auto() {
+        return;
+    }
+    let Some((dur, is_indef)) = text.icon_anim_clip_info_source(ic) else {
+        return;
+    };
+    let ic_key = ic.cache_key();
+    let has_clock = paint.has_icon_playback_clock(node_id, node_id.0, ic_key);
+    let probe = if !live_visible {
+        paint.icon_playback_clock(node_id, node_id.0, ic_key)
+    } else if icon_playback.is_auto() && is_indef && !has_clock {
+        crate::PlaybackClock::new()
+    } else {
+        let mut c = paint.icon_playback_clock(node_id, node_id.0, ic_key);
+        let _ = c.advance(icon_playback, dur, is_indef, t, reduced_motion);
+        c
+    };
+    let input = crate::text::PlaybackInput {
+        playback: icon_playback,
+        clock: probe,
+        reduced_motion,
+    };
+    let is_live = text.icon_anim_live_with_playback_source(ic, t, input);
+    if live_visible
+        && (!icon_playback.is_auto() || !is_indef || has_clock)
+        && (is_live || has_clock)
+    {
+        *paint.icon_playback_clock_mut(node_id, node_id.0, ic_key) = probe;
+    }
+    if is_live {
+        paint.animated_icons_shown = true;
+        paint.node_animated_icon = true;
+        if live_visible && time_scale > 0.0 {
+            paint.animated_icons = true;
+        }
+    }
+}
+
 impl RuntimeCore {
     /// Advances one frame without emitting GPU instances or snapshot commands, returning `true`
     /// whenever state, layout, animation, or visual geometry changed (or another frame is
@@ -16,17 +66,13 @@ impl RuntimeCore {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
             build_gen0: u64,
-            completed: bool,
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.core.paint.fast.headless_step = false;
-                if self.core.tree.build_gen != self.build_gen0 || !self.completed {
+                if self.core.tree.build_gen != self.build_gen0 {
                     self.core.paint.keep.off_once = true;
                     self.core.paint.keep.cycles.begin(0);
-                    if !self.completed {
-                        self.core.paint.fast.invalidate_idle();
-                    }
                 }
             }
         }
@@ -37,10 +83,9 @@ impl RuntimeCore {
         let pre_stamp = self.paint.fast.idle_stamp;
         self.paint.fast.last_idle_quiet_skip = false;
         self.paint.fast.headless_step = true;
-        let mut guard = Guard {
+        let guard = Guard {
             core: self,
             build_gen0,
-            completed: false,
         };
         let animating = guard.core.frame(app, dt);
         let quiet_skip = guard.core.paint.fast.last_idle_quiet_skip
@@ -51,22 +96,134 @@ impl RuntimeCore {
             && guard.core.commit.retained.stats.splices == splices0
             && pre_stamp.is_some()
             && guard.core.paint.fast.idle_stamp == pre_stamp;
-        guard.completed = true;
         drop(guard);
         !quiet_skip
     }
 
-    /// Allocation-free per-node stand-in for [`Self::snapshot_node_box`] during
-    /// [`Self::step_headless`]: computes exact `border_inset` (so `clip_rounded` child `hit_clip`
-    /// matches bit-for-bit), preserves `caret_blink_seen` and material-fallback tracking, and
-    /// updates video, dot-cycle, web-image, and animated-SVG wake state with zero GPU instances,
-    /// zero snapshot commands, and zero atlas rasterization.
+    /// Whether every `Pixels` handle observed during the last geometry-only pass (`step_headless`
+    /// or `frame_snapshot`) still matches its recorded `(id, generation)` signature.
+    #[inline]
+    pub(in crate::runtime) fn headless_shown_pixels_current(&self) -> bool {
+        self.paint.fast.headless_pixels.iter().all(|&(idx, pid, pgen)| {
+            self.tree
+                .nodes
+                .get(idx)
+                .and_then(|n| n.vis.pixels.as_ref())
+                .is_some_and(|p| p.signature() == (pid, pgen))
+        })
+    }
+
+    /// Whether any mounted versioned shape has a revision newer than what the last geometry-only
+    /// pass (`step_headless` / `frame_snapshot`) observed in `headless_shape_revs`.
+    #[inline]
+    pub(in crate::runtime) fn has_dirty_headless_shape(&self, active_only: bool) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| {
+                        let relevant = if active_only { sb.is_active() } else { sb.is_versioned() };
+                        relevant
+                            && !self
+                                .paint
+                                .fast
+                                .headless_shape_revs
+                                .contains(&(n.id, n.epoch, sb.current_rev()))
+                    })
+            })
+        })
+    }
+
+    /// Updates animated SVG wake/activity flags for `ic` on node `i` during `frame_snapshot`
+    /// without rasterizing into the glyph atlas.
+    pub(super) fn observe_headless_animated_icon(
+        &mut self,
+        i: usize,
+        ic: &crate::text::IconSource,
+        o: f32,
+        color: Color,
+    ) {
+        if o <= 1.0 / 255.0 || color.a <= 1.0 / 255.0 {
+            return;
+        }
+        let node_id = self.tree.nodes[i].id;
+        let icon_playback = self
+            .scene
+            .get(node_id, P_ICON_PROGRESS)
+            .map(crate::AnimPlayback::progress)
+            .unwrap_or(self.tree.nodes[i].vis.icon_playback);
+        observe_animated_icon_state(
+            &mut self.text,
+            &mut self.paint,
+            node_id,
+            ic,
+            icon_playback,
+            self.frame.live.visible(),
+            self.t,
+            self.time_scale,
+            self.reduced_motion,
+        );
+    }
+
+    fn observe_headless_node_icon(&mut self, i: usize, o: f32) {
+        if o <= 1.0 / 255.0 {
+            return;
+        }
+        let node_id = self.tree.nodes[i].id;
+        let icon_playback = self
+            .scene
+            .get(node_id, P_ICON_PROGRESS)
+            .map(crate::AnimPlayback::progress)
+            .unwrap_or(self.tree.nodes[i].vis.icon_playback);
+        if self.reduced_motion && icon_playback.is_auto() {
+            return;
+        }
+        let base_color = self.tree.nodes[i]
+            .vis
+            .icon
+            .as_ref()
+            .map_or(Color::TRANSPARENT, |(_, c)| *c);
+        let tc = self.color(node_id, P_TEXT, base_color);
+        if tc.a <= 1.0 / 255.0 {
+            return;
+        }
+        let live_visible = self.frame.live.visible();
+        let t = self.t;
+        let time_scale = self.time_scale;
+        let reduced_motion = self.reduced_motion;
+        let RuntimeCore { tree, text, paint, .. } = self;
+        if let Some((ic, _)) = tree.nodes[i].vis.icon.as_ref()
+            && crate::runtime::hooks::icon_kind_source(text, ic)
+                == crate::text::IconKind::AnimatedMono
+        {
+            observe_animated_icon_state(
+                text,
+                paint,
+                node_id,
+                ic,
+                icon_playback,
+                live_visible,
+                t,
+                time_scale,
+                reduced_motion,
+            );
+        }
+    }
+
+    /// Geometry-and-wake stand-in for [`Self::snapshot_node_box`] during [`Self::step_headless`]:
+    /// computes exact `border_inset` (so `clip_rounded` child `hit_clip` matches bit-for-bit),
+    /// preserves `caret_blink_seen`, tracks shown `Pixels` revisions, and updates video,
+    /// dot-cycle, and animated-SVG wake flags with zero GPU `Instance`s, zero `SnapshotFrame`
+    /// commands, and zero glyph/image atlas rasterization (reusing scratch buffers rather than
+    /// building GPU material/web-image/snapshot command lists).
     pub(super) fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
-            i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, shape: (snaps, _, _),
-            radii, w, h, sc, o, effective_opacity, base_opacity, m, clip, hit_clip,
-            vp, cover, scale_motion, scale_lands_at_one, snap_rest, turn_index,
-            caret, video_clock, video_signature, loop_vis, gliding, unscaled, un_snapped_offset,
+            i, s, now, pinh, pcold_buf, r, r_exact, shape: (snaps, _, _),
+            w, h, sc, o, base_opacity, m, clip, vp, cover, scale_motion,
+            scale_lands_at_one, snap_rest, turn_index, caret, video_clock,
+            video_signature, loop_vis, gliding, unscaled, un_snapped_offset,
             ..
         } = node;
         let n = &self.tree.nodes[i];
@@ -76,11 +233,11 @@ impl RuntimeCore {
 
         self.paint.caret_blink_seen |= caret.is_some();
 
-        if n.material.is_some()
-            && effective_opacity * n.vis.paint_alpha > 0.001
-            && cold::material_box_in_view(&self.paint, r, clip, hit_clip, vp, turn_index, false)
+        if has_area
+            && let Some(pixels) = n.vis.pixels.as_ref()
         {
-            self.paint.material_fallbacks.push(node_id);
+            let (pid, pgen) = pixels.signature();
+            self.paint.fast.headless_pixels.push((i, pid, pgen));
         }
 
         #[cfg(feature = "media")]
@@ -249,59 +406,7 @@ impl RuntimeCore {
             if cover.is_none() && scale_motion == ScaleMotion::Live {
                 self.paint.scale_frame = Some(AnotherFrame);
             }
-            if o > 1.0 / 255.0 {
-                let icon_playback = self
-                    .scene
-                    .get(node_id, P_ICON_PROGRESS)
-                    .map(crate::AnimPlayback::progress)
-                    .unwrap_or(self.tree.nodes[i].vis.icon_playback);
-                if !self.reduced_motion || !icon_playback.is_auto() {
-                    let base_color = self.tree.nodes[i]
-                        .vis
-                        .icon
-                        .as_ref()
-                        .map_or(Color::TRANSPARENT, |(_, c)| *c);
-                    let tc = self.color(node_id, P_TEXT, base_color);
-                    if tc.a > 1.0 / 255.0 {
-                        let live_visible = self.frame.live.visible();
-                        let t = self.t;
-                        let time_scale = self.time_scale;
-                        let reduced_motion = self.reduced_motion;
-                        let RuntimeCore { tree, text, paint, .. } = self;
-                        if let Some((ic, _)) = tree.nodes[i].vis.icon.as_ref()
-                            && crate::runtime::hooks::icon_kind_source(text, ic)
-                                == crate::text::IconKind::AnimatedMono
-                            && let Some((dur, is_indef)) = text.icon_anim_clip_info_source(ic)
-                        {
-                            let ic_key = ic.cache_key();
-                            let clock_snap = if !live_visible {
-                                paint.icon_playback_clock(node_id, node_id.0, ic_key)
-                            } else if icon_playback.is_auto()
-                                && is_indef
-                                && !paint.has_icon_playback_clock(node_id, node_id.0, ic_key)
-                            {
-                                crate::PlaybackClock::new()
-                            } else {
-                                let clock = paint.icon_playback_clock_mut(node_id, node_id.0, ic_key);
-                                let _ = clock.advance(icon_playback, dur, is_indef, t, reduced_motion);
-                                *clock
-                            };
-                            let input = crate::text::PlaybackInput {
-                                playback: icon_playback,
-                                clock: clock_snap,
-                                reduced_motion,
-                            };
-                            if text.icon_anim_live_with_playback_source(ic, t, input) {
-                                paint.animated_icons_shown = true;
-                                paint.node_animated_icon = true;
-                                if live_visible && time_scale > 0.0 {
-                                    paint.animated_icons = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.observe_headless_node_icon(i, o);
         }
 
         if let Some(spec) = self.tree.nodes[i]
@@ -323,12 +428,6 @@ impl RuntimeCore {
                 && base_opacity >= 1.0 / 255.0
                 && spec.has_animated_dots();
             self.arm_dot_cycle_wake(&spec, wakes, node_time_scale, None);
-        }
-
-        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
-            self.record_web_image(
-                i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index,
-            );
         }
 
         border_inset
