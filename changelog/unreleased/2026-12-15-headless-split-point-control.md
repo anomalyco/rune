@@ -1,0 +1,1 @@
+- Add `rune_headless::split` (`SplitScope`, `scope`, `hold`, `fail`, `fail_next`, `release`, `set_waker`, `clear_waker`, call inspection, and `reset`) to drive `#[rune::split]` pending, error, retry, and virtual-clock backoff states in headless `Runtime` tests without a browser or wall-clock sleeps. (#6723)
