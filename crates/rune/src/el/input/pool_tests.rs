@@ -1,6 +1,6 @@
 use crate::el::InputSpec;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, watch_release};
-use crate::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, text_input};
+use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};
 
 fn editor_node_text<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a String {
     &rt.tree
@@ -296,4 +296,509 @@ fn multi_caret_typing_fires_on_input_change_when_last_caret_is_noop() {
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.state.edit.text, "a a");
     assert_eq!(rt.state.changes, 1, "true no-op multi-caret replacement must not fire on_input_change");
+}
+
+fn make_ascii_doc(target_bytes: usize) -> String {
+    let line = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"; // 64 bytes
+    let lines = target_bytes / line.len();
+    let mut out = line.repeat(lines);
+    let rem = target_bytes.saturating_sub(out.len());
+    for _ in 0..rem {
+        out.push('a');
+    }
+    out
+}
+
+#[test]
+fn large_docs_ping_pong_steady_typing_pastes_and_undo_bursts_with_zero_misses() {
+    for size in [64 * 1024usize, 1024 * 1024, 2 * 1024 * 1024 + 4096] {
+        InputSpec::clear_pool();
+        InputSpec::reset_pool_stats();
+
+        let mut doc = TextEdit::new(make_ascii_doc(size));
+        doc.focused = true;
+        let initial_len = doc.text.len();
+
+        let mut rt = Runtime::new(
+            doc,
+            plain_editor_view,
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+
+        // Frame 0: unedited mount keeps exact-fit capacity (zero slack).
+        rt.frame(0.0);
+        assert_eq!(
+            editor_node_text(&rt, "editor").capacity(),
+            initial_len,
+            "size={size}: unedited mount must stay exact-fit",
+        );
+
+        // Warm 2 edit frames so both ping-pong buffers hold bounded editing slack, then record both
+        // distinct buffer addresses.
+        rt.update(|s, _| s.insert("w"));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.insert("w"));
+        rt.frame(2.0 / 60.0);
+        let ptr_a = editor_node_text(&rt, "editor").as_ptr();
+        let cap_a = editor_node_text(&rt, "editor").capacity();
+        assert!(
+            cap_a <= rt.state.text.len() + 256 * 1024 + 4096,
+            "size={size}: buffer A cap must stay bounded (cap={cap_a}, len={})",
+            rt.state.text.len(),
+        );
+
+        rt.update(|s, _| s.insert("w"));
+        rt.frame(3.0 / 60.0);
+        let ptr_b = editor_node_text(&rt, "editor").as_ptr();
+        let cap_b = editor_node_text(&rt, "editor").capacity();
+        assert_ne!(ptr_a, ptr_b, "size={size}: ping-pong must alternate two live/pooled buffers");
+        assert_eq!(InputSpec::pool_len(), 1);
+        assert_eq!(
+            InputSpec::pool_leased_bytes(),
+            std::mem::size_of::<InputSpec>() + cap_a,
+            "size={size}: pool lease must account for parked buffer capacity",
+        );
+
+        InputSpec::reset_pool_stats();
+        let mut step = 0usize;
+        let check_ping_pong = |rt: &Runtime<TextEdit>, step: &mut usize, label: &str| {
+            let t = editor_node_text(rt, "editor");
+            let expected = if *step % 2 == 0 { ptr_a } else { ptr_b };
+            assert_eq!(t.as_ptr(), expected, "size={size} {label} step={step}: buffer reallocated");
+            assert!(
+                t.capacity() <= t.len() + 256 * 1024 + 4096,
+                "size={size} {label} step={step}: unbounded cap={}",
+                t.capacity(),
+            );
+            *step += 1;
+        };
+
+        // 1. Steady typing.
+        for i in 0..6 {
+            rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+            rt.frame((4 + i) as f64 / 60.0);
+            check_ping_pong(&rt, &mut step, "typing");
+        }
+
+        // 2. Repeated 2 KiB pastes + Cmd+Z undo cycles.
+        let paste_2k = "p".repeat(2048);
+        let mut frame_idx = 10usize;
+        for cycle in 0..4 {
+            let before_len = rt.state.text.len();
+            rt.paste(paste_2k.as_str());
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            assert_eq!(rt.state.text.len(), before_len + 2048, "size={size} paste cycle={cycle}");
+            check_ping_pong(&rt, &mut step, "paste");
+
+            rt.key(KeyEvent { key: Key::Command('z'), mods: Mods::CMD });
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            assert_eq!(rt.state.text.len(), before_len, "size={size} undo cycle={cycle}");
+            check_ping_pong(&rt, &mut step, "undo");
+        }
+
+        // 3. Consecutive multi-step Cmd+Z undo burst.
+        let base_len = rt.state.text.len();
+        let chunk = "u".repeat(512);
+        for k in 1..=3 {
+            rt.paste(chunk.as_str());
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            assert_eq!(rt.state.text.len(), base_len + k * 512);
+            check_ping_pong(&rt, &mut step, "burst-paste");
+        }
+        for k in (0..3).rev() {
+            rt.key(KeyEvent { key: Key::Command('z'), mods: Mods::CMD });
+            rt.frame(frame_idx as f64 / 60.0);
+            frame_idx += 1;
+            assert_eq!(rt.state.text.len(), base_len + k * 512);
+            check_ping_pong(&rt, &mut step, "burst-undo");
+        }
+
+        let (hits, misses) = InputSpec::pool_stats();
+        assert_eq!(hits, step as u64, "size={size}: every edit/paste/undo must hit pool");
+        assert_eq!(misses, 0, "size={size}: zero pool misses after warm-up");
+        assert!(cap_b <= rt.state.text.len() + 256 * 1024 + 4096);
+
+        drop(rt);
+        assert_eq!(InputSpec::pool_len(), 0);
+        assert_eq!(InputSpec::pool_leased_bytes(), 0);
+    }
+}
+
+struct TwoTierState {
+    large: TextEdit,
+    small: [TextEdit; 5],
+}
+
+fn two_tier_view(s: &TwoTierState, _: &mut Cx<TwoTierState>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut root = col()
+        .size(640.0, 480.0)
+        .child(text_input(&s.large, style).key("large").w(600.0));
+    for (i, field) in s.small.iter().enumerate() {
+        root = root.child(text_input(field, style).key(format!("small-{i}")).w(200.0));
+    }
+    root
+}
+
+struct TwoLargeState {
+    a: TextEdit,
+    b: TextEdit,
+}
+
+fn two_large_view(s: &TwoLargeState, _: &mut Cx<TwoLargeState>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    col()
+        .size(640.0, 480.0)
+        .child(text_input(&s.a, style).key("large-a").w(600.0))
+        .child(text_input(&s.b, style).key("large-b").w(600.0))
+}
+
+#[test]
+fn two_tier_pool_isolates_large_slot_replaces_single_large_and_bypasses_over_64_mib() {
+    InputSpec::clear_pool();
+    InputSpec::reset_pool_stats();
+
+    // 1. Small sibling fields (including >4 fields and >1 MiB total small bytes) NEVER evict the
+    // warm isolated large slot.
+    let mut rt = Runtime::new(
+        TwoTierState {
+            large: TextEdit::new(make_ascii_doc(1024 * 1024)),
+            small: [
+                TextEdit::new(make_ascii_doc(300 * 1024)),
+                TextEdit::new(make_ascii_doc(300 * 1024)),
+                TextEdit::new(make_ascii_doc(300 * 1024)),
+                TextEdit::new(make_ascii_doc(300 * 1024)),
+                TextEdit::new("find query"),
+            ],
+        },
+        two_tier_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for step in 1..=3 {
+        rt.update(|s, _| s.large.insert("L"));
+        rt.frame(step as f64 / 60.0);
+    }
+    let ptr_large_a = editor_node_text(&rt, "large").as_ptr();
+    rt.update(|s, _| s.large.insert("L"));
+    rt.frame(4.0 / 60.0);
+    let ptr_large_b = editor_node_text(&rt, "large").as_ptr();
+    assert_ne!(ptr_large_a, ptr_large_b);
+
+    // Churn all 5 small fields across multiple frames; `large`'s buffer still ping-pongs with zero
+    // reallocations despite small-tier round-robin + 1 MiB small-total evictions.
+    for i in 0..5 {
+        rt.update(|s, _| s.small[i].insert("q"));
+        rt.frame((5 + i) as f64 / 60.0);
+        let cur = editor_node_text(&rt, "large").as_ptr();
+        let expected = if i % 2 == 0 { ptr_large_a } else { ptr_large_b };
+        assert_eq!(cur, expected, "small field {i} churn must never evict warm large slot");
+    }
+    drop(rt);
+    assert_eq!(InputSpec::pool_len(), 0);
+    assert_eq!(InputSpec::pool_leased_bytes(), 0);
+
+    // 2. Second large editor replaces only the single large slot and wipes the evicted buffer.
+    let mut rt2 = Runtime::new(
+        TwoLargeState {
+            a: TextEdit::new(make_ascii_doc(1024 * 1024)),
+            b: TextEdit::new(make_ascii_doc(1024 * 1024)),
+        },
+        two_large_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    let (ptr_a0, cap_a0) = {
+        let t = editor_node_text(&rt2, "large-a");
+        (t.as_ptr(), t.capacity())
+    };
+    let (_, cap_b0) = {
+        let t = editor_node_text(&rt2, "large-b");
+        (t.as_ptr(), t.capacity())
+    };
+    let (_, evicted_check) = watch_release(ptr_a0, cap_a0, || {
+        rt2.update(|s, _| {
+            s.a.insert("!");
+            s.b.insert("!");
+        });
+        rt2.frame(1.0 / 60.0);
+    });
+    assert_eq!(evicted_check, ReleaseCheck::Zeroed, "evicted large slot must volatile-zero before dealloc");
+    assert_eq!(InputSpec::pool_len(), 1, "at most 1 large slot may remain pooled");
+    assert_eq!(
+        InputSpec::pool_leased_bytes(),
+        std::mem::size_of::<InputSpec>() + cap_b0,
+        "leased bytes must reflect only the single surviving large slot",
+    );
+
+    // 3. > 64 MiB bypasses the pool, wipes immediately, and does not disturb another model's slot.
+    let lease_before = InputSpec::pool_leased_bytes();
+    let mut huge_edit = TextEdit::new(String::with_capacity(64 * 1024 * 1024 + 4096));
+    huge_edit.text.push_str(&"H".repeat(4096));
+    let huge_id = huge_edit.model_id();
+    let huge_flags = super::InputModelFlags::of(&huge_edit);
+    let huge_ptr = huge_edit.text.as_ptr();
+    let huge_cap = huge_edit.text.capacity();
+    let huge_spec = Box::new(InputSpec::new(huge_edit, huge_flags));
+    let (_, huge_check) = watch_release(huge_ptr, huge_cap, || {
+        InputSpec::recycle_box(huge_id, huge_spec);
+    });
+    assert_eq!(huge_check, ReleaseCheck::Zeroed, "> 64 MiB snapshot must bypass pool and wipe immediately");
+    assert_eq!(InputSpec::pool_len(), 1, "> 64 MiB bypass must preserve other model's large slot");
+    assert_eq!(InputSpec::pool_leased_bytes(), lease_before);
+
+    drop(rt2);
+    assert_eq!(InputSpec::pool_len(), 0);
+    assert_eq!(InputSpec::pool_leased_bytes(), 0);
+}
+
+#[test]
+fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and_drop() {
+    InputSpec::clear_pool();
+
+    // 1. Direct grow path in `refresh_view_snapshot_into` wipes old buffer before dealloc.
+    let mut edit = TextEdit::new(make_ascii_doc(64 * 1024));
+    let mut snap = edit.view_snapshot();
+    let (grow_ptr, grow_cap) = (snap.text.as_ptr(), snap.text.capacity());
+    edit.insert(&"G".repeat(128));
+    let (_, grow_check) = watch_release(grow_ptr, grow_cap, || {
+        edit.refresh_view_snapshot_into(&mut snap);
+    });
+    assert_eq!(grow_check, ReleaseCheck::Zeroed, "grow realloc must volatile-zero old capacity first");
+
+    // 2. End-to-end Select-All + Delete shrinks pooled 1 MiB buffer to 0 with full volatile wipe.
+    let mut doc = TextEdit::new(make_ascii_doc(1024 * 1024));
+    doc.focused = true;
+    let mut rt = Runtime::new(doc, plain_editor_view, (640.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.insert("a"));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.insert("b"));
+    rt.frame(2.0 / 60.0);
+    let (pooled_ptr, pooled_cap) = {
+        let t = editor_node_text(&rt, "editor");
+        (t.as_ptr(), t.capacity())
+    };
+    rt.update(|s, _| s.insert("c"));
+    rt.frame(3.0 / 60.0);
+    // `pooled_ptr` is now parked in the pool; Select-All + Delete pops it and shrinks to `cap == 0`.
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CMD });
+    rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+    assert!(rt.state.text.is_empty(), "Select-All + Delete must clear model text");
+    let (_, shrink_check) = watch_release(pooled_ptr, pooled_cap, || {
+        rt.frame(4.0 / 60.0);
+    });
+    assert_eq!(shrink_check, ReleaseCheck::Zeroed, "Select-All + Delete must wipe old 1 MiB buffer");
+    assert!(editor_node_text(&rt, "editor").is_empty());
+    assert_eq!(editor_node_text(&rt, "editor").capacity(), 0);
+    drop(rt);
+    assert_eq!(InputSpec::pool_leased_bytes(), 0);
+
+    // 3. `rest()`, `trim_after_view_close()`, `trim_unused()`, and `Runtime::drop` all volatile-wipe
+    // parked 1 MiB buffers and drain `pool_leased_bytes()` to 0.
+    let mut rt = Runtime::new(
+        TextEdit::new(make_ascii_doc(1024 * 1024)),
+        plain_editor_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let warm_and_park = |rt: &mut Runtime<TextEdit>, t: f64| -> (*const u8, usize) {
+        rt.update(|s, _| s.insert("x"));
+        rt.frame(t);
+        let (ptr, cap) = {
+            let txt = editor_node_text(rt, "editor");
+            (txt.as_ptr(), txt.capacity())
+        };
+        rt.update(|s, _| s.insert("y"));
+        rt.frame(t + 1.0 / 60.0);
+        assert_eq!(InputSpec::pool_len(), 1);
+        assert!(InputSpec::pool_leased_bytes() >= 1024 * 1024);
+        (ptr, cap)
+    };
+
+    let (p, c) = warm_and_park(&mut rt, 1.0);
+    let (_, chk) = watch_release(p, c, || rt.rest());
+    assert_eq!(chk, ReleaseCheck::Zeroed, "rt.rest() must wipe parked large buffer");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    let (p, c) = warm_and_park(&mut rt, 2.0);
+    let (_, chk) = watch_release(p, c, || rt.core_mut().trim_after_view_close());
+    assert_eq!(chk, ReleaseCheck::Zeroed, "trim_after_view_close() must wipe parked large buffer");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    let (p, c) = warm_and_park(&mut rt, 3.0);
+    let (_, chk) = watch_release(p, c, || rt.core_mut().trim_unused());
+    assert_eq!(chk, ReleaseCheck::Zeroed, "trim_unused() must wipe parked large buffer");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    let (p, c) = warm_and_park(&mut rt, 4.0);
+    let (_, chk) = watch_release(p, c, || drop(rt));
+    assert_eq!(chk, ReleaseCheck::Zeroed, "Runtime::drop must wipe parked large buffer");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    // 4. `.secure()` transition and unmount on a 1 MiB field wipe immediately and drain lease to 0.
+    let mut rt_sec = Runtime::new(
+        SecureForm {
+            model_sec: TextEdit::new("ms").secure(),
+            view_sec: TextEdit::new("vs"),
+            inherited_sec: TextEdit::new("is"),
+            plain: TextEdit::new(make_ascii_doc(1024 * 1024)),
+            plain_view_sec: false,
+            plain_in_sec_box: false,
+            plain_mounted: true,
+        },
+        secure_form_view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_sec.frame(0.0);
+    rt_sec.update(|s, _| s.plain.insert("1"));
+    rt_sec.frame(1.0 / 60.0);
+    assert!(InputSpec::pool_leased_bytes() >= 1024 * 1024);
+    let (p, c) = {
+        let t = editor_node_text(&rt_sec, "plain");
+        (t.as_ptr(), t.capacity())
+    };
+    let (_, chk) = watch_release(p, c, || {
+        rt_sec.update(|s, _| s.plain_view_sec = true);
+        rt_sec.frame(2.0 / 60.0);
+    });
+    assert_eq!(chk, ReleaseCheck::Zeroed, "1 MiB plain -> .secure() must wipe immediately");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    rt_sec.update(|s, _| s.plain_view_sec = false);
+    rt_sec.frame(3.0 / 60.0);
+    rt_sec.update(|s, _| s.plain.insert("2"));
+    rt_sec.frame(4.0 / 60.0);
+    assert!(InputSpec::pool_leased_bytes() >= 1024 * 1024);
+    let (p, c) = {
+        let t = editor_node_text(&rt_sec, "plain");
+        (t.as_ptr(), t.capacity())
+    };
+    let (_, chk) = watch_release(p, c, || {
+        rt_sec.update(|s, tx| {
+            s.plain_mounted = false;
+            tx.instant();
+        });
+        rt_sec.frame(5.0 / 60.0);
+    });
+    assert_eq!(chk, ReleaseCheck::Zeroed, "1 MiB unmount must wipe immediately");
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+}
+
+struct MemoSiblingState {
+    doc: TextEdit,
+    doc_ver: u64,
+    tick: u32,
+}
+
+fn memo_sibling_view(s: &MemoSiblingState, _: &mut Cx<MemoSiblingState>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    col()
+        .size(640.0, 480.0)
+        .child(text(format!("tick {}", s.tick)).key("tick"))
+        .child(memo("big-memo-doc", s.doc_ver, || {
+            text_input(&s.doc, style).key("memo-editor").w(600.0)
+        }))
+}
+
+struct RetainedSiblingState {
+    doc: TextEdit,
+    region: RetainedRegion,
+    tick: u32,
+}
+
+fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingState>) -> El {
+    let style = TextStyle::new(14.0, 400.0);
+    col()
+        .size(640.0, 480.0)
+        .child(text(format!("tick {}", s.tick)).key("tick"))
+        .child(
+            el().key("retained-host")
+                .size(600.0, 400.0)
+                .retained(&s.region, |s: &RetainedSiblingState, _| {
+                    text_input(&s.doc, style).key("retained-editor").w(600.0)
+                }),
+        )
+}
+
+#[test]
+fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_on_sibling_commit() {
+    InputSpec::clear_pool();
+    InputSpec::reset_pool_stats();
+
+    // 1. Unchanged `memo(...)` large `text_input` on sibling commits.
+    let mut rt_memo = Runtime::new(
+        MemoSiblingState {
+            doc: TextEdit::new(make_ascii_doc(1024 * 1024)),
+            doc_ver: 1,
+            tick: 0,
+        },
+        memo_sibling_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt_memo.frame(0.0);
+    let memo_ptr = editor_node_text(&rt_memo, "memo-editor").as_ptr();
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    InputSpec::reset_pool_stats();
+    for step in 1..=3 {
+        rt_memo.update(|s, _| s.tick += 1);
+        rt_memo.frame(step as f64 / 60.0);
+        assert_eq!(
+            editor_node_text(&rt_memo, "memo-editor").as_ptr(),
+            memo_ptr,
+            "memo step {step}: unchanged memo editor must keep original snapshot buffer",
+        );
+        assert_eq!(
+            (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
+            (0, 0),
+            "memo step {step}: CoW-shared memo node must never deep-clone or insert into pool",
+        );
+        assert_eq!(InputSpec::pool_stats(), (0, 0));
+    }
+    drop(rt_memo);
+
+    // 2. Unchanged `retained` large `text_input` on sibling commits.
+    InputSpec::clear_pool();
+    InputSpec::reset_pool_stats();
+    let mut rt_ret = Runtime::new(
+        RetainedSiblingState {
+            doc: TextEdit::new(make_ascii_doc(1024 * 1024)),
+            region: RetainedRegion::new(),
+            tick: 0,
+        },
+        retained_sibling_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt_ret.frame(0.0);
+    let ret_ptr = editor_node_text(&rt_ret, "retained-editor").as_ptr();
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+
+    InputSpec::reset_pool_stats();
+    for step in 1..=3 {
+        rt_ret.update(|s, _| s.tick += 1);
+        rt_ret.frame(step as f64 / 60.0);
+        assert_eq!(
+            editor_node_text(&rt_ret, "retained-editor").as_ptr(),
+            ret_ptr,
+            "retained step {step}: unchanged retained editor must keep original snapshot buffer",
+        );
+        assert_eq!(
+            (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
+            (0, 0),
+            "retained step {step}: CoW-shared retained node must never deep-clone or insert into pool",
+        );
+        assert_eq!(InputSpec::pool_stats(), (0, 0));
+    }
+    drop(rt_ret);
 }
