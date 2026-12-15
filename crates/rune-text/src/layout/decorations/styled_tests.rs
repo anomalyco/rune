@@ -424,7 +424,7 @@ fn overline_lift_has_zero_rounding_drift_across_styles_and_fractional_scales() {
     // verifies lift = (quad_h - stroke_h).max(0.0) has zero geom_h-vs-h rounding drift.
     let emit_box = |st: DecorationStyle, rm: RunMetrics, scale: f32| -> Vec<PaintedDeco> {
         let mut out = Vec::new();
-        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, 0, &mut out);
+        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, (0, 4), 0, &mut out);
         out
     };
 
