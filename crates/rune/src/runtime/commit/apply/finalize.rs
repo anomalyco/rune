@@ -456,7 +456,7 @@ impl RuntimeCore {
         }
         let view = self.semantic_view();
         let modal_mask = view.active_modal().and_then(|_| crate::a11y::node::modal_mask(view));
-        let mut candidates: Vec<(NodeId, u64, usize)> = Vec::new();
+        let mut candidates: Vec<(NodeId, Option<(u64, usize)>)> = Vec::new();
         for (i, node) in self.tree.nodes[..present_len].iter().enumerate() {
             let Some(ann) = node
                 .a11y
@@ -466,38 +466,39 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            if !crate::a11y::node::in_tree_visible(view, i) {
-                continue;
+            let suppressed = !crate::a11y::node::in_tree_visible(view, i)
+                || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+                    .any(|k| self.tree.nodes[k].inert())
+                || (view.active_modal().is_some()
+                    && !view.modal_member(i)
+                    && !modal_mask.as_ref().is_some_and(|m| m.visible(i)));
+            if suppressed {
+                candidates.push((node.id, None));
+            } else {
+                candidates.push((node.id, Some((ann.attempt, i))));
             }
-            let inert = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                .any(|k| self.tree.nodes[k].inert());
-            if inert {
-                continue;
-            }
-            if view.active_modal().is_some()
-                && !view.modal_member(i)
-                && !modal_mask.as_ref().is_some_and(|m| m.visible(i))
-            {
-                continue;
-            }
-            candidates.push((node.id, ann.attempt, i));
         }
         let a11y_active = self.host.a11y().is_some();
-        for (id, attempt, i) in candidates {
-            if let Some(ann) = self.tree.nodes[i]
-                .a11y
-                .more
-                .as_deref()
-                .and_then(|m| m.settle_announce.as_deref())
-            {
-                self.host.announcement.note_region_settle(
-                    id,
-                    attempt,
-                    &ann.text,
-                    ann.how,
-                    initial_commit,
-                    a11y_active,
-                );
+        for (id, visible) in candidates {
+            match visible {
+                None => self.host.announcement.touch_settled_region(id),
+                Some((attempt, i)) => {
+                    if let Some(ann) = self.tree.nodes[i]
+                        .a11y
+                        .more
+                        .as_deref()
+                        .and_then(|m| m.settle_announce.as_deref())
+                    {
+                        self.host.announcement.note_region_settle(
+                            id,
+                            attempt,
+                            &ann.text,
+                            ann.how,
+                            initial_commit,
+                            a11y_active,
+                        );
+                    }
+                }
             }
         }
         self.host.announcement.prune_settled_regions();

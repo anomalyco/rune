@@ -29,7 +29,7 @@ pub(crate) struct Announcement {
     pending_assertive: std::collections::VecDeque<String>,
     pending_polite: std::collections::VecDeque<String>,
     /// `NodeId -> (settled_attempt, last_seen_commit_gen)`.
-    settled_regions: rune_core::fx::FxHashMap<crate::runtime::NodeId, (u64, u64)>,
+    settled_regions: rune_core::fx::FxHashMap<rune_motion::NodeId, (u64, u64)>,
     settled_commit_gen: u64,
 }
 
@@ -133,9 +133,19 @@ impl Announcement {
     ///
     /// Repeated commits for the same `(id, attempt)` refresh `last_seen_gen` without
     /// re-announcing.
+    /// Refreshes `last_seen_gen` on an existing settled-region entry for a node that is still
+    /// mounted (for example while temporarily hidden or obscured behind an open modal) without
+    /// inserting or announcing, so eviction cannot drop it and trigger a duplicate announcement
+    /// when revealed.
+    pub(crate) fn touch_settled_region(&mut self, id: rune_motion::NodeId) {
+        if let Some(entry) = self.settled_regions.get_mut(&id) {
+            entry.1 = self.settled_commit_gen;
+        }
+    }
+
     pub(crate) fn note_region_settle(
         &mut self,
-        id: crate::runtime::NodeId,
+        id: rune_motion::NodeId,
         attempt: u64,
         text: &str,
         how: crate::LiveRegion,
@@ -171,7 +181,7 @@ impl Announcement {
         }
         let commit_gen = self.settled_commit_gen;
         let excess = self.settled_regions.len() - MAX_SETTLED_REGIONS;
-        let mut unmounted: Vec<(crate::runtime::NodeId, u64)> = self
+        let mut unmounted: Vec<(rune_motion::NodeId, u64)> = self
             .settled_regions
             .iter()
             .filter_map(|(&id, &(_, last_seen))| (last_seen != commit_gen).then_some((id, last_seen)))
