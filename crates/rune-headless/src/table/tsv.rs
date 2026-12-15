@@ -23,6 +23,10 @@ fn push_tsv_cell(out: &mut String, cell: &str) {
 
 /// Serializes a 2D sequence of rows and cells into spreadsheet-compatible TSV (`\t`-delimited
 /// columns, `\n`-delimited rows), quoting cells that contain tabs, newlines, or double quotes.
+///
+/// Single-column empty rows emit `""` so empty single-cell copies and trailing single-column blank
+/// rows round-trip losslessly through [`parse_tsv`] while still stripping spreadsheet trailing
+/// newlines.
 pub fn format_tsv<R, C, S>(rows: R) -> String
 where
     R: IntoIterator<Item = C>,
@@ -34,11 +38,19 @@ where
         if r_idx > 0 {
             out.push('\n');
         }
-        for (c_idx, cell) in row.into_iter().enumerate() {
+        let mut iter = row.into_iter().peekable();
+        let mut c_idx = 0usize;
+        while let Some(cell) = iter.next() {
             if c_idx > 0 {
                 out.push('\t');
             }
-            push_tsv_cell(&mut out, cell.as_ref());
+            let s = cell.as_ref();
+            if c_idx == 0 && s.is_empty() && iter.peek().is_none() {
+                out.push_str("\"\"");
+            } else {
+                push_tsv_cell(&mut out, s);
+            }
+            c_idx += 1;
         }
     }
     out
@@ -55,6 +67,7 @@ pub fn format_tsv_range(
     let r_hi = top_left.row.max(bottom_right.row);
     let c_lo = top_left.col.min(bottom_right.col);
     let c_hi = top_left.col.max(bottom_right.col);
+    let single_col = c_lo == c_hi;
     let mut out = String::new();
     for r in r_lo..=r_hi {
         if r > r_lo {
@@ -65,7 +78,11 @@ pub fn format_tsv_range(
                 out.push('\t');
             }
             let text = cell_text(CellCoord::new(r, c));
-            push_tsv_cell(&mut out, &text);
+            if single_col && text.is_empty() {
+                out.push_str("\"\"");
+            } else {
+                push_tsv_cell(&mut out, &text);
+            }
         }
     }
     out

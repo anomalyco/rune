@@ -4,6 +4,7 @@
 
 mod builder;
 mod edit;
+mod machine;
 mod state;
 mod treegrid;
 mod tsv;
@@ -20,10 +21,10 @@ pub use builder::{
     TableRowNestingFn, TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
     table_cell_key, table_row_key,
 };
-pub use edit::{
-    GridCellEdit, GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent,
-    GridEditKeyAction, GridEditPhase, GridEditState, GridEditorKeyOutcome, GridMove,
-    step_cell_coord, step_grid_edit,
+pub use edit::{GridEditKeyAction, GridEditState, GridEditorKeyOutcome};
+pub use machine::{
+    GridCellEdit, GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditPhase,
+    GridMove, step_cell_coord, step_grid_edit,
 };
 pub use state::{TableColumnSpec, TableState};
 pub use treegrid::{

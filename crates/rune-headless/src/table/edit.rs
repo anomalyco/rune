@@ -1,213 +1,16 @@
-//! Headless editable-grid state machine ([`GridEditState`]): single active-cell [`TextEdit`]
-//! buffer (`O(1)` memory across virtualized grids), explicit [`rune::machine`] editing lifecycle
-//! (`Navigating` vs `Editing { cell, initial, invalid }`), validation hooks, virtual-cell
+//! Headless editable-grid state controller ([`GridEditState`]): single active-cell [`TextEdit`]
+//! buffer (`O(1)` memory across virtualized grids), validation hooks, virtual-cell
 //! `Tab`/`Shift+Tab` and `Enter`/`Shift+Enter` traversal, and atomic commit/clipboard planning.
 
-use rune::machine::Effects;
 use rune::{Direction, Key, KeyEvent, TextEdit, Tx};
 
+use super::machine::{
+    GridCellEdit, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditPhase, GridMove,
+    step_cell_coord, step_grid_edit,
+};
 use super::state::TableState;
 use super::tsv::{format_tsv_range, plan_tsv_paste_in_range};
 use super::{CellCoord, CellSelection, table_cell_key, table_row_key};
-
-/// Explicit editing lifecycle phase for [`GridEditState`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum GridEditPhase {
-    /// Navigating cells while the grid container holds keyboard focus (`aria-activedescendant`
-    /// points at the active cell).
-    #[default]
-    Navigating,
-    /// Inline-editing one active cell in the shared [`TextEdit`] buffer.
-    Editing {
-        /// Zero-based coordinate of the cell being edited.
-        cell: CellCoord,
-        /// Initial value captured when editing began (restored on cancel).
-        initial: String,
-        /// Optional validation error preventing commit (`None` when the draft is valid).
-        invalid: Option<String>,
-    },
-}
-
-/// Optional cell traversal performed immediately after committing an active cell edit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridMove {
-    /// Stay on the committed cell.
-    Stay,
-    /// Advance to the next cell (`Tab`), wrapping to column 0 of the next row at row end.
-    NextCell,
-    /// Move to the previous cell (`Shift+Tab`), wrapping to the last column of the previous row.
-    PrevCell,
-    /// Move one row down in the same column (`Enter`).
-    NextRow,
-    /// Move one row up in the same column (`Shift+Enter`).
-    PrevRow,
-}
-
-/// Reason an atomic cell edit batch was committed to the app model.
-///
-/// Apps own their undo/redo history and record each batch tagged with this kind as one atomic
-/// transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridCommitKind {
-    /// Single-cell inline edit committed via `Enter`, `Tab`, or blur.
-    Edit,
-    /// 2D TSV clipboard paste (single cell, rectangular block, or fill-paste).
-    Paste,
-    /// Clearing one or more selected cells via `Delete`, `Backspace`, or cut.
-    Clear,
-}
-
-/// One cell mutation within an atomic [`GridCommitKind`] commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GridCellEdit {
-    /// Zero-based `(row, col)` coordinate of the mutated cell.
-    pub coord: CellCoord,
-    /// Value before the mutation.
-    pub previous: String,
-    /// Value after the mutation.
-    pub value: String,
-}
-
-/// Result of a valid [`GridEditState::commit_edit`] transition.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GridCommitOutcome {
-    /// `Some(edit)` when the value changed from `initial`, or `None` for an unchanged commit.
-    pub edit: Option<GridCellEdit>,
-    /// Destination active cell after applying the requested [`GridMove`].
-    pub moved_to: CellCoord,
-}
-
-/// Input events fed into [`step_grid_edit`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GridEditEvent {
-    /// Begin editing `cell` with its current `initial` value.
-    ///
-    /// When `replace_with` is `Some(text)` (printable-character activation), the editor buffer
-    /// starts with `text` and the caret at the end; otherwise it starts with `initial` selected.
-    Begin {
-        cell: CellCoord,
-        initial: String,
-        replace_with: Option<String>,
-    },
-    /// Update the live validation error for the active draft (`None` marks it valid).
-    SetValidation(Option<String>),
-    /// Attempt to commit `value` and advance by `after`. Ignored while `invalid` is `Some(_)`.
-    Commit {
-        value: String,
-        after: GridMove,
-    },
-    /// Cancel the active edit and discard draft changes.
-    Cancel,
-}
-
-/// Side effects emitted by [`step_grid_edit`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GridEditEffect {
-    /// Seed the single shared [`TextEdit`] buffer and focus the inline cell editor.
-    FocusEditor {
-        cell: CellCoord,
-        text: String,
-        select_all: bool,
-    },
-    /// Commit `(cell, previous, value)` to the app model and apply `after` traversal.
-    Commit {
-        cell: CellCoord,
-        previous: String,
-        value: String,
-        after: GridMove,
-    },
-    /// Return keyboard focus to the grid container on `cell`.
-    FocusGrid {
-        cell: CellCoord,
-    },
-}
-
-/// Pure [`rune::machine`] transition for [`GridEditPhase`].
-pub fn step_grid_edit(phase: &mut GridEditPhase, event: GridEditEvent) -> Effects<GridEditEffect> {
-    match event {
-        GridEditEvent::Begin { cell, initial, replace_with } => {
-            *phase = GridEditPhase::Editing {
-                cell,
-                initial: initial.clone(),
-                invalid: None,
-            };
-            let (text, select_all) = match replace_with {
-                Some(typed) => (typed, false),
-                None => (initial, true),
-            };
-            Effects::one(GridEditEffect::FocusEditor { cell, text, select_all })
-        }
-        GridEditEvent::SetValidation(err) => {
-            if let GridEditPhase::Editing { invalid, .. } = phase {
-                *invalid = err;
-            }
-            Effects::none()
-        }
-        GridEditEvent::Commit { value, after } => {
-            if let GridEditPhase::Editing { invalid: Some(_), .. } = phase {
-                return Effects::none();
-            }
-            let prev = std::mem::replace(phase, GridEditPhase::Navigating);
-            match prev {
-                GridEditPhase::Editing { cell, initial, invalid: None } => Effects::two(
-                    GridEditEffect::Commit { cell, previous: initial, value, after },
-                    GridEditEffect::FocusGrid { cell },
-                ),
-                GridEditPhase::Navigating | GridEditPhase::Editing { invalid: Some(_), .. } => {
-                    Effects::none()
-                }
-            }
-        }
-        GridEditEvent::Cancel => match std::mem::replace(phase, GridEditPhase::Navigating) {
-            GridEditPhase::Editing { cell, .. } => {
-                Effects::one(GridEditEffect::FocusGrid { cell })
-            }
-            GridEditPhase::Navigating => Effects::none(),
-        },
-    }
-}
-
-/// Computes the next cell coordinate from `coord` for `mv` within a `rows × cols` grid.
-///
-/// Returns `None` when the grid is empty or when `mv` would step past the first/last cell
-/// (`NextCell` at `(rows - 1, cols - 1)`, `PrevCell` at `(0, 0)`, `NextRow` on the last row, or
-/// `PrevRow` on row 0).
-pub fn step_cell_coord(
-    coord: CellCoord,
-    mv: GridMove,
-    rows: usize,
-    cols: usize,
-) -> Option<CellCoord> {
-    if rows == 0 || cols == 0 {
-        return None;
-    }
-    let cur = CellCoord::new(coord.row.min(rows - 1), coord.col.min(cols - 1));
-    match mv {
-        GridMove::Stay => Some(cur),
-        GridMove::NextCell => {
-            if cur.col + 1 < cols {
-                Some(CellCoord::new(cur.row, cur.col + 1))
-            } else if cur.row + 1 < rows {
-                Some(CellCoord::new(cur.row + 1, 0))
-            } else {
-                None
-            }
-        }
-        GridMove::PrevCell => {
-            if cur.col > 0 {
-                Some(CellCoord::new(cur.row, cur.col - 1))
-            } else if cur.row > 0 {
-                Some(CellCoord::new(cur.row - 1, cols - 1))
-            } else {
-                None
-            }
-        }
-        GridMove::NextRow => {
-            (cur.row + 1 < rows).then(|| CellCoord::new(cur.row + 1, cur.col))
-        }
-        GridMove::PrevRow => (cur.row > 0).then(|| CellCoord::new(cur.row - 1, cur.col)),
-    }
-}
 
 /// High-level action produced by [`GridEditState::handle_navigation_key`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +173,17 @@ impl GridEditState {
             .or_else(|| self.table.active_cell().map(|c| (c, c)))
     }
 
+    /// Like [`Self::selection_range`], clamped safely into `0..rows × 0..cols` (returning `None`
+    /// when `rows == 0 || cols == 0`).
+    pub fn clamped_selection_range(
+        &self,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(CellCoord, CellCoord)> {
+        let (a, b) = self.selection_range()?;
+        clamp_cell_range(a, b, rows, cols)
+    }
+
     /// Selects a single cell `coord`, cancelling any active edit on a different cell.
     pub fn select_cell(&mut self, coord: CellCoord) {
         if self.editing_cell().is_some_and(|c| c != coord) {
@@ -451,7 +265,8 @@ impl GridEditState {
         };
         let err = validator(cell, &self.editor.text);
         let ok = err.is_none();
-        debug_assert!(step_grid_edit(&mut self.phase, GridEditEvent::SetValidation(err)).is_empty());
+        let effects = step_grid_edit(&mut self.phase, GridEditEvent::SetValidation(err));
+        debug_assert!(effects.is_empty());
         ok
     }
 
@@ -476,7 +291,8 @@ impl GridEditState {
         let cell = self.editing_cell()?;
         if let Some(v) = validator {
             let err = v(cell, &self.editor.text);
-            debug_assert!(step_grid_edit(&mut self.phase, GridEditEvent::SetValidation(err)).is_empty());
+            let effects = step_grid_edit(&mut self.phase, GridEditEvent::SetValidation(err));
+            debug_assert!(effects.is_empty());
         }
         let value = self.editor.text.clone();
         let effects = step_grid_edit(&mut self.phase, GridEditEvent::Commit { value, after });
@@ -668,19 +484,19 @@ impl GridEditState {
             return GridEditKeyAction::Ignored;
         }
 
-        // Delete / Backspace clear editable cells in the current selection range.
+        // Delete / Backspace clear editable cells in the current clamped selection range.
         if no_cmd && matches!(ev.key, Key::Delete | Key::Backspace) {
-            let (lo, hi) = self.selection_range().unwrap_or((cur, cur));
+            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
             return GridEditKeyAction::ClearRange(lo, hi);
         }
 
         // Clipboard shortcuts: Copy (Cmd/Ctrl+C), Cut (Cmd/Ctrl+X), Paste (Cmd/Ctrl+V / Shift+Insert).
         if ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
-            let (lo, hi) = self.selection_range().unwrap_or((cur, cur));
+            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
             return GridEditKeyAction::CopyRange(lo, hi);
         }
         if ev.is_command('x') && !ev.mods.shift && !ev.mods.alt {
-            let (lo, hi) = self.selection_range().unwrap_or((cur, cur));
+            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
             return GridEditKeyAction::CutRange(lo, hi);
         }
         if (ev.is_command('v') && !ev.mods.shift && !ev.mods.alt)
@@ -688,7 +504,7 @@ impl GridEditState {
         {
             return GridEditKeyAction::PasteAt {
                 origin: cur,
-                range: self.selection_range(),
+                range: self.clamped_selection_range(rows, cols),
             };
         }
 
@@ -723,10 +539,38 @@ impl GridEditState {
         cols: usize,
         tsv: &str,
         editable: impl Fn(CellCoord) -> bool,
-        mut current_value: impl FnMut(CellCoord) -> String,
+        current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
         let origin = self.active_cell().unwrap_or(CellCoord::new(0, 0));
-        plan_tsv_paste_in_range(origin, self.selection_range(), rows, cols, tsv)
+        Self::plan_paste_edits_at(
+            origin,
+            self.selection_range(),
+            rows,
+            cols,
+            tsv,
+            editable,
+            current_value,
+        )
+    }
+
+    /// Computes atomic [`GridCellEdit`] updates for pasting `tsv` at explicit captured `origin`
+    /// and optional inclusive `range` coordinates (re-clamped safely into `0..rows × 0..cols`),
+    /// filtering out non-editable cells and unchanged values.
+    pub fn plan_paste_edits_at(
+        origin: CellCoord,
+        range: Option<(CellCoord, CellCoord)>,
+        rows: usize,
+        cols: usize,
+        tsv: &str,
+        editable: impl Fn(CellCoord) -> bool,
+        mut current_value: impl FnMut(CellCoord) -> String,
+    ) -> Vec<GridCellEdit> {
+        if rows == 0 || cols == 0 {
+            return Vec::new();
+        }
+        let clamped_origin = CellCoord::new(origin.row.min(rows - 1), origin.col.min(cols - 1));
+        let clamped_range = range.and_then(|(a, b)| clamp_cell_range(a, b, rows, cols));
+        plan_tsv_paste_in_range(clamped_origin, clamped_range, rows, cols, tsv)
             .into_iter()
             .filter(|(coord, _)| editable(*coord))
             .filter_map(|(coord, value)| {
@@ -737,20 +581,21 @@ impl GridEditState {
     }
 
     /// Computes atomic [`GridCellEdit`] updates that clear every non-empty editable cell in the
-    /// inclusive range `(lo, hi)`.
+    /// inclusive range `(lo, hi)`, clamped safely into `0..rows × 0..cols`.
     pub fn plan_clear_edits(
         lo: CellCoord,
         hi: CellCoord,
+        rows: usize,
+        cols: usize,
         editable: impl Fn(CellCoord) -> bool,
         mut current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
-        let r_lo = lo.row.min(hi.row);
-        let r_hi = lo.row.max(hi.row);
-        let c_lo = lo.col.min(hi.col);
-        let c_hi = lo.col.max(hi.col);
+        let Some((lo, hi)) = clamp_cell_range(lo, hi, rows, cols) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        for r in r_lo..=r_hi {
-            for c in c_lo..=c_hi {
+        for r in lo.row..=hi.row {
+            for c in lo.col..=hi.col {
                 let coord = CellCoord::new(r, c);
                 if !editable(coord) {
                     continue;
@@ -763,4 +608,22 @@ impl GridEditState {
         }
         out
     }
+}
+
+fn clamp_cell_range(
+    a: CellCoord,
+    b: CellCoord,
+    rows: usize,
+    cols: usize,
+) -> Option<(CellCoord, CellCoord)> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let max_r = rows - 1;
+    let max_c = cols - 1;
+    let r_lo = a.row.min(b.row).min(max_r);
+    let r_hi = a.row.max(b.row).min(max_r);
+    let c_lo = a.col.min(b.col).min(max_c);
+    let c_hi = a.col.max(b.col).min(max_c);
+    Some((CellCoord::new(r_lo, c_lo), CellCoord::new(r_hi, c_hi)))
 }

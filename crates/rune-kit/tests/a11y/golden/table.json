@@ -33,7 +33,8 @@
           ],
           "key": "header",
           "name": "Name Size",
-          "role": "row"
+          "role": "row",
+          "rowIndex": 1
         },
         {
           "actions": [
@@ -94,7 +95,7 @@
                   "name": "alpha.rs 1 KB",
                   "position": 1,
                   "role": "row",
-                  "rowIndex": 1
+                  "rowIndex": 2
                 },
                 {
                   "actions": [
@@ -143,7 +144,7 @@
                   "name": "beta.rs 2 KB",
                   "position": 2,
                   "role": "row",
-                  "rowIndex": 2,
+                  "rowIndex": 3,
                   "states": [
                     "selected"
                   ]
@@ -195,7 +196,7 @@
                   "name": "gamma.rs 3 KB",
                   "position": 3,
                   "role": "row",
-                  "rowIndex": 3
+                  "rowIndex": 4
                 },
                 {
                   "actions": [
@@ -244,7 +245,7 @@
                   "name": "delta.rs 4 KB",
                   "position": 4,
                   "role": "row",
-                  "rowIndex": 4
+                  "rowIndex": 5
                 }
               ],
               "key": "rows",
@@ -263,7 +264,7 @@
       "key": "table",
       "name": "Files",
       "role": "grid",
-      "rowCount": 4
+      "rowCount": 5
     },
     {
       "role": "status",

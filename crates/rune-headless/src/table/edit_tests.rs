@@ -46,6 +46,30 @@ fn tsv_round_trip_handles_quoted_tabs_newlines_quotes_and_trailing_crlf() {
         format!("r{}c{}", c.row, c.col)
     });
     assert_eq!(ranged, "r1c0\tr1c1\nr2c0\tr2c1");
+
+    // Empty single-cell and trailing single-column blank rows round-trip losslessly.
+    let single_empty = vec![vec![String::new()]];
+    let single_tsv = format_tsv(&single_empty);
+    assert_eq!(single_tsv, "\"\"");
+    assert_eq!(parse_tsv(&single_tsv), single_empty);
+    assert_eq!(
+        format_tsv_range(CellCoord::new(0, 0), CellCoord::new(0, 0), |_| String::new()),
+        "\"\""
+    );
+
+    let trailing_blank = vec![vec!["a".to_owned()], vec![String::new()]];
+    let trailing_tsv = format_tsv(&trailing_blank);
+    assert_eq!(trailing_tsv, "a\n\"\"");
+    assert_eq!(parse_tsv(&trailing_tsv), trailing_blank);
+
+    let two_blank_rows = vec![vec![String::new()], vec![String::new()]];
+    let two_blank_tsv = format_tsv(&two_blank_rows);
+    assert_eq!(two_blank_tsv, "\"\"\n\"\"");
+    assert_eq!(parse_tsv(&two_blank_tsv), two_blank_rows);
+    assert_eq!(
+        format_tsv_range(CellCoord::new(0, 0), CellCoord::new(1, 0), |_| String::new()),
+        "\"\"\n\"\""
+    );
 }
 
 #[test]
@@ -343,4 +367,55 @@ fn grid_edit_state_virtual_cell_traversal_validation_and_focus_in_runtime() {
     rt.frame(0.0);
     assert_eq!(rt.state.cells[58][1], "Z");
     assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(59, 1)));
+}
+
+#[test]
+fn grid_edit_state_clamps_copy_cut_clear_and_paste_when_rows_shrink() {
+    let mut grid = GridEditState::new().key("shrink");
+    // Selection spans rows 1..=5, cols 0..=2 on a 6x3 grid.
+    grid.table_mut().cells_mut().select(CellCoord::new(1, 0));
+    grid.table_mut().cells_mut().extend_to(CellCoord::new(5, 2));
+
+    // After rows shrink to 2x2, clamped range stays strictly within 0..2 x 0..2.
+    assert_eq!(
+        grid.clamped_selection_range(2, 2),
+        Some((CellCoord::new(1, 0), CellCoord::new(1, 1)))
+    );
+    assert_eq!(grid.clamped_selection_range(0, 2), None);
+
+    let data = [["r0c0", "r0c1"], ["r1c0", "r1c1"]];
+    let clear_edits = GridEditState::plan_clear_edits(
+        CellCoord::new(1, 0),
+        CellCoord::new(5, 2),
+        2,
+        2,
+        |_| true,
+        |c| data[c.row][c.col].to_owned(),
+    );
+    assert_eq!(
+        clear_edits,
+        vec![
+            GridCellEdit { coord: CellCoord::new(1, 0), previous: "r1c0".into(), value: "".into() },
+            GridCellEdit { coord: CellCoord::new(1, 1), previous: "r1c1".into(), value: "".into() },
+        ]
+    );
+
+    // Pasting against captured out-of-bounds coordinates after shrink re-clamps without panicking.
+    let paste_edits = GridEditState::plan_paste_edits_at(
+        CellCoord::new(4, 2),
+        Some((CellCoord::new(4, 2), CellCoord::new(5, 2))),
+        2,
+        2,
+        "new",
+        |_| true,
+        |c| data[c.row][c.col].to_owned(),
+    );
+    assert_eq!(
+        paste_edits,
+        vec![GridCellEdit {
+            coord: CellCoord::new(1, 1),
+            previous: "r1c1".into(),
+            value: "new".into(),
+        }]
+    );
 }

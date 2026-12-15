@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
-use rune::{ClipboardContent, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, text};
+use rune::{ClipboardContent, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
-use crate::Kit;
+use crate::{Kit, TextInput};
 
 fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
@@ -129,8 +129,16 @@ fn sheet_view(s: &SheetApp, _: &mut Cx<SheetApp>) -> El {
         a.undo_stack.push((kind, edits));
     });
     if custom {
-        grid = grid.cell_editor(|_a, _coord, col, _edit, _k| {
-            (col == "note").then(|| text("CUSTOM-EDITOR").key("custom-note-editor"))
+        grid = grid.cell_editor(|_a, _coord, col, edit, k| {
+            (col == "note").then(|| {
+                TextInput::new(edit)
+                    .plain()
+                    .width(None)
+                    .label("Custom Note")
+                    .on_edit(|a: &mut SheetApp| a.grid.editor_mut())
+                    .build(k)
+                    .key("custom-note-editor")
+            })
         });
     }
     col().size(480.0, 220.0).child(grid.build(s, &k).h(220.0))
@@ -263,7 +271,7 @@ fn editable_grid_atomic_edit_paste_clear_callbacks_and_app_owned_undo() {
 }
 
 #[test]
-fn editable_grid_custom_cell_editor_and_virtualized_traversal() {
+fn editable_grid_custom_cell_editor_wires_focus_cancel_commit_and_virtualized_traversal() {
     let mut app = SheetApp::new(80);
     app.use_custom_editor = true;
     app.grid.select_cell(CellCoord::new(0, 3));
@@ -272,19 +280,35 @@ fn editable_grid_custom_cell_editor_and_virtualized_traversal() {
     rt.update(|_, tx| tx.focus("sheet", true));
     settle(&mut rt);
 
-    // Custom editor renders on column "note" when editing starts.
+    // Custom editor mounts and receives focus automatically via wrapped editor_key + Tx::focus_in.
     rt.key(KeyEvent::from(Key::Enter));
     settle(&mut rt);
     assert!(
         rt.elements().iter().any(|e| e.key.as_deref() == Some("custom-note-editor")),
         "custom cell_editor must mount in place of default TextInput"
     );
+    assert!(rt.state.grid.editor().focused, "custom editor receives focus");
 
-    // Cancel and jump to unmounted row 79 via Cmd/Ctrl+End; virtualizer mounts row 79.
-    rt.update(|s, tx| {
-        s.grid.cancel_edit(true, Some(tx));
-    });
+    // Typing then Escape cancels via built-in preview wrapper and returns focus to grid.
+    rt.key(KeyEvent::from(Key::Text("discard-me".into())));
+    rt.key(KeyEvent::from(Key::Escape));
     settle(&mut rt);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.rows[0].note, "note-0");
+
+    // Re-opening, typing, and pressing Enter commits via built-in preview wrapper and moves down.
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("custom-saved".into())));
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.rows[0].note, "custom-saved");
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(1, 3)));
+    assert_eq!(rt.state.cell_commits.len(), 1);
+    assert_eq!(rt.state.cell_commits[0].0, GridCommitKind::Edit);
+
+    // Jump to unmounted row 79 via Cmd/Ctrl+End; virtualizer mounts row 79.
     rt.key(KeyEvent { key: Key::End, mods: Mods::CMD });
     settle(&mut rt);
     assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(79, 3)));
@@ -294,4 +318,74 @@ fn editable_grid_custom_cell_editor_and_virtualized_traversal() {
         "virtualized row 79 must mount after navigation reveal"
     );
     assert_eq!(find_a11y(&tree, "sheet").unwrap()["activeDescendant"], "sheet-cell-79-3");
+}
+
+#[test]
+fn editable_grid_async_paste_uses_original_target_and_rejects_invalid_double_click_switch() {
+    let mut rt = Runtime::new(SheetApp::new(4), sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    // 1. Trigger async Cmd/Ctrl+V at (2, 1), then move selection to (0, 3) before clipboard resolves.
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(2, 1)));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Command('v'), mods: Mods::CMD });
+    settle(&mut rt);
+    let reads = rt.take_clipboard_read_requests();
+    assert_eq!(reads.len(), 1);
+
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(0, 3)));
+    settle(&mut rt);
+    assert!(rt.complete_clipboard_read(reads[0].id, ClipboardContent::new("Anchored")));
+    settle(&mut rt);
+    assert_eq!(rt.state.rows[2].name, "Anchored", "paste must apply at captured PasteAt target");
+    assert_eq!(rt.state.rows[0].note, "note-0", "moved selection must not hijack in-flight paste");
+
+    // 2. Enter invalid text in qty (0, 2), then double-click cell (1, 1): switch must be rejected.
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(0, 2)));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("not-a-number".into())));
+    settle(&mut rt);
+
+    let target = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-cell-1-1"))
+        .expect("cell (1,1) mounted");
+    let (dx, dy) = (target.rect[0] + target.rect[2] * 0.5, target.rect[1] + target.rect[3] * 0.5);
+    for _ in 0..2 {
+        rt.pointer_move(dx, dy);
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+    }
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.grid.editing_cell(),
+        Some(CellCoord::new(0, 2)),
+        "double-clicking another cell must not bypass validation on the active invalid draft"
+    );
+    assert_eq!(rt.state.grid.validation_error(), Some("Must be an integer"));
+    assert_eq!(rt.state.rows[0].qty, "10");
+
+    // 3. Cancel invalid edit, select rows 1..=3, shrink rows to 2, and copy/cut/clear without panic.
+    rt.key(KeyEvent::from(Key::Escape));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.grid.table_mut().cells_mut().select(CellCoord::new(1, 1));
+        s.grid.table_mut().cells_mut().extend_to(CellCoord::new(3, 2));
+        s.rows.truncate(2);
+    });
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods::CMD });
+    settle(&mut rt);
+    let copied = rt.take_copy_request().expect("clamped copy succeeds after row shrink");
+    assert_eq!(copied.content().text(), "Item 1	20");
+
+    rt.key(KeyEvent::from(Key::Delete));
+    settle(&mut rt);
+    assert_eq!(rt.state.rows[1].name, "");
+    assert_eq!(rt.state.rows[1].qty, "");
 }

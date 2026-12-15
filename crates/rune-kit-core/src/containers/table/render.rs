@@ -72,7 +72,7 @@ pub(super) fn build_row_el(
     let mut r = rune_headless::table::aria_row(
         row().key(id.to_owned()),
         Some(selected),
-        Some(i + 1),
+        Some(i + 2),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
     .w_full();
@@ -216,7 +216,7 @@ pub(super) fn header_row(
         rule = rule.paint_order(1);
     }
     let mut h = bind.bind_header_row_layout(
-        rune_headless::table::aria_row(row().key("header"), None, None, None)
+        rune_headless::table::aria_row(row().key("header"), None, Some(1), None)
             .w_full()
             .h(style.header_height)
             .child(rule),

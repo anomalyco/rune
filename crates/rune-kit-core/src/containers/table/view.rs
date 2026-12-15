@@ -377,7 +377,7 @@ impl TableCore {
             col().key(state.key.clone()),
             role,
             None,
-            Some(count),
+            Some(count + 1),
             Some(col_count),
         )
         .focusable(true)

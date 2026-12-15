@@ -8,15 +8,41 @@ use rune_headless::table::{
 };
 
 use super::view::{
-    CommitBatchFn, CommitCellFn, EditableFn, EditableGrid, ValidateFn, dispatch_commit_batch,
-    dispatch_commit_single,
+    CommitBatchFn, CommitCellFn, EditableFn, EditableGrid, GetMutFn, LenFn, RowIdFn, SelectFn,
+    ValidateFn, dispatch_commit_batch, dispatch_commit_single,
 };
 use super::{
-    CellCoord, EditableGridStyle, GridColumn, GridCommitKind, GridEditKeyAction, GridEditState,
-    GridEditorKeyOutcome, GridMove,
+    CellCoord, EditableGridStyle, GridColumn, GridCommitKind, GridCommitOutcome, GridEditKeyAction,
+    GridEditState, GridEditorKeyOutcome, GridMove,
 };
 use crate::containers::table::{Cell, CellContent, SortDir};
 use crate::{Kit, TextInput};
+
+struct EditorHooks<S> {
+    vis_cols: Rc<[GridColumn]>,
+    get_mut: GetMutFn<S>,
+    len: LenFn<S>,
+    row_id: RowIdFn<S>,
+    validate: Option<ValidateFn<S>>,
+    on_commit_cell: Option<CommitCellFn<S>>,
+    on_commit_batch: Option<CommitBatchFn<S>>,
+    on_select: Option<SelectFn<S>>,
+}
+
+impl<S> Clone for EditorHooks<S> {
+    fn clone(&self) -> Self {
+        Self {
+            vis_cols: Rc::clone(&self.vis_cols),
+            get_mut: Rc::clone(&self.get_mut),
+            len: Rc::clone(&self.len),
+            row_id: Rc::clone(&self.row_id),
+            validate: self.validate.clone(),
+            on_commit_cell: self.on_commit_cell.clone(),
+            on_commit_batch: self.on_commit_batch.clone(),
+            on_select: self.on_select.clone(),
+        }
+    }
+}
 
 fn justify(e: El, align: Align) -> El {
     match align {
@@ -55,7 +81,145 @@ fn is_cell_editable<S>(
     col.is_editable() && editable_fn.as_ref().is_none_or(|f| f(s, coord, col.id()))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn commit_active_edit<S>(
+    s: &S,
+    st: &mut GridEditState,
+    after: GridMove,
+    focus_grid: bool,
+    hooks: &EditorHooks<S>,
+    tx: Option<&mut Tx>,
+) -> Option<GridCommitOutcome> {
+    let rows = (hooks.len)(s);
+    let cols = hooks.vis_cols.len();
+    let validator = |c: CellCoord, draft: &str| {
+        hooks.validate.as_ref().and_then(|v| {
+            let cid = hooks.vis_cols.get(c.col).map_or("", GridColumn::id);
+            v(s, c, cid, draft)
+        })
+    };
+    st.commit_edit(
+        rows,
+        cols,
+        after,
+        focus_grid,
+        hooks
+            .validate
+            .as_ref()
+            .map(|_| &validator as &dyn Fn(CellCoord, &str) -> Option<String>),
+        |i| (hooks.row_id)(s, i).into_owned(),
+        tx,
+    )
+}
+
+fn handle_editor_preview_key<S>(
+    s: &mut S,
+    coord: CellCoord,
+    ev: &KeyEvent,
+    hooks: &EditorHooks<S>,
+    tx: &mut Tx,
+) -> bool {
+    let rows = (hooks.len)(s);
+    let cols = hooks.vis_cols.len();
+    let mut st = std::mem::take((hooks.get_mut)(s));
+    let outcome = {
+        let s_ref: &S = s;
+        let validator = |c: CellCoord, draft: &str| {
+            hooks.validate.as_ref().and_then(|v| {
+                let cid = hooks.vis_cols.get(c.col).map_or("", GridColumn::id);
+                v(s_ref, c, cid, draft)
+            })
+        };
+        st.handle_editor_key_preview(
+            ev,
+            rows,
+            cols,
+            hooks
+                .validate
+                .as_ref()
+                .map(|_| &validator as &dyn Fn(CellCoord, &str) -> Option<String>),
+            |i| (hooks.row_id)(s_ref, i).into_owned(),
+            tx,
+        )
+    };
+    *(hooks.get_mut)(s) = st;
+    match outcome {
+        GridEditorKeyOutcome::PassToEditor => false,
+        GridEditorKeyOutcome::Consumed => true,
+        GridEditorKeyOutcome::Committed(out) => {
+            if let Some(edit) = out.edit {
+                dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+            }
+            if out.moved_to != coord
+                && let Some(sel) = &hooks.on_select
+            {
+                sel(s, out.moved_to, tx);
+            }
+            true
+        }
+    }
+}
+
+fn commit_on_editor_leave<S>(s: &mut S, coord: CellCoord, hooks: &EditorHooks<S>, tx: &mut Tx) {
+    let mut st = std::mem::take((hooks.get_mut)(s));
+    if st.editing_cell() != Some(coord) {
+        *(hooks.get_mut)(s) = st;
+        return;
+    }
+    let out = {
+        let s_ref: &S = s;
+        commit_active_edit(s_ref, &mut st, GridMove::Stay, false, hooks, Some(tx))
+    };
+    *(hooks.get_mut)(s) = st;
+    if let Some(out) = out
+        && let Some(edit) = out.edit
+    {
+        dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+    }
+}
+
+/// Validates and commits any active edit on a different cell before switching to `target`.
+/// Returns `true` when switching may proceed (no prior edit or prior edit committed cleanly), or
+/// `false` when validation rejected the commit (keeping focus on the invalid editor).
+fn commit_before_cell_switch<S>(
+    s: &mut S,
+    target: CellCoord,
+    preserve_clicked_selection: bool,
+    hooks: &EditorHooks<S>,
+    tx: &mut Tx,
+) -> bool {
+    let mut st = std::mem::take((hooks.get_mut)(s));
+    let Some(editing_coord) = st.editing_cell() else {
+        *(hooks.get_mut)(s) = st;
+        return true;
+    };
+    if editing_coord == target {
+        *(hooks.get_mut)(s) = st;
+        return true;
+    }
+    let clicked_selection = *st.cells();
+    let committed = {
+        let s_ref: &S = s;
+        commit_active_edit(s_ref, &mut st, GridMove::Stay, false, hooks, None)
+    };
+    if let Some(out) = committed {
+        if preserve_clicked_selection {
+            *st.table_mut().cells_mut() = clicked_selection;
+            st.table_mut().set_focused_row(Some(target.row));
+        }
+        *(hooks.get_mut)(s) = st;
+        if let Some(edit) = out.edit {
+            dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+        }
+        true
+    } else {
+        st.table_mut().cells_mut().select(editing_coord);
+        st.table_mut().set_focused_row(Some(editing_coord.row));
+        st.focus_editor(tx);
+        *(hooks.get_mut)(s) = st;
+        false
+    }
+}
+
 fn build_inline_editor<S: 'static>(
     st: &GridEditState,
     coord: CellCoord,
@@ -63,14 +227,7 @@ fn build_inline_editor<S: 'static>(
     row_index_1based: usize,
     style: EditableGridStyle,
     kit: &Kit,
-    vis_cols: Rc<[GridColumn]>,
-    get_mut: super::view::GetMutFn<S>,
-    len: super::view::LenFn<S>,
-    row_id: super::view::RowIdFn<S>,
-    validate: Option<ValidateFn<S>>,
-    on_commit_cell: Option<CommitCellFn<S>>,
-    on_commit_batch: Option<CommitBatchFn<S>>,
-    on_select: Option<super::view::SelectFn<S>>,
+    hooks: EditorHooks<S>,
 ) -> El {
     let validation_err = st.validation_error().map(str::to_owned);
     let editor_key = st.editor_key();
@@ -88,11 +245,11 @@ fn build_inline_editor<S: 'static>(
         input = input.description(err);
     }
 
-    let get_mut_edit = Rc::clone(&get_mut);
+    let get_mut_edit = Rc::clone(&hooks.get_mut);
     input = input.on_edit(move |s: &mut S| get_mut_edit(s).editor_mut());
 
-    if let Some(val_fn) = validate.clone() {
-        let get_mut_chg = Rc::clone(&get_mut);
+    if let Some(val_fn) = hooks.validate.clone() {
+        let get_mut_chg = Rc::clone(&hooks.get_mut);
         input = input.on_change(move |s: &mut S, _| {
             let mut st = std::mem::take(get_mut_chg(s));
             {
@@ -103,97 +260,41 @@ fn build_inline_editor<S: 'static>(
         });
     }
 
-    // Key preview intercepts Escape, Enter/Shift+Enter, and Tab/Shift+Tab before TextInput.
-    let get_mut_kp = Rc::clone(&get_mut);
-    let len_kp = Rc::clone(&len);
-    let row_id_kp = Rc::clone(&row_id);
-    let vis_kp = Rc::clone(&vis_cols);
-    let val_kp = validate.clone();
-    let cc_kp = on_commit_cell.clone();
-    let cb_kp = on_commit_batch.clone();
-    let sel_kp = on_select.clone();
+    let kp_hooks = hooks.clone();
     input = input.on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-        let rows = len_kp(s);
-        let cols = vis_kp.len();
-        let mut st = std::mem::take(get_mut_kp(s));
-        let outcome = {
-            let s_ref: &S = s;
-            let validator = |c: CellCoord, draft: &str| {
-                val_kp.as_ref().and_then(|v| {
-                    let cid = vis_kp.get(c.col).map_or("", GridColumn::id);
-                    v(s_ref, c, cid, draft)
-                })
-            };
-            st.handle_editor_key_preview(
-                ev,
-                rows,
-                cols,
-                val_kp.as_ref().map(|_| &validator as &dyn Fn(CellCoord, &str) -> Option<String>),
-                |i| row_id_kp(s_ref, i).into_owned(),
-                tx,
-            )
-        };
-        *get_mut_kp(s) = st;
-        match outcome {
-            GridEditorKeyOutcome::PassToEditor => false,
-            GridEditorKeyOutcome::Consumed => true,
-            GridEditorKeyOutcome::Committed(out) => {
-                if let Some(edit) = out.edit {
-                    dispatch_commit_single(s, edit, &cc_kp, &cb_kp, tx);
-                }
-                if out.moved_to != coord
-                    && let Some(sel) = &sel_kp
-                {
-                    sel(s, out.moved_to, tx);
-                }
-                true
-            }
-        }
+        handle_editor_preview_key(s, coord, ev, &kp_hooks, tx)
     });
 
-    // Blur commits the active draft without stealing focus back to the grid.
-    let get_mut_blur = Rc::clone(&get_mut);
-    let len_blur = Rc::clone(&len);
-    let row_id_blur = Rc::clone(&row_id);
-    let vis_blur = Rc::clone(&vis_cols);
-    let val_blur = validate;
-    let cc_blur = on_commit_cell;
-    let cb_blur = on_commit_batch;
     input = input.on_blur(move |s: &mut S, tx: &mut Tx| {
-        let rows = len_blur(s);
-        let cols = vis_blur.len();
-        let mut st = std::mem::take(get_mut_blur(s));
-        if !st.is_editing() {
-            *get_mut_blur(s) = st;
-            return;
-        }
-        let out = {
-            let s_ref: &S = s;
-            let validator = |c: CellCoord, draft: &str| {
-                val_blur.as_ref().and_then(|v| {
-                    let cid = vis_blur.get(c.col).map_or("", GridColumn::id);
-                    v(s_ref, c, cid, draft)
-                })
-            };
-            st.commit_edit(
-                rows,
-                cols,
-                GridMove::Stay,
-                false,
-                val_blur.as_ref().map(|_| &validator as &dyn Fn(CellCoord, &str) -> Option<String>),
-                |i| row_id_blur(s_ref, i).into_owned(),
-                Some(tx),
-            )
-        };
-        *get_mut_blur(s) = st;
-        if let Some(out) = out
-            && let Some(edit) = out.edit
-        {
-            dispatch_commit_single(s, edit, &cc_blur, &cb_blur, tx);
-        }
+        commit_on_editor_leave(s, coord, &hooks, tx);
     });
 
     input.build(kit).key(editor_key)
+}
+
+/// Wraps a caller-supplied custom cell editor so `Tx::focus_in`, `Escape` cancel, `Enter`/`Tab`
+/// commit & traversal, and focus-leave commit work identically to the built-in plain `TextInput`.
+fn wrap_custom_editor<S: 'static>(
+    editor_key: String,
+    coord: CellCoord,
+    custom_el: El,
+    hooks: EditorHooks<S>,
+) -> El {
+    let kp_hooks = hooks.clone();
+    row()
+        .key(editor_key)
+        .w_full()
+        .h_full()
+        .center_y()
+        .child(custom_el)
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            handle_editor_preview_key(s, coord, ev, &kp_hooks, tx)
+        })
+        .on_focus_within_change(move |s: &mut S, within, tx: &mut Tx| {
+            if !within {
+                commit_on_editor_leave(s, coord, &hooks, tx);
+            }
+        })
 }
 
 pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, k: &Kit) -> El {
@@ -210,6 +311,17 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
     );
     let col_specs: Vec<_> = grid.columns.iter().map(GridColumn::to_spec).collect();
     let vis_col_count = vis_cols.len();
+
+    let hooks = EditorHooks {
+        vis_cols: Rc::clone(&vis_cols),
+        get_mut: Rc::clone(&grid.get_mut),
+        len: Rc::clone(&grid.len),
+        row_id: Rc::clone(&grid.row_id),
+        validate: grid.validate.clone(),
+        on_commit_cell: grid.on_commit_cell.clone(),
+        on_commit_batch: grid.on_commit_batch.clone(),
+        on_select: grid.on_select.clone(),
+    };
 
     let mut headless = HeadlessTable::new(grid_key)
         .role(TableRole::Grid)
@@ -260,60 +372,12 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
 
     // Clicking another cell commits any active edit first (or blocks if invalid).
     {
-        let get_mut = Rc::clone(&grid.get_mut);
-        let len = Rc::clone(&grid.len);
-        let row_id = Rc::clone(&grid.row_id);
-        let vis = Rc::clone(&vis_cols);
-        let val_fn = grid.validate.clone();
-        let cc = grid.on_commit_cell.clone();
-        let cb = grid.on_commit_batch.clone();
-        let on_sel = grid.on_select.clone();
+        let sel_hooks = hooks.clone();
         headless = headless.on_cell_select(move |s: &mut S, coord, tx| {
-            let mut st = std::mem::take(get_mut(s));
-            if let Some(editing_coord) = st.editing_cell()
-                && editing_coord != coord
-            {
-                let clicked_selection = *st.cells();
-                let committed = {
-                    let s_ref: &S = s;
-                    let rows = len(s_ref);
-                    let cols = vis.len();
-                    let validator = |c: CellCoord, draft: &str| {
-                        val_fn.as_ref().and_then(|v| {
-                            let cid = vis.get(c.col).map_or("", GridColumn::id);
-                            v(s_ref, c, cid, draft)
-                        })
-                    };
-                    st.commit_edit(
-                        rows,
-                        cols,
-                        GridMove::Stay,
-                        false,
-                        val_fn
-                            .as_ref()
-                            .map(|_| &validator as &dyn Fn(CellCoord, &str) -> Option<String>),
-                        |i| row_id(s_ref, i).into_owned(),
-                        None,
-                    )
-                };
-                if let Some(out) = committed {
-                    *st.table_mut().cells_mut() = clicked_selection;
-                    st.table_mut().set_focused_row(Some(coord.row));
-                    *get_mut(s) = st;
-                    if let Some(edit) = out.edit {
-                        dispatch_commit_single(s, edit, &cc, &cb, tx);
-                    }
-                } else {
-                    st.table_mut().cells_mut().select(editing_coord);
-                    st.table_mut().set_focused_row(Some(editing_coord.row));
-                    st.focus_editor(tx);
-                    *get_mut(s) = st;
-                    return;
-                }
-            } else {
-                *get_mut(s) = st;
+            if !commit_before_cell_switch(s, coord, true, &sel_hooks, tx) {
+                return;
             }
-            if let Some(sel) = &on_sel {
+            if let Some(sel) = &sel_hooks.on_select {
                 sel(s, coord, tx);
             }
         });
@@ -361,17 +425,11 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
         let vis = Rc::clone(&vis_cols);
         let kit_r = Rc::clone(&kit);
         let get = Rc::clone(&grid.get);
-        let get_mut = Rc::clone(&grid.get_mut);
-        let len = Rc::clone(&grid.len);
-        let row_id = Rc::clone(&grid.row_id);
+        let row_hooks = hooks.clone();
         let cell_text = grid.cell_text.clone();
         let cell_render = grid.cell_render.clone();
         let cell_editor = grid.cell_editor.clone();
         let editable_fn = grid.editable.clone();
-        let validate = grid.validate.clone();
-        let on_commit_cell = grid.on_commit_cell.clone();
-        let on_commit_batch = grid.on_commit_batch.clone();
-        let on_select = grid.on_select.clone();
         let zebra = grid.zebra;
         headless = headless.render_row(move |s: &S, r| {
             let st = get(s);
@@ -390,27 +448,23 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
 
                 if editing == Some(coord) {
                     let is_invalid = st.validation_error().is_some();
-                    let editor_el = cell_editor
+                    let editor_el = match cell_editor
                         .as_ref()
                         .and_then(|f| f(s, coord, col.id(), st.editor(), &kit_r))
-                        .unwrap_or_else(|| {
-                            build_inline_editor(
-                                st,
-                                coord,
-                                col,
-                                r.index + 1,
-                                style,
-                                &kit_r,
-                                Rc::clone(&vis),
-                                Rc::clone(&get_mut),
-                                Rc::clone(&len),
-                                Rc::clone(&row_id),
-                                validate.clone(),
-                                on_commit_cell.clone(),
-                                on_commit_batch.clone(),
-                                on_select.clone(),
-                            )
-                        });
+                    {
+                        Some(custom) => {
+                            wrap_custom_editor(st.editor_key(), coord, custom, row_hooks.clone())
+                        }
+                        None => build_inline_editor(
+                            st,
+                            coord,
+                            col,
+                            r.index + 1,
+                            style,
+                            &kit_r,
+                            row_hooks.clone(),
+                        ),
+                    };
                     let mut cell_box = col
                         .size_el(row().h_full().center_y().clip_soft(0.0), col_w)
                         .fill(style.editing_bg)
@@ -462,23 +516,24 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                     }
                     let mut cell_el = r.cell(cell_box, vis_idx);
                     if is_cell_editable(s, &vis, coord, &editable_fn) {
-                        let get_mut_dbl = Rc::clone(&get_mut);
-                        let vis_dbl = Rc::clone(&vis);
+                        let dbl_hooks = row_hooks.clone();
                         let text_dbl = cell_text.clone();
                         let edit_dbl = editable_fn.clone();
-                        let row_id_dbl = Rc::clone(&row_id);
                         cell_el = cell_el.on_double_press(move |s: &mut S, tx: &mut Tx| {
-                            if !is_cell_editable(s, &vis_dbl, coord, &edit_dbl) {
+                            if !is_cell_editable(s, &dbl_hooks.vis_cols, coord, &edit_dbl) {
                                 return;
                             }
-                            let cid = vis_dbl[coord.col].id();
+                            if !commit_before_cell_switch(s, coord, false, &dbl_hooks, tx) {
+                                return;
+                            }
+                            let cid = dbl_hooks.vis_cols[coord.col].id();
                             let initial = text_dbl
                                 .as_ref()
                                 .map_or_else(String::new, |f| f(s, coord.row, cid));
-                            let rid = row_id_dbl(s, coord.row).into_owned();
-                            let mut st = std::mem::take(get_mut_dbl(s));
+                            let rid = (dbl_hooks.row_id)(s, coord.row).into_owned();
+                            let mut st = std::mem::take((dbl_hooks.get_mut)(s));
                             st.begin_edit(coord, initial, None, Some(&rid), Some(tx));
-                            *get_mut_dbl(s) = st;
+                            *(dbl_hooks.get_mut)(s) = st;
                         });
                     }
                     line = line.child(cell_el);
@@ -565,6 +620,8 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                     let edits = GridEditState::plan_clear_edits(
                         lo,
                         hi,
+                        rows,
+                        cols,
                         |c| is_cell_editable(s_ref, &vis, c, &editable_fn),
                         |c| {
                             vis.get(c.col)
@@ -592,6 +649,8 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                     GridEditState::plan_clear_edits(
                         lo,
                         hi,
+                        rows,
+                        cols,
                         |c| is_cell_editable(s_ref, &vis, c, &editable_fn),
                         |c| {
                             vis.get(c.col)
@@ -611,9 +670,8 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                 );
                 true
             }
-            GridEditKeyAction::PasteAt { .. } => {
+            GridEditKeyAction::PasteAt { origin, range } => {
                 *get_mut(s) = st;
-                let get_mut_p = Rc::clone(&get_mut);
                 let len_p = Rc::clone(&len);
                 let vis_p = Rc::clone(&vis);
                 let text_p = cell_text.clone();
@@ -621,12 +679,13 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                 let cc_p = on_commit_cell.clone();
                 let cb_p = on_commit_batch.clone();
                 tx.read_clipboard(move |s: &mut S, content, tx| {
-                    let rows = len_p(s);
-                    let cols = vis_p.len();
-                    let st = std::mem::take(get_mut_p(s));
                     let edits = {
                         let s_ref: &S = s;
-                        st.plan_paste_edits(
+                        let rows = len_p(s_ref);
+                        let cols = vis_p.len();
+                        GridEditState::plan_paste_edits_at(
+                            origin,
+                            range,
                             rows,
                             cols,
                             content.text(),
@@ -639,7 +698,6 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                             },
                         )
                     };
-                    *get_mut_p(s) = st;
                     dispatch_commit_batch(s, edits, GridCommitKind::Paste, &cc_p, &cb_p, tx);
                 });
                 true
