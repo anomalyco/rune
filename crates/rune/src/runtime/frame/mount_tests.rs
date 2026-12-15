@@ -471,7 +471,9 @@ fn unused_views_pay_zero_extra_commits_or_idle_wakes() {
     assert!(!anim0);
     assert_eq!(rt.stats.commits, 1, "single commit on first frame when on_mount is unused");
     assert!(!rt.tree.has_mount);
+    assert!(!rt.tree.has_unmount);
     assert!(rt.commit.mounted_seen_empty());
+    assert!(rt.commit.unmount_armed_empty());
     assert!(!rt.stale());
     assert!(!rt.needs_commit());
     assert_eq!(rt.wake_deadline(), None);
@@ -480,4 +482,347 @@ fn unused_views_pay_zero_extra_commits_or_idle_wakes() {
     assert!(!anim1);
     assert_eq!(rt.stats.commits, 1, "zero commits on idle frames");
     assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn unmount_fires_on_removal_for_typed_handler_and_any_without_size_growth() {
+    use std::cell::Cell;
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<crate::el::Handlers>() <= 128, "Handlers <= 128 B");
+    }
+
+    let tx_h = crate::TxHandler::any(|_| {});
+    let el_h = el().on_unmount_handler(tx_h.clone());
+    assert!(Rc::ptr_eq(el_h.handlers.get().unwrap().on_unmount.as_ref().unwrap(), &tx_h.0));
+
+    let any_hits = Rc::new(Cell::new(0usize));
+    let any_hits_v = Rc::clone(&any_hits);
+
+    #[derive(Default)]
+    struct S { show: bool, counter: usize, offset_x: f32, typed: usize, handler: usize, unkeyed: usize }
+    let view = move |s: &S, _: &mut Cx<S>| {
+        let hits = Rc::clone(&any_hits_v);
+        col().size(260.0, 140.0).pl(s.offset_x)
+            .child(text(format!("t={} h={} u={}", s.typed, s.handler, s.unkeyed)).key("summary"))
+            .children(s.show.then(|| {
+                col().key("wrap").size(160.0, 80.0)
+                    .on_unmount(|s: &mut S, _| s.typed += 1)
+                    .child(el().key("h-box").size(60.0, 24.0).on_unmount_handler(
+                        crate::TxHandler::new(|s: &mut S, _| s.handler += 1),
+                    ))
+                    .child(el().key("any-box").size(60.0, 24.0).on_unmount_any(move |_| {
+                        hits.set(hits.get() + 1);
+                    }))
+                    .child(el().size(40.0, 20.0).on_unmount(|s: &mut S, _| s.unkeyed += 1))
+            }))
+    };
+
+    let mut rt = Runtime::new(S { show: true, ..S::default() }, view, (260.0, 140.0), Env::default());
+    rt.frame(0.0);
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (0, 0, 0, 0));
+    assert!(rt.tree.has_unmount && !rt.commit.unmount_armed_empty());
+    assert_eq!(rt.stats.commits, 1, "arming on_unmount alone requires no extra commit");
+    assert!(rt.element_at_with(80.0, 40.0, Pick::new().interactive(true)).is_none());
+
+    // Rebuild, move, viewport resize, and scale change must not fire on_unmount.
+    rt.update(|s, _| s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.offset_x = 24.0);
+    rt.frame(1.0 / 60.0);
+    rt.set_viewport((400.0, 240.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    rt.set_viewport((400.0, 240.0), 2.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (0, 0, 0, 0));
+
+    // Removal fires all three APIs once and commits state updates in the same frame before paint.
+    rt.update(|s, tx| { s.show = false; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.typed, rt.state.handler, rt.state.unkeyed, any_hits.get()), (1, 1, 1, 1));
+    assert_eq!(element_text(&rt, "summary").as_deref(), Some("t=1 h=1 u=1"));
+    assert!(!rt.tree.has_unmount && rt.commit.unmount_armed_empty());
+
+    let commits = rt.stats.commits;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.stats.commits, commits);
+    assert_eq!(rt.state.typed, 1);
+}
+
+#[test]
+fn logical_unmount_on_exiting_and_strict_pairing_across_mid_exit_remount() {
+    struct S { show: bool, log: Vec<&'static str>, pm: usize, pu: usize, cm: usize, cu: usize }
+    let view = |s: &S, _: &mut Cx<S>| {
+        col().size(260.0, 140.0)
+            .child(el().key("btn").size(60.0, 30.0).on_press(|s: &mut S| s.show = !s.show))
+            .child(text(format!("m={}/{} u={}/{}", s.pm, s.cm, s.pu, s.cu)).key("counts"))
+            .children(s.show.then(|| {
+                col().key("panel").size(140.0, 60.0).transition(Transition::opacity())
+                    .on_mount(|s: &mut S, _| { s.pm += 1; s.log.push("+panel"); })
+                    .on_unmount(|s: &mut S, _| { s.pu += 1; s.log.push("-panel"); })
+                    .child(
+                        el().key("inner").size(80.0, 30.0)
+                            .on_mount(|s: &mut S, _| { s.cm += 1; s.log.push("+inner"); })
+                            .on_unmount(|s: &mut S, _| { s.cu += 1; s.log.push("-inner"); }),
+                    )
+            }))
+    };
+    let mut rt = Runtime::new(
+        S { show: true, log: Vec::new(), pm: 0, pu: 0, cm: 0, cu: 0 },
+        view,
+        (260.0, 140.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec!["+panel", "+inner"]);
+
+    // Click to begin animated exit: logical unmount fires immediately while panel stays Exiting.
+    let (x, y) = rt.find("btn").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+
+    let panel_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    assert!(rt.core().subtree_exiting(panel_idx), "panel is mid-exit transition");
+    assert!(rt.commit.mounted_seen_empty() && rt.commit.unmount_armed_empty());
+    assert_eq!(rt.state.log, vec!["+panel", "+inner", "-inner", "-panel"]);
+    assert_eq!(element_text(&rt, "counts").as_deref(), Some("m=1/1 u=1/1"));
+
+    // Stepping while still exiting must not re-fire on_unmount.
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.pu, rt.state.cu), (1, 1));
+
+    // Mid-exit remount re-fires on_mount and re-arms on_unmount; next hide fires strictly 1:1.
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.pm, rt.state.cm, rt.state.pu, rt.state.cu), (2, 2, 1, 1));
+
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.pm, rt.state.cm, rt.state.pu, rt.state.cu), (2, 2, 2, 2));
+    assert_eq!(
+        rt.state.log,
+        vec!["+panel", "+inner", "-inner", "-panel", "+panel", "+inner", "-inner", "-panel"]
+    );
+}
+
+#[test]
+fn unmounts_fire_in_reverse_order_ahead_of_mounts_and_respect_round_cap() {
+    #[derive(Default)]
+    struct S { show_old: bool, show_new: bool, show_self: bool, log: Vec<&'static str> }
+    let view = |s: &S, _: &mut Cx<S>| {
+        col().size(200.0, 200.0)
+            .children(s.show_old.then(|| {
+                col().key("old-wrap").size(160.0, 80.0)
+                    .child(
+                        col().key("a").size(80.0, 40.0)
+                            .on_unmount(|s: &mut S, _| s.log.push("-a"))
+                            .child(el().key("a1").size(20.0, 20.0).on_unmount(|s: &mut S, _| s.log.push("-a1")))
+                            .child(el().key("a2").size(20.0, 20.0).on_unmount(|s: &mut S, _| s.log.push("-a2"))),
+                    )
+                    .child(el().key("b").size(80.0, 40.0).on_unmount(|s: &mut S, _| s.log.push("-b")))
+            }))
+            .children(s.show_new.then(|| {
+                col().key("c").size(80.0, 40.0)
+                    .on_mount(|s: &mut S, _| s.log.push("+c"))
+                    .child(el().key("c1").size(20.0, 20.0).on_mount(|s: &mut S, _| s.log.push("+c1")))
+            }))
+            .children(s.show_self.then(|| {
+                el().key("ephemeral").size(40.0, 20.0)
+                    .on_mount(|s: &mut S, tx| { s.log.push("+self"); s.show_self = false; tx.instant(); })
+                    .on_unmount(|s: &mut S, _| s.log.push("-self"))
+            }))
+    };
+    let mut rt = Runtime::new(S { show_old: true, ..S::default() }, view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty());
+
+    rt.update(|s, tx| { s.show_old = false; s.show_new = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, vec!["-b", "-a2", "-a1", "-a", "+c", "+c1"]);
+
+    rt.state.log.clear();
+    rt.update(|s, tx| { s.show_self = true; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, vec!["+self", "-self"]);
+
+    // Chained unmounts cap at MAX_MOUNT_ROUNDS (4) per frame and finish on the next frame.
+    struct Chain { shown: usize, unmounted: Vec<usize> }
+    let chain_view = |s: &Chain, _: &mut Cx<Chain>| {
+        let mut root = col().size(200.0, 200.0);
+        for step in 0..s.shown {
+            root = root.child(
+                el().key(format!("u-{step}")).size(20.0, 20.0).on_unmount(move |s: &mut Chain, tx| {
+                    s.unmounted.push(step);
+                    if step > 0 { s.shown = s.shown.min(step - 1); tx.instant(); }
+                }),
+            );
+        }
+        root
+    };
+    let mut crt = Runtime::new(Chain { shown: 6, unmounted: Vec::new() }, chain_view, (200.0, 200.0), Env::default());
+    crt.frame(0.0);
+    crt.update(|s, tx| { s.shown = 5; tx.instant(); });
+    crt.frame(1.0 / 60.0);
+    assert_eq!(crt.state.unmounted, vec![5, 4, 3, 2], "chained unmounts cap at 4 rounds");
+    assert!(crt.core().mounts_pending() && crt.core().layout_settle_pending());
+
+    crt.frame(1.0 / 60.0);
+    assert_eq!(crt.state.unmounted, vec![5, 4, 3, 2, 1, 0]);
+    assert!(!crt.core().mounts_pending() && crt.commit.unmount_armed_empty());
+}
+
+#[test]
+fn unmount_refreshes_latest_closure_disarms_on_removal_and_works_with_memo() {
+    struct S { show: bool, attach: bool, version: usize, other: usize, fired: Vec<usize>, memo_u: usize }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let version = s.version;
+        col().size(200.0, 120.0).child(text(format!("other={}", s.other))).children(s.show.then(|| {
+            let mut live = el().key("live").size(80.0, 30.0);
+            if s.attach {
+                live = live.on_unmount(move |s: &mut S, _| s.fired.push(version));
+            }
+            col().key("group").size(160.0, 80.0).child(live).child(crate::memo("memo-u", 1u32, || {
+                el().key("memo-card").size(80.0, 30.0).on_unmount(|s: &mut S, _| s.memo_u += 1)
+            }))
+        }))
+    };
+    let mut rt = Runtime::new(
+        S { show: true, attach: true, version: 1, other: 0, fired: Vec::new(), memo_u: 0 },
+        view,
+        (200.0, 120.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| { s.version = 2; s.other += 1; });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.version = 3);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.fired.is_empty() && rt.state.memo_u == 0);
+
+    rt.update(|s, tx| { s.show = false; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fired, vec![3], "latest on_unmount closure must run");
+    assert_eq!(rt.state.memo_u, 1, "memoized element fires on_unmount once");
+
+    // Removing on_unmount while live disarms cleanly without firing.
+    rt.update(|s, tx| { s.show = true; s.attach = true; s.version = 4; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.attach = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fired, vec![3]);
+    rt.update(|s, tx| { s.show = false; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fired, vec![3], "disarmed element must not fire on unmount");
+    assert_eq!(rt.state.memo_u, 2, "remounted memo fires on_unmount again");
+}
+
+#[test]
+fn unmount_honors_live_only_local_only_and_panic_recovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::{App, AppSpec, PanicPhase, SharedWindowSpec};
+
+    // 1. tx.live_only() skips follow-up commit while updating Live, wakes, and scroll.
+    struct LiveS { show: bool, alpha: Live<f32>, unmounts: usize }
+    let live_view = |s: &LiveS, _: &mut Cx<LiveS>| {
+        let alpha = s.alpha.clone();
+        col().size(240.0, 160.0)
+            .child(col().key("scroller").size(200.0, 80.0).scroll(ScrollSpec::default()).child(el().size(200.0, 400.0)))
+            .children(s.show.then(|| {
+                el().key("panel").size(120.0, 40.0).on_unmount(move |s: &mut LiveS, tx: &mut Tx| {
+                    s.unmounts += 1;
+                    alpha.set(0.25);
+                    tx.wake_after(Duration::from_millis(50));
+                    tx.scroll_to_y("scroller", 90.0);
+                    tx.live_only();
+                })
+            }))
+    };
+    let mut lrt = Runtime::new(LiveS { show: true, alpha: Live::new(1.0), unmounts: 0 }, live_view, (240.0, 160.0), Env::default());
+    lrt.frame(0.0);
+    let commits0 = lrt.stats.commits;
+    lrt.update(|s, tx| { s.show = false; tx.instant(); });
+    lrt.frame(1.0 / 60.0);
+    assert_eq!(lrt.state.unmounts, 1);
+    assert_eq!(lrt.stats.commits, commits0 + 1, "tx.live_only skips follow-up commit");
+    assert!((lrt.state.alpha.get() - 0.25).abs() < 1e-4 && lrt.wake_deadline().is_some());
+    let sid = lrt.tree.id_of_path("#0/scroller").unwrap();
+    let off = lrt.scroll.scrolls.get(&sid).map(|s| s.offset).unwrap_or(0.0);
+    assert!((off - 90.0).abs() < 1.0, "scroll ran under live_only (got {off})");
+
+    // 2. tx.local_only() and El::local_only(true) keep unmount commits local to the active window.
+    struct SharedS { show_tx: bool, show_el: bool, show_sh: bool, hits: usize }
+    fn view_a(s: &SharedS, _: &mut Cx<SharedS>) -> El {
+        col().size(200.0, 120.0)
+            .child(el().key(format!("hits-{}", s.hits)).size(60.0, 20.0))
+            .children(s.show_tx.then(|| {
+                el().key("tx-local").size(40.0, 20.0).on_unmount(|s: &mut SharedS, tx| { s.hits += 1; tx.local_only(); })
+            }))
+            .children(s.show_el.then(|| {
+                el().key("el-local").size(40.0, 20.0).local_only(true).on_unmount(|s: &mut SharedS, _| s.hits += 1)
+            }))
+            .children(s.show_sh.then(|| {
+                el().key("shared").size(40.0, 20.0).on_unmount(|s: &mut SharedS, _| s.hits += 1)
+            }))
+    }
+    fn view_b(s: &SharedS, _: &mut Cx<SharedS>) -> El { el().size(200.0, 120.0).child(text(format!("h={}", s.hits))) }
+    let wakes_b = Arc::new(AtomicUsize::new(0));
+    let w_b = { let w = Arc::clone(&wakes_b); Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }) };
+    let shared = SharedState::empty();
+    let rt_a = Runtime::new(SharedS { show_tx: true, show_el: true, show_sh: true, hits: 0 }, view_a, (200.0, 120.0), Env::new(true, 1.0));
+    let mut host_a = HostRuntime::from_owned_with_shared(Box::new(rt_a), Rc::clone(&shared), Arc::new(|| {}), SharedWindowDefaults::default());
+    let spec_b = SharedWindowSpec::new("peer", "Peer", (200.0, 120.0), view_b);
+    let mut host_b = HostRuntime::Shared(shared_runtime_for_spec(&spec_b, Rc::clone(&shared), (200.0, 120.0), Env::new(true, 1.0), w_b, None, false));
+    host_a.with_driver(&mut |c, a| { c.frame(a, 0.0); });
+    host_b.with_driver(&mut |c, a| { c.frame(a, 0.0); });
+
+    host_a.update(|s, tx| { s.show_tx = false; tx.instant(); tx.local_only(); });
+    host_a.with_driver(&mut |c, a| { c.frame(a, 1.0 / 60.0); });
+    assert_eq!(host_a.with_state_ref(|s| s.hits), 1);
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 0);
+    assert!(!host_b.is_shared_stale());
+
+    host_a.update(|s, tx| { s.show_el = false; tx.instant(); tx.local_only(); });
+    host_a.with_driver(&mut |c, a| { c.frame(a, 1.0 / 60.0); });
+    assert_eq!(host_a.with_state_ref(|s| s.hits), 2);
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 0);
+    assert!(!host_b.is_shared_stale());
+
+    host_a.update(|s, tx| { s.show_sh = false; tx.instant(); tx.local_only(); });
+    host_a.with_driver(&mut |c, a| { c.frame(a, 1.0 / 60.0); });
+    assert_eq!(host_a.with_state_ref(|s| s.hits), 3);
+    assert_eq!(wakes_b.load(Ordering::Relaxed), 1);
+    assert!(host_b.is_shared_stale());
+
+    // 3. Panic recovery catches on_unmount panic, drops Tx, reports key context, and shows fallback.
+    struct PanicS { show: bool, sibling_ran: bool }
+    let spec = AppSpec::new("unmount-panic", (320.0, 200.0), || PanicS { show: true, sibling_ran: false }, |s: &PanicS, _| {
+        col().size(320.0, 200.0)
+            .child(el().key("sibling").size(40.0, 20.0).on_unmount(|s: &mut PanicS, _| s.sibling_ran = true))
+            .children(s.show.then(|| {
+                el().key("doomed").size(80.0, 40.0).on_unmount(|_: &mut PanicS, tx| {
+                    tx.copy("unmount dropped");
+                    panic!("unmount exploded");
+                })
+            }))
+    });
+    let mut prt = App::new(spec).recover_panics(true).headless_runtime((320.0, 200.0), Env::default());
+    prt.frame(0.0);
+    prt.update(|s, tx| { s.show = false; tx.instant(); });
+    prt.frame(1.0 / 60.0);
+
+    assert!(prt.find("rune-panic-fallback").is_some(), "panic fallback UI must mount");
+    assert!(prt.copy_request.is_none(), "panicking on_unmount Tx::copy must be dropped");
+    assert!(!prt.state.sibling_ran, "fallback replacement must not run sibling on_unmount");
+    let report = prt.panic_report().expect("unmount panic report");
+    assert_eq!(report.phase(), PanicPhase::Handler);
+    assert_eq!(report.message(), "unmount exploded");
+    assert_eq!(report.context(), Some("element=doomed"));
+    assert_eq!(report.count(), 1);
 }

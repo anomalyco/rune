@@ -1,10 +1,22 @@
 //! Per-node callback reports a commit keeps between frames: what `El::on_layout`,
-//! `El::on_screen_layout`, `El::on_drawn_layout`, `El::on_visible` and `El::on_mount` last saw.
+//! `El::on_screen_layout`, `El::on_drawn_layout`, `El::on_visible`, `El::on_mount`, and
+//! `El::on_unmount` last saw.
 use super::*;
 
 type LayoutMap = HashMap<NodeId, ([f32; 4], u32)>;
 type DrawnMap = HashMap<NodeId, ([f32; 4], [f32; 4], u32)>;
 type VisibleMap = HashMap<NodeId, visible::VisibleState>;
+type UnmountMap = HashMap<NodeId, ArmedUnmount>;
+
+/// Armed `El::on_unmount` registration for a currently live (non-exiting, non-unmounted) node.
+#[derive(Clone)]
+pub(in crate::runtime) struct ArmedUnmount {
+    pub(in crate::runtime) handler: crate::el::PressFn,
+    pub(in crate::runtime) local_only: bool,
+    pub(in crate::runtime) order: usize,
+    pub(in crate::runtime) key: types::NodeKey,
+    pub(in crate::runtime) path: types::NodePath,
+}
 
 /// One commit's per-node report: what the last frame sent, and the emptied map the next frame
 /// fills. The pair swaps between frames, so a frame reuses the previous frame's allocations.
@@ -18,6 +30,12 @@ impl<V> Fired<V> {
     #[inline]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
         self.last.is_empty()
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn any_key(&self, mut f: impl FnMut(&NodeId) -> bool) -> bool {
+        self.last.keys().any(&mut f)
     }
 
     #[inline]
@@ -235,6 +253,27 @@ impl CommitState {
         self.mounted_seen = seen;
         prev.clear();
         self.mounted_seen_spare = prev;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn unmount_armed_empty(&self) -> bool {
+        self.unmount_armed.is_empty()
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn any_unmount_armed(&self, f: impl FnMut(&NodeId) -> bool) -> bool {
+        self.unmount_armed.any_key(f)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_unmount_armed(&mut self) -> (UnmountMap, UnmountMap) {
+        self.unmount_armed.take()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_unmount_armed(&mut self, armed: UnmountMap, prev: UnmountMap) {
+        self.unmount_armed.set(armed, prev)
     }
 
     #[inline]

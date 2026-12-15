@@ -552,7 +552,7 @@ impl Tx {
     /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
     /// event or frame with multiple handlers stays local only if every handler that ran asked for
     /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
-    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    /// `on_mount`, `on_unmount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
     ///
     /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
     /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
