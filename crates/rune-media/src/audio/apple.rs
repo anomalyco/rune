@@ -89,12 +89,6 @@ impl QueueSignal {
         if self.pool.stopping.load(Ordering::Acquire) {
             return;
         }
-        #[cfg(target_os = "ios")]
-        if reason == RebindReason::MediaServicesReset {
-            self.pool
-                .interruption_state
-                .store(INTERRUPTION_NONE, Ordering::Release);
-        }
         self.pool.rebind_reason.store(reason as u8, Ordering::Release);
         self.pool.ready.notify_all();
     }
@@ -622,6 +616,26 @@ impl SinkDevice for CoreAudioSink {
                 .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
         }
         Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), SinkError> {
+        #[cfg(target_os = "ios")]
+        if self
+            .pool
+            .interruption_state
+            .compare_exchange(
+                INTERRUPTION_HOLDING,
+                INTERRUPTION_NONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Err(SinkError::Rebind(
+                "resuming iOS audio output after interruption".to_owned(),
+            ));
+        }
+        self.check_rebind()
     }
 
     fn pace(&self) -> Duration {
