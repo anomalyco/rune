@@ -370,20 +370,29 @@ fn grid_edit_state_virtual_cell_traversal_validation_and_focus_in_runtime() {
 }
 
 #[test]
-fn grid_edit_state_clamps_copy_cut_clear_and_paste_when_rows_shrink() {
+fn grid_edit_state_intersects_copy_cut_clear_and_paste_when_rows_shrink() {
     let mut grid = GridEditState::new().key("shrink");
     // Selection spans rows 1..=5, cols 0..=2 on a 6x3 grid.
     grid.table_mut().cells_mut().select(CellCoord::new(1, 0));
     grid.table_mut().cells_mut().extend_to(CellCoord::new(5, 2));
 
-    // After rows shrink to 2x2, clamped range stays strictly within 0..2 x 0..2.
+    let data = [["r0c0", "r0c1"], ["r1c0", "r1c1"]];
+
+    // Partial overlap after shrinking to 2x2 intersects to surviving cells (1,0)..=(1,1).
     assert_eq!(
         grid.clamped_selection_range(2, 2),
         Some((CellCoord::new(1, 0), CellCoord::new(1, 1)))
     );
+    assert_eq!(
+        grid.copy_selection_tsv(2, 2, |c| data[c.row][c.col].to_owned()),
+        Some("r1c0\tr1c1".to_owned())
+    );
     assert_eq!(grid.clamped_selection_range(0, 2), None);
+    assert_eq!(
+        grid.copy_selection_tsv(0, 2, |_| panic!("empty grid must not invoke cell reader")),
+        None
+    );
 
-    let data = [["r0c0", "r0c1"], ["r1c0", "r1c1"]];
     let clear_edits = GridEditState::plan_clear_edits(
         CellCoord::new(1, 0),
         CellCoord::new(5, 2),
@@ -400,22 +409,41 @@ fn grid_edit_state_clamps_copy_cut_clear_and_paste_when_rows_shrink() {
         ]
     );
 
-    // Pasting against captured out-of-bounds coordinates after shrink re-clamps without panicking.
-    let paste_edits = GridEditState::plan_paste_edits_at(
+    // Completely deleted selection/targets are dropped as no-ops without touching surviving cells.
+    grid.table_mut().cells_mut().select(CellCoord::new(4, 0));
+    grid.table_mut().cells_mut().extend_to(CellCoord::new(5, 1));
+    assert_eq!(grid.clamped_selection_range(2, 2), None);
+    assert_eq!(
+        grid.copy_selection_tsv(2, 2, |_| panic!("deleted selection must not invoke cell reader")),
+        None
+    );
+    assert!(GridEditState::plan_clear_edits(
+        CellCoord::new(4, 0),
+        CellCoord::new(5, 1),
+        2,
+        2,
+        |_| true,
+        |_| panic!("deleted clear range must not invoke cell reader"),
+    )
+    .is_empty());
+    assert!(GridEditState::plan_paste_edits_at(
         CellCoord::new(4, 2),
         Some((CellCoord::new(4, 2), CellCoord::new(5, 2))),
         2,
         2,
         "new",
         |_| true,
-        |c| data[c.row][c.col].to_owned(),
-    );
-    assert_eq!(
-        paste_edits,
-        vec![GridCellEdit {
-            coord: CellCoord::new(1, 1),
-            previous: "r1c1".into(),
-            value: "new".into(),
-        }]
-    );
+        |_| panic!("deleted paste range must not invoke cell reader"),
+    )
+    .is_empty());
+    assert!(GridEditState::plan_paste_edits_at(
+        CellCoord::new(4, 0),
+        None,
+        2,
+        2,
+        "new",
+        |_| true,
+        |_| panic!("deleted paste origin must not invoke cell reader"),
+    )
+    .is_empty());
 }

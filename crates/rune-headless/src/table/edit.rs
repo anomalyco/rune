@@ -173,15 +173,15 @@ impl GridEditState {
             .or_else(|| self.table.active_cell().map(|c| (c, c)))
     }
 
-    /// Like [`Self::selection_range`], clamped safely into `0..rows × 0..cols` (returning `None`
-    /// when `rows == 0 || cols == 0`).
+    /// Intersects [`Self::selection_range`] with `0..rows × 0..cols`, returning `None` when the
+    /// grid is empty or when all selected rows/columns lie outside the current bounds.
     pub fn clamped_selection_range(
         &self,
         rows: usize,
         cols: usize,
     ) -> Option<(CellCoord, CellCoord)> {
         let (a, b) = self.selection_range()?;
-        clamp_cell_range(a, b, rows, cols)
+        intersect_cell_range(a, b, rows, cols)
     }
 
     /// Selects a single cell `coord`, cancelling any active edit on a different cell.
@@ -484,27 +484,42 @@ impl GridEditState {
             return GridEditKeyAction::Ignored;
         }
 
-        // Delete / Backspace clear editable cells in the current clamped selection range.
+        let target_range = if self.selection_range().is_some() {
+            self.clamped_selection_range(rows, cols)
+        } else {
+            Some((cur, cur))
+        };
+
+        // Delete / Backspace clear editable cells in the intersected selection range.
         if no_cmd && matches!(ev.key, Key::Delete | Key::Backspace) {
-            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
-            return GridEditKeyAction::ClearRange(lo, hi);
+            return match target_range {
+                Some((lo, hi)) => GridEditKeyAction::ClearRange(lo, hi),
+                None => GridEditKeyAction::Ignored,
+            };
         }
 
         // Clipboard shortcuts: Copy (Cmd/Ctrl+C), Cut (Cmd/Ctrl+X), Paste (Cmd/Ctrl+V / Shift+Insert).
         if ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
-            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
-            return GridEditKeyAction::CopyRange(lo, hi);
+            return match target_range {
+                Some((lo, hi)) => GridEditKeyAction::CopyRange(lo, hi),
+                None => GridEditKeyAction::Ignored,
+            };
         }
         if ev.is_command('x') && !ev.mods.shift && !ev.mods.alt {
-            let (lo, hi) = self.clamped_selection_range(rows, cols).unwrap_or((cur, cur));
-            return GridEditKeyAction::CutRange(lo, hi);
+            return match target_range {
+                Some((lo, hi)) => GridEditKeyAction::CutRange(lo, hi),
+                None => GridEditKeyAction::Ignored,
+            };
         }
         if (ev.is_command('v') && !ev.mods.shift && !ev.mods.alt)
             || (ev.key == Key::Insert && ev.mods.shift && no_cmd)
         {
-            return GridEditKeyAction::PasteAt {
-                origin: cur,
-                range: self.clamped_selection_range(rows, cols),
+            return match target_range {
+                Some((lo, hi)) => GridEditKeyAction::PasteAt {
+                    origin: lo,
+                    range: Some((lo, hi)),
+                },
+                None => GridEditKeyAction::Ignored,
             };
         }
 
@@ -525,14 +540,21 @@ impl GridEditState {
         GridEditKeyAction::Ignored
     }
 
-    /// Serializes the active selection range (or active cell) into 2D TSV text using `cell_text`.
-    pub fn copy_selection_tsv(&self, cell_text: impl FnMut(CellCoord) -> String) -> Option<String> {
-        let (lo, hi) = self.selection_range()?;
+    /// Serializes the active selection range intersected with `0..rows × 0..cols` into 2D TSV text
+    /// using `cell_text`. Returns `None` when no selection exists or the selected rows/columns lie
+    /// completely outside the current grid bounds.
+    pub fn copy_selection_tsv(
+        &self,
+        rows: usize,
+        cols: usize,
+        cell_text: impl FnMut(CellCoord) -> String,
+    ) -> Option<String> {
+        let (lo, hi) = self.clamped_selection_range(rows, cols)?;
         Some(format_tsv_range(lo, hi, cell_text))
     }
 
     /// Computes atomic [`GridCellEdit`] updates for pasting `tsv` into the current selection
-    /// (filtering out non-editable cells and unchanged values).
+    /// intersected with `0..rows × 0..cols` (filtering out non-editable cells and unchanged values).
     pub fn plan_paste_edits(
         &self,
         rows: usize,
@@ -554,8 +576,8 @@ impl GridEditState {
     }
 
     /// Computes atomic [`GridCellEdit`] updates for pasting `tsv` at explicit captured `origin`
-    /// and optional inclusive `range` coordinates (re-clamped safely into `0..rows × 0..cols`),
-    /// filtering out non-editable cells and unchanged values.
+    /// and optional inclusive `range` coordinates intersected with `0..rows × 0..cols`, discarding
+    /// the paste as a no-op when the target rows/columns have been deleted.
     pub fn plan_paste_edits_at(
         origin: CellCoord,
         range: Option<(CellCoord, CellCoord)>,
@@ -568,9 +590,21 @@ impl GridEditState {
         if rows == 0 || cols == 0 {
             return Vec::new();
         }
-        let clamped_origin = CellCoord::new(origin.row.min(rows - 1), origin.col.min(cols - 1));
-        let clamped_range = range.and_then(|(a, b)| clamp_cell_range(a, b, rows, cols));
-        plan_tsv_paste_in_range(clamped_origin, clamped_range, rows, cols, tsv)
+        let (anchor, intersected_range) = match range {
+            Some((a, b)) => {
+                let Some((lo, hi)) = intersect_cell_range(a, b, rows, cols) else {
+                    return Vec::new();
+                };
+                (lo, Some((lo, hi)))
+            }
+            None => {
+                if origin.row >= rows || origin.col >= cols {
+                    return Vec::new();
+                }
+                (origin, None)
+            }
+        };
+        plan_tsv_paste_in_range(anchor, intersected_range, rows, cols, tsv)
             .into_iter()
             .filter(|(coord, _)| editable(*coord))
             .filter_map(|(coord, value)| {
@@ -581,7 +615,7 @@ impl GridEditState {
     }
 
     /// Computes atomic [`GridCellEdit`] updates that clear every non-empty editable cell in the
-    /// inclusive range `(lo, hi)`, clamped safely into `0..rows × 0..cols`.
+    /// intersection of `(lo, hi)` with `0..rows × 0..cols` (returning empty when disjoint).
     pub fn plan_clear_edits(
         lo: CellCoord,
         hi: CellCoord,
@@ -590,7 +624,7 @@ impl GridEditState {
         editable: impl Fn(CellCoord) -> bool,
         mut current_value: impl FnMut(CellCoord) -> String,
     ) -> Vec<GridCellEdit> {
-        let Some((lo, hi)) = clamp_cell_range(lo, hi, rows, cols) else {
+        let Some((lo, hi)) = intersect_cell_range(lo, hi, rows, cols) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -610,7 +644,9 @@ impl GridEditState {
     }
 }
 
-fn clamp_cell_range(
+/// Intersects inclusive cell rectangle `a..=b` with `0..rows × 0..cols`, returning `None` when
+/// the grid is empty or the rectangle lies completely outside the current bounds.
+fn intersect_cell_range(
     a: CellCoord,
     b: CellCoord,
     rows: usize,
@@ -619,11 +655,12 @@ fn clamp_cell_range(
     if rows == 0 || cols == 0 {
         return None;
     }
-    let max_r = rows - 1;
-    let max_c = cols - 1;
-    let r_lo = a.row.min(b.row).min(max_r);
-    let r_hi = a.row.max(b.row).min(max_r);
-    let c_lo = a.col.min(b.col).min(max_c);
-    let c_hi = a.col.max(b.col).min(max_c);
+    let r_lo = a.row.min(b.row);
+    let c_lo = a.col.min(b.col);
+    if r_lo >= rows || c_lo >= cols {
+        return None;
+    }
+    let r_hi = a.row.max(b.row).min(rows - 1);
+    let c_hi = a.col.max(b.col).min(cols - 1);
     Some((CellCoord::new(r_lo, c_lo), CellCoord::new(r_hi, c_hi)))
 }
