@@ -250,7 +250,7 @@ fn run_child_case(case: &str) {
 
 #[test]
 fn layer_effects_hook_isolation_matrix() {
-    if let Ok(case) = rune::env::var(CHILD_ENV) {
+    if let Some(case) = rune::env::var(CHILD_ENV) {
         run_child_case(&case);
         return;
     }
