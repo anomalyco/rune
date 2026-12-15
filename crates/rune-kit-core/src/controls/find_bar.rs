@@ -581,7 +581,7 @@ impl FindBar {
             .variant(self.close_variant);
         match self.close_skin {
             Some(CloseSkin::Fixed(skin)) => close = close.skin(skin),
-            Some(CloseSkin::With(f)) => close = close.skin_with(move |s| f(s)),
+            Some(CloseSkin::With(f)) => close = close.skin_with(f),
             None => {}
         }
 
