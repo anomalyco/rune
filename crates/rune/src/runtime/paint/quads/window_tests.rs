@@ -231,6 +231,36 @@ fn windowed_entry_unit_matrix_rejects_unsafe_and_preserves_unwindowed_donor() {
     let (_, mhd_all, _) = band_pen_metrics(&long_layout, (0, 1), [12.0, 24.0], 1.0, 1.0, Some(true));
     assert_eq!(mhd_all[0], 0.0, "full 88 KiB line exceeds MAX_PEN_COORD");
     assert!(mhd_win[0] > 0.0, "windowed pen metrics preserve non-zero clearance for visible glyphs");
+
+    // Mono-centred runs must include `mono_center_shift_px` when evaluating `x_half_dist`: if a
+    // shifted glyph lands on a quarter-pixel discontinuity `31.5 / 256`, `min_half_dist[0]` must
+    // collapse to `0.0` rather than falsely passing with the unshifted pen.
+    let mono_layout = ts.layout_rich("a日本ﾊb", &[], TextStyle::new(14.0, 400.0).mono(), 1.0, None);
+    if let Some(line) = mono_layout.get(0) {
+        let mut shifted_pen: Option<(f32, f32)> = None;
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let shift_x = crate::text::mono_center_shift_px(gr.style().brush.0, gr.run().font_size());
+            if shift_x != 0.0 {
+                if let Some(g) = gr.glyphs().next() {
+                    shifted_pen = Some((gr.offset() + g.x + shift_x, shift_x));
+                }
+                if shifted_pen.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some((pen_x, shift_x)) = shifted_pen {
+            let origin_on_edge = 16.0 + (31.5 / 256.0) - pen_x;
+            let (_, mhd_shifted, _) =
+                band_pen_metrics_in_x(&mono_layout, (0, 1), [origin_on_edge, 24.0], 1.0, 1.0, Some(true), None);
+            assert!(
+                mhd_shifted[0] < 1e-4,
+                "mono-centred glyph (shift_x={shift_x}) on quarter-px boundary must report ~0 clearance, got {}",
+                mhd_shifted[0]
+            );
+        }
+    }
 }
 
 /// Runtime checks for widening `clip[2]`, horizontal `single_line_scroll`, and `LoopSpec::slide`.

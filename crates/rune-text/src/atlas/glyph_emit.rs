@@ -7,6 +7,8 @@ use crate::*;
 
 #[doc(hidden)]
 pub use lines::band_glyphs_exceed;
+#[doc(hidden)]
+pub use lines::certified_run_x_limits;
 pub(super) use lines::first_line_in_band;
 
 /// Positions a device pixel that the glyphs of a gliding box draw at down the screen

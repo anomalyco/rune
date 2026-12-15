@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::{Face, line_glyph_bytes};
 use crate::*;
 
-pub(super) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32) -> usize {
+pub(in crate::atlas) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32) -> usize {
     let mut lo = 0;
     if band_start > 0.0 {
         let mut hi = layout.len();
@@ -55,6 +55,63 @@ pub fn band_glyphs_exceed(layout: &Layout<Ink>, lines: Range<usize>, limit: usiz
         }
     }
     false
+}
+
+/// Computes certified raster-space horizontal pen limits `(xb_lo, xb_hi)` for `glyph_run` from
+/// its font's `head` table bounding box (`x_min`/`x_max`, scaled by `font_size * k / upem`,
+/// plus oblique shear, synthetic bold, and `extra_pad`), so any glyph with `px < xb_lo || px > xb_hi`
+/// cannot intersect `x_band`. Returns `None` when `head` bounds are unavailable, non-finite, or
+/// non-outline colour bitmaps apply so the caller falls back cleanly to unculled emission.
+#[doc(hidden)]
+pub fn certified_run_x_limits(
+    glyph_run: &parley::GlyphRun<'_, Ink>,
+    k: f32,
+    extra_pad: f32,
+    x_band: &Range<f32>,
+) -> Option<(f32, f32)> {
+    use skrifa::raw::TableProvider;
+    if !x_band.start.is_finite() || !x_band.end.is_finite() || !k.is_finite() || k <= 0.0 {
+        return None;
+    }
+    let run = glyph_run.run();
+    let font = run.font();
+    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    if font_ref.table_data(skrifa::Tag::new(b"CBDT")).is_some()
+        || font_ref.table_data(skrifa::Tag::new(b"sbix")).is_some()
+    {
+        return None;
+    }
+    let head = font_ref.head().ok()?;
+    let upem = head.units_per_em();
+    let (x_min, x_max) = (head.x_min(), head.x_max());
+    if upem == 0 || x_min > x_max || (x_min == 0 && x_max == 0) {
+        return None;
+    }
+    let ppem = run.font_size() * k;
+    let scale = ppem / f32::from(upem);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let var_scale = if run.normalized_coords().is_empty() { 1.0 } else { 2.0 };
+    let x_min_px = f32::from(x_min) * scale * var_scale;
+    let x_max_px = f32::from(x_max) * scale * var_scale;
+    let skew_pad = if run.synthesis().skew().is_some() {
+        let y_ext = f32::from(head.y_min().unsigned_abs().max(head.y_max().unsigned_abs()));
+        y_ext * scale * var_scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
+    } else {
+        0.0
+    };
+    let bold_pad = if glyph_run.style().brush.0 & crate::raster::synthetic_bold::SYNTHETIC_BOLD != 0 {
+        0.08 * ppem + 2.0
+    } else {
+        0.0
+    };
+    let pad = extra_pad.max(0.0) + skew_pad + bold_pad + 4.0;
+    let right_overhang = x_max_px.max(0.0) + pad;
+    let left_overhang = (-x_min_px).max(0.0) + pad;
+    let xb_lo = x_band.start - right_overhang;
+    let xb_hi = x_band.end + left_overhang;
+    (xb_lo.is_finite() && xb_hi.is_finite()).then_some((xb_lo, xb_hi))
 }
 
 impl TextSystem {
@@ -205,7 +262,7 @@ impl TextSystem {
                 let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
-                let x_limits = x_band.as_ref().map(|xb| {
+                let x_limits = x_band.as_ref().and_then(|xb| {
                     let fx_pad = match self.glyph_effect {
                         None => 0.0,
                         Some(GlyphEffect::Stroke { width_px }) => width_px.max(0.0) + 4.0,
@@ -213,8 +270,7 @@ impl TextSystem {
                             stroke_px.max(0.0) + blur_px.max(0.0) * 2.0 + 8.0
                         }
                     };
-                    let apron = (4.0 * (face.size * k) + fx_pad + glide[0].abs() + 32.0).max(128.0);
-                    (xb.start - apron, xb.end + apron)
+                    certified_run_x_limits(&glyph_run, k, fx_pad + glide[0].abs(), xb)
                 });
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 let platform = crate::fonts::platform_face::is(&face.font);
@@ -260,7 +316,7 @@ impl TextSystem {
                         if need_bytes {
                             gi += 1;
                         }
-                        mark_y.skip(g);
+                        mark_y.skip(&glyph_run, g);
                         rel += g.advance;
                         continue;
                     }
