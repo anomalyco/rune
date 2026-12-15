@@ -592,7 +592,7 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let stall_thread = thread::spawn(move || {
         if let Ok((_stream, _)) = listener.accept() {
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            drop(release_rx.recv_timeout(Duration::from_secs(2)));
         }
     });
     let transport = UreqTransport::new();
@@ -608,7 +608,7 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
         elapsed < Duration::from_secs(2),
         "per-request timeout took too long: {elapsed:?}"
     );
-    let _ = release_tx.send(());
+    drop(release_tx.send(()));
     stall_thread.join().ok();
 
     // VerifiedBodyReader surviving EINTR + with_progress + finish() catching trailing byte.

@@ -350,43 +350,57 @@ impl Gpu {
                     .filter(|gpu| compatible(gpu))
                     .cloned()
             };
-            if let Some(gpu) = take_cached() {
-                let value = setup(&gpu)?;
-                return Ok((gpu, value));
-            }
-            let _init_guard = SHARED_TEST_HEADLESS_INIT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(gpu) = take_cached() {
-                drop(_init_guard);
-                let value = setup(&gpu)?;
-                return Ok((gpu, value));
-            }
-            let instance = Self::instance_for(wanted);
-            let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
-            let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
-                instance,
-                (),
-                None,
-                false,
-                wanted,
-                false,
-                allow_software_gl,
-                |_| Ok(()),
-                fallback,
-                |_| None,
-                |gpu, _| setup(gpu),
-            )?;
-            let gpu = Arc::new(gpu);
-            if !gpu.is_lost() {
+            let clear_if_same = |failed: &Arc<Gpu>| {
                 let mut slot = SHARED_TEST_HEADLESS_GPU
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_none_or(|existing| existing.is_lost()) {
-                    *slot = Some(Arc::clone(&gpu));
+                if slot.as_ref().is_some_and(|existing| Arc::ptr_eq(existing, failed)) {
+                    *slot = None;
+                }
+            };
+            if let Some(gpu) = take_cached() {
+                if let Ok(value) = setup(&gpu) {
+                    return Ok((gpu, value));
+                }
+                clear_if_same(&gpu);
+            } else {
+                let _init_guard = SHARED_TEST_HEADLESS_INIT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(gpu) = take_cached() {
+                    drop(_init_guard);
+                    if let Ok(value) = setup(&gpu) {
+                        return Ok((gpu, value));
+                    }
+                    clear_if_same(&gpu);
+                } else {
+                    let instance = Self::instance_for(wanted);
+                    let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
+                    let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
+                        instance,
+                        (),
+                        None,
+                        false,
+                        wanted,
+                        false,
+                        allow_software_gl,
+                        |_| Ok(()),
+                        fallback,
+                        |_| None,
+                        |gpu, _| setup(gpu),
+                    )?;
+                    let gpu = Arc::new(gpu);
+                    if !gpu.is_lost() {
+                        let mut slot = SHARED_TEST_HEADLESS_GPU
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().is_none_or(|existing| existing.is_lost()) {
+                            *slot = Some(Arc::clone(&gpu));
+                        }
+                    }
+                    return Ok((gpu, value));
                 }
             }
-            return Ok((gpu, value));
         }
         let instance = Self::instance_for(wanted);
         let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);

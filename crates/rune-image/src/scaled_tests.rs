@@ -181,11 +181,19 @@ fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
+    // Verify ImageLimits::default() enforces the 256 MiB MAX_ALLOC cap on 72 MP (9000 x 8000) RGBA
+    // while allowing opted-in source dimensions for row-streamed decode.
+    let defaults = ImageLimits::default();
+    assert_eq!(defaults.max_alloc(), crate::MAX_ALLOC);
+    assert_eq!(defaults.max_source_alloc(), crate::MAX_ALLOC);
+    assert!(!defaults.fits(9000, 8000, 4));
+    let default_raised = defaults.with_max_source_side(16_384).with_max_source_pixels(80_000_000);
+    assert!(default_raised.source_fits_dimensions(9000, 8000));
+    assert!(!default_raised.source_fits_alloc(9000, 8000, 4));
+
     // 1024 x 1024 = 1 MP (4 MiB as RGBA8, 3 MiB as RGB8 — both exceed the 2 MiB alloc cap).
     let png_bytes = encode_banded_rgb_png(1024, 1024, [10, 200, 30], [10, 200, 30]);
     let cache = ImageCache::new(Arc::new(|| {}));
-    assert_eq!(ImageLimits::new().max_source_alloc(), crate::MAX_ALLOC);
-
     let base = ImageLimits::new()
         .with_max_side(512)
         .with_max_pixels(512 * 512)
@@ -210,22 +218,30 @@ fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
-    // 896 x 672 = 602,112 px (2.30 MiB as RGBA8 > 2 MiB cap, 1.72 MiB as RGB8 <= 2 MiB cap).
-    let jpeg = encode_solid_rgb_jpeg(896, 672, [40, 160, 220]);
     let cache = ImageCache::new(Arc::new(|| {}));
+    // Verify ImageLimits::default() enforces MAX_ALLOC (256 MiB) on 69.12 MP RGBA (276 MiB > 256 MiB)
+    // while allowing 3-byte RGB8 downscale (207 MiB <= 256 MiB), and refuses >8192 px end-to-end.
+    let default_raised = ImageLimits::default()
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(80_000_000);
+    assert!(!default_raised.source_fits_alloc(9600, 7200, 4));
+    assert!(default_raised.source_fits_alloc(9600, 7200, 3));
+    let over_8192 = encode_solid_rgb_jpeg(9000, 16, [40, 160, 220]);
+    assert!(cache.load_scaled(over_8192, 400.0, 1.0).wait().is_err());
+
+    // 1600 x 1200 = 1.92 MP (7.68 MiB as RGBA8 > 6 MiB cap, 5.76 MiB as RGB8 <= 6 MiB cap),
+    // exercising 4x downscale (1600 x 1200 -> 400 x 300) inside the tight max_source_alloc cap.
+    let jpeg = encode_solid_rgb_jpeg(1600, 1200, [40, 160, 220]);
     let base = ImageLimits::new()
         .with_max_side(512)
         .with_max_pixels(512 * 512)
-        .with_max_alloc(2 << 20);
-
-    // Base limits refuse source side > 512 px and pixel count > 512^2.
+        .with_max_alloc(6 << 20);
     assert!(cache.load_scaled_with_limits(jpeg.clone(), 400.0, 1.0, base).wait().is_err());
 
-    // Opt-in source side + pixels decodes directly via RGB8 inside the 2 MiB max_source_alloc cap.
     let raised = base
         .with_max_source_side(2_048)
-        .with_max_source_pixels(1_000_000)
-        .with_max_source_alloc(2 << 20);
+        .with_max_source_pixels(2_000_000)
+        .with_max_source_alloc(6 << 20);
     let img = cache.load_scaled_with_limits(jpeg, 400.0, 1.0, raised);
     assert_eq!(img.wait(), Ok([400, 300]));
     let px = &img.decoded().unwrap().unwrap().mips[0].pixels[0..4];
