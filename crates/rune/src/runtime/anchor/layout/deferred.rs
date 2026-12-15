@@ -76,9 +76,16 @@ impl Measurement<'_> {
             debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
             let p = nodes[ni].parent().expect("can_copy requires Some(parent)");
             let (px, py) = (nodes[p].target[0], nodes[p].target[1]);
-            nodes[ni].local = MRect::new(0.0, 0.0, 0.0, 0.0);
-            nodes[ni].target = [px, py, px, py];
-            nodes[ni].clear_inset();
+            let target = [px, py, px, py];
+            if nodes[ni].local != MRect::ZERO {
+                nodes[ni].local = MRect::ZERO;
+            }
+            if nodes[ni].target.map(f32::to_bits) != target.map(f32::to_bits) {
+                nodes[ni].target = target;
+            }
+            if nodes[ni].inset_idx != crate::runtime::types::NodeTables::ZERO_INSET {
+                nodes[ni].clear_inset();
+            }
             if !reuse_index {
                 self.node_index.insert(id, ni);
             }

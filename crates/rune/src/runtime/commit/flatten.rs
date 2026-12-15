@@ -23,7 +23,9 @@ use text_prep::{prepare_text, text_measure_key};
 
 pub(crate) use super::path::in_scope;
 pub(in crate::runtime) use super::path::node_path;
-use super::path::{push_segment, segment_matches_key};
+use super::path::push_segment;
+#[cfg(any(debug_assertions, test))]
+use super::path::segment_matches_key;
 #[cfg(test)]
 use super::path::push_usize;
 
@@ -362,6 +364,9 @@ fn flatten_node<E: FlattenEl>(
                 .map(|oi| &t.memo_ctx.old_nodes[oi])
                 .filter(|old| old.input.is_none())
                 .and_then(Node::text_spec);
+            let defer_shape = t.memo_ctx.committing
+                && old_idx.is_some_and(|oi| t.memo_ctx.old_nodes[oi].deferred_offscreen())
+                && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
             let mut m = prepare_text(
                 text,
                 input.as_deref(),
@@ -369,6 +374,7 @@ fn flatten_node<E: FlattenEl>(
                 scale,
                 directed.then_some(flow),
                 in_secure,
+                defer_shape,
             );
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) =

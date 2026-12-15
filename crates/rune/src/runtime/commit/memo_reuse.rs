@@ -358,10 +358,12 @@ fn reuse_flattened_slice(
     let root_taffy = old_slice[0].taffy;
 
     if can_move {
+        taffy.reuse_slots_iter(
+            ctx.old_nodes[flat.start..end].iter().map(|n| n.taffy),
+            new_start as u32,
+        );
         for k in 0..flat.len {
-            let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
-            taffy.reuse_slot(slot.taffy, new_idx as u32);
             let n = if has_input && slot.input.is_some() {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
@@ -385,9 +387,8 @@ fn reuse_flattened_slice(
             nodes.push(n);
         }
     } else if same_path {
+        taffy.reuse_slots_iter(old_slice.iter().map(|n| n.taffy), new_start as u32);
         for (k, old) in old_slice.iter().enumerate() {
-            let new_idx = new_start + k;
-            taffy.reuse_slot(old.taffy, new_idx as u32);
             nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, old.id, None));
         }
     } else {

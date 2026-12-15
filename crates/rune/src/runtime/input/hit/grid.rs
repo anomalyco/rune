@@ -339,6 +339,23 @@ impl SpatialGrid {
     /// tournament merge.
     #[inline]
     pub(super) fn query_fast(&self, x: f32, y: f32) -> Option<GridQuery<'_>> {
+        if !self.active || !(x >= 0.0 && y >= 0.0 && x < self.vw && y < self.vh) {
+            return None;
+        }
+        if self.cell_entries.is_empty() && self.x_entries.is_empty() && self.overflow.is_empty() {
+            let cy = cell_index_fast(y, self.scale_y, self.rows);
+            return Some(GridQuery::Single(
+                &self.y_entries[self.y_offsets[cy] as usize..self.y_offsets[cy + 1] as usize],
+            ));
+        }
+        if self.y_entries.is_empty() && self.x_entries.is_empty() && self.overflow.is_empty() {
+            let cx = cell_index_fast(x, self.scale_x, self.cols);
+            let cy = cell_index_fast(y, self.scale_y, self.rows);
+            let ci = cy * self.cols + cx;
+            return Some(GridQuery::Single(
+                &self.cell_entries[self.cell_offsets[ci] as usize..self.cell_offsets[ci + 1] as usize],
+            ));
+        }
         let [cell, y_band, x_band, overflow] = self.query_slices(x, y)?;
         if y_band.is_empty() && x_band.is_empty() && overflow.is_empty() {
             return Some(GridQuery::Single(cell));

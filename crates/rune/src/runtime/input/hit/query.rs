@@ -44,7 +44,8 @@ impl RuntimeCore {
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
-            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]); return [(x - ox) / k, (y - oy) / k];
+            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]);
+            return if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] };
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
         [(ux - b[0]) / k, (uy - b[1]) / k]
@@ -436,7 +437,7 @@ impl RuntimeCore {
             if check_modal && !self.kbd.modal_member(i) { return None; }
             if (e.flags & HIT_PRIMARY_TARGET) == 0 {
                 if (e.flags & HIT_LINK_ONLY_PRIMARY) != 0 {
-                    if self.link_at(i, x, y).is_none() { return None; }
+                    self.link_at(i, x, y)?;
                 } else if !self.is_selectable(i) {
                     return None;
                 }

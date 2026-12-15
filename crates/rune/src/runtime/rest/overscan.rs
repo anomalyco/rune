@@ -77,6 +77,7 @@ impl RuntimeCore {
                 list_end += 1;
             }
             let (mut cur, mut row_ord, mut any_deferred) = (list_idx + 1, 0u32, entry.has_deferred);
+            let (mut active_start, mut active_end) = (u32::MAX, 0u32);
             while cur < list_end && nodes[cur].parent() == Some(list_idx) {
                 let mut row_end = cur + 1;
                 while row_end < list_end
@@ -104,6 +105,9 @@ impl RuntimeCore {
                             }
                         }
                     }
+                } else {
+                    active_start = active_start.min(row_ord);
+                    active_end = active_end.max(row_ord + 1);
                 }
                 cur = row_end;
                 row_ord += 1;
@@ -111,6 +115,8 @@ impl RuntimeCore {
             if any_deferred {
                 entry.mat_y0 = vis_y0;
                 entry.mat_y1 = vis_y1;
+                entry.active_start = active_start.min(row_ord);
+                entry.active_end = active_end;
                 entry.scroll_y = scroll_y;
                 entry.viewport_h = vp_h;
                 entry.has_deferred = true;
