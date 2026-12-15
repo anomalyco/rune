@@ -547,7 +547,7 @@ pub(crate) struct WaylandTextInputRequests {
 #[allow(dead_code)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct WaylandTextInputStep {
-    pub(crate) requests: WaylandTextInputRequests,
+    pub(crate) requests: Vec<WaylandTextInputRequests>,
     pub(crate) events: Vec<(WindowId, Ime)>,
 }
 
@@ -624,7 +624,7 @@ impl WaylandTextInputMachine {
             self.disable_locally(prev, &mut step.events);
         }
         self.focused_window = Some(window_id);
-        let sync = self.sync_for_window(allowed, purpose, cursor_area);
+        let sync = self.sync_for_window(allowed, false, purpose, cursor_area);
         step.requests = sync.requests;
         step.events.extend(sync.events);
         step
@@ -659,10 +659,20 @@ impl WaylandTextInputMachine {
     }
 
     pub(crate) fn sync_for_window(
-        &mut self, allowed: bool, purpose: ImePurpose, cursor_area: Option<(i32, i32, i32, i32)>,
+        &mut self, allowed: bool, reset_pending: bool, purpose: ImePurpose,
+        cursor_area: Option<(i32, i32, i32, i32)>,
     ) -> WaylandTextInputStep {
         let mut step = WaylandTextInputStep::default();
         let Some(window_id) = self.focused_window else { return step };
+        if allowed && reset_pending && matches!(self.phase, WaylandTextInputPhase::Enabled { .. }) {
+            let dis = self.sync_for_window(false, false, purpose, None);
+            let en = self.sync_for_window(true, false, purpose, cursor_area);
+            step.requests.extend(dis.requests);
+            step.requests.extend(en.requests);
+            step.events.extend(dis.events);
+            step.events.extend(en.events);
+            return step;
+        }
         if allowed {
             self.commit_serial = self.commit_serial.wrapping_add(1);
             let serial = self.commit_serial;
@@ -673,10 +683,10 @@ impl WaylandTextInputMachine {
                         purpose, min_valid_serial: serial, had_preedit: false,
                         pending_preedit: None, pending_commit: None,
                     };
-                    step.requests = WaylandTextInputRequests {
+                    step.requests.push(WaylandTextInputRequests {
                         enable: true, content_type: Some(purpose), cursor_rectangle, commit: true,
                         ..Default::default()
-                    };
+                    });
                     step.events.push((window_id, Ime::Enabled));
                 }
                 WaylandTextInputPhase::Enabled {
@@ -688,17 +698,18 @@ impl WaylandTextInputMachine {
                         *pending_preedit = None;
                         *pending_commit = None;
                     }
-                    step.requests = WaylandTextInputRequests {
+                    step.requests.push(WaylandTextInputRequests {
                         content_type: Some(purpose), cursor_rectangle, commit: true,
                         ..Default::default()
-                    };
+                    });
                 }
             }
         } else if matches!(self.phase, WaylandTextInputPhase::Enabled { .. }) {
             self.commit_serial = self.commit_serial.wrapping_add(1);
             self.disable_locally(window_id, &mut step.events);
-            step.requests =
-                WaylandTextInputRequests { disable: true, commit: true, ..Default::default() };
+            step.requests.push(
+                WaylandTextInputRequests { disable: true, commit: true, ..Default::default() },
+            );
         }
         step
     }

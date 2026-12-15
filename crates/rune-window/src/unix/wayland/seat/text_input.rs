@@ -46,7 +46,7 @@ impl TextInputState {
         self.machine.focused_window()
     }
 
-    fn apply_requests(&self, req: WaylandTextInputRequests) {
+    fn apply_request(&self, req: WaylandTextInputRequests) {
         if req.enable {
             self.proxy.enable();
         }
@@ -71,6 +71,12 @@ impl TextInputState {
         }
     }
 
+    fn apply_requests(&self, requests: &[WaylandTextInputRequests]) {
+        for &req in requests {
+            self.apply_request(req);
+        }
+    }
+
     pub(crate) fn on_enter(
         &mut self,
         window_id: WindowId,
@@ -79,7 +85,7 @@ impl TextInputState {
         cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     ) -> Vec<(WindowId, Ime)> {
         let step = self.machine.on_enter(window_id, allowed, purpose, area_to_rect(cursor_area));
-        self.apply_requests(step.requests);
+        self.apply_requests(&step.requests);
         step.events
     }
 
@@ -89,7 +95,7 @@ impl TextInputState {
 
     pub(crate) fn on_leave(&mut self, window_id: WindowId) -> Vec<(WindowId, Ime)> {
         let step = self.machine.on_leave(window_id);
-        self.apply_requests(step.requests);
+        self.apply_requests(&step.requests);
         step.events
     }
 
@@ -100,11 +106,17 @@ impl TextInputState {
     pub(crate) fn sync_for_window(
         &mut self,
         allowed: bool,
+        reset_pending: bool,
         purpose: ImePurpose,
         cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     ) -> Vec<(WindowId, Ime)> {
-        let step = self.machine.sync_for_window(allowed, purpose, area_to_rect(cursor_area));
-        self.apply_requests(step.requests);
+        let step = self.machine.sync_for_window(
+            allowed,
+            reset_pending,
+            purpose,
+            area_to_rect(cursor_area),
+        );
+        self.apply_requests(&step.requests);
         step.events
     }
 
@@ -115,7 +127,7 @@ impl TextInputState {
         cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     ) {
         let req = self.machine.update_cursor_rectangle(area_to_rect(cursor_area));
-        self.apply_requests(req);
+        self.apply_request(req);
     }
 
     pub(crate) fn on_preedit_string(
@@ -172,6 +184,7 @@ impl Dispatch<ZwpTextInputV3, TextInputData> for WaylandState {
                     let (allowed, purpose, area) = {
                         let mut st = win.lock().unwrap();
                         st.ime_config_dirty = false;
+                        st.ime_reset_pending = false;
                         st.ime_cursor_dirty = false;
                         (st.ime_allowed, st.ime_purpose, st.ime_cursor_area)
                     };

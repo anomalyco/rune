@@ -367,6 +367,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_ime_allowed(&self, allowed: bool) {
         let mut st = self.state.lock().unwrap();
+        if !allowed {
+            st.ime_reset_pending = true;
+        }
         if st.ime_allowed != allowed {
             st.ime_allowed = allowed;
             st.ime_config_dirty = true;

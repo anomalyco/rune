@@ -203,6 +203,7 @@ impl WaylandState {
                 visible,
                 scale,
                 ime_config_dirty,
+                ime_reset_pending,
                 ime_cursor_dirty,
                 ime_allowed,
                 ime_purpose,
@@ -211,6 +212,7 @@ impl WaylandState {
                 let mut st = win.lock().unwrap();
                 let cd = std::mem::take(&mut st.cursor_dirty);
                 let icd = std::mem::take(&mut st.ime_config_dirty);
+                let irp = std::mem::take(&mut st.ime_reset_pending);
                 let ird = std::mem::take(&mut st.ime_cursor_dirty);
                 (
                     cd,
@@ -218,6 +220,7 @@ impl WaylandState {
                     st.cursor_visible,
                     st.scale_factor,
                     icd,
+                    irp,
                     ird,
                     st.ime_allowed,
                     st.ime_purpose,
@@ -251,9 +254,12 @@ impl WaylandState {
                 for seat in self.seats.values_mut() {
                     if let Some(ti) = seat.text_input.as_mut() {
                         if ti.focused_window() == Some(wid) {
-                            for (target, ime) in
-                                ti.sync_for_window(ime_allowed, ime_purpose, ime_area)
-                            {
+                            for (target, ime) in ti.sync_for_window(
+                                ime_allowed,
+                                ime_reset_pending,
+                                ime_purpose,
+                                ime_area,
+                            ) {
                                 self.events_sink.push_window_event(WindowEvent::Ime(ime), target);
                             }
                         }

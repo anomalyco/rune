@@ -4,8 +4,8 @@
 use crate::dpi::LogicalSize;
 use crate::event::Ime;
 use crate::platform::wayland::{
-    WaylandTextInputMachine, WaylandTextInputRequests, pad_argb8888_buffer,
-    plan_wayland_cursor_surface, rgba_to_padded_premultiplied_argb8888,
+    WaylandTextInputMachine, pad_argb8888_buffer, plan_wayland_cursor_surface,
+    rgba_to_padded_premultiplied_argb8888,
 };
 use crate::window::{ImePurpose, WaylandWmCapabilities, WindowId};
 
@@ -125,7 +125,8 @@ fn wayland_text_input_end_to_end_leave_clears_preedit_without_wire_commit() {
     let wid = WindowId(99);
     let mut ti = WaylandTextInputMachine::new();
     let enter = ti.on_enter(wid, true, ImePurpose::Normal, Some((8, 12, 2, 16)));
-    assert!(enter.requests.enable && enter.requests.commit);
+    assert_eq!(enter.requests.len(), 1);
+    assert!(enter.requests[0].enable && enter.requests[0].commit);
     assert_eq!(enter.events, vec![(wid, Ime::Enabled)]);
 
     ti.on_preedit_string(Some("日本語".into()), 4, 1);
@@ -135,7 +136,7 @@ fn wayland_text_input_end_to_end_leave_clears_preedit_without_wire_commit() {
     );
 
     let leave = ti.on_leave(wid);
-    assert_eq!(leave.requests, WaylandTextInputRequests::default());
+    assert!(leave.requests.is_empty());
     assert_eq!(
         leave.events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]

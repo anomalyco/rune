@@ -183,7 +183,8 @@ fn text_input_machine_ignores_done_when_disabled_and_clears_preedit_on_disable()
     assert!(ti.on_done(0).is_empty());
 
     let enter = ti.on_enter(wid, true, ImePurpose::Normal, Some((10, 20, 4, 18)));
-    assert!(enter.requests.enable && enter.requests.commit);
+    assert_eq!(enter.requests.len(), 1);
+    assert!(enter.requests[0].enable && enter.requests[0].commit);
     assert_eq!(enter.events, vec![(wid, Ime::Enabled)]);
     let s1 = ti.commit_serial();
 
@@ -193,8 +194,9 @@ fn text_input_machine_ignores_done_when_disabled_and_clears_preedit_on_disable()
     // Buffer pending data then disable: pending buffers drop and Preedit("", None) precedes Disabled.
     ti.on_preedit_string(Some("pending".into()), 0, 7);
     ti.on_commit_string(Some("stale".into()));
-    let disable = ti.sync_for_window(false, ImePurpose::Normal, None);
-    assert!(disable.requests.disable && disable.requests.commit);
+    let disable = ti.sync_for_window(false, true, ImePurpose::Normal, None);
+    assert_eq!(disable.requests.len(), 1);
+    assert!(disable.requests[0].disable && disable.requests[0].commit);
     assert_eq!(
         disable.events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
@@ -222,10 +224,11 @@ fn text_input_machine_rejects_stale_done_across_rapid_disable_enable_and_survive
     assert_eq!(ti.on_done(s1), vec![(wid, Ime::Preedit("かな".into(), Some((0, 6))))]);
 
     // Rapid disable -> enable advances min_valid_serial so stale Done(s1)/Done(s2)/Done(s_dis) drop.
-    let _ = ti.sync_for_window(false, ImePurpose::Normal, None);
+    let _ = ti.sync_for_window(false, true, ImePurpose::Normal, None);
     let s_dis = ti.commit_serial();
-    let reenable = ti.sync_for_window(true, ImePurpose::Normal, None);
-    assert!(reenable.requests.enable && reenable.requests.commit);
+    let reenable = ti.sync_for_window(true, false, ImePurpose::Normal, None);
+    assert_eq!(reenable.requests.len(), 1);
+    assert!(reenable.requests[0].enable && reenable.requests[0].commit);
     assert_eq!(reenable.events, vec![(wid, Ime::Enabled)]);
     let s_new = ti.commit_serial();
 
@@ -240,7 +243,7 @@ fn text_input_machine_rejects_stale_done_across_rapid_disable_enable_and_survive
     assert_eq!(ti.on_done(s_new), vec![(wid, Ime::Commit("fresh".into()))]);
 
     // Purpose change also advances min_valid_serial.
-    let _ = ti.sync_for_window(true, ImePurpose::Password, None);
+    let _ = ti.sync_for_window(true, false, ImePurpose::Password, None);
     let s_pw = ti.commit_serial();
     ti.on_commit_string(Some("old_purpose".into()));
     assert!(ti.on_done(s_new).is_empty());
@@ -271,7 +274,7 @@ fn text_input_machine_leave_and_window_closed_emit_zero_wire_requests_and_wrap_s
     // Leave emits Preedit("", None) then Disabled with ZERO wire disable/commit requests.
     let serial_before_leave = ti.commit_serial();
     let leave = ti.on_leave(wid);
-    assert_eq!(leave.requests, WaylandTextInputRequests::default());
+    assert!(leave.requests.is_empty());
     assert_eq!(ti.commit_serial(), serial_before_leave);
     assert_eq!(ti.focused_window(), None);
     assert!(!ti.is_enabled());
@@ -291,4 +294,53 @@ fn text_input_machine_leave_and_window_closed_emit_zero_wire_requests_and_wrap_s
         closed_events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
     );
+}
+
+#[test]
+fn text_input_machine_coalesced_same_turn_disable_enable_resets_same_purpose_session() {
+    let wid = WindowId(33);
+    let mut ti = WaylandTextInputMachine::new();
+
+    let _ = ti.on_enter(wid, true, ImePurpose::Normal, Some((10, 20, 4, 18)));
+    let s_field_a = ti.commit_serial();
+    ti.on_preedit_string(Some("field_a".into()), 0, 7);
+    assert_eq!(ti.on_done(s_field_a), vec![(wid, Ime::Preedit("field_a".into(), Some((0, 7))))]);
+
+    // Buffer pending preedit/commit from field A right before a coalesced same-turn
+    // set_ime_allowed(false) -> set_ime_allowed(true) with identical ImePurpose::Normal.
+    ti.on_preedit_string(Some("pending_a".into()), 0, 9);
+    ti.on_commit_string(Some("commit_a".into()));
+    let reset = ti.sync_for_window(true, true, ImePurpose::Normal, Some((80, 90, 2, 16)));
+    assert_eq!(
+        reset.requests,
+        vec![
+            WaylandTextInputRequests { disable: true, commit: true, ..Default::default() },
+            WaylandTextInputRequests {
+                enable: true,
+                content_type: Some(ImePurpose::Normal),
+                cursor_rectangle: Some((80, 90, 2, 16)),
+                commit: true,
+                ..Default::default()
+            },
+        ]
+    );
+    assert_eq!(
+        reset.events,
+        vec![
+            (wid, Ime::Preedit(String::new(), None)),
+            (wid, Ime::Disabled),
+            (wid, Ime::Enabled),
+        ]
+    );
+    let s_field_b = ti.commit_serial();
+    assert_eq!(s_field_b, s_field_a.wrapping_add(2));
+
+    // Stale Done from field A (or from the intermediate disable commit) is strictly rejected.
+    ti.on_commit_string(Some("late_a".into()));
+    assert!(ti.on_done(s_field_a).is_empty());
+    assert!(ti.on_done(s_field_a.wrapping_add(1)).is_empty());
+
+    // Fresh Done for field B's new enable serial succeeds cleanly without leaked field A text.
+    ti.on_commit_string(Some("field_b".into()));
+    assert_eq!(ti.on_done(s_field_b), vec![(wid, Ime::Commit("field_b".into()))]);
 }
