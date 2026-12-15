@@ -53,13 +53,13 @@ pub trait PlatformWindowHandle {
 }
 
 /// Thread-safe backend wake channel backing [`EventLoopProxy<T>`].
-pub trait PlatformEventLoopProxy<T: 'static>: Send + Sync {
+pub trait PlatformEventLoopProxy<T: Send + 'static>: Send + Sync {
     /// Enqueues a user event and wakes the platform event loop.
     fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>>;
 }
 
 /// Top-level OS event loop implemented by each platform backend and wrapped by [`EventLoop<T>`](crate::event_loop::EventLoop).
-pub trait PlatformEventLoop<T: 'static>: Any {
+pub trait PlatformEventLoop<T: Send + 'static>: Any {
     /// Creates a thread-safe proxy for sending `T` events into this loop.
     fn create_proxy(&self) -> EventLoopProxy<T>;
 

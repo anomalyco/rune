@@ -348,10 +348,10 @@ png = { workspace = true, optional = true }
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = { workspace = true }
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")))'.dependencies]
 # Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
-# absent, so `winit` never enables its built-in Adwaita CSD features. iOS, Android, and Web
-# host directly without `winit` (UIKit/CAMetalLayer, JNI/ANativeWindow, and `rune-window`).
+# absent, so `winit` never enables its built-in Adwaita CSD features. macOS and Web use
+# first-party `rune-window`; iOS and Android host directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -378,6 +378,7 @@ objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "o
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rune-window = { workspace = true, features = ["macos"] }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
 # as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
 # VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll

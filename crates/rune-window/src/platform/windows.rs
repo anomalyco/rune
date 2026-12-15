@@ -225,7 +225,7 @@ pub trait EventLoopBuilderExtWindows {
     fn with_dpi_aware(&mut self, dpi_aware: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtWindows for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtWindows for EventLoopBuilder<T> {
     fn with_any_thread(&mut self, any_thread: bool) -> &mut Self { self.windows.any_thread = any_thread; self }
     fn with_dpi_aware(&mut self, dpi_aware: bool) -> &mut Self { self.windows.dpi_aware = dpi_aware; self }
 }

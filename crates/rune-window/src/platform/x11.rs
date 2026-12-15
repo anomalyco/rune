@@ -100,7 +100,7 @@ pub trait EventLoopExtX11 {
     fn is_x11(&self) -> bool;
 }
 
-impl<T: 'static> EventLoopExtX11 for EventLoop<T> {
+impl<T: Send + 'static> EventLoopExtX11 for EventLoop<T> {
     #[inline]
     fn is_x11(&self) -> bool {
         self.platform().is_x11()
@@ -115,7 +115,7 @@ pub trait EventLoopBuilderExtX11 {
     fn with_any_thread(&mut self, any_thread: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtX11 for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtX11 for EventLoopBuilder<T> {
     fn with_x11(&mut self) -> &mut Self {
         self.unix.backend = UnixBackendPreference::X11;
         self
