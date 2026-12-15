@@ -98,11 +98,11 @@ fn menu_item_radio_emits_menuitemradio_and_centered_6pt_dot_in_16pt_slot() {
         let tree = rt.accessibility_json();
 
         let light = find_a11y(&tree, "light").expect("light");
-        assert_eq!(light["role"], "menuitemradio");
+        assert_eq!(light["role"], "menu-item-radio");
         assert!(has_a11y_state(light, "checked"));
 
         let dark = find_a11y(&tree, "dark").expect("dark");
-        assert_eq!(dark["role"], "menuitemradio");
+        assert_eq!(dark["role"], "menu-item-radio");
         assert!(has_a11y_state(dark, "unchecked"));
 
         let ind = find_under(&rt, "light", "indicator").expect("light indicator");
@@ -174,10 +174,11 @@ fn menu_item_aria_disabled_is_focusable_dimmed_and_blocks_select_submenu_and_mne
     let export_a11y = find_a11y(&tree, "export").expect("export a11y");
     assert!(has_a11y_state(export_a11y, "disabled"));
 
-    // Enter, Space, Right, Click, and mnemonic 'e' all do nothing on aria_disabled item.
+    // Enter, Space, mnemonic 'e', and pointer click all do nothing on aria_disabled item
+    // (avoid pressing Right inside a Menubar before clicking because Menubar switches top-level
+    // menus on unhandled Right Arrow).
     press(&mut rt, Key::Enter);
     press(&mut rt, Key::Text(" ".into()));
-    press(&mut rt, Key::Right);
     press(&mut rt, Key::Text("e".into()));
     click(&mut rt, "export");
     assert_eq!(rt.state.selected, 0);
@@ -188,6 +189,12 @@ fn menu_item_aria_disabled_is_focusable_dimmed_and_blocks_select_submenu_and_mne
     rt.frame(0.0);
     press(&mut rt, Key::Down);
     assert_eq!(focused(&rt).as_deref(), Some("close"));
+
+    // Pressing Right on the aria_disabled submenu item does not open its submenu.
+    rt.update(|_, tx| tx.focus("export", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Right);
+    assert!(!rt.state.sub_opened);
 
     // EnabledSlot::from_menu counts aria_disabled as focusable: opening the "locked" menu focuses "locked-item".
     rt.update(|a, _| a.open_menu = None);
@@ -266,8 +273,8 @@ fn keybind_shortcuts_render_chips_with_zero_nested_group_in_a11y() {
     // Accessibility tree exposes shortcut_hint and ZERO nested `role="group"` inside `role="menuitem"`.
     let tree = rt.accessibility_json();
     let palette = find_a11y(&tree, "palette").expect("palette");
-    assert_eq!(palette["role"], "menuitem");
-    assert_eq!(palette["shortcut"], "Ctrl K");
+    assert_eq!(palette["role"], "menu-item");
+    assert_eq!(palette["shortcut"], "Ctrl+K");
     assert!(!has_nested_role(palette, "group"), "menuitem must not contain nested group: {palette}");
 
     let find = find_a11y(&tree, "find").expect("find");
@@ -290,10 +297,10 @@ fn menubar_native_attach_shortcuts_into_menus_and_keybind_shortcuts() {
 
     fn native_items() -> Vec<NativeMenuItem<App>> {
         vec![
-            NativeMenuItem::new("save", "Save")
+            NativeMenuItem::new("Save", |s: &mut App, _| s.saved += 1)
+                .id("save")
                 .menu("File")
-                .key_equivalent("cmd+s".parse::<Shortcut>().expect("shortcut"))
-                .on_select(|s: &mut App, _| s.saved += 1),
+                .key_equivalent("mod+s".parse::<Shortcut>().expect("shortcut")),
         ]
     }
 

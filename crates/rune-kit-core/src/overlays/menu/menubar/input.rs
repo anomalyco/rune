@@ -13,10 +13,10 @@ use crate::overlays::menu::access_key::{EnabledSlot, handle_menubar_activation_k
 use crate::overlays::menu::{plain, submenu_arrows};
 
 /// Minimum tracked-entry count before sweeping dead menubars on insertion.
-const MAX_TRACKED_MENUBARS: usize = 64;
+pub(super) const MAX_TRACKED_MENUBARS: usize = 64;
 
-struct MenubarStore {
-    bars: HashMap<String, Weak<MenubarShared>>,
+pub(super) struct MenubarStore {
+    pub(super) bars: HashMap<String, Weak<MenubarShared>>,
     prune_at: usize,
 }
 
@@ -33,11 +33,11 @@ impl MenubarStore {
     }
 }
 
-fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
+pub(super) fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
     store.sweep_dead();
 }
 
-fn menubar_store() -> Rc<RefCell<MenubarStore>> {
+pub(super) fn menubar_store() -> Rc<RefCell<MenubarStore>> {
     rune::runtime_slot(MenubarStore::default, Some(rest_menubar_store))
 }
 

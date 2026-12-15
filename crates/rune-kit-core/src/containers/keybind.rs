@@ -87,6 +87,16 @@ impl Keybind {
         self.keys.join(" ")
     }
 
+    /// Returns this keybind formatted as a single WAI-ARIA `aria-keyshortcuts` chord
+    /// (`"+"`-joined, escaping a literal `"+"` keycap as `"Plus"`).
+    pub fn aria_keyshortcuts(&self) -> String {
+        self.keys
+            .iter()
+            .map(|k| if k == "+" { "Plus" } else { k.as_str() })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let m = k.keybind_metrics();

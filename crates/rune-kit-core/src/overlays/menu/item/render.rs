@@ -143,7 +143,7 @@ impl MenuItem {
         let a11y_shortcut = self
             .shortcut
             .clone()
-            .or_else(|| self.shortcut_keybind.as_ref().map(Keybind::aria_label));
+            .or_else(|| self.shortcut_keybind.as_ref().map(Keybind::aria_keyshortcuts));
         if let Some(s) = a11y_shortcut.as_deref() {
             h_item = h_item.shortcut(s);
         }

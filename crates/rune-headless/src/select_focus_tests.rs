@@ -215,31 +215,34 @@ fn aria_listbox_aria_option_and_emit_position_in_set() {
     let tree = rt.accessibility_json();
 
     let manual = find_a11y(&tree, "manual-list").expect("manual-list");
-    assert_eq!(manual["role"], "listbox");
+    assert_eq!(manual["role"], "list-box");
     assert_eq!(manual["name"], "Manual");
     assert_eq!(manual["orientation"], "vertical");
+    assert_eq!(manual["setSize"], 5);
 
     let no_pos = find_a11y(&tree, "opt-no-pos").expect("opt-no-pos");
-    assert_eq!(no_pos["role"], "option");
+    assert_eq!(no_pos["role"], "list-box-option");
     assert!(no_pos["position"].is_null(), "pos_in_set=None must omit position: {no_pos}");
     assert!(no_pos["setSize"].is_null(), "pos_in_set=None must omit setSize: {no_pos}");
 
     let with_pos = find_a11y(&tree, "opt-with-pos").expect("opt-with-pos");
-    assert_eq!(with_pos["role"], "option");
+    assert_eq!(with_pos["role"], "list-box-option");
     assert_eq!(with_pos["position"], 2);
-    assert_eq!(with_pos["setSize"], 5);
     assert!(has_state(with_pos, "selected"));
 
+    let lb_nopos = find_a11y(&tree, "lb-nopos").expect("lb-nopos");
+    assert_eq!(lb_nopos["role"], "list-box");
+    assert!(lb_nopos["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {lb_nopos}");
     let lb_a = find_a11y(&tree, "lb-nopos-item-a").expect("lb-nopos-item-a");
     assert!(lb_a["position"].is_null(), "emit_position_in_set(false) must omit position: {lb_a}");
     assert!(lb_a["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {lb_a}");
 
     let s1 = find_a11y(&tree, "standalone-no-pos").expect("standalone-no-pos");
-    assert_eq!(s1["role"], "option");
+    assert_eq!(s1["role"], "list-box-option");
     assert!(s1["position"].is_null());
 
     let s2 = find_a11y(&tree, "standalone-selected").expect("standalone-selected");
-    assert_eq!(s2["role"], "option");
+    assert_eq!(s2["role"], "list-box-option");
     assert!(s2["position"].is_null());
     assert!(has_state(s2, "selected"));
 }
@@ -384,6 +387,8 @@ fn select_key_repeat_press_on_return_autofocus_and_emit_position_in_set() {
     assert_eq!(focused_key(&rt).as_deref(), Some("pick-option-b"), "popup_autofocus must focus active option under web_focus");
 
     let tree = rt.accessibility_json();
+    let popup = find_a11y(&tree, "pick-content").expect("pick-content");
+    assert!(popup["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {popup}");
     let opt_b = find_a11y(&tree, "pick-option-b").expect("pick-option-b");
     assert!(opt_b["position"].is_null(), "emit_position_in_set(false) must omit position: {opt_b}");
     assert!(opt_b["setSize"].is_null(), "emit_position_in_set(false) must omit setSize: {opt_b}");

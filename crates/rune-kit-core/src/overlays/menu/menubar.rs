@@ -19,6 +19,8 @@ use std::rc::Rc;
 
 use rune::{El, HasPopup, KeyHandler, StateAccess, Tx, el, row};
 
+#[cfg(test)]
+use self::input::{MAX_TRACKED_MENUBARS, menubar_store, rest_menubar_store};
 use self::input::{
     build_scrim, clear_menubar_shared, menubar_shared, wire_compact_trigger, wire_popup_layer,
     wire_trigger,

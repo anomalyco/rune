@@ -247,7 +247,7 @@ fn map_entries<S: 'static>(
             row = row.checked(on);
         }
         if let Some(shortcut) = item.key_equivalent_shortcut() {
-            row = row.shortcut(shortcut.menu_display()).with_auto_keycaps(shortcut.keycaps());
+            row = row.shortcut(shortcut.menu_display()).with_auto_keycaps(shortcut.menu_keycaps());
         }
         if effective_enabled
             && let Some(action) = item.action()
