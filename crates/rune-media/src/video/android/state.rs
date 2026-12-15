@@ -502,8 +502,7 @@ fn carry_effects(
 ) {
     for effect in effects {
         match effect {
-            Effect::Placeholder
-            | Effect::AskPoster(..)
+            Effect::AskPoster(..)
             | Effect::ShowPoster
             | Effect::Orient
             | Effect::SetOutputDevice

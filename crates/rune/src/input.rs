@@ -3,11 +3,13 @@ pub(crate) mod chord;
 mod chord_label;
 pub(crate) mod cursor;
 pub(crate) mod dead_key;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) mod drop_pointer;
 #[cfg(target_os = "macos")]
 pub(crate) mod fn_key;
 pub(crate) mod host_events;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) mod mobile_key_code;
 pub(crate) mod key_diagnostics;
 pub(crate) mod key_table;
 pub(crate) mod keycaps;

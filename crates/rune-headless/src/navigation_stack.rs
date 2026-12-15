@@ -230,6 +230,13 @@ pub enum NavigationEffect<Id> {
     FocusTop,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TxNavFocus(Option<(u64, bool)>);
+
+impl PartialEq for TxNavFocus {
+    fn eq(&self, _other: &Self) -> bool { true }
+}
+
 /// App-owned, pure navigation stack state machine holding at least one root page (`depth() >= 1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavigationStackState<Id> {
@@ -238,6 +245,7 @@ pub struct NavigationStackState<Id> {
     last_direction: Option<NavigationDirection>,
     seq: Seq,
     focus_generation: u64,
+    tx_nav_focus: TxNavFocus,
     swipe: NavigationSwipeConfig,
     transition_secs: f64,
     reduced_motion: bool,
@@ -252,6 +260,7 @@ impl<Id> NavigationStackState<Id> {
             last_direction: None,
             seq: Seq::default(),
             focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -266,6 +275,7 @@ impl<Id> NavigationStackState<Id> {
             last_direction: None,
             seq: Seq::default(),
             focus_generation: 0,
+            tx_nav_focus: TxNavFocus::default(),
             swipe: NavigationSwipeConfig::default(),
             transition_secs: DEFAULT_TRANSITION_SECS,
             reduced_motion: false,
@@ -307,6 +317,21 @@ impl<Id> NavigationStackState<Id> {
     /// Monotonic counter incremented whenever the active top page changes (push, pop, or replace)
     /// and [`NavigationEffect::FocusTop`] applies.
     pub const fn focus_generation(&self) -> u64 { self.focus_generation }
+    /// Records that the current [`Self::focus_generation`] ran through a `Tx`-aware navigation
+    /// helper with focus-ring visibility `ring`.
+    #[doc(hidden)]
+    pub fn mark_tx_nav_focus(&mut self, ring: bool) {
+        self.tx_nav_focus.0 = Some((self.focus_generation, ring));
+    }
+    /// Returns the captured focus-ring visibility when the current [`Self::focus_generation`] was
+    /// marked via [`Self::mark_tx_nav_focus`].
+    #[doc(hidden)]
+    pub const fn tx_nav_focus(&self) -> Option<bool> {
+        match self.tx_nav_focus.0 {
+            Some((generation, ring)) if generation == self.focus_generation => Some(ring),
+            _ => None,
+        }
+    }
     pub const fn due(&self) -> Option<(Attempt, f64)> { self.phase.due() }
 
     pub fn swipe_progress(&self) -> f32 {

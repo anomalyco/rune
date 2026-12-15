@@ -1,7 +1,7 @@
 //! iOS Dynamic Type notifications and cached text scale.
 
 use std::ffi::{CStr, c_char};
-use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU32, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicU32, Ordering}};
 
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
 use objc2_foundation::NSString;
@@ -10,12 +10,10 @@ use objc2_foundation::NSString;
 type CgFloat = f64;
 #[cfg(not(target_pointer_width = "64"))]
 type CgFloat = f32;
-use winit::window::Window;
 
 use super::{DEFAULT, from_ios_body_points, from_ios_category};
 
 static CACHED: AtomicU32 = AtomicU32::new(0);
-static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
 static WAKERS: Mutex<Vec<crate::Waker>> = Mutex::new(Vec::new());
 
 fn read_dynamic_type() -> Option<f32> {
@@ -66,14 +64,6 @@ pub(super) fn cached() -> f32 {
 }
 
 fn notify_all() {
-    let live_windows: Vec<_> = {
-        let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|w| w.strong_count() > 0);
-        windows.iter().filter_map(Weak::upgrade).collect()
-    };
-    for window in live_windows {
-        window.request_redraw();
-    }
     let wakers: Vec<_> = WAKERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for wake in wakers {
         wake();
@@ -104,14 +94,6 @@ fn ensure_observer() {
             object: std::ptr::null::<AnyObject>(), queue: std::ptr::null::<AnyObject>(), usingBlock: &*block];
         std::mem::forget(token);
     }
-}
-
-pub(super) fn follow(window: &Arc<Window>) {
-    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    windows.retain(|w| w.strong_count() > 0);
-    windows.push(Arc::downgrade(window));
-    drop(windows);
-    ensure_observer();
 }
 
 pub(super) fn follow_waker(waker: crate::Waker) {

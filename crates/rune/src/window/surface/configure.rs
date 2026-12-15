@@ -245,7 +245,7 @@ pub(crate) fn configure_then(
     on_result(configure(surface, gpu, config));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl super::Win {
     /// Updates the window's target drawable size, returning `(changed, (width, height))`.
     ///

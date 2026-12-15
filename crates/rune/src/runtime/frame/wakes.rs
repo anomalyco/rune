@@ -27,14 +27,26 @@ impl RuntimeCore {
         self.now_clock()
     }
 
-    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport`, except
-    /// in `App::web_document` page mode where `self.viewport.1` is the overscan canvas band and
-    /// the layout viewport's height is `page.view / zoom`.
+    /// Height, in view points, reserved at the top of the surface by Rune's active Linux/Wayland
+    /// GPU system headerbar (zero on other frames or in full screen).
+    #[inline]
+    fn system_headerbar_height(&self) -> f32 {
+        self.host.titlebar.caption
+            .filter(|c| c.system_bar && !c.hidden)
+            .map_or(0.0, |c| {
+                crate::titlebar::system_bar_height(c.height, self.window_scale(), self.host.zoom.k)
+            })
+    }
+
+    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport` less
+    /// any active Rune system headerbar height, except in `App::web_document` page mode where
+    /// `self.viewport.1` is the overscan canvas band and the layout viewport's height is
+    /// `page.view / zoom`.
     #[inline]
     pub(in crate::runtime) fn cx_window_size(&self) -> (f32, f32) {
         let h = match self.host.page {
             Some(page) if page.view > 0.0 => page.view / self.host.zoom.k,
-            _ => self.viewport.1,
+            _ => (self.viewport.1 - self.system_headerbar_height()).max(0.0),
         };
         (self.viewport.0, h)
     }

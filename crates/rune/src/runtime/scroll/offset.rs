@@ -404,9 +404,10 @@ impl RuntimeCore {
     /// The viewport keyed (or pathed) `key`, or the nearest one around it, that scrolls
     /// horizontally (`x`) or vertically (`y`).
     pub(in crate::runtime) fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
+        let live = |i: usize| !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         let i = self.tree.nodes.iter().enumerate()
-            .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))
-            .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i))?;
+            .position(|(i, n)| n.named(key) && live(i))
+            .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i).filter(|&i| live(i)))?;
         std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let n = &self.tree.nodes[p];
             n.scroll.is_some() && ((x && n.scroll_axes.x()) || (y && n.scroll_axes.y()))

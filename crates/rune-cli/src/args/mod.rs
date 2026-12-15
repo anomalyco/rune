@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use crate::CliError;
 
 use capture::parse_capture;
-use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay};
+use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay, parse_split};
 pub(crate) use flags::{parse_bool_flag, split_flag, value_or_next};
 pub use crate::external::ExternalArgs;
 pub use help::{
@@ -122,6 +122,7 @@ pub struct DoctorArgs {
 pub use crate::android::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub use crate::bundle::BundleArgs;
 pub use crate::preview::PreviewArgs;
+pub use crate::split::{SplitArgs, SplitMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureInspectArgs {
@@ -191,6 +192,7 @@ pub enum Command {
     Inspect(InspectCommand),
     Android(AndroidCommand),
     Bundle(BundleArgs),
+    Split(SplitArgs),
     Help(Option<String>),
     Version,
     List,
@@ -289,6 +291,7 @@ fn parse_os_impl(
         "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
         "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
         "bundle" => crate::bundle::parse_bundle(&os_args_to_utf8("bundle", &slice[1..])?),
+        "split" => parse_split(&os_args_to_utf8("split", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
                 let program = match explicit_dirs {

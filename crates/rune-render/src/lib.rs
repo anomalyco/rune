@@ -13,6 +13,8 @@ pub mod backdrop_blur;
 mod blend;
 #[doc(hidden)]
 pub mod breaker;
+#[doc(hidden)]
+pub mod build_obs;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod csd_corners;

@@ -1,5 +1,5 @@
-//! Platforms without a player yet: every clip fails with a clear message, and video draws the
-//! neutral placeholder.
+//! Platforms without a player yet: every clip fails with a clear message, and video leaves its
+//! surface empty (transparent unless given an explicit fill).
 use crate::lock::lock;
 use super::*;
 

@@ -364,6 +364,7 @@ fn frozen_v1_staged_installed_and_apply_error_receipt_roundtrips() {
         sha256: sha,
         dir: String::new(),
         root: None,
+        channel: None,
         exe_dev: 0,
         exe_ino: 0,
         exe_size: 0,
