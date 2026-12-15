@@ -98,8 +98,8 @@ fn display_none_or_zero_size_suspended_mount_fires_ready_with_zero_draws_for_gpu
         assert!(covered);
 
         // Both GPU and CPU-only canvases skip drawing while suspended (no backing allocation).
-        assert_eq!(web_frame_gate(suspended, WebDrawKind::Gpu, false), Gate::Skip);
-        assert_eq!(web_frame_gate(suspended, WebDrawKind::Cpu, false), Gate::Skip);
+        assert!(matches!(web_frame_gate(suspended, WebDrawKind::Gpu, false), Gate::Skip));
+        assert!(matches!(web_frame_gate(suspended, WebDrawKind::Cpu, false), Gate::Skip));
 
         let mut ready = WebFirstReady::default();
         assert!(fired(ready.step(WebFirstReadyEvent::Opened { now, covered })));
@@ -197,4 +197,50 @@ fn disarm_before_open_and_unopened_tick_are_clean_no_ops() {
     assert!(!unopened.is_waiting());
     assert_eq!(unopened.deadline(), None);
     assert!(!fired(unopened.step(WebFirstReadyEvent::Opened { now, covered: true })));
+}
+
+#[test]
+fn hidden_tab_fallback_clears_suppressed_armed_raf_so_new_wait_until_timer_wakes() {
+    use super::super::raf_wake::{
+        CanvasWakeAction, WebRafEffect, WebRafEvent, WebRafPhase, WebRafState,
+        plan_canvas_wake_with_cap, step_web_raf, web_timer_wake_covered,
+    };
+    use super::super::web_hidden_timer_target;
+
+    let now = t0();
+    let mut ready = WebFirstReady::default();
+    assert!(!fired(ready.step(WebFirstReadyEvent::Opened { now, covered: false })));
+
+    // Startup armed rAF, then browser suppressed rAF while hidden/occluded flags had not landed.
+    let mut raf = WebRafState::default();
+    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw);
+    assert_eq!(raf.phase, WebRafPhase::Armed);
+    assert_eq!(
+        plan_canvas_wake_with_cap(raf, false, false, Some(1.25), None, None, None, None, 1.0, 1.0),
+        CanvasWakeAction::WaitOnly,
+        "armed rAF suppresses own-canvas WaitUntil before fallback clears it"
+    );
+
+    // At READY_FALLBACK (1 s), fallback fires on_ready and clears the suppressed armed rAF.
+    let deadline = now + READY_FALLBACK;
+    assert!(fired(ready.step(WebFirstReadyEvent::Tick { now: deadline })));
+    on_first_ready_fallback_raf(&mut raf);
+    assert_eq!(raf.phase, WebRafPhase::Occluded { dirty: true });
+    assert!(web_timer_wake_covered(raf, false, false));
+
+    // Newly scheduled timer from the initial covered poll arms WaitUntil instead of WaitOnly.
+    assert_eq!(
+        plan_canvas_wake_with_cap(raf, false, false, Some(1.25), None, None, None, None, 1.0, 1.0),
+        CanvasWakeAction::WaitUntil(1.25),
+    );
+    assert_eq!(
+        plan_canvas_wake_with_cap(raf, false, false, Some(1.0), None, None, None, None, 1.0, 1.0),
+        CanvasWakeAction::WaitUntil(web_hidden_timer_target(1.0, 1.0)),
+    );
+
+    // Reveal restores Idle + requests Frame 0, and drawing never double-fires on_ready.
+    let reveal_effects = step_web_raf(&mut raf, WebRafEvent::Occluded(false));
+    assert!(reveal_effects.into_iter().any(|e| e == WebRafEffect::NeedsRedraw));
+    assert_eq!(raf.phase, WebRafPhase::Idle);
+    assert!(!fired(ready.step(WebFirstReadyEvent::Drawn)));
 }

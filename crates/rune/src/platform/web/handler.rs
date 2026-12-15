@@ -478,7 +478,9 @@ impl ApplicationHandler<Wake> for Browser {
                     );
                     if release_surface { r.request_release_surface_buffers(window); }
                     let compositor_animating = r.app.compositor_animating();
-                    if !(is_app_wake && release_surface && !requests.woken && !had_updates && !updates_changed && !host_changed && !compositor_animating) {
+                    if !is_app_wake && covered && r.initial_covered_polled && !r.presented {
+                        should_end |= r.finish_covered_start_wake(window, had_updates, any_updated || host_changed || in_canvas_changed);
+                    } else if !(is_app_wake && release_surface && !requests.woken && !had_updates && !updates_changed && !host_changed && !compositor_animating) {
                     let panic_target = &r.panic_target;
                     let outcome = r.app.apply_app_wake(
                         web_math::raf_wake::WebAppWakeInput {
@@ -641,8 +643,8 @@ impl ApplicationHandler<Wake> for Browser {
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !self.shared.is_visible();
-                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 if let Some(window) = self.window.as_ref() { should_end |= r.poll_first_ready_fallback(window, now); }
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 let (rest_redraw, idle_reclaim) = if should_end {
                     (false, false)
                 } else if !covered {

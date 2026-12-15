@@ -124,6 +124,23 @@ impl WebFirstReady {
     }
 }
 
+/// Clears a suppressed armed `rAF` when [`WebFirstReady`] fires its `READY_FALLBACK` timer so
+/// `plan_canvas_wake_with_cap` never stays in `WebRafPhase::Armed -> WaitOnly` and starves
+/// `ControlFlow::WaitUntil` timers scheduled by the initial covered `AppSpec::poll`.
+///
+/// Transitions `WebRafPhase::Armed` into `WebRafPhase::Occluded { dirty: true }` (and marks any
+/// already-`Occluded` phase dirty) so covered timers keep advancing via `covered_wake` while rAF
+/// stays suppressed, while the first delivered `RedrawRequested` or `Occluded(false)` restores
+/// normal visible drawing.
+#[inline]
+pub(crate) fn on_first_ready_fallback_raf(raf: &mut super::raf_wake::WebRafState) {
+    use super::raf_wake::{WebRafEvent, step_web_raf};
+    if raf.is_armed() {
+        let _ = step_web_raf(raf, WebRafEvent::Occluded(true));
+    }
+    let _ = step_web_raf(raf, WebRafEvent::CoveredDirty);
+}
+
 #[cfg(test)]
 #[path = "ready_tests.rs"]
 mod tests;

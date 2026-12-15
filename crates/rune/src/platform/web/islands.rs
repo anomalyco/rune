@@ -462,11 +462,11 @@ impl IslandManager {
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 if r.poll_first_ready_fallback(&slot.window, now) {
                     to_unmount.push(slot.id);
                     continue;
                 }
+                let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
                 if !covered {
                     r.reset_covered_trim();
                     let rest_redraw = r.step_rest(crate::window::RestEvent::Woke { now });
@@ -531,17 +531,17 @@ impl IslandManager {
         for slot in &self.slots {
             let mut running = slot.running.borrow_mut();
             let Some(r) = &mut *running else { continue };
-            let covered = web_math::raf_wake::web_timer_wake_covered(
-                r.raf_wake,
-                !slot.shared.is_visible(),
-                r.suspended,
-            );
             let _island = r.panic_target.enter();
             let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if r.poll_first_ready_fallback(&slot.window, now) {
                 to_unmount.push(slot.id);
                 continue;
             }
+            let covered = web_math::raf_wake::web_timer_wake_covered(
+                r.raf_wake,
+                !slot.shared.is_visible(),
+                r.suspended,
+            );
             if covered {
                 if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);

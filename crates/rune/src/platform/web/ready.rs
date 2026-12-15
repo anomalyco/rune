@@ -169,7 +169,9 @@ impl Running {
     }
 
     /// Drains an expired `READY_FALLBACK` deadline at `now` (`about_to_wait` /
-    /// `ResumeTimeReached`). Returns `true` if the initial covered poll asked to quit/unmount.
+    /// `ResumeTimeReached`). Clears any suppressed armed `rAF` so newly scheduled `WaitUntil`
+    /// poll timers never starve behind `WebRafPhase::Armed -> WaitOnly`. Returns `true` if the
+    /// initial covered poll asked to quit/unmount.
     pub(super) fn poll_first_ready_fallback(&mut self, window: &Window, now: Instant) -> bool {
         let run_ready = self
             .first_ready
@@ -179,12 +181,30 @@ impl Running {
         if !run_ready {
             return false;
         }
-        self.note_covered_dirty();
+        web_math::ready::on_first_ready_fallback_raf(&mut self.raf_wake);
         let (_, should_end) = self.run_initial_covered_poll(window);
         if should_end {
             return true;
         }
         self.fire_on_ready_once();
         false
+    }
+
+    /// Finishes a covered `Wake::Start` / `Wake::Ready` turn after `start_app` already ran the
+    /// initial covered poll, avoiding a duplicate `AppSpec::poll` via `apply_app_wake`.
+    pub(super) fn finish_covered_start_wake(
+        &mut self,
+        window: &Window,
+        had_updates: bool,
+        dirty: bool,
+    ) -> bool {
+        if had_updates {
+            self.app.rt_mut().schedule_pending_wakes();
+        }
+        if dirty {
+            self.note_covered_dirty();
+        }
+        self.commit_requests(window);
+        self.take_quit_or_consent()
     }
 }
