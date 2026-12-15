@@ -224,7 +224,10 @@ pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::PaintedDecoKind;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
-pub use layout::decorations::wrapped_edge_pads;
+pub use layout::decorations::{
+    custom_fragment_byte_range, line_fragment_byte_range, snap_custom_range,
+    snap_range_to_clusters, wrapped_edge_pads,
+};
 #[doc(hidden)]
 pub use layout::hash::byte_ordered;
 #[doc(hidden)]
