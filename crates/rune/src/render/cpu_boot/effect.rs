@@ -680,7 +680,7 @@ pub(super) fn prerender_one_effect_layer(
         effect_scratch: Some(effect_scratch),
         effect_hook,
     };
-    let _ = raster::run_with_cache(
+    raster::run_with_cache(
         &part,
         &part_bins,
         &mut Target::new(&mut px, w, h),

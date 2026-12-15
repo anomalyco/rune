@@ -84,7 +84,7 @@ pub trait Compositor<S: 'static>: 'static {
 
     /// Draws the frame on the CPU when [`Compositor::supports_cpu`] returns `true`.
     fn render_cpu(&mut self, f: &mut CpuFrame<'_, S>) {
-        let _ = f.draw_ui();
+        f.draw_ui().ok();
     }
 
     /// Whether the next native app wake needs offscreen work. Rune handles any waiting

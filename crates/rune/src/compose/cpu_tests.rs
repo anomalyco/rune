@@ -85,7 +85,7 @@ impl Compositor<()> for CpuTintCompositor {
             f.effects_unchanged();
         }
         let calls = Arc::clone(&self.calls);
-        let _ = f.draw_ui_with(&mut |site| {
+        f.draw_ui_with(&mut |site| {
             calls.fetch_add(1, Ordering::SeqCst);
             let bd = site.backdrop.expect("backdrop");
             let [sx, sy, sw, sh] = site.scissor;
@@ -96,7 +96,8 @@ impl Compositor<()> for CpuTintCompositor {
                     site.target.write_bgra(x, y, [r, g, b, a]);
                 }
             }
-        });
+        })
+        .ok();
     }
 }
 
@@ -318,7 +319,7 @@ fn target_mut_invalidates_retained_hashes_and_reports_full_damage() {
         }
 
         fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
-            let _ = f.draw_ui();
+            f.draw_ui().ok();
             if self.draw_overlay {
                 let mut tgt = f.target_mut();
                 assert!(tgt.write_bgra(10, 10, [0, 255, 0, 255]));

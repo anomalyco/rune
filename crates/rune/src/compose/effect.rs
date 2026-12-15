@@ -399,7 +399,7 @@ pub trait EffectCompositor: 'static {
 
     /// Draws the frame on the CPU when [`EffectCompositor::supports_cpu`] returns `true`.
     fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
-        let _ = f.draw_ui();
+        f.draw_ui().ok();
     }
 
     /// Drops GPU resources owned by this compositor when Rune drops its `wgpu::Device`.
@@ -677,18 +677,19 @@ impl EffectCompositor for EffectRegistry {
 
     fn render_cpu(&mut self, f: &mut CpuPaintFrame<'_>) {
         if self.painters.is_empty() {
-            let _ = f.draw_ui();
+            f.draw_ui().ok();
             return;
         }
         for painter in self.painters.values_mut() {
             painter.prepare_cpu(f);
         }
         let painters = &mut self.painters;
-        let _ = f.draw_ui_with(&mut |site| {
+        f.draw_ui_with(&mut |site| {
             if let Some(painter) = painters.get_mut(&site.mark) {
                 painter.draw_cpu(site);
             }
-        });
+        })
+        .ok();
     }
 
     fn release_gpu(&mut self) {
