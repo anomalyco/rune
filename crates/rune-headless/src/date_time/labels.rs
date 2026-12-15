@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::rc::Rc;
 
+use rune::locale::DateLocaleSource;
+
 use super::calendar::CalendarMonth;
 use super::machine::{DateSegment, DateTimeSegment, TimeSegment};
 use super::picker::CalendarNavAction;
@@ -184,6 +186,51 @@ impl DateLabels {
     /// Creates default English labels matching the built-in date and time strings verbatim.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates localized calendar month names, weekday names, AM/PM labels, and heading/day
+    /// formatters from a [`DateLocaleSource`] (such as `rune_i18n::I18n` or
+    /// `rune_i18n::LocaleFormats`).
+    ///
+    /// Navigation button labels, segment accessible names, and placeholders retain their English
+    /// defaults so callers can chain `.prev_month(...)`, `.next_month(...)`, etc. from their
+    /// application's message catalog.
+    pub fn from_locale(source: &(impl DateLocaleSource + ?Sized)) -> Self {
+        let data = source.date_locale_data();
+        let mut labels = Self::default()
+            .months(data.months)
+            .months_short(data.months_short)
+            .weekdays_short(data.weekdays_short)
+            .weekdays_full(data.weekdays_full)
+            .am(data.am)
+            .pm(data.pm);
+        if !data.month_title_pattern.is_empty() {
+            labels = labels.month_title_pattern(data.month_title_pattern);
+        }
+        if !data.day_label_pattern.is_empty() {
+            if let Some(fmt_months) = data.months_format {
+                let pattern = data.day_label_pattern;
+                labels = labels.format_day_label(move |date, labels| {
+                    let year = format!("{:04}", date.year());
+                    let day = date.day().to_string();
+                    let month_name = date
+                        .month()
+                        .checked_sub(1)
+                        .and_then(|idx| fmt_months.get(usize::from(idx)))
+                        .map_or("", |m| m.as_ref());
+                    pattern
+                        .replace("{weekday}", labels.weekday_full(date.weekday()))
+                        .replace("{weekday_short}", labels.weekday_short(date.weekday()))
+                        .replace("{month}", month_name)
+                        .replace("{month_short}", labels.month_short_name(date.month()))
+                        .replace("{day}", &day)
+                        .replace("{year}", &year)
+                });
+            } else {
+                labels = labels.day_label_pattern(data.day_label_pattern);
+            }
+        }
+        labels
     }
 
     /// Sets full month names in January-to-December order (`1..=12`).

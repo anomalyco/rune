@@ -5,11 +5,13 @@
 //! `rune`, `rune-i18n`, `rune-headless`, and `rune-kit-core`.
 
 mod date;
+mod names;
 mod number;
 mod tag;
 mod week;
 
 pub use date::{DateFieldFormat, DateOrder, DateSep};
+pub use names::{DateLocaleData, DateLocaleSource, NameWidth};
 pub use number::DecimalSymbols;
 pub use week::Weekday;
 

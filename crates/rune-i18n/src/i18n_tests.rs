@@ -401,14 +401,15 @@ fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
     assert_eq!(before_load, "Hello");
     assert!(!reads.changed());
 
+    let rev_before_load = SHARED.locale_revision();
     CATALOG.load_json(1, r#"{"greeting": "Bonjour"}"#).expect("load fr");
     assert!(!SHARED.set_locale(1), "already on locale 1");
-    assert!(!reads.changed());
+    assert_eq!(SHARED.locale_revision(), rev_before_load + 1);
+    assert!(reads.changed());
 
     let rev_before = SHARED.locale_revision();
     SHARED.invalidate();
     assert_eq!(SHARED.locale_revision(), rev_before + 1);
-    assert!(reads.changed());
     let (after_load, reads2) = rune_core::tracked_reads(|| SHARED.text(greeting));
     assert_eq!(after_load, "Bonjour");
     assert!(!reads2.changed());
