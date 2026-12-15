@@ -208,6 +208,7 @@ pub struct App<S: 'static> {
     pub(crate) linux_window: crate::LinuxWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
+    pub(crate) inhibit_shortcuts: bool,
     pub(crate) system_chrome: crate::SystemChrome,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) confirm_leave: bool,
@@ -367,6 +368,7 @@ impl<S: 'static> App<S> {
             linux_window: crate::LinuxWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
+            inhibit_shortcuts: false,
             system_chrome: crate::SystemChrome::default(),
             confirm_leave: false,
             color_scheme: crate::ColorScheme::System,

@@ -89,7 +89,7 @@ impl Host {
         let stale = false;
         // Before any return below: a window that goes to the background (deactivated,
         // hidden or another window made key) must not keep blocking other apps' keys.
-        if !stale { self.secure_input.window_focus(focused); }
+        if !stale { self.secure_input.window_focus(focused); self.on_shortcuts_inhibit_focus(focused); }
         if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
         if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]

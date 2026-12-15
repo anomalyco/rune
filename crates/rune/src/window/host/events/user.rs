@@ -84,6 +84,7 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::InhibitShortcuts(_, inhibit) => self.set_inhibit_shortcuts(inhibit),
                     WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
                     WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
@@ -235,6 +236,7 @@ impl Host {
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::InhibitShortcuts(_, inhibit) => self.set_inhibit_shortcuts(inhibit),
             WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
             WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
             WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),

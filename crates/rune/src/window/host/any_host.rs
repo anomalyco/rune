@@ -241,7 +241,7 @@ impl AnyHost for Host {
     fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
     fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -251,7 +251,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.flush_wayland_external_links(None);
             self.frame_reports.clear_input();
             self.notify_window_released();

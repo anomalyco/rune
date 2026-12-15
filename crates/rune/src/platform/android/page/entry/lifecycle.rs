@@ -239,7 +239,7 @@ impl<S: 'static> TypedPage<S> {
         }
         if self.compositor.is_some() {
             core.track_marks = true;
-        }
+        } core.host.inhibit_shortcuts = self.inhibit_shortcuts; if self.inhibit_shortcuts { let _ = core.sync_shortcuts_inhibit_status(crate::ShortcutsInhibitStatus::Unsupported); }
         if let Some(status) = env.network_status {
             rt.with_driver(&mut |core, app| {
                 _ = core.set_network_status(app, status);
@@ -612,7 +612,7 @@ impl<S: 'static> TypedPage<S> {
     }
 
     pub(in super::super) fn take_shell_action_inner(&mut self) -> PageShellAction {
-        let Some(rt) = &mut self.rt else {
+        self.sync_tx_inhibit_shortcuts_inner(); let Some(rt) = &mut self.rt else {
             return PageShellAction::None;
         };
         let core = rt.core_mut();

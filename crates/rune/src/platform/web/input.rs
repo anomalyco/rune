@@ -45,6 +45,8 @@ extern "C" {
     fn sync_media_keys(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncKeepAwake)]
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncInhibitShortcuts)]
+    pub(super) fn sync_inhibit_shortcuts(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = takeWheelMeta)]

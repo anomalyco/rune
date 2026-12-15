@@ -369,9 +369,7 @@ pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, deskto
 pub use platform::embed;
 pub use platform::foreground::{ForegroundRequest, allow_foreground, bring_window_to_front};
 pub use platform::hour_cycle::system_hour_cycle;
-pub use platform::idle_inhibit::{
-    KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
-};
+pub use platform::idle_inhibit::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
 /// Pure, clock-injected display-link pacing and post-foreground watchdog state machines
 /// (compiled on every target so embedded hosts can drive and unit-test pacing off-device).
 pub use rune_present::pacing::ios as pacing;
@@ -387,6 +385,7 @@ pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
     ScrollBars, system_scroll_bars, system_scroller_jumps, system_scroller_overlay,
 };
+pub use platform::shortcuts_inhibit::ShortcutsInhibitStatus;
 #[cfg(target_arch = "wasm32")]
 pub use platform::web;
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking

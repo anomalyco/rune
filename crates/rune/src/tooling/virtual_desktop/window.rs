@@ -280,6 +280,7 @@ pub(super) struct WindowInit {
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) min_size: Option<(f32, f32)>,
     pub(super) initial_gpu: Option<Arc<Gpu>>,
     pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
@@ -359,6 +360,7 @@ impl Window {
         let on_frame_encoded = app.on_frame_encoded.take();
         let on_frame_observation = app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new);
         let keep_awake = app.keep_awake;
+        let inhibit_shortcuts = app.inhibit_shortcuts;
         let color_scheme = app.color_scheme;
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power, on_clipboard_change) = (
             app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power, app.on_clipboard_change,
@@ -416,6 +418,7 @@ impl Window {
             resize_anchor,
             aspect_ratio,
             keep_awake,
+            inhibit_shortcuts,
             min_size,
             initial_gpu, frame_sink, on_ready,
             on_frame_encoded,
@@ -433,7 +436,7 @@ impl Window {
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, inhibit_shortcuts, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -447,6 +450,8 @@ impl Window {
             rt.host.set_resize_anchor(resize_anchor);
             rt.host.keep_awake = keep_awake;
             if let Some(h) = &handle { h.seed_keep_awake(keep_awake); }
+            rt.host.inhibit_shortcuts = inhibit_shortcuts;
+            if let Some(h) = &handle { h.seed_inhibit_shortcuts(inhibit_shortcuts); }
             rt.track_marks = has_comp;
             if key_warnings { rt.enable_key_warnings(); }
         }
@@ -598,6 +603,11 @@ impl Window {
             && let Some(h) = &self.handle
         {
             h.set_keep_awake_state(keep_awake);
+        }
+        if let Some(inhibit) = self.app.rt_mut().host.window_inhibit_shortcuts.take()
+            && let Some(h) = &self.handle
+        {
+            h.set_inhibit_shortcuts_state(inhibit);
         }
         if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied()
             && let Some(h) = &self.handle

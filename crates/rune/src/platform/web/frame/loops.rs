@@ -758,6 +758,9 @@ impl Running {
         if let Some(keep_awake) = rt.host.window_keep_awake.take() {
             super::super::input::sync_keep_awake(&self.input.handle, keep_awake);
         }
+        if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take() {
+            super::super::input::sync_inhibit_shortcuts(&self.input.handle, inhibit);
+        }
         super::super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();

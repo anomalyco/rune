@@ -11,6 +11,7 @@ mod locale;
 pub(super) mod network_status;
 pub(super) mod provided;
 pub(crate) mod shader_status;
+pub(super) mod shortcuts_inhibit;
 pub(crate) mod viewport;
 mod window;
 pub(crate) use window::WindowSizeRead;
@@ -158,9 +159,9 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
-    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
-    pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
+    pub(super) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, pub(super) shortcuts_inhibit_status_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -241,7 +242,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }
