@@ -635,7 +635,7 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.state.frame_time = Some(frame_time);
         }
-        let resting = !self.host.window_motion_moving() && !self.host.window_motion_pending();
+        let resting = !self.state.live_resize && !self.host.window_motion_moving() && !self.host.window_motion_pending();
         self.host.app.rt_mut().host.window_resting = resting;
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden

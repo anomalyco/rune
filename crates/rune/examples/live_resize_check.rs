@@ -225,6 +225,32 @@ mod mac {
         std::thread::sleep(Duration::from_millis(400));
     }
 
+    /// Reversal + 20–60 ms pause torture drag while DisplayLink pacing stays active: verifies
+    /// unchanged mid-drag ticks skip `nextDrawable()` while every real resize acquires
+    /// transactionally without stalling.
+    fn drag_with_pauses(number: isize, edge: impl Fn([f64; 4], [f64; 4], f64) -> CGPoint) {
+        let frame = || *FRAME.lock().unwrap();
+        let start = frame();
+        let at = |d: f64| edge(start, frame(), d);
+        post(DOWN, at(0.0), number);
+        let legs: &[(usize, usize, bool, u64)] = &[
+            (1, 10, true, 25),
+            (10, 4, false, 45),
+            (5, 16, true, 60),
+            (16, 0, false, 35),
+        ];
+        for &(from, to, grow, pause_ms) in legs {
+            let steps: Vec<usize> = if grow { (from..=to).collect() } else { (to..from).rev().collect() };
+            for k in steps {
+                std::thread::sleep(Duration::from_millis(12));
+                post(DRAGGED, at(k as f64 * 6.0), number);
+            }
+            std::thread::sleep(Duration::from_millis(pause_ms));
+        }
+        post(UP, at(0.0), number);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
     fn on_main(handle: &AppHandle<State>, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
         handle.update(move |s, t| { f(s, t); tx.send(()).ok(); });
@@ -277,6 +303,49 @@ mod mac {
             format!("{drawn} of {sizes} drawn{late_note}"));
         check(&format!("{name}: no drawable wait stalls the drag"), wait < Duration::from_millis(50), format!("waited {:.1} ms", ms(wait)));
         println!("  {name}: {sizes} sizes, longest between sizes {:.1} ms, longest drawable wait {:.1} ms", ms(gap), ms(wait));
+    }
+
+    /// Reports the reversal + 20–60 ms pause torture phase: asserts 0 unchanged pause
+    /// `nextDrawable` acquisitions, `drawn == sizes`, max wait < 50 ms, and `presentsWithTransaction`
+    /// kept `YES` across every live-resize acquisition.
+    fn report_torture(name: &str, events: &[Ev]) {
+        let (mut sizes, mut drawn, mut wait) = (0usize, 0usize, Duration::ZERO);
+        let (mut unchanged_pause_acquires, mut all_sync) = (0usize, true);
+        let mut last_live_px: Option<(f64, f64)> = None;
+        let mut since: Vec<((f64, f64), bool)> = Vec::new();
+        for ev in events {
+            match ev {
+                Ev::Acquire { px, sync, wait: w, .. } => {
+                    since.push((*px, *sync));
+                    wait = wait.max(*w);
+                }
+                Ev::Resized { px, live, .. } => {
+                    let drew = std::mem::take(&mut since);
+                    if !live { continue; }
+                    sizes += 1;
+                    all_sync &= drew.iter().all(|&(_, sync)| sync);
+                    let matched_new = drew.iter().filter(|&&(p, sync)| sync && near(p, *px)).count();
+                    if matched_new > 0 { drawn += 1; }
+                    unchanged_pause_acquires += matched_new.saturating_sub(1);
+                    if let Some(prev) = last_live_px && !near(prev, *px) {
+                        unchanged_pause_acquires += drew.iter().filter(|&&(p, _)| near(p, prev)).count();
+                    }
+                    last_live_px = Some(*px);
+                }
+                Ev::Mark(_) => {}
+            }
+        }
+        all_sync &= since.iter().all(|&(_, sync)| sync);
+        unchanged_pause_acquires += since.len();
+        check(&format!("{name}: 0 unchanged pause nextDrawable acquisitions"), unchanged_pause_acquires == 0,
+            format!("{unchanged_pause_acquires} unchanged pause acquisitions"));
+        check(&format!("{name}: every size the drag reached is drawn with its resize"), sizes > 0 && drawn == sizes,
+            format!("{drawn} of {sizes} drawn"));
+        check(&format!("{name}: no drawable wait stalls the drag"), wait < Duration::from_millis(50),
+            format!("waited {:.1} ms", ms(wait)));
+        check(&format!("{name}: presentsWithTransaction stays YES during live resize"), sizes > 0 && all_sync,
+            format!("all_sync={all_sync}, sizes={sizes}"));
+        println!("  {name}: {sizes} sizes, {unchanged_pause_acquires} unchanged pause acquires, longest drawable wait {:.1} ms", ms(wait));
     }
 
     /// A resize the user didn't drag: it ends with a frame at the window's final size, and no
@@ -352,6 +421,22 @@ mod mac {
                 s.n += 1;
             });
             std::thread::sleep(Duration::from_millis(300));
+            // Reversal + 20–60 ms pause torture with active DisplayLink pacing.
+            on_main(&handle, |s, _| s.n += 1);
+            std::thread::sleep(Duration::from_millis(20));
+            log(Ev::Mark("torture"));
+            drag_with_pauses(number, |start, _, d| CGPoint { x: start[2] + 2.0 + d, y: start[3] / 2.0 });
+            log(Ev::Mark("torture_after"));
+            on_main(&handle, |s, _| {
+                let (_, _, layer) = window().expect("Rune's window and its Metal layer");
+                // SAFETY: `layer` is a live `CAMetalLayer` queried on the AppKit main thread.
+                let sync: BOOL = unsafe { msg_send![&layer, presentsWithTransaction] };
+                let sync = from_objc_bool(sync);
+                check("ending pause-reversal torture clears presentsWithTransaction to NO", !sync,
+                    format!("presentsWithTransaction: {sync}"));
+                s.n += 1;
+            });
+            std::thread::sleep(Duration::from_millis(300));
             // Rune's own animated resize, out and back.
             log(Ev::Mark("animated"));
             on_main(&handle, |_, t| t.resize_window((560.0, 460.0)));
@@ -381,8 +466,13 @@ mod mac {
                 report("bottom edge", &events[at("bottom")..at("left")]);
                 report("left edge", &events[at("left")..at("top")]);
                 report("top edge", &events[at("top")..after]);
-                let next = events[after..].iter().find_map(|e| match e { Ev::Acquire { sync, .. } => Some(*sync), _ => None });
+                let torture = at("torture");
+                let torture_after = at("torture_after");
+                let next = events[after..torture].iter().find_map(|e| match e { Ev::Acquire { sync, .. } => Some(*sync), _ => None });
                 check("a frame after the drag presents on its own", next == Some(false), format!("{next:?}"));
+                report_torture("pause-reversal torture", &events[torture..torture_after]);
+                let post_torture = events[torture_after..at("animated")].iter().find_map(|e| match e { Ev::Acquire { sync, .. } => Some(*sync), _ => None });
+                check("post-torture frame presents asynchronously (presentsWithTransaction NO)", post_torture == Some(false), format!("{post_torture:?}"));
                 settles("resize_window", &events[at("animated")..at("full screen")]);
                 settles("full screen", &events[at("full screen")..at("end")]);
                 let next = events[at("end")..].iter().find_map(|e| match e { Ev::Acquire { sync, .. } => Some(*sync), _ => None });

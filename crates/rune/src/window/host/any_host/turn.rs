@@ -456,12 +456,17 @@ impl Host {
         self.cpu_idle();
         #[cfg(not(target_os = "windows"))]
         {
-            if !crate::marks::counting() && self.app.text_idle_owed() {
+            let more = if !crate::marks::counting() && self.app.text_idle_owed() {
                 let _stages = self.observability.scope_stages(None);
                 self.app.text_idle_turn()
             } else {
                 false
+            };
+            #[cfg(target_os = "macos")]
+            if !self.ime_waits && let Some(w) = self.win.as_mut() {
+                w.native.materials.flush_pending_turn_transaction();
             }
+            more
         }
     }
 

@@ -42,7 +42,7 @@ pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(in crate::window) use frame::macos_live_resize_transaction;
 use quiet::QuietTick;
 use missed::{LostPresent, apply_lost_present_core};
@@ -586,3 +586,6 @@ mod display_hz_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+#[cfg(test)]
+#[path = "draw/live_resize_tick_tests.rs"]
+mod live_resize_tick_tests;

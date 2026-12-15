@@ -111,7 +111,10 @@ impl WindowFrame<'_> {
                 #[cfg(target_os = "windows")]
                 l.native.slot.reset();
                 #[cfg(target_os = "macos")]
-                l.native.slot_wake.detach_surface(l.surface.as_ref());
+                {
+                    l.native.slot_wake.detach_surface(l.surface.as_ref());
+                    l.native.materials.reset_tx_flush();
+                }
                 l.stop_pacing();
                 self.host.meter.set_pacing(l.pacing_state(false));
                 apply_lost_present_core(
@@ -156,6 +159,7 @@ impl WindowFrame<'_> {
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
             l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
+            l.native.materials.note_frame_presented(self.state.transactional, self.resizing, self.host.ime_waits);
             l.redraw_step(redraw_ev);
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);

@@ -20,9 +20,10 @@ mod sync;
 mod views;
 
 use super::{
-    BackdropConfig, CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode,
-    PresentFlag, SystemMaterial, cpu_material_update, material_sync_flag, materials_require_sync,
-    slots_match_draws_by,
+    BackdropConfig, CpuMaterialUpdate, DeferredTxFlush, DeferredTxFlushEffect,
+    DeferredTxFlushEvent, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
+    SystemMaterial, cpu_material_update, material_sync_flag, materials_require_quiet_sync,
+    materials_require_sync, slots_match_draws_by,
 };
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
@@ -157,6 +158,8 @@ pub(crate) struct Materials {
     /// Latched true if runtime `CABackdropLayer` / `CAFilter` setup ever fails so subsequent
     /// frames fall back cleanly to `SystemMaterial::Popover` without retrying a broken backdrop.
     backdrop_failed: bool,
+    /// Tracks whether a non-resize transactional present needs an end-of-turn `CATransaction::flush`.
+    tx_flush: DeferredTxFlush,
 }
 
 impl Materials {
@@ -178,6 +181,7 @@ impl Materials {
             masks: mask::MaskCache::new(),
             static_frames: 0,
             backdrop_failed: false,
+            tx_flush: DeferredTxFlush::Idle,
         }
     }
 
@@ -236,6 +240,55 @@ impl Materials {
             self.static_frames,
             self.flag.get(),
         )
+    }
+
+    /// Quiet-path companion to [`Self::requires_sync`]: when `ignore_live_resize` is `true`,
+    /// ignores `PresentFlag::live` alone so unchanged mid-drag ticks can skip `nextDrawable()`
+    /// while still forcing a synchronous frame when any non-live transaction or material change
+    /// requires one.
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[MaterialDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if !ignore_live_resize {
+            return self.requires_sync();
+        }
+        materials_require_quiet_sync(
+            self.mode,
+            self.active,
+            self.host.is_some(),
+            self.slots.iter().any(|s| s.shown.is_some()),
+            self.static_frames,
+            self.flag.get(),
+            self.active && self.matches(draws, scale),
+            true,
+        )
+    }
+
+    pub(crate) fn note_frame_presented(
+        &mut self,
+        transactional: bool,
+        resizing: bool,
+        launch_waiting: bool,
+    ) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Presented {
+            transactional,
+            resizing,
+            launch_waiting,
+        });
+    }
+
+    pub(crate) fn reset_tx_flush(&mut self) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Reset);
+    }
+
+    pub(crate) fn flush_pending_turn_transaction(&mut self) {
+        if self.tx_flush.step(DeferredTxFlushEvent::TurnEnding) == Some(DeferredTxFlushEffect::Flush)
+        {
+            crate::platform::macos::flush_present_transaction();
+        }
     }
 
     /// Whether the Metal layer currently presents inside Core Animation transactions

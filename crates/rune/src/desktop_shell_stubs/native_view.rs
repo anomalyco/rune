@@ -61,6 +61,20 @@ pub(crate) mod macos {
         }
 
         #[inline(always)]
+        pub(crate) fn requires_quiet_sync(
+            &self,
+            _draws: &[NativeViewDraw],
+            _scale: f32,
+            ignore_live_resize: bool,
+        ) -> bool {
+            if ignore_live_resize {
+                self.flag.get().has_non_live_window_transaction()
+            } else {
+                self.flag.get().written()
+            }
+        }
+
+        #[inline(always)]
         pub(crate) fn presents_plainly(&self) -> bool {
             !self.flag.get().written()
         }
