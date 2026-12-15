@@ -413,12 +413,12 @@ impl<S: 'static> App<S> {
     /// layers (`Rgba16Float`), `Blend::PlusLighter`, Gaussian layer blur, and
     /// `El::backdrop_blur`. `true` names all four.
     ///
-    /// Defaults to none, so an app pays no background pipeline-compile CPU, driver memory, or
-    /// worker thread for effects it never draws. Name the effects the app does draw so that
-    /// the first frame that shows one (a frosted button fading in mid-scroll) does not stall
-    /// while the driver compiles its pipelines: they compile on a low-priority thread once
-    /// the window has drawn its first frames and rests, and a frame that needs one sooner
-    /// compiles it as before, once. Ignored on `wasm32`.
+    /// Defaults to none on native, so an app pays no background pipeline-compile CPU, driver
+    /// memory, or worker thread for effects it never draws. Name the effects the app does draw so
+    /// the first frame that shows one (a frosted button fading in mid-scroll) does not stall:
+    /// they compile off-thread once the window rests, or asynchronously after WebGPU core
+    /// handover on `wasm32` (which defaults to `ISOLATION | BACKDROP_BLUR | LAYER_BLUR` unless
+    /// configured here, including `prewarm_effects(false)` to opt out).
     ///
     /// # Example
     ///

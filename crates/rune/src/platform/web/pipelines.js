@@ -310,18 +310,36 @@ export function rangeReady(diverted, pipelines, start, end) {
     return true;
 }
 
-// Like `beginReplay`, but requires only the first `requiredCount` core pipelines (`[0, requiredCount)`)
-// to have succeeded so an optional effect compilation failure never discards core async pipelines.
-// Callers gate each optional replay group with `rangeReady(diverted, pipelines, start, end)`.
-export function beginPartialReplay(diverted, pipelines, requiredCount) {
-    const device = diverted?.device;
-    if (!device || !Array.isArray(pipelines) || pipelines.length === 0) return false;
-    if (pipelines.length !== diverted.entries.length) return false;
-    if (typeof requiredCount !== 'number' || requiredCount <= 0 || requiredCount > pipelines.length) {
-        return false;
+// Settles only the async pipelines in `[start, end)` together with optional error-scope index
+// `scopeIndex` (from `popGroupScope`), resolving to the slice of compiled pipelines as soon as
+// this group finishes (independent of slower sibling groups) or `null` if the group's error scope
+// failed or any pipeline in `[start, end)` failed.
+export function settleRange(diverted, start, end, scopeIndex = -1) {
+    if (!diverted || !Array.isArray(diverted.started) || !Array.isArray(diverted.entries)) {
+        return Promise.resolve(null);
     }
-    if (!rangeReady(diverted, pipelines, 0, requiredCount)) return false;
+    if (diverted.started.length !== diverted.entries.length) {
+        return Promise.resolve(null);
+    }
+    if (typeof start !== 'number' || typeof end !== 'number' || start < 0 || end < start || end > diverted.started.length) {
+        return Promise.resolve(null);
+    }
+    if (scopeIndex >= 0 && (!Array.isArray(diverted.groupScopes) || scopeIndex >= diverted.groupScopes.length)) {
+        return Promise.resolve(null);
+    }
+    const rangePromises = diverted.started.slice(start, end);
+    const scopePromise = scopeIndex >= 0 ? diverted.groupScopes[scopeIndex] : Promise.resolve(true);
+    return Promise.all([Promise.all(rangePromises), scopePromise]).then(([pipelines, scopeOk]) => {
+        if (!scopeOk) return null;
+        for (let i = 0; i < pipelines.length; i++) {
+            if (!pipelines[i] || !diverted.entries[start + i]) return null;
+        }
+        return pipelines;
+    });
+}
 
+function installReplayHooks(diverted, lookupPipeline) {
+    const device = diverted.device;
     diverted.replayMissed = false;
     diverted.replaySaved = saveOwnDescriptors(device);
     const { origBgl, origLayout, origShader, origPipe } = diverted;
@@ -367,17 +385,72 @@ export function beginPartialReplay(diverted, pipelines, requiredCount) {
     device.createRenderPipeline = (descriptor) => {
         const key = pipelineKeyOf(descriptor);
         if (key !== null) {
-            for (let i = 0; i < diverted.entries.length; i++) {
-                if (pipelines[i] && keysEqual(diverted.entries[i], key)) {
-                    return pipelines[i];
-                }
-            }
+            const hit = lookupPipeline(key);
+            if (hit) return hit;
         }
         diverted.replayMissed = true;
         diverted.standIn ??= origPipe.call(device, standInDescriptor(device, origShader));
         return diverted.standIn;
     };
+}
+
+// Like `beginReplay`, but requires only the first `requiredCount` core pipelines (`[0, requiredCount)`)
+// to have succeeded so an optional effect compilation failure never discards core async pipelines.
+// Callers gate each optional replay group with `rangeReady(diverted, pipelines, start, end)`.
+export function beginPartialReplay(diverted, pipelines, requiredCount) {
+    const device = diverted?.device;
+    if (!device || !Array.isArray(pipelines) || pipelines.length === 0) return false;
+    if (pipelines.length !== diverted.entries.length) return false;
+    if (typeof requiredCount !== 'number' || requiredCount <= 0 || requiredCount > pipelines.length) {
+        return false;
+    }
+    if (!rangeReady(diverted, pipelines, 0, requiredCount)) return false;
+
+    installReplayHooks(diverted, (key) => {
+        for (let i = 0; i < diverted.entries.length; i++) {
+            if (pipelines[i] && keysEqual(diverted.entries[i], key)) {
+                return pipelines[i];
+            }
+        }
+        return null;
+    });
     return true;
+}
+
+// Installs temporary replay hooks for a single settled range `[start, end)` (from `settleRange`),
+// returning `false` (leaving `device` untouched) if any pipeline in the range is missing.
+// Pair with `pauseReplay(diverted)` so sibling groups can still settle and replay later, and call
+// `endReplay(diverted)` once all groups have finished.
+export function beginRangeReplay(diverted, pipelines, start, end) {
+    const device = diverted?.device;
+    if (!device || !Array.isArray(pipelines) || !Array.isArray(diverted.entries)) return false;
+    if (typeof start !== 'number' || typeof end !== 'number' || start < 0 || end <= start || end > diverted.entries.length) {
+        return false;
+    }
+    const count = end - start;
+    if (pipelines.length !== count) return false;
+    for (let i = 0; i < count; i++) {
+        if (!pipelines[i] || !diverted.entries[start + i]) return false;
+    }
+    installReplayHooks(diverted, (key) => {
+        for (let i = 0; i < count; i++) {
+            if (pipelines[i] && keysEqual(diverted.entries[start + i], key)) {
+                return pipelines[i];
+            }
+        }
+        return null;
+    });
+    return true;
+}
+
+// Restores original own property descriptors saved by `beginRangeReplay` without clearing
+// Pass-1 maps (`bgls`, `layouts`, `modules`, `entries`), so sibling ranges can still replay.
+export function pauseReplay(diverted) {
+    if (!diverted) return;
+    if (diverted.replaySaved) {
+        restoreDevice(diverted.device, diverted.replaySaved);
+        diverted.replaySaved = null;
+    }
 }
 
 export function beginReplay(diverted, pipelines) {

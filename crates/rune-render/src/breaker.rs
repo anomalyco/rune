@@ -271,6 +271,18 @@ impl Renderer {
         let main_fmt = self.format;
         let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
         let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+        let device_cache = (!refused)
+            .then(|| super::pipelines::cache::for_device(device))
+            .flatten();
+        let mut from_cache = false;
+        if self.layers.blur_atlas.pipelines.is_none()
+            && let Some(cached) = device_cache
+                .as_ref()
+                .and_then(|c| c.get_blur_atlas(layer_fmt, main_fmt))
+        {
+            self.layers.blur_atlas.pipelines = Some(cached);
+            from_cache = true;
+        }
         let cache = self
             .layers
             .blur_atlas
@@ -279,6 +291,15 @@ impl Renderer {
         cache.ensure_blur(device, blur_fmt);
         cache.ensure_for_format(device, comp_main);
         cache.ensure_for_format(device, blur_fmt);
+        if !refused
+            && !from_cache
+            && let Some(c) = &device_cache
+            && c.get_blur_atlas(layer_fmt, main_fmt).is_none()
+        {
+            let mut to_cache = cache.clone();
+            to_cache.drop_shader_modules();
+            c.put_blur_atlas(layer_fmt, main_fmt, to_cache);
+        }
         if !refused {
             for fmt in self
                 .layers

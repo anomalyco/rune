@@ -769,6 +769,7 @@ fn web_app_with_on_frame_drawn_uses_shared_islands_and_preserves_main_window_key
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
         web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,

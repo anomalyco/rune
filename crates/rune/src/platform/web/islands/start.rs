@@ -227,11 +227,12 @@ impl IslandManager {
                         gpu_proxy.send_event(Wake::Islands).ok();
                     });
                 } else {
-                    let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
+                    let (gpu_slot, gpu_proxy, features, srgb_blend, prewarm_effects, shared_core, control) = (
                         pending_gpu.clone(),
                         proxy.clone(),
                         pending.compositor_features,
                         pending.srgb_blend,
+                        pending.prewarm_effects,
                         pending.shared.clone(),
                         pending.control.clone(),
                     );
@@ -243,7 +244,7 @@ impl IslandManager {
                                 let renderer = if backend == rune_gpu::Backend::BrowserWebGpu
                                     && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
                                 {
-                                    let warmed = super::super::pipelines::warm(&gpu.device, format).await;
+                                    let warmed = super::super::pipelines::warm(&gpu.device, format, prewarm_effects, &shared_core).await;
                                     if warmed.is_some() {
                                         crate::marks::mark("web.gpu.warmed");
                                     }

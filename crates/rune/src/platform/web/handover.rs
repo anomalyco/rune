@@ -449,10 +449,11 @@ impl Browser {
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
         let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
+        let prewarm_effects = self.prewarm_effects;
         let (pending, proxy, shared) = (self.pending.clone(), self.proxy.clone(), self.shared.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let result = gpu::gpu(canvas, features, &shared.quitting, reject_software, probe_target).await;
-            deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
+            deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await;
         });
     }
 
@@ -562,6 +563,7 @@ impl Browser {
             .unwrap_or(true);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
         let probe_target = self.webgpu_probe_target(&window, known_size, srgb_blend);
+        let prewarm_effects = self.prewarm_effects;
         let (pending, webgpu_err, proxy, shared) = (
             self.pending.clone(),
             self.webgpu_err.clone(),
@@ -570,7 +572,7 @@ impl Browser {
         );
         wasm_bindgen_futures::spawn_local(async move {
             match gpu::try_webgpu(&canvas, features, reject_software, probe_target).await {
-                Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, pending, proxy, shared, true).await,
+                Ok(pair) => deliver_gpu(Ok(pair), canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await,
                 Err(err) => {
                     if shared.quitting.load(Ordering::Acquire) { return; }
                     *webgpu_err.borrow_mut() = Some(err);
@@ -593,6 +595,7 @@ impl Browser {
         let canvas_now = self.running.borrow().as_ref().map(|r| (r.size, r.app.rt().srgb_blend()));
         let srgb_blend = canvas_now.map_or(true, |(_, s)| s);
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
+        let prewarm_effects = self.prewarm_effects;
         let (pending, webgpu_err, proxy, shared) = (
             self.pending.clone(),
             self.webgpu_err.clone(),
@@ -608,7 +611,7 @@ impl Browser {
                     Err(format!("WebGPU ({webgpu}) and WebGL2 ({gl_err}) unavailable"))
                 }
             };
-            deliver_gpu(result, canvas_now, srgb_blend, pending, proxy, shared, true).await;
+            deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, true).await;
         });
     }
 
@@ -637,6 +640,7 @@ async fn deliver_gpu(
     result: Result<(crate::render::Gpu, rune_gpu::Surface<'static>), String>,
     canvas_now: Option<((u32, u32), bool)>,
     srgb_blend: bool,
+    prewarm_effects: crate::PrewarmEffects,
     pending: std::rc::Rc<std::cell::RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     proxy: rune_window::event_loop::EventLoopProxy<Wake>,
     shared: std::sync::Arc<crate::app::SharedCore>,
@@ -693,7 +697,7 @@ async fn deliver_gpu(
             } else {
                 let srgb = canvas_now.map_or(srgb_blend, |(_, s)| s);
                 let renderer = if let Some(format) = pipelines::surface_render_format(&gpu, &surface, srgb) {
-                    let warmed = pipelines::warm(&gpu.device, format).await;
+                    let warmed = pipelines::warm(&gpu.device, format, prewarm_effects, &shared).await;
                     if warmed.is_some() {
                         crate::marks::mark("web.gpu.warmed");
                     }
