@@ -4,7 +4,7 @@
 //! `runtime/layout_read.rs` and `runtime/scroll/watch.rs`.
 use std::rc::Rc;
 
-use crate::states::downcast;
+use crate::states::{StateAccess, downcast};
 use crate::{El, Tx};
 
 /// What moved a scroll viewport's offset in the frame reported to [`El::on_scroll_offset`].
@@ -577,6 +577,21 @@ impl El {
         f: impl Fn(&mut S, IntersectionEntry, &mut Tx) + 'static,
     ) -> Self {
         self.set_on_intersection_inner(spec, Rc::new(move |s, entry, tx| f(downcast::<S>(s), entry, tx)))
+    }
+    /// [`El::on_intersection`] delivering the active state via [`StateAccess`] so non-generic
+    /// component builders can observe intersections without naming the app's state type `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped, or
+    /// [`StateAccess::downcast`] when `S` is required.
+    pub fn on_intersection_handler(
+        self,
+        spec: IntersectionSpec,
+        f: impl Fn(StateAccess<'_>, IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_intersection_inner(
+            spec,
+            Rc::new(move |s, entry, tx| f(StateAccess::new(s), entry, tx)),
+        )
     }
     /// [`El::on_intersection`] for a component that doesn't read the app's state, so it works in
     /// any app.
