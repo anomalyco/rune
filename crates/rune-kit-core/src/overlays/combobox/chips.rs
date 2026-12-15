@@ -103,7 +103,7 @@ pub(super) fn build_multi_trigger(
     let base = row().center_y();
     let mut t = if spec.fill { base.w_full().shrink() } else { base.w(spec.width) }
         .key(trigger_key(&[spec.key, "-value"].concat()))
-        .min_h(k.text_size(28.0))
+        .min_h(k.touch_floor(k.text_size(28.0)))
         .pl(if spec.selected.is_empty() { 8.0 } else { 4.0 })
         .pr(6.0)
         .py(3.0)

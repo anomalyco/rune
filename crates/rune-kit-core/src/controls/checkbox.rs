@@ -102,10 +102,17 @@ impl Checkbox {
         let fr = k.focus_ring_metrics();
         let visible_label = self.label.as_deref().filter(|l| !self.hide_label && !l.is_empty());
         let visible_description = self.description.as_deref().filter(|d| !d.is_empty());
-        let mut root = row()
-            .center_y()
-            .child(k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus).a11y_hidden());
-        if visible_label.is_some() || visible_description.is_some() {
+        let has_visible_text = visible_label.is_some() || visible_description.is_some();
+        let mut root = if k.touch_controls() {
+            let r = row()
+                .min_w(crate::tokens::metrics::TOUCH_TARGET_MIN)
+                .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            if has_visible_text { r.center_y() } else { r.center() }
+        } else {
+            row().center_y()
+        };
+        root = root.child(k.focus_ring_state(control, fr.width, fr.offset, self.state == State::Focus).a11y_hidden());
+        if has_visible_text {
             // The label and description above say it.
             let mut content = col().key("content").shrink().a11y_hidden();
             if let Some(l) = visible_label {

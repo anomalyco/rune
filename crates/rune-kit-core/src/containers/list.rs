@@ -125,20 +125,20 @@ impl List {
             if let Some(f) = self.edit {
                 input = f(input);
             }
-            root = root.child(
-                row().key("search-wrapper").w_full().mb(4.0).gap(8.0).center_y().child(
-                    row()
-                        .key("search")
-                        .grow(1.0)
-                        .padding(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.md)
-                        .fill(c.surface_base)
-                        .child(icon(k.glyph.search, k.text_size(16.0)).color(c.std_icon))
-                        .child(input),
-                ),
-            );
+            let mut search_box = row()
+                .key("search")
+                .grow(1.0)
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.surface_base)
+                .child(icon(k.glyph.search, k.text_size(16.0)).color(c.std_icon))
+                .child(input);
+            if k.touch_controls() {
+                search_box = search_box.min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            }
+            root = root.child(row().key("search-wrapper").w_full().mb(4.0).gap(8.0).center_y().child(search_box));
         }
         let mut scroll = col().key("scroll").role("list").w_full().gap(12.0);
         // Rows with an action are one Tab stop; arrows move between them (AppKit lists).
@@ -204,6 +204,9 @@ impl List {
                 .radius(k.radius.md)
                 .gap(4.0)
                 .child(text(item.label).font(item_font).color(c.text_strong).shrink().truncate().a11y_hidden());
+            if k.touch_controls() {
+                r = r.min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            }
             if item.selected {
                 r = r.child(icon(k.glyph.check_small, k.text_size(16.0)).color(c.std_icon_strong));
             }

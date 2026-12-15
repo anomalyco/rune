@@ -18,6 +18,9 @@ pub use overlays::{
     DialogMetrics, MenuCheckPlacement, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics,
 };
 
+/// Minimum hit-target extent in logical points under [`Kit::touch_controls`] (Apple HIG / WCAG).
+pub(crate) const TOUCH_TARGET_MIN: f32 = 44.0;
+
 pub(crate) fn non_neg(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
@@ -259,13 +262,17 @@ pub struct Metrics {
     /// [`Combobox`](crate::Combobox)) fill their parent container width when no explicit width is
     /// set. Set by [`Kit::with_fill_fields`]; `false` by default.
     pub(crate) fill_fields: bool,
+    /// Whether touch-sized control targets (44 pt minimum) are active. Stored by
+    /// [`Kit::with_touch_controls`] or propagated from
+    /// [`KitEnv::touch_controls`](crate::KitEnv::touch_controls); `None` means `false`.
+    pub(crate) touch_controls: Option<bool>,
 }
 
 impl Kit {
     pub(crate) fn button_metrics(&self, size: ControlSize) -> ButtonMetrics {
         let m = self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size);
         ButtonMetrics {
-            height: non_neg(m.height),
+            height: self.touch_floor(non_neg(m.height)),
             padding_x: non_neg(m.padding_x),
             radius: non_neg(m.radius),
             icon: non_neg(m.icon),
@@ -273,7 +280,11 @@ impl Kit {
     }
     pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
         let m = self.metrics.icon_button.unwrap_or_else(|| IconButtonMetrics::kit(self)).get(size);
-        IconButtonMetrics { size: non_neg(m.size), radius: non_neg(m.radius), icon: non_neg(m.icon) }
+        IconButtonMetrics {
+            size: self.touch_floor(non_neg(m.size)),
+            radius: non_neg(m.radius),
+            icon: non_neg(m.icon),
+        }
     }
     pub(crate) fn switch_metrics(&self, size: ControlSize) -> SwitchMetrics {
         let m = self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size);
@@ -289,7 +300,7 @@ impl Kit {
         let look = self.metrics.switch_look.unwrap_or_else(|| SwitchLook::kit(self));
         SwitchLook { track_border: non_neg(look.track_border), ..look }
     }
-    pub(crate) fn field_metrics(&self) -> FieldMetrics {
+    pub(crate) fn raw_field_metrics(&self) -> FieldMetrics {
         let m = self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self));
         FieldMetrics {
             height: non_neg(m.height),
@@ -298,6 +309,14 @@ impl Kit {
             radius: non_neg(m.radius),
             focus_width: non_neg(m.focus_width),
             focus_offset: if m.focus_offset.is_finite() { m.focus_offset } else { 0.0 },
+        }
+    }
+    pub(crate) fn field_metrics(&self) -> FieldMetrics {
+        let m = self.raw_field_metrics();
+        FieldMetrics {
+            height: self.touch_floor(m.height),
+            large_height: self.touch_floor(m.large_height),
+            ..m
         }
     }
     pub(crate) fn text_area_metrics(&self) -> TextAreaMetrics {

@@ -107,8 +107,18 @@ impl Switch {
         } else {
             (TextStyle { line_height: k.text_size(16.0), ..k.ty.small }, c.text_faint)
         };
-        let mut root = row().gap(8.0).center_y();
-        if let Some(l) = self.label.as_deref().filter(|_| !self.hide_label) {
+        let visible_label = self.label.as_deref().filter(|_| !self.hide_label);
+        let has_visible_text = visible_label.is_some() || self.description.is_some();
+        let mut root = if k.touch_controls() {
+            let r = row()
+                .gap(8.0)
+                .min_w(crate::tokens::metrics::TOUCH_TARGET_MIN)
+                .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            if has_visible_text { r.center_y() } else { r.center() }
+        } else {
+            row().gap(8.0).center_y()
+        };
+        if let Some(l) = visible_label {
             root = root.child(text(l).key("label").font(lf).color(lc).a11y_hidden());
         }
         if let Some(d) = self.description.as_deref() {

@@ -283,13 +283,17 @@ impl Kit {
             close_button_size: m.close_button_size,
         }
     }
-    pub(crate) fn popup_row_metrics(&self) -> PopupRowMetrics {
+    pub(crate) fn raw_popup_row_metrics(&self) -> PopupRowMetrics {
         let m = self.metrics.popup_row.unwrap_or_else(|| PopupRowMetrics::kit(self));
         PopupRowMetrics {
             height: non_neg(m.height),
             radius: non_neg(m.radius),
             selected_fill: m.selected_fill,
         }
+    }
+    pub(crate) fn popup_row_metrics(&self) -> PopupRowMetrics {
+        let m = self.raw_popup_row_metrics();
+        PopupRowMetrics { height: self.touch_floor(m.height), ..m }
     }
     pub(crate) fn select_metrics(&self) -> SelectMetrics {
         let m = self.metrics.select.unwrap_or_else(|| SelectMetrics::kit(self));

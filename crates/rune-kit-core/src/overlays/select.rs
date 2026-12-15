@@ -53,6 +53,7 @@ fn trigger_metrics(k: &Kit, appearance: SelectAppearance, size: Option<ControlSi
             SelectAppearance::Field => (ControlSize::Large, k.text_size(28.0)),
         },
     };
+    let height = k.touch_floor(height);
     let (icon, chevron, chevron_box) = match resolved {
         ControlSize::Mini => (
             k.text_size(10.0),
@@ -580,11 +581,14 @@ impl Select {
                 } else {
                     k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
                 };
-                let t = attach_children(
+                let mut t = attach_children(
                     t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius),
                     text(label).key("value").font(m.font).color(ink).truncate().a11y_hidden(),
                     icon(chevron, m.chevron).key("chevron").color(c.icon_muted).a11y_hidden(),
                 );
+                if k.touch_controls() {
+                    t = t.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
+                }
                 k.overlay_state(t, self.state, hover, !disabled)
             }
             SelectAppearance::Field => {

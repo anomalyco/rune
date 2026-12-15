@@ -32,7 +32,7 @@ struct RowMetrics {
 }
 
 fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
-    match size {
+    let mut m = match size {
         ControlSize::Mini => RowMetrics {
             min_height: k.text_size(24.0),
             px: 6.0,
@@ -93,7 +93,9 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
             title_font: k.ty.body_medium,
             description_font: k.ty.ui,
         },
-    }
+    };
+    m.min_height = k.touch_floor(m.min_height);
+    m
 }
 
 /// A general multi-line or composite list row backed by [`Kit`] tokens.
