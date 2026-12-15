@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -643,6 +643,7 @@ impl<S: 'static> WindowSpec<S> {
         self.options.apply_pending_extra(
             &mut self.app.macos_window,
             &mut self.app.windows_window,
+            &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
         );
@@ -675,6 +676,21 @@ impl<S: 'static> WindowSpec<S> {
     pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.windows_window(options);
+        self
+    }
+    /// Linux/BSD native window policy, like [`App::linux_window`]. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, LinuxWindowOptions, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
+    ///     .linux_window(LinuxWindowOptions::default().skip_taskbar(true));
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn linux_window(mut self, options: crate::LinuxWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.linux_window(options);
         self
     }
     /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
@@ -724,6 +740,7 @@ impl<S: 'static> WindowSpec<S> {
             &mut self.options,
             &mut self.app.macos_window,
             &mut self.app.windows_window,
+            &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
         );

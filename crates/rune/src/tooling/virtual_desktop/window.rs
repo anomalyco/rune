@@ -345,6 +345,7 @@ impl Window {
         options.apply_pending_extra(
             &mut app.macos_window,
             &mut app.windows_window,
+            &mut app.linux_window,
             &mut app.resize_edges,
             &mut app.transient,
         );
