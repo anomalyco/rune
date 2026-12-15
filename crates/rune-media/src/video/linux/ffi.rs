@@ -59,6 +59,13 @@ impl Drop for GstBusRef {
 }
 
 impl GstBusRef {
+    pub(super) fn set_flushing(&self, flushing: bool) {
+        if let Some(set_flushing) = self.api.gst_bus_set_flushing {
+            // SAFETY: `self.ptr` is a live `GstBus*`.
+            unsafe { set_flushing(self.ptr, c_int::from(flushing)) };
+        }
+    }
+
     pub(super) fn pop(&self) -> Option<BusEvent> {
         // SAFETY: `self.ptr` is a live `GstBus*`; returned message (if non-null) is transfer-full.
         let msg = unsafe { (self.api.gst_bus_pop)(self.ptr) };

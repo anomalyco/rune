@@ -85,7 +85,7 @@ impl std::fmt::Debug for Player {
 impl Player {
     /// A video, muted.
     pub fn new(source: MediaSource) -> Self {
-        Self::create(source, Kind::Video, Vec::new())
+        Self::create(source, Kind::Video, Vec::new(), false)
     }
     /// A local movie file (mp4, mov; H.264 or HEVC), muted.
     pub fn file(path: impl Into<PathBuf>) -> Self {
@@ -109,11 +109,18 @@ impl Player {
     pub fn stream(stream: impl Into<MediaStream>) -> Self {
         Self::new(MediaSource::Stream(stream.into()))
     }
+    /// A video-only player (no audio track opened or routed), permanently muted.
+    ///
+    /// Useful for silent previews, looping backgrounds, or video-only feeds where the backend
+    /// should never probe or open a system audio output device.
+    pub fn video_only(source: impl Into<MediaSource>) -> Self {
+        Self::create(source.into(), Kind::Video, Vec::new(), true)
+    }
     /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
     /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
     /// element, draws nothing and pulls no frames.
     pub fn audio(source: impl Into<MediaSource>) -> Self {
-        Self::create(source.into(), Kind::Audio, Vec::new())
+        Self::create(source.into(), Kind::Audio, Vec::new(), false)
     }
     /// An in-memory audio clip from a byte stream ([MediaStream]), unmuted, playing without an
     /// element like [`Player::audio`] and with no temporary file.
@@ -127,20 +134,32 @@ impl Player {
     /// clip.play();
     /// ```
     pub fn audio_stream(stream: impl Into<MediaStream>) -> Self {
-        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new())
+        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new(), false)
     }
     /// A URL to open with request headers: `Player::request(url).header(name, value).audio()`
-    /// (or `.video()`). See [`MediaRequest`](super::MediaRequest).
+    /// (or `.video()` / `.video_only()`). See [`MediaRequest`](super::MediaRequest).
     pub fn request(url: impl Into<String>) -> MediaRequest {
         MediaRequest::new(url)
     }
 
-    pub(super) fn create(source: MediaSource, kind: Kind, headers: Vec<(String, String)>) -> Self {
-        let ctl = Control { muted: kind == Kind::Video, kind, ..Control::default() };
+    pub(super) fn create(
+        source: MediaSource,
+        kind: Kind,
+        headers: Vec<(String, String)>,
+        video_only: bool,
+    ) -> Self {
+        let video_only = video_only && kind == Kind::Video;
+        let ctl = Control {
+            muted: kind == Kind::Video || video_only,
+            kind,
+            video_only,
+            ..Control::default()
+        };
         let shared = Arc::new(Shared {
             source,
             headers,
             kind,
+            video_only,
             ctl: Mutex::new(ctl),
             wakes: Mutex::new(Vec::new()),
             waker: WakerSlot::default(),
@@ -162,6 +181,11 @@ impl Player {
     /// Whether this is an audio-only player from [`Player::audio`].
     pub fn is_audio(&self) -> bool {
         self.shared.kind == Kind::Audio
+    }
+    /// Whether this is a video-only player from [`Player::video_only`] or
+    /// [`MediaRequest::video_only`].
+    pub fn is_video_only(&self) -> bool {
+        self.shared.video_only
     }
 
     /// Decode the first frame now, off the main thread, so the first frame that draws this clip
@@ -241,7 +265,11 @@ impl Player {
         self.edit(|c| c.looping = looping);
     }
     /// Sound plays only while unmuted. Videos start muted, audio clips unmuted.
+    /// No-op for video-only players ([`Player::video_only`]), which stay muted.
     pub fn set_muted(&self, muted: bool) {
+        if self.shared.video_only {
+            return;
+        }
         self.edit(|c| c.muted = muted);
     }
     /// The sound's gain while unmuted, from 0 (silent) to 1 (as recorded, the default).
@@ -345,10 +373,13 @@ impl Player {
         }
         lock(&self.shared.ctl).meta.and_then(|m| m.frame).filter(|f| f.is_finite() && *f > 0.0)
     }
-    /// Display size in pixels (rotation applied), once a video loads. None for audio.
     /// Whether the clip has a sound track it can play (a page's media controls grey the mute
-    /// button for one without); None until the clip's facts are read.
+    /// button for one without); returns `Some(false)` for [`Player::video_only`], and `None`
+    /// until the clip's facts are read otherwise.
     pub fn has_sound(&self) -> Option<bool> {
+        if self.shared.video_only {
+            return Some(false);
+        }
         lock(&self.shared.ctl).meta.map(|m| m.sound)
     }
     pub fn natural_size(&self) -> Option<(u32, u32)> {
