@@ -226,12 +226,16 @@ mod uikit {
         unsafe { Retained::retain_raw(raw) }
     }
 
+    fn read_revision(pb: &AnyObject) -> Option<u64> {
+        // SAFETY: `changeCount` is a metadata-only `NSInteger` property (no iOS 16+ banner).
+        let count: isize = unsafe { msg_send![pb, changeCount] };
+        change_count_to_revision(count)
+    }
+
     pub(in super::super) fn revision() -> Option<u64> {
         autoreleasepool(|| {
             let pb = general_pasteboard()?;
-            // SAFETY: `changeCount` is a metadata-only `NSInteger` property (no iOS 16+ banner).
-            let count: isize = unsafe { msg_send![&pb, changeCount] };
-            change_count_to_revision(count)
+            read_revision(&pb)
         })
     }
 
@@ -402,6 +406,39 @@ mod uikit {
         map_pasteboard_types(out)
     }
 
+    fn read_content(pb: &AnyObject, all: bool) -> Option<ClipboardContent> {
+        let text = read_text(pb);
+        let html = read_data_for_type(pb, UTI_HTML, html::MAX_RICH_BYTES).map(|b| {
+            String::from_utf8(b)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        });
+        let rtf = read_data_for_type(pb, UTI_RTF, html::MAX_RICH_BYTES)
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let png = if all { read_png(pb) } else { None };
+        let offered = if all { read_available_formats(pb) } else { Vec::new() };
+        assemble_content(text, html, rtf, png, offered)
+    }
+
+    /// Reads `UIPasteboard.generalPasteboard` synchronously on the calling UIKit main thread
+    /// inside an autorelease pool while UIKit's user-initiated paste authorization is active so
+    /// iOS 16+ suppresses the "Allow Paste" alert.
+    pub(in super::super) fn read_paste_sync(forms: Forms) -> (Option<ClipboardContent>, Option<u64>) {
+        autoreleasepool(|| {
+            let Some(pb) = general_pasteboard() else {
+                return (None, None);
+            };
+            let rev_before = read_revision(&pb);
+            let content = match forms {
+                Forms::Text => read_text(&pb).map(|t| ClipboardContent::from(Zeroizing::new(t))),
+                Forms::Rich => read_content(&pb, false),
+                Forms::All => read_content(&pb, true),
+            };
+            let rev_after = read_revision(&pb);
+            let rev = (rev_before == rev_after).then_some(rev_after).flatten();
+            (content, rev)
+        })
+    }
+
     impl Backend for IosBoard {
         fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
             let plan = prepare_write(copy)?;
@@ -431,16 +468,7 @@ mod uikit {
         fn content(&mut self, all: bool) -> Option<ClipboardContent> {
             autoreleasepool(|| {
                 let pb = general_pasteboard()?;
-                let text = read_text(&pb);
-                let html = read_data_for_type(&pb, UTI_HTML, html::MAX_RICH_BYTES).map(|b| {
-                    String::from_utf8(b)
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-                });
-                let rtf = read_data_for_type(&pb, UTI_RTF, html::MAX_RICH_BYTES)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned());
-                let png = if all { read_png(&pb) } else { None };
-                let offered = if all { read_available_formats(&pb) } else { Vec::new() };
-                assemble_content(text, html, rtf, png, offered)
+                read_content(&pb, all)
             })
         }
 
@@ -496,4 +524,4 @@ mod uikit {
     }
 }
 #[cfg(target_os = "ios")]
-pub(super) use uikit::{open, revision};
+pub(super) use uikit::{open, read_paste_sync, revision};

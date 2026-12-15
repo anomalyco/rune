@@ -5,7 +5,9 @@ use super::ios::{
     IosItemValue, UTI_HTML, UTI_PNG, UTI_RTF, UTI_UTF8_PLAIN_TEXT, assemble_content,
     change_count_to_revision, map_pasteboard_types, prepare_offer, prepare_write,
 };
-use super::native::Worker;
+use std::sync::Condvar;
+
+use super::native::{IosSyncPaste, Worker, WorkerSlot};
 use super::*;
 
 fn sample_png() -> Vec<u8> {
@@ -421,4 +423,283 @@ fn ios_privacy_never_reads_pasteboard_contents_in_background() {
     worker.stop();
     assert_eq!(reads.load(Ordering::SeqCst), 1, "shutdown cleanup must never read UIPasteboard contents");
     assert!(state.lock().unwrap().entries.is_empty(), "held secret wiped on shutdown");
+}
+
+/// Proves `Request::ReadPrefetched` reconciles `own_pills` without reading `UIPasteboard`
+/// off-thread when `write_gen` matches, clears `own_pills` when an external revision moved, and
+/// falls back to reading the backend when `write_gen` is stale.
+#[test]
+fn ios_read_prefetched_preserves_own_pills_and_falls_back_on_stale_write_gen() {
+    #[derive(Default)]
+    struct CountingBoard {
+        content: Option<ClipboardContent>,
+        rev: u64,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Backend for CountingBoard {
+        fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+            self.content = Some(copy.content.clone());
+            self.rev += 1;
+            Ok(())
+        }
+        fn text(&mut self) -> Option<Zeroizing<String>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.content.as_ref().map(|c| Zeroizing::new(c.text().to_owned()))
+        }
+        fn content(&mut self, _all: bool) -> Option<ClipboardContent> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.content.clone()
+        }
+        fn revision(&self) -> Option<u64> {
+            Some(self.rev)
+        }
+        fn revision_only_unchanged(&self) -> bool {
+            true
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            self.content = None;
+            self.rev += 1;
+            Ok(())
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut board = CountingBoard {
+        content: None,
+        rev: 10,
+        reads: Arc::clone(&reads),
+    };
+    let mut core = Core::default();
+
+    let pill_html = r#"a <span data-pill="agent:x">@x</span> b"#;
+    let pill_content = ClipboardContent::new("a @x b").with_html(pill_html);
+    core.handle(&mut board, Request::Write(ClipboardWrite::new(pill_content.clone()), None));
+    assert_eq!(board.rev, 11);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // 1. Matching write_gen (1) and matching revision (Some(11)) marks own_pills with 0 backend reads.
+    let (tx1, rx1) = mpsc::channel();
+    core.handle(
+        &mut board,
+        Request::ReadPrefetched {
+            purpose: Purpose::PasteQueued { id: 1, forms: Forms::All },
+            content: Some(pill_content.clone()),
+            revision: Some(11),
+            write_gen: 1,
+            reply: tx1,
+            wake: Arc::new(|| {}),
+        },
+    );
+    match rx1.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert_eq!(content.text(), "a @x b");
+            assert!(content.has_own_pills(), "matching prefetched read must preserve own_pills");
+        }
+        _ => panic!("expected prefetched Content reply"),
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "matching ReadPrefetched must not read backend");
+
+    // 2. External revision bump (Some(12)) with matching write_gen does NOT mark own_pills and still
+    //    avoids reading the backend off-thread.
+    let (tx2, rx2) = mpsc::channel();
+    core.handle(
+        &mut board,
+        Request::ReadPrefetched {
+            purpose: Purpose::PasteQueued { id: 2, forms: Forms::All },
+            content: Some(pill_content.clone()),
+            revision: Some(12),
+            write_gen: 1,
+            reply: tx2,
+            wake: Arc::new(|| {}),
+        },
+    );
+    match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert!(!content.has_own_pills(), "external revision mismatch must clear own_pills");
+        }
+        _ => panic!("expected prefetched Content reply"),
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // 3. A newer write advances Core's write_gen to 2; a stale ReadPrefetched (write_gen == 1)
+    //    falls back to reading the backend so the newer write is returned instead of stale text.
+    core.handle(
+        &mut board,
+        Request::Write(ClipboardWrite::new(ClipboardContent::new("fresh-write")), None),
+    );
+    let (tx3, rx3) = mpsc::channel();
+    core.handle(
+        &mut board,
+        Request::ReadPrefetched {
+            purpose: Purpose::PasteQueued { id: 3, forms: Forms::Text },
+            content: Some(ClipboardContent::new("stale-prefetch")),
+            revision: Some(11),
+            write_gen: 1,
+            reply: tx3,
+            wake: Arc::new(|| {}),
+        },
+    );
+    match rx3.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert_eq!(content.text(), "fresh-write", "stale write_gen must re-read backend");
+        }
+        _ => panic!("expected fallback Content reply"),
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "stale write_gen triggers exactly one fallback read");
+}
+
+/// Proves `WorkerSlot::try_read_sync_with` skips spawning a worker in paste-only sessions, uses
+/// `ReadPrefetched` when idle after a copy (preserving `own_pills` with 0 off-thread reads),
+/// and falls back to strict FIFO `Request::Read` whenever `in_flight_writes > 0`.
+#[test]
+fn ios_sync_paste_skips_worker_when_idle_and_falls_back_fifo_when_write_in_flight() {
+    struct LiveBoard {
+        data: Mutex<(Option<ClipboardContent>, u64)>,
+        backend_reads: AtomicUsize,
+        block_write: Mutex<bool>,
+        write_entered: Mutex<bool>,
+        cv: Condvar,
+    }
+    struct LiveBackend(Arc<LiveBoard>);
+    impl Backend for LiveBackend {
+        fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+            {
+                let mut entered = self.0.write_entered.lock().unwrap();
+                *entered = true;
+                self.0.cv.notify_all();
+            }
+            {
+                let mut blocked = self.0.block_write.lock().unwrap();
+                while *blocked {
+                    blocked = self.0.cv.wait(blocked).unwrap();
+                }
+            }
+            let mut d = self.0.data.lock().unwrap();
+            d.0 = Some(copy.content.clone());
+            d.1 += 1;
+            Ok(())
+        }
+        fn text(&mut self) -> Option<Zeroizing<String>> {
+            self.0.backend_reads.fetch_add(1, Ordering::SeqCst);
+            self.0.data.lock().unwrap().0.as_ref().map(|c| Zeroizing::new(c.text().to_owned()))
+        }
+        fn content(&mut self, _all: bool) -> Option<ClipboardContent> {
+            self.0.backend_reads.fetch_add(1, Ordering::SeqCst);
+            self.0.data.lock().unwrap().0.clone()
+        }
+        fn revision(&self) -> Option<u64> {
+            Some(self.0.data.lock().unwrap().1)
+        }
+        fn revision_only_unchanged(&self) -> bool {
+            true
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            let mut d = self.0.data.lock().unwrap();
+            d.0 = None;
+            d.1 += 1;
+            Ok(())
+        }
+    }
+
+    let live = Arc::new(LiveBoard {
+        data: Mutex::new((Some(ClipboardContent::new("initial")), 1)),
+        backend_reads: AtomicUsize::new(0),
+        block_write: Mutex::new(false),
+        write_entered: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let live_open = Arc::clone(&live);
+    let slot = WorkerSlot::new(move || Some(LiveBackend(Arc::clone(&live_open))));
+
+    // 1. Paste-only session: worker never spawns and paste returns Immediate.
+    assert!(!slot.is_running());
+    let (tx0, _rx0) = mpsc::channel();
+    let res0 = slot.try_read_sync_with(
+        Purpose::PasteQueued { id: 10, forms: Forms::Text },
+        tx0,
+        Arc::new(|| {}),
+        |_| (Some(ClipboardContent::new("main-thread-paste")), Some(1)),
+    );
+    match res0 {
+        IosSyncPaste::Immediate(Some(c)) => assert_eq!(c.text(), "main-thread-paste"),
+        _ => panic!("paste-only session must return Immediate without spawning worker"),
+    }
+    assert!(!slot.is_running());
+    assert_eq!(slot.spawn_count(), 0);
+    assert_eq!(live.backend_reads.load(Ordering::SeqCst), 0);
+
+    // 2. Copy with own_pills -> worker runs and finishes -> in_flight_writes returns to 0 ->
+    //    try_read_sync_with queues ReadPrefetched and preserves own_pills with 0 backend reads.
+    let pill_html = r#"hi <span data-pill="u:1">@ada</span>"#;
+    let pill_content = ClipboardContent::new("hi @ada").with_html(pill_html);
+    slot.send_write(ClipboardWrite::new(pill_content.clone()), None, Some(1));
+    // Wait until the write completes via metadata-only FormatsDirect barrier.
+    let (sync_tx, sync_rx) = mpsc::channel();
+    assert!(slot.send(Request::FormatsDirect { reply: sync_tx }));
+    let _ = sync_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(slot.ios_write_snapshot(), (0, 1));
+    assert!(slot.is_running());
+
+    let rev_now = live.data.lock().unwrap().1;
+    let (tx1, rx1) = mpsc::channel();
+    let res1 = slot.try_read_sync_with(
+        Purpose::PasteQueued { id: 11, forms: Forms::All },
+        tx1,
+        Arc::new(|| {}),
+        |_| (Some(pill_content.clone()), Some(rev_now)),
+    );
+    assert!(matches!(res1, IosSyncPaste::Queued));
+    match rx1.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert_eq!(content.text(), "hi @ada");
+            assert!(content.has_own_pills(), "running worker ReadPrefetched must preserve own_pills");
+        }
+        _ => panic!("expected Content reply from ReadPrefetched"),
+    }
+    assert_eq!(live.backend_reads.load(Ordering::SeqCst), 0);
+
+    // 3. Blocked in-flight write -> in_flight_writes > 0 -> try_read_sync_with skips read_sync
+    //    and queues standard FIFO Request::Read so the read observes the newly written value.
+    *live.block_write.lock().unwrap() = true;
+    *live.write_entered.lock().unwrap() = false;
+    slot.send_write(ClipboardWrite::new(ClipboardContent::new("after-write")), None, Some(rev_now));
+    {
+        let mut entered = live.write_entered.lock().unwrap();
+        while !*entered {
+            entered = live.cv.wait(entered).unwrap();
+        }
+    }
+    assert_eq!(slot.ios_write_snapshot(), (1, 2));
+
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_calls_cb = Arc::clone(&sync_calls);
+    let (tx2, rx2) = mpsc::channel();
+    let res2 = slot.try_read_sync_with(
+        Purpose::PasteQueued { id: 12, forms: Forms::Text },
+        tx2,
+        Arc::new(|| {}),
+        move |_| {
+            sync_calls_cb.fetch_add(1, Ordering::SeqCst);
+            (Some(ClipboardContent::new("should-not-run")), None)
+        },
+    );
+    assert!(matches!(res2, IosSyncPaste::Queued));
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 0, "in-flight write must skip sync read");
+
+    // Unblock the write and verify strict FIFO Write -> Read ordering.
+    {
+        let mut blocked = live.block_write.lock().unwrap();
+        *blocked = false;
+        live.cv.notify_all();
+    }
+    match rx2.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Reply::Content { content, .. } => {
+            assert_eq!(content.text(), "after-write", "FIFO Read must observe completed write");
+        }
+        _ => panic!("expected FIFO Content reply"),
+    }
+    assert_eq!(live.backend_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(slot.ios_write_snapshot(), (0, 2));
+    slot.shutdown();
 }

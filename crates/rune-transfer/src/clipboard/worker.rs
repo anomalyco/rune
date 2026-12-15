@@ -3,6 +3,9 @@
 //! Restartable native clipboard worker slot, idle keep-alive retirement, and shared Linux
 //! selection-ownership wake tracking.
 
+#[cfg(any(target_os = "ios", test))]
+use rune_core::Waker;
+
 use super::retire::{ControlMsg, RetireContext, RetireOutcome, RetireSlot};
 use super::*;
 
@@ -41,9 +44,16 @@ fn classify_request(req: &Request) -> ControlMsg {
     }
 }
 
+struct WorkerRetire {
+    ctx: RetireContext<Request>,
+    in_flight_writes: Arc<AtomicU64>,
+    initial_write_gen: u64,
+}
+
 pub(super) struct WorkerSlot {
     slot: RetireSlot<Request>,
     latest_write: Arc<AtomicU64>,
+    in_flight_writes: Arc<AtomicU64>,
 }
 
 impl WorkerSlot {
@@ -52,18 +62,29 @@ impl WorkerSlot {
         forbid_in_test: bool,
     ) -> Self {
         let open = Arc::new(open);
-        let slot = RetireSlot::new(
-            "rune-clipboard",
-            (forbid_in_test && cfg!(test)).then_some(FORBID_TEST_MSG),
-            move |recv, ctx| {
-                let open = Arc::clone(&open);
-                run_worker(recv, move || open(), Some(ctx));
-            },
-        );
-        Self {
-            slot,
-            latest_write: Arc::new(AtomicU64::new(0)),
-        }
+        let latest_write = Arc::new(AtomicU64::new(0));
+        let in_flight_writes = Arc::new(AtomicU64::new(0));
+        let slot = {
+            let latest_write = Arc::clone(&latest_write);
+            let in_flight_writes = Arc::clone(&in_flight_writes);
+            RetireSlot::with_factory(
+                "rune-clipboard",
+                (forbid_in_test && cfg!(test)).then_some(FORBID_TEST_MSG),
+                move || {
+                    let open = Arc::clone(&open);
+                    let initial_write_gen = latest_write.load(Ordering::Acquire);
+                    let in_flight_writes = Arc::clone(&in_flight_writes);
+                    move |recv, ctx| {
+                        run_worker(
+                            recv,
+                            move || open(),
+                            Some(WorkerRetire { ctx, in_flight_writes, initial_write_gen }),
+                        );
+                    }
+                },
+            )
+        };
+        Self { slot, latest_write, in_flight_writes }
     }
 
     #[cfg(test)]
@@ -93,7 +114,14 @@ impl WorkerSlot {
             copy.bind(Route::System(sender.clone()));
             let generation = self.latest_write.fetch_add(1, Ordering::AcqRel) + 1;
             copy.stamp(generation, Arc::clone(&self.latest_write), revision_before);
-            sender.send(Request::Write(copy, notify)).err().map(|err| err.0)
+            self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+            match sender.send(Request::Write(copy, notify)) {
+                Ok(()) => None,
+                Err(err) => {
+                    self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+                    Some(err.0)
+                }
+            }
         });
         if let Some(rejected) = rejected {
             reply_no_clipboard(rejected);
@@ -106,10 +134,14 @@ impl WorkerSlot {
                 return Some(Request::WriteDirect { offer, reply });
             };
             let _ = self.latest_write.fetch_add(1, Ordering::AcqRel);
-            sender
-                .send(Request::WriteDirect { offer, reply })
-                .err()
-                .map(|err| err.0)
+            self.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+            match sender.send(Request::WriteDirect { offer, reply }) {
+                Ok(()) => None,
+                Err(err) => {
+                    self.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+                    Some(err.0)
+                }
+            }
         });
         if let Some(rejected) = rejected {
             reply_no_clipboard(rejected);
@@ -143,9 +175,149 @@ impl WorkerSlot {
         self.slot.shutdown(Request::Shutdown);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
+    #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]
     pub(super) fn is_running(&self) -> bool {
         self.slot.is_running()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ios_write_snapshot(&self) -> (u64, u64) {
+        self.slot.with_existing_sender(|_| {
+            (
+                self.in_flight_writes.load(Ordering::Acquire),
+                self.latest_write.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn queue_read(&self, purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker) -> bool {
+        self.slot.with_sender(|sender| {
+            sender.is_some_and(|tx| tx.send(Request::Read { purpose, reply, wake }).is_ok())
+        })
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn finish_prefetched_read(
+        &self,
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+        reply: mpsc::Sender<Reply>,
+        wake: Waker,
+    ) -> Option<Option<ClipboardContent>> {
+        enum Decision {
+            Queued,
+            Immediate(Option<ClipboardContent>),
+            SpawnRead(Purpose, mpsc::Sender<Reply>, Waker),
+        }
+        let decision = self.slot.with_existing_sender(|sender| {
+            let in_flight = self.in_flight_writes.load(Ordering::Acquire);
+            let latest = self.latest_write.load(Ordering::Acquire);
+            if in_flight > 0 || latest != write_gen {
+                if let Some(tx) = sender {
+                    return match tx.send(Request::Read { purpose, reply, wake }) {
+                        Ok(()) => Decision::Queued,
+                        Err(_) => Decision::Immediate(None),
+                    };
+                }
+                return Decision::SpawnRead(purpose, reply, wake);
+            }
+            if let Some(tx) = sender {
+                match tx.send(Request::ReadPrefetched {
+                    purpose,
+                    content,
+                    revision,
+                    write_gen,
+                    reply,
+                    wake,
+                }) {
+                    Ok(()) => return Decision::Queued,
+                    Err(mpsc::SendError(Request::ReadPrefetched { content, .. })) => {
+                        return Decision::Immediate(content);
+                    }
+                    Err(_) => return Decision::Immediate(None),
+                }
+            }
+            Decision::Immediate(content)
+        });
+        match decision {
+            Decision::Queued => None,
+            Decision::Immediate(immediate) => Some(immediate),
+            Decision::SpawnRead(purpose, reply, wake) => {
+                if self.queue_read(purpose, reply, wake) { None } else { Some(None) }
+            }
+        }
+    }
+
+    /// Reads synchronously on the calling UIKit main thread when no writes are in flight,
+    /// returning `Immediate` when the worker is not running or queuing `Request::ReadPrefetched`
+    /// when running so `Core` reconciles `own_pills` without off-thread `UIPasteboard` reads.
+    /// Falls back to queuing FIFO `Request::Read` whenever `in_flight_writes > 0`.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn try_read_sync_with(
+        &self,
+        purpose: Purpose,
+        reply: mpsc::Sender<Reply>,
+        wake: Waker,
+        read_sync: impl FnOnce(Forms) -> (Option<ClipboardContent>, Option<u64>),
+    ) -> native::IosSyncPaste {
+        enum PreCheck {
+            Proceed {
+                running: bool,
+                write_gen: u64,
+                purpose: Purpose,
+                reply: mpsc::Sender<Reply>,
+                wake: Waker,
+            },
+            Done(native::IosSyncPaste),
+            SpawnRead(Purpose, mpsc::Sender<Reply>, Waker),
+        }
+        let pre = self.slot.with_existing_sender(|sender| {
+            if self.in_flight_writes.load(Ordering::Acquire) > 0 {
+                if let Some(tx) = sender {
+                    return PreCheck::Done(match tx.send(Request::Read { purpose, reply, wake }) {
+                        Ok(()) => native::IosSyncPaste::Queued,
+                        Err(_) => native::IosSyncPaste::Immediate(None),
+                    });
+                }
+                return PreCheck::SpawnRead(purpose, reply, wake);
+            }
+            PreCheck::Proceed {
+                running: sender.is_some(),
+                write_gen: self.latest_write.load(Ordering::Acquire),
+                purpose,
+                reply,
+                wake,
+            }
+        });
+        let (running, write_gen, purpose, reply, wake) = match pre {
+            PreCheck::Proceed { running, write_gen, purpose, reply, wake } => {
+                (running, write_gen, purpose, reply, wake)
+            }
+            PreCheck::Done(outcome) => return outcome,
+            PreCheck::SpawnRead(purpose, reply, wake) => {
+                return if self.queue_read(purpose, reply, wake) {
+                    native::IosSyncPaste::Queued
+                } else {
+                    native::IosSyncPaste::Immediate(None)
+                };
+            }
+        };
+        let (content, revision) = read_sync(purpose.forms());
+        if !running {
+            let still_idle = self.slot.with_existing_sender(|sender| {
+                self.in_flight_writes.load(Ordering::Acquire) == 0 && sender.is_none()
+            });
+            if still_idle {
+                return native::IosSyncPaste::Immediate(content);
+            }
+        }
+        match self.finish_prefetched_read(purpose, content, revision, write_gen, reply, wake) {
+            Some(immediate) => native::IosSyncPaste::Immediate(immediate),
+            None => native::IosSyncPaste::Queued,
+        }
     }
 
     #[cfg(test)]
@@ -216,6 +388,9 @@ fn reply_no_clipboard(request: Request) {
         Request::Read { purpose, reply, wake } => {
             if let Some(answer) = purpose.reply(None) && reply.send(answer).is_ok() { wake(); }
         }
+        Request::ReadPrefetched { purpose, content, reply, wake, .. } => {
+            if let Some(answer) = purpose.reply(content) && reply.send(answer).is_ok() { wake(); }
+        }
         Request::Formats { id, reply, wake } => {
             if reply.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { wake(); }
         }
@@ -242,13 +417,22 @@ fn reply_no_clipboard(request: Request) {
     }
 }
 
+struct InFlightWriteGuard<'a>(Option<&'a AtomicU64>);
+impl Drop for InFlightWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0 {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 fn run_worker<B: Backend>(
     recv: mpsc::Receiver<Request>,
     mut open: impl FnMut() -> Option<B>,
-    retire: Option<RetireContext<Request>>,
+    retire: Option<WorkerRetire>,
 ) {
     let mut clipboard: Option<B> = None;
-    let mut core = Core::default();
+    let mut core = Core::with_write_gen(retire.as_ref().map_or(0, |ctx| ctx.initial_write_gen));
     let mut idle_since: Option<Instant> = None;
     let mut pending: Option<Request> = None;
     loop {
@@ -264,12 +448,17 @@ fn run_worker<B: Backend>(
             }
             let retire_at = (!busy)
                 .then(|| {
-                    let keep_alive = retire.as_ref()?.keep_alive()?;
+                    let keep_alive = retire.as_ref()?.ctx.keep_alive()?;
                     idle_since.unwrap_or(now).checked_add(keep_alive)
                 })
                 .flatten();
-            if let (Some(ctx), Some(at)) = (&retire, retire_at) && now >= at {
-                match ctx.try_retire(&recv, idle_since.unwrap_or(now), |slot_ka| slot_ka, classify_request) {
+            if let (Some(r), Some(at)) = (&retire, retire_at) && now >= at {
+                match r.ctx.try_retire(
+                    &recv,
+                    idle_since.unwrap_or(now),
+                    |slot_ka| slot_ka.filter(|_| r.in_flight_writes.load(Ordering::Acquire) == 0),
+                    classify_request,
+                ) {
                     RetireOutcome::Exit => break,
                     RetireOutcome::Request(req) => { pending = Some(req); continue; }
                     RetireOutcome::Stay => continue,
@@ -299,8 +488,15 @@ fn run_worker<B: Backend>(
         };
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
+        let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
+        let _write_guard = InFlightWriteGuard(
+            is_write
+                .then(|| retire.as_ref().map(|ctx| &*ctx.in_flight_writes))
+                .flatten(),
+        );
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         if matches!(request, Request::SupersedeWrite) && clipboard.is_none() && core.is_idle() {
+            core.write_gen = core.write_gen.wrapping_add(1);
             idle_since = Some(rune_core::time::now());
             continue;
         }
@@ -313,12 +509,15 @@ fn run_worker<B: Backend>(
         if clipboard.as_ref().is_some_and(|cb| !cb.is_alive()) { clipboard = None; }
         if clipboard.is_none() {
             clipboard = open();
-            if let (Some(cb), Some(ctx)) = (&mut clipboard, &retire) {
-                let wake_tx = ctx.wake_sender();
+            if let (Some(cb), Some(r)) = (&mut clipboard, &retire) {
+                let wake_tx = r.ctx.wake_sender();
                 cb.set_ownership_wake(Arc::new(move || { wake_tx.send(Request::Wake).ok(); }));
             }
         }
         let Some(cb) = &mut clipboard else {
+            if is_write {
+                core.write_gen = core.write_gen.wrapping_add(1);
+            }
             reply_no_clipboard(request);
             idle_since = Some(rune_core::time::now());
             continue;
@@ -328,6 +527,13 @@ fn run_worker<B: Backend>(
             idle_since = None;
         } else {
             idle_since = Some(rune_core::time::now());
+        }
+    }
+    if let Some(ctx) = &retire {
+        while let Ok(req) = recv.try_recv() {
+            if matches!(req, Request::Write(..) | Request::WriteDirect { .. }) {
+                ctx.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
     if let Some(cb) = clipboard.as_mut() { core.clear(cb, None); }

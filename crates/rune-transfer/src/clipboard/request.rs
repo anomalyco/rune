@@ -92,6 +92,18 @@ pub enum Request {
     Clear(Option<Arc<Slot>>),
     #[cfg(not(target_arch = "wasm32"))]
     Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
+    /// Paste content already read synchronously on the UIKit main thread (iOS 16+ silent paste),
+    /// reconciled on the worker for `own_pills` without re-reading `UIPasteboard` off-thread
+    /// unless a newer write (`write_gen`) ran before this request reached the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadPrefetched {
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+        reply: mpsc::Sender<Reply>,
+        wake: Waker,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
     #[cfg(not(target_arch = "wasm32"))]

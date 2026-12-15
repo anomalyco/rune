@@ -123,6 +123,40 @@ pub fn send_write(copy: ClipboardWrite, notify: Option<Notify>) {
     global_slot().send_write(copy, notify, revision());
 }
 
+/// Outcome of attempting an iOS main-thread synchronous paste read during UIKit's active
+/// user-initiated paste turn.
+#[cfg(any(target_os = "ios", test))]
+#[doc(hidden)]
+pub enum IosSyncPaste {
+    /// `UIPasteboard` was read synchronously on the calling thread and needs no worker hop.
+    Immediate(Option<ClipboardContent>),
+    /// Request was queued on the clipboard worker (either `Request::ReadPrefetched` for
+    /// `own_pills` reconciliation or FIFO `Request::Read` behind an in-flight write).
+    Queued,
+}
+
+/// Attempts an iOS main-thread synchronous paste read so iOS 16+ preserves user-initiated paste
+/// authorization (`paste:` responder action / Cmd+V) and suppresses the "Allow Paste" alert.
+///
+/// Falls back to queuing standard FIFO `Request::Read` whenever writes are in flight; returns
+/// `Immediate` when the worker is not running (skipping thread spawn for paste-only sessions);
+/// or queues `Request::ReadPrefetched` when the worker is running so `Core` checks `own_pills`
+/// without reading `UIPasteboard` off-thread.
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub fn try_read_ios_paste_sync(
+    purpose: Purpose,
+    reply: mpsc::Sender<Reply>,
+    wake: rune_core::Waker,
+) -> IosSyncPaste {
+    if let Some(slot) = WORKER.get() {
+        slot.try_read_sync_with(purpose, reply, wake, ios::read_paste_sync)
+    } else {
+        let (content, _rev) = ios::read_paste_sync(purpose.forms());
+        IosSyncPaste::Immediate(content)
+    }
+}
+
 /// Notifies the shared clipboard worker that a focused Wayland write ran on winit's connection.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)]
@@ -139,7 +173,7 @@ pub(super) use super::worker::Worker;
 pub(super) use super::worker::WorkerSlot;
 
 static WORKER: OnceLock<WorkerSlot> = OnceLock::new();
-#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]
 #[doc(hidden)]
 pub fn worker_started() -> bool { WORKER.get().is_some_and(WorkerSlot::is_running) }
 
