@@ -621,6 +621,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
             };
             let (mut max_b_visits, mut max_b_placed, mut max_b_text) = (0usize, 0usize, 0usize);
             let (mut max_r_placed, mut max_r_text) = (0usize, 0usize);
+            let mut seen_vp_text = scrollport_text_ids(&rt_bounded);
             let mut exact_new_only_remounts = 0usize;
 
             for step in 0..36 {
@@ -644,15 +645,24 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                     let cur_vp_text = scrollport_text_ids(&rt_bounded);
                     let newly_mounted_text = cur_vp_text.difference(&prev_vp_text).count();
                     let reused_vp_text = cur_vp_text.intersection(&prev_vp_text).count();
-                    // On settled upward remounts over already-measured rows (zero retries),
-                    // bounded remount visits strictly the 1 exterior text_input (`composer`) plus
-                    // newly mounted row text nodes, skipping every clean reused scrollport row in O(1).
-                    if step >= 24
+                    let all_previously_measured = cur_vp_text.is_subset(&seen_vp_text);
+                    // On every zero-retry bounded remount where all mounted rows were already
+                    // measured, bounded remount visits strictly the 1 exterior text_input
+                    // (`composer`) plus newly mounted row text nodes, skipping every clean reused
+                    // scrollport row in O(1).
+                    if all_previously_measured
                         && reused_vp_text >= 8
-                        && rt_bounded.stats.layout_text_visited_nodes == newly_mounted_text + 1
+                        && rt_bounded.stats.layout_commit_kind == Some("remount_bounded")
+                        && rt_bounded.stats.commits == c_before + 1
                     {
+                        assert_eq!(
+                            rt_bounded.stats.layout_text_visited_nodes,
+                            newly_mounted_text + 1,
+                            "{mode_name} rtl={rtl} scale={scale} step={step}: bounded remount must visit strictly composer + newly mounted text nodes (reused={reused_vp_text})"
+                        );
                         exact_new_only_remounts += 1;
                     }
+                    seen_vp_text.extend(cur_vp_text.iter().copied());
                     max_b_visits = max_b_visits.max(rt_bounded.stats.layout_solver_visits);
                     max_b_placed = max_b_placed.max(rt_bounded.stats.layout_placed_nodes);
                     max_b_text = max_b_text.max(rt_bounded.stats.layout_text_visited_nodes);
