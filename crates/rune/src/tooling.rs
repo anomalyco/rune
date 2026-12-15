@@ -203,7 +203,7 @@ pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).ok();
@@ -242,10 +242,11 @@ pub(crate) fn app_id() -> Option<&'static str> {
 }
 
 fn set_app_id_in(slot: &std::sync::OnceLock<String>, id: impl Into<String>) {
-    if slot.get().is_none() { set_app_id_once(slot, id.into()); }
+    let mut id = Some(id);
+    set_app_id_once(slot, &mut || id.take().expect("OnceLock init runs once").into());
 }
 #[inline(never)]
-fn set_app_id_once(slot: &std::sync::OnceLock<String>, id: String) { let _ = slot.set(id); }
+fn set_app_id_once(slot: &std::sync::OnceLock<String>, make: &mut dyn FnMut() -> String) { slot.get_or_init(make); }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
@@ -454,7 +455,7 @@ pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWin
 }
 
 /// What `run` says to a build without agent tooling asked for a headless run.
-#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
 pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
     enable Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds include it when the default `json` feature is enabled";
 
@@ -466,7 +467,7 @@ pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--sna
 pub(crate) enum StartError {
     Window(String),
     Headless(String),
-    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
     CheckFailed(String),
     #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     Help,
@@ -571,7 +572,7 @@ fn run_window_factory_args(options: crate::RunOptions, cpu_first: crate::CpuFirs
 
 fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     if args.headless() {
-        #[cfg(any(feature = "tooling", feature = "devtools", test))]
+        #[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
         {
             let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
@@ -585,7 +586,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
-        #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+        #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
         {
             let _ = scope;
             Err(StartError::Window(WITHOUT_TOOLING.into()))
@@ -600,6 +601,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
@@ -697,7 +699,7 @@ pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Optio
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::desktop::displays::VirtualDesktop, String> {
     let scale = f64::from(args.scale.unwrap_or(2.0));
     let size = args.desktop.as_ref().map(|path| -> Result<(f64, f64), String> { match args.size {
@@ -721,7 +723,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
 /// Reads bounded header bytes from `path` and probes its encoded `(width, height)` via
 /// `rune_image::probe_raster` without decoding pixel data.
 #[cfg(all(feature = "png", any(feature = "tooling", feature = "devtools", test)))]
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> {
     use std::io::Read as _;
     const HEADER_PROBE_BYTES: u64 = 256 * 1024;
@@ -754,7 +756,7 @@ pub(crate) mod perf_warn;
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code, unused_imports))]
 pub(crate) mod record;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools")), allow(dead_code, unused_imports))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))] pub(crate) use lean_stubs::interaction;
@@ -769,9 +771,10 @@ pub(crate) mod virtual_desktop {
         pub(crate) fn try_new<S: 'static>(_: crate::WindowSpec<S>, _: Option<crate::WindowHandle>, _: &super::Args, _: bool, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
         pub(crate) fn new_shared<S: 'static>(_: crate::SharedWindowSpec<S>, _: std::rc::Rc<crate::runtime::SharedState<S>>, _: crate::WindowHandle, _: &super::Args, _: bool, _: f32) -> Self { Self }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) struct DesktopOverlay;
-    impl Member for DesktopOverlay {}
-    impl DesktopOverlay {
+    #[cfg(not(target_arch = "wasm32"))] impl Member for DesktopOverlay {}
+    #[cfg(not(target_arch = "wasm32"))] impl DesktopOverlay {
         pub(crate) fn try_new(_: crate::overlay::OverlayHost, _: &super::Args, _: bool, _: f32) -> Result<Self, super::StartError> { Err(super::StartError::Window(super::WITHOUT_TOOLING.into())) }
     }
 }
