@@ -106,6 +106,7 @@ fn write_ready(u: &Path, sha: &str, kind: StagedKind, payload: &str, m: StagedMe
         dir,
         payload: payload.into(),
         root: None,
+        channel: None,
         dev: m.dev,
         ino: m.ino,
         size: m.size,

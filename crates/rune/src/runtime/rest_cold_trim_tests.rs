@@ -282,3 +282,41 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.clicked, Some(6), "re-materialized row 6 must be hittable");
 }
+
+#[test]
+fn hash_usable_cap_is_idempotent_across_shrink_to_targets() {
+    use std::collections::{HashMap, HashSet};
+
+    fn check_map<K: Eq + std::hash::Hash, V>(cap: usize) {
+        let mut map: HashMap<K, V> = HashMap::with_capacity(256);
+        let bound = super::hash_usable_cap(cap);
+        assert!(map.capacity() > bound);
+        map.shrink_to(cap);
+        assert!(
+            map.capacity() <= bound,
+            "second guarded shrink_to({cap}) would re-trigger (cap={}, bound={bound})",
+            map.capacity()
+        );
+    }
+
+    fn check_set<K: Eq + std::hash::Hash>(cap: usize) {
+        let mut set: HashSet<K> = HashSet::with_capacity(256);
+        let bound = super::hash_usable_cap(cap);
+        assert!(set.capacity() > bound);
+        set.shrink_to(cap);
+        assert!(
+            set.capacity() <= bound,
+            "second guarded HashSet::shrink_to({cap}) would re-trigger (cap={}, bound={bound})",
+            set.capacity()
+        );
+    }
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
+        check_map::<u8, u8>(cap);
+        check_map::<u64, u64>(cap);
+        check_map::<u64, [u64; 8]>(cap);
+        check_set::<u8>(cap);
+        check_set::<u64>(cap);
+        check_set::<[u64; 8]>(cap);
+    }
+}

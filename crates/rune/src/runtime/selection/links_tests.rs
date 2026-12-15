@@ -501,7 +501,7 @@ fn reference_link_decos(
                         ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::SpanBackground,
+                        byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::SpanBackground,
                     });
                 }
             }
@@ -523,7 +523,7 @@ fn reference_link_decos(
                         ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
+                        byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
                     });
                 }
             }
@@ -537,7 +537,7 @@ fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Colo
 }
 
 fn clone_decos(out: &[PaintedDeco]) -> Vec<PaintedDeco> {
-    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, ring_sides: d.ring_sides, corners: d.corners, pattern: d.pattern, byte: d.byte, line_index: d.line_index, kind: d.kind }).collect()
+    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, ring_sides: d.ring_sides, corners: d.corners, pattern: d.pattern, byte: d.byte, start_byte: d.start_byte, end_byte: d.end_byte, line_index: d.line_index, kind: d.kind }).collect()
 }
 
 #[test]
