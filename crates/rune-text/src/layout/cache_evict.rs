@@ -773,6 +773,20 @@ pub(super) fn evict_stale_to<T: CacheValue>(
     shrink_oversized_map(cache, budget);
 }
 
+impl Cache<std::rc::Rc<crate::ParagraphLayout>> {
+    /// Whether `e` exceeds the stale SLRU budget for its segment (`PROB_STALE_BYTES` while
+    /// probationary, `STALE_BYTES` once promoted) after subtracting `self.map_bytes()`.
+    #[inline]
+    pub(crate) fn exceeds_rebreak_cache_budget(
+        &self,
+        e: &Entry<std::rc::Rc<crate::ParagraphLayout>>,
+    ) -> bool {
+        let entry_budget = STALE_BYTES.saturating_sub(self.map_bytes());
+        let cap = if e.is_promoted() { entry_budget } else { PROB_STALE_BYTES.min(entry_budget) };
+        (e.cost as usize) > cap
+    }
+}
+
 #[cfg(test)]
 #[path = "cache_ghost_tests.rs"]
 mod ghost_tests;
