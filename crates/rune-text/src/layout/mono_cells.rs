@@ -77,8 +77,9 @@ pub(crate) fn encode_center_shift(shift_px: f32, font_size_px: f32) -> u32 {
 
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
 /// `font_size_px`. Non-quantized runs fast-path to `0.0` in a single mask test.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
+pub fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
     let field = (brush & MONO_SHIFT_MASK) >> SHIFT_BIT_POS;
     if field == 0 {
         return 0.0;

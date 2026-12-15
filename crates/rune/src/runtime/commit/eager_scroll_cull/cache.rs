@@ -140,7 +140,7 @@ pub(super) fn collect_external_targets<'a>(
             continue;
         }
         if let Some(r) = nodes[i].cold.get().and_then(|c| c.rare.get()) {
-            if let Some(a) = r.above.as_ref() {
+            if let Some(a) = r.above.as_ref() && !a.key.is_empty() {
                 external_targets.push(a.key.as_str());
             }
             if let Some(b) = r.above_boundary.as_deref() {

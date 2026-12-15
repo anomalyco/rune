@@ -53,7 +53,6 @@ Give your coding agent this repo. Have it start from [`examples/hello`](examples
 rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }

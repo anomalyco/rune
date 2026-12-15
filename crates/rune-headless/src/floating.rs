@@ -265,6 +265,27 @@ impl FloatingPlacement {
         }
         el
     }
+
+    /// Attaches Rune's live explicit-rect anchor positioning ([`El::anchored_rect_fit`] or
+    /// [`El::anchored_rect`], [`El::anchored_margin`], optional [`El::anchored_round`], and
+    /// optional [`El::anchored_in`]) to `content` against window-point rect
+    /// `anchor_rect = [x, y, w, h]`.
+    pub fn apply_rect(&self, content: El, anchor_rect: [f32; 4]) -> El {
+        let (side, align) = self.placement.split();
+        let mut el = if self.fit {
+            content.anchored_rect_fit(anchor_rect, side, align, self.gap)
+        } else {
+            content.anchored_rect(anchor_rect, side, align, self.gap)
+        };
+        el = el.anchored_margin(self.margin);
+        if self.round {
+            el = el.anchored_round();
+        }
+        if let Some(boundary) = &self.boundary {
+            el = el.anchored_in(boundary.clone());
+        }
+        el
+    }
 }
 
 #[cfg(test)]
