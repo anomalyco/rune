@@ -1,7 +1,10 @@
 //! Line-number gutter layout, soft-wrap row alignment, and active-line band geometry.
 
+mod caches;
 mod plan;
 mod wrap_rows;
+#[cfg(test)]
+mod wrap_open_tests;
 #[cfg(test)]
 mod wrap_rows_tests;
 #[cfg(test)]
@@ -10,8 +13,6 @@ mod wrap_rows_rest_tests;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rune::{
@@ -19,15 +20,14 @@ use rune::{
     StateAccess, TextEdit, TextStyle, Tx, TxHandler, col, el, text,
 };
 
+pub(crate) use self::caches::{GutterCaches, gutter_caches_slot};
 pub(super) use self::plan::{GutterOptions, GutterPlan};
 #[cfg(test)]
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
-use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
     FOLD_LANE_WIDTH, FoldLabel, FoldLabelsFn, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
 };
 use crate::Kit;
-use crate::budget::Budget;
 
 /// Phase of a primary pointer gesture on a code gutter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,7 +108,7 @@ pub(super) struct EditorGutterSelect {
     pub(super) on_selection: Option<TxHandler>,
 }
 
-struct ActiveGutterDrag {
+pub(super) struct ActiveGutterDrag {
     down_line: usize,
     last_line: usize,
     select_anchor_line: usize,
@@ -120,77 +120,6 @@ struct ActiveGutterDrag {
 
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
 pub(super) const GUTTER_PAD_X: f32 = crate::GUTTER_PAD_X;
-
-/// Maximum cached wrap-width entries per runtime.
-const MAX_WRAP_WIDTHS: usize = 64;
-
-pub(crate) struct GutterCaches {
-    wrap_widths: HashMap<u64, f32, BuildHasherDefault<rune_motion::Fx>>,
-    wrap_rows: Budget<u64, WrapRowsBucket>,
-    active_drag: Option<ActiveGutterDrag>,
-}
-
-impl GutterCaches {
-    fn new() -> Self {
-        Self {
-            wrap_widths: HashMap::default(),
-            wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
-            active_drag: None,
-        }
-    }
-
-    fn rest(&mut self, commit_gen: u64) {
-        self.wrap_widths.clear();
-        self.wrap_widths.shrink_to_fit();
-        self.wrap_rows.rest_at(commit_gen);
-    }
-
-    fn trim_unused(&mut self, commit_gen: u64) {
-        self.wrap_rows.trim_unused_at(commit_gen);
-    }
-
-    pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
-        self.wrap_widths.get(&site).copied()
-    }
-
-    pub(crate) fn update_wrap_width(&mut self, site: u64, width: f32) -> bool {
-        if !width.is_finite() || width <= 0.0 {
-            return false;
-        }
-        let at_cap = self.wrap_widths.len() >= MAX_WRAP_WIDTHS;
-        match self.wrap_widths.entry(site) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                if occ.get().to_bits() == width.to_bits() {
-                    return false;
-                }
-                *occ.get_mut() = width;
-                return true;
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                if !at_cap {
-                    vac.insert(width);
-                    return true;
-                }
-            }
-        }
-        self.wrap_widths.clear();
-        self.wrap_widths.insert(site, width);
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wrap_rows_bytes(&self) -> usize {
-        self.wrap_rows.bytes()
-    }
-}
-
-pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
-    rune::runtime_slot_with_trim(
-        GutterCaches::new,
-        Some(GutterCaches::rest),
-        Some(GutterCaches::trim_unused),
-    )
-}
 
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
 /// (clamped to at least 1 digit) without formatting or allocating line-number text.
@@ -753,6 +682,7 @@ impl<'a> LineNumberGutter<'a> {
                 explicit_width: self.width,
                 active_line: self.active_line,
                 wrap_width: self.wrap_width,
+                wrap_pending: false,
                 wrap_anywhere: self.wrap_anywhere,
                 line_starts,
                 format_numbers: true,

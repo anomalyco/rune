@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::panic::Location;
+use std::rc::Rc;
 
 use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
+use super::gutter::{GutterCaches, GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_editor_shared_spans, resolve_shared_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
@@ -104,15 +106,23 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(crate) fn estimate_wrap_width(
+    fn estimate_wrap_width(&self, expected_gutter_w: f32, pad_x2: f32) -> Option<f32> {
+        self.width
+            .filter(|&w| w.is_finite() && w > 0.0)
+            .map(|w| (w - expected_gutter_w - pad_x2).max(1.0))
+    }
+
+    pub(crate) fn resolve_wrap_width(
         &self,
+        wrap: bool,
+        gutter_slot: Option<&Rc<RefCell<GutterCaches>>>,
+        site_key: u64,
         line_count: usize,
         style: TextStyle,
         gutter_width: Option<f32>,
         has_folds: bool,
-        pad_x: f32,
-    ) -> Option<f32> {
-        let estimated_gutter = if self.line_numbers {
+    ) -> (Option<f32>, f32, f32) {
+        let expected_gutter_w = if self.line_numbers {
             resolve_gutter_width_with_folds(
                 self.first_line,
                 line_count,
@@ -124,7 +134,17 @@ impl CodeSurfaceOpts {
         } else {
             0.0
         };
-        self.width.map(|w| (w - estimated_gutter - 2.0 * pad_x).max(1.0))
+        let pad_x2 = 2.0 * self.pad_x;
+        if !wrap {
+            return (None, expected_gutter_w, pad_x2);
+        }
+        let resolved = self
+            .wrap_width
+            .or_else(|| {
+                gutter_slot.and_then(|slot| slot.borrow().wrap_width_for_chrome(site_key, expected_gutter_w, pad_x2))
+            })
+            .or_else(|| self.estimate_wrap_width(expected_gutter_w, pad_x2));
+        (resolved, expected_gutter_w, pad_x2)
     }
 
     pub(crate) fn resolve_bar_style(&self, k: &Kit) -> Option<ScrollBarStyle> {

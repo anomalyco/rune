@@ -217,6 +217,7 @@ fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
             explicit_width: None,
             active_line: Some(35),
             wrap_width: Some(160.0),
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,

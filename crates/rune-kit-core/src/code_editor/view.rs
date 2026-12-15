@@ -125,17 +125,12 @@ impl CodeEditor {
         let pad_y = self.surface.pad_y;
         let explicit_wrap_width = self.surface.wrap_width;
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
-        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
-        let resolve_wrap = |lc: usize| -> Option<f32> {
-            if !self.wrap {
-                return None;
-            }
-            explicit_wrap_width
-                .or(cached_w)
-                .or_else(|| self.surface.estimate_wrap_width(lc, style, self.gutter_width, has_folds, pad_x))
-        };
+        let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
 
-        let mut plan_wrap_width = None;
+        let mut used_wrap_width = None;
+        let mut expected_gutter_w = 0.0f32;
+        let mut pad_x2 = 2.0 * pad_x;
+        let mut wrap_pending = false;
         let mut active_line_for_syntax: Option<usize> = None;
         let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
@@ -167,15 +162,27 @@ impl CodeEditor {
                 (display_text, active_line + tail_newlines + 1, active_line)
             };
             active_line_for_syntax = Some(active_line);
-            let wrap_width = resolve_wrap(line_count);
-            plan_wrap_width = wrap_width;
+            let (resolved_w, gutter_w, px2) = self.surface.resolve_wrap_width(
+                self.wrap,
+                gutter_slot.as_ref(),
+                site_key,
+                line_count,
+                style,
+                self.gutter_width,
+                has_folds,
+            );
+            used_wrap_width = resolved_w;
+            expected_gutter_w = gutter_w;
+            pad_x2 = px2;
+            wrap_pending = self.wrap && resolved_w.is_none();
             let source_text: &str = if has_folds { &edit.text } else { &display_text };
             let gutter_opts = GutterOptions {
                 first_line: self.surface.first_line,
                 min_digits: self.surface.gutter_digits,
                 explicit_width: self.gutter_width,
                 active_line: Some(active_line),
-                wrap_width,
+                wrap_width: resolved_w,
+                wrap_pending,
                 wrap_anywhere: self.wrap_anywhere,
                 line_starts: None,
                 format_numbers: self.surface.line_numbers,
@@ -207,9 +214,24 @@ impl CodeEditor {
 
         if let Some(handle) = &self.surface.layout_handle {
             let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
-            let wrap_width = if has_plan { plan_wrap_width } else { resolve_wrap(starts.len()) };
-            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
-            let snapshot = CodeLayoutSnapshot::build_with_folds(
+            let (wrap_width, pending) = if has_plan {
+                (used_wrap_width, wrap_pending)
+            } else {
+                let (resolved_w, gutter_w, px2) = self.surface.resolve_wrap_width(
+                    self.wrap,
+                    gutter_slot.as_ref(),
+                    site_key,
+                    starts.len(),
+                    style,
+                    self.gutter_width,
+                    has_folds,
+                );
+                used_wrap_width = resolved_w;
+                expected_gutter_w = gutter_w;
+                pad_x2 = px2;
+                (resolved_w, self.wrap && resolved_w.is_none())
+            };
+            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
                 &edit.text,
                 starts,
                 fold_map,
@@ -222,8 +244,9 @@ impl CodeEditor {
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts: None,
                 },
+                !pending,
             );
-            handle.publish_snapshot(snapshot, wrap_settled);
+            handle.publish_snapshot(snapshot, !pending);
         }
 
         // Syntax highlighting spans (incrementally cached per model & revision) + user spans;
@@ -281,7 +304,17 @@ impl CodeEditor {
         } else if self.wrap_anywhere {
             field = field.wrap_anywhere();
         }
-        field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
+        field = attach_layout_observer(
+            field,
+            self.wrap,
+            gutter_slot,
+            site_key,
+            used_wrap_width,
+            expected_gutter_w,
+            pad_x2,
+            consumed_wrap,
+            self.surface.layout_handle.clone(),
+        );
         field = spans.apply_to_el(field);
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         with_some!(field:
@@ -427,20 +460,29 @@ impl CodeEditor {
 
 /// Attaches wrap-width measurement and/or [`CodeLayoutHandle`] text-rect observation to a code text
 /// element.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_layout_observer(
     el: El,
     wrap: bool,
     gutter_slot: Option<Rc<RefCell<GutterCaches>>>,
     site_key: u64,
+    used_wrap_width: Option<f32>,
+    expected_gutter_w: f32,
+    pad_x2: f32,
+    consumed_wrap: bool,
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
     if wrap && let Some(slot) = gutter_slot {
         el.on_layout_any_exact(move |rect, tx| {
-            let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
+            slot.borrow_mut().record_wrap_width(site_key, rect[2], expected_gutter_w, pad_x2);
+            let needs_rebuild = consumed_wrap
+                && rect[2].is_finite()
+                && rect[2] > 0.0
+                && used_wrap_width.map(f32::to_bits) != Some(rect[2].to_bits());
             if let Some(handle) = &layout_handle {
-                handle.record_text_rect(rect, !changed);
+                handle.record_text_rect(rect, !needs_rebuild);
             }
-            if !changed {
+            if !needs_rebuild {
                 tx.live_only();
             }
         })

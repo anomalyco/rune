@@ -1,0 +1,1 @@
+- Avoid measuring the full gutter twice on initial open of flex-width wrapped `CodeEditor` and `CodeView` panes by deferring soft-wrap row measurement until layout reports the text width and adjusting cached wrap widths in-place across gutter-width, fold-lane, and padding changes.
