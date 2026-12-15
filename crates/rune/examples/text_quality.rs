@@ -1,5 +1,5 @@
 //! Headless S5 raster oracle. Export the exact shaped glyph IDs/positions for CoreText.
-use parley::PositionedLayoutItem;
+use rune::text::{BrokenParagraph, PositionedItem};
 use rune::color::hex;
 use rune::render::{Gpu, Instance, NO_CLIP, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, write_png};
 use rune::text::{ATLAS_SIZE, TextSystem};
@@ -11,7 +11,7 @@ use std::path::Path;
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
 #[allow(clippy::too_many_arguments)]
 fn experimental(
-    layout: &parley::Layout<rune::text::Ink>,
+    layout: &BrokenParagraph,
     scale: f32,
     origin: [f32; 2],
     hint: &str,
@@ -41,13 +41,13 @@ fn experimental(
     };
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else {
+            let PositionedItem::GlyphRun(gr) = item else {
                 continue;
             };
             let run = gr.run();
             let font = run.font();
-            let font = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+            let font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
             let outlines = font.outline_glyphs();
             let hinter = do_hint.then(|| {
                 let opts = HintingOptions {
@@ -211,7 +211,7 @@ fn main() {
                 let mut glyphs = Vec::new();
                 for line in layout.lines() {
                     for item in line.items() {
-                        let PositionedLayoutItem::GlyphRun(gr) = item else {
+                        let PositionedItem::GlyphRun(gr) = item else {
                             continue;
                         };
                         let mut rel = gr.offset();

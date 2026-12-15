@@ -159,16 +159,15 @@ fn point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (
     let piece = flow.piece_at(disp);
     let (l, local_byte) = (piece.layout, piece.shaped(disp));
     let s = rt.env.scale;
-    let cl = parley::Cluster::from_byte_index(l, local_byte).unwrap();
-    let x0 = cl.visual_offset().unwrap();
-    let adv = cl.advance();
-    let cur = parley::editing::Cursor::from_byte_index(l, local_byte, Affinity::Downstream);
+    let vc = l.lines().flat_map(|ln| ln.visual_clusters()).find(|vc| vc.cluster.text_range().contains(&local_byte)).unwrap();
+    let (x0, adv) = (vc.x0, vc.x1 - vc.x0);
+    let cur = crate::text::Cursor::from_byte_index(l, local_byte, Affinity::Downstream);
     let bb = crate::text::cursor_geometry(&cur, l, 1.0);
     let rect = rt.drawn_box(i);
     let [ox, oy] = links::origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
     (
         ox + (x0 + adv * frac) / s,
-        oy + (piece.y + ((bb.y0 + bb.y1) * 0.5) as f32) / s,
+        oy + (piece.y + (bb.y0 + bb.y1) * 0.5) / s,
     )
 }
 

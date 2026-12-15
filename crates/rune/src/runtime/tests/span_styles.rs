@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::text::PositionedItem;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
 use super::*;
@@ -20,8 +20,8 @@ use crate::{
 const INTER: &[u8] = include_bytes!("../../../assets/web/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::text::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -32,16 +32,16 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a parley::Layout<crate::text::Ink> {
+fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::text::BrokenParagraph {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
     n.text_layout().expect("text layout").single().expect("single layout")
 }
 
-fn families_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -> Vec<String> {
+fn families_in(layout: &crate::text::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start < range.end && range.start < r.end {
                 let fam = font_name_of(gr.run().font());
@@ -54,11 +54,11 @@ fn families_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -
     out
 }
 
-fn glyph_ids_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::text::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -256,11 +256,11 @@ fn span_styles_export_to_html_css() {
     assert!(html.contains("font-feature-settings:&#39;zero&#39; 1"), "html missing span feature: {html}");
 }
 
-fn glyph_baselines(layout: &parley::Layout<crate::text::Ink>) -> Vec<(f32, f32, f32)> {
+fn glyph_baselines(layout: &crate::text::BrokenParagraph) -> Vec<(f32, f32, f32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 out.push((gr.offset(), gr.advance(), gr.baseline()));
             }
         }

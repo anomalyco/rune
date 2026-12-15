@@ -46,7 +46,7 @@ impl SpanLetterSpacings {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_spaced_runs(&self, layout: &parley::Layout<crate::Ink>, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: &impl Fn(usize) -> f32, run_trak: &mut impl FnMut(&parley::FontData, f32) -> f32, mut on_sub: impl FnMut(Range<usize>, f32, f32) -> bool) {
+    fn walk_spaced_runs(&self, layout: &crate::BrokenParagraph, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: &impl Fn(usize) -> f32, run_trak: &mut impl FnMut(&crate::engine::ShapedFace, f32) -> f32, mut on_sub: impl FnMut(Range<usize>, f32, f32) -> bool) {
         for line in layout.lines() {
             for run in line.runs() {
                 let run_size = run.font_size() / scale;
@@ -69,7 +69,7 @@ impl SpanLetterSpacings {
     /// Checks each shaped run's non-control subranges against `given` and returns coalesced
     /// `(range, exact_letter_spacing)` overrides when any resolved font `trak` or override
     /// differs from the first pass (empty when no retry is needed).
-    pub(crate) fn exact_spacings(&self, layout: &parley::Layout<crate::Ink>, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: impl Fn(usize) -> f32, mut run_trak: impl FnMut(&parley::FontData, f32) -> f32) -> Vec<(Range<usize>, f32)> {
+    pub(crate) fn exact_spacings(&self, layout: &crate::BrokenParagraph, zero_spacing: &[Range<usize>], style_tracking: f32, scale: f32, given: impl Fn(usize) -> f32, mut run_trak: impl FnMut(&crate::engine::ShapedFace, f32) -> f32) -> Vec<(Range<usize>, f32)> {
         let mut mismatch = false;
         self.walk_spaced_runs(layout, zero_spacing, style_tracking, scale, &given, &mut run_trak, |_, needed, actual| {
             mismatch = (needed - actual).abs() > 1e-4;

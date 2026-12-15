@@ -28,7 +28,7 @@ impl RuntimeCore {
         };
         add_chain(top);
         if extra != top { add_chain(extra); }
-        let ptr_paths = [self.pointer.hovered.as_deref(), self.pointer.hover_hit.as_deref(), self.pointer.captured_path(), self.pointer.press.path(), self.pointer.tint_path(), self.pointer.link_hover.as_deref().map(|l| l.path.as_str())];
+        let ptr_paths = [self.pointer.hovered.as_deref(), self.pointer.hover_hit.as_deref(), self.pointer.captured_path(), self.pointer.press.path(), self.pointer.tint_path(), self.pointer.link_hover.as_deref().map(|l| l.path.as_str()), self.pointer.text_hover.active.as_deref().map(|t| t.path.as_str())];
         for p in ptr_paths.into_iter().flatten() { add_chain(self.tree.index_of_path(p)); }
         for p in &self.pointer.hover_within { add_chain(self.tree.index_of_path(p)); }
         if self.kbd.focus.keyboard() && let Some(p) = self.kbd.focus.path() {

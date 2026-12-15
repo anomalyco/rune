@@ -21,6 +21,8 @@ const CHEVRON_SIZE: f32 = 16.0;
 const CHEVRON_ICON: f32 = 14.0;
 /// Space between the disclosure chevron lane and the tree column's cell content.
 const TREE_GAP: f32 = 4.0;
+/// Fixed horizontal width added to the tree column for the disclosure chevron lane plus gap.
+pub(super) const TREE_CHROME_BASE: f32 = CHEVRON_SIZE + TREE_GAP;
 
 pub(super) type NestingFn<S> = Rc<dyn Fn(&S, usize) -> TableRowNesting>;
 pub(super) type ToggleFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
@@ -47,6 +49,16 @@ pub(super) struct RowTreeBind<'a> {
     pub(super) bind_toggle: &'a dyn Fn(El) -> El,
 }
 
+/// Resolves the visible column index that hosts tree indentation and the disclosure chevron.
+pub(super) fn resolve_tree_column_index(
+    cols: &[TableColumn],
+    tree_column: Option<&str>,
+) -> usize {
+    tree_column
+        .and_then(|id| cols.iter().position(|c| c.id == id))
+        .unwrap_or(0)
+}
+
 /// Resolves theme tokens and the visible column index holding the tree disclosure chrome.
 pub(super) fn resolve_tree_visuals(
     k: &Kit,
@@ -54,9 +66,7 @@ pub(super) fn resolve_tree_visuals(
     tree_column: Option<&str>,
     indent: f32,
 ) -> TreeVisuals {
-    let column_index = tree_column
-        .and_then(|id| cols.iter().position(|c| c.id == id))
-        .unwrap_or(0);
+    let column_index = resolve_tree_column_index(cols, tree_column);
     TreeVisuals {
         column_index,
         indent,

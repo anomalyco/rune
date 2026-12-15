@@ -13,7 +13,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
         cache: bool,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::cut(spec, text, spans, &[], &[], &[], &[], &[]),
             scale,
@@ -36,7 +36,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
         cache: bool,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]),
             scale,
@@ -59,7 +59,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]),
             scale,
@@ -87,7 +87,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
         cache: bool,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::cut(
                 spec,
@@ -124,7 +124,7 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
         align: Alignment,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput::cut(
                 spec,

@@ -416,12 +416,12 @@ fn fallback_worker_exits_after_idle_and_respawns_for_next_request() {
     );
 }
 
-fn count_notdef_glyphs(layout: &parley::Layout<crate::Ink>) -> (usize, usize) {
+fn count_notdef_glyphs(layout: &crate::BrokenParagraph) -> (usize, usize) {
     let mut total = 0usize;
     let mut notdef = 0usize;
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 for g in gr.glyphs() {
                     total += 1;
                     if g.id == 0 {

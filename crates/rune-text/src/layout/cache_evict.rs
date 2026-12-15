@@ -260,7 +260,7 @@ fn shrink_oversized_map<T>(cache: &mut Cache<T>, budget: usize) {
 
 #[inline]
 fn shrink_oversized_shared(
-    layouts: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
+    layouts: &mut Cache<std::rc::Rc<crate::BrokenParagraph>>,
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     budget: usize,
 ) {
@@ -282,6 +282,13 @@ impl<T: ?Sized> CachePinned for std::rc::Rc<T> {
     #[inline]
     fn is_pinned(&self) -> bool {
         std::rc::Rc::strong_count(self) > 1
+    }
+}
+
+impl<T: ?Sized> CachePinned for std::sync::Arc<T> {
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        std::sync::Arc::strong_count(self) > 1
     }
 }
 
@@ -577,12 +584,12 @@ fn collect_slru_items<T: CachePinned>(
 /// Jointly evicts unpinned stale entries across `layouts` and `paragraphs` under one shared
 /// `budget` using 2-segment scan-resistant SLRU, capping unreferenced single-hit probationary
 /// entries to `PROB_STALE_BYTES` and aging them out strictly past `PROB_MAX_AGE_COMMITS`,
-/// recycling evicted single-owner `Layout<Ink>` buffers (including inner `ParagraphLayout`
+/// recycling evicted single-owner `BrokenParagraph` buffers (including inner `ParagraphLayout`
 /// layouts) into `layouts`'s `LayoutPool` when `recycle` is true and updating `shapes` in
 /// `O(evicted)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evict_shared_slru(
-    layouts: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
+    layouts: &mut Cache<std::rc::Rc<crate::BrokenParagraph>>,
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     shapes: &mut super::ShapeIndex,
     layout_ids: &mut crate::layout::id::LayoutIds,

@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use parley::Alignment;
+use crate::Alignment;
 use rune_core::tok::Family;
 
 use super::super::{CACHES_GAUGE, LAYOUTS_GAUGE, LayoutTracker};
@@ -8,7 +8,7 @@ use super::{
     GRID_COLD_TRIM_BYTES, GRID_COLD_TRIM_ENTRIES, GRID_MAX_BYTES, GRID_MAX_ENTRIES,
     GridLayoutCache,
 };
-use crate::{FontConfig, Layout, TextInput, TextStyle, TextSystem};
+use crate::{FontConfig, BrokenParagraph, TextInput, TextStyle, TextSystem};
 
 const HEBREW: [&str; 27] = [
     "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט", "י", "ך", "כ", "ל", "ם", "מ", "ן", "נ", "ס", "ע",
@@ -155,7 +155,7 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
     // Entry cap eviction (tiny synthetic layouts so entry count trips before byte cap).
     let mut entry_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     for k in 0..(GRID_MAX_ENTRIES as u64 + 32) {
-        entry_cache.insert(k, 0, 0, Rc::new(Layout::default()));
+        entry_cache.insert(k, 0, 0, Rc::new(BrokenParagraph::default()));
         assert!(entry_cache.len() <= GRID_MAX_ENTRIES);
     }
     assert!(entry_cache.len() <= GRID_MAX_ENTRIES * 3 / 4 + 32);
@@ -163,7 +163,7 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
     // Byte cap eviction (synthetic large text_len trips byte cap before entry cap).
     let mut byte_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     for k in 0..80u64 {
-        byte_cache.insert(k, 2_000, 0, Rc::new(Layout::default()));
+        byte_cache.insert(k, 2_000, 0, Rc::new(BrokenParagraph::default()));
         assert!(byte_cache.heap_bytes() <= GRID_MAX_BYTES);
     }
     assert!(byte_cache.len() < 80);
@@ -172,7 +172,7 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
     let mut floor_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
     let recycled_floor = 128 << 10;
     for k in 0..32u64 {
-        floor_cache.insert(k, 0, recycled_floor, Rc::new(Layout::default()));
+        floor_cache.insert(k, 0, recycled_floor, Rc::new(BrokenParagraph::default()));
         assert!(floor_cache.heap_bytes() <= GRID_MAX_BYTES);
     }
     assert!(floor_cache.len() < 32);
@@ -180,9 +180,9 @@ fn grid_layout_cache_enforces_entry_byte_caps_and_clock_wrap() {
 
     // Clock wrap rebases cleanly without losing LRU order.
     let mut wrap_cache = GridLayoutCache::with_tracker(LayoutTracker::shared());
-    let a = Rc::new(Layout::default());
-    let b = Rc::new(Layout::default());
-    let c = Rc::new(Layout::default());
+    let a = Rc::new(BrokenParagraph::default());
+    let b = Rc::new(BrokenParagraph::default());
+    let c = Rc::new(BrokenParagraph::default());
     wrap_cache.insert(1, 0, 0, Rc::clone(&a));
     wrap_cache.insert(2, 0, 0, Rc::clone(&b));
     wrap_cache.insert(3, 0, 0, Rc::clone(&c));

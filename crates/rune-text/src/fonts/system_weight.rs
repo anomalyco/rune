@@ -11,9 +11,7 @@
 
 use std::rc::Rc;
 
-use parley::Layout;
-
-use crate::Ink;
+use crate::BrokenParagraph;
 use super::blob::BlobBytes;
 use super::collection::{FamilyId, FontCollection};
 use super::locale::{FontStyle, FontWidth};
@@ -108,7 +106,7 @@ pub(crate) fn corrections(
     faces: &mut Faces,
     fonts: &FontCollection,
     files: &LoadedFiles,
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     wanted: impl Fn(usize) -> f32,
 ) -> Vec<(std::ops::Range<usize>, f32)> {
     if faces.files != files.len() {
@@ -126,7 +124,7 @@ pub(crate) fn corrections(
                 continue;
             }
             let font = run.font();
-            let Some((siblings, face)) = family_of(faces, fonts, files, &font.data, font.index) else { continue };
+            let Some((siblings, face)) = family_of(faces, fonts, files, &font.blob, font.index) else { continue };
             let wanted = wanted(range.start);
             let near = nearest(wanted, siblings.iter().filter(|s| s.style == face.style && s.width == face.width).map(|s| s.weight));
             let Some(weight) = near.filter(|&w| w != face.weight) else { continue };
@@ -147,7 +145,7 @@ pub(crate) fn synthetic_bold(
     faces: &mut Faces,
     fonts: &FontCollection,
     files: &LoadedFiles,
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     wanted: impl Fn(usize) -> f32,
 ) -> Vec<std::ops::Range<usize>> {
     const BOLD: f32 = 600.0;
@@ -159,7 +157,7 @@ pub(crate) fn synthetic_bold(
                 continue;
             }
             let font = run.font();
-            let Some((_, face)) = family_of(faces, fonts, files, &font.data, font.index) else { continue };
+            let Some((_, face)) = family_of(faces, fonts, files, &font.blob, font.index) else { continue };
             if face.weight >= BOLD {
                 continue;
             }

@@ -11,7 +11,7 @@ use crate::*;
 /// when `band_glyphs <= limit`, or `None` as soon as non-hidden glyphs exceed `limit`.
 /// Already-flattened lines in `existing` contribute their cached glyph count in O(1).
 fn count_unflat_band_glyphs(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     lines: std::ops::Range<usize>,
     existing: Option<&[(u32, u32)]>,
     limit: usize,
@@ -30,7 +30,7 @@ fn count_unflat_band_glyphs(
         }
         let Some(line) = layout.get(i) else { continue };
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             if crate::is_hidden_size(gr.run().font_size()) {
                 continue;
             }
@@ -65,7 +65,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_band_cached(
         &mut self,
-        layout: &Rc<Layout<Ink>>,
+        layout: &Rc<BrokenParagraph>,
         origin: [f32; 2],
         k: f32,
         bytes: bool,
@@ -88,7 +88,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn glyphs_in_lines_cached(
         &mut self,
-        layout: &Rc<Layout<Ink>>,
+        layout: &Rc<BrokenParagraph>,
         line_range: std::ops::Range<usize>,
         origin: [f32; 2],
         k: f32,

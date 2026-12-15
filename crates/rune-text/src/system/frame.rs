@@ -119,7 +119,7 @@ impl TextSystem {
         let layout_tracker = layout::cache::LayoutTracker::shared();
         self.layouts = Cache::with_tracker(layout_tracker.clone());
         self.grid_layouts = layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone());
-        self.shapes = Default::default();
+        self.shape_index = Default::default();
         self.superseded = Default::default();
         self.elisions = Cache::with_tracker(layout_tracker.clone());
         self.runs = Cache::with_tracker(layout_tracker.clone());
@@ -134,8 +134,7 @@ impl TextSystem {
         self.primary_family_features = Default::default();
         self.family_feature_blobs = Default::default();
         self.layout_ids = Default::default();
-        self.layout_cx.reset();
-        parley_engine::trim_thread_caches();
+        self.engine_scratch.reset();
         self.layout_cx_scratch.step(crate::layout::cache::LayoutCxScratchEvent::Cleared);
         self.cluster_scratch = Vec::new();
         self.ink_spans = Vec::new();

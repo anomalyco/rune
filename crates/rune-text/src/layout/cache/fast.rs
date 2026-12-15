@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::{Rc, Weak};
 
-use crate::{Ink, Layout};
+use crate::BrokenParagraph;
 
 /// Identity hasher for 64-bit keys already produced by [`crate::layout::hash::KeyHasher`].
 #[derive(Clone, Copy, Default)]
@@ -56,7 +56,7 @@ struct L1Slot {
     key: u64,
     used_gen: u32,
     epoch: u32,
-    weak: Weak<Layout<Ink>>,
+    weak: Weak<BrokenParagraph>,
 }
 
 impl L1Slot {
@@ -71,9 +71,9 @@ impl L1Slot {
     }
 }
 
-/// 64-slot direct-mapped L1 warm-hit table for `Cache<Rc<Layout<Ink>>>`.
+/// 64-slot direct-mapped L1 warm-hit table for `Cache<Rc<BrokenParagraph>>`.
 ///
-/// Stores `Weak<Layout<Ink>>` rather than `Rc` so cached layouts keep `Rc::strong_count == 1`
+/// Stores `Weak<BrokenParagraph>` rather than `Rc` so cached layouts keep `Rc::strong_count == 1`
 /// when unmounted, preserving in-place re-break, SLRU eviction, and `LayoutPool` recycling.
 pub(crate) struct L1Cache {
     epoch: u32,
@@ -88,11 +88,11 @@ impl L1Cache {
         })
     }
 
-    /// Returns a cloned `Rc<Layout<Ink>>` on an exact `(key, used_gen, epoch)` match in O(1).
+    /// Returns a cloned `Rc<BrokenParagraph>` on an exact `(key, used_gen, epoch)` match in O(1).
     /// Only matches hits within the same commit generation `g` so cross-commit hits still run
     /// `Entry::touch(g)` for SLRU promotion.
     #[inline(always)]
-    pub(crate) fn get(&self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+    pub(crate) fn get(&self, key: u64, g: u32) -> Option<Rc<BrokenParagraph>> {
         let slot = &self.slots[(key as usize) & L1_MASK];
         if slot.key == key && slot.used_gen == g && slot.epoch == self.epoch {
             return slot.weak.upgrade();
@@ -101,7 +101,7 @@ impl L1Cache {
     }
 
     #[inline(always)]
-    pub(crate) fn put(&mut self, key: u64, g: u32, rc: &Rc<Layout<Ink>>) {
+    pub(crate) fn put(&mut self, key: u64, g: u32, rc: &Rc<BrokenParagraph>) {
         let slot = &mut self.slots[(key as usize) & L1_MASK];
         slot.key = key;
         slot.used_gen = g;

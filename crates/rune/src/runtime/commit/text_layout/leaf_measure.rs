@@ -13,7 +13,7 @@ pub(in crate::runtime) fn layout_masked_secure_snapshot(
     text: &mut TextSystem,
     spec: &TextSpec,
     scale: f32,
-) -> std::rc::Rc<parley::Layout<crate::text::Ink>> {
+) -> std::rc::Rc<crate::text::BrokenParagraph> {
     let mut mask_input = spec.as_text_input_unkeyed(crate::edit::MULTILINE_SECURE_MASK, spec.style);
     mask_input.blocks = &[];
     mask_input.pills = &[];
@@ -401,14 +401,14 @@ fn compute_layout_inner(
                     input.content = &ph.content;
                     input.inline_boxes = &ph.inline_boxes;
                     input.shape_key = ph.shape.filter(|s| s.0 == scale.to_bits()).map(|s| s.1);
-                    TextLayout::Single(text.layout_live_spec(&input, scale, wrap_px, parley::Alignment::Start))
+                    TextLayout::Single(text.layout_live_spec(&input, scale, wrap_px, crate::text::Alignment::Start))
                 } else if spec.cold.live.is_some()
                     && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some())
                 {
                     if clamped_wrap {
                         TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, true))
                     } else {
-                        TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap_px, parley::Alignment::Start))
+                        TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap_px, crate::text::Alignment::Start))
                     }
                 } else if !is_input && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
                     let cols = spec.cold.text_columns;
@@ -437,7 +437,7 @@ fn compute_layout_inner(
                             track_w,
                             col_h,
                             0,
-                            parley::Alignment::Start,
+                            crate::text::Alignment::Start,
                         ))
                     }
                 } else if text.has_measurer() && spec.spans.is_empty() && !nodes[i].has_unmasked_secret() {
@@ -451,7 +451,7 @@ fn compute_layout_inner(
                         crate::text::TextWidth::MaxContent
                     };
                     if clamped_wrap {
-                        try_layout_custom_clamped_probe(text, spec, spec.content_str(), tw, plain_wrap(spec), parley::Alignment::Start, scale)
+                        try_layout_custom_clamped_probe(text, spec, spec.content_str(), tw, plain_wrap(spec), crate::text::Alignment::Start, scale)
                             .map(|(c, _)| TextLayout::Custom(c))
                             .unwrap_or_else(|| TextLayout::Single(layout_clamped_for_measure(text, spec, spec.content_str(), scale, w, false)))
                     } else {
@@ -460,10 +460,10 @@ fn compute_layout_inner(
                             input.redacted = true;
                             input.by_paragraph = false;
                         }
-                        text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
+                        text.try_layout_custom(&input, tw, plain_wrap(spec), crate::text::Alignment::Start, spec.exact_lines, scale)
                             .unwrap_or_else(|| match taken_input_prev.take() {
-                                Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, parley::Alignment::Start, Some(prev)),
-                                None => text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()),
+                                Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, crate::text::Alignment::Start, Some(prev)),
+                                None => text.layout_text(&input, is_input, scale, wrap_px, crate::text::Alignment::Start, nodes[i].text_layout()),
                             })
                     }
                 } else if clamped_wrap {
@@ -475,8 +475,8 @@ fn compute_layout_inner(
                         input.by_paragraph = false;
                     }
                     match taken_input_prev.take() {
-                        Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, parley::Alignment::Start, Some(prev)),
-                        None => text.layout_text(&input, is_input, scale, wrap_px, parley::Alignment::Start, nodes[i].text_layout()),
+                        Some(prev) => text.layout_text_owned(&input, is_input, scale, wrap_px, crate::text::Alignment::Start, Some(prev)),
+                        None => text.layout_text(&input, is_input, scale, wrap_px, crate::text::Alignment::Start, nodes[i].text_layout()),
                     }
                 })
             };
@@ -625,8 +625,8 @@ pub(in crate::runtime) fn layout_secure_placeholder(
     scale: f32,
     wrap: Option<f32>,
     wraps: bool,
-) -> std::rc::Rc<parley::Layout<crate::text::Ink>> {
-    let align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+) -> std::rc::Rc<crate::text::BrokenParagraph> {
+    let align = if wraps { line_alignment(spec) } else { crate::text::Alignment::Start };
     let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
     let dir = match spec.dir() {
         crate::el::TextDir::ByteOrder => crate::el::TextDir::ByteOrder,
@@ -692,7 +692,7 @@ pub(super) fn placeholder_height(
             crate::text::TextWidth::MaxContent
         };
         let pw = if wraps { plain_wrap(spec) } else { crate::text::PlainWrap::NoWrap };
-        let align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+        let align = if wraps { line_alignment(spec) } else { crate::text::Alignment::Start };
         if let Some(TextLayout::Custom(c)) =
             text.try_layout_custom(&pl_input, tw, pw, align, spec.exact_lines, scale)
         {

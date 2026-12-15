@@ -224,7 +224,7 @@ fn assert_layout_parity_0ulp(case: &str, broken: &BrokenParagraph, parley: &PLay
         assert_eq!(el.text_range(), pl.text_range(), "[{case}] line {li} text_range");
 
         let e_glyphs: Vec<(u32, u32, u32, u32)> = el
-            .runs()
+            .glyph_runs()
             .flat_map(|r| r.positioned_glyphs())
             .map(|g| (g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()))
             .collect();
@@ -615,7 +615,7 @@ fn parity_crlf_combining_full_override_multispan_and_spacing() {
         0.0, 0.0, PDir::Ltr, false, false, &[], None, PAlign::Start, PAlignOpts::default(), 0.0, true,
     );
     assert_f32_0ulp("full-range override width matches 24px", broken_ov.width, p_24.width());
-    assert_eq!(broken_ov.line(0).unwrap().runs().next().unwrap().span_id(), 77);
+    assert_eq!(broken_ov.line(0).unwrap().glyph_runs().next().unwrap().span_id(), 77);
 
     // 4. Multi-style single shaped run preserves distinct caller span_ids (10, 20) & baseline_shift!
     let ms_text = "HelloWorld";
@@ -630,7 +630,7 @@ fn parity_crlf_combining_full_override_multispan_and_spacing() {
         LineBreakConfig::default(), true, &h.collection,
     );
     let broken_ms = h.scratch.break_paragraph(shaped_ms, &BreakParams::default());
-    let runs: Vec<_> = broken_ms.line(0).unwrap().runs().collect();
+    let runs: Vec<_> = broken_ms.line(0).unwrap().glyph_runs().collect();
     assert_eq!(runs.len(), 2, "multi-style shaped run splits into 2 GlyphRunViews");
     assert_eq!(runs[0].span_id(), 10);
     assert_eq!(runs[1].span_id(), 20);
@@ -642,7 +642,7 @@ fn parity_crlf_combining_full_override_multispan_and_spacing() {
         3.0, 0.0, BaseDirection::Ltr, AnalysisMode::default(), &[], false, &[],
         None, Alignment::Start, AlignmentOptions::default(), 0.0, true,
     );
-    let glyph_adv_sum: f32 = e_spaced.line(0).unwrap().runs()
+    let glyph_adv_sum: f32 = e_spaced.line(0).unwrap().glyph_runs()
         .flat_map(|r| r.positioned_glyphs())
         .map(|g| g.advance)
         .sum();
@@ -712,7 +712,7 @@ fn parity_empty_text_total_fit_trailing_ws_bidi_l1_and_rebreak_reuse() {
         Some(80.0), Alignment::Start, AlignmentOptions::default(), 0.0, true,
     );
     assert!(e_rtl_wrap.line_count() >= 2);
-    let first_line_runs: Vec<_> = e_rtl_wrap.line(0).unwrap().runs().collect();
+    let first_line_runs: Vec<_> = e_rtl_wrap.line(0).unwrap().glyph_runs().collect();
     assert!(
         first_line_runs.first().unwrap().clusters().any(|c| c.is_space_or_nbsp()),
         "UAX #9 L1 must place trailing space of wrapped RTL line at visual left",
@@ -783,4 +783,55 @@ fn parity_empty_text_total_fit_trailing_ws_bidi_l1_and_rebreak_reuse() {
     };
     assert_eq!(eval("✌\u{200D}"), EmojiPresentationStyle::Text, "trailing ZWJ is incomplete");
     assert_eq!(eval("a\u{FE0F}"), EmojiPresentationStyle::Text, "rejected transition must not turn non-emoji into emoji");
+}
+
+#[test]
+fn balanced_isolates_and_char_cap_cross_run_and_l1_views_parity() {
+    let mut h = ParityHarness::new();
+
+    // 1. Matched LRI..PDI before trailing whitespace on a wrapped RTL line must still apply L1
+    // (placing the trailing space at visual left and reporting its L1-resolved direction on views).
+    let text = "مرحبا \u{2066}abc\u{2069} def ghi";
+    let span = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let shaped = h.scratch.shape_paragraph(
+        text, &span, &[], &[], &[], BaseDirection::Rtl, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let broken = h.scratch.break_paragraph(
+        shaped,
+        &BreakParams { max_width: Some(85.0), ..BreakParams::default() },
+    );
+    assert!(broken.line_count() >= 2);
+    let line0 = broken.line(0).unwrap();
+    let first_run = line0.runs().next().expect("line0 first run");
+    assert!(
+        first_run.clusters().any(|c| c.is_space_or_nbsp()),
+        "matched LRI..PDI must not suppress L1 on trailing whitespace",
+    );
+    assert!(
+        first_run.is_rtl(),
+        "L1-reset trailing space must expose resolved RTL direction on RunView",
+    );
+    let vc0 = line0.visual_clusters().next().expect("line0 first visual cluster");
+    assert!(vc0.cluster.is_space_or_nbsp() && vc0.cluster.is_rtl());
+
+    // 2. char_cap crossing a multi-run boundary without hitting cap must not skip the next run.
+    let two_runs = "abcd1234";
+    let base = SpanInput::plain(FamilyStack::from_slice(&[h.inter_id]), 14.0);
+    let mut second = SpanInput::plain(FamilyStack::from_slice(&[h.mono_id]), 14.0);
+    second.range = 4..8;
+    let shaped2 = h.scratch.shape_paragraph(
+        two_runs, &base, &[second], &[], &[], BaseDirection::Ltr, AnalysisMode::default(),
+        LineBreakConfig::default(), true, &h.collection,
+    );
+    let mut capped = BrokenParagraph::default();
+    h.scratch.rebreak_into_with(
+        &mut capped,
+        shaped2,
+        &BreakParams::default(),
+        |_, _| super::LineConstraint { break_max: f32::MAX, char_cap: Some(6), ..Default::default() },
+    );
+    assert_eq!(capped.line_count(), 2, "6-char cap splits 8 chars into 6 + 2");
+    assert_eq!(capped.line(0).unwrap().text_range(), 0..6, "line 0 must include run 1 chars 4..6");
+    assert_eq!(capped.line(1).unwrap().text_range(), 6..8, "line 1 must include remaining chars 6..8");
 }

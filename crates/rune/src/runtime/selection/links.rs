@@ -107,7 +107,7 @@ fn link_hit_candidates<'a>(
         let x_off = piece.x as f64;
         let y_off = piece.y as f64;
         let plain = piece.layout.inline_boxes().next().is_none();
-        let justified = piece.layout.alignment() == Some(parley::Alignment::Justify);
+        let justified = piece.layout.alignment() == crate::text::Alignment::Justify;
         let line_count = piece.layout.len();
         let has_para_newline = !piece.is_whole() && piece.index + 1 < para_count;
         for line_ix in piece.line_range() {
@@ -134,8 +134,7 @@ fn link_hit_candidates<'a>(
                 if crate::text::is_hidden_size(run.font_size()) {
                     continue;
                 }
-                let mut cx = x_off + (m.inline_min_coord
-                    + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset)) as f64;
+                let mut cx = x_off + run.offset() as f64;
                 for cl in run.visual_clusters() {
                     let adv = cl.advance() as f64;
                     if adv > 0.0 && near_x(cx, cx + adv) {
@@ -146,7 +145,7 @@ fn link_hit_candidates<'a>(
             }
             if !plain {
                 for item in line.items() {
-                    if let parley::PositionedLayoutItem::InlineBox(ib) = item
+                    if let crate::text::PositionedItem::InlineBox(ib) = item
                         && ib.width > 0.0
                         && near_x(x_off + ib.x as f64, x_off + (ib.x + ib.width) as f64)
                     {
@@ -164,9 +163,9 @@ fn link_hit_candidates<'a>(
                     }
                 }
             }
-            if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start {
+            if line.break_reason() == crate::text::BreakReason::Explicit && lr.end > lr.start {
                 let nl_byte = lr.end - 1;
-                if let Some((nl_ws, nl_rtl)) = parley::Cluster::from_byte_index(piece.layout, nl_byte).map(|c| {
+                if let Some((nl_ws, nl_rtl)) = piece.layout.cluster_at_byte(nl_byte).map(|c| {
                     let run = c.run();
                     let fm = run.font_metrics();
                     ((fm.ascent as f64 + fm.descent as f64) * 0.25, c.is_rtl())

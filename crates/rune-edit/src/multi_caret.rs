@@ -4,8 +4,8 @@
 //! private `Vec` (zero allocation when single-caret). Overlapping or colliding carets merge
 //! deterministically, keeping the primary caret primary and secondary carets sorted and disjoint.
 
-use rune_text::parley::Layout;
-use rune_text::{Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{TextFlow};
 
 use super::*;
 
@@ -452,14 +452,14 @@ impl TextEdit {
     /// Add a caret one line above the topmost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_above(&mut self, layout: Option<&Layout<Ink>>) -> bool {
+    pub fn add_caret_above(&mut self, layout: Option<&BrokenParagraph>) -> bool {
         self.add_caret_vertical(layout.map(TextFlow::Single), false)
     }
 
     /// Add a caret one line below the bottommost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_below(&mut self, layout: Option<&Layout<Ink>>) -> bool {
+    pub fn add_caret_below(&mut self, layout: Option<&BrokenParagraph>) -> bool {
         self.add_caret_vertical(layout.map(TextFlow::Single), true)
     }
 

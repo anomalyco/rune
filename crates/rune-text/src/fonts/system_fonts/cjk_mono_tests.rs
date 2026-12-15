@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -13,8 +13,8 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::FAMILY_NAME)
@@ -25,11 +25,11 @@ fn font_name_of(font: &parley::FontData) -> String {
 }
 
 /// Returns `(family_name, glyph_id)` for every shaped glyph whose cluster overlaps `range`.
-fn glyphs_in_range(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<(String, u32)> {
+fn glyphs_in_range(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {

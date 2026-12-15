@@ -193,7 +193,7 @@ macro_rules! impl_line_deco_pair {
         #[allow(clippy::too_many_arguments)]
         #[doc(hidden)]
         pub fn $full(
-            &self, layout: &Layout<Ink>, spans: &[Span], ranges: &[(u32, u32, Option<Color>)],
+            &self, layout: &BrokenParagraph, spans: &[Span], ranges: &[(u32, u32, Option<Color>)],
             default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
         ) {
             self.line_decorations(layout, 0..layout.len(), spans, ranges, default_color, scale, origin, $kind, out);
@@ -202,7 +202,7 @@ macro_rules! impl_line_deco_pair {
         #[allow(clippy::too_many_arguments)]
         #[doc(hidden)]
         pub fn $in_lines(
-            &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], ranges: &[(u32, u32, Option<Color>)],
+            &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], ranges: &[(u32, u32, Option<Color>)],
             default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
         ) {
             self.line_decorations(layout, lines, spans, ranges, default_color, scale, origin, $kind, out);
@@ -213,7 +213,7 @@ macro_rules! impl_line_deco_pair {
 impl TextSystem {
     /// Backgrounds and underlines for `spans` (device px, layout top-left at `origin`). Touching
     /// runs with the same background merge into one rect rounded by [`SPAN_RADIUS`].
-    pub fn decorations(&self, layout: &Layout<Ink>, spans: &[Span], scale: f32, origin: [f32; 2], out: &mut Vec<Deco>) {
+    pub fn decorations(&self, layout: &BrokenParagraph, spans: &[Span], scale: f32, origin: [f32; 2], out: &mut Vec<Deco>) {
         self.decorations_into(layout, 0..layout.len(), spans, &[], SPAN_RADIUS, scale, origin, out);
     }
 
@@ -222,7 +222,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn decorations_with_rings(
-        &self, layout: &Layout<Ink>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        &self, layout: &BrokenParagraph, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
         self.decorations_into(layout, 0..layout.len(), spans, rings, radius, scale, origin, out);
@@ -232,7 +232,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn decorations_with_rings_in_lines(
-        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
         self.decorations_into(layout, lines, spans, rings, radius, scale, origin, out);
@@ -240,7 +240,7 @@ impl TextSystem {
 
     #[allow(clippy::too_many_arguments)]
     fn decorations_into<D: Decoration>(
-        &self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        &self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
         radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<D>,
     ) {
         if lines.is_empty() || spans.iter().all(|s| s.bg.is_none() && s.underline.is_none()) {
@@ -254,8 +254,8 @@ impl TextSystem {
             let mut last_bg: Option<(usize, f32, f32)> = None;
             let mut line_end = None;
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-                let ink = super::mono_cells::ink_span_index(gr.style().brush.0);
+                let PositionedItem::GlyphRun(gr) = item else { continue };
+                let ink = gr.span_id();
                 if ink == 0 {
                     continue;
                 }
@@ -358,7 +358,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn line_decorations(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         lines: std::ops::Range<usize>,
         spans: &[Span],
         ranges: &[(u32, u32, Option<Color>)],
@@ -404,13 +404,13 @@ impl TextSystem {
                 if !lines.contains(&line_idx) {
                     continue;
                 }
-                let w = (bb.x1 - bb.x0) as f32;
+                let w = bb.x1 - bb.x0;
                 if w <= 0.0 {
                     continue;
                 }
                 let Some(line) = layout.get(line_idx) else { continue };
                 let m = line.metrics();
-                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
+                let (bx0, bx1) = (bb.x0, bb.x1);
                 let best = if use_cache {
                     line_cache
                         .entry(line_idx)
@@ -433,7 +433,7 @@ impl TextSystem {
                     }
                 };
                 let (base, (off, h, gap)) = best.unwrap_or((m.baseline, fallback));
-                let x0 = origin[0] + bb.x0 as f32;
+                let x0 = origin[0] + bb.x0;
                 let y = (origin[1] + base - off).round();
                 let lr = line.text_range();
                 let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
@@ -599,7 +599,7 @@ fn double_stroke_and_gap(raw_size: f32, scale: f32) -> (f32, f32) {
 
 /// Returns `(offset_above_baseline, stroke_height, gap)` in device px (`gap == 0.0` for single
 /// strokes; `gap >= 1.0` emits a second parallel stroke at `y + stroke_height + gap`).
-fn line_deco_metrics(fm: &parley::FontMetrics, scale: f32, kind: LineDecoKind) -> (f32, f32, f32) {
+fn line_deco_metrics(fm: &crate::engine::FontMetrics, scale: f32, kind: LineDecoKind) -> (f32, f32, f32) {
     match kind {
         LineDecoKind::Strike => {
             let off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
@@ -628,17 +628,17 @@ fn line_deco_metrics(fm: &parley::FontMetrics, scale: f32, kind: LineDecoKind) -
 
 type LineDecoHit = (f32, (f32, f32, f32));
 
-fn scan_line_deco(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32, scale: f32, kind: LineDecoKind) -> Option<LineDecoHit> {
+fn scan_line_deco(line: &LineView<'_>, a: usize, b: usize, bx0: f32, bx1: f32, scale: f32, kind: LineDecoKind) -> Option<LineDecoHit> {
     let mut best: Option<(f32, LineDecoHit)> = None;
     for item in line.items() {
         count_visit(Visit::StrikeItem);
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         if is_hidden_size(gr.run().font_size()) { continue; }
         let run = gr.run().text_range();
         if run.end <= a || b <= run.start { continue; }
         let overlap = (gr.offset() + gr.advance()).min(bx1) - gr.offset().max(bx0);
         if best.is_none_or(|(prev, _)| overlap > prev) {
-            best = Some((overlap, (gr.baseline(), line_deco_metrics(gr.run().font_metrics(), scale, kind))));
+            best = Some((overlap, (gr.baseline(), line_deco_metrics(&gr.run().font_metrics(), scale, kind))));
         }
     }
     best.map(|(_, hit)| hit)
@@ -648,18 +648,18 @@ struct StrikeRun { order: usize, start: usize, end: usize, x0: f32, x1: f32, bas
 struct StrikeLine { index: IntervalIndex<StrikeRun, f32> }
 
 impl StrikeLine {
-    fn new(line: &parley::Line<'_, Ink>, scale: f32, kind: LineDecoKind) -> Self {
+    fn new(line: &LineView<'_>, scale: f32, kind: LineDecoKind) -> Self {
         let mut runs = Vec::new();
         let (mut sorted, mut prev_x0) = (true, f32::NEG_INFINITY);
         for (order, item) in line.items().enumerate() {
             count_visit(Visit::StrikeItem);
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             if is_hidden_size(gr.run().font_size()) { continue; }
             let r = gr.run().text_range();
             let (x0, x1) = (gr.offset(), gr.offset() + gr.advance());
             if x0 < prev_x0 { sorted = false; }
             prev_x0 = x0;
-            let (strike_off, h, gap) = line_deco_metrics(gr.run().font_metrics(), scale, kind);
+            let (strike_off, h, gap) = line_deco_metrics(&gr.run().font_metrics(), scale, kind);
             runs.push((StrikeRun { order, start: r.start, end: r.end, x0, x1, baseline: gr.baseline(), strike_off, h, gap }, x1));
         }
         Self {
