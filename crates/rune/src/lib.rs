@@ -463,7 +463,7 @@ pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
 pub use image::downsample_rgba;
-pub use image::encode_webp_lossless;
+pub use image::{encode_jpeg_rgb8, encode_webp_lossless};
 pub use image::heif_available;
 pub use image::heif_release;
 pub use image::probe_raster;

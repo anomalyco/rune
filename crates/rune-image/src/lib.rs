@@ -57,6 +57,7 @@ mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
 mod image;
+mod jpeg_encode;
 mod jxl;
 pub(crate) mod ktx2;
 mod limits;
@@ -256,6 +257,7 @@ pub use heif::HeifError;
 pub use heif::heif_available;
 pub use heif::heif_release;
 pub use image::Image;
+pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
 pub use mips::downsample_rgba;

@@ -171,6 +171,10 @@ png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
 # Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
+# Opt-in pure-Rust baseline JFIF/JPEG (`SOF0`, 4:4:4) encoding of in-memory RGB8 pixels
+# (`encode_jpeg_rgb8`). Off by default (and not implied by `jpeg`); when off, `encode_jpeg_rgb8`
+# returns an `ImageError` naming `jpeg-encode`.
+jpeg-encode = ["rune-image/jpeg-encode"]
 # Native GIF (still and animated) decoding (`image/gif`). Off on native targets, GIF bytes
 # resolve to `Image::error` naming `gif`. No effect on web, where the browser decodes GIF.
 gif = ["rune-image/gif"]
