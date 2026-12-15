@@ -36,7 +36,7 @@ impl rune_render::HostDeviceHooks for AttachedHostHooks {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&wgpu::Device)) {
+    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device)) {
         self.handle.with(|device, _| f(device));
     }
 }
@@ -53,7 +53,7 @@ impl Renderer {
             gpu.adapter
                 .get_downlevel_capabilities()
                 .flags
-                .contains(wgpu::DownlevelFlags::BASE_VERTEX),
+                .contains(rune_gpu::DownlevelFlags::BASE_VERTEX),
         );
         self.core.set_retained_damage_policy(
             rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
@@ -67,11 +67,11 @@ impl Renderer {
         self.gpu_host = Some(gpu.host());
     }
 
-    pub(crate) fn gpu_instance(&self) -> Option<&wgpu::Instance> {
+    pub(crate) fn gpu_instance(&self) -> Option<&rune_gpu::Instance> {
         self.gpu_host.as_ref().map(|host| &host.instance)
     }
 
-    pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
+    pub(crate) fn gpu_adapter(&self) -> Option<&rune_gpu::Adapter> {
         self.gpu_host.as_ref().map(|host| &host.adapter)
     }
 
@@ -88,7 +88,7 @@ impl Renderer {
         ))
     }
 
-    pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
+    pub(crate) fn restore_device_callbacks(&self, device: &rune_gpu::Device) {
         if let Some(host) = &self.gpu_host {
             host.callbacks.restore(device);
         }
@@ -144,17 +144,17 @@ impl Renderer {
         )
     }
 
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
-    pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
+    pub fn try_new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<Renderer, String> {
         Self::try_new_classified(device, format).map_err(Into::into)
     }
 
     pub(crate) fn try_new_classified(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
         Ok(Renderer {
@@ -165,22 +165,22 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_new_warm(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<warmup::WarmRenderer, ShaderError> {
         ensure_host_services();
         rune_render::RendererCore::try_new_warm(device, format)
     }
 
     #[doc(hidden)]
-    pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    pub fn new_classic(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     #[doc(hidden)]
     pub fn try_new_classic(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, String> {
         ensure_host_services();
         Ok(Renderer {
@@ -195,7 +195,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn layer_format(&self) -> wgpu::TextureFormat {
+    pub fn layer_format(&self) -> rune_gpu::TextureFormat {
         self.core.layer_format()
     }
 
@@ -250,7 +250,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub fn format(&self) -> rune_gpu::TextureFormat {
         self.core.format()
     }
 
@@ -260,20 +260,20 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn add_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         self.core.add_format(device, format);
     }
 
     #[inline]
-    pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn set_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         self.core.set_format(device, format);
     }
 
     #[inline]
     pub(crate) fn try_set_format(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) -> Result<(), ShaderError> {
         self.core.try_set_format(device, format)
     }
@@ -304,15 +304,15 @@ impl Renderer {
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[inline]
-    pub(crate) fn poll_breaker_checks(&mut self, device: &wgpu::Device) -> bool {
+    pub(crate) fn poll_breaker_checks(&mut self, device: &rune_gpu::Device) -> bool {
         self.core.poll_breaker_checks(device)
     }
 
     #[inline]
     pub fn draw_range(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: std::ops::Range<u32>,
     ) {
         self.core.draw_range(pass, format, range);
@@ -321,8 +321,8 @@ impl Renderer {
     #[inline]
     pub fn draw_range_with(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         range: std::ops::Range<u32>,
         hook: &mut EffectHook<'_>,
     ) {
@@ -332,8 +332,8 @@ impl Renderer {
     #[inline]
     pub fn draw_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         hook: &mut EffectHook<'_>,
     ) {
@@ -343,8 +343,8 @@ impl Renderer {
     #[inline]
     pub fn draw_over_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         hook: &mut EffectHook<'_>,
     ) {
         self.core.draw_over_with(encoder, view, hook);
@@ -353,8 +353,8 @@ impl Renderer {
     #[inline]
     pub fn draw_with_backdrop(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -364,8 +364,8 @@ impl Renderer {
     #[inline]
     pub fn draw_over_with_backdrop(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.core.draw_over_with_backdrop(encoder, view, hook);
@@ -374,9 +374,9 @@ impl Renderer {
     #[inline]
     pub fn draw_with_backdrop_load(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.core
@@ -386,10 +386,10 @@ impl Renderer {
     #[inline]
     pub fn draw_target_range_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -400,8 +400,8 @@ impl Renderer {
     #[inline]
     pub fn prepare_scaled(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         scaled: &crate::runtime::ScaledPaint,
@@ -414,15 +414,15 @@ impl Renderer {
     #[inline]
     pub fn draw_scaled_target_range_with(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         scaled: &crate::runtime::ScaledPaint,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -459,9 +459,9 @@ impl Renderer {
     #[inline]
     pub fn submit(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
         self.core.submit(queue, encoder)
     }
 
@@ -480,38 +480,38 @@ impl Renderer {
     #[inline]
     pub fn draw(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
     ) {
         self.core.draw(encoder, view, clear);
     }
 
     #[inline]
-    pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw_over(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView) {
         self.core.draw_over(encoder, view);
     }
 
     #[inline]
     pub fn draw_timed(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
         clear: [f32; 4],
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
     ) {
         self.core.draw_timed(encoder, view, clear, timestamps);
     }
 
     #[inline]
-    pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn encode_layers(&self, encoder: &mut rune_gpu::CommandEncoder) {
         self.core.encode_layers(encoder);
     }
 
     #[inline]
     pub fn encode_layers_with(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         hook: &mut EffectHook<'_>,
     ) {
         self.core.encode_layers_with(encoder, hook);
@@ -520,7 +520,7 @@ impl Renderer {
     #[inline]
     pub fn encode_layers_with_backdrop(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.core.encode_layers_with_backdrop(encoder, hook);
@@ -550,7 +550,7 @@ impl Renderer {
     #[inline]
     pub(crate) fn precheck_layer_features(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         instances: &[Instance],
     ) {
         self.core.precheck_layer_features(device, instances);
@@ -575,7 +575,7 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
-    pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
+    pub(crate) fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
         rune_render::RendererCore::clear_dx12_shader_cache(device)
     }
 

@@ -21,7 +21,7 @@ fn main() {
     log::set_logger(&Capture).expect("the only logger");
     log::set_max_level(log::LevelFilter::Debug);
     let gpu = rune::render::Gpu::headless();
-    let mut renderer = rune::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let mut renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let uber_logged = HLSL.lock().unwrap().len();
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
@@ -99,7 +99,7 @@ fn main() {
 
     // The other built-in passes, each made once from its WGSL (render/dxbc.rs loads them).
     let start = HLSL.lock().unwrap().len();
-    rune::render::make_straight_alpha(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    rune::render::make_straight_alpha(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = HLSL.lock().unwrap();
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     std::fs::write(format!("{dxbc_dir}/alpha.vs.dxbc"), &alpha_vs).unwrap();
@@ -127,7 +127,7 @@ fn main() {
 
     // The backdrop blur: its down and up passes (one vertex stage, `fs_down`, `fs_up`), then its
     // composite (`vs`, `fs`), made after a renderer whose own uber logs come first.
-    let renderer = rune::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let start = HLSL.lock().unwrap().len();
     renderer.make_backdrop_blur(&gpu.device);
     let logged = HLSL.lock().unwrap();
@@ -479,7 +479,7 @@ fn main() {
 
     // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
     let start = HLSL.lock().unwrap().len();
-    rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = HLSL.lock().unwrap();
     let (video_vs, video_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     let media = format!("{root}/../rune-media");

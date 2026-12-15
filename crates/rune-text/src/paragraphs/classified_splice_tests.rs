@@ -65,9 +65,24 @@ fn settle(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<ParagraphLayou
     pl
 }
 
+fn short_paste(breaks: usize, sep: &str) -> String {
+    let mut out = String::new();
+    for i in 0..breaks {
+        out.push_str(&format!("short ascii row {i:02}{sep}"));
+    }
+    out.push_str(&format!("short ascii row {breaks:02}"));
+    out
+}
+
 fn cold_settled(content: &str, spans: &[Span], style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
     let mut ts = local_text_system();
     let pl = expect_pl(ts.layout_text(&editor_input(content, spans, style), true, scale, max_w, Alignment::Start, None), "cold");
+    settle(&mut ts, pl)
+}
+
+fn cold_settled_input(spec: &TextInput<'_>, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+    let mut ts = local_text_system();
+    let pl = expect_pl(ts.layout_text(spec, true, scale, max_w, Alignment::Start, None), "cold");
     settle(&mut ts, pl)
 }
 
@@ -105,6 +120,45 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
         assert_eq!(ik.full_width_top2, ck.full_width_top2, "{label}: full_width_top2");
         assert_eq!(ik.exact_int_y, ck.exact_int_y, "{label}: exact_int_y");
     }
+}
+
+fn assert_pre_fill_invariants(pl: &ParagraphLayout, cold: &ParagraphLayout, label: &str) {
+    let (exact_cost, exact_sb, exact_sc, exact_extra) = pl.cache_cost_parts_uncounted();
+    assert_eq!(exact_extra, 0, "{label}: expected zero extra bytes");
+    assert_eq!(pl.cache_cost_fast(), exact_cost, "{label}: cache_cost_fast mismatch");
+    if let Some(k) = pl.keyed.as_ref() {
+        assert_eq!(k.cost_units.get() as usize, exact_cost, "{label}: cost_units mismatch");
+        if let Some((sb, sc)) = k.cost_shaped.get() {
+            assert_eq!((sb, sc), (exact_sb, exact_sc), "{label}: cost_shaped mismatch");
+        }
+    }
+    let actual_waiting = pl.paragraphs.iter().filter(|p| !p.is_shaped()).count();
+    assert_eq!(pl.waiting(), actual_waiting > 0, "{label}: waiting() flag mismatch");
+    if let Some(lz) = pl.lazy.as_deref() {
+        assert_eq!(lz.cost_stats, (pl.id, exact_sb, exact_sc), "{label}: lazy.cost_stats mismatch");
+        assert_eq!(lz.waiting_stats, (pl.id, actual_waiting), "{label}: lazy.waiting_stats mismatch");
+    }
+    assert_eq!(pl.total_visual_lines(), cold.total_visual_lines(), "{label}: pre-fill total_visual_lines");
+    let mut ci = 0usize;
+    for (pi, p) in pl.paragraphs.iter().enumerate() {
+        if p.is_shaped() {
+            let c = &cold.paragraphs[ci];
+            assert_eq!((p.start, p.end), (c.start, c.end), "{label}: shaped para {pi} range");
+            assert_eq!(p.line_offset, c.line_offset, "{label}: shaped para {pi} line_offset");
+            assert_eq!(p.flow(), c.flow(), "{label}: shaped para {pi} flow");
+            assert_eq!(p.key, c.key, "{label}: shaped para {pi} key");
+            ci += 1;
+        } else {
+            let span = p.lines as usize;
+            let first = &cold.paragraphs[ci];
+            let last = &cold.paragraphs[ci + span - 1];
+            assert_eq!((p.start, p.end), (first.start, last.end), "{label}: waiting para {pi} range");
+            assert_eq!(p.line_offset, first.line_offset, "{label}: waiting para {pi} line_offset");
+            assert_eq!(p.flow(), last.flow(), "{label}: waiting para {pi} flow");
+            ci += span;
+        }
+    }
+    assert_eq!(ci, cold.paragraphs.len(), "{label}: paragraph coverage mismatch");
 }
 
 #[test]
@@ -173,7 +227,7 @@ fn classified_eager_splice_32_and_64_break_wrapped_paste_undo_redo_large_settled
 fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
     let style = TextStyle::new(14.0, 400.0);
 
-    // 1. Short unwrapped ASCII pastes (28 and 32 breaks) must fall back and produce `waiting() == true`.
+    // 1. Short unwrapped ASCII pastes (28 and 32 breaks) splice in place and produce `waiting() == true`.
     for breaks in [28usize, 32] {
         let (doc0, ranges) = build_doc(80, "\n", |i| format!("café settled line {i:02}"));
         let mut ts = local_text_system();
@@ -185,12 +239,15 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
         let at = ranges[20].0 + "café ".len();
         let doc1 = splice_str(&doc0, at, at, &paste);
         let _ = note_splice_edit(&doc1, model, 1, h0, at, 0, paste.len());
-        let _ = layout::take_staged_found_stats();
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
         let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "short-paste");
-        assert!(layout::take_staged_found_stats().0 > 0, "short-{breaks}: must fall back to defer");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "short-{breaks}: must stay on deferred splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "short-{breaks}: cache_cost must stay O(1)");
         assert!(pl1.waiting(), "short-{breaks}: must defer middle ASCII lines");
+        let cold1 = cold_settled(&doc1, &[], style, 1.0, Some(460.0));
+        assert_pre_fill_invariants(&pl1, &cold1, &format!("short-{breaks}-pre"));
         let filled = settle(&mut ts, pl1);
-        assert_layouts_bit_exact(&filled, &cold_settled(&doc1, &[], style, 1.0, Some(460.0)), &format!("short-{breaks}"));
+        assert_layouts_bit_exact(&filled, &cold1, &format!("short-{breaks}"));
     }
 
     // 2. 65-break wrapped paste (<= 16 KiB) and 40-break >16 KiB wrapped paste must fall back.
@@ -245,6 +302,33 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
     assert!(pl1.paragraphs[10 + 33..].iter().all(|p| p.flow() == Flow::Rtl));
     let filled = settle(&mut ts, pl1);
     assert_layouts_bit_exact(&filled, &cold_settled(&doc1, &[], style, 1.0, Some(280.0)), "bidi-crlf-32");
+
+    // 4. Fallback controls for `by_line`, `max_width: None`, and `max_width: Some(0.0)` at 28 breaks.
+    let mono = TextStyle::new(14.0, 400.0).mono();
+    let short28 = short_paste(28, "\n");
+    for (label, by_line, st, max_w, model) in [
+        ("ctrl-by-line", true, mono, Some(460.0), 76383u64),
+        ("ctrl-width-none", false, style, None, 76384u64),
+        ("ctrl-width-zero", false, style, Some(0.0), 76385u64),
+    ] {
+        let (doc0, ranges) = build_doc(60, "\n", |i| format!("café settled row {i:02}"));
+        let mut ts_c = local_text_system();
+        let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        fn mk_input<'a>(d: &'a str, by_line: bool, st: TextStyle) -> TextInput<'a> {
+            TextInput { by_line, ..editor_input(d, &[], st) }
+        }
+        let pl0 = expect_pl(ts_c.layout_text_owned(&mk_input(&doc0, by_line, st), true, 1.0, max_w, Alignment::Start, None), label);
+        assert!(!pl0.waiting());
+        let at = ranges[20].0 + "café ".len();
+        let doc1 = splice_str(&doc0, at, at, &short28);
+        let _ = note_splice_edit(&doc1, model, 1, h0, at, 0, short28.len());
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts_c.layout_text_owned(&mk_input(&doc1, by_line, st), true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), label);
+        assert!(layout::take_staged_found_stats().0 > 0, "{label}: must fall back");
+        let filled = settle(&mut ts_c, pl1);
+        assert_layouts_bit_exact(&filled, &cold_settled_input(&mk_input(&doc1, by_line, st), 1.0, max_w), label);
+    }
 }
 
 #[test]
@@ -303,8 +387,8 @@ fn classified_splice_borrowed_spans_and_fractional_scales() {
         assert_eq!(Rc::as_ptr(&pl1.paragraphs.last().unwrap().layout), tail_ptr);
         assert_layouts_bit_exact(&pl1, &cold_settled(&doc1, &spans1, style_rel, 1.0, Some(280.0)), "spans-wrapped");
 
-        // Short 32-break ASCII paste: layout-affecting `.bold()` disables deferral (splices), while
-        // paint-only `.color(...)` preserves deferral (falls back with `waiting() == true`).
+        // Short 32-break ASCII paste: layout-affecting `.bold()` disables deferral while paint-only
+        // `.color(...)` preserves deferral — both stay on O(dirty) splice.
         let short32: String = (0..32).map(|i| format!("short span row {i:02}\n")).collect();
         for (paint_only, label) in [(false, "short-layout-span"), (true, "short-paint-span")] {
             let mut ts_s = local_text_system();
@@ -313,10 +397,12 @@ fn classified_splice_borrowed_spans_and_fractional_scales() {
             let sp = if paint_only { Span::new(at, at + short32.len()).color(Color::WHITE) } else { Span::new(at, at + short32.len()).bold() };
             let _ = layout::take_staged_found_stats();
             let p1 = expect_pl(ts_s.layout_text_owned(&editor_input(&doc_s, &[sp.clone()], style_rel), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(p0))), label);
-            assert_eq!(layout::take_staged_found_stats().0 > 0, paint_only, "{label}: fallback mismatch");
+            assert_eq!(layout::take_staged_found_stats().0, 0, "{label}: must stay on O(dirty) splice");
             assert_eq!(p1.waiting(), paint_only, "{label}: waiting mismatch");
+            let cold_s = cold_settled(&doc_s, &[sp], style_rel, 1.0, Some(460.0));
+            assert_pre_fill_invariants(&p1, &cold_s, &format!("{label}-pre"));
             let filled = settle(&mut ts_s, p1);
-            assert_layouts_bit_exact(&filled, &cold_settled(&doc_s, &[sp], style_rel, 1.0, Some(460.0)), label);
+            assert_layouts_bit_exact(&filled, &cold_s, label);
         }
     }
 
@@ -349,5 +435,282 @@ fn classified_splice_borrowed_spans_and_fractional_scales() {
         assert_eq!(layout::take_staged_found_stats().0, 0, "scale {scale} redo must splice");
         assert!(!pl3.waiting());
         assert_layouts_bit_exact(&pl3, &cold1, &format!("frac-{scale}-redo"));
+    }
+}
+
+#[test]
+fn deferred_classified_splice_short_breaks_large_settled_doc_owned_and_borrowed() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let (scale, max_w) = (1.0f32, Some(460.0));
+    let (doc0, ranges) = build_doc(2_056, "\n", |i| format!("row {i:04} settled"));
+    let cold0 = cold_settled(&doc0, &[], style, scale, max_w);
+
+    for breaks in [27usize, 28, 48, splice::CLASSIFIED_SPLICE_MAX_NEWLINES] {
+        let paste = short_paste(breaks, "\n");
+        let expect_wait = breaks >= EAGER_START + EAGER_END;
+        let at = ranges[1_024].0 + 4;
+        let doc1 = splice_str(&doc0, at, at, &paste);
+        let cold1 = cold_settled(&doc1, &[], style, scale, max_w);
+
+        // Owned path: Paste -> immediate Undo (before fill drains) -> Redo.
+        let mut ts = local_text_system();
+        let (model, h0) = (76550 + breaks as u64, keying::fx_hash_bytes(doc0.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "base");
+        let pl0 = settle(&mut ts, pl0_raw);
+        let (head_ptr, tail_ptr) = (Rc::as_ptr(&pl0.paragraphs[0].layout), Rc::as_ptr(&pl0.paragraphs.last().unwrap().layout));
+
+        let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste.len());
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "owned-paste-{breaks}: must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "owned-paste-{breaks}: cache_cost must stay O(1)");
+        assert_eq!(pl1.waiting(), expect_wait, "owned-paste-{breaks}: waiting mismatch");
+        assert_eq!(Rc::as_ptr(&pl1.paragraphs[0].layout), head_ptr);
+        assert_eq!(Rc::as_ptr(&pl1.paragraphs.last().unwrap().layout), tail_ptr);
+        assert_pre_fill_invariants(&pl1, &cold1, &format!("owned-paste-{breaks}-pre"));
+        let vec_ptr = pl1.paragraphs.as_ptr();
+        assert_layouts_bit_exact(&settle(&mut local_text_system(), pl1.clone()), &cold1, &format!("owned-paste-{breaks}-post"));
+
+        // Immediate Undo before fill drains: Lazy -> Settled in place with identical Vec ptr.
+        let h2 = note_splice_edit(&doc0, model, 2, h1, at, paste.len(), 0);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl2 = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl1))), "undo");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "owned-undo-{breaks}: must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "owned-undo-{breaks}: cache_cost must stay O(1)");
+        assert!(!pl2.waiting() && pl2.lazy.is_none());
+        assert_eq!(pl2.paragraphs.as_ptr(), vec_ptr, "owned-undo-{breaks}: must keep Vec ptr");
+        assert_eq!(Rc::as_ptr(&pl2.paragraphs[0].layout), head_ptr);
+        assert_eq!(Rc::as_ptr(&pl2.paragraphs.last().unwrap().layout), tail_ptr);
+        assert_pre_fill_invariants(&pl2, &cold0, &format!("owned-undo-{breaks}-pre"));
+        assert_layouts_bit_exact(&pl2, &cold0, &format!("owned-undo-{breaks}"));
+
+        // Immediate Redo: Settled -> Lazy reusing the exact same Vec<Paragraph> backing buffer.
+        let _ = note_splice_edit(&doc1, model, 3, h2, at, 0, paste.len());
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl3 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl2))), "redo");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "owned-redo-{breaks}: must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "owned-redo-{breaks}: cache_cost must stay O(1)");
+        assert_eq!(pl3.waiting(), expect_wait);
+        assert_eq!(pl3.paragraphs.as_ptr(), vec_ptr, "owned-redo-{breaks}: must keep Vec ptr");
+        assert_pre_fill_invariants(&pl3, &cold1, &format!("owned-redo-{breaks}-pre"));
+        assert_layouts_bit_exact(&settle(&mut ts, pl3), &cold1, &format!("owned-redo-{breaks}-post"));
+
+        // Borrowed CoW path (`layout_text`) with held external `Rc<ParagraphLayout>` snapshots.
+        if matches!(breaks, 28 | 64) {
+            let mut ts_b = local_text_system();
+            let b0_raw = expect_pl(ts_b.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "cow-base");
+            let b0 = settle(&mut ts_b, b0_raw);
+            let b0_cost = b0.cache_cost_fast();
+            let b0_len = b0.paragraphs.len();
+            let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+            let b1 = expect_pl(ts_b.layout_text(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(&TextLayout::Paragraphs(b0.clone()))), "cow-paste");
+            assert_eq!(layout::take_staged_found_stats().0, 0, "cow-paste-{breaks}: must splice");
+            assert_eq!(types::take_cache_cost_scans(), 0, "cow-paste-{breaks}: cache_cost must stay O(1)");
+            assert!(b1.waiting() && !b0.waiting() && b0.paragraphs.len() == b0_len && b0.cache_cost_fast() == b0_cost);
+            assert_pre_fill_invariants(&b1, &cold1, &format!("cow-paste-{breaks}-pre"));
+            let b1_snap = b1.clone();
+            let b1_waiting_n = b1_snap.paragraphs.iter().filter(|p| !p.is_shaped()).count();
+            let doc_cow_done = splice_str(&doc1, at, at + paste.len(), "cow");
+            let cold_cow_done = cold_settled(&doc_cow_done, &[], style, scale, max_w);
+            let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+            let b2 = expect_pl(ts_b.layout_text(&editor_input(&doc_cow_done, &[], style), true, scale, max_w, Alignment::Start, Some(&TextLayout::Paragraphs(b1))), "cow-undo");
+            assert_eq!(layout::take_staged_found_stats().0, 0, "cow-undo-{breaks}: must splice");
+            assert_eq!(types::take_cache_cost_scans(), 0, "cow-undo-{breaks}: cache_cost must stay O(1)");
+            assert!(!b2.waiting() && b1_snap.waiting());
+            assert_eq!(b1_snap.paragraphs.iter().filter(|p| !p.is_shaped()).count(), b1_waiting_n);
+            assert_pre_fill_invariants(&b2, &cold_cow_done, &format!("cow-undo-{breaks}-pre"));
+            assert_layouts_bit_exact(&b2, &cold_cow_done, &format!("cow-undo-{breaks}"));
+            assert_layouts_bit_exact(&settle(&mut local_text_system(), b1_snap), &cold1, &format!("cow-snap-{breaks}-post"));
+        }
+    }
+}
+
+#[test]
+fn deferred_classified_splice_partial_fill_edit_drain_undo_redo_and_snapshots() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let (scale, max_w) = (1.0f32, Some(460.0));
+    let (doc0, ranges) = build_doc(320, "\n", |i| format!("settled line {i:03} alpha"));
+    let paste = short_paste(64, "\n");
+    let at = ranges[120].0 + 8;
+    let doc1 = splice_str(&doc0, at, at, &paste);
+    let cold0 = cold_settled(&doc0, &[], style, scale, max_w);
+    let cold1 = cold_settled(&doc1, &[], style, scale, max_w);
+
+    for steps in [1usize, 4, 64] {
+        let mut ts = local_text_system();
+        let (model, h0) = (76560 + steps as u64, keying::fx_hash_bytes(doc0.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None), "pf-base");
+        let pl0 = settle(&mut ts, pl0_raw);
+        let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste.len());
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let mut pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "pf-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "steps-{steps}: paste must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "steps-{steps}: paste cost must stay O(1)");
+        assert!(pl1.waiting());
+        assert_pre_fill_invariants(&pl1, &cold1, &format!("steps-{steps}-paste"));
+
+        // Partial fill of `steps` waiting lines (with an external snapshot held on `steps == 4`).
+        let lh = pl1.waiting_ascii().expect("ascii").height;
+        let run_y = pl1.paragraphs.iter().find(|p| !p.is_shaped()).expect("waiting run").y;
+        let held_snap = (steps == 4).then(|| pl1.clone());
+        let rows = (run_y + 0.25 * lh, run_y + (steps as f32 - 0.75) * lh);
+        let _ = ts.fill_paragraphs_in_place(&mut pl1, std::time::Duration::MAX, rows, 0.0);
+        if let Some(snap) = held_snap {
+            assert!(snap.waiting() && !Rc::ptr_eq(&snap, &pl1), "held snapshot must stay immutable across fill");
+            assert_pre_fill_invariants(&snap, &cold1, "steps-4-held-snap");
+        }
+        assert_eq!(pl1.waiting(), steps < 37, "steps-{steps}: expected waiting={}", steps < 37);
+        assert_pre_fill_invariants(&pl1, &cold1, &format!("steps-{steps}-after-fill"));
+
+        // Follow-up edit before full drain (on a waiting line if still waiting, else a shaped line).
+        let edit_at = pl1.paragraphs.iter().find(|p| !p.is_shaped()).unwrap_or(&pl1.paragraphs[120]).end_byte();
+        let doc2 = splice_str(&doc1, edit_at, edit_at, "!");
+        let cold2 = cold_settled(&doc2, &[], style, scale, max_w);
+        let h2 = note_splice_edit(&doc2, model, 2, h1, edit_at, 0, 1);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl2 = expect_pl(ts.layout_text_owned(&editor_input(&doc2, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl1))), "pf-edit");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "steps-{steps}: mid-fill edit must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "steps-{steps}: mid-fill edit cost must stay O(1)");
+        assert_pre_fill_invariants(&pl2, &cold2, &format!("steps-{steps}-mid-edit"));
+
+        // Full drain -> Undo edit -> Undo paste -> Redo paste.
+        let drained = settle(&mut ts, pl2);
+        assert_pre_fill_invariants(&drained, &cold2, &format!("steps-{steps}-drained"));
+        assert_layouts_bit_exact(&drained, &cold2, &format!("steps-{steps}-drained"));
+
+        let h3 = note_splice_edit(&doc1, model, 3, h2, edit_at, 1, 0);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let u1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(drained))), "pf-undo-edit");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "steps-{steps}: undo-edit must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "steps-{steps}: undo-edit cost must stay O(1)");
+        assert_layouts_bit_exact(&u1, &cold1, &format!("steps-{steps}-undo-edit"));
+
+        let h4 = note_splice_edit(&doc0, model, 4, h3, at, paste.len(), 0);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let u2 = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(u1))), "pf-undo-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "steps-{steps}: undo-paste must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "steps-{steps}: undo-paste cost must stay O(1)");
+        assert_layouts_bit_exact(&u2, &cold0, &format!("steps-{steps}-undo-paste"));
+
+        let _ = note_splice_edit(&doc1, model, 5, h4, at, 0, paste.len());
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let r1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(u2))), "pf-redo-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "steps-{steps}: redo-paste must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "steps-{steps}: redo-paste cost must stay O(1)");
+        assert!(r1.waiting());
+        assert_pre_fill_invariants(&r1, &cold1, &format!("steps-{steps}-redo-pre"));
+        assert_layouts_bit_exact(&settle(&mut ts, r1), &cold1, &format!("steps-{steps}-redo-post"));
+    }
+}
+
+#[test]
+fn deferred_classified_splice_fractional_scales_selection_and_blank_replacements() {
+    let style_rel = TextStyle::new(14.0, 400.0);
+    let paste32 = short_paste(32, "\n");
+
+    // 1. Fractional scales 1.25x, 1.5x, 1.75x: Paste (Settled -> Lazy) -> Undo -> Redo -> drain.
+    for scale in [1.25f32, 1.5, 1.75] {
+        let max_w = Some(460.0 * scale);
+        let (doc0, ranges) = build_doc(260, "\n", |i| format!("fractional wrapped row {i:03} {WRAP_PAD}"));
+        let at = ranges[40].0 + 10;
+        let doc1 = splice_str(&doc0, at, at, &paste32);
+        let cold0 = cold_settled(&doc0, &[], style_rel, scale, max_w);
+        let cold1 = cold_settled(&doc1, &[], style_rel, scale, max_w);
+
+        let mut ts = local_text_system();
+        let (model, h0) = (76570 + scale.to_bits() as u64, keying::fx_hash_bytes(doc0.as_bytes()));
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style_rel), true, scale, max_w, Alignment::Start, None), "frac-base");
+        let pl0 = settle(&mut ts, pl0_raw);
+
+        let h1 = note_splice_edit(&doc1, model, 1, h0, at, 0, paste32.len());
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style_rel), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "frac-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "scale {scale} paste must splice");
+        assert!(pl1.waiting(), "scale {scale} paste must defer interior lines");
+        assert_pre_fill_invariants(&pl1, &cold1, &format!("frac-{scale}-paste-pre"));
+        assert_layouts_bit_exact(&settle(&mut local_text_system(), pl1.clone()), &cold1, &format!("frac-{scale}-paste-post"));
+
+        let h2 = note_splice_edit(&doc0, model, 2, h1, at, paste32.len(), 0);
+        let _ = layout::take_staged_found_stats();
+        let pl2 = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style_rel), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl1))), "frac-undo");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "scale {scale} undo must splice");
+        assert!(!pl2.waiting());
+        assert_layouts_bit_exact(&pl2, &cold0, &format!("frac-{scale}-undo"));
+
+        let _ = note_splice_edit(&doc1, model, 3, h2, at, 0, paste32.len());
+        let _ = layout::take_staged_found_stats();
+        let pl3 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style_rel), true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl2))), "frac-redo");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "scale {scale} redo must splice");
+        assert!(pl3.waiting());
+        assert_layouts_bit_exact(&settle(&mut ts, pl3), &cold1, &format!("frac-{scale}-redo-post"));
+    }
+
+    // 2. Multi-paragraph selection replacement -> Undo (Lazy -> Settled).
+    {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let (doc0, ranges) = build_doc(260, "\n", |i| format!("selection row {i:03} settled"));
+        let (sel_a, sel_b) = (ranges[20].0, ranges[24].1);
+        let paste36 = short_paste(36, "\n");
+        let doc1 = splice_str(&doc0, sel_a, sel_b, &paste36);
+        let cold0 = cold_settled(&doc0, &[], style, 1.0, Some(460.0));
+        let cold1 = cold_settled(&doc1, &[], style, 1.0, Some(460.0));
+
+        let mut ts = local_text_system();
+        let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), 76580, 1, h0, None);
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "sel-base");
+        let pl0 = settle(&mut ts, pl0_raw);
+        let h1 = note_splice_edit(&doc1, 76580, 1, h0, sel_a, sel_b - sel_a, paste36.len());
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "sel-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "multi-para selection paste must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "multi-para selection paste cost must stay O(1)");
+        assert!(pl1.waiting());
+        assert_pre_fill_invariants(&pl1, &cold1, "sel-paste-pre");
+        assert_layouts_bit_exact(&settle(&mut local_text_system(), pl1.clone()), &cold1, "sel-paste-post");
+
+        let _ = note_splice_edit(&doc0, 76580, 2, h1, sel_a, paste36.len(), sel_b - sel_a);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl2 = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl1))), "sel-undo");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "multi-para selection undo must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "multi-para selection undo cost must stay O(1)");
+        assert!(!pl2.waiting());
+        assert_layouts_bit_exact(&pl2, &cold0, "sel-undo");
+    }
+
+    // 3. Blank-paragraph replacements: self-heals cost_units/cost_shaped/cost_stats, then next edit is O(1).
+    {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let (doc0, ranges) = build_doc(260, "\n", |i| if (10..=13).contains(&i) { String::new() } else { format!("blank test row {i:03}") });
+        let paste_with_blank = format!("\n{}\n", short_paste(30, "\n"));
+        let (sel_a, sel_b) = (ranges[10].0, ranges[12].1);
+        let doc1 = splice_str(&doc0, sel_a, sel_b, &paste_with_blank);
+        let cold1 = cold_settled(&doc1, &[], style, 1.0, Some(460.0));
+
+        let mut ts = local_text_system();
+        let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), 76581, 1, h0, None);
+        let pl0_raw = expect_pl(ts.layout_text_owned(&editor_input(&doc0, &[], style), true, 1.0, Some(460.0), Alignment::Start, None), "blank-base");
+        let pl0 = settle(&mut ts, pl0_raw);
+        let h1 = note_splice_edit(&doc1, 76581, 1, h0, sel_a, sel_b - sel_a, paste_with_blank.len());
+        let _ = layout::take_staged_found_stats();
+        let pl1 = expect_pl(ts.layout_text_owned(&editor_input(&doc1, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl0))), "blank-paste");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "blank replacement paste must splice");
+        assert!(pl1.waiting());
+        assert_pre_fill_invariants(&pl1, &cold1, "blank-paste-pre");
+
+        // Follow-up non-blank edit after self-heal runs with zero cost scans.
+        let doc2 = splice_str(&doc1, ranges[1].1, ranges[1].1, "x");
+        let cold2 = cold_settled(&doc2, &[], style, 1.0, Some(460.0));
+        let _ = note_splice_edit(&doc2, 76581, 2, h1, ranges[1].1, 0, 1);
+        let _ = (layout::take_staged_found_stats(), types::take_cache_cost_scans());
+        let pl2 = expect_pl(ts.layout_text_owned(&editor_input(&doc2, &[], style), true, 1.0, Some(460.0), Alignment::Start, Some(TextLayout::Paragraphs(pl1))), "blank-followup");
+        assert_eq!(layout::take_staged_found_stats().0, 0, "post-blank followup must splice");
+        assert_eq!(types::take_cache_cost_scans(), 0, "post-blank followup cost must stay O(1)");
+        assert_pre_fill_invariants(&pl2, &cold2, "blank-followup-pre");
+        assert_layouts_bit_exact(&settle(&mut ts, pl2), &cold2, "blank-followup-post");
     }
 }

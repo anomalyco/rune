@@ -182,7 +182,7 @@ impl TerminalLoss {
     /// real device loss. Under `Recover`: nothing.
     pub(crate) fn poll_device(&self, gpu: Option<&Gpu>) {
         let (Some(latch), Some(gpu)) = (&self.latch, gpu) else { return };
-        if matches!(rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll), Err(rune_gpu::health::PollFailed::Lost)) {
+        if matches!(rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll), Err(rune_gpu::health::PollFailed::Lost)) {
             gpu.mark_lost();
             if !latch.is_failed() {
                 let _ = latch.record_device_lost(false, self.lost_reason);

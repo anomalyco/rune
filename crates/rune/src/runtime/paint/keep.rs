@@ -880,6 +880,8 @@ use layout_shift::swap_twin;
 #[cfg(test)]
 mod layout_shift_tests;
 #[cfg(test)]
+mod layout_shift_virtual_tests;
+#[cfg(test)]
 mod slack_text_tests;
 
 #[cfg(test)]

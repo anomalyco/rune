@@ -90,8 +90,8 @@ fn bt709_surface() -> NativeSurface {
 
 #[test]
 fn defaults_blend_in_srgb_and_hdr_stays_linear() {
-    assert_eq!(OFFSCREEN_FORMAT, wgpu::TextureFormat::Rgba8Unorm);
-    assert_eq!(OFFSCREEN_FORMAT_LINEAR, wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(OFFSCREEN_FORMAT, rune_gpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(OFFSCREEN_FORMAT_LINEAR, rune_gpu::TextureFormat::Rgba8UnormSrgb);
 
     let rt = Runtime::new((), |_: &(), _| el(), (64.0, 64.0), Env::new(true, 1.0));
     assert!(rt.srgb_blend(), "Runtime::new defaults to sRGB blending");
@@ -105,17 +105,17 @@ fn defaults_blend_in_srgb_and_hdr_stays_linear() {
     assert_eq!(linear_target.format(), OFFSCREEN_FORMAT_LINEAR);
 
     assert!(Renderer::new(&gpu.device, OFFSCREEN_FORMAT).srgb_blend());
-    assert!(Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).srgb_blend());
+    assert!(Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm).srgb_blend());
     assert!(!Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR).srgb_blend());
-    assert!(!Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb).srgb_blend());
-    assert!(!Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR Rgba16Float stays linear");
+    assert!(!Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8UnormSrgb).srgb_blend());
+    assert!(!Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR Rgba16Float stays linear");
 
     #[cfg(feature = "media")]
     {
         assert!(SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT).srgb_blend());
-        assert!(SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).srgb_blend());
+        assert!(SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm).srgb_blend());
         assert!(!SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR).srgb_blend());
-        assert!(!SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR SurfaceRenderer stays linear");
+        assert!(!SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float).srgb_blend(), "HDR SurfaceRenderer stays linear");
     }
 }
 

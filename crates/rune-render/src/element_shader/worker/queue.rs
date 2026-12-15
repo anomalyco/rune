@@ -36,7 +36,7 @@ pub enum WaitOutcome {
 }
 
 /// Finished compilation delivered from the worker back to the renderer's `element_shader::Cache`.
-pub struct CompletedJob<P = wgpu::RenderPipeline> {
+pub struct CompletedJob<P = rune_gpu::RenderPipeline> {
     pub key: ElementShaderPipelineKey,
     pub outcome: Result<P, String>,
 }

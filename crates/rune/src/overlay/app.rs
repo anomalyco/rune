@@ -69,7 +69,7 @@ pub(super) trait OverlayApp {
     /// [`CommittedOutcome::NotCommitted`], bounded against re-entrant re-queueing.
     fn cancel_all_after_committed(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self);
@@ -82,7 +82,7 @@ pub(super) trait OverlayApp {
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn has_pending_callbacks(&self) -> bool;
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
     #[cfg(any(feature = "devtools", test))]
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
@@ -436,10 +436,10 @@ macro_rules! impl_overlay_app {
                 self.compositor.is_some()
             }
 
-            fn compositor_features(&self) -> wgpu::Features {
+            fn compositor_features(&self) -> rune_gpu::Features {
                 self.compositor
                     .as_ref()
-                    .map_or(wgpu::Features::empty(), |c| c.features())
+                    .map_or(rune_gpu::Features::empty(), |c| c.features())
             }
 
             fn compositor_animating(&self) -> bool {
@@ -506,7 +506,7 @@ macro_rules! impl_overlay_app {
             }
 
             #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
-            fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+            fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
                 self.compositor.as_mut().and_then(|c| c.summary(device))
             }
 

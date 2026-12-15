@@ -79,17 +79,17 @@ impl Drop for WorkerDrain {
 pub(super) struct CompactGlyphBuildOutput {
     pub(super) uber_key: UberKey,
     pub(super) base: CompactGlyphBase,
-    pub(super) primary: (wgpu::TextureFormat, wgpu::RenderPipeline),
-    pub(super) primary_unfaded: Option<wgpu::RenderPipeline>,
-    pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    pub(super) extra_unfaded: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) primary: (rune_gpu::TextureFormat, rune_gpu::RenderPipeline),
+    pub(super) primary_unfaded: Option<rune_gpu::RenderPipeline>,
+    pub(super) extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    pub(super) extra_unfaded: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     /// `None` when LCD was not requested; `Some(Some((fmt, pipe)))` on build success;
     /// `Some(None)` when LCD was requested but unsupported or refused.
-    pub(super) lcd: Option<Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
-    pub(super) lcd_unfaded: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) lcd: Option<Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>>,
+    pub(super) lcd_unfaded: Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     /// Single-source grayscale fallbacks (`fs_glyph_compact_lcd_gray`) prebuilt for `extra`
     /// secondary formats whenever `lcd` built cleanly.
-    pub(super) lcd_gray_extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) lcd_gray_extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
 /// Non-blocking poll result for [`CompactGlyphBuilding`].
@@ -495,10 +495,10 @@ impl CompactGlyphState {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn collect_extra_formats(
-    primary: wgpu::TextureFormat,
-    extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
-    additional: Option<wgpu::TextureFormat>,
-) -> Vec<wgpu::TextureFormat> {
+    primary: rune_gpu::TextureFormat,
+    extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+    additional: Option<rune_gpu::TextureFormat>,
+) -> Vec<rune_gpu::TextureFormat> {
     let mut out = Vec::with_capacity(extra.len() + usize::from(additional.is_some()));
     for &(fmt, _) in extra {
         if fmt != primary && !out.contains(&fmt) {
@@ -516,11 +516,11 @@ pub(super) fn collect_extra_formats(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_compact_glyph_build(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    uber_bgl: &wgpu::BindGroupLayout,
-    primary: wgpu::TextureFormat,
-    extra_formats: &[wgpu::TextureFormat],
+    uber_bgl: &rune_gpu::BindGroupLayout,
+    primary: rune_gpu::TextureFormat,
+    extra_formats: &[rune_gpu::TextureFormat],
     want_lcd: bool,
     cancel: &AtomicBool,
 ) -> Option<CompactGlyphBuildOutput> {
@@ -650,11 +650,11 @@ fn run_compact_glyph_build(
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_compact_glyph_build(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    uber_bgl: &wgpu::BindGroupLayout,
-    primary: wgpu::TextureFormat,
-    extra_formats: Vec<wgpu::TextureFormat>,
+    uber_bgl: &rune_gpu::BindGroupLayout,
+    primary: rune_gpu::TextureFormat,
+    extra_formats: Vec<rune_gpu::TextureFormat>,
     want_lcd: bool,
     frame_wake: Option<Arc<rune_core::live::Wake>>,
     mut plan: CompactGlyphPlan,
@@ -709,11 +709,11 @@ pub(super) fn spawn_compact_glyph_build(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn take_pipeline_for(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     built: &CompactGlyphBuildOutput,
-) -> Option<wgpu::RenderPipeline> {
+) -> Option<rune_gpu::RenderPipeline> {
     if built.primary.0 == format {
         return Some(built.primary.1.clone());
     }
@@ -725,11 +725,11 @@ pub(super) fn take_pipeline_for(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn take_unfaded_pipeline_for(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     built: &CompactGlyphBuildOutput,
-) -> Option<wgpu::RenderPipeline> {
+) -> Option<rune_gpu::RenderPipeline> {
     if built.primary.0 == format {
         return built.primary_unfaded.clone();
     }
@@ -741,11 +741,11 @@ pub(super) fn take_unfaded_pipeline_for(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn take_lcd_pipeline_for(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     uber_key: UberKey,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     built: &CompactGlyphBuildOutput,
-) -> (CompactLcdPipeline, Option<wgpu::RenderPipeline>) {
+) -> (CompactLcdPipeline, Option<rune_gpu::RenderPipeline>) {
     match &built.lcd {
         None => (CompactLcdPipeline::Unbuilt, None),
         Some(None) => (CompactLcdPipeline::Unsupported, None),

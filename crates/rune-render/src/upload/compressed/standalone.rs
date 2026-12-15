@@ -13,8 +13,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_standalone_page(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         index: usize,
         meta: StandalonePageMeta,
@@ -133,7 +133,7 @@ impl Renderer {
                 return false;
             }
             let gpu_mips = (total_mips - base_mip) as u32;
-            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
             let texture = Self::standalone_image_texture(
                 device,
                 format,
@@ -146,19 +146,19 @@ impl Renderer {
                     #[cfg(any(test, feature = "test-hooks"))]
                     crate::upload::worker::note_texture_write();
                     queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
+                        rune_gpu::TexelCopyTextureInfo {
                             texture: &texture,
                             mip_level: lv,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
+                            origin: rune_gpu::Origin3d::ZERO,
+                            aspect: rune_gpu::TextureAspect::All,
                         },
                         bytes,
-                        wgpu::TexelCopyBufferLayout {
+                        rune_gpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(w * 4),
                             rows_per_image: Some(h),
                         },
-                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                     );
                 }
             }

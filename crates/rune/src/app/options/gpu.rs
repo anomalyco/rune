@@ -65,7 +65,7 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn gpu_limits(
         self,
-        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+        modify: impl Fn(&rune_gpu::Limits, &mut rune_gpu::Limits) + Send + Sync + 'static,
     ) -> Self {
         crate::render::set_gpu_limits(modify);
         self
@@ -88,7 +88,7 @@ impl<S: 'static> App<S> {
     ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
     ///     .run();
     /// ```
-    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+    pub fn gpu_power_preference(self, preference: rune_gpu::PowerPreference) -> Self {
         crate::render::set_gpu_power_preference(preference);
         self
     }
@@ -102,7 +102,7 @@ impl<S: 'static> App<S> {
     /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
     /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
     /// ```
-    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+    pub fn gpu_experimental_features(self, features: rune_gpu::ExperimentalFeatures) -> Self {
         crate::render::set_gpu_experimental_features(features);
         self
     }

@@ -124,6 +124,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         launch_fill,
         hold_landing,
         row_face,
+        adaptive_stream,
         press_color,
         hover_border,
         press_border,
@@ -228,7 +229,8 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.launch_fill == *launch_fill
-        && a.row_face == *row_face && a.hold_landing == *hold_landing && a.press_color == *press_color
+        && a.row_face == *row_face && a.adaptive_stream == *adaptive_stream
+        && a.hold_landing == *hold_landing && a.press_color == *press_color
         && a.hover_border == *hover_border && a.press_border == *press_border
         && a.brightness == *brightness && a.hover_brightness == *hover_brightness && a.press_brightness == *press_brightness
         && a.hover_scale == *hover_scale && a.group_scale == *group_scale

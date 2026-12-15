@@ -285,34 +285,34 @@ fn render_tier_adapter_classification_and_abi_invariants() {
 
     // Hardware adapters (including paravirtualized / remote-session hardware GPUs).
     for (backend, dev_type, name) in [
-        (wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, "NVIDIA GeForce RTX"),
-        (wgpu::Backend::Dx12, wgpu::DeviceType::IntegratedGpu, "Intel Iris Xe"),
-        (wgpu::Backend::Vulkan, wgpu::DeviceType::VirtualGpu, "Virtio-GPU Venus"),
-        (wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, "Apple Paravirtual device"),
-        (wgpu::Backend::Gl, wgpu::DeviceType::DiscreteGpu, "AMD Radeon RX"),
+        (rune_gpu::Backend::Dx12, rune_gpu::DeviceType::DiscreteGpu, "NVIDIA GeForce RTX"),
+        (rune_gpu::Backend::Dx12, rune_gpu::DeviceType::IntegratedGpu, "Intel Iris Xe"),
+        (rune_gpu::Backend::Vulkan, rune_gpu::DeviceType::VirtualGpu, "Virtio-GPU Venus"),
+        (rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, "Apple Paravirtual device"),
+        (rune_gpu::Backend::Gl, rune_gpu::DeviceType::DiscreteGpu, "AMD Radeon RX"),
     ] {
-        let info = wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(dev_type, backend) };
+        let info = rune_gpu::AdapterInfo { name: name.into(), ..rune_gpu::AdapterInfo::new(dev_type, backend) };
         assert_eq!(render_tier_for_adapter(&info), RenderTier::HardwareGpu, "{name} should classify as HardwareGpu");
     }
 
     // Software GPU adapters (DX12 WARP via DeviceType::Cpu or PCI ID 0x1414:0x008C, lavapipe, software GL).
-    let warp_cpu = wgpu::AdapterInfo {
+    let warp_cpu = rune_gpu::AdapterInfo {
         name: "Microsoft Basic Render Driver".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Dx12)
     };
-    let warp_pci = wgpu::AdapterInfo {
+    let warp_pci = rune_gpu::AdapterInfo {
         name: "Microsoft Basic Render Driver".into(),
         vendor: 0x1414,
         device: 0x008C,
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Other, rune_gpu::Backend::Dx12)
     };
-    let lavapipe = wgpu::AdapterInfo {
+    let lavapipe = rune_gpu::AdapterInfo {
         name: "llvmpipe (LLVM 19.1.0, 256 bits)".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Vulkan)
     };
-    let softpipe_gl = wgpu::AdapterInfo {
+    let softpipe_gl = rune_gpu::AdapterInfo {
         name: "softpipe".into(),
-        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Gl)
+        ..rune_gpu::AdapterInfo::new(rune_gpu::DeviceType::Other, rune_gpu::Backend::Gl)
     };
     for info in [warp_cpu, warp_pci, lavapipe, softpipe_gl] {
         assert_eq!(render_tier_for_adapter(&info), RenderTier::SoftwareGpu, "{info:?} should classify as SoftwareGpu");

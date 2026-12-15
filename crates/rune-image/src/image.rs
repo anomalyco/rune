@@ -289,7 +289,7 @@ impl Image {
     // before `ready` flips true so `is_ready` (and `wait` when a GPU uploader is live) never
     // observes an undrawable image, and windows wake once when ready.
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
-        let _ = self.finish_inner(decoded, false, false);
+        let _ = self.finish_inner(decoded, false, false, None);
     }
 
     /// Synchronous `ImageCache` completion (`Blocks` or inline `Rgba <= 64x64`): returns `true`
@@ -299,14 +299,14 @@ impl Image {
         let defer = self.0.gpu_budget_active();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let defer = false;
-        !self.finish_inner(decoded, false, defer)
+        !self.finish_inner(decoded, false, defer, None)
     }
 
-    /// Worker completion: returns `true` when `ready` flipped to `true` and the caller should fire
-    /// the cache waker once (returns `false` when deferred to `PENDING_PRE_DEVICE_TAILS`).
+    /// Worker completion: stores the decoded frame, fires `waker` once when `ready` flips true,
+    /// and notifies `Image::wait` waiters strictly after `waker` returns.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn finish_from_worker(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) -> bool {
-        self.finish_inner(decoded, true, false)
+    pub(crate) fn finish_from_worker(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>, waker: &rune_core::Waker) {
+        let _ = self.finish_inner(decoded, true, false, Some(waker));
     }
 
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]
@@ -315,6 +315,7 @@ impl Image {
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         on_worker: bool,
         defer_sync_tail: bool,
+        waker: Option<&rune_core::Waker>,
     ) -> bool {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         use crate::gpu_upload::BudgetTailPublish;
@@ -356,27 +357,37 @@ impl Image {
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if still_non_empty && defer_sync_tail {
+            self.0.notify_wait_deferred();
             return false;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if on_worker && still_non_empty && self.0.gpu_budget_active() {
             match budget_outcome {
                 BudgetTailPublish::NoUploader | BudgetTailPublish::NotBudgeted => {
-                    self.notify_followers_decoded();
+                    let _notify = self.0.begin_deferred_notify();
                     crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
+                    self.notify_followers_decoded();
                     return false;
                 }
                 BudgetTailPublish::Rejected(rejected_gen) => {
-                    self.notify_followers_decoded();
+                    let _notify = self.0.begin_deferred_notify();
                     crate::gpu_upload::defer_rejected_tail(Arc::downgrade(&self.0), rejected_gen);
+                    self.notify_followers_decoded();
                     return false;
                 }
                 BudgetTailPublish::Published(_) => {}
             }
         }
-        let won = self.0.mark_ready();
-        if won && has_mips {
-            self.0.pixels.notify_all();
+        let Some(_notify) = self.0.begin_ready_notify() else {
+            return false;
+        };
+        let mut first_panic = None;
+        if has_mips {
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.0.pixels.notify_all();
+            })) {
+                first_panic = Some(panic);
+            }
             if let BudgetTailPublish::Published(plan) = budget_outcome {
                 crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
             } else if self.0.gpu.warm_requested() {
@@ -384,10 +395,19 @@ impl Image {
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if won {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.drain_followers();
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
         }
-        won
+        if let Some(waker) = waker {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
+        }
+        true
     }
 
     /// Transitions `followers` from `Decoding` -> `AwaitingTail` and populates every follower's
@@ -409,10 +429,19 @@ impl Image {
                 }
             }
         };
+        let mut first_panic = None;
         for weak in snapshot {
-            if let Some(follower) = weak.upgrade() {
-                Image::new(follower).populate_decoded_from_canonical(&self.0);
+            if let Some(follower) = weak.upgrade()
+                && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Image::new(follower).populate_decoded_from_canonical(&self.0, true);
+                }))
+                && first_panic.is_none()
+            {
+                first_panic = Some(panic);
             }
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -427,12 +456,19 @@ impl Image {
                 crate::Followers::Done => return,
             }
         };
+        let mut first_panic = None;
         for (weak, waker) in list {
             if let Some(follower) = weak.upgrade()
-                && Image::new(follower).finish_from_canonical(&self.0)
+                && let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Image::new(follower).finish_from_canonical(&self.0, Some(&waker));
+                }))
+                && first_panic.is_none()
             {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+                first_panic = Some(panic);
             }
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -440,7 +476,7 @@ impl Image {
     /// a strong `Arc<State>` reference to `canonical` for the follower's lifetime so dropping the
     /// original handle never expires `level_id` dedup while any follower stays alive.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>) -> bool {
+    pub(crate) fn populate_decoded_from_canonical(&self, canonical: &Arc<State>, deferred: bool) -> bool {
         self.0.set_following(Some(Arc::clone(canonical)));
         if self.0.decoded.get().is_some() {
             return matches!(self.0.decoded.get(), Some(Ok(_)));
@@ -459,11 +495,12 @@ impl Image {
             Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
             None => (Err(DecodeFailure::from(ImageError("canonical decode cancelled".into()))), false),
         };
-        if self.0.decoded.set(slot).is_ok()
-            && has_mips
-            && !self.0.has_any_live_uploader()
-        {
-            self.0.pixels.notify_all();
+        let set_ok = self.0.decoded.set(slot).is_ok();
+        if deferred {
+            let _notify = self.0.begin_deferred_notify();
+            if set_ok && has_mips && !self.0.has_any_live_uploader() {
+                self.0.pixels.notify_all();
+            }
         }
         matches!(self.0.decoded.get(), Some(Ok(_)))
     }
@@ -472,8 +509,8 @@ impl Image {
     /// `Arc<Decoded>` / `Arc<GpuOnlyImage>` and cloning `PublishedTail` (`Arc` texture + `Arc`
     /// lease) so concurrent KTX2 widths decode once and occupy one tail slot.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn finish_from_canonical(&self, canonical: &Arc<State>) -> bool {
-        let has_mips = self.populate_decoded_from_canonical(canonical);
+    pub(crate) fn finish_from_canonical(&self, canonical: &Arc<State>, waker: Option<&rune_core::Waker>) {
+        let has_mips = self.populate_decoded_from_canonical(canonical, false);
         if has_mips {
             let pixel_gen = self.0.pixels.inner.generation.load(std::sync::atomic::Ordering::Acquire);
             for mut tail in canonical.gpu.clone_live_tails() {
@@ -481,17 +518,32 @@ impl Image {
                 self.0.gpu.publish_tail(tail);
             }
         }
-        let won = self.0.mark_ready();
-        if won && has_mips {
-            self.0.pixels.notify_all();
+        let Some(_notify) = self.0.begin_ready_notify() else {
+            return;
+        };
+        let mut first_panic = None;
+        if has_mips {
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.0.pixels.notify_all();
+            })) {
+                first_panic = Some(panic);
+            }
             if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
             }
         }
-        if won {
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.drain_followers();
+        })) && first_panic.is_none()
+        {
+            first_panic = Some(panic);
         }
-        won
+        if let Some(waker) = waker {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 

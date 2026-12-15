@@ -566,21 +566,21 @@ pub(crate) mod vulkan_present {
             fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
         }
 
-        impl PresentRects for wgpu::hal::vulkan::Surface {}
+        impl PresentRects for rune_gpu::hal::vulkan::Surface {}
     }
 
-    pub(crate) fn presents_rects(surface: &wgpu::Surface<'_>) -> bool {
+    pub(crate) fn presents_rects(surface: &rune_gpu::Surface<'_>) -> bool {
         // SAFETY: borrows the Vulkan HAL surface handle only to query swapchain support.
-        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
-            let hal: &wgpu::hal::vulkan::Surface = &hal;
+        unsafe { surface.as_hal::<rune_gpu::hal::api::Vulkan>() }.is_some_and(|hal| {
+            let hal: &rune_gpu::hal::vulkan::Surface = &hal;
             hal.presents_rects()
         })
     }
 
-    pub(crate) fn set_present_rects(surface: &wgpu::Surface<'_>, rects: &[[i32; 4]]) {
+    pub(crate) fn set_present_rects(surface: &rune_gpu::Surface<'_>, rects: &[[i32; 4]]) {
         // SAFETY: borrows the Vulkan HAL surface handle only to stage dirty rects for the next present.
-        if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
-            let hal: &wgpu::hal::vulkan::Surface = &hal;
+        if let Some(hal) = unsafe { surface.as_hal::<rune_gpu::hal::api::Vulkan>() } {
+            let hal: &rune_gpu::hal::vulkan::Surface = &hal;
             hal.set_present_rects(rects);
         }
     }
@@ -604,13 +604,13 @@ mod dx12_copy_ring {
             }
         }
 
-        impl BufferCount for wgpu::hal::dx12::Surface {}
+        impl BufferCount for rune_gpu::hal::dx12::Surface {}
     }
 
-    pub(super) fn buffer_count(surface: &wgpu::Surface<'_>) -> Option<u8> {
+    pub(super) fn buffer_count(surface: &rune_gpu::Surface<'_>) -> Option<u8> {
         // SAFETY: borrows the DX12 HAL surface handle only to read the swap-chain buffer count.
-        let count = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|hal| {
-            let hal: &wgpu::hal::dx12::Surface = &hal;
+        let count = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>() }.and_then(|hal| {
+            let hal: &rune_gpu::hal::dx12::Surface = &hal;
             hal.buffer_count()
         })?;
         u8::try_from(count).ok().filter(|&n| n >= 2)
@@ -625,10 +625,10 @@ mod dx12_copy_ring {
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 #[inline]
-pub(crate) const fn copy_ring_present_mode_eligible(present_mode: wgpu::PresentMode) -> bool {
+pub(crate) const fn copy_ring_present_mode_eligible(present_mode: rune_gpu::PresentMode) -> bool {
     matches!(
         present_mode,
-        wgpu::PresentMode::AutoVsync | wgpu::PresentMode::Fifo
+        rune_gpu::PresentMode::AutoVsync | rune_gpu::PresentMode::Fifo
     )
 }
 
@@ -647,12 +647,12 @@ pub(crate) const fn copy_ring_present_mode_eligible(present_mode: wgpu::PresentM
 pub(crate) const fn copy_ring_target_with_count_and_pacing(
     buffer_count: Option<u8>,
     swap_generation: u64,
-    present_mode: wgpu::PresentMode,
+    present_mode: rune_gpu::PresentMode,
     eligible: bool,
     compositor_paced_mailbox_preserving: bool,
 ) -> crate::render::CopyRingTarget {
     let mode_ok = copy_ring_present_mode_eligible(present_mode)
-        || (matches!(present_mode, wgpu::PresentMode::Mailbox)
+        || (matches!(present_mode, rune_gpu::PresentMode::Mailbox)
             && compositor_paced_mailbox_preserving);
     if !eligible || !mode_ok || swap_generation == 0 {
         return crate::render::CopyRingTarget::NonPreserving;
@@ -672,7 +672,7 @@ pub(crate) const fn copy_ring_target_with_count_and_pacing(
 pub(crate) const fn copy_ring_target_with_count(
     buffer_count: Option<u8>,
     swap_generation: u64,
-    present_mode: wgpu::PresentMode,
+    present_mode: rune_gpu::PresentMode,
     eligible: bool,
 ) -> crate::render::CopyRingTarget {
     copy_ring_target_with_count_and_pacing(
@@ -690,14 +690,14 @@ pub(crate) const fn copy_ring_target_with_count(
 #[cfg(target_os = "windows")]
 #[inline]
 pub(crate) fn copy_ring_target_with_pacing(
-    surface: Option<&wgpu::Surface<'_>>,
+    surface: Option<&rune_gpu::Surface<'_>>,
     swap_generation: u64,
-    present_mode: wgpu::PresentMode,
+    present_mode: rune_gpu::PresentMode,
     eligible: bool,
     compositor_paced_mailbox_preserving: bool,
 ) -> crate::render::CopyRingTarget {
     let mode_ok = copy_ring_present_mode_eligible(present_mode)
-        || (matches!(present_mode, wgpu::PresentMode::Mailbox)
+        || (matches!(present_mode, rune_gpu::PresentMode::Mailbox)
             && compositor_paced_mailbox_preserving);
     if !eligible || !mode_ok || swap_generation == 0 {
         return crate::render::CopyRingTarget::NonPreserving;
@@ -715,9 +715,9 @@ pub(crate) fn copy_ring_target_with_pacing(
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) fn copy_ring_target_with_pacing(
-    _surface: Option<&wgpu::Surface<'_>>,
+    _surface: Option<&rune_gpu::Surface<'_>>,
     _swap_generation: u64,
-    _present_mode: wgpu::PresentMode,
+    _present_mode: rune_gpu::PresentMode,
     _eligible: bool,
     _compositor_paced_mailbox_preserving: bool,
 ) -> crate::render::CopyRingTarget {
@@ -729,9 +729,9 @@ pub(crate) fn copy_ring_target_with_pacing(
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn copy_ring_target(
-    surface: Option<&wgpu::Surface<'_>>,
+    surface: Option<&rune_gpu::Surface<'_>>,
     swap_generation: u64,
-    present_mode: wgpu::PresentMode,
+    present_mode: rune_gpu::PresentMode,
     eligible: bool,
 ) -> crate::render::CopyRingTarget {
     copy_ring_target_with_pacing(surface, swap_generation, present_mode, eligible, false)

@@ -14,7 +14,7 @@ pub(crate) use slot::PrewarmSlot;
 
 /// Default render target format on Android (`Rgba8UnormSrgb` swapchain with default
 /// `srgb_blend = true` -> `Rgba8Unorm` blend target).
-pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(crate) const DEFAULT_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
 /// Resolves the effective [`crate::PrewarmEffects`] for an Android renderer attached to an adapter.
 ///
@@ -32,16 +32,16 @@ pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 pub(crate) const fn resolve_android_prewarm_effects(
     requested: crate::PrewarmEffects,
     explicit: bool,
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
 ) -> crate::PrewarmEffects {
-    if matches!(device_type, wgpu::DeviceType::Cpu) {
+    if matches!(device_type, rune_gpu::DeviceType::Cpu) {
         return crate::PrewarmEffects::NONE;
     }
     if explicit || !requested.is_empty() {
         return requested;
     }
-    if matches!(backend, wgpu::Backend::Vulkan) {
+    if matches!(backend, rune_gpu::Backend::Vulkan) {
         crate::PrewarmEffects::ALL.with(crate::PrewarmEffects::SECONDARY)
     } else {
         requested
@@ -72,9 +72,9 @@ pub(crate) fn should_auto_prewarm_specs(
 /// `backends` order (`VULKAN`, then `GL`), rejecting non-single-backend masks and adapter backend
 /// mismatches.
 pub(crate) fn select_android_prewarm_gpu<I, G>(
-    backends: &[wgpu::Backends],
-    mut get_instance: impl FnMut(wgpu::Backends) -> I,
-    mut make_gpu: impl FnMut(&I, wgpu::Backends) -> Result<(G, wgpu::Backend), String>,
+    backends: &[rune_gpu::Backends],
+    mut get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    mut make_gpu: impl FnMut(&I, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend), String>,
 ) -> Option<G> {
     for &backend in backends {
         if backend.bits().count_ones() != 1 {
@@ -132,12 +132,12 @@ pub(crate) struct AcquiredAndroidSurface<G, S, C> {
 ///   `current_backend` and probes only the remaining fallback backends (e.g. `[GL]`).
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn android_attach_recovery_backends(
-    backends: &[wgpu::Backends],
-    current_backend: wgpu::Backend,
+    backends: &[rune_gpu::Backends],
+    current_backend: rune_gpu::Backend,
     device_was_already_lost: bool,
     has_presented: bool,
-) -> &[wgpu::Backends] {
-    let mask = wgpu::Backends::from(current_backend);
+) -> &[rune_gpu::Backends] {
+    let mask = rune_gpu::Backends::from(current_backend);
     let Some(idx) = backends.iter().position(|&b| b == mask) else {
         return &[];
     };
@@ -163,19 +163,19 @@ pub(crate) fn android_attach_recovery_backends(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_android_gpu_and_surface_configured<I, S, G, C>(
     cached: Option<(G, CachedGpuOrigin)>,
-    backends: &[wgpu::Backends],
-    backend_of: impl Fn(&G) -> wgpu::Backend,
+    backends: &[rune_gpu::Backends],
+    backend_of: impl Fn(&G) -> rune_gpu::Backend,
     is_lost: impl Fn(&G) -> bool,
     mut make_surface_for_gpu: impl FnMut(&G) -> Result<S, String>,
     is_surface_supported: impl Fn(&G, &S) -> bool,
     mut discard_cached: impl FnMut(),
-    get_instance: impl FnMut(wgpu::Backends) -> I,
-    make_surface: impl FnMut(&I, wgpu::Backends) -> Result<S, String>,
-    make_gpu: impl FnMut(&I, &S, wgpu::Backends) -> Result<(G, wgpu::Backend, bool), String>,
+    get_instance: impl FnMut(rune_gpu::Backends) -> I,
+    make_surface: impl FnMut(&I, rune_gpu::Backends) -> Result<S, String>,
+    make_gpu: impl FnMut(&I, &S, rune_gpu::Backends) -> Result<(G, rune_gpu::Backend, bool), String>,
     mut configure_surface: impl FnMut(&G, &S) -> Result<C, String>,
     mut store_verified: impl FnMut(&G),
 ) -> Result<AcquiredAndroidSurface<G, S, C>, String> {
-    let mut probe_backends: &[wgpu::Backends] = backends;
+    let mut probe_backends: &[rune_gpu::Backends] = backends;
     let mut prior_errors: Vec<String> = Vec::new();
 
     if let Some((gpu, origin)) = cached {
@@ -363,8 +363,8 @@ mod android_runtime {
         cached_ptr: Option<usize>,
         native_window: *mut c_void,
         transparent: bool,
-        mut configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        mut configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         acquire_android_gpu_and_surface_configured(
             cached,
             &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
@@ -389,7 +389,7 @@ mod android_runtime {
                 let gpu = Gpu::try_with_surface(
                     instance.clone(),
                     surface,
-                    wgpu::Features::empty(),
+                    rune_gpu::Features::empty(),
                     transparent,
                 )?;
                 let actual_backend = gpu.adapter.get_info().backend;
@@ -412,8 +412,8 @@ mod android_runtime {
     pub(crate) unsafe fn gpu_and_surface_configured<C>(
         native_window: *mut c_void,
         transparent: bool,
-        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
         }
@@ -435,8 +435,8 @@ mod android_runtime {
         has_presented: bool,
         native_window: *mut c_void,
         transparent: bool,
-        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
-    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        configure_surface: impl FnMut(&Gpu, &rune_gpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, rune_gpu::Surface<'static>, C>, String> {
         if native_window.is_null() {
             return Err("null ANativeWindow pointer".to_owned());
         }
@@ -468,7 +468,7 @@ mod android_runtime {
                             |instance, _| {
                                 let gpu = Gpu::try_for_display(
                                     instance.clone(),
-                                    wgpu::Features::empty(),
+                                    rune_gpu::Features::empty(),
                                 )?;
                                 let backend = gpu.adapter.get_info().backend;
                                 Ok((Arc::new(gpu), backend))
@@ -491,7 +491,7 @@ mod android_runtime {
 
     pub(crate) fn take_renderer(
         gpu: &Arc<Gpu>,
-        target_format: wgpu::TextureFormat,
+        target_format: rune_gpu::TextureFormat,
     ) -> Option<Renderer> {
         SLOT.take_renderer(|warm_gpu| Arc::ptr_eq(warm_gpu, gpu), target_format, gpu.is_lost())
             .map(Renderer::from_warm)

@@ -37,12 +37,12 @@ impl LayerRenderSig {
     const FORMAT_SRGB_MASK: u8 = 0x1E;
 
     #[inline]
-    const fn format_and_srgb_bits(format: wgpu::TextureFormat, srgb_blend: bool) -> u8 {
+    const fn format_and_srgb_bits(format: rune_gpu::TextureFormat, srgb_blend: bool) -> u8 {
         ((srgb_blend as u8) << 1) | (super::policy::layer_format_tag(format) << 2)
     }
 
     #[inline]
-    const fn matches_format_and_srgb(self, format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
+    const fn matches_format_and_srgb(self, format: rune_gpu::TextureFormat, srgb_blend: bool) -> bool {
         (self.flags.get() & Self::FORMAT_SRGB_MASK)
             == Self::format_and_srgb_bits(format, srgb_blend)
     }
@@ -53,7 +53,7 @@ impl LayerRenderSig {
 pub struct PlanGuard {
     pub instance_len: usize,
     viewport: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     cache_budget: u64,
     extra_len: u32,
     /// Packed `breaker_mask(bits 0..=5) | (srgb_blend << 6)`.

@@ -28,18 +28,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "accesskit_android"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad26b08e8e407a76aa8c80f23fcbfba890b83d22596e274989937589149082ec"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "jni",
- "log",
-]
-
-[[package]]
 name = "accesskit_consumer"
 version = "0.39.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4047,7 +4035,6 @@ dependencies = [
 name = "rune"
 version = "0.0.1"
 dependencies = [
- "accesskit_android",
  "async-channel",
  "async-executor",
  "async-io",
@@ -4112,12 +4099,10 @@ dependencies = [
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "web-sys",
- "wgpu",
  "windows",
  "windows-core",
  "windows-registry",
  "windows-sys 0.61.2",
- "winit",
  "x11rb",
  "xkbcommon-dl",
  "zbus",
@@ -4134,6 +4119,7 @@ dependencies = [
  "async-executor",
  "async-io",
  "futures-lite",
+ "jni-sys 0.3.1",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -4192,7 +4178,6 @@ name = "rune-edit"
 version = "0.0.1"
 dependencies = [
  "js-sys",
- "parley",
  "rune-core",
  "rune-text",
  "serde_json",
@@ -4228,10 +4213,12 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
+ "ash",
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "libc",
+ "libloading",
  "naga",
  "objc2",
  "objc2-core-foundation",
@@ -4574,7 +4561,6 @@ dependencies = [
  "rune-staging",
  "rune-text",
  "web-sys",
- "wgpu",
  "windows-sys 0.61.2",
 ]
 
@@ -4815,6 +4801,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
+ "windows",
  "x11rb",
  "xkbcommon-dl",
 ]

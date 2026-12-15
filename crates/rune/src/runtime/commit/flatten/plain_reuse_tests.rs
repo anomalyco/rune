@@ -292,7 +292,13 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    fresh_rsz.frame(0.0);
+    if fresh_rsz.frame(0.0) {
+        for _ in 0..12 {
+            if !fresh_rsz.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
     assert_full_parity(&rt, &fresh_rsz, "grid-parent-resize");
 }
 

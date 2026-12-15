@@ -5,7 +5,7 @@ use super::*;
 
 /// Called by `scripts/precompile-metal-shaders.sh` (`--ignored --exact --nocapture`) to emit
 /// the Naga-translated MSL and BLAKE3 digests for the current `shader.wgsl` + `clip.wgsl`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler")))]
 #[test]
 #[ignore]
 fn dump_uber_msl() {
@@ -64,7 +64,7 @@ fn precompiled_uber_metallib_is_fresh() {
         "crates/rune-render/src/shaders/uber.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh"
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler")))]
     {
         let stride = std::mem::size_of::<super::super::Instance>() as u32;
         let (vs_msl, fs_msl, options_hash) = uber_msl(&wgsl, &UBER_VERTEX_ATTRS, stride);
@@ -218,19 +218,19 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     let primitive = uber_primitive();
     let baseline = layout_hash(&entries, &vertex, primitive);
     let mut changed = entries;
-    changed[0].visibility = wgpu::ShaderStages::VERTEX;
+    changed[0].visibility = rune_gpu::ShaderStages::VERTEX;
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     changed = entries;
     changed[0].binding = 9;
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     changed = entries;
-    changed[4].ty = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering);
+    changed[4].ty = rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::NonFiltering);
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     let mut changed_vertex = uber_vertex_layout();
     changed_vertex.array_stride += 16;
     assert_ne!(layout_hash(&entries, &changed_vertex, primitive), baseline);
     changed_vertex = uber_vertex_layout();
-    changed_vertex.step_mode = wgpu::VertexStepMode::Vertex;
+    changed_vertex.step_mode = rune_gpu::VertexStepMode::Vertex;
     assert_ne!(layout_hash(&entries, &changed_vertex, primitive), baseline);
     let mut attrs = UBER_VERTEX_ATTRS;
     attrs[0].offset += 4;
@@ -238,10 +238,10 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed_vertex.attributes = &attrs;
     assert_ne!(layout_hash(&entries, &changed_vertex, primitive), baseline);
     let mut changed_primitive = primitive;
-    changed_primitive.strip_index_format = Some(wgpu::IndexFormat::Uint32);
+    changed_primitive.strip_index_format = Some(rune_gpu::IndexFormat::Uint32);
     assert_ne!(layout_hash(&entries, &vertex, changed_primitive), baseline);
     changed_primitive = primitive;
-    changed_primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+    changed_primitive.topology = rune_gpu::PrimitiveTopology::TriangleList;
     assert_ne!(layout_hash(&entries, &vertex, changed_primitive), baseline);
     let groups = [None];
     let mut layout = uber_pipeline_layout(&groups);
@@ -250,7 +250,7 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     assert_ne!(descriptor_hash(&entries, &vertex, primitive, 2, 0), baseline);
     // Labels, comments, and unrelated Rust source are deliberately not inputs.
     assert_eq!(layout_hash(&entries, &vertex, primitive), baseline);
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler")))]
     {
         let wgsl = uber_wgsl();
         let stride = vertex.array_stride as u32;
@@ -267,7 +267,7 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     assert!(
-        gpu.device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS),
+        gpu.device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS),
         "Metal device must enable PASSTHROUGH_SHADERS"
     );
 
@@ -295,12 +295,12 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
 
     // Device created without PASSTHROUGH_SHADERS must fall back cleanly to WGSL.
     let (no_pt_device, _no_pt_queue) = rune_core::task::block_on(gpu.adapter.request_device(
-        &wgpu::DeviceDescriptor {
+        &rune_gpu::DeviceDescriptor {
             label: Some("no-passthrough"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_features: rune_gpu::Features::empty(),
+            required_limits: rune_gpu::Limits::default(),
             experimental_features: Default::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: rune_gpu::MemoryHints::Performance,
             trace: Default::default(),
         },
     ))
@@ -327,11 +327,11 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
         "wgpu-hal's vertex-pulling library must not load on Rune's backend");
     let module = |bytes: &'static [u8], names: &'static [&'static str]| {
         let entry_points: Vec<_> = names.iter()
-            .map(|n| wgpu::PassthroughShaderEntryPoint { name: std::borrow::Cow::Borrowed(*n), workgroup_size: (0, 0, 0) })
+            .map(|n| rune_gpu::PassthroughShaderEntryPoint { name: std::borrow::Cow::Borrowed(*n), workgroup_size: (0, 0, 0) })
             .collect();
         // SAFETY: the backend only hands the bytes to Metal, which checks them.
         let module = unsafe {
-            gpu.device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            gpu.device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
                 entry_points: entry_points.into(),
                 metallib: Some(std::borrow::Cow::Borrowed(bytes)),
                 ..Default::default()
@@ -395,7 +395,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
     let Some(native) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
     let (width, height) = (160u32, 120u32);
 
-    let render_scene = |gpu: &Gpu, use_metallib: bool, format: wgpu::TextureFormat, srgb_blend: bool| {
+    let render_scene = |gpu: &Gpu, use_metallib: bool, format: rune_gpu::TextureFormat, srgb_blend: bool| {
         with_precompiled(use_metallib, || {
             let mut renderer = Renderer::new(&gpu.device, format);
             renderer.set_srgb_blend(srgb_blend);
@@ -563,8 +563,8 @@ fn metallib_and_wgsl_render_identical_pixels() {
 
     for (format, srgb_blend) in [
         (OFFSCREEN_FORMAT_LINEAR, false),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, false),
-        (wgpu::TextureFormat::Rgba8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Rgba8Unorm, true),
     ] {
         let metallib_pixels = render_scene(&gpu, true, format, srgb_blend);
         let wgsl_pixels = render_scene(&gpu, false, format, srgb_blend);
