@@ -778,6 +778,7 @@ fn scaled_and_rotated_source_fields_preserve_caret_column_via_input_caret() {
                 text_input(&s.scaled, st)
                     .key("scaled")
                     .w(160.0)
+                    .origin(0.0, 0.0)
                     .scale(1.5)
                     .on_edit(|s: &mut Transformed| &mut s.scaled)
                     .on_input_key(|s: &mut Transformed, ev, tx| {
