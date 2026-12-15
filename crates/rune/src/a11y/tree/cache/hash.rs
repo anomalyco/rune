@@ -226,7 +226,7 @@ pub(super) fn step_child_inh(
     if anc_exiting {
         raw |= InhFlags::ANC_EXITING;
     }
-    if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only) {
+    if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only()) {
         raw |= InhFlags::ANC_READ_ONLY;
     }
     if anc_secondary_press {

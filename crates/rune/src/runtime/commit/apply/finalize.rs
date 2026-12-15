@@ -256,6 +256,33 @@ impl RuntimeCore {
         self.tree.nodes = nodes;
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
+        let a11y_active = self.host.a11y().is_some();
+        for (i, node) in self.tree.nodes[..present_len].iter().enumerate() {
+            let Some(ann) = node
+                .a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.settle_announce.as_deref())
+            else {
+                continue;
+            };
+            let suppressed =
+                std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
+                    let cur = &self.tree.nodes[k];
+                    cur.inert() || cur.hidden() || cur.a11y.hidden
+                });
+            if suppressed {
+                continue;
+            }
+            self.host.announcement.note_region_settle(
+                node.path.as_str(),
+                ann.attempt,
+                &ann.text,
+                ann.how,
+                first,
+                a11y_active,
+            );
+        }
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {

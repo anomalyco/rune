@@ -187,6 +187,7 @@ pub struct LazySlot<T, E = String> {
     options: LazyOptions,
     retry_if: Option<fn(&E) -> bool>,
     next_gen: u64,
+    settled_attempt: Option<Attempt>,
     state: LazyState<T, LazyError<E>>,
     phase: Phase,
     shared: Arc<Shared<T, E>>,
@@ -214,6 +215,7 @@ impl<T, E> LazySlot<T, E> {
             options,
             retry_if: None,
             next_gen: 0,
+            settled_attempt: None,
             state: LazyState::Idle,
             phase: Phase::Settled,
             shared: Arc::new(Shared {
@@ -318,6 +320,13 @@ impl<T, E> LazySlot<T, E> {
         }
     }
 
+    /// Returns the [`Attempt`] that last settled this slot into [`LazyState::Ready`] or
+    /// [`LazyState::Failed`], or `None` while idle, in flight, or waiting out automatic retry
+    /// backoff.
+    pub const fn settled_attempt(&self) -> Option<Attempt> {
+        self.settled_attempt
+    }
+
     /// Logical clock timestamp (`Tx::clock` seconds) of the next pending deadline or automatic
     /// retry backoff timer, if any.
     pub const fn next_wake_at(&self) -> Option<f64> {
@@ -383,6 +392,7 @@ impl<T, E> LazySlot<T, E> {
         let had_timer = self.next_wake_at().is_some();
         self.disarm();
         self.phase = Phase::Settled;
+        self.settled_attempt = None;
         let old_state = std::mem::replace(&mut self.state, LazyState::Idle);
         drop(old_state);
         let effects = if had_timer {
@@ -480,8 +490,8 @@ impl<T, E> LazySlot<T, E> {
             return LazyStep::default();
         }
         match self.phase {
-            Phase::InFlight { deadline: Some(_), retries_used, .. } if timed_out => {
-                self.settle_failure(LazyError::TimedOut, now, retries_used, true, false, true)
+            Phase::InFlight { attempt, deadline: Some(_), retries_used } if timed_out => {
+                self.settle_failure(attempt, LazyError::TimedOut, now, retries_used, true, false, true)
             }
             Phase::Backoff { retry_at, retries_used } if now >= retry_at => {
                 self.start_attempt(now, retries_used)
@@ -506,6 +516,7 @@ impl<T, E> LazySlot<T, E> {
             catch_unwind(AssertUnwindSafe(|| drop(stale))).ok();
         }
         self.phase = Phase::InFlight { attempt, deadline, retries_used };
+        self.settled_attempt = None;
         let old_state = std::mem::replace(&mut self.state, LazyState::Loading);
         drop(old_state);
         let mut effects = Effects::one(LazyEffect::StartLoad(attempt));
@@ -554,6 +565,7 @@ impl<T, E> LazySlot<T, E> {
             Ok(value) => {
                 self.disarm();
                 self.phase = Phase::Settled;
+                self.settled_attempt = Some(attempt);
                 let old_state = std::mem::replace(&mut self.state, LazyState::Ready(value));
                 drop(old_state);
                 if !already_woken {
@@ -569,6 +581,7 @@ impl<T, E> LazySlot<T, E> {
             Err(err) => {
                 let allow_retry = self.retry_if.is_none_or(|pred| pred(&err));
                 self.settle_failure(
+                    attempt,
                     LazyError::Load(err),
                     now,
                     retries_used,
@@ -580,8 +593,10 @@ impl<T, E> LazySlot<T, E> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle_failure(
         &mut self,
+        attempt: Attempt,
         err: LazyError<E>,
         now: f64,
         retries_used: u32,
@@ -600,6 +615,7 @@ impl<T, E> LazySlot<T, E> {
             if retry_at.is_finite() {
                 self.disarm();
                 self.phase = Phase::Backoff { retry_at, retries_used: next_retry };
+                self.settled_attempt = None;
                 return LazyStep {
                     changed: false,
                     effects: Effects::one(LazyEffect::WakeAt(retry_at)),
@@ -610,6 +626,7 @@ impl<T, E> LazySlot<T, E> {
 
         self.disarm();
         self.phase = Phase::Settled;
+        self.settled_attempt = Some(attempt);
         let old_state = std::mem::replace(&mut self.state, LazyState::Failed(err));
         drop(old_state);
         if !already_woken {
@@ -648,6 +665,7 @@ impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for LazySlot<T, E> {
             .field("options", &self.options)
             .field("state", &self.state)
             .field("active_attempt", &self.active_attempt())
+            .field("settled_attempt", &self.settled_attempt)
             .field("next_wake_at", &self.next_wake_at())
             .field("retries_used", &self.retries_used())
             .finish()

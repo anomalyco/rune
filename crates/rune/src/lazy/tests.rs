@@ -316,3 +316,370 @@ fn lazy_el_and_lazy_state_el_only_evaluate_the_active_branch() {
     ));
     assert_eq!((placeholder_calls.get(), failed_calls.get(), ready_calls.get()), (2, 1, 1));
 }
+
+struct GateInner<T> {
+    outcome: Option<Result<T, crate::split::SplitError>>,
+    waker: Option<std::task::Waker>,
+}
+
+struct GateHandle<T>(std::rc::Rc<std::cell::RefCell<GateInner<T>>>);
+
+impl<T> Clone for GateHandle<T> {
+    fn clone(&self) -> Self {
+        Self(std::rc::Rc::clone(&self.0))
+    }
+}
+
+impl<T> GateHandle<T> {
+    fn new() -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(GateInner {
+            outcome: None,
+            waker: None,
+        })))
+    }
+
+    fn complete(&self, result: Result<T, crate::split::SplitError>) {
+        let waker = {
+            let mut inner = self.0.borrow_mut();
+            inner.outcome = Some(result);
+            inner.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct GateFuture<T>(std::rc::Rc<std::cell::RefCell<GateInner<T>>>);
+
+impl<T> std::future::Future for GateFuture<T> {
+    type Output = Result<T, crate::split::SplitError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut inner = self.0.borrow_mut();
+        if let Some(res) = inner.outcome.take() {
+            std::task::Poll::Ready(res)
+        } else {
+            inner.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if node.get("key").and_then(serde_json::Value::as_str) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")?
+        .as_array()?
+        .iter()
+        .find_map(|c| find_a11y(c, key))
+}
+
+#[test]
+fn lazy_view_region_busy_and_one_shot_announcements_across_split_slot_lifecycle() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::LiveRegion;
+    use crate::split::{SplitError, SplitSlot, slot_with};
+
+    struct SplitApp {
+        slot: SplitSlot<&'static str>,
+        tick: usize,
+        role: &'static str,
+    }
+
+    let gates: Rc<RefCell<Vec<GateHandle<&'static str>>>> = Rc::new(RefCell::new(Vec::new()));
+    let gates_for_entry = Rc::clone(&gates);
+    let opts = LazyOptions::default().with_deadline(None).with_max_retries(0);
+    let slot = slot_with(opts, move || {
+        let gate = GateHandle::new();
+        gates_for_entry.borrow_mut().push(gate.clone());
+        GateFuture(gate.0)
+    });
+
+    fn view(s: &SplitApp, _: &mut Cx<SplitApp>) -> El {
+        let region = LazyView::new(&s.slot)
+            .region("settings-panel", "Settings")
+            .region_role(s.role)
+            .announce_failed(|err| format!("Settings failed to load: {err}"))
+            .announce_ready(|val| format!("Settings loaded: {val}"))
+            .placeholder(|| crate::text("Loading settings…").key("placeholder-settings"))
+            .failed(|err| crate::text(format!("Failed: {err}")).key("failed-settings"))
+            .ready(|val| crate::text(format!("Ready: {val}")).key("ready-settings"))
+            .finish();
+        crate::col()
+            .size(360.0, 160.0)
+            .child(
+                crate::el()
+                    .key("keep-focus")
+                    .role("button")
+                    .label("Keep Focus")
+                    .focusable(true)
+                    .size(100.0, 28.0)
+                    .child(crate::text(format!("Tick {}", s.tick))),
+            )
+            .child(region)
+    }
+
+    fn poll(s: &mut SplitApp, _now: f64, tx: &mut Tx) -> bool {
+        s.slot.poll(tx)
+    }
+
+    let mut rt = Runtime::new(
+        SplitApp { slot, tick: 0, role: "region" },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+
+    // Frame 0: placeholder while idle -> region mounted & busy, zero announcements.
+    rt.frame(0.0);
+    rt.focus_by_role("button", "Keep Focus");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Start load (held in GateFuture): stable region stays mounted and busy.
+    rt.update(|s, tx| {
+        assert!(s.slot.load(tx));
+    });
+    rt.frame(1.0 / 60.0);
+    let el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-panel"))
+        .expect("settings-panel mounted while loading");
+    assert_eq!(el.role, "region");
+    assert_eq!(el.label.as_deref(), Some("Settings"));
+    assert!(el.busy, "settings-panel must be busy while loading");
+    let loading_json = rt.accessibility_json();
+    let loading_node = find_a11y(&loading_json, "settings-panel").expect("region in a11y json");
+    assert_eq!(loading_node["role"], "region");
+    assert_eq!(loading_node["states"], serde_json::json!(["busy"]));
+    assert!(rt.take_announcements().is_empty());
+
+    // Fail attempt 1 -> busy clears, one-shot Polite announcement fires, focus is NOT stolen.
+    let g1 = gates.borrow_mut().pop().expect("gate 1");
+    g1.complete(Err(SplitError::Fetch(503)));
+    rt.frame(1.0 / 60.0);
+
+    let el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-panel"))
+        .expect("settings-panel mounted while failed");
+    assert!(!el.busy, "busy must clear when failed");
+    assert!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("keep-focus"))
+            .is_some_and(|e| e.focused),
+        "async failure must not steal keyboard focus"
+    );
+    let anns = rt.take_announcements();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].1, LiveRegion::Polite);
+    assert!(anns[0].0.contains("Settings failed to load"));
+    assert!(anns[0].0.contains("503"));
+
+    // Extra commit while still failed on attempt 1 emits nothing.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Retry + second failure -> announces once for attempt 2; extra commit stays silent.
+    rt.update(|s, tx| {
+        assert!(s.slot.retry(tx));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("settings-panel"))
+            .is_some_and(|e| e.busy)
+    );
+    let g2 = gates.borrow_mut().pop().expect("gate 2");
+    g2.complete(Err(SplitError::Timeout));
+    rt.frame(1.0 / 60.0);
+    let anns2 = rt.take_announcements();
+    assert_eq!(anns2.len(), 1);
+    assert_eq!(anns2[0].1, LiveRegion::Polite);
+    assert!(anns2[0].0.contains("Settings failed to load"));
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Retry + release -> busy clears, announces Ready once, stable region key stays mounted,
+    // and `.region_role("tabpanel")` overrides the role cleanly.
+    rt.update(|s, tx| {
+        s.role = "tabpanel";
+        assert!(s.slot.retry(tx));
+    });
+    rt.frame(1.0 / 60.0);
+    let g3 = gates.borrow_mut().pop().expect("gate 3");
+    g3.complete(Ok("v2"));
+    rt.frame(1.0 / 60.0);
+
+    let ready_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-panel"))
+        .expect("settings-panel remains mounted when ready");
+    assert_eq!(ready_el.role, "tabpanel");
+    assert!(!ready_el.busy);
+    let ready_json = rt.accessibility_json();
+    let ready_node = find_a11y(&ready_json, "settings-panel").expect("region node when ready");
+    assert!(ready_node.get("states").is_none(), "cleared busy must omit states");
+    assert_eq!(
+        rt.take_announcements(),
+        vec![("Settings loaded: v2".to_owned(), LiveRegion::Polite)]
+    );
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+}
+
+#[test]
+fn lazy_view_idle_branch_is_not_busy_while_placeholder_branch_is_busy() {
+    struct IdleApp {
+        idle_slot: LazySlot<String, &'static str>,
+        placeholder_slot: LazySlot<String, &'static str>,
+    }
+
+    fn view(s: &IdleApp, _: &mut Cx<IdleApp>) -> El {
+        let with_idle = LazyView::new(&s.idle_slot)
+            .region("explicit-idle", "Explicit Idle")
+            .idle(|| crate::text("Click to load"))
+            .loading(|| crate::text("Loading…"))
+            .finish();
+        let with_placeholder = LazyView::new(&s.placeholder_slot)
+            .region("placeholder-idle", "Pending Panel")
+            .placeholder(|| crate::text("Preparing…"))
+            .finish();
+        crate::col()
+            .size(320.0, 120.0)
+            .child(with_idle)
+            .child(with_placeholder)
+    }
+
+    let mut rt = Runtime::new(
+        IdleApp {
+            idle_slot: LazySlot::default(),
+            placeholder_slot: LazySlot::default(),
+        },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let els = rt.elements();
+    let explicit = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("explicit-idle"))
+        .expect("explicit-idle");
+    let placeholder = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("placeholder-idle"))
+        .expect("placeholder-idle");
+    assert!(!explicit.busy, "explicit .idle(...) branch must not be busy");
+    assert!(placeholder.busy, ".placeholder(...) branch while Idle must be busy");
+
+    // Once explicit-idle starts loading, it becomes busy.
+    rt.update(|s, _| {
+        drop(s.idle_slot.load(0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    let explicit_loading = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("explicit-idle"))
+        .expect("explicit-idle loading");
+    assert!(explicit_loading.busy, "explicit .idle(...) region becomes busy once loading");
+}
+
+#[test]
+fn pre_settled_frame_zero_and_remount_same_attempt_suppress_announcements() {
+    use crate::LiveRegion;
+
+    struct MountApp {
+        slot: LazySlot<String, &'static str>,
+        mounted: bool,
+        tick: usize,
+    }
+
+    fn view(s: &MountApp, _: &mut Cx<MountApp>) -> El {
+        let mut root = crate::col().size(320.0, 120.0).child(crate::text(format!("t{}", s.tick)));
+        if s.mounted {
+            root = root.child(
+                LazyView::new(&s.slot)
+                    .region("report-panel", "Report")
+                    .announce_failed_with(LiveRegion::Assertive, |err| format!("Report failed: {err}"))
+                    .announce_ready(|v| format!("Report ready: {v}"))
+                    .placeholder(|| crate::text("Loading…"))
+                    .failed(|err| crate::text(format!("Err: {err}")))
+                    .ready(|v| crate::text(v.as_str()))
+                    .finish(),
+            );
+        }
+        root
+    }
+
+    let mut pre_failed: LazySlot<String, &'static str> = LazySlot::default();
+    let a1 = pre_failed.load(0.0).started_attempt().expect("attempt 1");
+    assert!(pre_failed.fail(a1, "offline", 0.0).changed);
+
+    let mut rt = Runtime::new(
+        MountApp { slot: pre_failed, mounted: true, tick: 0 },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+
+    // Frame 0 pre-settled: must NOT emit a boot announcement.
+    rt.frame(0.0);
+    assert!(rt.take_announcements().is_empty(), "pre-settled frame 0 must suppress boot announcement");
+
+    // Subsequent commit on the same settled attempt stays silent.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Unmount and remount on the same settled attempt must NOT re-announce.
+    rt.update(|s, _| s.mounted = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+    rt.update(|s, _| s.mounted = true);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.take_announcements().is_empty(),
+        "remounting on the same settled attempt must not re-announce"
+    );
+
+    // Settling a fresh attempt DOES announce once (Assertive for failure, Polite for ready),
+    // and unmounting + remounting after that still does not re-announce.
+    rt.update(|s, _| {
+        let a2 = s.slot.retry(1.0).started_attempt().expect("attempt 2");
+        assert!(s.slot.fail(a2, "503", 1.1).changed);
+    });
+    rt.frame(1.0 / 60.0);
+    let anns = rt.take_announcements();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].1, LiveRegion::Assertive);
+    assert!(anns[0].0.contains("Report failed:"));
+
+    rt.update(|s, _| s.mounted = false);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.mounted = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_announcements().is_empty());
+
+    // Size-lock sanity checks.
+    assert_eq!(std::mem::size_of::<El>(), 160);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+}

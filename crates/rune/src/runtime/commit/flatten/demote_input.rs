@@ -109,7 +109,7 @@ pub(super) fn clear_cold_read_only(cold: &mut Cold<NodeCold>) {
     if let Some(nc) = cold.get_mut_if_some()
         && let Some(more) = nc.a11y.more.as_deref_mut()
     {
-        more.read_only = false;
+        more.set_read_only(false);
         if *more == A11yMore::default() {
             nc.a11y.more = None;
         }

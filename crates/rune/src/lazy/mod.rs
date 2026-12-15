@@ -180,28 +180,123 @@ pub fn lazy_state_el<T, E>(
 
 /// Fluent, zero-allocation view builder for a [`LazySlot`] that evaluates only the closure
 /// matching the slot's current [`LazyState`].
+///
+/// Call [`Self::region`] to wrap every branch in a stable keyed accessible landmark that toggles
+/// [`El::busy`] (`aria-busy`) while loading, and [`Self::announce_failed`] /
+/// [`Self::announce_ready`] to emit one-shot live-region announcements when an attempt settles
+/// without stealing keyboard focus.
 pub struct LazyView<'a, T, E> {
-    state: &'a LazyState<T, LazyError<E>>,
+    slot: &'a LazySlot<T, E>,
     built: Option<El>,
+    matched_idle_branch: bool,
+    region: Option<(String, String, &'static str)>,
+    announce: Option<(u64, String, crate::LiveRegion)>,
 }
 
 impl<'a, T, E> LazyView<'a, T, E> {
     /// Starts a fluent view over `slot`'s current [`LazyState`].
     pub const fn new(slot: &'a LazySlot<T, E>) -> Self {
-        Self { state: slot.state(), built: None }
+        Self {
+            slot,
+            built: None,
+            matched_idle_branch: false,
+            region: None,
+            announce: None,
+        }
+    }
+
+    /// Wraps the rendered branch in a stable accessible landmark container with `key`, `label`,
+    /// and role `"region"` (override with [`Self::region_role`]).
+    ///
+    /// Automatically marks the container [`El::busy`] (`aria-busy`) while the slot is loading or
+    /// displaying a [`Self::placeholder`] in [`LazyState::Idle`], and clears `busy` once settled
+    /// (`Ready` or `Failed`) or when rendering an explicit [`Self::idle`] branch.
+    pub fn region(mut self, key: impl Into<String>, label: impl Into<String>) -> Self {
+        let role = self.region.as_ref().map_or("region", |r| r.2);
+        self.region = Some((key.into(), label.into(), role));
+        self
+    }
+
+    /// Overrides the accessible role on the wrapper configured by [`Self::region`] (default
+    /// `"region"`, for example `"tabpanel"`). No-op if [`Self::region`] has not been called.
+    pub fn region_role(mut self, role: &'static str) -> Self {
+        if let Some((_, _, r)) = &mut self.region {
+            *r = role;
+        }
+        self
+    }
+
+    /// Queues a one-shot [`crate::LiveRegion::Polite`] announcement when the slot settles into
+    /// [`LazyState::Failed`] on a non-initial commit.
+    ///
+    /// Deduplicated per `(region, settled_attempt)` across extra commits and unmount/remount
+    /// cycles, and suppressed on the initial frame when the slot starts pre-settled. Only runs
+    /// `f` while the slot is failed with a settled attempt.
+    pub fn announce_failed<S: Into<String>>(
+        self,
+        f: impl FnOnce(&'a LazyError<E>) -> S,
+    ) -> Self {
+        self.announce_failed_with(crate::LiveRegion::Polite, f)
+    }
+
+    /// Like [`Self::announce_failed`], with an explicit [`crate::LiveRegion`] politeness level.
+    pub fn announce_failed_with<S: Into<String>>(
+        mut self,
+        how: crate::LiveRegion,
+        f: impl FnOnce(&'a LazyError<E>) -> S,
+    ) -> Self {
+        if how != crate::LiveRegion::Off
+            && let LazyState::Failed(err) = self.slot.state()
+            && let Some(attempt) = self.slot.settled_attempt()
+        {
+            let text = f(err).into();
+            if !text.trim().is_empty() {
+                self.announce = Some((attempt.0, text, how));
+            }
+        }
+        self
+    }
+
+    /// Queues a one-shot [`crate::LiveRegion::Polite`] announcement when the slot settles into
+    /// [`LazyState::Ready`] on a non-initial commit.
+    ///
+    /// Deduplicated per `(region, settled_attempt)` across extra commits and unmount/remount
+    /// cycles, and suppressed on the initial frame when the slot starts pre-settled. Only runs
+    /// `f` while the slot is ready with a settled attempt.
+    pub fn announce_ready<S: Into<String>>(self, f: impl FnOnce(&'a T) -> S) -> Self {
+        self.announce_ready_with(crate::LiveRegion::Polite, f)
+    }
+
+    /// Like [`Self::announce_ready`], with an explicit [`crate::LiveRegion`] politeness level.
+    pub fn announce_ready_with<S: Into<String>>(
+        mut self,
+        how: crate::LiveRegion,
+        f: impl FnOnce(&'a T) -> S,
+    ) -> Self {
+        if how != crate::LiveRegion::Off
+            && let LazyState::Ready(value) = self.slot.state()
+            && let Some(attempt) = self.slot.settled_attempt()
+        {
+            let text = f(value).into();
+            if !text.trim().is_empty() {
+                self.announce = Some((attempt.0, text, how));
+            }
+        }
+        self
     }
 
     /// Renders when the slot is [`LazyState::Idle`].
     pub fn idle(mut self, f: impl FnOnce() -> El) -> Self {
-        if self.built.is_none() && self.state.is_idle() {
+        if self.built.is_none() && self.slot.is_idle() {
             self.built = Some(f());
+            self.matched_idle_branch = true;
         }
         self
     }
 
     /// Renders when the slot is [`LazyState::Loading`].
     pub fn loading(mut self, f: impl FnOnce() -> El) -> Self {
-        if self.built.is_none() && self.state.is_loading() {
+        if self.built.is_none() && self.slot.is_loading() {
             self.built = Some(f());
         }
         self
@@ -211,7 +306,7 @@ impl<'a, T, E> LazyView<'a, T, E> {
     /// [`Self::idle`] nor [`Self::loading`] already matched).
     pub fn placeholder(mut self, f: impl FnOnce() -> El) -> Self {
         if self.built.is_none()
-            && matches!(self.state, LazyState::Idle | LazyState::Loading)
+            && matches!(self.slot.state(), LazyState::Idle | LazyState::Loading)
         {
             self.built = Some(f());
         }
@@ -221,7 +316,7 @@ impl<'a, T, E> LazyView<'a, T, E> {
     /// Renders when the slot is [`LazyState::Failed`].
     pub fn failed(mut self, f: impl FnOnce(&'a LazyError<E>) -> El) -> Self {
         if self.built.is_none()
-            && let LazyState::Failed(err) = self.state
+            && let LazyState::Failed(err) = self.slot.state()
         {
             self.built = Some(f(err));
         }
@@ -231,16 +326,36 @@ impl<'a, T, E> LazyView<'a, T, E> {
     /// Renders when the slot is [`LazyState::Ready`].
     pub fn ready(mut self, f: impl FnOnce(&'a T) -> El) -> Self {
         if self.built.is_none()
-            && let LazyState::Ready(value) = self.state
+            && let LazyState::Ready(value) = self.slot.state()
         {
             self.built = Some(f(value));
         }
         self
     }
 
-    /// Returns the matched [`El`], or an empty [`crate::el()`] if no branch matched.
+    /// Returns the matched [`El`] (wrapped in the configured [`Self::region`] landmark when set),
+    /// or an empty [`crate::el()`] if no branch matched.
     pub fn finish(self) -> El {
-        self.built.unwrap_or_else(crate::el)
+        let busy = self.slot.is_loading()
+            || (self.slot.is_idle() && self.built.is_some() && !self.matched_idle_branch);
+        let mut out = if let Some((key, label, role)) = self.region {
+            let mut wrap = crate::el()
+                .key(key)
+                .w_full()
+                .role(role)
+                .label(label)
+                .busy(busy);
+            if let Some(child) = self.built {
+                wrap = wrap.child(child);
+            }
+            wrap
+        } else {
+            self.built.unwrap_or_else(crate::el)
+        };
+        if let Some((attempt, text, how)) = self.announce {
+            out.set_settle_announce(attempt, text, how);
+        }
+        out
     }
 }
 

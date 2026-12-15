@@ -79,7 +79,7 @@ fn node_disabled_in(nodes: &[Node], i: usize) -> bool {
 fn node_read_only_in(nodes: &[Node], i: usize) -> bool {
     nodes[i].input.as_deref().is_some_and(|inp| inp.read_only)
         || std::iter::successors(Some(i), |&p| nodes[p].parent())
-            .any(|k| nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only))
+            .any(|k| nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only()))
 }
 
 fn node_hidden_in(nodes: &[Node], i: usize) -> bool {

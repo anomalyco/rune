@@ -205,7 +205,7 @@ fn render_settings(s: &State, cx: &mut Cx<State>) -> El {
         .child(shared_kv_table("settings-audit-kv", &kv_rows, dark));
 
     shared_section_card(
-        "settings-panel",
+        "settings-card",
         "Workspace Settings",
         "Loaded lazily from the settings chunk; shares card, metric, badge, and table primitives via shared.<hash12>.wasm.",
         shared_badge_pill("chunk: settings", c.accent),

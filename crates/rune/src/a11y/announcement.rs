@@ -5,6 +5,9 @@
 /// polite traffic can never evict assertive alerts.
 pub(super) const MAX_QUEUED_PER_LANE: usize = 8;
 
+/// Maximum settled async-region deduplication entries retained per window (`O(1)` memory bound).
+const MAX_SETTLED_REGIONS: usize = 256;
+
 /// `Tx::announce`'s window-scoped live-region state, which draws nothing.
 ///
 /// Within an undelivered frame/delivery cycle, `LiveRegion::Assertive` preempts an undelivered
@@ -23,6 +26,7 @@ pub(crate) struct Announcement {
     frame_sealed: bool,
     pending_assertive: std::collections::VecDeque<String>,
     pending_polite: std::collections::VecDeque<String>,
+    settled_regions: std::collections::VecDeque<(String, u64)>,
 }
 
 impl Default for Announcement {
@@ -36,6 +40,7 @@ impl Default for Announcement {
             frame_sealed: false,
             pending_assertive: std::collections::VecDeque::new(),
             pending_polite: std::collections::VecDeque::new(),
+            settled_regions: std::collections::VecDeque::new(),
         }
     }
 }
@@ -111,6 +116,41 @@ impl Announcement {
 
     pub(crate) fn seal_frame(&mut self) {
         self.frame_sealed = true;
+    }
+
+    /// Records a settled async region keyed by `(region, attempt)` and emits a one-shot
+    /// announcement when `!initial_commit`.
+    ///
+    /// Repeated commits and unmount/remount cycles for the same `(region, attempt)` are ignored.
+    /// Entries are bounded to [`MAX_SETTLED_REGIONS`] in recency order.
+    pub(crate) fn note_region_settle(
+        &mut self,
+        region: &str,
+        attempt: u64,
+        text: &str,
+        how: crate::LiveRegion,
+        initial_commit: bool,
+        consumer_active: bool,
+    ) {
+        if how == crate::LiveRegion::Off || text.trim().is_empty() {
+            return;
+        }
+        if let Some(pos) = self.settled_regions.iter().position(|(seen, _)| seen == region) {
+            if self.settled_regions[pos].1 == attempt {
+                return;
+            }
+            if let Some((key, _)) = self.settled_regions.remove(pos) {
+                self.settled_regions.push_back((key, attempt));
+            }
+        } else {
+            if self.settled_regions.len() >= MAX_SETTLED_REGIONS {
+                self.settled_regions.pop_front();
+            }
+            self.settled_regions.push_back((region.to_owned(), attempt));
+        }
+        if !initial_commit {
+            self.say(text.to_owned(), how, consumer_active);
+        }
     }
 
     /// Promotes the next queued announcement (`Assertive` before `Polite`, FIFO within each lane)

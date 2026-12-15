@@ -659,3 +659,66 @@ fn retry_if_false_skips_backoff_for_off_thread_completer_reject_and_keeps_timeou
     assert_eq!(slot.retries_used(), 2);
     assert_eq!(poll3.wake_at(), Some(4.7));
 }
+
+#[test]
+fn settled_attempt_tracks_terminal_settlement_across_backoff_retry_timeout_and_reset() {
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(1)))
+        .with_max_retries(1)
+        .with_backoff(Duration::from_millis(250), Duration::from_secs(1));
+    let mut slot: LazySlot<u32, &'static str> = LazySlot::new(opts);
+
+    // Idle -> None.
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Loading -> None.
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    assert_eq!(a1, Attempt(1));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Non-terminal failure entering backoff -> None.
+    let backoff = slot.fail(a1, "transient", 0.2);
+    assert!(!backoff.changed);
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Automatic retry launches Attempt(2) -> still None while loading.
+    let a2 = slot.poll(0.45).started_attempt().expect("attempt 2");
+    assert_eq!(a2, Attempt(2));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Exhausted retries via deadline timeout -> terminal Failed records Some(Attempt(2)).
+    let timed_out = slot.poll(1.45);
+    assert!(timed_out.changed);
+    assert_eq!(slot.error(), Some(&LazyError::TimedOut));
+    assert_eq!(slot.settled_attempt(), Some(a2));
+
+    // Manual retry clears settled_attempt back to None while Attempt(3) is in flight.
+    let a3 = slot.retry(2.0).started_attempt().expect("attempt 3");
+    assert_eq!(a3, Attempt(3));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Resolving Attempt(3) records Some(Attempt(3)).
+    let resolved = slot.resolve(a3, 42);
+    assert!(resolved.changed);
+    assert_eq!(slot.value(), Some(&42));
+    assert_eq!(slot.settled_attempt(), Some(a3));
+
+    // Resetting clears settled_attempt back to None.
+    let reset = slot.reset();
+    assert!(reset.changed);
+    assert!(slot.is_idle());
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Direct 0-retry lifecycle: None -> Some(Attempt(4)) (Failed) -> None (retry) -> Some(Attempt(5)) (Ready).
+    slot.set_options(LazyOptions::default().with_deadline(None).with_max_retries(0));
+    let a4 = slot.load(3.0).started_attempt().expect("attempt 4");
+    assert_eq!(slot.settled_attempt(), None);
+    assert!(slot.fail(a4, "offline", 3.1).changed);
+    assert_eq!(slot.settled_attempt(), Some(a4));
+
+    let a5 = slot.retry(3.2).started_attempt().expect("attempt 5");
+    assert_eq!(slot.settled_attempt(), None);
+    assert!(slot.resolve(a5, 99).changed);
+    assert_eq!(slot.settled_attempt(), Some(a5));
+}

@@ -77,7 +77,16 @@ fn first_open_renders_placeholder_then_releases_into_interactive_settings_and_da
         by_key(&pending_tree, "placeholder-settings").is_some(),
         "Settings tab must render keyed placeholder while chunk load is pending"
     );
-    assert!(by_key(&pending_tree, "settings-panel").is_none());
+    let pending_region = by_key(&pending_tree, "settings-panel")
+        .expect("Settings region landmark must stay mounted while chunk load is pending");
+    assert!(
+        pending_region
+            .get("states")
+            .and_then(Value::as_array)
+            .is_some_and(|states| states.iter().any(|st| st == "busy")),
+        "Settings region must advertise busy state while loading"
+    );
+    assert!(by_key(&pending_tree, "settings-metrics").is_none());
 
     // Release `settings` and verify interactive controls mutate state.
     split::release("settings");
@@ -85,7 +94,15 @@ fn first_open_renders_placeholder_then_releases_into_interactive_settings_and_da
 
     let ready_tree = rt.accessibility_json();
     assert!(by_key(&ready_tree, "placeholder-settings").is_none());
-    assert!(by_key(&ready_tree, "settings-panel").is_some());
+    let ready_region = by_key(&ready_tree, "settings-panel")
+        .expect("Settings region landmark must remain mounted when ready");
+    assert!(
+        ready_region
+            .get("states")
+            .and_then(Value::as_array)
+            .is_none_or(|states| !states.iter().any(|st| st == "busy")),
+        "Settings region must clear busy state once ready"
+    );
     assert!(by_key(&ready_tree, "settings-metrics").is_some());
     assert!(by_key(&ready_tree, "settings-audit-kv").is_some());
 
@@ -159,6 +176,10 @@ fn blocked_chunk_surfaces_fetch_503_error_and_recovers_via_retry_button() {
         by_key(&failed_tree, "retry-settings").is_some(),
         "Failed panel must expose a clickable retry-settings button"
     );
+    let failed_anns = rt.take_announcements();
+    assert_eq!(failed_anns.len(), 1, "Failed chunk settle must emit one live-region announcement");
+    assert_eq!(failed_anns[0].1, rune::LiveRegion::Polite);
+    assert!(failed_anns[0].0.contains("Settings failed to load"));
 
     // Unblock `settings` and click the Retry button to recover cleanly.
     split::release("settings");
