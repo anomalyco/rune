@@ -335,6 +335,8 @@ pub(crate) struct HostState {
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
+    pub(crate) foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
 
 impl HostState {
@@ -498,6 +500,7 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
 

@@ -364,6 +364,14 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> { self.core_mut().host.take_look_up_requests() }
 
+    /// Takes and clears foreground hand-off requests recorded on the current thread by
+    /// [`allow_foreground`](crate::allow_foreground) and
+    /// [`bring_window_to_front`](crate::bring_window_to_front) during headless runs and tests.
+    #[inline(always)]
+    pub fn take_foreground_requests(&mut self) -> Vec<crate::ForegroundRequest> {
+        crate::platform::foreground::take_requests()
+    }
+
     #[cfg(feature = "hot")]
     #[inline(always)]
     pub(crate) fn hot_scrolls(&self) -> Vec<(String, f64)> { self.core().hot_scrolls() }
