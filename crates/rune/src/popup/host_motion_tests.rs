@@ -210,7 +210,7 @@ fn wake_view(s: &WakeState, _: &mut Cx<WakeState>) -> El {
 }
 
 #[test]
-fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_schedule_retry_wake() {
+fn waiting_wake_defers_while_frame_pending_then_schedules_exact_due_delay() {
     let (mut host, shared, clock) = host_with_mock_and_clock();
     let popup = host
         .open_stateful(
@@ -227,7 +227,8 @@ fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_s
     let rect = PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0);
     map_popup(&mut host, &shared, popup.id(), rect, 1);
 
-    // Arm a 500 ms wake while wl_surface.frame is pending: Waiting still reports exact due - now!
+    // Arm a 500 ms wake while wl_surface.frame is pending: next_motion_delay() stays None
+    // consistently until wl_callback.done clears frame_pending.
     shared.borrow_mut().frame_pending.insert(popup.id());
     shared
         .borrow_mut()
@@ -242,14 +243,17 @@ fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_s
         host.content_motion_state(popup.id()),
         Some(PopupMotionState::Waiting { .. })
     ));
-    let delay0 = host.next_motion_delay().expect("waiting delay");
-    assert!(
-        (delay0 - 0.5).abs() < 1e-3,
-        "expected ~0.5 s waiting delay, got {delay0}"
-    );
+    assert_eq!(host.next_motion_delay(), None);
+    assert_eq!(schedule_on_parent_rt(&mut host, 0.0).0, None);
 
-    // Advance 200 ms: still before due -> zero repaint, remaining delay ~0.3 s.
+    // wl_callback.done arrives at +200 ms: still before due -> zero repaint, and
+    // schedule_retry_wake immediately schedules the remaining ~0.3 s Waiting deadline.
     let presents_before = present_count(&shared, popup.id());
+    shared.borrow_mut().frame_pending.remove(&popup.id());
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::FrameReady { id: popup.id() });
     advance(&clock, Duration::from_millis(200));
     let _ = host.poll_events();
     assert_eq!(present_count(&shared, popup.id()), presents_before);
@@ -259,7 +263,6 @@ fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_s
         "expected ~0.3 s remaining delay, got {delay1}"
     );
 
-    // schedule_retry_wake folds Waiting delay into tx.wake_at(clock + delay).
     let (scheduled, next_wake) = schedule_on_parent_rt(&mut host, 0.0);
     assert!(
         scheduled.is_some_and(|d| (d - 0.3).abs() < 1e-3),
@@ -267,22 +270,97 @@ fn waiting_wake_reports_exact_due_delay_even_with_frame_pending_and_folds_into_s
     );
     assert!(next_wake.is_some());
 
-    // Advance remaining 300 ms and clear frame_pending: due fires and transitions back to Idle.
-    shared.borrow_mut().frame_pending.remove(&popup.id());
+    // Advance remaining 300 ms: due fires and transitions back to Idle.
     advance(&clock, Duration::from_millis(300));
     let _ = host.poll_events();
     assert_eq!(present_count(&shared, popup.id()), presents_before + 1);
     assert_eq!(host.content_motion_state(popup.id()), Some(PopupMotionState::Idle));
     assert_eq!(host.next_motion_delay(), None);
+}
 
-    // Acquire-miss retry state remains strictly bounded at MAX_FRAME_RETRY_ATTEMPTS.
-    shared.borrow_mut().defer_present = true;
-    assert!(host.request_redraw(popup.id()));
+#[test]
+fn animating_popup_in_acquire_miss_backoff_respects_backoff_and_stops_when_exhausted() {
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let popup = host
+        .open_interactive(&PopupSpec::new(sample_placement()), |ctx| {
+            el().key("long-anim")
+                .size(ctx.rect().width(), ctx.rect().height())
+                .fill(Color::BLACK)
+                .hover_fill(Color::WHITE)
+                .hover_motion(
+                    Curve::tween(5.0, Easing::EASE_OUT),
+                    Curve::tween(5.0, Easing::EASE_OUT),
+                )
+        })
+        .into_handle()
+        .expect("open");
+
+    let rect = PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0);
+    map_popup(&mut host, &shared, popup.id(), rect, 1);
+
+    // Start long animation, then inject persistent swapchain acquire misses.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerEnter {
+            id: popup.id(),
+            x: 20.0,
+            y: 20.0,
+        });
     let _ = host.poll_events();
-    let mut t = 1.0;
-    for _ in 1..=MAX_FRAME_RETRY_ATTEMPTS {
-        t = host.next_retry_deadline(t).expect("retry attempt");
+    assert!(matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Running { .. })
+    ));
+
+    shared.borrow_mut().defer_present = true;
+    advance(&clock, Duration::from_millis(16));
+    let _ = host.poll_events();
+    assert!(host.has_retryable_frames());
+    // Acquire-miss retry owns the wake schedule: next_motion_delay must NOT emit 8 ms overrides.
+    assert_eq!(host.next_motion_delay(), None);
+
+    let mut parent_rt = Runtime::new((), |_, _| el(), (100.0, 100.0), Env::new(true, 1.0));
+    parent_rt.frame(1.0);
+    let mut last_delay = 0.0;
+    for attempt in 1..=MAX_FRAME_RETRY_ATTEMPTS {
+        let now_s = parent_rt.clock();
+        let mut due = None;
+        parent_rt.update(|_, tx| {
+            due = host.schedule_retry_wake(tx);
+        });
+        let due = due.expect("scheduled acquire-miss retry");
+        let delay = due - now_s;
+        if attempt == 2 {
+            assert!(
+                delay > 0.012,
+                "attempt 2 must back off past 8 ms motion step, got {delay}"
+            );
+        }
+        assert!(delay >= last_delay - 1e-9);
+        last_delay = delay;
+        parent_rt.frame(delay);
+        advance(&clock, Duration::from_secs_f64(delay));
+        let _ = host.poll_events();
     }
-    assert_eq!(host.next_retry_deadline(t), None);
+
+    // Still actively animating, yet Exhausted MUST stop scheduling wakes completely.
+    assert!(matches!(
+        host.content_motion_state(popup.id()),
+        Some(PopupMotionState::Running { .. })
+    ));
+    let mut after_exhaust = None;
+    parent_rt.update(|_, tx| {
+        after_exhaust = host.schedule_retry_wake(tx);
+    });
     assert_eq!(host.frame_retry_state(), FrameRetryState::Exhausted);
+    assert_eq!(host.next_motion_delay(), None);
+    assert_eq!(after_exhaust, None);
+
+    // Once acquire recovers, present succeeds and unpaced 8 ms animation pacing resumes.
+    shared.borrow_mut().defer_present = false;
+    advance(&clock, Duration::from_millis(16));
+    let _ = host.poll_events();
+    assert_eq!(host.frame_retry_state(), FrameRetryState::Idle);
+    assert_eq!(host.next_motion_delay(), Some(0.008));
 }

@@ -330,7 +330,7 @@ pub(super) const fn anchor_axis_point(start: i32, len: i32, side: AxisSide) -> i
 /// inside `[0, parent_len.max(1)]` when parent bounds are known, returning
 /// `(new_start, new_len, offset_delta)` so the compositor's anchor point plus `offset_delta`
 /// preserves the exact original `side` anchor point without double-counting inflation or spill.
-fn normalize_anchor_axis(
+pub(super) fn normalize_anchor_axis(
     start: i32,
     len: i32,
     parent_len: Option<i32>,
@@ -348,8 +348,8 @@ fn normalize_anchor_axis(
             let mut new_start = clamped_start;
             if new_len < MIN_ANCHOR_LEN {
                 new_len = MIN_ANCHOR_LEN;
-                if new_start.saturating_add(new_len) > max_len {
-                    new_start = max_len.saturating_sub(new_len).max(0);
+                if new_start > max_len - new_len {
+                    new_start = (max_len - new_len).max(0);
                 }
             }
             (new_start, new_len)

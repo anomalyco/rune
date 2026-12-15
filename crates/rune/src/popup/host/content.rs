@@ -650,8 +650,8 @@ impl PopupHost {
     }
 
     /// Delay in seconds until the earliest mapped popup needs its next animation or timed-wake
-    /// frame, or `None` when all popups are idle or paced by an in-flight Wayland
-    /// `wl_surface.frame` callback.
+    /// frame, or `None` when all popups are idle, in acquire-miss retry backoff/exhaustion, or
+    /// paced by an in-flight Wayland `wl_surface.frame` callback.
     pub fn next_motion_delay(&self) -> Option<f64> {
         let now = self.clock.now();
         let mut earliest: Option<f64> = None;
@@ -659,12 +659,15 @@ impl PopupHost {
             let Some(entry) = self.entries.get(&id) else {
                 continue;
             };
-            if !entry.state.is_mapped() {
+            if !entry.state.is_mapped() || entry.frame_wait == PendingFrameWait::AcquireRetry {
                 continue;
             }
             let Some(content) = entry.content.as_deref() else {
                 continue;
             };
+            if content.is_dirty() && !matches!(self.retry, super::super::retry::FrameRetryState::Idle) {
+                continue;
+            }
             let frame_pending = self.backend.as_ref().is_frame_pending(id);
             if let Some(delay) = content.next_motion_delay(now, frame_pending) {
                 earliest = Some(match earliest {

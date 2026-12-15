@@ -248,7 +248,10 @@ fn parent_key_suppressor_handles_press_repeat_post_dismiss_release_and_focus_cle
     let mut sup = ParentKeySuppressor::default();
     assert!(!sup.has_active());
 
-    // Key held before popup opened is NEVER suppressed on release while popup is routed.
+    // Key held before popup opened is NEVER suppressed on client-side repeat OR release while
+    // popup is routed (otherwise the key would stick down on the parent window).
+    assert!(!sup.consume_parent_key(10, Some(KEY_A), true, true, true));
+    assert!(!sup.has_active());
     assert!(!sup.consume_parent_key(10, Some(KEY_A), false, false, true));
 
     // Stage 1: wire routed Escape press; popup immediately closes (all_focused_routed = false).
@@ -309,6 +312,51 @@ impl Drop for TwoSeatServer {
     }
 }
 
+fn send_kbd_cmd(server: &mut UnixStream, cmd: KbdCmd) {
+    let mut p = Vec::new();
+    match cmd {
+        KbdCmd::Enter {
+            kbd,
+            serial,
+            surface,
+        } => {
+            push_u32(&mut p, serial);
+            push_u32(&mut p, surface);
+            push_u32(&mut p, 0);
+            send_msg(server, kbd, wl_keyboard::EVT_ENTER_OPCODE, &p).ok();
+        }
+        KbdCmd::Leave {
+            kbd,
+            serial,
+            surface,
+        } => {
+            push_u32(&mut p, serial);
+            push_u32(&mut p, surface);
+            send_msg(server, kbd, wl_keyboard::EVT_LEAVE_OPCODE, &p).ok();
+        }
+        KbdCmd::Modifiers { kbd, depressed } => {
+            push_u32(&mut p, 1);
+            push_u32(&mut p, depressed);
+            push_u32(&mut p, 0);
+            push_u32(&mut p, 0);
+            push_u32(&mut p, 0);
+            send_msg(server, kbd, wl_keyboard::EVT_MODIFIERS_OPCODE, &p).ok();
+        }
+        KbdCmd::Key {
+            kbd,
+            serial,
+            key,
+            state,
+        } => {
+            push_u32(&mut p, serial);
+            push_u32(&mut p, 10);
+            push_u32(&mut p, key);
+            push_u32(&mut p, state);
+            send_msg(server, kbd, wl_keyboard::EVT_KEY_OPCODE, &p).ok();
+        }
+    }
+}
+
 fn spawn_two_seat_server(mut server: UnixStream) -> TwoSeatServer {
     let (kbd_tx, kbd_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel::<KbdCmd>();
@@ -320,48 +368,7 @@ fn spawn_two_seat_server(mut server: UnixStream) -> TwoSeatServer {
         let mut hdr = [0u8; 8];
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
-                let mut p = Vec::new();
-                match cmd {
-                    KbdCmd::Enter {
-                        kbd,
-                        serial,
-                        surface,
-                    } => {
-                        push_u32(&mut p, serial);
-                        push_u32(&mut p, surface);
-                        push_u32(&mut p, 0);
-                        send_msg(&mut server, kbd, wl_keyboard::EVT_ENTER_OPCODE, &p).ok();
-                    }
-                    KbdCmd::Leave {
-                        kbd,
-                        serial,
-                        surface,
-                    } => {
-                        push_u32(&mut p, serial);
-                        push_u32(&mut p, surface);
-                        send_msg(&mut server, kbd, wl_keyboard::EVT_LEAVE_OPCODE, &p).ok();
-                    }
-                    KbdCmd::Modifiers { kbd, depressed } => {
-                        push_u32(&mut p, 1);
-                        push_u32(&mut p, depressed);
-                        push_u32(&mut p, 0);
-                        push_u32(&mut p, 0);
-                        push_u32(&mut p, 0);
-                        send_msg(&mut server, kbd, wl_keyboard::EVT_MODIFIERS_OPCODE, &p).ok();
-                    }
-                    KbdCmd::Key {
-                        kbd,
-                        serial,
-                        key,
-                        state,
-                    } => {
-                        push_u32(&mut p, serial);
-                        push_u32(&mut p, 10);
-                        push_u32(&mut p, key);
-                        push_u32(&mut p, state);
-                        send_msg(&mut server, kbd, wl_keyboard::EVT_KEY_OPCODE, &p).ok();
-                    }
-                }
+                send_kbd_cmd(&mut server, cmd);
             }
             match server.read_exact(&mut hdr) {
                 Ok(()) => {}
@@ -384,6 +391,9 @@ fn spawn_two_seat_server(mut server: UnixStream) -> TwoSeatServer {
                 break;
             }
             if sender == 1 && op == 0 {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    send_kbd_cmd(&mut server, cmd);
+                }
                 let cb = u32_at(&body, 0);
                 send_done(&mut server, cb, 0).ok();
             } else if sender == 1 && op == 1 {
@@ -516,6 +526,19 @@ fn wire_hyprland_grab_routing_nested_handoff_ime_suppression_and_seat_isolation(
         WirePopupEvent::KeyboardKey(k)
             if k.id == p1.popup_id && k.physical == Some(PhysicalKeyCode::ArrowDown) && k.pressed
     )));
+
+    // Pre-grab held key (KeyA) was NOT suppressed on press, so its client-side repeat and final
+    // release MUST pass through to the parent window untouched while ArrowDown IS suppressed.
+    assert!(!eval_parent_event(
+        &mut state,
+        parent_sid,
+        &winit_key_event(KeyCode::KeyA, true, true)
+    ));
+    assert!(!eval_parent_event(
+        &mut state,
+        parent_sid,
+        &winit_key_event(KeyCode::KeyA, false, false)
+    ));
 
     // Parent window suppresses routed ArrowDown press, repeat, and IME Preedit/Commit;
     // other toplevel (other_sid) is completely untouched!

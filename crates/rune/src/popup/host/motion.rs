@@ -91,18 +91,13 @@ impl PopupMotionState {
     /// Delay in seconds until the next motion/wake frame should run, or `None` when idle or when
     /// an active Wayland `wl_surface.frame` callback already paces the next frame.
     pub(super) fn next_delay(self, now: Instant, frame_pending: bool) -> Option<f64> {
+        if frame_pending {
+            return None;
+        }
         match self {
             Self::Idle => None,
-            Self::Running { .. } => (!frame_pending).then_some(MOTION_FRAME_STEP_SECS),
-            Self::Waiting { due, .. } => {
-                if due > now {
-                    Some(due.saturating_duration_since(now).as_secs_f64())
-                } else if frame_pending {
-                    None
-                } else {
-                    Some(0.0)
-                }
-            }
+            Self::Running { .. } => Some(MOTION_FRAME_STEP_SECS),
+            Self::Waiting { due, .. } => Some(due.saturating_duration_since(now).as_secs_f64()),
         }
     }
 }

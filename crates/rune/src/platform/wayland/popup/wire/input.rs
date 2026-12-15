@@ -405,7 +405,7 @@ impl ParentKeySuppressor {
         all_focused_routed: bool,
     ) -> bool {
         let Some(code) = raw_key else {
-            return pressed && all_focused_routed;
+            return pressed && !repeat && all_focused_routed;
         };
         let key = (surface_id, code);
         match (pressed, repeat) {
@@ -423,19 +423,9 @@ impl ParentKeySuppressor {
                     false
                 }
             }
-            (true, true) => {
-                if self.entries.contains_key(&key) {
-                    true
-                } else if all_focused_routed {
-                    if self.entries.len() < MAX_SUPPRESSED_KEYS {
-                        self.entries
-                            .insert(key, SuppressedKeyStage::ParentHeld { wire_seen: false });
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            // Never insert a suppression entry on client-side repeat: a key pressed BEFORE the
+            // grab opened must keep receiving its repeats and final release on the parent.
+            (true, true) => self.entries.contains_key(&key),
             (false, _) => self.entries.remove(&key).is_some(),
         }
     }

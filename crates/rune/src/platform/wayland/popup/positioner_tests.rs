@@ -1,7 +1,9 @@
 //! Unit tests for `#7998` non-zero clamped `xdg_positioner` anchor rectangle normalization across
 //! all `xdg_shell` protocol versions (`v1..=v6`).
 
-use super::positioner::{ParentGeometry, XdgPositionerParams, anchor_axis_point};
+use super::positioner::{
+    ParentGeometry, XdgPositionerParams, anchor_axis_point, normalize_anchor_axis,
+};
 use crate::popup::{AxisSide, PopupAnchorEdge, PopupAnchorRect, PopupGravity, PopupPlacement};
 
 /// Computes the exact anchor point that wlroots / KWin / Weston derive from wire
@@ -199,4 +201,28 @@ fn one_by_one_parent_never_panics_or_violates_bounds() {
     assert_eq!((p.anchor_x, p.anchor_y, p.anchor_width, p.anchor_height), (0, 0, 1, 1));
     // Effective rect: x=5, y=1, w=0.1->0, h=8.1->8; BottomLeft => desired = (5, 9).
     assert_eq!(compositor_anchor_point(&p), (5, 9));
+}
+
+#[test]
+fn i32_max_parent_and_anchor_shifts_inward_without_overflow() {
+    for (side, expected_delta) in [
+        (AxisSide::Start, 1),
+        (AxisSide::Center, 1),
+        (AxisSide::End, 0),
+    ] {
+        let (start, len, delta) =
+            normalize_anchor_axis(i32::MAX, 0, Some(i32::MAX), side);
+        assert_eq!(start, i32::MAX - 1);
+        assert_eq!(len, 1);
+        assert_eq!(start.checked_add(len), Some(i32::MAX));
+        assert_eq!(delta, expected_delta);
+    }
+
+    let huge = ParentGeometry::from_raw(0, 0, i32::MAX as u32, i32::MAX as u32);
+    let placement = PopupPlacement::at_point(i32::MAX as f32, i32::MAX as f32, (120.0, 80.0));
+    let p = XdgPositionerParams::from_placement(&placement, 1.0, 6, Some(huge)).expect("valid");
+    assert_eq!(p.anchor_x, i32::MAX - 1);
+    assert_eq!(p.anchor_y, i32::MAX - 1);
+    assert_eq!((p.anchor_width, p.anchor_height), (1, 1));
+    assert_eq!((p.offset_x, p.offset_y), (1, 1));
 }
