@@ -20,15 +20,17 @@ struct CachedWrapWidth {
     text_width: f32,
     gutter_width: f32,
     pad_x2: f32,
+    seq: u64,
 }
 
 /// Per-call-site occupancy and single-instance fallback so replacing a bound `TextEdit` in place
-/// (`s.code = TextEdit::new(...)`) preserves the settled wrap width on a single-editor screen
-/// without leaking widths across 2+ sibling editors at the same call site.
+/// (`s.code = TextEdit::new(...)`) or switching `A -> B -> resize B -> restore A` preserves the
+/// newest settled wrap width on a single-editor screen without leaking widths across 2+ siblings.
 struct CallSiteSlot {
     commit_gen: u64,
     current_count: u32,
     prev_count: u32,
+    cleared_seq: u64,
     last_single: Option<CachedWrapWidth>,
     last_pin: Option<Weak<Cell<Option<CachedWrapWidth>>>>,
 }
@@ -63,6 +65,7 @@ fn adjust_for_chrome(entry: CachedWrapWidth, gutter_width: f32, pad_x2: f32) -> 
 pub(crate) struct GutterCaches {
     wrap_widths: HashMap<u64, Rc<Cell<Option<CachedWrapWidth>>>, BuildHasherDefault<rune_motion::Fx>>,
     call_sites: HashMap<u64, CallSiteSlot, BuildHasherDefault<rune_motion::Fx>>,
+    next_seq: u64,
     claim_gen: u64,
     claimed_ordinals: HashMap<u64, u32, BuildHasherDefault<rune_motion::Fx>>,
     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
@@ -74,11 +77,18 @@ impl GutterCaches {
         Self {
             wrap_widths: HashMap::default(),
             call_sites: HashMap::default(),
+            next_seq: 0,
             claim_gen: 0,
             claimed_ordinals: HashMap::default(),
             wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
             active_drag: None,
         }
+    }
+
+    #[inline]
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
     }
 
     fn rest(&mut self, commit_gen: u64) {
@@ -111,6 +121,7 @@ impl GutterCaches {
             commit_gen,
             current_count: 0,
             prev_count: 0,
+            cleared_seq: 0,
             last_single: None,
             last_pin: None,
         });
@@ -140,7 +151,8 @@ impl GutterCaches {
     }
 
     /// Pins `site` in the wrap-width table for the lifetime of a mounted layout observer, seeding
-    /// from the call site's single-instance fallback when a bound `TextEdit` was replaced in place.
+    /// or freshening from the call site's newest single-instance observation when `call_site` has
+    /// at most one active instance.
     pub(crate) fn pin_wrap_width_for_call_site(&mut self, site: u64, call_site: u64) -> WrapWidthPin {
         let cell = if let Some(existing) = self.wrap_widths.get(&site) {
             Rc::clone(existing)
@@ -155,11 +167,13 @@ impl GutterCaches {
         if let Some(slot) = self.call_sites.get_mut(&call_site)
             && slot.is_single()
         {
-            if site != call_site
-                && cell.get().is_none()
-                && let Some(fallback) = slot.last_single
-            {
-                cell.set(Some(fallback));
+            if site != call_site {
+                let cur = cell.get().filter(|e| e.seq >= slot.cleared_seq);
+                match (cur, slot.last_single) {
+                    (_, Some(fallback)) if cur.is_none_or(|e| fallback.seq > e.seq) => cell.set(Some(fallback)),
+                    (None, None) => cell.set(None),
+                    _ => {}
+                }
             }
             slot.last_pin = Some(Rc::downgrade(&cell));
         }
@@ -174,9 +188,9 @@ impl GutterCaches {
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))
     }
 
-    /// Like [`Self::wrap_width_for_chrome`], falling back to `call_site`'s last single-instance
-    /// width only when `site` missed (e.g. bound `TextEdit` replaced in place) and `call_site` had
-    /// at most one instance across the prior and current commits.
+    /// Like [`Self::wrap_width_for_chrome`], comparing `site`'s entry against `call_site`'s newest
+    /// single-instance observation (`max seq`) when `call_site` had at most one instance across the
+    /// prior and current commits.
     pub(crate) fn wrap_width_for_chrome_with_fallback(
         &self,
         site: u64,
@@ -184,33 +198,53 @@ impl GutterCaches {
         gutter_width: f32,
         pad_x2: f32,
     ) -> Option<f32> {
-        let entry = self.wrap_widths.get(&site).and_then(|c| c.get()).or_else(|| {
-            (site != call_site)
-                .then(|| self.call_sites.get(&call_site).filter(|s| s.is_single()).and_then(|s| s.last_single))
-                .flatten()
-        })?;
+        let single_slot = (site != call_site)
+            .then(|| self.call_sites.get(&call_site).filter(|s| s.is_single()))
+            .flatten();
+        let cleared_seq = single_slot.map_or(0, |s| s.cleared_seq);
+        let model_entry = self.wrap_widths.get(&site).and_then(|c| c.get()).filter(|e| e.seq >= cleared_seq);
+        let single_entry = single_slot.and_then(|s| s.last_single);
+        let entry = match (model_entry, single_entry) {
+            (Some(a), Some(b)) => if b.seq > a.seq { b } else { a },
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
         Some(adjust_for_chrome(entry, gutter_width, pad_x2))
     }
 
     /// Records the observed `text_width` together with the `(gutter_width, pad_x2)` chrome active
     /// during that build, ignoring non-finite or non-positive text widths.
     pub(crate) fn record_wrap_width(&mut self, site: u64, text_width: f32, gutter_width: f32, pad_x2: f32) {
+        let _ = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2);
+    }
+
+    fn record_wrap_width_entry(
+        &mut self,
+        site: u64,
+        text_width: f32,
+        gutter_width: f32,
+        pad_x2: f32,
+    ) -> Option<CachedWrapWidth> {
         if !text_width.is_finite() || text_width <= 0.0 {
-            return;
+            return None;
         }
+        let seq = self.bump_seq();
         let entry = CachedWrapWidth {
             text_width,
             gutter_width: sanitize_chrome(gutter_width),
             pad_x2: sanitize_chrome(pad_x2),
+            seq,
         };
         if let Some(cell) = self.wrap_widths.get(&site) {
             cell.set(Some(entry));
-            return;
+            return Some(entry);
         }
         if self.wrap_widths.len() >= MAX_WRAP_WIDTHS {
             self.wrap_widths.retain(|_, cell| Rc::strong_count(cell) > 1);
         }
         self.wrap_widths.insert(site, Rc::new(Cell::new(Some(entry))));
+        Some(entry)
     }
 
     /// Records an observed width for `site` and updates `call_site`'s single-instance fallback when
@@ -223,18 +257,13 @@ impl GutterCaches {
         gutter_width: f32,
         pad_x2: f32,
     ) {
-        if !text_width.is_finite() || text_width <= 0.0 {
+        let Some(entry) = self.record_wrap_width_entry(site, text_width, gutter_width, pad_x2) else {
             return;
-        }
-        self.record_wrap_width(site, text_width, gutter_width, pad_x2);
+        };
         if let Some(slot) = self.call_sites.get_mut(&call_site)
             && slot.is_single()
         {
-            slot.last_single = Some(CachedWrapWidth {
-                text_width,
-                gutter_width: sanitize_chrome(gutter_width),
-                pad_x2: sanitize_chrome(pad_x2),
-            });
+            slot.last_single = Some(entry);
             slot.last_pin = self.wrap_widths.get(&site).map(Rc::downgrade);
         }
     }
@@ -245,10 +274,12 @@ impl GutterCaches {
         if let Some(cell) = self.wrap_widths.get(&site) {
             cell.set(None);
         }
+        let seq = self.bump_seq();
         if let Some(slot) = self.call_sites.get_mut(&call_site)
             && slot.is_single()
         {
             slot.last_single = None;
+            slot.cleared_seq = seq;
         }
     }
 

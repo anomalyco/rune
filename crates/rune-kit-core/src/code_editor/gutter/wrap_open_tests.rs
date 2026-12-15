@@ -321,6 +321,7 @@ fn flex_open_matches_explicit_wrap_width_with_folds_caret_and_gutter_hit_testing
             Env::new(true, 1.0),
         );
         exp_rt.frame(0.0);
+        exp_rt.frame(1.0 / 60.0);
         assert!(exp_layout.is_wrap_settled());
 
         let fg = find(&flex_rt, "gutter-numbers").expect("flex gutter-numbers");

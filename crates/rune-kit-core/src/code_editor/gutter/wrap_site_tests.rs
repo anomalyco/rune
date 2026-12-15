@@ -232,12 +232,14 @@ fn sibling_collapse_never_strands_visible_sibling_and_explicit_zero_width_stays_
             Env::new(true, 1.0),
         );
         exp_rt.frame(0.0);
+        exp_rt.frame(1.0 / 120.0);
         assert!(!exp_l.is_wrap_settled(), "explicit wrap_width at w(0.0) must not record settled == true");
         exp_rt.update(|s, tx| {
             s.w = 260.0;
             tx.instant();
         });
         exp_rt.frame(1.0 / 60.0);
+        exp_rt.frame(2.0 / 60.0);
         assert!(exp_l.is_wrap_settled(), "widening explicit wrap_width container must settle");
     })
     .join()
@@ -553,6 +555,7 @@ fn unkeyed_code_views_in_memo_stay_isolated_when_sibling_zero_is_skipped_and_exp
             Env::new(true, 1.0),
         );
         ert.frame(0.0);
+        ert.frame(1.0 / 60.0);
         assert!(el.is_wrap_settled());
         ert.update(|s, _| {
             let r = s.code.line_range(1);
@@ -561,6 +564,95 @@ fn unkeyed_code_views_in_memo_stay_isolated_when_sibling_zero_is_skipped_and_exp
         });
         ert.frame(1.0 / 60.0);
         assert!(el.is_wrap_settled(), "same-size edit on settled explicit wrap_width editor must stay settled");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn single_site_model_switch_resize_restore_uses_newest_width_without_extra_commit() {
+    std::thread::spawn(|| {
+        struct TabApp {
+            active: usize,
+            docs: [TextEdit; 2],
+            width: f32,
+            layout: CodeLayoutHandle,
+            builds: Rc<Cell<usize>>,
+        }
+        fn view(s: &TabApp, _: &mut Cx<TabApp>) -> El {
+            s.builds.set(s.builds.get() + 1);
+            let k = Kit::neutral(true);
+            let active = s.active;
+            col().w(s.width).child(
+                CodeEditor::new(&s.docs[active])
+                    .plain()
+                    .wrap(true)
+                    .height(200.0)
+                    .layout_handle(&s.layout)
+                    .on_edit(move |st: &mut TabApp| &mut st.docs[active])
+                    .build(&k),
+            )
+        }
+
+        let src = js_fixture();
+        let layout = CodeLayoutHandle::new();
+        let builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            TabApp {
+                active: 0,
+                docs: [TextEdit::new(&src), TextEdit::new(&src)],
+                width: 260.0,
+                layout: layout.clone(),
+                builds: Rc::clone(&builds),
+            },
+            view,
+            (680.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        // Settle A at 260 pt.
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(2.0 / 60.0);
+        assert!(layout.is_wrap_settled());
+        let w_narrow = layout.text_rect().expect("narrow rect")[2];
+
+        // Switch A -> B at 260 pt.
+        rt.update(|s, tx| {
+            s.active = 1;
+            tx.instant();
+        });
+        rt.frame(3.0 / 60.0);
+        rt.frame(4.0 / 60.0);
+        assert!(layout.is_wrap_settled());
+
+        // Resize B to 600 pt.
+        rt.update(|s, tx| {
+            s.width = 600.0;
+            tx.instant();
+        });
+        rt.frame(5.0 / 60.0);
+        rt.frame(6.0 / 60.0);
+        rt.settle_all();
+        rt.frame(7.0 / 60.0);
+        assert!(layout.is_wrap_settled());
+        let w_wide = layout.text_rect().expect("wide rect")[2];
+        assert!(w_wide > w_narrow + 300.0);
+
+        // Restore A at unchanged 600 pt geometry: must pick B's newer post-resize width (not A's
+        // stale pre-resize 260 pt width) in a single commit with zero layout-feedback rebuild.
+        builds.set(0);
+        rt.update(|s, tx| {
+            s.active = 0;
+            tx.instant();
+        });
+        rt.frame(8.0 / 60.0);
+        rt.frame(9.0 / 60.0);
+        assert_eq!(builds.get(), 1, "restoring A after resizing B must settle in 1 commit");
+        assert!(layout.is_wrap_settled());
+        assert_eq!(layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w_wide.to_bits()));
+        let restored_gutter = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("restored gutter");
+        assert_eq!(restored_gutter, "1\n2\n3", "restored A at 600 pt must use fresh unwrapped wide layout");
     })
     .join()
     .unwrap();
