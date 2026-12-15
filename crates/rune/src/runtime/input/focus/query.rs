@@ -498,6 +498,57 @@ impl RuntimeCore {
     pub(in crate::runtime) fn focus_within(&self, i: usize) -> bool {
         self.kbd.focus_within(&self.tree.nodes, i)
     }
+
+    /// The unfocused text field whose selection stays drawn while an in-window menu opened from
+    /// it holds focus: either an active menu modal whose focus-return chain points to that field,
+    /// or an open fallback field menu while focus is absent or on a non-input inside a
+    /// `role == "menu"` surface.
+    pub(in crate::runtime) fn menu_held_input(&self) -> Option<usize> {
+        let focused = self.focused_index();
+        let modal_path = match focused {
+            Some(f)
+                if self.tree.nodes[f].input.is_none()
+                    && self.modal_containing(f).is_some_and(|m| self.is_menu_modal(m)) =>
+            {
+                self.kbd.modal_menu_restore(|p| self.node_index(p).is_some_and(|m| self.is_menu_modal(m)))
+            }
+            None if self.active_modal().is_some_and(|m| self.is_menu_modal(m)) => {
+                self.kbd.modal_menu_restore(|p| self.node_index(p).is_some_and(|m| self.is_menu_modal(m)))
+            }
+            _ => None,
+        };
+        let path = modal_path.or_else(|| {
+            let fallback_path = match &self.host.popup_fallback {
+                popup_fallback::PopupFallbackState::Open { field_path: Some(p), .. } => Some(p.as_str()),
+                _ => self.host.field_menu_fallback.as_deref().map(|p| p.field.path()),
+            }?;
+            let in_menu = match focused {
+                None => true,
+                Some(f) => {
+                    self.tree.nodes[f].input.is_none()
+                        && ancestor_indices(&self.tree.nodes, Some(f))
+                            .any(|a| self.tree.nodes[a].role() == "menu")
+                }
+            };
+            in_menu.then_some(fallback_path)
+        })?;
+        let i = self.selection_live(path)?;
+        if self.node_disabled(i) {
+            return None;
+        }
+        self.tree.nodes[i]
+            .input
+            .as_ref()
+            .is_some_and(|inp| !inp.edit.focused && inp.edit.has_any_selection())
+            .then_some(i)
+    }
+
+    /// Whether unfocused text field `i` keeps its selection highlight visible while a menu opened
+    /// from it is open.
+    #[inline]
+    pub(in crate::runtime) fn input_shows_selection(&self, i: usize) -> bool {
+        self.menu_held_input() == Some(i)
+    }
 }
 
 #[cfg(test)]

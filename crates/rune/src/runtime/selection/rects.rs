@@ -183,26 +183,38 @@ impl RuntimeCore {
         }
     }
 
-    /// The focused non-secure text field's path and selection line boxes in `nodes`.
+    /// The focused (or menu-held) non-secure text field's path and selection line boxes in `nodes`.
     pub(super) fn field_selection_boxes_in(&self, nodes: &[Node]) -> FieldSelection {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        let i = nodes.iter().enumerate().position(|(i, n)| {
-            (!live_tree || !self.subtree_exiting(i))
-                && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
-        })?;
+        let i = nodes
+            .iter()
+            .enumerate()
+            .position(|(i, n)| {
+                (!live_tree || !self.subtree_exiting(i))
+                    && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
+            })
+            .or_else(|| {
+                let held = self.menu_held_input()?;
+                if live_tree {
+                    Some(held)
+                } else {
+                    let path = &self.tree.nodes[held].path;
+                    nodes.iter().position(|n| n.path == *path)
+                }
+            })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }
         Some((nodes[i].path.to_rc(), boxes.into()))
     }
 
-    /// Selection line boxes of focused non-secure text field `i` in `nodes`.
+    /// Selection line boxes of focused (or menu-held) non-secure text field `i` in `nodes`.
     fn field_selection_boxes_of(&self, nodes: &[Node], i: usize) -> Vec<[f32; 4]> {
         let n = &nodes[i];
         if n.is_secure() { return Vec::new(); }
         let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text(), n.text_layout()) else {
             return Vec::new();
         };
-        if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
+        if inp.edit.preedit().is_some() { return Vec::new(); }
         let secondary = inp.edit.secondary_carets();
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + secondary.size_hint().0);
         let (a, b) = inp.edit.range();

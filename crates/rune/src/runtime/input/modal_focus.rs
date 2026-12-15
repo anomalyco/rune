@@ -78,6 +78,14 @@ impl ModalFocus {
         matches!(self, Self::Open(layers) if layers.iter().any(|l| &*l.path == path))
     }
 
+    /// Restore target of the outermost layer in the contiguous top run of menu modals, or `None`
+    /// when closed or when a non-menu modal (such as a dialog or listbox) sits on top.
+    pub(crate) fn menu_restore(&self, mut is_menu: impl FnMut(&str) -> bool) -> Option<&str> {
+        let Self::Open(layers) = self else { return None };
+        let count = layers.iter().rev().take_while(|l| is_menu(&l.path)).count();
+        (count > 0).then(|| layers[layers.len() - count].restore.as_deref()).flatten()
+    }
+
     /// How many top layers satisfy `gone`, together with the outermost of those layers.
     pub(crate) fn removed_top(&self, mut gone: impl FnMut(&str) -> bool) -> (usize, Option<&ModalLayer>) {
         let Self::Open(layers) = self else { return (0, None) };
@@ -160,6 +168,11 @@ impl focus_machine::KeyboardState {
     #[inline]
     pub(super) fn modal_holds(&self, path: &str) -> bool {
         self.modal_focus.holds(path)
+    }
+
+    #[inline]
+    pub(super) fn modal_menu_restore(&self, is_menu: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.modal_focus.menu_restore(is_menu)
     }
 
     #[inline]
