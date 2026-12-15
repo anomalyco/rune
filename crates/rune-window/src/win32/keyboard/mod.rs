@@ -6,7 +6,7 @@ pub(crate) mod surrogate;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use rune_core::time::now;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -28,7 +28,7 @@ use crate::event::{ElementState, KeyEvent};
 use crate::keyboard::scancode::from_win32_scancode;
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
 
-use self::layout::{LayoutCache, WindowsModifiers, hkl_from_u64, layout_cache};
+use self::layout::{Layout, LayoutCache, WindowsModifiers, hkl_from_u64};
 use self::surrogate::{
     SurrogateAssembler, TranslatedRing, append_wparam_utf16, keyed_char_is_text,
     standalone_char_event,
@@ -90,25 +90,25 @@ impl KeyEventBuilder {
                 }
                 let noted = msg_kind == WM_KEYDOWN && vkey != VK_PACKET;
                 if noted {
+                    let at = now();
                     self.translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .note_key_down(lparam.0, now());
+                        .note_key_down(lparam.0, at);
                 }
                 *self.building.lock().unwrap_or_else(|e| e.into_inner()) = noted.then_some(lparam.0);
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
 
-                let (event_info, has_alt_graph) = {
-                    let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    let event_info = PartialKeyEventInfo::from_message(
-                        wparam, lparam, ElementState::Pressed, &mut layouts,
-                    );
-                    let (_, layout) = layouts.get_current_layout();
-                    (event_info, layout.has_alt_graph)
-                };
+                let layout = LayoutCache::current_layout();
+                let event_info = PartialKeyEventInfo::from_message(
+                    wparam,
+                    lparam,
+                    ElementState::Pressed,
+                    &layout,
+                );
                 let is_fake = next_kbd_msg(hwnd)
-                    .is_some_and(|m| is_current_fake(&event_info, m, has_alt_graph));
+                    .is_some_and(|m| is_current_fake(&event_info, m, layout.has_alt_graph));
 
                 if is_fake {
                     MatchResult::TokenToRemove(token)
@@ -132,28 +132,29 @@ impl KeyEventBuilder {
                 }
             }
             WM_CHAR | WM_SYSCHAR => {
-                let mut event_info = self.event_info.lock().unwrap_or_else(|e| e.into_inner());
-                if event_info.is_none() {
-                    drop(event_info);
+                let has_event_info =
+                    self.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                if !has_event_info {
                     if msg_kind == WM_SYSCHAR {
                         return Vec::new();
                     }
                     let token = self.pending.add_pending();
                     *result = ProcResult::Value(0);
-                    if self
+                    let at = now();
+                    let is_copy = self
                         .translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_is_copy(wparam.0, lparam.0, now())
-                    {
+                        .bare_char_is_copy(wparam.0, lparam.0, at);
+                    if is_copy {
                         return self.pending.remove_pending(token);
                     }
-                    let Some(text) = self
+                    let text = self
                         .surrogates
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_text(wparam.0, ime_composing)
-                    else {
+                        .bare_char_text(wparam.0, ime_composing);
+                    let Some(text) = text else {
                         return self.pending.remove_pending(token);
                     };
                     let ev = standalone_char_event(text, (lparam.0 & 0xffff) > 1);
@@ -163,27 +164,25 @@ impl KeyEventBuilder {
                     );
                 }
 
-                let stray = msg_kind == WM_CHAR
-                    && self
-                        .building
+                let building_down = *self.building.lock().unwrap_or_else(|e| e.into_inner());
+                let stray = if msg_kind == WM_CHAR && building_down.is_some_and(|d| d != lparam.0) {
+                    let at = now();
+                    self.translated
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .is_some_and(|down| down != lparam.0)
-                    && self
-                        .translated
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .claim_untyped_copy(lparam.0, now());
+                        .claim_untyped_copy(lparam.0, at)
+                } else {
+                    false
+                };
                 if stray {
-                    drop(event_info);
                     let token = self.pending.add_pending();
                     *result = ProcResult::Value(0);
-                    let Some(text) = self
+                    let text = self
                         .surrogates
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .bare_char_text(wparam.0, ime_composing)
-                    else {
+                        .bare_char_text(wparam.0, ime_composing);
+                    let Some(text) = text else {
                         return self.pending.remove_pending(token);
                     };
                     let ev = standalone_char_event(text, false);
@@ -195,28 +194,35 @@ impl KeyEventBuilder {
 
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                if let Some(ev_info) = event_info.as_mut() {
-                    if keyed_char_is_text(wparam.0, ev_info.vkey) {
-                        append_wparam_utf16(wparam.0, &mut ev_info.utf16parts);
-                        if let Some(down) = *self.building.lock().unwrap_or_else(|e| e.into_inner())
-                        {
-                            self.translated
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .note_keyed_text(down, wparam.0);
+                let appended = {
+                    let mut guard = self.event_info.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ev_info) = guard.as_mut() {
+                        if keyed_char_is_text(wparam.0, ev_info.vkey) {
+                            append_wparam_utf16(wparam.0, &mut ev_info.utf16parts);
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    }
+                };
+                if appended {
+                    if let Some(down) = building_down {
+                        self.translated
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_keyed_text(down, wparam.0);
                     }
                 }
-                drop(event_info);
 
                 let next_is_char =
                     matches!(next_kbd_msg(hwnd).map(|m| m.message), Some(WM_CHAR | WM_SYSCHAR));
                 if next_is_char {
                     MatchResult::TokenToRemove(token)
                 } else {
-                    let Some(mut ev_info) =
-                        self.event_info.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    else {
+                    let ev_info = self.event_info.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let Some(mut ev_info) = ev_info else {
                         return self.pending.remove_pending(token);
                     };
                     let paired = self
@@ -227,8 +233,7 @@ impl KeyEventBuilder {
                     if !paired && ev_info.vkey == VK_PACKET {
                         return self.pending.remove_pending(token);
                     }
-                    let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    let (_, layout) = layouts.get_current_layout();
+                    let layout = LayoutCache::current_layout();
                     let kbd_state = get_kbd_state();
                     let mod_state = WindowsModifiers::active_modifiers(&kbd_state);
                     let ctrl_on = if layout.has_alt_graph {
@@ -250,7 +255,6 @@ impl KeyEventBuilder {
                         );
                         ev_info.text = PartialText::Text(key.to_text().map(str::to_owned));
                     }
-                    drop(layouts);
                     let ev = ev_info.finalize();
                     MatchResult::MessagesToDispatch(self.pending.complete_pending(
                         token,
@@ -261,8 +265,8 @@ impl KeyEventBuilder {
             WM_DEADCHAR | WM_SYSDEADCHAR => {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                let Some(ev_info) = self.event_info.lock().unwrap_or_else(|e| e.into_inner()).take()
-                else {
+                let ev_info = self.event_info.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some(ev_info) = ev_info else {
                     return self.pending.remove_pending(token);
                 };
                 let ev = ev_info.finalize();
@@ -274,16 +278,15 @@ impl KeyEventBuilder {
             WM_KEYUP | WM_SYSKEYUP => {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                let (ev_info, has_alt_graph) = {
-                    let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    let ev_info = PartialKeyEventInfo::from_message(
-                        wparam, lparam, ElementState::Released, &mut layouts,
-                    );
-                    let (_, layout) = layouts.get_current_layout();
-                    (ev_info, layout.has_alt_graph)
-                };
+                let layout = LayoutCache::current_layout();
+                let ev_info = PartialKeyEventInfo::from_message(
+                    wparam,
+                    lparam,
+                    ElementState::Released,
+                    &layout,
+                );
                 let is_fake = next_kbd_msg(hwnd)
-                    .is_some_and(|m| is_current_fake(&ev_info, m, has_alt_graph));
+                    .is_some_and(|m| is_current_fake(&ev_info, m, layout.has_alt_graph));
                 if is_fake {
                     MatchResult::TokenToRemove(token)
                 } else {
@@ -306,9 +309,8 @@ impl KeyEventBuilder {
 
     fn synthesize_kbd_state(state: ElementState, key_state: &[u8; 256]) -> Vec<MessageAsKeyEvent> {
         let mut events = Vec::new();
-        let mut layouts = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let (locale_id, _) = layouts.get_current_layout();
-        let hkl = hkl_from_u64(locale_id);
+        let layout = LayoutCache::current_layout();
+        let hkl = hkl_from_u64(layout.hkl);
         let caps_lock_on = (key_state[usize::from(VK_CAPITAL.0)] & 1) != 0;
         let num_lock_on = (key_state[usize::from(VK_NUMLOCK.0)] & 1) != 0;
 
@@ -333,7 +335,6 @@ impl KeyEventBuilder {
             }
             let physical_key = from_win32_scancode(scancode);
             let mods = if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
-            let layout = layouts.layouts.get(&locale_id).expect("current layout inserted");
             let logical_key = layout.get_key(mods, num_lock_on, vkey, &physical_key);
             let key_without_modifiers =
                 layout.get_key(WindowsModifiers::empty(), false, vkey, &physical_key);
@@ -383,9 +384,8 @@ impl PartialKeyEventInfo {
         wparam: WPARAM,
         lparam: LPARAM,
         state: ElementState,
-        layouts: &mut MutexGuard<'_, LayoutCache>,
+        layout: &Layout,
     ) -> Self {
-        let (_, layout) = layouts.get_current_layout();
         let hkl = hkl_from_u64(layout.hkl);
         let lp = destructure_key_lparam(lparam.0);
         let vkey = VIRTUAL_KEY(wparam.0 as u16);

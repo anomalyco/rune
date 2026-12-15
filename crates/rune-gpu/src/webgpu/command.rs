@@ -14,9 +14,10 @@ use js_sys::{Array, Object, Uint32Array};
 use wasm_bindgen::prelude::*;
 
 use crate::types::{
-    BufferAddress, BufferAsyncError, Color, CommandEncoderDescriptor, DynamicOffset, Extent3d,
-    IndexFormat, Label, LoadOp, MapMode, Operations, RenderBundleDepthStencil,
-    RenderBundleDescriptor, TexelCopyBufferInfo, TexelCopyTextureInfo, TextureFormat,
+    BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor,
+    DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations,
+    RenderBundleDepthStencil, RenderBundleDescriptor, TexelCopyBufferInfo, TexelCopyTextureInfo,
+    TextureFormat, TextureTransition,
 };
 
 use super::bindings::{
@@ -306,6 +307,14 @@ impl WebGpuCommandEncoder {
         self.raw.clear_buffer_with_offset_and_size(buffer.raw(), offset as f64, len as f64);
     }
 
+    /// Browser WebGPU tracks resource barriers automatically; kept as a no-op for API parity.
+    pub fn transition_resources<'a>(
+        &mut self,
+        _buffer_transitions: impl Iterator<Item = BufferTransition<&'a WebGpuBuffer>>,
+        _texture_transitions: impl Iterator<Item = TextureTransition<&'a WebGpuTexture>>,
+    ) {
+    }
+
     pub fn resolve_query_set(
         &mut self,
         query_set: &WebGpuQuerySet,
@@ -431,6 +440,10 @@ impl WebGpuRenderPass<'_> {
         self.raw().draw_indexed_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
 
+    /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants); rejected silently
+    /// when called so callers can share pass code across native and browser targets.
+    pub fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {}
+
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
         self.raw().set_viewport(x, y, w, h, min_depth, max_depth);
     }
@@ -494,6 +507,9 @@ impl WebGpuComputePass<'_> {
             self.raw().set_bind_group_with_offsets(index, bg, &arr, 0, offsets.len() as u32);
         }
     }
+
+    /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants).
+    pub fn set_immediates(&mut self, _offset: u32, _data: &[u8]) {}
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) { self.raw().dispatch_workgroups(x, y, z); }
 

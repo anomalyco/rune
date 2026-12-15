@@ -197,7 +197,7 @@ pub(crate) unsafe fn handle_dpichanged(
     let chosen_inner = *cell.lock().unwrap_or_else(|e| e.into_inner());
     drop(cell);
 
-    let (dragging_window, cur_flags, in_fs) = {
+    let (dragging_window, mut cur_flags, in_fs) = {
         let state = userdata.window_state_lock();
         let cur_flags = state.window_flags();
         let dragging = cur_flags.contains(WindowFlags::MARKER_IN_SIZE_MOVE);
@@ -207,6 +207,9 @@ pub(crate) unsafe fn handle_dpichanged(
         }
         (dragging, cur_flags, in_fs)
     };
+    if chosen_inner != old_inner {
+        cur_flags.set(WindowFlags::MAXIMIZED, false);
+    }
     let still_maximized = if chosen_inner != old_inner {
         false
     } else {
@@ -244,7 +247,7 @@ pub(crate) unsafe fn handle_dpichanged(
             right: ul_x + chosen_inner.width as i32,
             bottom: ul_y + chosen_inner.height as i32,
         };
-        rect = flags.adjust_rect(window, rect).unwrap_or(rect);
+        rect = cur_flags.adjust_rect(window, rect).unwrap_or(rect);
         if dragging_window {
             let mut cursor = POINT::default();
             // SAFETY: queries current cursor screen position to preserve drag grab ratio.

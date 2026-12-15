@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, ErrorFilter, Features, PresentMode,
+    CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, ErrorFilter, Features, PresentMode,
     SurfaceCapabilities, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
     SurfaceTarget, TextureFormat, TextureUsages,
 };
@@ -258,6 +258,12 @@ impl<'window> WebGpuSurface<'window> {
                 *self.device.borrow_mut() = None;
             }
         }
+    }
+
+    /// Browser WebGPU does not expose synchronous display HDR metadata on `GPUCanvasContext`.
+    #[must_use]
+    pub fn display_hdr_info(&self) -> DisplayHdrInfo {
+        DisplayHdrInfo::default()
     }
 
     /// Unconfigures the `GPUCanvasContext` and releases its swapchain association.

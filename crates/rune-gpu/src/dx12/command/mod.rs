@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 mod copy;
-mod pass;
+pub(crate) mod pass;
 mod state;
 
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::dx12::device::Dx12Device;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format, set_debug_name};
 use crate::types;
 
@@ -44,6 +44,14 @@ pub(crate) struct RetainedResources {
     pub compute_pipelines: Vec<Dx12ComputePipeline>,
     pub query_sets: Vec<Dx12QuerySet>,
     pub raw_resources: Vec<ID3D12Resource>,
+    pub upload_slices: Vec<UploadSlice>,
+}
+
+pub(crate) struct EncoderPendingMap {
+    pub(crate) buffer: Dx12Buffer,
+    pub(crate) mode: types::MapMode,
+    pub(crate) range: Range<u64>,
+    pub(crate) callback: Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>,
 }
 
 /// First-required and final local state of a texture's subresources recorded by one encoder.
@@ -77,6 +85,8 @@ pub struct Dx12CommandBuffer {
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
     pub(crate) retained: RetainedResources,
+    pub(crate) pending_maps: Vec<EncoderPendingMap>,
+    pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 /// Concrete DX12 query heap (`Timestamp` or `Occlusion`).
@@ -151,6 +161,8 @@ pub struct Dx12CommandEncoder {
     local_tex_states: HashMap<usize, RecordedTextureStates>,
     local_buf_states: HashMap<usize, RecordedBufferState>,
     pub(super) retained: RetainedResources,
+    pending_maps: Vec<EncoderPendingMap>,
+    pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Dx12CommandEncoder {
@@ -171,6 +183,8 @@ impl Dx12CommandEncoder {
             local_tex_states: HashMap::new(),
             local_buf_states: HashMap::new(),
             retained: RetainedResources::default(),
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
         })
     }
 
@@ -438,6 +452,116 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
+    /// Zero-fills a subrange of `buffer` via the device upload ring.
+    pub fn clear_buffer(
+        &mut self,
+        buffer: &Dx12Buffer,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<(), Dx12Error> {
+        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
+        if end > buffer.size() {
+            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
+        }
+        let mut slice = self
+            .device
+            .sync
+            .upload_ring
+            .alloc_upload_slice(&self.device.raw, len, 4)?;
+        slice.as_mut_slice().fill(0);
+        let src_res = slice.upload_ref.resource.clone();
+        let src_offset = slice.upload_ref.offset;
+        // P0-4: retain `slice` (keeping its upload slab lease pinned) until GPU fence completion!
+        self.retained.upload_slices.push(slice);
+        self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.retained.buffers.push(buffer.clone());
+        let list = self.ensure_list()?;
+        // SAFETY: validated zero-filled upload slice retained through submit completion.
+        unsafe {
+            list.CopyBufferRegion(&buffer.resource, offset, &src_res, src_offset, len);
+        }
+        self.stats.commands += 1;
+        Ok(())
+    }
+
+    /// Zero-clears subresources of `texture` (RTV/DSV clear when supported).
+    pub fn clear_texture(
+        &mut self,
+        texture: &Dx12Texture,
+        range: &types::ImageSubresourceRange,
+    ) -> Result<(), Dx12Error> {
+        let mips = range.mip_range(texture.mip_level_count);
+        let layers = range.layer_range(texture.array_layer_count);
+        for layer in layers {
+            for mip in mips.clone() {
+                if let Ok(view) = texture.create_view(&types::TextureViewDescriptor {
+                    label: None,
+                    format: Some(texture.format),
+                    dimension: Some(types::TextureViewDimension::D2),
+                    usage: None,
+                    aspect: range.aspect,
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                }) {
+                    if let Some(rtv) = view.rtv() {
+                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        self.retained.views.push(view);
+                        let list = self.ensure_list()?;
+                        // SAFETY: valid RTV handle in `RENDER_TARGET` state.
+                        unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+                        self.stats.commands += 1;
+                    } else if let Some(dsv) = view.dsv() {
+                        self.queue_texture_view(&view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        self.retained.views.push(view);
+                        let list = self.ensure_list()?;
+                        // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
+                        unsafe {
+                            list.ClearDepthStencilView(
+                                dsv,
+                                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                                0.0,
+                                0,
+                                Some(&[]),
+                            );
+                        }
+                        self.stats.commands += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages `buffer` to be mapped once THIS encoder's submission finishes on the GPU (P1-8).
+    /// Abandoned encoders never register or fire staged callbacks against unrelated submissions.
+    pub fn map_buffer_on_submit(
+        &mut self,
+        buffer: &Dx12Buffer,
+        mode: types::MapMode,
+        range: core::ops::Range<u64>,
+        callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
+    ) {
+        self.pending_maps.push(EncoderPendingMap {
+            buffer: buffer.clone(),
+            mode,
+            range,
+            callback: Box::new(callback),
+        });
+    }
+
+    /// Stages `callback` to run once THIS encoder's submission finishes on the GPU (P1-8).
+    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.pending_work_done.push(Box::new(callback));
+    }
+
     /// Transitions a texture into `PRESENT` state prior to `Dx12SurfaceTexture::present`.
     pub fn transition_for_present(&mut self, texture: &Dx12Texture) {
         self.retained.textures.push(texture.clone());
@@ -600,6 +724,8 @@ impl Dx12CommandEncoder {
                 initial_tex_states,
                 initial_buf_states,
                 retained: self.retained,
+                pending_maps: core::mem::take(&mut self.pending_maps),
+                pending_work_done: core::mem::take(&mut self.pending_work_done),
             });
         }
         let list = self.list.take().expect("list present");
@@ -617,6 +743,8 @@ impl Dx12CommandEncoder {
             initial_tex_states,
             initial_buf_states,
             retained: self.retained,
+            pending_maps: core::mem::take(&mut self.pending_maps),
+            pending_work_done: core::mem::take(&mut self.pending_work_done),
         })
     }
 }

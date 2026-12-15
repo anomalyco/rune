@@ -178,6 +178,10 @@ impl Dx12Buffer {
         self.usage
     }
 
+    pub fn destroy(&self) {
+        self.unmap().ok();
+    }
+
     #[inline]
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.inner).addr()
@@ -366,6 +370,28 @@ impl Dx12Texture {
             inner: Arc::new(Dx12TextureInner { _placed: None }),
         }
     }
+
+    #[inline] #[must_use] pub fn size(&self) -> types::Extent3d { self.size }
+    #[inline] #[must_use] pub fn width(&self) -> u32 { self.size.width }
+    #[inline] #[must_use] pub fn height(&self) -> u32 { self.size.height }
+    #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.size.depth_or_array_layers }
+    #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 { self.mip_level_count }
+    #[inline] #[must_use] pub fn sample_count(&self) -> u32 { self.sample_count }
+    #[inline] #[must_use] pub fn dimension(&self) -> types::TextureDimension { self.dimension }
+    #[inline] #[must_use] pub fn format(&self) -> types::TextureFormat { self.format }
+    #[inline] #[must_use] pub fn usage(&self) -> types::TextureUsages { self.usage }
+
+    #[must_use]
+    pub fn as_image_copy(&self) -> types::TexelCopyTextureInfo<&Self> {
+        types::TexelCopyTextureInfo {
+            texture: self,
+            mip_level: 0,
+            origin: types::Origin3d::ZERO,
+            aspect: types::TextureAspect::All,
+        }
+    }
+
+    pub fn destroy(&self) {}
 
     #[inline]
     pub(crate) fn identity(&self) -> usize {

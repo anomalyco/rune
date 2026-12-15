@@ -1,5 +1,5 @@
 use super::super::{CpuPainter, Scene, Target, paint};
-use super::propagate_blur_damage;
+use super::propagate_backdrop_damage as propagate_blur_damage;
 use crate::pixels::ImageAtlas;
 use super::super::bin::{Bins, TILE_H, TILE_W};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_RECT, NO_CLIP};

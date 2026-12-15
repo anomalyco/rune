@@ -40,7 +40,8 @@ use super::dark_mode::try_theme;
 use super::dpi::{handle_dpichanged, handle_getminmaxinfo, handle_sizing};
 use super::event_loop::{
     DESTROY_MSG_ID, EXEC_MSG_ID, EventLoopRunnerShared, InternalEvent,
-    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_CREATED_MSG_ID, ThreadExecFn, USER_EVENT_MSG_ID,
+    SET_RETAIN_STATE_ON_SIZE_MSG_ID, TASKBAR_CREATED_MSG_ID, ThreadExecQueue, USER_EVENT_MSG_ID,
+    drain_exec_queue,
 };
 use super::fullscreen::{handle_windowposchanging, set_skip_taskbar};
 use super::icon::SelectedCursor;
@@ -89,6 +90,7 @@ impl WindowData {
 /// Userdata stored in `GWL_USERDATA` on the cloaked thread-event-target helper HWND.
 pub(crate) struct ThreadMsgTargetData {
     pub(crate) event_loop_runner: EventLoopRunnerShared,
+    pub(crate) exec_tasks: ThreadExecQueue,
     pub(crate) userdata_removed: Cell<bool>,
     pub(crate) recurse_depth: Cell<u32>,
 }
@@ -322,7 +324,8 @@ pub(crate) unsafe fn public_window_callback_inner(
                 }
                 // SAFETY: marks `WM_PAINT` handled via `DefWindowProcW`, then re-arms if needed.
                 let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) }.0;
-                if mem::take(&mut userdata.window_state_lock().redraw_requested) {
+                let redraw_requested = mem::take(&mut userdata.window_state_lock().redraw_requested);
+                if redraw_requested {
                     // SAFETY: requests next internal paint after handling current `WM_PAINT`.
                     crate::win32::ignore(unsafe { RedrawWindow(Some(window), None, None, RDW_INTERNALPAINT) });
                 }
@@ -366,8 +369,16 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_MENUCHAR => result = ProcResult::Value((MNC_CLOSE << 16) as isize),
             WM_IME_STARTCOMPOSITION => {
-                if userdata.window_state_lock().ime_allowed {
-                    userdata.window_state_lock().ime_state = ImeState::Enabled;
+                let started = {
+                    let mut state = userdata.window_state_lock();
+                    if state.ime_allowed {
+                        state.ime_state = ImeState::Enabled;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if started {
                     userdata.send_window_event(window_id, WindowEvent::Ime(Ime::Enabled));
                 }
                 result = ProcResult::DefWindowProc(wparam);
@@ -430,9 +441,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                     userdata
                         .window_state_lock()
                         .set_window_flags_in_place(|f| f.set(WindowFlags::MINIMIZED, true));
-                } else if cmd == SC_SCREENSAVE && userdata.window_state_lock().fullscreen.is_some() {
-                    result = ProcResult::Value(0);
-                    return;
+                } else if cmd == SC_SCREENSAVE {
+                    let in_fullscreen = userdata.window_state_lock().fullscreen.is_some();
+                    if in_fullscreen {
+                        result = ProcResult::Value(0);
+                        return;
+                    }
                 }
                 result = ProcResult::DefWindowProc(wparam);
             }
@@ -449,7 +463,8 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_NCACTIVATE => {
                 let is_active = wparam.0 != 0;
-                if userdata.window_state_lock().set_active(is_active) {
+                let changed = userdata.window_state_lock().set_active(is_active);
+                if changed {
                     if is_active {
                         gain_active_focus(window, window_id, userdata);
                     } else {
@@ -459,13 +474,15 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_SETFOCUS => {
-                if userdata.window_state_lock().set_focused(true) {
+                let changed = userdata.window_state_lock().set_focused(true);
+                if changed {
                     gain_active_focus(window, window_id, userdata);
                 }
                 result = ProcResult::Value(0);
             }
             WM_KILLFOCUS => {
-                if userdata.window_state_lock().set_focused(false) {
+                let changed = userdata.window_state_lock().set_focused(false);
+                if changed {
                     lose_active_focus(window_id, userdata);
                 }
                 result = ProcResult::Value(0);
@@ -504,7 +521,8 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_SETTINGCHANGE => {
-                if userdata.window_state_lock().preferred_theme.is_none() {
+                let follow_system_theme = userdata.window_state_lock().preferred_theme.is_none();
+                if follow_system_theme {
                     let new_theme = try_theme(window, None);
                     let changed = {
                         let mut state = userdata.window_state_lock();
@@ -529,7 +547,8 @@ pub(crate) unsafe fn public_window_callback_inner(
                     });
                     result = ProcResult::Value(0);
                 } else if msg == TASKBAR_CREATED_MSG_ID.get() {
-                    if userdata.window_state_lock().skip_taskbar {
+                    let skip_taskbar = userdata.window_state_lock().skip_taskbar;
+                    if skip_taskbar {
                         // SAFETY: re-applies `skip_taskbar` after Explorer restarts.
                         unsafe { set_skip_taskbar(window, true) };
                     }
@@ -672,10 +691,7 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
                 0
             }
             _ if msg == EXEC_MSG_ID.get() => {
-                let fn_ptr = std::ptr::with_exposed_provenance_mut::<Box<dyn FnMut()>>(wparam.0);
-                // SAFETY: reclaims closure boxed by `EventLoopThreadExecutor::execute_in_thread`.
-                let mut func: ThreadExecFn = unsafe { Box::from_raw(fn_ptr) };
-                func();
+                drain_exec_queue(&userdata.exec_tasks);
                 0
             }
             // SAFETY: default processing for unhandled helper messages.

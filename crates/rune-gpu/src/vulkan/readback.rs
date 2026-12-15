@@ -461,6 +461,7 @@ pub(crate) struct VulkanBufferInner {
     pub(crate) usage: BufferUsages,
     pub(crate) map_state: Mutex<BufferMapState>,
     pub(crate) last_used_serial: AtomicU64,
+    _live: super::query::VkLive,
 }
 
 impl VulkanBufferInner {
@@ -531,6 +532,7 @@ impl VulkanBuffer {
                 usage: desc.usage,
                 map_state: Mutex::new(map_state),
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&shared.counters.buffers),
             }),
         })
     }
@@ -607,6 +609,58 @@ impl VulkanBuffer {
     }
 
     pub fn unmap(&self) -> Result<MapGeneration, VulkanError> { lock_unpoison(&self.inner.map_state).unmap() }
+
+    pub fn destroy(&self) {
+        lock_unpoison(&self.inner.map_state).unmap().ok();
+    }
+
+    /// Starts an asynchronous map on `range`, invoking `callback` when `VulkanSync::poll_completed`
+    /// retires the submission serial that last touched the queue.
+    pub fn map_async_range(
+        &self,
+        mode: MapMode,
+        range: Range<u64>,
+        callback: Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
+    ) {
+        let map_gen = match self.begin_map(mode, range) {
+            Ok(g) => g,
+            Err(_) => {
+                callback(Err(crate::types::BufferAsyncError));
+                return;
+            }
+        };
+        let wait_serial = {
+            let state = lock_unpoison(&self.inner.map_state);
+            match *state {
+                BufferMapState::Pending { wait_serial, .. } => wait_serial,
+                _ => 0,
+            }
+        };
+        let inner = Arc::clone(&self.inner);
+        self.inner.shared.sync.retire_at(
+            &self.inner.shared,
+            wait_serial,
+            RetainedObject::Callback(Box::new(move || {
+                let completed = inner.shared.sync.last_completed_serial().max(wait_serial);
+                let res = match lock_unpoison(&inner.map_state).try_complete(map_gen, completed) {
+                    Ok(Some((MapMode::Read, mapped_range))) => {
+                        if let Some(ref alloc) = inner.allocation {
+                            inner.shared.allocator.invalidate_range(
+                                &inner.shared.raw,
+                                alloc,
+                                mapped_range.start,
+                                mapped_range.end - mapped_range.start,
+                            ).ok();
+                        }
+                        Ok(())
+                    }
+                    Ok(Some(_)) => Ok(()),
+                    _ => Err(crate::types::BufferAsyncError),
+                };
+                callback(res);
+            })),
+        );
+    }
 }
 
 pub struct MappedLease {

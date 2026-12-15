@@ -364,6 +364,7 @@ pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) raw: vk::Pipeline,
     pub(crate) layout: Arc<VulkanPipelineLayout>,
     pub(crate) last_used_serial: AtomicU64,
+    _live: super::query::VkLive,
 }
 
 impl VulkanRenderPipelineInner {
@@ -511,6 +512,7 @@ impl VulkanRenderPipeline {
                 raw,
                 layout: Arc::clone(desc.layout),
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
         })
     }
