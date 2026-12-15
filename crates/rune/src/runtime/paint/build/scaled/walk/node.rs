@@ -73,6 +73,7 @@ impl RuntimeCore {
         let mut rounded = pcold.rounded;
 
         let press_k = pose::interaction_scale(&self.scene, n);
+        let press_xy = presented_press_scale_xy(&self.scene, n);
         let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
         let press_off = if has_press_offset {
             [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
@@ -172,7 +173,7 @@ impl RuntimeCore {
         };
         let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
         let (own_rotate_x, own_rotate_y) = (presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n));
-        let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_x == 0.0 && own_rotate_y == 0.0 && !n.vis.has_transform_3d() && !n.vis.has_layer_affine();
+        let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_x == 0.0 && own_rotate_y == 0.0 && !n.vis.has_transform_3d() && !n.vis.has_layer_affine() && press_xy.is_none();
         let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
         let ratio_aligned = mode.ratio().is_some_and(|rt| ((own_sc - 1.0).abs() <= 1e-5 || screen_fit == pose::ScreenFit::Box) && (sc - rt).abs() <= 1e-5 && anchor == anchor_to);
         let mut r = if can_snap && (unscaled || ratio_aligned) {
@@ -190,7 +191,7 @@ impl RuntimeCore {
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
         let turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
-        let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s);
+        let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, press_xy, turn_pivot, sc * s);
         let (node_turn, turn_index) = if pmod.turn == 0 && own_turn.is_none() {
             (None, 0)
         } else {

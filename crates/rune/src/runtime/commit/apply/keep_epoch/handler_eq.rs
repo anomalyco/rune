@@ -256,7 +256,8 @@ pub(super) fn same_handlers(
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
         && a.on_hover.is_some() == on_hover.is_some()
         && a.on_hover_change.is_some() == on_hover_change.is_some()
-        && opt_f32_bits(a.press_scale, *press_scale)
+        && a.press_scale.map(|[x, y]| [x.to_bits(), y.to_bits()])
+            == press_scale.map(|[x, y]| [x.to_bits(), y.to_bits()])
         && a.press_offset == *press_offset
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor

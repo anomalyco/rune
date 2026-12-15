@@ -114,7 +114,7 @@ pub(crate) struct Handlers {
     pub on_secondary_press: Option<PointerFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
-    pub press_scale: Option<f32>,
+    pub press_scale: Option<[f32; 2]>,
     pub press_offset: Option<[f32; 2]>,
     pub cursor: Option<Cursor>,
     /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.

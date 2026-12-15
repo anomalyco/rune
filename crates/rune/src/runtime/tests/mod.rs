@@ -75,6 +75,7 @@ mod positioned_text;
 mod press_activation;
 mod press_moving;
 mod press_pointer;
+mod press_scale_xy;
 mod read_only_input;
 mod relayout;
 mod remount;

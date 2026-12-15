@@ -30,6 +30,7 @@ impl RuntimeCore {
             let mut changed = snap_track_to_rest(&mut self.scene, id, P_PRESS, 0.0);
             if press_scale.is_some() {
                 changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0);
+                changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0);
             }
             if press_offset.is_some() {
                 changed |= snap_track_to_rest(&mut self.scene, id, P_PRESS_OX, 0.0);
@@ -59,21 +60,28 @@ impl RuntimeCore {
                 );
             }
         }
-        if let Some(k) = press_scale {
+        if let Some([sx, sy]) = press_scale {
             let active = down && !self.reduced_motion;
-            let want = if active { k } else { 1.0 };
-            if want != 1.0 {
+            let y_active = sx != sy
+                || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
+                || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
+                || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+            let want_x = if active { sx } else { 1.0 };
+            let want_y = if active { sy } else { 1.0 };
+            if want_x != 1.0 || (y_active && want_y != 1.0) {
                 track_active_id(active_tracks, id);
             }
-            if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want {
+            let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
+            if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                 changed = true;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want) {
-                    self.scene.animate(
-                        id,
-                        P_PRESS_SCALE,
-                        want,
-                        pick_anim(press_motion, active, crate::tok::motion::POP),
-                    );
+                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
+                    self.scene.animate(id, P_PRESS_SCALE, want_x, anim);
+                }
+            }
+            if y_active && self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
+                changed = true;
+                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
+                    self.scene.animate(id, P_PRESS_SCALE_Y, want_y, anim);
                 }
             }
         }
@@ -209,10 +217,21 @@ impl RuntimeCore {
             {
                 return true;
             }
-            if let Some(k) = press_scale {
-                let want = if down && !self.reduced_motion { k } else { 1.0 };
-                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want {
+            if let Some([sx, sy]) = press_scale {
+                let active = down && !self.reduced_motion;
+                let want_x = if active { sx } else { 1.0 };
+                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                     return true;
+                }
+                let y_active = sx != sy
+                    || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
+                    || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
+                    || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+                if y_active {
+                    let want_y = if active { sy } else { 1.0 };
+                    if self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
+                        return true;
+                    }
                 }
             }
             if let Some(off) = press_offset {

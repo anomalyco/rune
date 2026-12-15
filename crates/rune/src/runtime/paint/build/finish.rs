@@ -86,6 +86,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) pressed: f32,
     pub(super) press_to: Option<Color>,
     pub(super) press_k: f32,
+    pub(super) press_xy: Option<[f32; 2]>,
     pub(super) press_anchor: [f32; 2],
     pub(super) hit_press_off: [f32; 2],
     pub(super) press_off_by: [f32; 2],
@@ -124,7 +125,7 @@ impl RuntimeCore {
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
             direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, own_round, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
-            group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
+            group, hover_owner, group_hidden, pressed, press_to, press_k, press_xy, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
@@ -422,7 +423,7 @@ impl RuntimeCore {
                 else if group_hidden { (hit_opacity, intersect(rect_pt, pcold.group_rect)) }
                 else { (hit_opacity, rect_pt) };
             if !self.paint.is_masked_snapshot_pass() {
-                self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+                self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_xy, press_anchor, hit_press_off));
             }
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);

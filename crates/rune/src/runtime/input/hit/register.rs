@@ -8,7 +8,7 @@ impl RuntimeCore {
         pinh_clip: [f32; 4],
         (effective_opacity, visible): (f32, bool),
         rect_pt: [f32; 4],
-        (press_k, press_anchor, press_off): (f32, [f32; 2], [f32; 2]),
+        (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
     ) {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
@@ -44,6 +44,15 @@ impl RuntimeCore {
                 } else { rect_pt };
                 let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                 let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
+                let rect_pt = if let Some([px, py]) = press_xy {
+                    let [ax, ay] = press_anchor;
+                    [
+                        ax + (rect_pt[0] - ax) / px,
+                        ay + (rect_pt[1] - ay) / py,
+                        ax + (rect_pt[2] - ax) / px,
+                        ay + (rect_pt[3] - ay) / py,
+                    ]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),
@@ -165,5 +174,24 @@ impl RuntimeCore {
             cur = pn.parent();
         }
         rect
+    }
+
+    /// Compensates unturned `rect` (points, `[x0, y0, x1, y1]`) by node `i`'s active non-uniform
+    /// `El::press_scale_xy` about `El::origin`, so turned hit containment keeps resting bounds.
+    #[inline]
+    pub(in crate::runtime) fn unscale_press_xy_rect(&self, i: usize, rect: [f32; 4]) -> [f32; 4] {
+        let n = &self.tree.nodes[i];
+        let Some([px, py]) = presented_press_scale_xy(&self.scene, n) else {
+            return rect;
+        };
+        let [ox, oy] = n.vis.origin.unwrap_or([0.5, 0.5]);
+        let ax = rect[0] + ox * (rect[2] - rect[0]);
+        let ay = rect[1] + oy * (rect[3] - rect[1]);
+        [
+            ax + (rect[0] - ax) / px,
+            ay + (rect[1] - ay) / py,
+            ax + (rect[2] - ax) / px,
+            ay + (rect[3] - ay) / py,
+        ]
     }
 }
