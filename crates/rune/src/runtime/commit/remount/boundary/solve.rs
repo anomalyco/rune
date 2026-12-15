@@ -343,20 +343,24 @@ fn place_interior_subtree(
                     }
                     k += 1;
                 }
-                if interior_text_clean && k > 1 {
-                    let (cs, has_text) = match root_text_clean {
-                        Some(rh) => (span_root, rh || interior_has_text),
-                        None => (span_root + 1, interior_has_text),
-                    };
+                let push_range = if interior_text_clean && k > 1 {
+                    match root_text_clean {
+                        Some(rh) => Some((span_root, span_root + k, rh || interior_has_text)),
+                        None => Some((span_root + 1, span_root + k, interior_has_text)),
+                    }
+                } else {
+                    root_text_clean.map(|rh| (span_root, span_root + 1, rh))
+                };
+                if let Some((cs, ce, has_text)) = push_range {
                     if let Some((rs, re, rh)) = cur_clean.take() {
                         if re == cs {
-                            cur_clean = Some((rs, span_root + k, rh || has_text));
+                            cur_clean = Some((rs, ce, rh || has_text));
                         } else {
                             clean_text_spans.push((rs, re, rh));
-                            cur_clean = Some((cs, span_root + k, has_text));
+                            cur_clean = Some((cs, ce, has_text));
                         }
                     } else {
-                        cur_clean = Some((cs, span_root + k, has_text));
+                        cur_clean = Some((cs, ce, has_text));
                     }
                 } else if let Some(run) = cur_clean.take() {
                     clean_text_spans.push(run);
@@ -366,12 +370,15 @@ fn place_interior_subtree(
             }
         }
         let node_clean = text_check.and_then(|(te, sb)| {
+            let n = &nodes[i];
+            if n.cold.text_ref().is_none() {
+                return Some(false);
+            }
             let span = reused.get(span_idx)?;
             if !span.same_path || i < span.new_start || i >= span.new_start + span.len {
                 return None;
             }
             let old = old_nodes.get(span.old_start + (i - span.new_start))?;
-            let n = &nodes[i];
             if n.local.w.to_bits() != old.local.w.to_bits()
                 || n.local.h.to_bits() != old.local.h.to_bits()
                 || !n.same_inset_bits(old)

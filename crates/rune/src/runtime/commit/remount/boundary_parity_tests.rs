@@ -604,12 +604,29 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                 rt_bounded.stats.bounded_remounts,
                 rt_bounded.stats.remounts,
             );
+            let scrollport_text_ids = |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<u64> {
+                let nodes = &rt.core().tree.nodes;
+                let Some(vp_idx) = nodes.iter().position(|n| n.key.as_deref() == Some("timeline-vp")) else {
+                    return std::collections::HashSet::new();
+                };
+                let mut vp_end = vp_idx + 1;
+                while vp_end < nodes.len() && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx) {
+                    vp_end += 1;
+                }
+                nodes[(vp_idx + 1)..vp_end]
+                    .iter()
+                    .filter(|n| n.text().is_some())
+                    .map(|n| n.id.0)
+                    .collect()
+            };
             let (mut max_b_visits, mut max_b_placed, mut max_b_text) = (0usize, 0usize, 0usize);
             let (mut max_r_placed, mut max_r_text) = (0usize, 0usize);
+            let mut exact_new_only_remounts = 0usize;
 
             for step in 0..36 {
                 let delta = if step < 24 { -140.0 } else { 140.0 };
                 let c_before = rt_bounded.stats.commits;
+                let prev_vp_text = scrollport_text_ids(&rt_bounded);
 
                 rt_bounded.wheel(450.0, 300.0, delta);
                 rt_bounded.frame(DT);
@@ -624,6 +641,18 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                         rt_bounded.stats.layout_nodes,
                         rt_bounded.stats.layout_total_nodes
                     );
+                    let cur_vp_text = scrollport_text_ids(&rt_bounded);
+                    let newly_mounted_text = cur_vp_text.difference(&prev_vp_text).count();
+                    let reused_vp_text = cur_vp_text.intersection(&prev_vp_text).count();
+                    // On settled upward remounts over already-measured rows (zero retries),
+                    // bounded remount visits strictly the 1 exterior text_input (`composer`) plus
+                    // newly mounted row text nodes, skipping every clean reused scrollport row in O(1).
+                    if step >= 24
+                        && reused_vp_text >= 8
+                        && rt_bounded.stats.layout_text_visited_nodes == newly_mounted_text + 1
+                    {
+                        exact_new_only_remounts += 1;
+                    }
                     max_b_visits = max_b_visits.max(rt_bounded.stats.layout_solver_visits);
                     max_b_placed = max_b_placed.max(rt_bounded.stats.layout_placed_nodes);
                     max_b_text = max_b_text.max(rt_bounded.stats.layout_text_visited_nodes);
@@ -691,6 +720,10 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                 assert!(
                     max_b_text > 0 && max_b_text * 4 < max_r_text,
                     "{max_b_text} vs {max_r_text}"
+                );
+                assert!(
+                    exact_new_only_remounts > 0,
+                    "{mode_name} rtl={rtl} scale={scale}: expected clean reused scrollport rows skipped in O(1) (max_b_text={max_b_text})"
                 );
             }
 
