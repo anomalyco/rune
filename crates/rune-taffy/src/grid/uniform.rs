@@ -680,3 +680,7 @@ mod uniform_tests;
 #[cfg(test)]
 #[path = "uniform_odirty_tests.rs"]
 mod uniform_odirty_tests;
+
+#[cfg(test)]
+#[path = "baseline_tests.rs"]
+mod baseline_tests;
