@@ -325,39 +325,38 @@ impl Linux {
                     .map(|m| m.mode())
                     .unwrap_or(0o755),
             );
+            let cancel_gen = self.engine.cancellation_generation();
             let try_one = |delta_arg: Option<(&DeltaPatch, &Path)>| {
                 delta::stage_appimage_attempt(
-                    &self.engine,
-                    self.engine.transport().as_ref(),
-                    &self.cfg,
-                    &self.updates,
-                    &stage_root,
-                    target_mode,
-                    uid,
-                    allow_any,
-                    cand,
-                    payload,
-                    delta_arg,
-                    report,
+                    &self.engine, self.engine.transport().as_ref(), &self.cfg, &self.updates,
+                    &stage_root, target_mode, uid, allow_any, cand, payload, delta_arg,
+                    cancel_gen, report,
                 )
+            };
+            let is_cancel = |err: &UpdateError| {
+                matches!(err.kind(), crate::model::UpdateErrorKind::Cancelled(_))
+                    || self.engine.is_cancelled(cancel_gen)
             };
             let mut out: Option<Result<Staged, UpdateError>> = None;
             if let Some((base_sha, base_ver, base_path)) = &preferred_base
                 && let Some(patch) = payload.select_delta(Some(base_sha), base_ver)
-                && let Ok(staged) = try_one(Some((patch, base_path)))
             {
-                out = Some(Ok(staged));
+                match try_one(Some((patch, base_path))) {
+                    Ok(staged) => out = Some(Ok(staged)),
+                    Err(e) if is_cancel(&e) => out = Some(Err(e)),
+                    Err(_) => {}
+                }
             }
             if out.is_none()
                 && let Some(patch) = delta::select_running_appimage_patch(
-                    payload,
-                    dest,
-                    self.engine.store().as_ref(),
-                    &self.cfg.updater.current_version,
+                    payload, dest, self.engine.store().as_ref(), &self.cfg.updater.current_version,
                 )
-                && let Ok(staged) = try_one(Some((&patch, dest)))
             {
-                out = Some(Ok(staged));
+                match try_one(Some((&patch, dest))) {
+                    Ok(staged) => out = Some(Ok(staged)),
+                    Err(e) if is_cancel(&e) => out = Some(Err(e)),
+                    Err(_) => {}
+                }
             }
             out.unwrap_or_else(|| try_one(None)).map_err(|e| {
                 self.last_stage_allows_fallback.store(

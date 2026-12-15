@@ -65,7 +65,7 @@ struct ActiveFeed {
 
 /// Reader wrapper aborting in-flight streaming reads as soon as `cancel_gen` advances past
 /// `expected_gen`.
-pub(super) struct CancelReader<R> {
+pub(crate) struct CancelReader<R> {
     inner: R,
     cancel_gen: Arc<AtomicU64>,
     expected_gen: u64,
@@ -180,7 +180,7 @@ impl UpdateEngine {
         Ok(())
     }
 
-    pub(super) fn wrap_cancellable<R>(&self, inner: R, expected_gen: u64) -> CancelReader<R> {
+    pub(crate) fn wrap_cancellable<R>(&self, inner: R, expected_gen: u64) -> CancelReader<R> {
         CancelReader {
             inner,
             cancel_gen: self.cancel_gen.clone(),
@@ -333,13 +333,13 @@ impl UpdateEngine {
         if let FeedOutcome::Available(ref cand) = outcome {
             let cand_ch = cand.channel.trim();
             if let Some(policy) = switch_policy {
-                if !cand_ch.is_empty() && cand_ch != active_channel {
+                if cand_ch != active_channel {
                     return Err(UpdateError::verification(format!(
                         "feed candidate channel '{cand_ch}' does not match active feed channel '{active_channel}'"
                     )));
                 }
                 let blocked_by_policy = match policy {
-                    VersionPolicy::Different => false,
+                    VersionPolicy::Different => cand.offer.version == self.config.current_version,
                     VersionPolicy::SemverNewer => match crate::feed::compare_semver(
                         &cand.offer.version,
                         &self.config.current_version,

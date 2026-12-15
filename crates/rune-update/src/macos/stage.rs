@@ -378,8 +378,8 @@ impl MacPlatform {
                     UpdateError::verification("staged app bundle escaped stage directory")
                 })?
                 .to_path_buf();
-            if let (Some(engine), Some(gen)) = (self.engine.as_ref(), cancel_gen) {
-                engine.check_cancelled(gen)?;
+            if let (Some(engine), Some(expected_gen)) = (self.engine.as_ref(), cancel_gen) {
+                engine.check_cancelled(expected_gen)?;
             }
             if std::fs::symlink_metadata(&ready_dir).is_ok() {
                 return Err(UpdateError::io(format!(

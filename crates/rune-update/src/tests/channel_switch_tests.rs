@@ -871,6 +871,39 @@ fn service_set_feed_channel_with_fails_closed_preserves_ready_and_enforces_polic
         other => panic!("expected channel-mismatch error, got {other:?}"),
     }
 
+    // 3b. Explicit replacement feed with empty channel is rejected after channel switch.
+    let empty_ch_feed: Arc<dyn Feed> = Arc::new(NoSwitchCustomFeed {
+        version: "2.5.0".to_owned(),
+        channel: String::new(),
+    });
+    let t_empty_ch = svc.set_feed_channel_with(
+        "stable",
+        ChannelSwitch { allow_downgrade: true },
+        Some(empty_ch_feed),
+    );
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Error(_)));
+    assert!(matches!(
+        svc.take_answer(t_empty_ch),
+        Some(Answer::Checked(View::Error(_)))
+    ));
+
+    // 3c. Explicit replacement feed offering same version (2.0.0 == current) under
+    //     allow_downgrade = true (VersionPolicy::Different) settles as UpToDate.
+    let same_ver_feed: Arc<dyn Feed> = Arc::new(NoSwitchCustomFeed {
+        version: "2.0.0".to_owned(),
+        channel: "stable".to_owned(),
+    });
+    let t_same = svc.set_feed_channel_with(
+        "stable",
+        ChannelSwitch { allow_downgrade: true },
+        Some(same_ver_feed),
+    );
+    poll_until(&mut svc, |s| s.snapshot().state == View::UpToDate);
+    assert_eq!(
+        svc.take_answer(t_same),
+        Some(Answer::Checked(View::UpToDate))
+    );
+
     // 4. Explicit replacement feed offering older 1.9.0 with allow_downgrade = false is filtered
     //    to UpToDate by the engine's switch_policy!
     let custom_stable: Arc<dyn Feed> = Arc::new(NoSwitchCustomFeed {
