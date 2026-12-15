@@ -2,12 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
-
 use super::slot::reserve_quarter_octave;
 use super::tables::{
-    FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map,
+    PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
+    remap_key_map, shrink_key_map,
 };
 use super::*;
 
@@ -371,6 +369,9 @@ impl LayoutStore {
                 self.slot_keys = Vec::new();
                 self.dense_by_key = Vec::new();
                 self.free = Vec::new();
+                if self.seen_styles_scratch.get_mut().capacity() > 0 {
+                    *self.seen_styles_scratch.get_mut() = PtrSet::default();
+                }
             } else {
                 self.slots.clear();
                 self.node_idx.clear();
@@ -495,17 +496,57 @@ impl LayoutStore {
                 * core::mem::size_of::<u32>()
             + key_map_bytes(&self.sparse_by_key);
         let mut cold_style_bytes = 0usize;
-        let mut seen_styles: HashSet<usize, BuildHasherDefault<FxU64>> = HashSet::default();
-        for &s in self.dense_by_key.iter() {
-            if s != UNMOUNTED {
+        let mut stack_seen = [0usize; 32];
+        let mut stack_len = 0usize;
+        let mut spilled: Option<core::cell::RefMut<'_, PtrSet>> = None;
+        {
+            let mut mark_seen = |ptr: usize| -> bool {
+                if let Some(set) = spilled.as_mut() {
+                    return set.insert(ptr);
+                }
+                if stack_seen[..stack_len].contains(&ptr) {
+                    return false;
+                }
+                if stack_len < stack_seen.len() {
+                    stack_seen[stack_len] = ptr;
+                    stack_len += 1;
+                    return true;
+                }
+                let mut set = self.seen_styles_scratch.borrow_mut();
+                set.clear();
+                set.reserve(stack_len + 1);
+                for &prev in &stack_seen[..stack_len] {
+                    set.insert(prev);
+                }
+                let inserted = set.insert(ptr);
+                spilled = Some(set);
+                inserted
+            };
+            for &s in self.dense_by_key.iter() {
+                if s != UNMOUNTED {
+                    let slot = &self.slots[s as usize];
+                    cold_style_bytes += slot.style.heap_bytes_dedup_with(&mut mark_seen);
+                }
+            }
+            for &s in self.sparse_by_key.values() {
                 let slot = &self.slots[s as usize];
-                cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
+                cold_style_bytes += slot.style.heap_bytes_dedup_with(&mut mark_seen);
             }
         }
-        for &s in self.sparse_by_key.values() {
-            let slot = &self.slots[s as usize];
-            cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
-        }
+        let seen_scratch_bytes = if let Some(mut set) = spilled {
+            let keep = set.len();
+            set.clear();
+            if set.capacity() > key_map_usable_cap(keep) {
+                set.shrink_to(keep);
+            }
+            hash_set_bytes(&set)
+        } else {
+            let mut set = self.seen_styles_scratch.borrow_mut();
+            if set.capacity() > 0 {
+                *set = PtrSet::default();
+            }
+            0
+        };
         let cold_cache_bytes = self.cache_overflows.heap_bytes();
         let grid_payload_bytes: usize = self
             .grid_infos
@@ -524,7 +565,8 @@ impl LayoutStore {
             + grid_payload_bytes
             + key_map_bytes(&self.uniform_grids)
             + uniform_grid_payload_bytes
-            + key_map_bytes(&self.resolved_insets);
+            + key_map_bytes(&self.resolved_insets)
+            + seen_scratch_bytes;
         StorageStats {
             live_nodes: self.live_count(),
             slot_capacity,

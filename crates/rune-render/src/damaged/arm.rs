@@ -20,7 +20,7 @@ impl Renderer {
     pub fn damage_size_cap_reason(
         &self,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Option<&'static str> {
         let policy = lock(&self.damage).policy;
         policy
@@ -35,12 +35,12 @@ impl Renderer {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn arm_damage(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         rects: &[[u32; 4]],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) {
         self.arm_damage_target(
@@ -60,8 +60,8 @@ impl Renderer {
 
     fn arm_damage_target(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         rects: &[[u32; 4]],
         target: DamageTarget,
         precomputed_pixels: Option<u64>,
@@ -145,28 +145,28 @@ impl Renderer {
                 } else {
                     &[]
                 };
-                let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
+                let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                    | rune_gpu::TextureUsages::COPY_SRC
                     | if needs_blit {
-                        wgpu::TextureUsages::TEXTURE_BINDING
+                        rune_gpu::TextureUsages::TEXTURE_BINDING
                     } else {
-                        wgpu::TextureUsages::COPY_DST
+                        rune_gpu::TextureUsages::COPY_DST
                     };
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                let texture = device.create_texture(&rune_gpu::TextureDescriptor {
                     label: Some("last frame"),
-                    size: wgpu::Extent3d {
+                    size: rune_gpu::Extent3d {
                         width: size.0,
                         height: size.1,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: rune_gpu::TextureDimension::D2,
                     format,
                     usage,
                     view_formats,
                 });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
                     format: (self.format != format).then_some(self.format),
                     ..Default::default()
                 });
@@ -198,10 +198,10 @@ impl Renderer {
                 }
                 let existed = self.clear_quad.get().is_some();
                 let quads = self.clear_quad.get_or_init(|| {
-                    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+                    rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
                         label: Some("damage clear"),
                         size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }))
                 });
@@ -276,13 +276,13 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_damage_culled(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         rects: &[[u32; 4]],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) {
         self.arm_damage_culled_inner(device, queue, instances, rects, clear, size, format, copy_dst, ArmKind::Normal);
@@ -291,8 +291,8 @@ impl Renderer {
     /// Like [`Self::arm_damage_culled`], passing explicit empty-damage `synthetic_present` provenance.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_damage_culled_with_synthetic(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
-        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance],
+        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: rune_gpu::TextureFormat,
         copy_dst: bool, synthetic_present: bool,
     ) {
         let kind = if synthetic_present { ArmKind::SyntheticEmpty } else { ArmKind::Normal };
@@ -301,8 +301,8 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn arm_damage_culled_inner(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
-        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, instances: &[Instance],
+        rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: rune_gpu::TextureFormat,
         copy_dst: bool, kind: ArmKind,
     ) {
         let scroll_blit = kind == ArmKind::ScrollBlit;
@@ -364,14 +364,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_damage_scroll_culled(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         instances: &[Instance],
         blit: ScrollBlit,
         rects: &[[u32; 4]],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) -> bool {
         let needs_blit = !copy_dst;
@@ -429,8 +429,8 @@ impl Renderer {
 
     fn arm_culled<C: std::borrow::Borrow<Cull>, R>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: DamageTarget,
         plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
@@ -469,14 +469,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_cycle(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         paint: u64,
         instances: &[Instance],
         slots: &[u32],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) -> Result<(), &'static str> {
         self.arm_culled(
@@ -524,14 +524,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop_inline(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         paint: u64,
         instances: &[Instance],
         patched: &[u32],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) -> Result<RectList<[i32; 4]>, &'static str> {
         self.arm_loop_inline_damage(
@@ -545,14 +545,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop_inline_damage(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         paint: u64,
         instances: &[Instance],
         patched: &[u32],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) -> Result<(RectList<[i32; 4]>, bool), &'static str> {
         let target = DamageTarget {
@@ -602,8 +602,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn arm_loop_inline_with(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         paint: u64,
         instances: &[Instance],
         patched: &[u32],
@@ -776,14 +776,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_loop(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         paint: u64,
         instances: &[Instance],
         patched: &[u32],
         clear: [f32; 4],
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         copy_dst: bool,
     ) -> Result<Vec<[i32; 4]>, &'static str> {
         self.arm_loop_inline(

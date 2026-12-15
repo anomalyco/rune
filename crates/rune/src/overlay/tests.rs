@@ -645,14 +645,14 @@ fn a_timer_frame_that_changes_nothing_on_screen_draws_nothing() {
     let app = AppSpec { poll: Some(poll), ..AppSpec::new("quiet timer", (100.0, 40.0), S::default, view) };
     let (mut overlay, _) = Overlay::new(OverlaySpec::new("quiet timer", app.size, view).options(Default::default()), S::default(), &app);
     overlay.rt.wall_start = None;
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 200,
         height: 80,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -694,14 +694,14 @@ fn quiet_timer_frame_that_misses_its_drawable_steps_only_once() {
     let (mut overlay, _) = Overlay::new(OverlaySpec::new("quiet miss", app.size, view).options(Default::default()), S::default(), &app);
     overlay.presence = Presence::Shown { occluded: false };
     overlay.rt.wall_start = None;
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 200,
         height: 80,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
         view_formats: vec![],
         color_space: Default::default(),
     };

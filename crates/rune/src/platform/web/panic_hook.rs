@@ -294,7 +294,7 @@ pub(super) fn register_cleanup(dispose: impl FnOnce() + 'static) -> CleanupGuard
 
 /// Registers panic/shutdown-time destruction of a `wgpu::Device` (skipped when the returned guard
 /// is dropped cleanly on normal exit).
-pub(super) fn register_gpu_device(device: wgpu::Device) -> CleanupGuard {
+pub(super) fn register_gpu_device(device: rune_gpu::Device) -> CleanupGuard {
     register_cleanup(move || {
         device.destroy();
     })

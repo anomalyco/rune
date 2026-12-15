@@ -301,6 +301,7 @@ impl TextSystem {
         let clear_probe_and_pool = mode != TrimMode::ActiveSoft;
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let clear_probe_and_pool = true;
+        self.layouts.clear_ephemeral();
         if clear_probe_and_pool {
             self.layouts.clear_hints();
             self.layouts.clear_recycled();

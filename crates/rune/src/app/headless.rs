@@ -108,6 +108,7 @@ impl<S: 'static> App<S> {
         // not trip `AppHandle::wake`'s `woken` flag.
         rt.set_live_waker(std::sync::Arc::new(|| {}));
         rt.set_window_key(Some(&primary_key));
+        shared.menus.sync_app_menu_title(rt.core_mut());
         #[cfg(any(feature = "devtools", test))]
         if let Some(playground) = playground.filter(crate::Playground::is_enabled) {
             rt.attach_playground(crate::playground::Live::new(playground, &spec, false));

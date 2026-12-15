@@ -158,8 +158,8 @@ pub(crate) struct ElRare {
     pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
     /// [`El::virtual_row_labels`](crate::El::virtual_row_labels).
     pub(crate) virtual_row_labels: Option<crate::el::virtual_rows::RowLabels>,
-    /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
-    pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
+    /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers) / [`El::virtual_sticky_header_levels`](crate::El::virtual_sticky_header_levels), sorted and row-deduplicated `(row_index, depth)` entries.
+    pub(crate) virtual_sticky_headers: Option<Rc<[(usize, u8)]>>,
     /// [`El::visible_rows_inset`](crate::El::visible_rows_inset), clamped `(start, end)` occlusion inset in points.
     pub(crate) virtual_visible_inset: Option<(f32, f32)>,
     /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.

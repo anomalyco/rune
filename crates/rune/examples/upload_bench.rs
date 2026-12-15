@@ -76,7 +76,7 @@ fn main() {
             renderer.submit(queue, encoder);
             if i >= WARMUP { phases.push([k1 - start_kinstr, k2 - k1, k3 - k2, kinstr() - k3]); }
             let (recorded, recorded_kinstr) = (start.elapsed(), kinstr() - start_kinstr);
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
             if i >= WARMUP {
                 cpu.push(recorded.as_secs_f64() * 1e6);
                 instructions.push(recorded_kinstr);

@@ -228,6 +228,7 @@ pub(super) fn create_pipelines(
     rune_gpu::BindGroupLayout,
 ) {
     crate::metal::register_builtin_library();
+    crate::spv::register_builtin_library();
     let cs = rune_gpu::ShaderStages::COMPUTE;
     let e = |binding, ty| rune_gpu::BindGroupLayoutEntry {
         binding,

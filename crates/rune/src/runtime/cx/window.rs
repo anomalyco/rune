@@ -479,6 +479,17 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn has_native_menubar(&self) -> bool { self.core.has_native_menubar() }
+    /// The opt-in title for the leftmost application menu (slot 0, ahead of `File` and `Edit`) on
+    /// non-macOS/iOS platforms, set via [`App::app_menu_title`](crate::App::app_menu_title),
+    /// [`AppHandle::set_app_menu_title`](crate::AppHandle::set_app_menu_title), or
+    /// [`Runtime::set_app_menu_title`](crate::Runtime::set_app_menu_title).
+    ///
+    /// Defaults to `None` (preserving standard non-macOS menu bar ordering with
+    /// [`MenuLocation::App`](crate::MenuLocation::App) omitted). Forwarded automatically by
+    /// `rune_kit::native_menu_bar` so in-window fallback bars match native Windows and Linux menu
+    /// bars. Views and `memo` closures rebuild automatically when this changes.
+    #[inline(always)]
+    pub fn app_menu_title(&self) -> Option<&str> { self.core.app_menu_title() }
     /// Whether this window currently requests keeping the display awake
     /// ([`App::keep_awake`](crate::App::keep_awake),
     /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),

@@ -406,7 +406,7 @@ fn build_scene(rt: &RuntimeCore, size: (u32, u32), clear: [f32; 4]) -> Scene<'_>
 pub(super) fn bgra_premul_to_straight_srgb_rgba8(raw: Vec<u8>) -> Vec<u8> {
     let mut rgba = crate::tooling::record::decode_readback_to_srgb_rgba8(
         raw,
-        wgpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8Unorm,
         true,
     );
     crate::render::surface_alpha::premul_to_straight_rgba(&mut rgba, false, false);

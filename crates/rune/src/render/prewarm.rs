@@ -8,7 +8,7 @@ use std::time::Duration;
 
 /// A Mac window's target format (`surface_config`), which blends in sRGB space unless the
 /// app turns that off, so the window renders with the pipeline compiled here.
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Bgra8Unorm;
 
 /// Declared with `renderer` before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`)
 /// cancels and joins background workers strictly before `Gpu` (`DevicePipelineGuard`,
@@ -104,7 +104,7 @@ impl Slot {
                             failed();
                             return None;
                         }
-                        let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty())
+                        let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty())
                         else {
                             failed();
                             return None;

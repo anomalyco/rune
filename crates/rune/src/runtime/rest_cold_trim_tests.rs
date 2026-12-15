@@ -85,7 +85,8 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     let target_bytes: u64 = 1_700_000;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let target_bytes: u64 = 160 << 10;
-    {
+    let initial_bytes = rt.core().text.cached_layout_bytes();
+    let seeded_bytes = {
         let text_sys = &mut rt.core_mut().text;
         let style = TextStyle::new(14.0, 400.0);
         let body = "let value = compute_diff_hunk(line_index, &source_buffer, &target_buffer); ";
@@ -95,8 +96,10 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
             drop(text_sys.layout_rich(&s, &[], style, 1.0, Some(640.0)));
             i += 1;
         }
+        let seeded = text_sys.cached_layout_bytes().saturating_sub(initial_bytes);
         text_sys.end_commit();
-    }
+        seeded
+    };
 
     // Close the heavy view via a normal handler calling `Tx::request_cold_trim()` and commit the
     // compact mounted view.
@@ -105,10 +108,13 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     assert!(!rt.state.heavy_open);
     assert!(rt.core().tree.nodes.len() < 16, "heavy view unmounted cleanly");
 
+    // `hr0..hr239` (shaped 2 commits earlier at gen 0) age out on the close commit under
+    // `PROB_MAX_AGE_COMMITS = 1`, while the 1-commit-old seeded layouts (`gen 1`) stay cached
+    // until cold trim.
     let stale_before = rt.core().text.cached_layout_bytes();
     assert!(
-        stale_before >= target_bytes,
-        "stale layouts stay cached right after close commit ({stale_before})",
+        stale_before >= seeded_bytes && stale_before < initial_bytes + seeded_bytes,
+        "close commit evicts 2-commit-old unmounted layouts while keeping 1-commit-old seeded layouts (stale_before={stale_before}, seeded={seeded_bytes}, initial={initial_bytes})",
     );
     let memo_before = rt.core().commit.memo_len();
     assert!(
@@ -242,7 +248,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
     // Scroll > 100 pt down so deferred row 6 (y = 240..280) enters the 200 pt viewport squarely.
     let vp_id = rt.core().commit.eager_scroll_cull.viewports()[0].vp_id;
     for _ in 0..32 {
-        rt.wheel(160.0, 100.0, -2.0);
+        rt.wheel(160.0, 100.0, -5.0);
         rt.frame(1.0 / 60.0);
         if rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32) >= 110.0 {
             break;

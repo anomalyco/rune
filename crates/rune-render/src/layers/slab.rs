@@ -37,8 +37,8 @@ const MAX_SLAB_CAPACITY: u32 = 1 << 24;
 #[inline]
 pub const fn align_projection_stride(min_uniform_align: u32) -> u64 {
     let raw = min_uniform_align as u64;
-    let align = if raw < wgpu::COPY_BUFFER_ALIGNMENT {
-        wgpu::COPY_BUFFER_ALIGNMENT
+    let align = if raw < rune_gpu::COPY_BUFFER_ALIGNMENT {
+        rune_gpu::COPY_BUFFER_ALIGNMENT
     } else {
         raw
     };
@@ -127,7 +127,7 @@ pub struct LayerSlabs {
 
 impl LayerSlabs {
     /// Allocates the lowest available slot index, creating or growing both GPU slabs if needed.
-    pub fn alloc_slot(&mut self, device: &wgpu::Device) -> SlabSlot {
+    pub fn alloc_slot(&mut self, device: &rune_gpu::Device) -> SlabSlot {
         let (index, reused) = {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(Reverse(idx)) = st.free.pop() {
@@ -422,7 +422,7 @@ impl LayerSlabs {
     }
 
     #[inline]
-    pub fn projection_binding(&self, slot: u32) -> Option<(&wgpu::Buffer, u64)> {
+    pub fn projection_binding(&self, slot: u32) -> Option<(&rune_gpu::Buffer, u64)> {
         match &self.storage {
             SlabStorage::Allocated(alloc) => {
                 Some((&*alloc.projection, projection_offset(slot, alloc.proj_stride)))
@@ -435,7 +435,7 @@ impl LayerSlabs {
     }
 
     #[inline]
-    pub fn quad_slice(&self, slot: u32) -> Option<wgpu::BufferSlice<'_>> {
+    pub fn quad_slice(&self, slot: u32) -> Option<rune_gpu::BufferSlice<'_>> {
         match &self.storage {
             SlabStorage::Allocated(alloc) => {
                 let start = quad_offset(slot);
@@ -491,15 +491,15 @@ impl LayerSlabs {
 /// 16-byte projection slice (or `globals`'s trailing stand-in slot when `target` is `None`).
 #[allow(clippy::too_many_arguments)]
 pub fn bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>,
-    atlas: &wgpu::Texture,
-    images: &wgpu::Texture,
-    image_sampler: &wgpu::Sampler,
-    target: Option<(&wgpu::Buffer, u64)>,
-) -> wgpu::BindGroup {
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    images: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
+    target: Option<(&rune_gpu::Buffer, u64)>,
+) -> rune_gpu::BindGroup {
     bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
 }
 
@@ -508,32 +508,32 @@ pub fn bind_group(
 /// texture created by `Renderer::image_texture` or `Renderer::block_image_texture`, never a layer target.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_bind_group_mip(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>,
-    atlas: &wgpu::Texture,
-    images: &wgpu::Texture,
-    image_sampler: &wgpu::Sampler,
-    target: Option<(&wgpu::Buffer, u64)>,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    images: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
+    target: Option<(&rune_gpu::Buffer, u64)>,
     mip: u32,
-) -> wgpu::BindGroup {
+) -> rune_gpu::BindGroup {
     bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn bind_group_inner(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>,
-    atlas: &wgpu::Texture,
-    images: &wgpu::Texture,
-    image_sampler: &wgpu::Sampler,
-    target: Option<(&wgpu::Buffer, u64)>,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    images: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
+    target: Option<(&rune_gpu::Buffer, u64)>,
     alias_plain: bool,
     mip: u32,
-) -> wgpu::BindGroup {
+) -> rune_gpu::BindGroup {
     let atlas_view = atlas.create_view(&Default::default());
     let image_view = crate::pipelines::descriptors::sampled_image_view_mip(images, mip);
     let image_plain = crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
@@ -543,24 +543,24 @@ fn bind_group_inner(
         (globals, globals.size() - PROJ_BYTES)
     });
     let entries = [
-        wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
-        wgpu::BindGroupEntry {
+        rune_gpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+        rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(&atlas_view) },
+        rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::TextureView(&image_view) },
+        rune_gpu::BindGroupEntry {
             binding: 3,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                 buffer,
                 offset,
                 size: std::num::NonZeroU64::new(PROJ_BYTES),
             }),
         },
-        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
-        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&image_plain) },
-        wgpu::BindGroupEntry {
+        rune_gpu::BindGroupEntry { binding: 4, resource: rune_gpu::BindingResource::Sampler(image_sampler) },
+        rune_gpu::BindGroupEntry { binding: 6, resource: rune_gpu::BindingResource::TextureView(&image_plain) },
+        rune_gpu::BindGroupEntry {
             binding: 5,
-            resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
+            resource: rune_gpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
         },
     ];
     let count = if outline_view.is_some() { 7 } else { 6 };
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
+    device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
 }

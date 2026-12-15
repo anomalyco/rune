@@ -129,6 +129,7 @@ pub(crate) fn mono_tab_stops_with_styles(
 }
 
 impl TextSystem {
+    #[cfg(test)]
     pub(crate) fn mono_tab_widening(
         &mut self,
         tabs: &[(usize, u32)],
@@ -136,16 +137,18 @@ impl TextSystem {
         style: TextStyle,
         scale: f32,
     ) -> Vec<(std::ops::Range<usize>, f32)> {
-        self.mono_tab_widening_with_styles(tabs, spans, &[], style, scale)
+        self.mono_tab_widening_for_keep(tabs, spans, &[], style, scale, Keep::Cached)
     }
 
-    pub(crate) fn mono_tab_widening_with_styles(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mono_tab_widening_for_keep(
         &mut self,
         tabs: &[(usize, u32)],
         spans: &[Span],
         span_styles: &[SpanStyle],
         style: TextStyle,
         scale: f32,
+        keep: Keep,
     ) -> Vec<(std::ops::Range<usize>, f32)> {
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
         let default_family = if mono_style {
@@ -205,7 +208,20 @@ impl TextSystem {
                         ..style
                     };
                     let shaped = self.shaped;
-                    let l = self.layout_rich(" ", &[], probe, scale, None);
+                    let l = if keep == Keep::Cached {
+                        self.layout_rich(" ", &[], probe, scale, None)
+                    } else {
+                        self.layout_input_mode(
+                            &TextInput::plain(" ", &[], probe),
+                            scale,
+                            None,
+                            Alignment::Start,
+                            Keep::Secret,
+                            false,
+                            false,
+                            true,
+                        )
+                    };
                     self.shaped = shaped;
                     let adv = parley::Cluster::from_byte_index(&l, 0)
                         .map_or(0.0, |c| c.advance() / scale);

@@ -544,7 +544,7 @@ pub(super) fn run_headless_pool(
         return Err(StartError::Headless("--video captured no frames; check --start, --frames and the capture window's lifetime".into()));
     }
     if let Some(g) = state.gpu.as_deref() {
-        rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(&g.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     }
 
     let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));

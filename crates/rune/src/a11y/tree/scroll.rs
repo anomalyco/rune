@@ -390,7 +390,14 @@ pub(super) const fn is_transform_container_role(role: Role) -> bool {
             | Role::Footer
             | Role::SectionHeader
             | Role::SectionFooter
+            | Role::TabList
             | Role::TabPanel
+            | Role::Menu
+            | Role::MenuBar
+            | Role::RadioGroup
+            | Role::Table
+            | Role::Grid
+            | Role::TreeGrid
             | Role::Log
             | Role::Feed
             | Role::Toolbar

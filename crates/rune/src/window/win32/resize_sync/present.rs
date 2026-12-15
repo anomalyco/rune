@@ -39,7 +39,7 @@ impl DxgiDragSwapChain {
         drag: &DragDevice,
         hwnd: HWND,
         size: (u32, u32),
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
     ) -> Result<Self, String> {
         let format = swap_chain_format(wgpu_format);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -71,7 +71,7 @@ impl DxgiDragSwapChain {
     fn ensure_size(
         &mut self,
         size: (u32, u32),
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
     ) -> Result<(), String> {
         let format = swap_chain_format(wgpu_format);
         if self.size == size && self.format == format {
@@ -146,10 +146,10 @@ impl DxgiDragSwapChain {
 /// copies raw bytes from either the UNORM or SRGB shared texture in the same typeless family
 /// without re-encoding.
 fn swap_chain_format(
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => {
             DXGI_FORMAT_R8G8B8A8_UNORM
         }
         _ => DXGI_FORMAT_B8G8R8A8_UNORM,

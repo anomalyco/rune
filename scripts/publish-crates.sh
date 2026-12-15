@@ -196,7 +196,6 @@ CRATE_COUNT="${#CRATES[@]}"
 PATCHED_VENDOR_CRATES=(
   "wgpu-hal"
   "naga"
-  "winit"
   "parley_engine"
 )
 

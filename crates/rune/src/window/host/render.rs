@@ -17,10 +17,10 @@ use crate::window::win32::handover;
 static FIRST_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(super) struct PreparedWindowFrame {
-    pub(super) frame: wgpu::SurfaceTexture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) frame: rune_gpu::SurfaceTexture,
+    pub(super) view: rune_gpu::TextureView,
     pub(super) encoder: rune_render::draw::TrackedEncoder,
-    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) target_format: rune_gpu::TextureFormat,
     pub(super) size: (u32, u32),
     pub(super) part: Option<damage::RectList<[i32; 4]>>,
     pub(super) whole_why: Option<&'static str>,
@@ -431,7 +431,7 @@ pub(super) fn render_window_frame(
             Some(alpha) => (alpha.texture(), true),
             None => (
                 &prepared.frame.texture,
-                l.config.usage.contains(wgpu::TextureUsages::COPY_SRC),
+                l.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC),
             ),
         };
         let scale = host.app.rt().env.scale;
@@ -534,10 +534,10 @@ impl EmptyDamageBlitGate {
 #[allow(clippy::too_many_arguments)]
 fn try_draw_empty_damage_blit_core(
     renderer: &crate::render::Renderer,
-    encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
-    surface_format: wgpu::TextureFormat,
-    target_format: wgpu::TextureFormat,
+    encoder: &mut rune_gpu::CommandEncoder,
+    target: &rune_gpu::TextureView,
+    surface_format: rune_gpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
     size: (u32, u32),
     clear: [f32; 4],
 ) -> bool {
@@ -566,10 +566,10 @@ fn try_draw_empty_damage_blit_core(
     }
     let can_copy = d.use_copy
         && d.copy_ring_target == rune_render::damaged::CopyRingTarget::NonPreserving
-        && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+        && dst.usage().contains(rune_gpu::TextureUsages::COPY_DST)
         && d.retained
             .as_allocated()
-            .is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+            .is_some_and(|k| k.texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC));
     let can_blit = !d.use_copy
         && d.blit.as_ref().is_some_and(|b| b.format == target_format)
         && d.retained
@@ -621,7 +621,7 @@ fn try_draw_empty_damage_blit_core(
         encoder.copy_texture_to_texture(
             kept_texture.as_image_copy(),
             dst.as_image_copy(),
-            wgpu::Extent3d {
+            rune_gpu::Extent3d {
                 width: size.0,
                 height: size.1,
                 depth_or_array_layers: 1,
@@ -631,15 +631,15 @@ fn try_draw_empty_damage_blit_core(
         let pipeline = blit_pipeline.as_ref().expect("checked");
         let bind = blit_bind.as_ref().expect("checked");
         renderer.core.note_extra_draw_pass(1, 1);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("damage blit"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: None,

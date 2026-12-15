@@ -264,8 +264,8 @@ impl Renderer {
     /// into a texture format different from [`Self::format`].
     pub fn prepare_scaled(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         scaled: &ScaledPaint,
@@ -306,15 +306,15 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_scaled_target_range_with(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         scaled: &ScaledPaint,
-        view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        load: wgpu::LoadOp<wgpu::Color>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
@@ -328,29 +328,29 @@ impl Renderer {
             let max_dim = self.max_texture_dim();
             if padded_w <= max_dim && padded_h <= max_dim {
                 let padded = scaled.shifted_for_pad(scaled.backdrop_pad, (padded_w, padded_h));
-                let pad_tex = device.create_texture(&wgpu::TextureDescriptor {
+                let pad_tex = device.create_texture(&rune_gpu::TextureDescriptor {
                     label: Some("scaled backdrop pad"),
-                    size: wgpu::Extent3d {
+                    size: rune_gpu::Extent3d {
                         width: padded_w,
                         height: padded_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
+                    dimension: rune_gpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                        | rune_gpu::TextureUsages::COPY_SRC
+                        | rune_gpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
-                let pad_view = pad_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let pad_view = pad_tex.create_view(&rune_gpu::TextureViewDescriptor::default());
                 let (pad_load, dst_load) = match load {
-                    wgpu::LoadOp::Clear(c) => (
-                        wgpu::LoadOp::Clear(c),
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    rune_gpu::LoadOp::Clear(c) => (
+                        rune_gpu::LoadOp::Clear(c),
+                        rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
                     ),
-                    other => (wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), other),
+                    other => (rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), other),
                 };
                 let padded_range = padded.instance_range();
                 self.draw_scaled_target_range_with(
@@ -371,10 +371,10 @@ impl Renderer {
                 // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
                 // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
                 // `blit_globals.size() - 16` with proper uniform-buffer offset alignment.
-                let blit_globals = device.create_buffer(&wgpu::BufferDescriptor {
+                let blit_globals = device.create_buffer(&rune_gpu::BufferDescriptor {
                     label: Some("scaled backdrop blit globals"),
                     size: self.globals.size(),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
                 let globals = Globals {
@@ -388,10 +388,10 @@ impl Renderer {
                     ],
                 };
                 queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
-                let quad_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                let quad_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
                     label: Some("scaled backdrop blit quad"),
                     size: std::mem::size_of::<Instance>() as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
                 let quad = Instance::begin_layer(
@@ -410,13 +410,13 @@ impl Renderer {
                     &self.image_sampler,
                     None,
                 );
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                     label: Some("scaled backdrop crop composite"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                         view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: dst_load, store: wgpu::StoreOp::Store },
+                        ops: rune_gpu::Operations { load: dst_load, store: rune_gpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -465,7 +465,7 @@ impl Renderer {
         let byte_source = scaled.srgb_blend
             && matches!(
                 format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         self.prepare_inner_impl(
             device,
@@ -503,8 +503,8 @@ impl Renderer {
     #[doc(hidden)]
     pub fn prepare_offscreen_instances(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         size: (u32, u32),
@@ -512,7 +512,7 @@ impl Renderer {
         let byte_source = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         self.uploads.invalidate_ui_baseline();
         let prev_sync = self.layers.sync_element_shaders;
@@ -531,15 +531,15 @@ impl Renderer {
     /// Picks an 8-bit render-target format compatible with `srgb_blend`, preferring the renderer's
     /// own format when it already matches so no extra pipeline is compiled.
     #[doc(hidden)]
-    pub fn subtree_target_format(&self, srgb_blend: bool) -> wgpu::TextureFormat {
+    pub fn subtree_target_format(&self, srgb_blend: bool) -> rune_gpu::TextureFormat {
         if srgb_blend {
             match self.format {
-                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => self.format,
+                rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Bgra8Unorm => self.format,
                 _ => OFFSCREEN_FORMAT,
             }
         } else {
             match self.format {
-                wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => {
+                rune_gpu::TextureFormat::Rgba8UnormSrgb | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
                     self.format
                 }
                 _ => OFFSCREEN_FORMAT_LINEAR,
@@ -552,12 +552,12 @@ impl Renderer {
     #[doc(hidden)]
     pub fn render_subtree_to_readback(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         capture: &SubtreeCapture,
-        target_format: wgpu::TextureFormat,
+        target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
         let (w, h) = capture.size;
         self.add_format(device, target_format);
@@ -589,7 +589,7 @@ impl Renderer {
         let byte_source = capture.srgb_blend
             && matches!(
                 target_format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         self.prepare_inner_impl(
             device,
@@ -607,24 +607,24 @@ impl Renderer {
             self.add_format(device, target_format);
         }
 
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("subtree capture"),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: w,
                 height: h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
         let readback = rune_staging::Readback::new(device, "subtree capture readback", w, h, 4);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("subtree capture"),
         });
         self.encode_layers(&mut encoder);
@@ -632,7 +632,7 @@ impl Renderer {
             &mut encoder,
             &view,
             target_format,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
             0..self.count,
             &mut |_, _| {},
         );
@@ -661,8 +661,8 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_prepared_subtree_pixels(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         atlas: &mut Atlas,
         capture: &SubtreeCapture,
@@ -680,7 +680,7 @@ impl Renderer {
         let target_format = self.subtree_target_format(capture.srgb_blend);
         let bgra = matches!(
             target_format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
         );
         let srgb_target = target_format.is_srgb();
         let readback =

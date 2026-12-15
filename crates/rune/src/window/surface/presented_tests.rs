@@ -3,15 +3,15 @@ use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
 use crate::{Align, Color, Cx, El, Env, ManualClock, Runtime, Tx, col, el};
 use std::time::Duration;
 
-fn config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn config() -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 400,
         height: 200,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -130,7 +130,7 @@ fn surface_poll(s: &mut SurfaceState, _: f64, tx: &mut Tx) -> bool {
 struct SurfaceHost {
     rt: Runtime<SurfaceState>,
     presented: Option<Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
     idle: bool,
     presents: u32,
 }

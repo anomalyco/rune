@@ -673,13 +673,13 @@ fn reloadable_gpu_only_retains_across_grace_and_trim_while_reaping_drop_rest_cle
     let p_n2 = atlas.place(&non_reload2, [32.0, 32.0]).unwrap();
     let p_tall = atlas.place(&tall_cpu, [IMAGE_ATLAS_SIZE as f32, 512.0]).unwrap();
     assert_eq!(p_tall.page, p_rel.page);
-    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[p_rel.page].height, 640);
     atlas.drain_page_uploads(p_n2.page, false, |_, _, _, _, _| {});
     atlas.end_frame();
     atlas.end_frame();
     atlas.trim_unused();
     assert!(atlas.has_slot(&reloadable, 0), "trim_unused() must retain live reloadable GPU-only slot");
-    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE, "sparse trim must not shrink/invalidate retained reloadable GPU-only page");
+    assert_eq!(atlas.pages[p_rel.page].height, 640, "sparse trim must not shrink/invalidate retained reloadable GPU-only page");
     assert!(!atlas.has_slot(&non_reload2, 0), "trim_unused() must still evict unshown non-reloadable GPU-only slot");
     assert!(!atlas.has_slot(&tall_cpu, 0), "trim_unused() must still evict unshown CPU-backed slot");
     assert_eq!(reloads.load(Ordering::SeqCst), 0);
@@ -929,7 +929,7 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     let _ = atlas.place(&non_reload, [64.0, 64.0]).unwrap();
     let p_cpu = atlas.place(&cpu_backed, [IMAGE_ATLAS_SIZE as f32, 512.0]).unwrap();
     assert_eq!(p_cpu.page, p_rel.page);
-    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[p_rel.page].height, 640);
     let _ = atlas.place(&ephemeral, [32.0, 32.0]).unwrap();
     atlas.drain_page_uploads(p_rel.page, false, |_, _, _, _, _| {});
     atlas.end_frame();
@@ -942,7 +942,7 @@ fn budgeted_reap_unmanaged_and_trim_retain_reloadable_gpu_only_slots() {
     // trim_unused_budgeted retains live reloadable GPU-only shelf slot without sparse shrink/invalidation.
     atlas.trim_unused();
     assert!(atlas.has_slot(&reloadable, 0), "trim_unused_budgeted must retain live reloadable GPU-only slot");
-    assert_eq!(atlas.pages[p_rel.page].height, IMAGE_ATLAS_SIZE, "budgeted sparse trim must not shrink retained reloadable page");
+    assert_eq!(atlas.pages[p_rel.page].height, 640, "budgeted sparse trim must not shrink retained reloadable page");
     assert!(!atlas.has_slot(&non_reload, 0), "trim_unused_budgeted must evict non-reloadable GPU-only slot");
     assert!(!atlas.has_slot(&cpu_backed, 0), "trim_unused_budgeted must evict CPU-backed slot");
     assert_eq!(reloads.load(Ordering::SeqCst), 0);

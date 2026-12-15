@@ -380,7 +380,7 @@ pub fn write_promoted_with(
 /// proven non-image spans directly to `staging` and promoting only the tight `[first..=last]`
 /// sub-slice when promotable 1:1 `Kind::Image` instances are present.
 pub fn write_promoted_classified(
-    buffer: &wgpu::Buffer,
+    buffer: &rune_gpu::Buffer,
     staging: &Staging,
     scratch: &mut Vec<Instance>,
     start: usize,
@@ -396,7 +396,7 @@ pub fn write_promoted_classified(
 /// containing 1:1 pixel-aligned `Kind::Image` instances through `scratch` and writing any
 /// unpromoted prefix and suffix directly without copying them into `scratch`.
 pub fn write_promoted(
-    buffer: &wgpu::Buffer,
+    buffer: &rune_gpu::Buffer,
     staging: &Staging,
     scratch: &mut Vec<Instance>,
     start: usize,

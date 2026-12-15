@@ -10,16 +10,16 @@ use crate::text::Atlas;
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
 
 fn offscreen_copy_dst(gpu: &Gpu, size: (u32, u32), label: &str) -> Offscreen {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     Offscreen::from_texture(texture).with_readback(&gpu.device)
@@ -729,9 +729,9 @@ fn gpu_scroll_blit_photo_grid_with_dirty_tile_matches_whole_render_byte_for_byte
 #[allow(clippy::too_many_arguments)]
 fn step_scroll_view(
     gpu: &Gpu, ren: &mut Renderer, dmg: &mut Damage, atlas: &mut Atlas,
-    tex: &wgpu::Texture, view: &wgpu::TextureView, rb: &rune_staging::Readback,
+    tex: &rune_gpu::Texture, view: &rune_gpu::TextureView, rb: &rune_staging::Readback,
     insts: &[Instance], step: u64, size: (u32, u32), clear: [f32; 4],
-    tex_fmt: wgpu::TextureFormat, copy_dst: bool, arm: bool,
+    tex_fmt: rune_gpu::TextureFormat, copy_dst: bool, arm: bool,
 ) -> (Vec<u8>, Drawn, Option<ScrollBlit>, Option<ScrollBlit>, Option<ScrollBlitPath>, Option<restore::RestorePath>) {
     let ga = GlyphAtlas::of(atlas);
     ren.next_instances(step, None, insts);
@@ -766,18 +766,18 @@ fn step_scroll_view(
 }
 
 fn make_no_copy_dst_target(
-    gpu: &Gpu, size: (u32, u32), tex_fmt: wgpu::TextureFormat, view_fmt: wgpu::TextureFormat, label: &str,
-) -> (wgpu::Texture, wgpu::TextureView, rune_staging::Readback) {
+    gpu: &Gpu, size: (u32, u32), tex_fmt: rune_gpu::TextureFormat, view_fmt: rune_gpu::TextureFormat, label: &str,
+) -> (rune_gpu::Texture, rune_gpu::TextureView, rune_staging::Readback) {
     let view_formats = if view_fmt != tex_fmt { &[view_fmt][..] } else { &[] };
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
         format: tex_fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats,
     });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+    let view = tex.create_view(&rune_gpu::TextureViewDescriptor {
         format: (view_fmt != tex_fmt).then_some(view_fmt), ..Default::default()
     });
     let rb = rune_staging::Readback::new(&gpu.device, "scroll-rp-rb", size.0, size.1, 4);
@@ -787,7 +787,7 @@ fn make_no_copy_dst_target(
 #[test]
 fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and_catchup() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(rune_gpu::DownlevelFlags::BASE_VERTEX) {
         return;
     }
     let (size, clear) = ((320u32, 240u32), [0.07, 0.08, 0.10, 1.0]);
@@ -858,7 +858,7 @@ fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and
 #[test]
 fn gpu_scroll_blit_render_pass_horizontal_slide_and_mixed_srgb_unorm_view_formats() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if !gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::BASE_VERTEX) {
+    if !gpu.adapter.get_downlevel_capabilities().flags.contains(rune_gpu::DownlevelFlags::BASE_VERTEX) {
         return;
     }
 

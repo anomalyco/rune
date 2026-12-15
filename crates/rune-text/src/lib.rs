@@ -383,6 +383,8 @@ pub use measure::measure_byte_x_with;
 pub use measure::measure_byte_x_with_measurer;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
+#[doc(hidden)]
+pub use measure::measure_line_heights_with;
 pub use measure::measure_line_metrics;
 pub use measure::measure_line_metrics_styled;
 pub use measure::measure_line_metrics_with;

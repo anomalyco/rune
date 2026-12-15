@@ -188,12 +188,12 @@ impl ShaderCachePurge {
 /// DX12 writes shader blobs *during* create_render_pipeline, before the caller
 /// can publish its pipeline. Share the build gate until the cooldown is reset.
 #[inline]
-pub(crate) fn create_render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+pub(crate) fn create_render_pipeline(device: &rune_gpu::Device, desc: &rune_gpu::RenderPipelineDescriptor<'_>) -> rune_gpu::RenderPipeline {
     create_render_pipeline_with_meta(device, desc, false)
 }
 
 #[inline]
-pub(crate) fn create_render_pipeline_with_meta(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>, bytecode_precompiled: bool) -> wgpu::RenderPipeline {
+pub(crate) fn create_render_pipeline_with_meta(device: &rune_gpu::Device, desc: &rune_gpu::RenderPipelineDescriptor<'_>, bytecode_precompiled: bool) -> rune_gpu::RenderPipeline {
     crate::build_obs::observe_pipeline_build(desc.label, || bytecode_precompiled || (desc.cache.is_some() && disk::has_loaded_disk_cache(device)), || {
         #[cfg(target_os = "windows")]
         if let Some(cache) = for_device(device) {
@@ -207,7 +207,7 @@ pub(crate) fn create_render_pipeline_with_meta(device: &wgpu::Device, desc: &wgp
 }
 
 /// Includes pipelines compiled outside the built-in families, e.g. layer effects.
-pub fn note_pipeline_compiled(device: &wgpu::Device) {
+pub fn note_pipeline_compiled(device: &rune_gpu::Device) {
     disk::note_pipeline_compiled(device);
     if let Some(cache) = for_device(device) {
         cache.write(Store::note_compiled);
@@ -223,32 +223,32 @@ impl Store {
 struct Store {
     shader_purge: ShaderCachePurge,
     ubers: BoundedList<UberKey, CachedUber>,
-    uber_pipelines: BoundedList<UberPipelineKey, wgpu::RenderPipeline>,
-    fill_pipelines: BoundedList<UberKey, wgpu::RenderPipeline>,
+    uber_pipelines: BoundedList<UberPipelineKey, rune_gpu::RenderPipeline>,
+    fill_pipelines: BoundedList<UberKey, rune_gpu::RenderPipeline>,
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_atlas_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_pipelines: BoundedList<LcdPipelineKey, CachedLcdPipelines>,
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: BoundedList<(wgpu::TextureFormat, bool), Vec<Option<wgpu::RenderPipeline>>>,
-    layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
-    backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
+    pinned: BoundedList<(rune_gpu::TextureFormat, bool), Vec<Option<rune_gpu::RenderPipeline>>>,
+    layer_blur: BoundedList<(rune_gpu::TextureFormat, bool), layer_blur::Pipeline>,
+    backdrop_blur_base: BoundedList<(rune_gpu::TextureFormat, bool), BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
-    backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropCompositePipelines>,
+    backdrop_composite_pipelines: BoundedList<(UberKey, rune_gpu::TextureFormat, bool), BackdropCompositePipelines>,
     backdrop_blit_base: Option<BackdropBlitBase>,
-    backdrop_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    backdrop_blit: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: Option<dxbc::TrackedShader>,
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    csd_corners: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     damage_blit_base: Option<DamageBlitBase>,
-    damage_blit: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    damage_blit: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     damage_clear_base: Option<DamageClearBase>,
-    damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    damage_clear: BoundedList<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
-    surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    surface_alpha: BoundedList<(rune_gpu::TextureFormat, bool), rune_gpu::RenderPipeline>,
     compact: compact::CompactStore,
     element_shader_base: Option<ElementShaderBase>,
-    element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
+    element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, rune_gpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
     element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -330,24 +330,24 @@ macro_rules! cached_pipelines {
 
 cached_pipelines! {
     ubers: get_uber / put_uber (key: UberKey) -> CachedUber;
-    uber_pipelines: get_uber_pipeline / put_uber_pipeline (key: UberPipelineKey) -> wgpu::RenderPipeline;
-    fill_pipelines: get_fill_pipeline / put_fill_pipeline (key: UberKey) -> wgpu::RenderPipeline;
+    uber_pipelines: get_uber_pipeline / put_uber_pipeline (key: UberPipelineKey) -> rune_gpu::RenderPipeline;
+    fill_pipelines: get_fill_pipeline / put_fill_pipeline (key: UberKey) -> rune_gpu::RenderPipeline;
     lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_atlas_shaders: get_lcd_atlas_shader / put_lcd_atlas_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> CachedLcdPipelines;
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-    pinned: get_pinned / put_pinned (format: wgpu::TextureFormat, precompiled: bool) -> Vec<Option<wgpu::RenderPipeline>>;
-    layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
-    backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: wgpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
+    pinned: get_pinned / put_pinned (format: rune_gpu::TextureFormat, precompiled: bool) -> Vec<Option<rune_gpu::RenderPipeline>>;
+    layer_blur: get_layer_blur / put_layer_blur (format: rune_gpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
+    backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
-    backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
-    backdrop_blit: get_backdrop_blit / put_backdrop_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: rune_gpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
+    backdrop_blit: get_backdrop_blit / put_backdrop_blit (format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
     #[cfg(not(target_arch = "wasm32"))]
-    csd_corners: get_csd_corners / put_csd_corners (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    damage_blit: get_damage_blit / put_damage_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
-    damage_clear: get_damage_clear / put_damage_clear (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
+    csd_corners: get_csd_corners / put_csd_corners (format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    damage_blit: get_damage_blit / put_damage_blit (format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
+    damage_clear: get_damage_clear / put_damage_clear (format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline;
     surface_alpha_base: get_surface_alpha_base / put_surface_alpha_base (precompiled: bool) -> SurfaceAlphaBase;
-    surface_alpha: get_surface_alpha / put_surface_alpha (format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
+    surface_alpha: get_surface_alpha / put_surface_alpha (format: rune_gpu::TextureFormat, precompiled: bool) -> rune_gpu::RenderPipeline;
     =>
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: get_csd_corners_shader / put_csd_corners_shader -> dxbc::TrackedShader;
@@ -374,7 +374,7 @@ pub struct DevicePipelineCache {
     store: Mutex<Store>,
     #[cfg(target_os = "windows")]
     shader_builds: std::sync::RwLock<()>,
-    pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
+    pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>,
     fill_coordinator: fill_coord::FillPipelineCoordinator,
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
@@ -526,7 +526,7 @@ impl DevicePipelineCache {
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pub(crate) fn pinned_coordinator(
         &self,
-    ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>> {
+    ) -> Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>> {
         Arc::clone(&self.pinned_coordinator)
     }
 
@@ -537,10 +537,10 @@ impl DevicePipelineCache {
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pub(crate) fn put_pinned_returning_displaced(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         precompiled: bool,
-        value: Vec<Option<wgpu::RenderPipeline>>,
-    ) -> crate::variant::coord::PublishOutcome<Vec<Option<wgpu::RenderPipeline>>> {
+        value: Vec<Option<rune_gpu::RenderPipeline>>,
+    ) -> crate::variant::coord::PublishOutcome<Vec<Option<rune_gpu::RenderPipeline>>> {
         let mut value = Some(value);
         match self.write(|s| {
             s.note_compiled();
@@ -688,7 +688,7 @@ pub struct DevicePipelineGuard {
 }
 
 impl DevicePipelineGuard {
-    pub fn register(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+    pub fn register(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Self {
         #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
         let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
@@ -778,7 +778,7 @@ pub fn evict_by_id(id: Option<DeviceId>) {
 
 /// Returns the active, non-evicted per-device built-in pipeline cache for `device`, if `device`
 /// belongs to a live registered `Gpu` and no bypass scope is active.
-pub fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
+pub fn for_device(device: &rune_gpu::Device) -> Option<CacheHandle> {
     if bypass_for_test() || is_bypassed() {
         return None;
     }
@@ -794,7 +794,7 @@ pub fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
 
 /// Test-only: whether `device` currently has an active entry in the global registry.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn is_registered(device: &wgpu::Device) -> bool {
+pub fn is_registered(device: &rune_gpu::Device) -> bool {
     let Some(id) = DeviceId::of(device) else { return false };
     with_registry(|reg| reg.iter().any(|(k, weak)| *k == id && weak.upgrade().is_some_and(|c| !c.is_evicted())))
 }

@@ -6,7 +6,8 @@ use crate::app::Shared;
 use crate::machine::Attempt;
 
 #[cfg(target_os = "ios")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 #[cfg(target_os = "ios")]
 use super::ios;
@@ -115,6 +116,8 @@ pub(crate) struct MenuGuard {
     core: Weak<HubCore>,
     /// Whether the bar holds this guard's items.
     placed: Placed,
+    /// Last `HubCore::app_menu_title_gen` synced into `RuntimeCore` (`Cx::app_menu_title`).
+    synced_app_menu_title_gen: u64,
     /// This guard's name in the process-wide menu bar (`BAR` on macOS, `ACTIVE` on iOS); `0`
     /// until the first hooked `drain` or `claim`.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -158,6 +161,7 @@ impl MenuGuard {
         Self {
             core: Arc::downgrade(core),
             placed: Placed::Fresh,
+            synced_app_menu_title_gen: 0,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             id: 0,
             #[cfg(target_os = "windows")]
@@ -419,6 +423,28 @@ impl MenuGuard {
         }
     }
 
+    /// Syncs any changed `App::app_menu_title` / `AppHandle::set_app_menu_title` value into
+    /// `runtime_core` (`Cx::app_menu_title`), returning `true` when it marked the view dirty.
+    pub(crate) fn sync_app_menu_title(
+        &mut self,
+        runtime_core: &mut crate::runtime::RuntimeCore,
+    ) -> bool {
+        let Some(core) = self.core.upgrade() else {
+            return false;
+        };
+        if core.app_menu_title_gen.load(Ordering::Acquire) == self.synced_app_menu_title_gen {
+            return false;
+        }
+        let title = {
+            let state = crate::sync::lock_unpoisoned(&core.state);
+            self.synced_app_menu_title_gen = core.app_menu_title_gen.load(Ordering::Acquire);
+            state.app_menu_title.clone()
+        };
+        let before = runtime_core.needs_commit();
+        runtime_core.set_app_menu_title(title.as_deref());
+        !before && runtime_core.needs_commit()
+    }
+
     pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
         hooks::register_native_menu();
         let Some(core) = self.core.upgrade() else { return Err(MenuError::NotRunning) };
@@ -505,6 +531,8 @@ impl MenuGuard {
         let state = crate::sync::lock_unpoisoned(&core.state);
         if matches!(self.placed, Placed::Synced(at) if at == state.revision.current()) { return; }
         let (descriptions, revision, headless) = (state.descriptions.clone(), state.revision.current(), state.presence.headless());
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        let app_menu_title = state.app_menu_title.clone();
         drop(state);
         // When `NATIVE_MENU_HOOK` registers lazily after window startup (for example via a
         // runtime `AppHandle::set_menu` under `default-features = false`), replay the skipped
@@ -574,7 +602,7 @@ impl MenuGuard {
                 else {
                     return Ok(());
                 };
-                native.set(&descriptions, make_sink())
+                native.set(&descriptions, app_menu_title.as_deref(), make_sink())
             }
             #[cfg(all(target_os = "linux", feature = "dbus"))]
             {
@@ -585,7 +613,7 @@ impl MenuGuard {
                 else {
                     return Ok(());
                 };
-                native.set(&descriptions, make_sink())
+                native.set(&descriptions, app_menu_title.as_deref(), make_sink())
             }
             #[cfg(not(any(
                 target_os = "macos",
