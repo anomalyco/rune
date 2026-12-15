@@ -170,15 +170,14 @@ mod mac {
         if ok { println!("PASS {name}"); } else { println!("FAIL {name}: {detail}"); *FAILED.lock().unwrap() = true; }
     }
 
-    fn class_name(o: &AnyObject) -> String {
-        // SAFETY: `o` is a live Objective-C object; `class_getName` returns a static NUL-terminated name.
-        unsafe { std::ffi::CStr::from_ptr(class_getName(object_getClass(o))).to_string_lossy().into_owned() }
-    }
-
     fn metal_layer(layer: &AnyObject) -> Option<Retained<AnyObject>> {
-        // SAFETY: CALayer reads on the main thread; returned objects are `+0` and retained before returning.
+        let metal_cls = lookup_class(c"CAMetalLayer")?;
+        // SAFETY: CALayer reads and `isKindOfClass:` on the main thread; returned objects are `+0` and retained before returning.
         unsafe {
-            if class_name(layer).contains("MetalLayer") { return Retained::retain_raw(std::ptr::from_ref(layer).cast_mut()); }
+            let is_metal: BOOL = msg_send![layer, isKindOfClass: std::ptr::from_ref(metal_cls)];
+            if from_objc_bool(is_metal) {
+                return Retained::retain_raw(std::ptr::from_ref(layer).cast_mut());
+            }
             let subs: *mut AnyObject = msg_send![layer, sublayers];
             if subs.is_null() { return None; }
             let count: usize = msg_send![subs, count];
