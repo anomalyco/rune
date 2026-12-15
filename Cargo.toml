@@ -131,7 +131,7 @@ default-members = [
     "crates/rune-window",
     "themes/opencode",
 ]
-exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/resvg", "vendor/usvg", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on

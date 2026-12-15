@@ -6,7 +6,7 @@ license.workspace = true
 description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
-default = ["gles", "media", "metal-backend", "metal-wgsl-compiler", "wgpu-metal-fallback", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
+default = ["gles", "media", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "wgpu-metal-fallback", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
 # A measuring build's heap dumps (`procwatch`'s `alloc-sites`) also list renderer GPU pool allocations.
 alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
@@ -19,8 +19,18 @@ gles = ["rune-gpu/gles"]
 media = ["dep:rune-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
 metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
+# Apple: opt-in direct native Metal backend (`cfg(direct_metal)`).
+direct-metal = ["metal-backend"]
+# Windows: opt-in direct static DX12 backend (`cfg(direct_dx12)`), forwarded to `rune-gpu/direct-dx12`.
+direct-dx12 = ["rune-gpu/direct-dx12"]
+# Linux/Android: opt-in direct static Vulkan backend (`cfg(direct_vulkan)`).
+direct-vulkan = []
+# Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
+# Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),
+# `rune-render` emits `"b3:<64-hex>"` sentinels instead of raw WGSL source strings.
+wgsl-compiler = []
 # macOS and iOS: runtime WGSL->MSL translation via `naga` on Rune's native Metal backend.
-metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["wgpu/counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.

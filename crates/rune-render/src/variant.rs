@@ -170,23 +170,34 @@ pub const fn should_build_vulkan_pinned(backend: wgpu::Backend, device_type: wgp
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
 const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
 
-/// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`). Vertex stage is unchanged.
+/// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`), or its pre-hashed
+/// `"b3:<64-hex>"` sentinel on lean direct native builds. Vertex stage is unchanged.
 pub fn pinned_wgsl(kind: u32) -> Option<String> {
+    if let Some(sentinel) = super::uber_wgsl::pinned_windfoil_sentinel(kind) {
+        return Some(sentinel.to_owned());
+    }
     let windfoil = windfoil_wgsl();
     (windfoil.matches(PINNED_OFF).count() == 1).then(|| windfoil.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
 /// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free
-/// atlas glyphs (DX12 and Vulkan) and non-glyph pinned pipelines.
+/// atlas glyphs (DX12 and Vulkan) and non-glyph pinned pipelines (or its pre-hashed
+/// `"b3:<64-hex>"` sentinel on lean direct native builds).
 pub fn pinned_classic_wgsl(kind: u32) -> Option<String> {
+    if let Some(sentinel) = super::uber_wgsl::pinned_classic_sentinel(kind) {
+        return Some(sentinel.to_owned());
+    }
     let classic = super::uber_wgsl::classic();
     (classic.matches(PINNED_OFF).count() == 1).then(|| classic.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
 /// BLAKE3 of the WGSL for one [`DxbcPinnedSpec`] (`pinned_classic_wgsl` when `spec.classic`, else
-/// `pinned_wgsl`, with `\r\n` normalised to `\n`).
+/// `pinned_wgsl`, decoding `"b3:<64-hex>"` sentinels directly and normalizing `\r\n` to `\n`).
 pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
     let wgsl = if spec.classic { pinned_classic_wgsl(spec.kind) } else { pinned_wgsl(spec.kind) }?;
+    if let Some(hex) = wgsl.strip_prefix("b3:") && hex.len() == 64 {
+        return Some(hex.to_owned());
+    }
     let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
     Some(rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string())
 }
@@ -195,8 +206,12 @@ pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
 const SUBPIXEL_OFF: &str = shader_consts::OUTLINE_SUBPIXEL_OFF_DECL;
 
 /// The subpixel variant's WGSL: Windfoil's, with subpixel outline coverage and its fragment
-/// entry blending by a second output. Only this variant pays for the three coverages.
+/// entry blending by a second output (or its pre-hashed `"b3:<64-hex>"` sentinel on lean direct
+/// native builds). Only this variant pays for the three coverages.
 pub fn dual_wgsl() -> Option<String> {
+    if let Some(sentinel) = super::uber_wgsl::dual_sentinel() {
+        return Some(sentinel.to_owned());
+    }
     let windfoil = windfoil_wgsl();
     let marked = windfoil.matches(FS_ENTRY).count() == 1 && windfoil.matches(SUBPIXEL_OFF).count() == 1;
     marked.then(|| {
