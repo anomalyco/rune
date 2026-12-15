@@ -255,8 +255,8 @@ mod continuous_gesture_commits {
     use std::rc::Rc;
 
     use rune::{
-        Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, RotateEvent, Runtime,
-        Spring, Tx, WheelEvent, col, el,
+        App, AppSpec, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, RotateEvent,
+        Runtime, Spring, Tx, WheelEvent, col, el,
     };
 
     const DT: f64 = 1.0 / 60.0;
@@ -267,6 +267,9 @@ mod continuous_gesture_commits {
         Default,
         Animated,
         AnimatedThenInstant,
+        Instant,
+        Settle,
+        AnimatedAndRequestPoll,
     }
 
     struct State {
@@ -291,10 +294,6 @@ mod continuous_gesture_commits {
 
     fn apply(s: &mut State, tx: &mut Tx) -> bool {
         s.gesture_calls += 1;
-        if !s.take {
-            return false;
-        }
-        s.shift += 100.0;
         match s.ask {
             MotionAsk::Default => {}
             MotionAsk::Animated => tx.animated(),
@@ -302,7 +301,17 @@ mod continuous_gesture_commits {
                 tx.animated();
                 tx.instant();
             }
+            MotionAsk::Instant => tx.instant(),
+            MotionAsk::Settle => tx.settle(),
+            MotionAsk::AnimatedAndRequestPoll => {
+                tx.animated();
+                tx.request_poll();
+            }
         }
+        if !s.take {
+            return false;
+        }
+        s.shift += 100.0;
         true
     }
 
@@ -658,5 +667,113 @@ mod continuous_gesture_commits {
             200.0,
             "outer consuming precise on_wheel must still snap after inner declined"
         );
+    }
+
+    #[test]
+    fn declined_gesture_calling_instant_settle_or_animated_does_not_leak_commit_motion() {
+        let cases: [(&str, fn(&mut Runtime<State>)); 4] = [
+            ("precise on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(0.0, -40.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .precise(true),
+                );
+            }),
+            ("touch on_wheel", |rt| {
+                rt.wheel_event(
+                    WheelEvent::new(40.0, 0.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved)
+                        .touch(true),
+                );
+            }),
+            ("on_magnify", |rt| {
+                rt.magnify_event(
+                    MagnifyEvent::new(0.5)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+            ("on_rotate", |rt| {
+                rt.rotate_event(
+                    RotateEvent::new(30.0)
+                        .at(100.0, 100.0)
+                        .phase(GesturePhase::Moved),
+                );
+            }),
+        ];
+
+        // 1. Declining after `tx.instant()` or `tx.settle()` must not snap a sibling animated
+        //    commit or land an already-running spring.
+        for (label, send) in cases {
+            let mut rt = runtime(State {
+                take: false,
+                ask: MotionAsk::Instant,
+                ..State::default()
+            });
+            send(&mut rt);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(DT);
+            assert_eq!(rt.state.gesture_calls, 1, "{label} declined after tx.instant()");
+            assert_eq!(rt.state.key_calls, 1);
+            let w = pane_w(&rt);
+            assert!(
+                w > 100.0 && w < 200.0,
+                "declined {label} calling tx.instant() must not snap sibling commit: {w}"
+            );
+
+            let mut rt = runtime(State {
+                take: false,
+                ask: MotionAsk::Settle,
+                ..State::default()
+            });
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(DT);
+            let w0 = pane_w(&rt);
+            assert!(w0 > 100.0 && w0 < 200.0, "initial spring running: {w0}");
+            send(&mut rt);
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            rt.frame(DT);
+            assert_eq!(rt.state.gesture_calls, 1, "{label} declined after tx.settle()");
+            assert_eq!(rt.state.key_calls, 2);
+            let w1 = pane_w(&rt);
+            assert!(
+                w1 > w0 && w1 < 300.0,
+                "declined {label} calling tx.settle() must not land running spring or snap sibling commit: {w0} -> {w1}"
+            );
+
+            // 2. Declining after `tx.animated()` must restore `tx.asked_motion` so a same-frame
+            //    unprompted poll commit under `App::headless_runtime` (`motion_needs_cause`)
+            //    still snaps rather than animating.
+            let mut app_rt = App::new(AppSpec::new(
+                "DeclineAnimated",
+                (600.0, 300.0),
+                || State {
+                    take: false,
+                    ask: MotionAsk::AnimatedAndRequestPoll,
+                    ..State::default()
+                },
+                view,
+            ))
+            .headless_runtime((600.0, 300.0), Env::new(true, 1.0));
+            app_rt.poll = Some(|s, _, _| {
+                if s.gesture_calls > 0 && s.shift == 0.0 {
+                    s.shift += 100.0;
+                    true
+                } else {
+                    false
+                }
+            });
+            app_rt.frame(0.0);
+            send(&mut app_rt);
+            app_rt.frame(DT);
+            assert_eq!(app_rt.state.gesture_calls, 1, "{label} declined after tx.animated()");
+            assert_eq!(
+                pane_w(&app_rt),
+                200.0,
+                "declined {label} calling tx.animated() must not leak asked_motion into unprompted poll commit"
+            );
+        }
     }
 }

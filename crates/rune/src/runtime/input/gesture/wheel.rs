@@ -567,10 +567,10 @@ impl RuntimeCore {
         tx.live_only = false;
         tx.local_only = false;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
-        let prev_asked = std::mem::take(&mut tx.asked_motion);
+        let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let changed = Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx);
-        finish_gesture_motion(tx, changed, wheel_snaps(ev), prev_asked);
+        finish_gesture_motion(tx, changed, wheel_snaps(ev), prev);
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
         }
@@ -595,12 +595,12 @@ impl RuntimeCore {
     ) -> Option<bool> {
         let (i, f) = self.gesture_handler(path, |g| g.wheel.clone())?;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
-        let prev_asked = std::mem::take(&mut tx.asked_motion);
+        let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), WheelEvent { x, y, ..ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
         let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
-        finish_gesture_motion(tx, took, wheel_snaps(ev), prev_asked);
+        finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {
             tx.local_only = true;
         }
