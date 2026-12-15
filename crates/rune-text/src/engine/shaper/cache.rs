@@ -1,0 +1,296 @@
+//! Borrowed lookup keys (`InstanceKeyRef`, `PlanKeyRef`, `MetricsKeyRef`) and bounded
+//! [`SmallLru`] cache backing [`super::Shaper`].
+//!
+//! Cache hits and in-place overwrites compare borrowed stack slices directly against owned
+//! entries without allocating temporary `Vec` or `String` keys; owned keys are materialized
+//! solely on cache misses or new insertions.
+
+#![forbid(unsafe_code)]
+
+use super::super::Variation;
+
+/// Borrowed, stack-only `Copy` key capable of matching a stored owned key without heap
+/// allocation and materializing the owned form solely on cache miss / insertion.
+pub(super) trait LookupKey<Owned>: Copy {
+    fn matches(self, stored: &Owned) -> bool;
+    fn to_owned_key(self) -> Owned;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DataKey {
+    pub(super) blob_id: u64,
+    pub(super) index: u32,
+}
+
+impl LookupKey<DataKey> for DataKey {
+    #[inline]
+    fn matches(self, stored: &DataKey) -> bool {
+        self == *stored
+    }
+
+    #[inline]
+    fn to_owned_key(self) -> DataKey {
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct InstanceKey {
+    pub(super) blob_id: u64,
+    pub(super) index: u32,
+    pub(super) synth_bits: Vec<([u8; 4], u32)>,
+    pub(super) var_bits: Vec<([u8; 4], u32)>,
+}
+
+impl InstanceKey {
+    pub(super) fn heap_bytes(&self) -> usize {
+        (self.synth_bits.capacity() + self.var_bits.capacity())
+            * std::mem::size_of::<([u8; 4], u32)>()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InstanceKeyRef<'a> {
+    pub(super) blob_id: u64,
+    pub(super) index: u32,
+    pub(super) synth: &'a [([u8; 4], f32)],
+    pub(super) vars: &'a [Variation],
+}
+
+impl LookupKey<InstanceKey> for InstanceKeyRef<'_> {
+    #[inline]
+    fn matches(self, stored: &InstanceKey) -> bool {
+        self.blob_id == stored.blob_id
+            && self.index == stored.index
+            && self.synth.len() == stored.synth_bits.len()
+            && self.vars.len() == stored.var_bits.len()
+            && self
+                .synth
+                .iter()
+                .zip(stored.synth_bits.iter())
+                .all(|(&(tag, val), &(st, sb))| tag == st && val.to_bits() == sb)
+            && self
+                .vars
+                .iter()
+                .zip(stored.var_bits.iter())
+                .all(|(v, &(st, sb))| v.tag == st && v.value.to_bits() == sb)
+    }
+
+    fn to_owned_key(self) -> InstanceKey {
+        #[cfg(test)]
+        test_counters::note_instance_owned();
+        InstanceKey {
+            blob_id: self.blob_id,
+            index: self.index,
+            synth_bits: self.synth.iter().map(|&(t, v)| (t, v.to_bits())).collect(),
+            var_bits: self.vars.iter().map(|v| (v.tag, v.value.to_bits())).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PlanKey {
+    pub(super) instance: InstanceKey,
+    pub(super) dir: u8,
+    pub(super) script: [u8; 4],
+    pub(super) lang: Option<String>,
+    pub(super) features: Vec<([u8; 4], u32)>,
+}
+
+impl PlanKey {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.instance.heap_bytes()
+            + self.lang.as_ref().map_or(0, String::capacity)
+            + self.features.capacity() * std::mem::size_of::<([u8; 4], u32)>()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlanKeyRef<'a> {
+    pub(super) instance: InstanceKeyRef<'a>,
+    pub(super) dir: u8,
+    pub(super) script: [u8; 4],
+    pub(super) lang: Option<&'a str>,
+    pub(super) features: &'a [harfrust::Feature],
+}
+
+impl LookupKey<PlanKey> for PlanKeyRef<'_> {
+    #[inline]
+    fn matches(self, stored: &PlanKey) -> bool {
+        self.dir == stored.dir
+            && self.script == stored.script
+            && self.lang == stored.lang.as_deref()
+            && self.features.len() == stored.features.len()
+            && self.instance.matches(&stored.instance)
+            && self
+                .features
+                .iter()
+                .zip(stored.features.iter())
+                .all(|(f, &(st, sv))| f.tag.into_bytes() == st && f.value == sv)
+    }
+
+    fn to_owned_key(self) -> PlanKey {
+        #[cfg(test)]
+        test_counters::note_plan_owned();
+        PlanKey {
+            instance: self.instance.to_owned_key(),
+            dir: self.dir,
+            script: self.script,
+            lang: self.lang.map(str::to_owned),
+            features: self.features.iter().map(|f| (f.tag.into_bytes(), f.value)).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MetricsKey {
+    pub(super) blob_id: u64,
+    pub(super) index: u32,
+    pub(super) size_bits: u32,
+    pub(super) coords: Vec<i16>,
+}
+
+impl MetricsKey {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.coords.capacity() * std::mem::size_of::<i16>()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MetricsKeyRef<'a> {
+    pub(super) blob_id: u64,
+    pub(super) index: u32,
+    pub(super) size_bits: u32,
+    pub(super) coords: &'a [harfrust::NormalizedCoord],
+}
+
+impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
+    #[inline]
+    fn matches(self, stored: &MetricsKey) -> bool {
+        self.blob_id == stored.blob_id
+            && self.index == stored.index
+            && self.size_bits == stored.size_bits
+            && self.coords.len() == stored.coords.len()
+            && self
+                .coords
+                .iter()
+                .zip(stored.coords.iter())
+                .all(|(c, &st)| c.to_bits() == st)
+    }
+
+    fn to_owned_key(self) -> MetricsKey {
+        #[cfg(test)]
+        test_counters::note_metrics_owned();
+        MetricsKey {
+            blob_id: self.blob_id,
+            index: self.index,
+            size_bits: self.size_bits,
+            coords: self.coords.iter().map(|c| c.to_bits()).collect(),
+        }
+    }
+}
+
+pub(super) struct SmallLru<K, V> {
+    pub(super) entries: Vec<(K, V)>,
+    cap: usize,
+}
+
+impl<K, V> SmallLru<K, V> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self { entries: Vec::with_capacity(cap.min(16)), cap }
+    }
+
+    pub(super) fn get_mut<Q: LookupKey<K>>(&mut self, key: Q) -> Option<&mut V> {
+        let pos = self.entries.iter().position(|(k, _)| key.matches(k))?;
+        if pos > 0 {
+            let item = self.entries.remove(pos);
+            self.entries.insert(0, item);
+        }
+        Some(&mut self.entries[0].1)
+    }
+
+    pub(super) fn get_or_insert_with<Q: LookupKey<K>>(
+        &mut self,
+        key: Q,
+        f: impl FnOnce() -> V,
+    ) -> (&mut V, bool) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| key.matches(k)) {
+            if pos > 0 {
+                let item = self.entries.remove(pos);
+                self.entries.insert(0, item);
+            }
+            return (&mut self.entries[0].1, false);
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (key.to_owned_key(), f()));
+        (&mut self.entries[0].1, true)
+    }
+
+    pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| key.matches(k)) {
+            self.entries[pos].1 = val;
+            if pos > 0 {
+                let item = self.entries.remove(pos);
+                self.entries.insert(0, item);
+            }
+            return;
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (key.to_owned_key(), val));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_counters {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct KeyMaterializations {
+        pub(super) instance: usize,
+        pub(super) plan: usize,
+        pub(super) metrics: usize,
+    }
+
+    thread_local! {
+        static INSTANCE_OWNED: Cell<usize> = const { Cell::new(0) };
+        static PLAN_OWNED: Cell<usize> = const { Cell::new(0) };
+        static METRICS_OWNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_instance_owned() {
+        INSTANCE_OWNED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn note_plan_owned() {
+        PLAN_OWNED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn note_metrics_owned() {
+        METRICS_OWNED.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn snapshot() -> KeyMaterializations {
+        KeyMaterializations {
+            instance: INSTANCE_OWNED.with(Cell::get),
+            plan: PLAN_OWNED.with(Cell::get),
+            metrics: METRICS_OWNED.with(Cell::get),
+        }
+    }
+
+    pub(super) fn delta(before: KeyMaterializations) -> KeyMaterializations {
+        let after = snapshot();
+        KeyMaterializations {
+            instance: after.instance.saturating_sub(before.instance),
+            plan: after.plan.saturating_sub(before.plan),
+            metrics: after.metrics.saturating_sub(before.metrics),
+        }
+    }
+}
