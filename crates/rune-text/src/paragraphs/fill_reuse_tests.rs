@@ -855,6 +855,26 @@ fn resize_reuse_slot_protection_exclusions_partial_fill_and_gauge_cleanup() {
     assert!(Rc::ptr_eq(&w_res.paragraphs[10].layout, &w_res.paragraphs[11].layout), "plain rows without line_widgets share");
 
     // 3. Partial-fill (`waiting() == true`) resize `cache_cost_fast` parity & clean tracker/gauge release.
+    run_partial_fill_resize_gauge_check(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let exe = std::env::current_exe().expect("test binary path");
+        let child = std::process::Command::new(&exe)
+            .args(["paragraphs::fill_reuse_tests::child_partial_fill_resize_layouts_gauge_zero", "--exact", "--nocapture"])
+            .env(REBREAK_GAUGE_CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated gauge child test");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && stdout.contains("1 passed"), "isolated LAYOUTS_GAUGE child failed:\n{stdout}\n{stderr}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const REBREAK_GAUGE_CHILD_ENV: &str = "RUNE_TEXT_TEST_REBREAK_GAUGE_CHILD";
+
+fn run_partial_fill_resize_gauge_check(isolated_process: bool) {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let part_lines: Vec<String> = (0..120)
         .map(|i| match i {
             0..4 => format!("hdr {i}"),
@@ -882,9 +902,9 @@ fn resize_reuse_slot_protection_exclusions_partial_fill_and_gauge_cleanup() {
     assert!(resized_p.waiting(), "partial-fill resize at 644 must keep waiting tail runs");
     assert!(Rc::ptr_eq(&resized_p.paragraphs[4].layout, &resized_p.paragraphs[23].layout), "partial-fill resize keeps shared rows");
     assert_eq!(resized_p.cache_cost_fast(), resized_p.cache_cost_parts_uncounted().0, "partial-fill resize cache_cost_fast parity");
-    let active_bytes = ts_p.paragraphs.tracked_active_bytes();
-    assert!(active_bytes > 0);
     if procwatch::gauges_enabled() {
+        let active_bytes = ts_p.paragraphs.tracked_active_bytes();
+        assert!(active_bytes > 0);
         assert!(crate::layout::cache::LAYOUTS_GAUGE.get() >= active_bytes as i64);
     }
     drop(resized_p);
@@ -896,4 +916,21 @@ fn resize_reuse_slot_protection_exclusions_partial_fill_and_gauge_cleanup() {
     assert_eq!(ts_p.paragraphs.detached_bytes(), 0);
     assert_eq!(ts_p.paragraphs.detached_count(), 0);
     assert_eq!(ts_p.paragraphs.detached_gauge_bytes(), 0);
+    if isolated_process && procwatch::gauges_enabled() {
+        let empty_map_bytes = (ts_p.paragraphs.map_bytes() + ts_p.layouts.map_bytes()) as i64;
+        assert_eq!(crate::layout::cache::LAYOUTS_GAUGE.get(), empty_map_bytes, "only empty cache maps remain before drop");
+    }
+    drop(ts_p);
+    if isolated_process {
+        assert_eq!(crate::layout::cache::LAYOUTS_GAUGE.get(), 0, "process-wide LAYOUTS_GAUGE must return to 0 after clear and drop");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn child_partial_fill_resize_layouts_gauge_zero() {
+    if std::env::var_os(REBREAK_GAUGE_CHILD_ENV).is_none() {
+        return;
+    }
+    run_partial_fill_resize_gauge_check(true);
 }

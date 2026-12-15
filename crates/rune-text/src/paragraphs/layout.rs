@@ -535,11 +535,16 @@ impl TextSystem {
                     }
                 }
                 let para_widgets = &sorted_widgets[para_w_start..w_cursor];
-                let plain_shareable = rebreak_reuse::is_plain_shareable_row(
-                    can_share_blank, spec, &layout_spans, layout_disjoint, block, para_indent, para_ll, &isolates, para_widgets, a, b,
-                );
-                let blank_eligible = plain_shareable && a == b && flow == Flow::Ltr;
-                let rebreak_shareable = plain_shareable && !pretty_active && a < b;
+                let check_plain_shareable = || {
+                    rebreak_reuse::is_plain_shareable_row(
+                        can_share_blank, spec, &layout_spans, layout_disjoint, block, para_indent, para_ll, &isolates, para_widgets, a, b,
+                    )
+                };
+                let blank_eligible = a == b && flow == Flow::Ltr && check_plain_shareable();
+                let rebreak_shareable = a < b
+                    && !pretty_active
+                    && again.is_some_and(|o| Rc::strong_count(&o.layout) > 1)
+                    && check_plain_shareable();
                 let words = &content[a..b];
                 let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
                     if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }
