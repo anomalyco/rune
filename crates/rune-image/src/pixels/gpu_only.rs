@@ -127,10 +127,10 @@ impl GpuOnlyRgbaBytes {
 
     /// Drops this uploaded buffer from its owning [`super::Pixels`] handle if that handle still
     /// points to this exact allocation, freeing the CPU bytes and gauge lease outside locks.
-    pub(crate) fn release(self: &Arc<Self>) {
-        if let Some(inner) = self.owner.upgrade() {
-            inner.release_gpu_only_rgba(self);
-        }
+    pub(crate) fn release(self: &Arc<Self>) -> Option<Arc<FrameInner>> {
+        let inner = self.owner.upgrade()?;
+        inner.release_gpu_only_rgba(self);
+        Some(inner)
     }
 
     #[cfg(test)]
