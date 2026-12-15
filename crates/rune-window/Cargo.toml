@@ -1,0 +1,24 @@
+[package]
+name = "rune-window"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "First-party windowing foundation for Rune: DPI geometry, cursors, icons, keyboard and scancode tables, window and event types, platform extension traits, and backend contracts."
+
+[features]
+default = []
+macos = []
+windows = []
+wayland = []
+wayland-dlopen = ["wayland"]
+x11 = []
+web = []
+
+[dependencies]
+bitflags = "2"
+log = "0.4"
+raw-window-handle = "0.6"
+rune-core = { workspace = true }
+
+[lints]
+workspace = true

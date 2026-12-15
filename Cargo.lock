@@ -4851,6 +4851,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-window"
+version = "0.0.1"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "raw-window-handle",
+ "rune-core",
+]
+
+[[package]]
 name = "rune-www"
 version = "0.0.1"
 dependencies = [
