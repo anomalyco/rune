@@ -5,12 +5,13 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::platform::embed_frame::EmbedSurfaceEvent;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
 use crate::tooling::{AppSpec, runtime_for_configured};
 
-use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
+use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
 static SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
 
@@ -112,7 +113,7 @@ impl LayerHostCore {
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }
             .map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
-            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+            gpu, surface, layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
     }
 
@@ -128,9 +129,108 @@ impl LayerHostCore {
         }
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
+        if self.gpu.is_lost() {
+            // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+            return unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, true) };
+        }
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
         let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&self.gpu.instance, layer) }?;
-        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+        self.attach_surface(rt, surface, layer, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+    }
+
+    /// Acquires a fresh shared Metal GPU, recreates and configures a `wgpu::Surface` on `layer`,
+    /// rebuilds `self.renderer`, resets `self.damage`, invalidates GPU-resident text/image
+    /// atlases, and syncs `rt.set_outline_gliding`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid, non-null `CAMetalLayer` pointer outliving the attached surface
+    /// (until `detach_surface` or drop) on a thread allowed to touch that layer.
+    unsafe fn replace_lost_gpu_for_layer(
+        &mut self,
+        rt: &mut RuntimeCore,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+        update_viewport: bool,
+    ) -> Result<(), String> {
+        let gpu = shared_gpu()?;
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }?;
+        let srgb_blend = rt.srgb_blend();
+        let wide_color_depth = rt.wide_color_depth();
+        let (config, vp, effective_srgb_blend) = Self::configure_embed_surface(
+            &gpu,
+            &surface,
+            viewport,
+            scale,
+            srgb_blend,
+            self.wide_color,
+            self.wide_color_blend,
+            wide_color_depth,
+            self.transparent,
+            self.frame_latency,
+            "CAMetalLayer has no supported wgpu surface configuration",
+        )
+        .map_err(String::from)?;
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
+        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
+        renderer.attach_gpu(&gpu);
+        renderer.set_srgb_blend(effective_srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            rt.set_srgb_blend(effective_srgb_blend);
+        }
+        rt.set_transparent(self.transparent);
+        if self.transparent {
+            rt.set_subpixel_order(crate::text::SubpixelOrder::Flat);
+        }
+        rt.set_outline_gliding(gpu.outline_gliding());
+        crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
+        rt.invalidate_text_atlas();
+        rt.images.invalidate();
+        self.gpu = gpu;
+        self.renderer = renderer;
+        self.wide_color_depth = wide_color_depth;
+        self.surface = Some(AttachedSurface { surface, config, copy_src: Default::default(), layer });
+        self.damage.reset();
+        self.surface_health.step(EmbedSurfaceEvent::Resized);
+        self.suspended = vp.suspended;
+        if update_viewport {
+            rt.set_viewport(vp.logical, vp.scale);
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_lost_gpu(
+        &mut self,
+        rt: &mut RuntimeCore,
+        target_px: Option<(u32, u32)>,
+    ) -> Result<(), String> {
+        let Some(attached) = self.surface.as_ref() else {
+            return Err("cannot recover lost Apple GPU without an attached CAMetalLayer".into());
+        };
+        let layer = attached.layer;
+        if layer.is_null() {
+            return Err("null CAMetalLayer pointer".into());
+        }
+        let (px_w, px_h) = target_px.unwrap_or((attached.config.width, attached.config.height));
+        if px_w == 0 || px_h == 0 {
+            return Err("cannot recover lost Apple GPU for a zero-sized surface".into());
+        }
+        let scale = if rt.env.scale.is_finite() { rt.env.scale.max(1.0) } else { 1.0 };
+        let viewport = (px_w as f32 / scale, px_h as f32 / scale);
+        // SAFETY: `layer` is the non-owning `CAMetalLayer` pointer stored on `AttachedSurface`
+        // under `from_core_animation_layer` / `attach_core_animation_layer`'s safety contract.
+        unsafe { self.replace_lost_gpu_for_layer(rt, layer, viewport, scale, false) }
+    }
+
+    pub(super) fn try_recover_lost_gpu(&mut self, rt: &mut RuntimeCore, target_px: Option<(u32, u32)>, context: &str) -> bool {
+        match self.recover_lost_gpu(rt, target_px) {
+            Ok(()) => true,
+            Err(error) => {
+                Self::emit_configure_failed(rt, &format!("embedded layer failed to recover lost Apple GPU {context}: {error}"));
+                false
+            }
+        }
     }
 }
 

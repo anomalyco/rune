@@ -242,9 +242,111 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle_
     drop(layer1);
 }
 
+#[test]
+fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw() {
+    crate::testing::on_main();
+}
+
+fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_on_main(
+    _mtm: MainThreadMarker,
+) {
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let fb_only = || -> bool {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+        on.as_bool()
+    };
+    let view = |caret_on: &bool, _: &mut Cx<bool>| -> El {
+        let bg = Color { r: 0.08, g: 0.08, b: 0.1, a: 1.0 };
+        let caret = crate::el()
+            .absolute(200.0, 200.0)
+            .size(2.0, 20.0)
+            .fill(if *caret_on { Color::WHITE } else { bg });
+        crate::el().w_full().h_full().fill(bg).child(caret)
+    };
+    let spec = AppSpec::new("embed-gpu-loss", (240.0, 240.0), || true, view);
+    let layer_ptr = Retained::as_ptr(&layer) as *mut std::ffi::c_void;
+    // SAFETY: `layer` outlives `host` (dropped before `layer`); `on_main` guarantees UI thread.
+    let host = unsafe {
+        LayerHost::from_core_animation_layer(layer_ptr, &spec, true, (240.0, 240.0), 1.0, true, Arc::new(|| {}))
+    };
+    let Ok(mut host) = host else { return };
+
+    let toggle = |host: &mut LayerHost<bool>| {
+        host.runtime_mut().update(|caret_on, tx| {
+            *caret_on = !*caret_on;
+            tx.instant();
+        });
+        assert!(draw_frame(host).drew);
+        host.core.damage.last_drawn()
+    };
+
+    // Reach steady-state partial redraw with framebufferOnly = YES.
+    assert!(draw_frame(&mut host).drew);
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
+    assert!(fb_only());
+
+    // 1. A failed resize configure/recovery must leave attached.config at its last live size.
+    let failed_gpu = Arc::clone(&host.core.gpu);
+    failed_gpu.mark_lost();
+    host.core.surface.as_mut().expect("attached").layer = std::ptr::null_mut();
+    host.resize((300.0, 240.0), 1.0);
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert_eq!(
+        (attached.config.width, attached.config.height),
+        (240, 240),
+        "failed resize must not desynchronize attached.config from the live CAMetalLayer size",
+    );
+    host.core.surface.as_mut().expect("attached").layer = layer_ptr;
+
+    // 2. Simulated GPU loss followed by resize evicts/reacquires shared_gpu(), rebuilds the
+    // renderer and surface at the new size, syncs outline_gliding, and resumes partial redraw.
+    let flipped = !host.core.gpu.outline_gliding();
+    host.runtime_mut().core_mut().set_outline_gliding(flipped);
+    host.resize((260.0, 240.0), 1.0);
+    assert!(!host.core.gpu.is_lost(), "resize must recover from lost shared Metal GPU");
+    assert!(!Arc::ptr_eq(&host.core.gpu, &failed_gpu), "recovery must replace the lost Arc<Gpu>");
+    assert_eq!(
+        host.runtime().outline_gliding(),
+        host.core.gpu.outline_gliding(),
+        "GPU-loss recovery must resync runtime outline_gliding",
+    );
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert_eq!((attached.config.width, attached.config.height), (260, 240));
+    assert_eq!(toggle(&mut host), Some(Err("not armed")));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
+    assert!(fb_only(), "recovered partial redraw must preserve framebufferOnly = YES");
+
+    // 3. Simulated GPU loss observed directly before acquire (without resize) recovers in-frame.
+    let lost_before_acquire = Arc::clone(&host.core.gpu);
+    let flipped = !host.core.gpu.outline_gliding();
+    host.runtime_mut().core_mut().set_outline_gliding(flipped);
+    lost_before_acquire.mark_lost();
+    assert_eq!(toggle(&mut host), Some(Err("not armed")));
+    assert!(!host.core.gpu.is_lost(), "frame acquire must recover from lost shared Metal GPU");
+    assert!(!Arc::ptr_eq(&host.core.gpu, &lost_before_acquire));
+    assert_eq!(host.runtime().outline_gliding(), host.core.gpu.outline_gliding());
+    let attached = host.core.surface.as_ref().expect("attached");
+    assert_eq!((attached.config.width, attached.config.height), (260, 240));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
+    assert!(fb_only());
+
+    drop(host);
+    drop(layer);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur
         => layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur_on_main,
     layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle
         => layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle_on_main,
+    layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw
+        => layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_on_main,
 }
