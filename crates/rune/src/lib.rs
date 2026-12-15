@@ -403,6 +403,8 @@ pub use frame::stage::FrameObservation;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::GpuMeta;
+pub use frame::stage::LayerTargetAllocEvent;
+pub use frame::stage::PipelineBuildEvent;
 pub use frame::stage::RemountBlockerCounts;
 pub use frame::stage::RemountFastPathSnapshot;
 pub use frame::stage::StageBoundary;
@@ -542,6 +544,7 @@ pub use platform::app_icon::{AppIcon, set_app_icon, set_app_icon_choice};
 pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, desktop_setting};
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub use platform::embed;
+pub use platform::foreground::{ForegroundRequest, allow_foreground, bring_window_to_front};
 pub use platform::hour_cycle::system_hour_cycle;
 pub use platform::idle_inhibit::{
     KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,

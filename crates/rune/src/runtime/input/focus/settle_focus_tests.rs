@@ -324,3 +324,55 @@ fn live_only_focus_redirect_and_blur_settle_in_pass_without_remeasure_or_instant
         );
     }
 }
+#[test]
+fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
+    #[derive(Default)]
+    struct State {
+        remove_first: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .size(240.0, 160.0)
+            .child(
+                col()
+                    .key("scope")
+                    .size(220.0, 140.0)
+                    .children((!s.remove_first).then(|| {
+                        btn("first").transition(rune_motion::Transition::opacity())
+                    }))
+                    .child(btn("second"))
+                    .child(btn("third")),
+            )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("first", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+
+    // Unmount "first" with an active exit transition while stepping forward inside "scope".
+    // The exiting tail node sits after live stops in `tree.nodes`, so `lost_from` must ignore it
+    // instead of placing `tab_sort_key` past "second" and "third".
+    rt.update(|s, tx| {
+        s.remove_first = true;
+        tx.animated();
+        tx.focus_next_in("scope", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.key.as_deref() == Some("first")),
+        "unmounted button must remain in the exiting tail during its exit transition"
+    );
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("second"),
+        "focus_next_in must land on the first live stop instead of failing past exiting tail nodes"
+    );
+}

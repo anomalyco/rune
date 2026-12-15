@@ -198,7 +198,8 @@ pub(crate) fn create_render_pipeline_pair(
     fragment: &TrackedShader,
     spec: &RenderPipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
-    crate::pipelines::cache::create_render_pipeline(
+    let precompiled = vertex.precompiled && fragment.precompiled;
+    crate::pipelines::cache::create_render_pipeline_with_meta(
         device,
         &wgpu::RenderPipelineDescriptor {
             label: spec.label,
@@ -224,6 +225,7 @@ pub(crate) fn create_render_pipeline_pair(
             multiview_mask: None,
             cache: spec.cache,
         },
+        precompiled,
     )
 }
 
@@ -237,13 +239,14 @@ pub(crate) fn create_render_pipeline_pair(
 pub struct TrackedShader {
     module: wgpu::ShaderModule,
     ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
+    precompiled: bool,
 }
 
 impl TrackedShader {
     /// Wraps an already-built `wgpu::ShaderModule` (such as precompiled bytecode or test shaders)
     /// without a Vulkan Naga IR guard.
     pub fn untracked(module: wgpu::ShaderModule) -> Self {
-        Self { module, ir_guard: None }
+        Self { module, ir_guard: None, precompiled: true }
     }
 
     /// Creates a WGSL `wgpu::ShaderModule` and binds any captured Vulkan Naga IR to the lifetime
@@ -255,7 +258,7 @@ impl TrackedShader {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             })
         });
-        Self { module, ir_guard: ShaderIrGuard::new(releaser) }
+        Self { module, ir_guard: ShaderIrGuard::new(releaser), precompiled: false }
     }
 
     /// Builds a render pipeline using this shader for both vertex and fragment stages without
@@ -270,7 +273,7 @@ impl TrackedShader {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn with_test_guard(module: wgpu::ShaderModule, ir_guard: Option<std::sync::Arc<ShaderIrGuard>>) -> Self {
-        Self { module, ir_guard }
+        Self { module, ir_guard, precompiled: false }
     }
 
     #[cfg(all(test, any(target_os = "android", target_os = "linux")))]

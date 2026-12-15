@@ -511,6 +511,14 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
+        rt.core_mut().host.foreground_lease.arm();
+        rt
+    }
+
+    /// Creates a runtime owned by a native window, overlay, popup, or web host without arming
+    /// standalone headless foreground capture.
+    pub(crate) fn with_text_hosted(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
     }
 

@@ -198,7 +198,6 @@ PATCHED_VENDOR_CRATES=(
   "wgpu-hal"
   "naga"
   "winit"
-  "sctk-adwaita"
   "parley_engine"
 )
 

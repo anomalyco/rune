@@ -400,6 +400,11 @@ impl Renderer {
                         Kept::Spare(at) => {
                             let s = self.layers.spare.swap_remove(at);
                             self.layers.slabs.reset_slot(s.slab_slot.index());
+                            crate::build_obs::emit_layer_target_allocated(
+                                [s.texture.width(), s.texture.height()],
+                                s.texture.format(),
+                                true,
+                            );
                             s
                         }
                     };
@@ -563,8 +568,14 @@ impl Renderer {
         let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
         let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
         if t.shader.is_none() {
-            t.shader = Some(cache.scratch(device, t.texture.size()));
+            let tex_size = t.texture.size();
+            t.shader = Some(cache.scratch(device, tex_size));
             self.layers.allocations += 1;
+            crate::build_obs::emit_layer_target_allocated(
+                [tex_size.width, tex_size.height],
+                t.texture.format(),
+                false,
+            );
         }
         let draw = &self.layers.pending_shaders[shader_idx];
         t.shader.as_mut().unwrap().prepare(
