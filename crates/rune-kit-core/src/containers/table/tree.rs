@@ -159,6 +159,7 @@ pub(super) struct TreeKeyCtx<S> {
     pub(super) get_mut: GetMutFn<S>,
     pub(super) len: LenFn<S>,
     pub(super) row_id: RowIdFn<S>,
+    pub(super) table_key: String,
     pub(super) nesting: NestingFn<S>,
     pub(super) on_select: Option<RowActFn<S>>,
     pub(super) on_toggle: Option<ToggleFn<S>>,
@@ -196,7 +197,7 @@ pub(super) fn handle_tree_key<S: 'static>(
         }
         TreeGridKeyAction::Move { target } => {
             let id = (h.row_id)(s, target).into_owned();
-            (h.get_mut)(s).move_cursor_to(target, id.clone(), tx);
+            (h.get_mut)(s).move_cursor_to(target, id.clone(), &h.table_key, tx);
             if let Some(f) = &h.on_select {
                 f(s, &id, tx);
             }

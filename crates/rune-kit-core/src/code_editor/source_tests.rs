@@ -787,3 +787,82 @@ fn code_view_and_standalone_gutter_stay_ltr_isolated_under_rtl_root() {
     let g_border = gutter_border_widths(&rtl_g_snap, rg);
     assert!(g_border[1] > 0.0 && g_border[3] == 0.0, "standalone gutter divider must stay on right: {g_border:?}");
 }
+
+#[test]
+fn code_view_unwrapped_by_line_preserves_layout_selection_and_folds() {
+    struct S {
+        src: String,
+        by_line: bool,
+        folds: Vec<FoldRange>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().w(220.0).child(
+            CodeView::new(&s.src)
+                .width(Some(220.0))
+                .wrap(false)
+                .by_line(s.by_line)
+                .folds(&s.folds)
+                .build(&k)
+                .key("cv"),
+        )
+    }
+
+    let long_line = format!("    let wide = \"{}\";", "0123456789".repeat(8));
+    let src = format!("fn main() {{\n{long_line}\n    let tail = 2;\n}}");
+
+    let mut plain_rt = Runtime::new(
+        S { src: src.clone(), by_line: false, folds: Vec::new() },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let mut by_line_rt = Runtime::new(
+        S { src: src.clone(), by_line: true, folds: Vec::new() },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let plain_snap = plain_rt.frame_snapshot(0.0).snapshot;
+    let by_line_snap = by_line_rt.frame_snapshot(0.0).snapshot;
+
+    assert!(find(&by_line_rt, "scroll-x").is_some(), "unwrapped CodeView keeps scroll-x with by_line(true)");
+    let plain_rect = find(&plain_rt, "code").expect("plain code").rect;
+    let by_line_rect = find(&by_line_rt, "code").expect("by_line code").rect;
+    assert!(by_line_rect[2] > 220.0, "unwrapped by_line code must stay single-line wider than 220pt: {by_line_rect:?}");
+    assert!((by_line_rect[2] - plain_rect[2]).abs() < 1.0, "width drift: plain={plain_rect:?} by_line={by_line_rect:?}");
+    assert!((by_line_rect[3] - plain_rect[3]).abs() < 1.0, "height drift: plain={plain_rect:?} by_line={by_line_rect:?}");
+
+    for (idx, expected) in [(0, "fn main() {"), (1, long_line.as_str()), (2, "    let tail = 2;"), (3, "}")] {
+        let (plain_vis, _) = visual_line_text_and_x(&plain_snap, "code", idx);
+        let (bl_vis, _) = visual_line_text_and_x(&by_line_snap, "code", idx);
+        assert_eq!(plain_vis, expected);
+        assert_eq!(bl_vis, expected, "unwrapped by_line line {idx} mismatch");
+    }
+
+    // Selection + copy yields the full source text without ANSI/gutter contamination.
+    let clipboard = rune::clipboard::memory();
+    by_line_rt.use_clipboard(&clipboard);
+    let code_path = find(&by_line_rt, "code").expect("code path").path;
+    by_line_rt.update(move |_, tx| tx.select_all_text(code_path.clone()));
+    by_line_rt.frame(1.0 / 60.0);
+    press_command(&mut by_line_rt, 'c');
+    assert_eq!(clipboard.text().map(|t| t.to_string()).as_deref(), Some(src.as_str()));
+
+    // Collapsing lines 1..=2 updates gutter numbers, rendered visual lines, and text height cleanly.
+    let line_px = Kit::neutral(true).ty.mono.line_px();
+    by_line_rt.update(|s, tx| {
+        s.folds = vec![FoldRange::collapsed(0, 2)];
+        tx.instant();
+    });
+    let folded_snap = by_line_rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert_eq!(find_text(&by_line_rt, "gutter-numbers"), "1\n4");
+    let folded_rect = find(&by_line_rt, "code").expect("folded code").rect;
+    assert!(
+        ((by_line_rect[3] - folded_rect[3]) - 2.0 * line_px).abs() < 1.0,
+        "collapsing 2 lines must reduce height by ~2*line_px: before={by_line_rect:?} after={folded_rect:?}"
+    );
+    assert_eq!(visual_line_text_and_x(&folded_snap, "code", 0).0, "fn main() {");
+    assert_eq!(visual_line_text_and_x(&folded_snap, "code", 1).0, "}");
+}

@@ -63,6 +63,15 @@ impl<S: 'static> LogView<S> {
 
     impl_ansi_view_builders!();
 
+    /// Caps resolved style and decoration entries (`spans + strikes + overlines +
+    /// double_underlines`) emitted **per mounted row** (virtualized rows build on demand in
+    /// arbitrary scroll order), preserving 100% of decoded plain text on each row once its budget
+    /// is exhausted (`None` = unlimited).
+    pub fn span_budget(mut self, budget: usize) -> Self {
+        self.opts.span_budget = Some(budget);
+        self
+    }
+
     /// Marks the active search match at `(retained_line_index, match_byte_start)` (matching
     /// [`AnsiMatch`](super::AnsiMatch)).
     pub fn active_match_at(mut self, target: Option<(usize, usize)>) -> Self {

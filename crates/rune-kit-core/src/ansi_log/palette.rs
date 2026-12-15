@@ -12,6 +12,23 @@ use crate::{Kit, TextRole};
 /// Default bold font weight matching [`Span::bold`].
 pub(super) const DEFAULT_BOLD_WEIGHT: f32 = 600.0;
 
+/// Clamps an explicit bold weight to `100.0..=900.0`, falling back to [`DEFAULT_BOLD_WEIGHT`] for
+/// non-finite values.
+#[inline]
+pub(super) fn clamp_bold_weight(weight: f32) -> f32 {
+    if weight.is_finite() { weight.clamp(100.0, 900.0) } else { DEFAULT_BOLD_WEIGHT }
+}
+
+/// Resolves a view's bold weight: honors an explicit finite override directly (clamped to
+/// `100.0..=900.0`, including weights below `600.0`), else defaults to `600.0.max(base_weight)`.
+#[inline]
+pub(super) fn resolve_bold_weight(explicit: Option<f32>, base_weight: f32) -> f32 {
+    match explicit {
+        Some(w) if w.is_finite() => w.clamp(100.0, 900.0),
+        _ => DEFAULT_BOLD_WEIGHT.max(base_weight),
+    }
+}
+
 /// Default foreground opacity multiplier for dim/faint (`SGR 2`) text.
 pub(super) const DEFAULT_DIM_ALPHA: f32 = 0.62;
 
@@ -91,6 +108,16 @@ impl AnsiResolved {
             && self.strikes.is_empty()
             && self.overlines.is_empty()
             && self.double_underlines.is_empty()
+    }
+
+    /// Total number of resolved style and decoration entries across `spans`, `strikes`,
+    /// `overlines`, and `double_underlines`.
+    #[inline]
+    pub fn entry_count(&self) -> usize {
+        self.spans.len()
+            + self.strikes.len()
+            + self.overlines.len()
+            + self.double_underlines.len()
     }
 }
 
@@ -260,14 +287,22 @@ impl AnsiPalette {
     }
 
     /// Appends the resolved [`Span`] and decoration entries for `run` (shifted by `byte_offset`)
-    /// into `out`.
-    pub(super) fn push_run(&self, run: &AnsiRun, byte_offset: usize, bold_weight: f32, out: &mut AnsiResolved) {
-        if run.start >= run.end || run.style.is_default() {
+    /// into `out`, capping total appended entries against `remaining` when `Some`.
+    pub(super) fn push_run_bounded(
+        &self,
+        run: &AnsiRun,
+        byte_offset: usize,
+        bold_weight: f32,
+        remaining: &mut Option<usize>,
+        out: &mut AnsiResolved,
+    ) {
+        if *remaining == Some(0) || run.start >= run.end || run.style.is_default() {
             return;
         }
         let start = run.start.saturating_add(byte_offset);
         let end = run.end.saturating_add(byte_offset);
         let st = run.style;
+        let bold_weight = clamp_bold_weight(bold_weight);
 
         let raw_fg = st.fg.map(|c| self.resolve(c));
         let raw_bg = st.bg.map(|c| self.resolve(c));
@@ -306,24 +341,31 @@ impl AnsiPalette {
         }
 
         let ul_color = st.underline_color.map(|c| self.resolve(c));
-        match st.underline {
-            AnsiUnderline::None => {}
-            AnsiUnderline::Single => {
-                span = span.underline(ul_color.or(eff_fg).unwrap_or(self.default_fg));
-                has_span = true;
-            }
-            AnsiUnderline::Double => {
-                out.double_underlines.push((start, end, ul_color.or(eff_fg)));
-            }
+        if matches!(st.underline, AnsiUnderline::Single) {
+            span = span.underline(ul_color.or(eff_fg).unwrap_or(self.default_fg));
+            has_span = true;
         }
-        if st.strikethrough {
+
+        let take_slot = |rem: &mut Option<usize>| match rem {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        };
+
+        if has_span && take_slot(remaining) {
+            out.spans.push(span);
+        }
+        if matches!(st.underline, AnsiUnderline::Double) && take_slot(remaining) {
+            out.double_underlines.push((start, end, ul_color.or(eff_fg)));
+        }
+        if st.strikethrough && take_slot(remaining) {
             out.strikes.push((start, end, eff_fg));
         }
-        if st.overline {
+        if st.overline && take_slot(remaining) {
             out.overlines.push((start, end, eff_fg));
-        }
-        if has_span {
-            out.spans.push(span);
         }
     }
 }

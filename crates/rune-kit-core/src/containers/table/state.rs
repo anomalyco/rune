@@ -470,11 +470,11 @@ impl TableState {
     }
 
     /// Moves the cursor and single selection to row `target` (`id`) and scrolls it into view.
-    pub(super) fn move_cursor_to(&mut self, target: usize, id: String, tx: &mut Tx) {
+    pub(super) fn move_cursor_to(&mut self, target: usize, id: String, table_key: &str, tx: &mut Tx) {
         self.cursor_hint.set(target);
         self.anchor_hint.set(target);
         self.select(id.clone());
-        tx.scroll_into_view_in(self.key.clone(), id);
+        tx.scroll_into_view_in(table_key.to_owned(), id);
     }
 
     fn find_at(id: &str, hint: &std::cell::Cell<usize>, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
@@ -531,7 +531,7 @@ impl TableState {
     }
 
     /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
-    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
+    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, table_key: &str, tx: &mut Tx) -> KeyOutcome {
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
             return KeyOutcome::Ignored;
@@ -584,12 +584,12 @@ impl TableState {
             || !self.selected.contains(target_id.as_ref());
         if extend && self.multi {
             self.extend(target, len, id_at);
-            tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
+            tx.scroll_into_view_in(table_key.to_owned(), target_id.into_owned());
         } else {
             self.cursor_hint.set(target);
             self.anchor_hint.set(target);
             let id = target_id.into_owned();
-            tx.scroll_into_view_in(self.key.clone(), id.clone());
+            tx.scroll_into_view_in(table_key.to_owned(), id.clone());
             self.select(id);
         }
         if moved { KeyOutcome::Moved } else { KeyOutcome::Handled }

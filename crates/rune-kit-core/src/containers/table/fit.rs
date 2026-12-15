@@ -104,10 +104,10 @@ impl<S> Clone for FitDoubleClick<S> {
 }
 
 impl<S: 'static> FitDoubleClick<S> {
-    pub(super) fn from_handlers(h: &TableHandlers<S>) -> Self {
-        Self {
-            get: h.get.clone(),
-            get_mut: h.get_mut.clone(),
+    pub(super) fn from_handlers(h: &TableHandlers<S>) -> Option<Self> {
+        Some(Self {
+            get: h.get.clone()?,
+            get_mut: h.get_mut.clone()?,
             len: h.len.clone(),
             row_id: h.row_id.clone(),
             cell: h.cell.clone(),
@@ -116,7 +116,7 @@ impl<S: 'static> FitDoubleClick<S> {
             on_column_fit_with: h.on_column_fit_with.clone(),
             on_column_resize_end: h.on_column_resize_end.clone(),
             fit_on_double_click: h.fit_on_double_click,
-        }
+        })
     }
 
     pub(super) fn run(self, s: &mut S, left: TableColumn, target: FitTarget, tx: &mut Tx) {
@@ -521,7 +521,7 @@ impl<S: 'static> Table<S> {
     ///
     /// Returns `None` if `column` is not among the table's declared columns.
     pub fn measure_column_fit(&self, s: &S, k: &Kit, column: &str) -> Option<ColumnFit> {
-        let state = (self.handlers.get)(s);
+        let state = self.handlers.get.as_ref().map_or(&self.core.fallback_state, |g| g(s));
         let declared = self.core.columns();
         let visible = state.visible_columns(declared);
         let vis_pos = visible.iter().position(|c| c.id == column);
