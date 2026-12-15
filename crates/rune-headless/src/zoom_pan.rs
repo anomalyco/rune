@@ -50,12 +50,11 @@ pub fn magnify_event_zoom_factor(e: MagnifyEvent, notch_step: f32) -> f32 {
         && ticks.is_finite()
         && ticks != 0.0
     {
-        let step = if notch_step.is_finite() && notch_step > 1.0 {
-            notch_step
-        } else {
-            DEFAULT_NOTCH_ZOOM_STEP
-        };
-        return step.powf(ticks).max(0.01);
+        let step = sanitize_notch_step(notch_step);
+        let factor = step.powf(ticks);
+        if let Some(valid) = (factor.is_finite() && factor > 0.0).then_some(factor) {
+            return valid;
+        }
     }
     magnify_zoom_factor(e.delta)
 }
@@ -287,21 +286,25 @@ impl ZoomPan {
         self
     }
 
-    /// Sets content rotation to `rotation`, rotating any held pan around the viewport centre
-    /// (`Cw90` maps `[px, py]` to `[-py, px]`) and reclamping against rotated bounds.
+    /// Sets content rotation to `rotation`, rotating the resolved, clamped pan around the
+    /// viewport centre (`Cw90` maps `[px, py]` to `[-py, px]`) and reclamping against rotated
+    /// bounds.
     pub fn set_rotation(&mut self, rotation: QuarterTurn, tx: &mut Tx) {
         if rotation == self.rotation {
             return;
         }
         let delta = self.rotation.delta_to(rotation);
+        let (resolved_scale, resolved_pan) = self.resolved();
         self.rotation = rotation;
         match self.view {
-            ZoomPanView::Fit => self.pan.set([0.0, 0.0]),
-            ZoomPanView::Held { scale, pan } => {
+            ZoomPanView::Fit => {
+                self.pan.set([0.0, 0.0]);
+            }
+            ZoomPanView::Held { .. } => {
                 let g = self.geom.get();
-                let scale = g.clamp_scale(scale);
-                let rotated_pan = g.clamp_pan_rotated(scale, delta.rotate_vec(pan), rotation);
-                self.view = ZoomPanView::Held { scale, pan: rotated_pan };
+                let rotated_pan =
+                    g.clamp_pan_rotated(resolved_scale, delta.rotate_vec(resolved_pan), rotation);
+                self.view = ZoomPanView::Held { scale: resolved_scale, pan: rotated_pan };
                 self.pan.set(rotated_pan);
             }
         }

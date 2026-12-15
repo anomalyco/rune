@@ -620,3 +620,129 @@ fn auto_scroll_tick_in_groups_scrolls_and_updates_target() {
     assert!(matches!(fx.as_slice(), [SortableEffect::ScrollTo(off)] if *off > 50.0));
     assert_eq!(st.target(), Some(SortableTarget::header("done", 3)));
 }
+
+#[test]
+fn multi_drag_with_any_locked_item_is_blocked_at_start_and_mid_drag() {
+    let groups = kanban_groups();
+    let items = kanban_items();
+    let mixed_ids = vec!["t0".to_owned(), "l0".to_owned()];
+
+    // Direct target resolution blocks a drag carrying any locked item.
+    assert_eq!(
+        resolve_sortable_target_in_groups(
+            &items,
+            &groups,
+            &mixed_ids,
+            [50.0, 290.0],
+            SortableAxis::Vertical,
+            0.0,
+            None,
+        ),
+        None
+    );
+
+    // Anchor "t0" is in unlocked "todo", but "l0" is in locked "locked" -> drag cannot start.
+    let mut st = SortableState::new();
+    st.step(SortableEvent::PointerDown {
+        item_ids: mixed_ids.clone(),
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 290.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 0.0,
+    });
+    assert!(!st.is_dragging(), "multi-drag containing a locked item must not start");
+    assert!(st.step(SortableEvent::PointerUp { cancelled: false }).is_empty());
+
+    // If a carried item's group becomes locked mid-drag, target hides and release restores.
+    let mut unlocked_groups = kanban_groups();
+    unlocked_groups[1].locked = false;
+    st.step(SortableEvent::PointerDown {
+        item_ids: mixed_ids.clone(),
+        group: Some("todo".into()),
+        index: 0,
+        pointer: [50.0, 40.0],
+        scroll_offset: 0.0,
+    });
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 290.0],
+        items: &items,
+        groups: &unlocked_groups,
+        scroll_offset: 0.0,
+    });
+    assert!(st.is_dragging());
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+
+    // Now re-lock "locked" mid-drag.
+    st.step(SortableEvent::PointerMoveInGroups {
+        pointer: [50.0, 295.0],
+        items: &items,
+        groups: &groups,
+        scroll_offset: 0.0,
+    });
+    assert!(st.target().is_none(), "locking a carried item's group mid-drag must hide target");
+    let fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }).into_iter().collect();
+    assert_eq!(
+        fx,
+        vec![SortableEffect::RestoreOrder {
+            item_ids: mixed_ids,
+            origin_group: Some("todo".into()),
+            origin_index: 0,
+        }]
+    );
+}
+
+#[test]
+fn keyboard_drop_cancels_and_restores_when_origin_or_target_group_locks_after_lift() {
+    let groups = kanban_groups();
+
+    // Case 1: target group locks after lift -> Enter cancels/restores (no CommitMove, no "Dropped").
+    let mut st = SortableState::new();
+    st.handle_key_in_groups(&key(Key::Enter), "t1", "Task 1", "todo", 1, &groups);
+    st.handle_key_in_groups(&key(Key::Down), "t1", "Task 1", "todo", 1, &groups);
+    assert_eq!(st.target(), Some(SortableTarget::gap(Some("empty".into()), 0)));
+
+    let mut target_locked = kanban_groups();
+    target_locked[2].locked = true;
+    let (h, fx) =
+        st.handle_key_in_groups(&key(Key::Enter), "t1", "Task 1", "todo", 1, &target_locked);
+    assert!(h);
+    assert!(!st.is_keyboard_lifted());
+    let fx_vec: Vec<_> = fx.into_iter().collect();
+    assert!(!fx_vec.iter().any(|e| matches!(e, SortableEffect::CommitMove(_))));
+    assert!(fx_vec.contains(&SortableEffect::RestoreOrder {
+        item_ids: vec!["t1".into()],
+        origin_group: Some("todo".into()),
+        origin_index: 1,
+    }));
+    assert!(fx_vec.iter().any(|e| matches!(
+        e,
+        SortableEffect::Announce(m) if m.contains("Reorder cancelled") && !m.contains("Dropped")
+    )));
+
+    // Case 2: origin group locks after lift -> Enter cancels/restores (no CommitMove, no "Dropped").
+    st.handle_key_in_groups(&key(Key::Enter), "t1", "Task 1", "todo", 1, &groups);
+    st.handle_key_in_groups(&key(Key::Down), "t1", "Task 1", "todo", 1, &groups);
+    let mut origin_locked = kanban_groups();
+    origin_locked[0].locked = true;
+    let (h, fx) =
+        st.handle_key_in_groups(&key(Key::Enter), "t1", "Task 1", "todo", 1, &origin_locked);
+    assert!(h);
+    assert!(!st.is_keyboard_lifted());
+    let fx_vec: Vec<_> = fx.into_iter().collect();
+    assert!(!fx_vec.iter().any(|e| matches!(e, SortableEffect::CommitMove(_))));
+    assert!(fx_vec.contains(&SortableEffect::RestoreOrder {
+        item_ids: vec!["t1".into()],
+        origin_group: Some("todo".into()),
+        origin_index: 1,
+    }));
+    assert!(fx_vec.iter().any(|e| matches!(
+        e,
+        SortableEffect::Announce(m) if m.contains("Reorder cancelled") && !m.contains("Dropped")
+    )));
+}

@@ -237,6 +237,43 @@ fn quarter_turn_projection_content_rect_and_viewport_center_rotation() {
     zu.rotate_ccw(&mut tx);
     assert_eq!(zu.rotation(), QuarterTurn::Cw270);
     assert_eq!(zu.resolved().1, [10.0, -20.0]);
+
+    // Post-resize rotation rotates the resolved/clamped visible pan (not stale raw Held pan) so
+    // the visible world point at viewport centre stays stationary.
+    let mut zr = ZoomPan::new();
+    zr.measure(ZoomPanGeom {
+        content: [400.0, 500.0],
+        viewport: [100.0, 100.0],
+        padding: 0.0,
+        min_scale: 0.25,
+        max_scale: 4.0,
+        grows: false,
+        bounds: CanvasBounds::Bounded,
+    });
+    // Hold pan [140, 20] at scale 1.0 (limits [150, 200] -> fits).
+    zr.set_view(ZoomPanView::Held { scale: 1.0, pan: [140.0, 20.0] }, &mut tx);
+    // Viewport widens to 300x100 (new limits [50, 200] -> resolved pan clamps to [50, 20]).
+    zr.measure(ZoomPanGeom {
+        content: [400.0, 500.0],
+        viewport: [300.0, 100.0],
+        padding: 0.0,
+        min_scale: 0.25,
+        max_scale: 4.0,
+        grows: false,
+        bounds: CanvasBounds::Bounded,
+    });
+    assert_eq!(zr.resolved().1, [50.0, 20.0]);
+    let vis_center_before = zr.screen_to_world([150.0, 50.0]);
+    // After Cw90, rotated content is 500x400 in 300x100 (limits [100, 150]).
+    // Rotating resolved [50, 20] gives [-20, 50] (stale raw [140, 20] would drift to [-20, 140]).
+    zr.rotate_cw(&mut tx);
+    assert_eq!(zr.resolved().1, [-20.0, 50.0]);
+    let vis_center_after = zr.screen_to_world([150.0, 50.0]);
+    assert!(
+        close(vis_center_before[0], vis_center_after[0])
+            && close(vis_center_before[1], vis_center_after[1]),
+        "post-resize rotation drifted centre: {vis_center_before:?} vs {vis_center_after:?}"
+    );
 }
 
 #[test]
@@ -310,6 +347,13 @@ fn discrete_magnify_ticks_reciprocal_stepping_and_wheel_mode_precedence() {
             * magnify_event_zoom_factor(down, DEFAULT_NOTCH_ZOOM_STEP),
         1.0
     ));
+
+    // Deep multi-notch stepping (+7 / -7 at step 2.0) stays strictly reciprocal (2^-7 < 0.01).
+    let up7 = MagnifyEvent::new(0.2).ticks(Some(7.0));
+    let down7 = MagnifyEvent::new(-0.2).ticks(Some(-7.0));
+    assert_eq!(magnify_event_zoom_factor(up7, 2.0), 128.0);
+    assert_eq!(magnify_event_zoom_factor(down7, 2.0), 1.0 / 128.0);
+    assert_eq!(magnify_event_zoom_factor(up7, 2.0) * magnify_event_zoom_factor(down7, 2.0), 1.0);
 
     // ticks: None / Some(0.0) / Some(NaN) fall back to continuous 1.0 + delta.
     assert!(close(magnify_event_zoom_factor(MagnifyEvent::new(0.35), 1.5), 1.35));

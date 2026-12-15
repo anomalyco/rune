@@ -403,6 +403,22 @@ impl SortableState {
         &mut self,
         groups: Option<&[SortableGroupBounds]>,
     ) -> Effects<SortableEffect> {
+        let locked_blocked = groups.is_some_and(|gs| match &self.phase {
+            SortablePhase::KeyboardLifted { group, origin_group, .. } => {
+                is_group_locked(gs, origin_group.as_deref())
+                    || is_group_locked(gs, group.as_deref())
+            }
+            _ => false,
+        });
+        if locked_blocked {
+            let origin_lbl = groups.and_then(|gs| match &self.phase {
+                SortablePhase::KeyboardLifted { origin_group, .. } => {
+                    group_display_label(gs, origin_group.as_deref()).map(str::to_owned)
+                }
+                _ => None,
+            });
+            return self.cancel_with_group_label(origin_lbl.as_deref());
+        }
         let SortablePhase::KeyboardLifted {
             item_id,
             label,
@@ -427,8 +443,7 @@ impl SortableState {
         });
         self.set_announcement(&msg);
         let mut fx = Effects::none();
-        let locked_target = groups.is_some_and(|gs| is_group_locked(gs, group.as_deref()));
-        if !locked_target && (group != origin_group || current_index != origin_index) {
+        if group != origin_group || current_index != origin_index {
             fx.push(SortableEffect::CommitMove(SortableMultiMove {
                 item_ids: vec![item_id.clone()],
                 to_group: group,

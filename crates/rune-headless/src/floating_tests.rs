@@ -429,13 +429,13 @@ fn floating_placement_scope_accessor_empty_clear_and_modal_hit_scoping() {
             .anchor_rect([120.0, 80.0, 2.0, 16.0])
             .scope("dlg-field")
             .placement(Placement::TopStart)
-            .content(el().key("tip-body").size(80.0, 24.0))
+            .content(el().size(80.0, 24.0))
             .build_overlay(&mut layer);
         HoverCard::new("scoped-hc")
             .open(true)
             .anchor_rect([120.0, 120.0, 2.0, 16.0])
             .scope("dlg-field")
-            .content(el().key("hc-body").size(80.0, 24.0))
+            .content(el().size(80.0, 24.0))
             .build_overlay(&mut layer);
         let _pop = Popover::new("scoped-p")
             .scope("dlg-field")
@@ -464,8 +464,8 @@ fn floating_placement_scope_accessor_empty_clear_and_modal_hit_scoping() {
 
     assert!(!find_el(&rt, "scoped-btn").inert, "scoped apply_rect overlay stays live inside modal");
     assert!(find_el(&rt, "unscoped-btn").inert, "unscoped apply_rect overlay stays inert outside modal");
-    assert!(!find_el(&rt, "tip-body").inert, "Tooltip::scope keeps anchor_rect tooltip live inside modal");
-    assert!(!find_el(&rt, "hc-body").inert, "HoverCard::scope keeps anchor_rect hover card live inside modal");
+    assert!(!find_el(&rt, "scoped-tip-tooltip").inert, "Tooltip::scope keeps anchor_rect tooltip live inside modal");
+    assert!(!find_el(&rt, "scoped-hc-card").inert, "HoverCard::scope keeps anchor_rect hover card live inside modal");
 
     let r = find_el(&rt, "scoped-btn").target;
     rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);

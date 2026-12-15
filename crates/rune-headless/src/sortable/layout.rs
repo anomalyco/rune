@@ -186,6 +186,20 @@ pub(super) fn is_group_locked(groups: &[SortableGroupBounds], group: Option<&str
     group.is_some_and(|gid| groups.iter().any(|g| g.id == gid && g.locked))
 }
 
+pub(super) fn any_dragged_in_locked_group(
+    items: &[SortableItemBounds],
+    groups: &[SortableGroupBounds],
+    dragged_ids: &[String],
+    anchor_group: Option<&str>,
+) -> bool {
+    if is_group_locked(groups, anchor_group) {
+        return true;
+    }
+    items.iter().any(|it| {
+        dragged_ids.iter().any(|d| d == &it.id) && is_group_locked(groups, it.group.as_deref())
+    })
+}
+
 #[inline]
 fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
     let w = rect[2].max(0.0);
@@ -349,6 +363,10 @@ pub fn resolve_sortable_target_in_groups(
             onto_frac,
             can_drop_onto,
         ));
+    }
+
+    if any_dragged_in_locked_group(items, groups, dragged_ids, None) {
+        return None;
     }
 
     let is_dragged = |id: &str| dragged_ids.iter().any(|d| d == id);
