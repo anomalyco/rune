@@ -14,7 +14,7 @@ fn drawn_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f
     let s = rt.env.scale;
     let rect = rt.drawn_box(i);
     let [ox, oy] = crate::runtime::text_origin(rt.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
-    let bb = flow.caret(byte, parley::Affinity::Downstream, 1.5 * s);
+    let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
     (ox + bb.x0 as f32 / s + 0.25, oy + ((bb.y0 + bb.y1) * 0.5) as f32 / s)
 }
 

@@ -303,11 +303,11 @@ impl<'a> Iterator for Pieces<'a> {
 pub(in crate::paragraphs) fn move_line_columns(
     cl: &crate::ColumnLayout,
     at: usize,
-    side: parley::layout::Affinity,
+    side: crate::Affinity,
     down: bool,
     goal: Option<f32>,
     strict: bool,
-) -> Option<(usize, parley::layout::Affinity, f32)> {
+) -> Option<(usize, crate::Affinity, f32)> {
     let total = cl.columns.last().map_or(0, |c| c.lines.end);
     if total == 0 {
         return None;
@@ -324,7 +324,7 @@ pub(in crate::paragraphs) fn move_line_columns(
         }
         idx + 1
     } else if idx == 0 {
-        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
+        return (!strict).then_some((0, crate::Affinity::Downstream, src_col.x + local_x));
     } else {
         idx - 1
     };
@@ -349,7 +349,7 @@ impl TextFlow<'_> {
     }
 
     /// First visual line's alphabetic baseline offset from the layout's top edge in device px
-    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    /// (`LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
     #[doc(hidden)]
     pub fn first_baseline(self) -> Option<f32> {
         let b = match self {

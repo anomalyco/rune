@@ -1,7 +1,7 @@
 //! Zero-copy SFNT face-0 metadata extraction and CSS `FontFace` weight formatting for
 //! `platform/web/page_fonts.rs`. Kept under `platform/web_math` so it compiles and runs in native
 //! unit tests off `wasm32` without cloning font buffers or instantiating a temporary
-//! `fontique::Collection`.
+//! `FontCollection`.
 
 use std::fmt::Write as _;
 
@@ -69,7 +69,7 @@ pub(crate) fn write_weight_descriptor(
 }
 
 /// Extracts face-0 `(family, weight, wght_axis, style)` directly from `sfnt` (TTF, OTF, or TTC)
-/// without allocating a copy of the font bytes, matching `parley::fontique`'s face discovery rules.
+/// without allocating a copy of the font bytes, matching `FontCollection`'s face discovery rules.
 pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
     let head_tag = sfnt.get(0..4)?;
     let dir_off = if head_tag == TTC_TAG {
@@ -104,7 +104,7 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
 
     for rec in records.chunks_exact(16) {
         let tag = &rec[0..4];
-        // Match fontique's scan_font: reject HVGL fonts.
+        // Match `FontCollection`'s scan_font: reject HVGL fonts.
         if tag == b"hvgl" {
             return None;
         }
@@ -133,7 +133,7 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
         return None;
     }
     let name_table = name_table?;
-    // Match fontique's register_scanned_font: when NameId(16) resolves to a record whose decoded
+    // Match `FontCollection`'s register_scanned_font: when NameId(16) resolves to a record whose decoded
     // string is empty or undecodable, do not fall back to NameId(1).
     let family = match pick_name(name_table, NAME_ID_TYPOGRAPHIC_FAMILY) {
         NameLookup::Found(s) => s,
@@ -156,7 +156,7 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
 }
 
 /// Checks that `cmap` holds at least one usable encoding record and in-bounds subtable matching
-/// `fontique::CharmapIndex::new` / `read_fonts::tables::cmap::Cmap::best_subtable`.
+/// `CharmapIndex::new` / `read_fonts::tables::cmap::Cmap::best_subtable`.
 fn has_usable_cmap(cmap: &[u8]) -> bool {
     let Some(num_tables) = read_u16(cmap, 2).map(usize::from) else {
         return false;
@@ -266,7 +266,7 @@ enum NameLookup {
 }
 
 /// Picks the best English (or index-0 fallback) string for `target_id` from an OpenType `name`
-/// table, mirroring `fontique::scan::english_or_first` 1:1 (enumerating all records before
+/// table, mirroring `scan::english_or_first` 1:1 (enumerating all records before
 /// filtering by `name_id`, skipping non-English records after index 0, and reporting matched
 /// empty/undecodable records distinctly from absence).
 fn pick_name(name: &[u8], target_id: u16) -> NameLookup {

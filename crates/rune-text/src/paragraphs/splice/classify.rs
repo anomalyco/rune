@@ -55,22 +55,6 @@ pub(super) fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
         .ok();
 }
 
-pub(in crate::paragraphs) fn clear_dirty_scratch() {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-}
 
 const OUTSIDE_NEAR_PROBE: usize = 64;
 const OUTSIDE_EXACT_SCAN_MAX: usize = 512;

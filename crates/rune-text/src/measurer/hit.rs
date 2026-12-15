@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 use crate::Hit;

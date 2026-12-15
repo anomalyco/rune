@@ -14,21 +14,16 @@ const INTER_SEMI: &[u8] = include_bytes!("../../../../rune/assets/Inter-SemiBold
 const GEIST_VAR: &[u8] = include_bytes!("../../../../../www/public/fonts/geist.ttf");
 
 #[test]
-fn font_blob_zero_copy_parley_bridge_shares_arc_and_id() {
+fn font_blob_zero_copy_handles_static_owned_and_arc_slices() {
     assert_eq!(std::mem::size_of::<FontBlob>(), 24);
     let static_blob = FontBlob::from_static(INTER_REG);
     assert_eq!(static_blob.strong_count(), 1);
     assert!(std::ptr::eq(static_blob.data().as_ptr(), INTER_REG.as_ptr()));
 
-    let bridged = static_blob.to_fontique();
+    let cloned = static_blob.clone();
+    assert_eq!(cloned, static_blob);
     assert_eq!(static_blob.strong_count(), 2);
-    assert_eq!(bridged.id(), static_blob.id());
-    assert!(std::ptr::eq(bridged.data().as_ptr(), INTER_REG.as_ptr()));
-
-    let roundtrip = FontBlob::from_fontique(bridged);
-    assert_eq!(roundtrip, static_blob);
-    assert_eq!(roundtrip.strong_count(), 2);
-    drop(roundtrip);
+    drop(cloned);
     assert_eq!(static_blob.strong_count(), 1);
 
     let owned = FontBlob::from_vec(vec![1, 2, 3, 4]);
@@ -368,16 +363,22 @@ fn matching_faces_appends_default_face_fallback_when_winning_bucket_differs() {
 }
 
 #[test]
-fn standalone_collection_does_not_accumulate_pending_ops_and_blob_id_is_nonzero() {
-    let mut standalone = FontCollection::new();
-    standalone.register_fonts(FontBlob::from_static(INTER_REG), None);
-    assert!(!standalone.has_pending_ops(), "standalone FontCollection must not buffer Parley ops");
-    assert!(standalone.take_pending_ops().is_empty());
-
-    let mut tracked = FontCollection::new_for_parley_sync();
-    tracked.register_fonts(FontBlob::from_static(INTER_REG), None);
-    assert!(tracked.has_pending_ops());
-    assert_eq!(tracked.take_pending_ops().len(), 1);
+fn collection_blob_by_id_tracks_registered_and_unregistered_blobs() {
+    let mut col = FontCollection::new();
+    let blob = FontBlob::from_static(INTER_REG);
+    let bid = blob.id();
+    assert!(col.blob_by_id(bid).is_none());
+    col.register_fonts(blob, None);
+    assert_eq!(col.blob_by_id(bid).map(|b| b.id()), Some(bid));
+    let id = col.family_id("Inter").expect("Inter registered");
+    assert!(col.unregister_font(id, FontWidth::NORMAL, FontStyle::Normal, FontWeight::NORMAL));
+    assert_eq!(
+        col.blob_by_id(bid).map(|b| b.id()),
+        Some(bid),
+        "unregistered blob stays resolvable in retired_blobs until atlas reset/trim",
+    );
+    col.clear_retired_blobs();
+    assert!(col.blob_by_id(bid).is_none());
 
     let zero_id = FontBlob::from_raw_parts(Arc::new(vec![1u8, 2, 3]), 0);
     assert_ne!(zero_id.id(), 0, "FontBlob::from_raw_parts must never produce id == 0");

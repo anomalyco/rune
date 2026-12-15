@@ -336,7 +336,6 @@ rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 raw-window-handle = { workspace = true }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
-parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

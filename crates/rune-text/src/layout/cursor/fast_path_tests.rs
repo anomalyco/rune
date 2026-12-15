@@ -1,5 +1,5 @@
 use super::*;
-use parley::layout::Affinity;
+use crate::Affinity;
 
 fn linear_line_for_cursor(
     layout: &BrokenParagraph,
@@ -42,8 +42,7 @@ fn reference_cursor_geometry(
         return BoundingBox::default();
     };
     let (y0, y1) = line_vertical_bounds(&line.metrics());
-    let clusters = line_clusters(&line);
-    let x = primary_x_on_line(&clusters, layout.is_rtl(), &line, at);
+    let x = primary_x_on_line(&line, layout.is_rtl(), at);
     let mut bb = BoundingBox::new(x, y0 as f32, x + size, y1 as f32);
     if let Some(px) = pill_edge(layout, &line, at) {
         let w = bb.x1 - bb.x0;
@@ -83,8 +82,7 @@ fn binary_line_for_cursor_and_direct_hit_match_reference_across_all_shapes() {
             return (c.index(), c.affinity());
         }
         if line_has_mixed_dir(line, rtl) {
-            let clusters = line_clusters(line);
-            let stops = line_stops(&clusters, rtl, line);
+            let stops = line_stops(line, rtl);
             let chosen = if x <= stops[0].1 {
                 stops[0].0
             } else if x >= stops.last().unwrap().1 {
@@ -265,7 +263,7 @@ fn unidirectional_primary_x_matches_full_scan_zero_ulp_across_matrix() {
                     );
                     if let Some((_, line)) = line_for_cursor(&l, byte, aff) {
                         let px_got = primary_x(&l, &line, byte);
-                        let px_want = primary_x_on_line(&line_clusters(&line), l.is_rtl(), &line, byte);
+                        let px_want = primary_x_on_line(&line, l.is_rtl(), byte);
                         assert_eq!(
                             px_got.to_bits(),
                             px_want.to_bits(),
@@ -294,7 +292,7 @@ fn unidirectional_primary_x_early_exits_in_constant_visits() {
     assert_eq!(take_primary_x_run_start_visits(), 1, "byte 1 on 4,096 B LTR must visit 1 run start");
     assert_eq!(
         x_ltr.to_bits(),
-        primary_x_on_line(&line_clusters(&line_ltr), false, &line_ltr, 1).to_bits()
+        primary_x_on_line(&line_ltr, false, 1).to_bits()
     );
 
     // 2. 64 alternating styled LTR runs: byte 1 and byte 2 visit <= 2 clusters and 1 run start.
@@ -320,7 +318,7 @@ fn unidirectional_primary_x_early_exits_in_constant_visits() {
         assert_eq!(run_visits, 1, "64 runs byte={byte}: expected 1 run_start visit, got {run_visits}");
         assert_eq!(
             x.to_bits(),
-            primary_x_on_line(&line_clusters(&line_runs), false, &line_runs, byte).to_bits()
+            primary_x_on_line(&line_runs, false, byte).to_bits()
         );
     }
 
@@ -344,7 +342,7 @@ fn unidirectional_primary_x_early_exits_in_constant_visits() {
     assert_eq!(take_primary_x_run_start_visits(), 1, "logical end of pure RTL must visit 1 run start");
     assert_eq!(
         x_rtl.to_bits(),
-        primary_x_on_line(&line_clusters(&line_rtl), true, &line_rtl, long_rtl.len()).to_bits()
+        primary_x_on_line(&line_rtl, true, long_rtl.len()).to_bits()
     );
 }
 

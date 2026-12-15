@@ -1,92 +1,8 @@
 #![forbid(unsafe_code)]
-//! Shaped-layout cache stale SLRU eviction budgets and oversized `parley::LayoutContext` scratch
-//! reset state machine.
+//! Shaped-layout cache stale SLRU eviction budgets and ghost ring.
 
 use super::{Cache, CacheValue, Entry};
 
-/// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
-/// multi-MiB scratch vectors behind.
-pub(crate) const LAYOUT_CX_RESET_TEXT_BYTES: usize = 16 << 10;
-
-/// Consecutive quiet commits without an oversized shape before resetting `parley::LayoutContext`,
-/// so consecutive streaming deltas on a >16 KiB paragraph keep Parley's shaper LRU warm.
-const LAYOUT_CX_QUIET_COMMITS: u8 = 4;
-
-/// Explicit state machine tracking whether `TextSystem::layout_cx` grew for an oversized shape
-/// and has stayed quiet long enough to drop its scratch vectors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratch {
-    #[default]
-    Normal,
-    Oversized {
-        touched_this_commit: bool,
-        quiet_commits: u8,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratchEvent {
-    OversizedShape,
-    EndCommit,
-    Cleared,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratchEffect {
-    None,
-    ResetLayoutCx,
-}
-
-impl LayoutCxScratch {
-    pub(crate) fn step(&mut self, event: LayoutCxScratchEvent) -> LayoutCxScratchEffect {
-        match (*self, event) {
-            (_, LayoutCxScratchEvent::Cleared) => {
-                *self = Self::Normal;
-                LayoutCxScratchEffect::None
-            }
-            (_, LayoutCxScratchEvent::OversizedShape) => {
-                *self = Self::Oversized {
-                    touched_this_commit: true,
-                    quiet_commits: 0,
-                };
-                LayoutCxScratchEffect::None
-            }
-            (Self::Normal, LayoutCxScratchEvent::EndCommit) => LayoutCxScratchEffect::None,
-            (
-                Self::Oversized {
-                    touched_this_commit: true,
-                    ..
-                },
-                LayoutCxScratchEvent::EndCommit,
-            ) => {
-                *self = Self::Oversized {
-                    touched_this_commit: false,
-                    quiet_commits: 0,
-                };
-                LayoutCxScratchEffect::None
-            }
-            (
-                Self::Oversized {
-                    touched_this_commit: false,
-                    quiet_commits,
-                },
-                LayoutCxScratchEvent::EndCommit,
-            ) => {
-                let next = quiet_commits.saturating_add(1);
-                if next >= LAYOUT_CX_QUIET_COMMITS {
-                    *self = Self::Normal;
-                    LayoutCxScratchEffect::ResetLayoutCx
-                } else {
-                    *self = Self::Oversized {
-                        touched_this_commit: false,
-                        quiet_commits: next,
-                    };
-                    LayoutCxScratchEffect::None
-                }
-            }
-        }
-    }
-}
 
 /// Shared heap byte budget across `layouts` + `paragraphs` (entry payloads plus hashbrown
 /// `map_bytes()`) kept after the commit that used them, evicted via 2-segment scan-resistant SLRU
@@ -593,7 +509,6 @@ pub(super) fn evict_shared_slru(
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     shapes: &mut super::ShapeIndex,
     layout_ids: &mut crate::layout::id::LayoutIds,
-    glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     g: u32,
     budget: usize,
     max_age: Option<u32>,
@@ -663,7 +578,7 @@ pub(super) fn evict_shared_slru(
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
     };
     let mut l_prob = ProbTracker::default();
-    layouts.retain_evicting_with_ghost(shapes, layout_ids, glyph_cache, recycle, recycle, |_, e| {
+    layouts.retain_evicting_with_ghost(shapes, layout_ids, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -677,7 +592,7 @@ pub(super) fn evict_shared_slru(
     });
     l_prob.sync(layouts);
     let mut p_prob = ProbTracker::default();
-    paragraphs.retain_evicting_with_ghost(layouts, layout_ids, glyph_cache, recycle, recycle, |_, e| {
+    paragraphs.retain_evicting_with_ghost(layouts, layout_ids, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {

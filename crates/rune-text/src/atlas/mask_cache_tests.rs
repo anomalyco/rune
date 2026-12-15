@@ -372,9 +372,7 @@ fn mask_snapshot_skips_unmapped_record_or_hint_instead_of_writing_blank_masks() 
 }
 
 #[test]
-fn trim_masks_retires_unreferenced_font_blobs_and_preserves_live_ones() {
-    use parley::fontique::Blob;
-
+fn trim_masks_retires_unreferenced_font_hashes_and_preserves_live_ones() {
     let mut ts = TextSystem::default();
     ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
     ts.atlas.outlines.set_support(outline::Support::Drawn);
@@ -382,32 +380,29 @@ fn trim_masks_retires_unreferenced_font_blobs_and_preserves_live_ones() {
     let layout = ts.layout_rich("Live glyphs", &[], style, 1.0, None);
     let mut quads = Vec::new();
     ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
-    assert!(!ts.masks.fonts.is_empty(), "live Windfoil glyphs record their font blob");
+    assert!(!ts.masks.font_hashes.is_empty(), "live Windfoil glyphs record their font hash");
 
-    let live_ids: Vec<u64> = ts.masks.fonts.keys().copied().collect();
-    let stale_blob = Blob::new(Arc::new(vec![0u8; 64]));
-    let stale_id = stale_blob.id();
-    ts.masks.fonts.insert(stale_id, (stale_blob.clone(), Some(1234)));
-    assert_eq!(stale_blob.strong_count(), 2);
+    let live_ids: Vec<u64> = ts.masks.font_hashes.keys().copied().collect();
+    let stale_id = 0xDEAD_BEEF_u64;
+    ts.masks.font_hashes.insert(stale_id, 1234);
 
     ts.trim_masks(true);
     assert!(
-        ts.mask_font_blob(stale_id).is_none(),
-        "unreferenced font blob must be retired from masks.fonts on trim_masks",
+        !ts.masks.font_hashes.contains_key(&stale_id),
+        "unreferenced font hash must be retired from masks.font_hashes on trim_masks",
     );
-    assert_eq!(stale_blob.strong_count(), 1, "retired blob strong ref must be released");
     for id in &live_ids {
         assert!(
-            ts.mask_font_blob(*id).is_some(),
-            "font blob referenced by live atlas masks/outlines must be preserved",
+            ts.masks.font_hashes.contains_key(id) && ts.mask_font_blob(*id).is_some(),
+            "font hash and collection blob referenced by live atlas masks/outlines must be preserved",
         );
     }
 
-    // Once atlas masks and outlines clear, the previously live font blobs retire on trim_masks too.
+    // Once atlas masks and outlines clear, the previously live font hashes retire on trim_masks too.
     ts.atlas.map.clear();
     ts.atlas.outlines.release();
     ts.trim_masks(true);
-    assert!(ts.masks.fonts.is_empty(), "all unreferenced font blobs retire once atlas & outlines clear");
+    assert!(ts.masks.font_hashes.is_empty(), "all unreferenced font hashes retire once atlas & outlines clear");
 }
 
 #[test]
@@ -545,16 +540,12 @@ fn packed_mask_cache_sizes_format_v2_wire_roundtrip_and_bounds_rejection() {
 }
 
 #[test]
-fn rest_evicts_unshown_color_glyph_and_retires_its_font_blob_in_same_pass() {
-    use parley::fontique::Blob;
-
+fn rest_evicts_unshown_color_glyph_and_retires_its_font_hash_in_same_pass() {
     let mut ts = TextSystem::default();
-    let stale_blob = Blob::new(Arc::new(vec![1u8; 64]));
-    let active_blob = Blob::new(Arc::new(vec![2u8; 64]));
-    let stale_id = stale_blob.id();
-    let active_id = active_blob.id();
-    ts.masks.fonts.insert(stale_id, (stale_blob.clone(), Some(10)));
-    ts.masks.fonts.insert(active_id, (active_blob.clone(), Some(20)));
+    let stale_id = 0x1001_u64;
+    let active_id = 0x1002_u64;
+    ts.masks.font_hashes.insert(stale_id, 10);
+    ts.masks.font_hashes.insert(active_id, 20);
 
     let stale_px = rune_image::pixels::Pixels::new();
     stale_px.set(1, 1, vec![3, 4, 5, 255]);
@@ -571,17 +562,15 @@ fn rest_evicts_unshown_color_glyph_and_retires_its_font_blob_in_same_pass() {
     // Active trim_unused() preserves live colour slots without renumbering.
     ts.trim_unused();
     assert_eq!(ts.color_pixels.len(), 2);
-    assert!(ts.mask_font_blob(stale_id).is_some());
+    assert!(ts.masks.font_hashes.contains_key(&stale_id));
 
-    // Single idle rest() pass evicts the unshown burst AND retires its font blob before blobs::trim_idle().
+    // Single idle rest() pass evicts the unshown burst AND retires its font hash.
     ts.rest();
     assert!(!ts.color_glyphs.contains_key(&stale_key));
     assert!(ts.color_glyphs.contains_key(&active_key));
     assert_eq!(ts.color_bytes, 16);
-    assert!(ts.mask_font_blob(stale_id).is_none(), "evicted colour glyph font blob must retire on same rest()");
-    assert_eq!(stale_blob.strong_count(), 1);
-    assert!(ts.mask_font_blob(active_id).is_some(), "active colour glyph font blob must stay resident");
-    assert_eq!(active_blob.strong_count(), 2);
+    assert!(!ts.masks.font_hashes.contains_key(&stale_id), "evicted colour glyph font hash must retire on same rest()");
+    assert!(ts.masks.font_hashes.contains_key(&active_id), "active colour glyph font hash must stay resident");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -646,12 +635,11 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
         let mut gpu_mask_count = 0usize;
         for (key, residency) in ts.atlas.map.iter() {
             if key.apple() & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY
-                || !ts.masks.fonts.contains_key(&key.font)
+                || !ts.masks.font_hashes.contains_key(&key.font)
             {
                 continue;
             }
-            let (blob, cached_hash) = &ts.masks.fonts[&key.font];
-            let stable = StableKey::of(key, cached_hash.unwrap_or_else(|| font_identity(blob.as_ref())));
+            let stable = StableKey::of(key, ts.masks.font_hashes[&key.font]);
             expected_keys.push(stable);
             match *residency {
                 Residency::Blank => sync_items.push((*key, Item::Blank)),
@@ -688,7 +676,7 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
             rebuild: None,
             gpu_coords: FxHashMap::default(),
             apple_pipeline: None,
-            fonts: ts.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect(),
+            fonts: ts.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
             earlier: None,
         };
         let sync_bytes = sync_snap.encode();
@@ -803,7 +791,7 @@ fn gpu_mask_scratch_wraps_cleanly_on_overflow_and_matches_full_store() {
             .map
             .iter()
             .filter_map(|(k, r)| match *r {
-                Residency::GpuMask(g) if ts.masks.fonts.contains_key(&k.font) => Some((*k, g)),
+                Residency::GpuMask(g) if ts.masks.font_hashes.contains_key(&k.font) => Some((*k, g)),
                 _ => None,
             })
             .collect();
@@ -878,7 +866,7 @@ fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruct
 
     let ts = promoted_gpu_text_system(FontSmoothing::WindfoilChromium, "AB", 15.0);
     let mut entries = ts.atlas.map.iter().filter_map(|(k, r)| match *r {
-        Residency::GpuMask(g) if ts.masks.fonts.contains_key(&k.font) => Some((
+        Residency::GpuMask(g) if ts.masks.font_hashes.contains_key(&k.font) => Some((
             *k,
             Mask {
                 w: u32::from(g.w),
@@ -913,7 +901,7 @@ fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruct
         rebuild: None,
         gpu_coords: ts.outline_coords.clone(),
         apple_pipeline: None,
-        fonts: ts.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect(),
+        fonts: ts.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
         earlier: None,
     };
 
@@ -962,8 +950,7 @@ fn mask_cache_skips_and_self_heals_poisoned_all_zero_nonempty_masks() {
             let start = (u32::from(g.y) + row) as usize * ATLAS_SIZE as usize + usize::from(g.x);
             ts.atlas.data[start..start + usize::from(g.w)].fill(0);
         }
-        let (blob, hash) = &ts.masks.fonts[&poison_key.font];
-        let poison_stable = StableKey::of(&poison_key, hash.unwrap_or_else(|| font_identity(blob.as_ref())));
+        let poison_stable = StableKey::of(&poison_key, ts.masks.font_hashes[&poison_key.font]);
         let decoded = decode(&ts.mask_snapshot(101).encode(), Some(101)).expect("healed cache");
         assert!(!decoded.entries.contains_key(&poison_stable) && !decoded.is_empty());
     }
@@ -994,4 +981,61 @@ fn mask_cache_skips_and_self_heals_poisoned_all_zero_nonempty_masks() {
             assert!(bytes.iter().any(|&b| b > 0), "poisoned cached glyph must re-rasterize with ink");
         }
     }
+}
+
+
+#[test]
+fn replaced_font_blob_stays_resolvable_until_atlas_reset() {
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts::default_fonts::DEFAULT_FONTS;
+
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .with_font(DEFAULT_FONTS[0].to_vec())
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    );
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = ts.layout_rich("Replaced font check", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    assert!(!quads.is_empty());
+
+    let old_id = *ts
+        .masks
+        .font_hashes
+        .keys()
+        .next()
+        .expect("live Windfoil glyph recorded font_id");
+    assert!(ts.fonts.blob_by_id(old_id).is_some());
+    assert!(ts.mask_font_blob(old_id).is_some());
+
+    // Replace the registered Inter Regular face with a fresh FontBlob (same family/weight/style,
+    // new monotonic blob id), mirroring `add_font` replacement.
+    let replacement = FontBlob::from_vec(DEFAULT_FONTS[0].to_vec());
+    let new_id = replacement.id();
+    assert_ne!(new_id, old_id);
+    let replaced = crate::fonts::face_weights::replace_blob_with(
+        &mut ts.fonts,
+        &mut ts.family_aliases,
+        replacement,
+        &[],
+    );
+    assert!(!replaced.is_empty());
+
+    // While live atlas masks still reference `old_id`, `blob_by_id` / `mask_font_blob` must
+    // keep resolving `old_id` (even across `trim_masks`).
+    assert_eq!(ts.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
+    assert_eq!(ts.mask_font_blob(old_id).map(|b| b.id()), Some(old_id));
+    ts.trim_masks(true);
+    assert_eq!(ts.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
+
+    // Once the atlas resets (`release_masks`), retired blobs are pruned cleanly while the new blob remains.
+    ts.release_masks();
+    assert!(ts.fonts.blob_by_id(old_id).is_none());
+    assert!(ts.mask_font_blob(old_id).is_none());
+    assert_eq!(ts.fonts.blob_by_id(new_id).map(|b| b.id()), Some(new_id));
 }

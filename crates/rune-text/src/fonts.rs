@@ -8,6 +8,8 @@ pub(crate) mod collate;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
 pub mod collection;
+#[forbid(unsafe_code)]
+pub(crate) mod css;
 pub(crate) mod default_fonts;
 #[doc(hidden)]
 pub mod face_weights;

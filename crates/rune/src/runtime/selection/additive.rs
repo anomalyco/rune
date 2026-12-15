@@ -89,7 +89,7 @@ pub(super) fn apply_down_selection(
         let base = e.snapshot_carets();
         click.unit = unit;
         click.origin = origin;
-        e.set_primary_with_saved_carets(origin.0, origin.1, crate::text::affinity_from_parley(h.side), &base);
+        e.set_primary_with_saved_carets(origin.0, origin.1, h.side, &base);
         click.additive_base = Some(base);
         return false;
     }
@@ -99,7 +99,7 @@ pub(super) fn apply_down_selection(
     e.set_selection(origin.0, origin.1);
     // A caret put down where two runs meet stays on the side pressed.
     if origin == (h.caret, h.caret) {
-        e.affinity = crate::text::affinity_from_parley(h.side);
+        e.affinity = h.side;
     }
     false
 }
@@ -118,7 +118,7 @@ pub(super) fn apply_drag_selection(
         && !e.is_secure()
         && let Some(base) = click.additive_base.as_deref()
     {
-        e.set_primary_with_saved_carets(anchor, focus, crate::text::affinity_from_parley(h.side), base);
+        e.set_primary_with_saved_carets(anchor, focus, h.side, base);
     } else {
         e.set_selection(anchor, focus);
     }

@@ -223,7 +223,7 @@ fn image_command_preserves_surface_fit_and_place_source_crop() {
 }
 
 #[test]
-fn parley_split_glyph_runs_emit_disjoint_slices_for_styled_spans() {
+fn engine_split_glyph_runs_emit_disjoint_slices_for_styled_spans() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let style = TextStyle::new(14.0, 400.0);
         col().size(400.0, 200.0)
@@ -316,7 +316,7 @@ fn parley_split_glyph_runs_emit_disjoint_slices_for_styled_spans() {
 }
 
 #[test]
-fn parley_split_glyph_runs_handle_ligatures_rtl_and_clipped_prefix() {
+fn engine_split_glyph_runs_handle_ligatures_rtl_and_clipped_prefix() {
     const LIG: &str = "office workflow";
     const HEB: &str = "שלוםעולם";
     const ARB: &str = "لامرحبا";

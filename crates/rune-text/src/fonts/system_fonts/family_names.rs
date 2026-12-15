@@ -6,7 +6,7 @@ use crate::{Collection, FontFamilyName};
 /// Whether the CSS family list `list` names `ui-monospace`, which stands for `Family::SystemMono`'s
 /// families, so the mono slot can be SF Mono, whose family name is hidden.
 pub(crate) fn names_system_mono(list: &str) -> bool {
-    FontFamilyName::parse_css_list(list).flatten().any(|f| f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace))
+    FontFamilyName::parse_css_list(list).flatten().any(|f| f == FontFamilyName::Generic(crate::fonts::locale::GenericFamily::UiMonospace))
 }
 
 /// Whether a `Family::Named` CSS list (containing a comma) names unquoted `ui-monospace`.
@@ -25,7 +25,7 @@ fn expand_ui_monospace<'a>(list: &'a str, system_mono: &'a [String]) -> (Vec<Fon
     let mut saw = false;
     let mut out = Vec::new();
     for f in FontFamilyName::parse_css_list(list).flatten() {
-        if f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace) {
+        if f == FontFamilyName::Generic(crate::fonts::locale::GenericFamily::UiMonospace) {
             saw = true;
             out.extend(system_mono.iter().map(|name| FontFamilyName::named(name)));
         } else {

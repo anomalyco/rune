@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use crate::{BrokenParagraph, PositionedItem};
 
 use crate::fonts::collection::FontCollection;

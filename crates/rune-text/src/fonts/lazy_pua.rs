@@ -7,7 +7,7 @@
 //! Apps that bundle one or more PUA icon fonts can register them via [`register_lazy_pua_fonts`]
 //! (or `App::lazy_pua_fonts` / `FontConfig::lazy_pua_fonts`) instead of eagerly parsing them at
 //! launch. Sessions that never shape a PUA codepoint pay zero font parsing, zero
-//! `fontique::Collection` metadata, and zero heap copies; the first cold shaping pass that
+//! `FontCollection` metadata, and zero heap copies; the first cold shaping pass that
 //! observes a PUA codepoint materializes the deferred slices synchronously and additively via
 //! zero-copy [`super::full_faces::add_static_font_additive_checked`] before running Parley, so
 //! frame 1 renders the real icon with zero `.notdef` flash.
@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 
 use super::web_fallback::PLATFORM_FAMILY_NAME;
 use crate::TextSystem;
@@ -277,7 +277,7 @@ fn apply_global_mirrors(pending: bool, has_families: bool, bump_reg_epoch: bool)
 /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`,
 /// or `U+100000..=U+10FFFD`).
 ///
-/// Deferred slices remain completely unparsed and unloaded (zero heap copy, zero fontique
+/// Deferred slices remain completely unparsed and unloaded (zero heap copy, zero collection
 /// metadata) while text contains only non-PUA codepoints (ASCII, Latin, CJK, emoji, symbols).
 /// When shaping first encounters a PUA codepoint, all pending slices are registered synchronously
 /// and additively via zero-copy static blobs and applied before Parley runs so frame 1 renders

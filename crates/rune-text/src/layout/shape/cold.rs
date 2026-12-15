@@ -6,7 +6,7 @@ use crate::engine::{
 };
 use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
-    Prop, SpanArena, map_feature, map_language, push_inline_boxes, push_no_wrap_props,
+    Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
     push_span_line_height_modes, push_span_props, resolve_default_features,
     resolve_engine_variations, resolve_family_stack,
 };
@@ -212,7 +212,7 @@ impl TextSystem {
         let has_resolved = !flat_styles.is_empty()
             || !script_runs.is_empty()
             || self.script_fallbacks.contains_key(b"Zmth");
-        let unligated: std::borrow::Cow<'_, [parley::FontFeature]> = if mono_style && !features.is_empty() {
+        let unligated: std::borrow::Cow<'_, [crate::engine::Feature]> = if mono_style && !features.is_empty() {
             std::borrow::Cow::Owned(
                 features.iter().chain(&crate::layout::span::LIGATURES_OFF).copied().collect(),
             )
@@ -261,7 +261,7 @@ impl TextSystem {
 
         let sans_ids = resolve_family_stack(&self.fonts, &self.family_aliases, sans);
         let mono_ids = has_mono_span.then(|| resolve_family_stack(&self.fonts, &self.family_aliases, mono));
-        let engine_lang = map_language(language);
+        let engine_lang = language;
         let default_vars = resolve_engine_variations(style, style.size, &base_axes);
         let analysis_mode = AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis };
 
@@ -313,12 +313,12 @@ impl TextSystem {
             default_span.overflow_wrap = wrap_anywhere;
 
             for (range, lang) in &scratch.lang_overrides {
-                arena.push(range.clone(), Prop::Locale(map_language(*lang)));
+                arena.push(range.clone(), Prop::Locale(*lang));
             }
             push_no_wrap_props(arena, text, &scratch.no_wrap);
             let mono_stack_idx = mono_ids.as_ref().map(|m| arena.intern_families(m.clone()));
             let mono_feats_idx = has_mono_span
-                .then(|| arena.intern_features(mono_span_feats.iter().copied().map(map_feature).collect()));
+                .then(|| arena.intern_features(mono_span_feats.to_vec()));
             push_span_props(
                 arena, fonts, aliases, text, spans, style, scale, line_height_mode, rel_ratio,
                 mono_stack_idx, mono_feats_idx, &base_axes, base_spacing, mono_style, corrected, scratch,
@@ -327,13 +327,12 @@ impl TextSystem {
                 let mut mapped = Vec::with_capacity(ov.features.len() + 2);
                 if !ov.is_mono && style.tracking == 0.0 && corrected {
                     for tag in [b"liga", b"clig"] {
-                        let ptag = parley::setting::Tag::new(tag);
-                        if !ov.features.iter().any(|f| f.tag == ptag) {
+                        if !ov.features.iter().any(|f| f.tag == *tag) {
                             mapped.push(crate::engine::Feature::new(*tag, 1));
                         }
                     }
                 }
-                mapped.extend(ov.features.iter().copied().map(map_feature));
+                mapped.extend_from_slice(&ov.features);
                 let fi = arena.intern_features(mapped);
                 arena.push(ov.range.clone(), Prop::Features(fi));
             }
@@ -451,9 +450,8 @@ impl TextSystem {
             );
         };
 
-        if keep != Keep::Secret && text.len() > crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES {
-            self.layout_cx_scratch
-                .step(crate::layout::cache::LayoutCxScratchEvent::OversizedShape);
+        if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
+            self.engine_scratch.note_oversized_shape();
         }
         let system = cfg!(target_os = "windows") && !self.font_files.is_empty();
         let weight_map = if system {

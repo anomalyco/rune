@@ -1,5 +1,6 @@
 //! Glyph emission: walking a laid-out paragraph's glyphs into atlas quads.
 mod lines;
+mod replay;
 
 use super::fill::Residency;
 use crate::raster::synthetic_bold;
@@ -528,7 +529,7 @@ pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
 pub(crate) const WINDFOIL_KEY: u8 = 0x40;
-/// Bit ORed into `GlyphKey::apple` (and `GlyphCache` keys) for BGR LCD masks so RGB and BGR
+/// Bit ORed into `GlyphKey::apple` (and `MaskEpochStamp::apple`) for BGR LCD masks so RGB and BGR
 /// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
 pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
@@ -617,10 +618,10 @@ pub(super) fn line_glyph_bytes(line: &LineView<'_>, out: &mut Vec<u32>) {
 
 /// One glyph run's face, as the rasterizer needs it.
 pub(crate) struct Face {
-    pub(crate) font: parley::FontData,
+    pub(crate) font: crate::fonts::blob::FontData,
     pub(crate) size: f32,
     pub(crate) coords_key: u64,
-    /// A face without italics leans by a fixed angle instead of fontique's 14°.
+    /// A face without italics leans by a fixed angle instead of 14°.
     pub(crate) skew: u8,
     /// Drawn in synthetic bold ([`synthetic_bold`]).
     pub(crate) bold: bool,
@@ -635,7 +636,7 @@ impl Face {
         coords.extend_from_slice(run.normalized_coords());
         let sf = run.face();
         let coords_key = coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
-        Face { font: parley::FontData::new(sf.blob.to_fontique(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
+        Face { font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
     }
 }
 

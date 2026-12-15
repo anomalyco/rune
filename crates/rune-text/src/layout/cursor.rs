@@ -27,15 +27,15 @@ pub use selection::{range_boxes, space_ahead, visual_step};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     index: usize,
-    affinity: parley::layout::Affinity,
+    affinity: crate::Affinity,
 }
 
 impl Cursor {
     /// Creates a caret snapped to the cluster containing `index` in `layout` (`O(log G)`).
-    pub fn from_byte_index(layout: &BrokenParagraph, index: usize, affinity: parley::layout::Affinity) -> Self {
+    pub fn from_byte_index(layout: &BrokenParagraph, index: usize, affinity: crate::Affinity) -> Self {
         let len = layout.text_len();
         if len == 0 {
-            return Self { index: 0, affinity: parley::layout::Affinity::Downstream };
+            return Self { index: 0, affinity: crate::Affinity::Downstream };
         }
         if index >= len {
             return Self { index: len, affinity };
@@ -53,7 +53,7 @@ impl Cursor {
     }
 
     #[inline] pub const fn index(&self) -> usize { self.index }
-    #[inline] pub const fn affinity(&self) -> parley::layout::Affinity { self.affinity }
+    #[inline] pub const fn affinity(&self) -> crate::Affinity { self.affinity }
 
     #[inline]
     pub fn geometry(&self, layout: &BrokenParagraph, size: f32) -> BoundingBox {
@@ -61,16 +61,6 @@ impl Cursor {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct VisCluster {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) x0: f32,
-    pub(super) x1: f32,
-    pub(super) rtl: bool,
-    pub(super) word_boundary: bool,
-    pub(super) space: bool,
-}
 
 pub(crate) fn line_has_mixed_dir(line: &LineView<'_>, base_rtl: bool) -> bool {
     line.runs().any(|r| r.is_rtl() != base_rtl)
@@ -87,19 +77,28 @@ pub(super) fn line_vertical_bounds(m: &LineMetrics) -> (f64, f64) {
 }
 
 #[inline]
-pub(super) fn snap_to_cluster(clusters: &[VisCluster], at: usize) -> usize {
-    clusters.iter().find(|c| c.start < at && at < c.end).map_or(at, |c| c.start)
+pub(super) fn snap_to_line_cluster(line: &LineView<'_>, at: usize) -> usize {
+    for vc in line.visual_clusters() {
+        if vc.cluster.is_hard_line_break() {
+            continue;
+        }
+        let r = vc.cluster.text_range();
+        if r.start < at && at < r.end {
+            return r.start;
+        }
+    }
+    at
 }
 
 /// Affinity for a caret at `byte` on `line_ix`: `Upstream` at the end of a soft-wrapped non-final
 /// line so the caret stays visually at the end of that line, else `Downstream`.
 #[inline]
-pub(super) fn trailing_affinity(layout: &BrokenParagraph, line: &LineView<'_>, line_ix: usize, byte: usize) -> parley::layout::Affinity {
+pub(super) fn trailing_affinity(layout: &BrokenParagraph, line: &LineView<'_>, line_ix: usize, byte: usize) -> crate::Affinity {
     let r = line.text_range();
     if r.start <= r.end && byte == r.end && line.break_reason() != BreakReason::Explicit && line_ix + 1 < layout.len() {
-        parley::layout::Affinity::Upstream
+        crate::Affinity::Upstream
     } else {
-        parley::layout::Affinity::Downstream
+        crate::Affinity::Downstream
     }
 }
 
@@ -125,8 +124,7 @@ fn explicit_break_start(line: &LineView<'_>) -> Option<usize> {
 /// Visual line holding byte `at` with `affinity`, resolving line breaks by byte range in
 /// `O(log L)` rather than Parley's `visual_clusters` / `is_end_of_line` (which misplaces RTL
 /// line-0 byte 0 before an explicit break and wrapped pills).
-pub(crate) fn line_for_cursor(layout: &BrokenParagraph, at: usize, affinity: parley::layout::Affinity) -> Option<(usize, LineView<'_>)> {
-    use parley::layout::Affinity;
+pub(crate) fn line_for_cursor(layout: &BrokenParagraph, at: usize, affinity: crate::Affinity) -> Option<(usize, LineView<'_>)> {
     let n = layout.len();
     if n == 0 { return None; }
     let matches = |li: usize, line: &LineView<'_>, lr: &std::ops::Range<usize>| -> bool {
@@ -192,53 +190,57 @@ pub(crate) fn line_for_cursor(layout: &BrokenParagraph, at: usize, affinity: par
     Some((last, layout.get(last)?))
 }
 
-pub(super) fn line_clusters(line: &LineView<'_>) -> Vec<VisCluster> {
-    line.visual_clusters()
-        .filter(|vc| !vc.cluster.is_hard_line_break())
-        .map(|vc| {
-            let r = vc.cluster.text_range();
-            VisCluster {
-                start: r.start,
-                end: r.end,
-                x0: vc.x0,
-                x1: vc.x1,
-                rtl: vc.cluster.is_rtl(),
-                word_boundary: vc.cluster.is_word_boundary(),
-                space: vc.cluster.is_space_or_nbsp(),
-            }
-        })
-        .collect()
-}
 
 /// Primary (enclosing-direction) caret x on `line` at byte `at`, matching UAX #9 and Blink's
 /// `BidiAdjustment`: at a boundary between opposite-direction runs, attaches to the lower-level
 /// enclosing run; at a line start or end whose adjacent run runs opposite to `base_rtl`, places
 /// the caret at the line's leading or trailing edge in `base_rtl`.
-pub(super) fn primary_x_on_line(clusters: &[VisCluster], base_rtl: bool, line: &LineView<'_>, at: usize) -> f32 {
+pub(super) fn primary_x_on_line(line: &LineView<'_>, base_rtl: bool, at: usize) -> f32 {
     let m = line.metrics();
-    if clusters.is_empty() { return m.inline_min_coord + m.offset; }
-    let at = snap_to_cluster(clusters, at);
-    let prev = clusters.iter().enumerate().filter(|(_, c)| c.end <= at).max_by_key(|(_, c)| c.end);
-    let next = clusters.iter().enumerate().filter(|(_, c)| c.start >= at).min_by_key(|(_, c)| c.start);
-    let trailing = |c: &VisCluster| if c.rtl { c.x0 } else { c.x1 };
-    let leading = |c: &VisCluster| if c.rtl { c.x1 } else { c.x0 };
-
+    let at = snap_to_line_cluster(line, at);
+    let mut first_x0: Option<f32> = None;
+    let mut last_x1 = 0.0_f32;
+    let mut prev: Option<(usize, usize, f32, bool)> = None;
+    let mut next: Option<(usize, usize, f32, bool)> = None;
+    for (idx, vc) in line
+        .visual_clusters()
+        .filter(|vc| !vc.cluster.is_hard_line_break())
+        .enumerate()
+    {
+        if first_x0.is_none() {
+            first_x0 = Some(vc.x0);
+        }
+        last_x1 = vc.x1;
+        let r = vc.cluster.text_range();
+        let rtl = vc.cluster.is_rtl();
+        if r.end <= at && prev.is_none_or(|(_, best_end, _, _)| r.end >= best_end) {
+            let trailing = if rtl { vc.x0 } else { vc.x1 };
+            prev = Some((idx, r.end, trailing, rtl));
+        }
+        if r.start >= at && next.is_none_or(|(_, best_start, _, _)| r.start < best_start) {
+            let leading = if rtl { vc.x1 } else { vc.x0 };
+            next = Some((idx, r.start, leading, rtl));
+        }
+    }
+    let Some(first_x0) = first_x0 else {
+        return m.inline_min_coord + m.offset;
+    };
     match (prev, next) {
-        (Some((pi, p)), Some((ni, n))) => {
-            if p.rtl == n.rtl {
-                trailing(p)
+        (Some((pi, _, p_trail, p_rtl)), Some((ni, _, n_lead, n_rtl))) => {
+            if p_rtl == n_rtl {
+                p_trail
             } else {
                 // By UAX #9 L2, logically adjacent clusters with opposite directions have
                 // `pi > ni` iff their enclosing bidi level is odd (RTL).
                 let enclosing_rtl = pi > ni;
-                if p.rtl == enclosing_rtl { trailing(p) } else { leading(n) }
+                if p_rtl == enclosing_rtl { p_trail } else { n_lead }
             }
         }
-        (Some((_, p)), None) => {
-            if p.rtl == base_rtl { trailing(p) } else if base_rtl { clusters.first().unwrap().x0 } else { clusters.last().unwrap().x1 }
+        (Some((_, _, p_trail, p_rtl)), None) => {
+            if p_rtl == base_rtl { p_trail } else if base_rtl { first_x0 } else { last_x1 }
         }
-        (None, Some((_, n))) => {
-            if n.rtl == base_rtl { leading(n) } else if base_rtl { clusters.last().unwrap().x1 } else { clusters.first().unwrap().x0 }
+        (None, Some((_, _, n_lead, n_rtl))) => {
+            if n_rtl == base_rtl { n_lead } else if base_rtl { last_x1 } else { first_x0 }
         }
         (None, None) => m.inline_min_coord + m.offset,
     }
@@ -247,7 +249,7 @@ pub(super) fn primary_x_on_line(clusters: &[VisCluster], base_rtl: bool, line: &
 /// Zero-allocation fast path for [`primary_x_on_line`] on unidirectional lines (every run matches
 /// `base_rtl`). Returns `None` if any run or cluster runs opposite to `base_rtl` (mixed bidi) or
 /// if an overlapping byte range falls inside a snapped cluster, so callers fall back to
-/// [`line_clusters`] + [`primary_x_on_line`] with full UAX #9 L2 handling.
+/// [`primary_x_on_line`] with full UAX #9 L2 handling.
 fn primary_x_unidirectional(line: &LineView<'_>, base_rtl: bool, at: usize) -> Option<f32> {
     let m = line.metrics();
     let mut prev: Option<(usize, f32)> = None;
@@ -319,10 +321,7 @@ fn line_is_rtl(layout: &BrokenParagraph, line: &LineView<'_>) -> bool {
 #[inline]
 fn primary_x(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> f32 {
     let base_rtl = line_is_rtl(layout, line);
-    primary_x_unidirectional(line, base_rtl, at).unwrap_or_else(|| {
-        let clusters = line_clusters(line);
-        primary_x_on_line(&clusters, base_rtl, line, at)
-    })
+    primary_x_unidirectional(line, base_rtl, at).unwrap_or_else(|| primary_x_on_line(line, base_rtl, at))
 }
 
 /// Caret x on `line` at byte `at`, moving carets outside pill chips when inline boxes exist.
@@ -331,25 +330,29 @@ fn caret_x_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> 
     pill_edge(layout, line, at).unwrap_or_else(|| primary_x(layout, line, at))
 }
 
-pub(super) fn line_stops(clusters: &[VisCluster], base_rtl: bool, line: &LineView<'_>) -> Vec<(usize, f32)> {
-    if clusters.is_empty() {
+pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> Vec<(usize, f32)> {
+    let mut bytes = Vec::new();
+    for vc in line.visual_clusters() {
+        if vc.cluster.is_hard_line_break() {
+            continue;
+        }
+        let r = vc.cluster.text_range();
+        bytes.push(r.start);
+        bytes.push(r.end);
+    }
+    if bytes.is_empty() {
         let m = line.metrics();
         return vec![(line.text_range().start, m.inline_min_coord + m.offset)];
     }
-    let mut bytes = Vec::with_capacity(clusters.len() + 1);
-    for c in clusters { bytes.push(c.start); bytes.push(c.end); }
     bytes.sort_unstable();
     bytes.dedup();
-    let mut stops: Vec<(usize, f32)> = bytes.into_iter().map(|b| (b, primary_x_on_line(clusters, base_rtl, line, b))).collect();
+    let mut stops: Vec<(usize, f32)> = bytes
+        .into_iter()
+        .map(|b| (b, primary_x_on_line(line, base_rtl, b)))
+        .collect();
     // Byte offsets are deduplicated above, so the `.0` tie-break is total: unstable is exact.
     stops.sort_unstable_by(|a, b| {
-        a.1.total_cmp(&b.1).then_with(|| {
-            if base_rtl {
-                b.0.cmp(&a.0)
-            } else {
-                a.0.cmp(&b.0)
-            }
-        })
+        a.1.total_cmp(&b.1).then_with(|| if base_rtl { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) })
     });
     stops
 }
@@ -456,7 +459,6 @@ pub fn cursor_from_point(layout: &BrokenParagraph, x: f32, y: f32) -> Cursor {
 /// Like [`cursor_from_point`], clamped strictly to visual lines inside `lines` (used by
 /// multi-column hit-testing so clicks above or below a column never escape into a neighbour).
 pub(crate) fn cursor_from_point_in_lines(layout: &BrokenParagraph, lines: std::ops::Range<usize>, x: f32, y: f32) -> Cursor {
-    use parley::layout::Affinity;
     let end = lines.end.min(layout.len());
     let start = lines.start.min(end);
     if start >= end { return Cursor::from_byte_index(layout, 0, Affinity::Downstream); }
@@ -490,8 +492,7 @@ fn byte_and_affinity_from_point_on_line(
     line_ix: usize,
     line: &LineView<'_>,
     x: f32,
-) -> (usize, parley::layout::Affinity) {
-    use parley::layout::Affinity;
+) -> (usize, crate::Affinity) {
     let rtl = line_is_rtl(layout, line);
     let plain = layout.inline_boxes().next().is_none();
     let (m, r) = (line.metrics(), line.text_range());
@@ -511,8 +512,7 @@ fn byte_and_affinity_from_point_on_line(
         return (0, Affinity::Upstream);
     }
     let mixed_dir = || {
-        let clusters = line_clusters(line);
-        let stops = line_stops(&clusters, rtl, line);
+        let stops = line_stops(line, rtl);
         let chosen = if x <= stops[0].1 {
             stops[0].0
         } else if x >= stops.last().unwrap().1 {
@@ -601,7 +601,6 @@ fn byte_and_affinity_from_point_on_line(
 /// Hit-tests horizontal coordinate `x` (layout device px) directly on visual line `line_ix`
 /// without scanning unrelated lines in `layout`.
 fn cursor_from_point_on_line(layout: &BrokenParagraph, line_ix: usize, line: LineView<'_>, x: f32) -> Cursor {
-    use parley::layout::Affinity;
     let rtl = layout.is_rtl();
     let (m, r) = (line.metrics(), line.text_range());
     // Trailing empty line (e.g. after a final `\n`, or an empty layout): match Parley's
@@ -683,15 +682,14 @@ pub(crate) fn cluster_start_at_point_in_lines(layout: &BrokenParagraph, lines: s
 /// Start (`!end`) or end (`end`) byte of the visual line containing `byte`.
 #[doc(hidden)]
 pub fn line_edge(layout: &BrokenParagraph, byte: usize, end: bool) -> usize {
-    line_edge_with_affinity(layout, byte, parley::layout::Affinity::Downstream, end).0
+    line_edge_with_affinity(layout, byte, crate::Affinity::Downstream, end).0
 }
 
 /// Start (`!end`) or end (`end`) byte and affinity of the visual line holding `(byte, side)`.
 /// Soft-wrapped line ends return `Affinity::Upstream` so the caret stays visually at the end of
 /// the wrapped line rather than jumping to the start of the following line.
 #[doc(hidden)]
-pub fn line_edge_with_affinity(layout: &BrokenParagraph, byte: usize, side: parley::layout::Affinity, end: bool) -> (usize, parley::layout::Affinity) {
-    use parley::layout::Affinity;
+pub fn line_edge_with_affinity(layout: &BrokenParagraph, byte: usize, side: crate::Affinity, end: bool) -> (usize, crate::Affinity) {
     let Some((line_ix, line)) = line_for_cursor(layout, byte, side) else { return (byte, Affinity::Downstream); };
     let r = line.text_range();
     if r.start > r.end { return (byte, Affinity::Downstream); }
@@ -716,7 +714,7 @@ pub(crate) fn hit_line_middle(layout: &BrokenParagraph, idx: usize, x: f32) -> O
 #[doc(hidden)]
 pub fn move_line(layout: &BrokenParagraph, byte: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
     if layout.is_empty() { return None; }
-    let (idx, line) = line_for_cursor(layout, byte, parley::layout::Affinity::Downstream)?;
+    let (idx, line) = line_for_cursor(layout, byte, crate::Affinity::Downstream)?;
     let limit = layout.len() - 1;
     if down && idx >= limit { return None; }
     let plain = layout.inline_boxes().next().is_none();
@@ -726,7 +724,7 @@ pub fn move_line(layout: &BrokenParagraph, byte: usize, down: bool, goal: Option
             let at = if plain {
                 byte
             } else {
-                Cursor::from_byte_index(layout, byte, parley::layout::Affinity::Downstream).index()
+                Cursor::from_byte_index(layout, byte, crate::Affinity::Downstream).index()
             };
             caret_x_on_line(layout, &line, at)
         }
@@ -746,7 +744,7 @@ pub fn move_line(layout: &BrokenParagraph, byte: usize, down: bool, goal: Option
 /// the first line moving up and the last line moving down so multi-text callers can cross into
 /// adjacent sibling texts.
 #[doc(hidden)]
-pub fn move_line_strict(layout: &BrokenParagraph, byte: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
+pub fn move_line_strict(layout: &BrokenParagraph, byte: usize, side: crate::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, crate::Affinity, f32)> {
     if layout.is_empty() { return None; }
     let (idx, line) = line_for_cursor(layout, byte, side)?;
     if (!down && idx == 0) || (down && idx + 1 >= layout.len()) { return None; }

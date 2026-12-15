@@ -23,7 +23,7 @@ pub mod unicode;
 pub mod views;
 
 #[cfg(test)]
-mod parity_tests;
+mod tests;
 
 use std::ops::Deref;
 use std::rc::Rc;
@@ -32,7 +32,10 @@ use std::sync::Arc;
 use crate::fonts::collection::{FamilyId, FontCollection};
 
 pub use analyze::{Analysis, Analyzer, LineBreakConfig, LineBreakStrictness, WordBreakMode};
-pub use breaker::{BreakParams, BrokenParagraph, LineConstraint, TotalFitConfig};
+pub use breaker::{
+    BreakParams, BrokenGlyph, BrokenParagraph, BrokenRunMeta, LineConstraint, MaskEpochStamp,
+    PackedMask, TotalFitConfig,
+};
 pub use rune_core::Affinity;
 pub use views::{
     ClusterView, GlyphRunView, InlineBoxView, LineMetrics, LineView, PositionedItem, RunView,

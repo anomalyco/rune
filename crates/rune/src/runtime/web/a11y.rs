@@ -73,7 +73,7 @@ pub(crate) struct A11yMirror {
     built_at: f64,
     built: bool,
     root_dir: Option<&'static str>,
-    root_lang: Option<parley::fontique::Language>,
+    root_lang: Option<crate::text::Language>,
     focused_path: String,
     json: String,
     patch: patch::PatchState,

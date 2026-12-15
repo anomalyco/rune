@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use super::*;
 

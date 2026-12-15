@@ -616,10 +616,10 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     // 4. Caret X/Y reflects wider monospace advance without vertical line-box drift.
     let plain_flow = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().text_layout().unwrap().view();
     let single_flow = single_node.text_layout().unwrap().view();
-    let plain_c5 = plain_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
-    let plain_c11 = plain_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
-    let single_c5 = single_flow.caret(single_code_start, parley::Affinity::Downstream, 1.0);
-    let single_c11 = single_flow.caret(single_code_end, parley::Affinity::Downstream, 1.0);
+    let plain_c5 = plain_flow.caret(single_code_start, crate::text::Affinity::Downstream, 1.0);
+    let plain_c11 = plain_flow.caret(single_code_end, crate::text::Affinity::Downstream, 1.0);
+    let single_c5 = single_flow.caret(single_code_start, crate::text::Affinity::Downstream, 1.0);
+    let single_c11 = single_flow.caret(single_code_end, crate::text::Affinity::Downstream, 1.0);
     assert!((single_c5.x0 - plain_c5.x0).abs() < 0.5, "prefix advance must match Inter");
     assert!(
         single_c11.x0 > plain_c11.x0 + 4.0,
@@ -632,8 +632,8 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
 
     // Multi-line paragraph 1 caret sits below soft-wrapped paragraph 0.
     let multi_flow = multi_node.text_layout().unwrap().view();
-    let multi_c_p0 = multi_flow.caret(multi_p0_code_start, parley::Affinity::Downstream, 1.0);
-    let multi_c_p1 = multi_flow.caret(multi_p1_code_start, parley::Affinity::Downstream, 1.0);
+    let multi_c_p0 = multi_flow.caret(multi_p0_code_start, crate::text::Affinity::Downstream, 1.0);
+    let multi_c_p1 = multi_flow.caret(multi_p1_code_start, crate::text::Affinity::Downstream, 1.0);
     assert!(multi_c_p1.y0 > multi_c_p0.y0 + 20.0, "paragraph 1 caret must sit below wrapped paragraph 0");
 
     // 5. Pointer hit-testing lands accurately inside and right after the monospace span.

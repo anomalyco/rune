@@ -230,9 +230,9 @@ impl TextSystem {
         !cfg!(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))
             && self.slot_system_mono[1]
             && self.system_mono.as_deref().unwrap_or_default().is_empty()
-            && !parley::FontFamilyName::parse_css_list(&self.families.1)
+            && !crate::fonts::css::FontFamilyName::parse_css_list(&self.families.1)
                 .flatten()
-                .any(|f| matches!(f, parley::FontFamilyName::Named(_)))
+                .any(|f| matches!(f, crate::fonts::css::FontFamilyName::Named(_)))
             && css_list_names_inter(&self.families.0)
     }
 
@@ -285,7 +285,7 @@ impl TextSystem {
 ))]
 fn css_list_names_inter(list: &str) -> bool {
     list.trim().eq_ignore_ascii_case("Inter")
-        || parley::FontFamilyName::parse_css_list(list)
+        || crate::fonts::css::FontFamilyName::parse_css_list(list)
             .flatten()
-            .any(|f| matches!(f, parley::FontFamilyName::Named(name) if name.eq_ignore_ascii_case("Inter")))
+            .any(|f| matches!(f, crate::fonts::css::FontFamilyName::Named(name) if name.eq_ignore_ascii_case("Inter")))
 }

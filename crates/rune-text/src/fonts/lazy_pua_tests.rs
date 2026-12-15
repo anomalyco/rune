@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 

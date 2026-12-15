@@ -274,7 +274,7 @@ fn carets_follow_corrected_glyph_positions() {
     }
     assert_eq!(pens.len(), text.len());
     for (i, pen) in pens.iter().enumerate() {
-        let caret = crate::Cursor::from_byte_index(&layout, i, parley::layout::Affinity::Downstream).geometry(&layout, 1.0);
+        let caret = crate::Cursor::from_byte_index(&layout, i, crate::Affinity::Downstream).geometry(&layout, 1.0);
         assert!((caret.x0 as f32 - pen).abs() < 1e-3, "byte {i}: caret {} vs pen {pen}", caret.x0);
     }
 }

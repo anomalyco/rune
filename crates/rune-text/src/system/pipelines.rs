@@ -120,7 +120,7 @@ impl TextSystem {
         h.finish()
     }
 
-    /// Cache key tag stored in `GlyphKey::apple` and `GlyphCache`'s entry key for the active
+    /// Cache key tag stored in `GlyphKey::apple` and `MaskEpochStamp::apple` for the active
     /// smoothing pipeline and LCD subpixel order so RGB and BGR masks never collide.
     #[inline]
     pub(crate) fn glyph_key_tag(&mut self, direct_write: bool) -> u8 {

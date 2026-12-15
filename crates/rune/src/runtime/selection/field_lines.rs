@@ -77,8 +77,8 @@ impl RuntimeCore {
         }
         let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
         let line_px = spec.style.line_px();
-        let (top_y0, _) = flow.line_bounds(start, parley::Affinity::Downstream);
-        let (bot_y0, bot_y1) = flow.line_bounds(last, parley::Affinity::Downstream);
+        let (top_y0, _) = flow.line_bounds(start, crate::text::Affinity::Downstream);
+        let (bot_y0, bot_y1) = flow.line_bounds(last, crate::text::Affinity::Downstream);
         let y0 = top_y0 / s;
         let y1 = if bot_y1 > bot_y0 { bot_y1 / s } else { bot_y0 / s + line_px };
         // Line starts take a display boundary's leading model byte, so a concealed range at the
@@ -96,7 +96,7 @@ impl RuntimeCore {
         inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec,
         live: Option<&crate::edit::TextEdit>,
-    ) -> (usize, parley::Affinity) {
+    ) -> (usize, crate::text::Affinity) {
         let e = live.unwrap_or(&inp.edit);
         let content = spec.display_str(Some(inp));
         let raw = if let Some(live) = live {
@@ -113,7 +113,7 @@ impl RuntimeCore {
         } else {
             caret_index(&inp.edit, content)
         };
-        (content.floor_char_boundary(raw), crate::text::affinity_to_parley(e.affinity))
+        (content.floor_char_boundary(raw), e.affinity)
     }
 
     fn node_input_visual(
@@ -335,7 +335,7 @@ impl RuntimeCore {
         // caret/hit queries on the blank line below the break land on the right row.
         if content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
             let end = content.len();
-            let bb = flow.caret(end, parley::Affinity::Downstream, 0.0);
+            let bb = flow.caret(end, crate::text::Affinity::Downstream, 0.0);
             let x = (ox + (bb.x0 as f32 / s) * z) * zoom;
             let y = (oy + (bb.y0 as f32 / s) * z) * zoom;
             let h = if bb.y1 > bb.y0 {
@@ -395,7 +395,7 @@ pub(super) fn geometry_hit(
     content: &str,
     gx: f32,
     gy: f32,
-) -> Option<(usize, parley::Affinity, Option<usize>)> {
+) -> Option<(usize, crate::text::Affinity, Option<usize>)> {
     if lines.is_empty() || !gx.is_finite() || !gy.is_finite() {
         return None;
     }
@@ -461,9 +461,9 @@ pub(super) fn geometry_hit(
         None
     };
     let side = if best_k + 1 == n && line.range.end < content.len() && !slice.ends_with('\n') {
-        parley::Affinity::Upstream
+        crate::text::Affinity::Upstream
     } else {
-        parley::Affinity::Downstream
+        crate::text::Affinity::Downstream
     };
     Some((stops[best_k], side, before))
 }

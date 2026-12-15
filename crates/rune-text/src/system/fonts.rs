@@ -2,9 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parley::fontique::{Collection as ParleyCollection, CollectionOptions, SourceCache};
-
-use crate::fonts::collection::{MatchedFace, PendingOp};
+use crate::fonts::collection::MatchedFace;
 use crate::fonts::locale::{Attributes, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight, FontWidth as RuneFontWidth};
 use crate::*;
 
@@ -84,8 +82,6 @@ impl TextSystem {
         let parts = shared.clone_parts();
         Self::finish_new(
             parts.collection,
-            parts.parley_collection,
-            parts.source_cache,
             parts.registered,
             parts.family_aliases,
             parts.font_files,
@@ -97,20 +93,15 @@ impl TextSystem {
     }
 
     fn new_isolated(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        let mut collection = Collection::new_for_parley_sync();
+        let mut collection = Collection::new();
         let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let (registered, has_embedded_inter) =
             fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         // In a browser, the face the page draws what no other font has (`platform_face`).
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
-        let mut parley_collection =
-            ParleyCollection::new(CollectionOptions { shared: false, system_fonts: false });
-        apply_ops_to_parley(&mut parley_collection, collection.take_pending_ops());
         Self::finish_new(
             collection,
-            parley_collection,
-            SourceCache::default(),
             registered,
             family_aliases,
             LoadedFiles::new(),
@@ -124,8 +115,6 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn finish_new(
         collection: Collection,
-        parley_collection: ParleyCollection,
-        source_cache: SourceCache,
         registered: Vec<FamilyId>,
         family_aliases: fonts::aliases::FamilyAliases,
         font_files: LoadedFiles,
@@ -138,8 +127,6 @@ impl TextSystem {
         let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
-            parley_collection,
-            source_cache,
             registered,
             family_aliases,
             font_files,
@@ -176,8 +163,6 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_new_configured(
         collection: Collection,
-        parley_collection: ParleyCollection,
-        source_cache: SourceCache,
         registered: Vec<FamilyId>,
         family_aliases: fonts::aliases::FamilyAliases,
         font_files: LoadedFiles,
@@ -188,7 +173,7 @@ impl TextSystem {
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
         family_features: fonts::family_features::FamilyFeatureMap,
-        language: Option<parley::fontique::Language>,
+        language: Option<crate::fonts::locale::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
     ) -> Self {
@@ -217,7 +202,6 @@ impl TextSystem {
             system_fonts,
             measurer,
             fonts: collection,
-            font_cx: FontContext { collection: parley_collection, source_cache },
             layouts: Cache::with_tracker(layout_tracker.clone()),
             grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             elisions: Cache::with_tracker(layout_tracker.clone()),
@@ -239,13 +223,10 @@ impl TextSystem {
     /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
-        let parley_collection = ParleyCollection::new(CollectionOptions { shared: false, system_fonts: false });
         let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
-            fonts: Collection::new_for_parley_sync(),
-            font_cx: FontContext { collection: parley_collection, source_cache: SourceCache::default() },
+            fonts: Collection::new(),
             engine_scratch: layout::shaper_gauge::TrackedEngineScratch::new(),
-            layout_cx_scratch: layout::cache::LayoutCxScratch::Normal,
             layouts: Cache::with_tracker(layout_tracker.clone()),
             grid_layouts: layout::cache::GridLayoutCache::with_tracker(layout_tracker.clone()),
             shape_index: Default::default(),
@@ -332,7 +313,7 @@ impl TextSystem {
             primary_axes: Default::default(),
             apple: Default::default(),
             windows: Default::default(),
-            glyph_cache: Default::default(),
+            frame_counter: 0,
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
             outline_gliding: true,
@@ -430,14 +411,14 @@ impl TextSystem {
 
     /// The hidden-axis coordinates (`hidden_axes`) of the font text in `family` at `weight`
     /// shapes with first.
-    pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[parley::FontVariation]> {
+    pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[crate::engine::Variation]> {
         self.ensure_bundled_inter_for_weight(weight);
         let key = (family, weight.to_bits(), italic);
         if let Some(axes) = self.primary_axes.get(&key) {
             return axes.clone();
         }
         let font = self.primary_font(family, weight, italic);
-        let axes: Rc<[parley::FontVariation]> = font
+        let axes: Rc<[crate::engine::Variation]> = font
             .and_then(|f| FontRef::from_index(f.face.blob().as_ref(), f.face.index()).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
@@ -468,30 +449,6 @@ impl TextSystem {
         Some((m.ascent / em, -m.descent / em))
     }
 
-    /// Syncs any pending mutations from Rune's first-party `FontCollection` into Parley's
-    /// `FontContext` with zero byte copies (sharing the exact same backing `Arc` and blob ID).
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn sync_parley_fonts(&mut self) {
-        if !self.fonts.has_pending_ops() {
-            return;
-        }
-        self.sync_parley_fonts_slow();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn sync_parley_fonts_slow(&mut self) {
-        if let Some(shared) = self.shared_fonts.clone() {
-            let _guard = shared.parley_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let ops = self.fonts.take_pending_ops();
-            apply_ops_to_parley(&mut self.font_cx.collection, ops);
-            self.fonts.finish_parley_sync();
-        } else {
-            let ops = self.fonts.take_pending_ops();
-            apply_ops_to_parley(&mut self.font_cx.collection, ops);
-        }
-    }
 
     /// The font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<MatchedFace> {
@@ -605,7 +562,6 @@ impl TextSystem {
             .saturating_add(self.tabular.bytes())
             .saturating_add(self.family_stacks.heap_bytes())
             .saturating_add(self.feature_cache.heap_bytes())
-            .saturating_add(self.glyph_cache.retained_bytes())
             .saturating_add(self.color_bytes)
             .saturating_add(self.color_icons.estimated_bytes())
             .saturating_add(self.animated_icons.estimated_bytes())
@@ -635,49 +591,5 @@ impl TextSystem {
     #[cfg(test)]
     pub(crate) fn fonts_gauge_bytes(&self) -> usize {
         self.fonts_gauge.bytes()
-    }
-}
-
-/// Replays drained first-party `FontCollection` operations into Parley's `fontique::Collection`
-/// sharing the exact same backing `Arc` and blob ID with zero byte copies.
-pub(super) fn apply_ops_to_parley(parley: &mut ParleyCollection, ops: Vec<PendingOp>) {
-    for op in ops {
-        match op {
-            PendingOp::RegisterBlob { blob, info } => {
-                let ov = info.as_ref().map(|i| i.to_fontique());
-                parley.register_fonts(blob.into_fontique(), ov);
-            }
-            PendingOp::UnregisterFont { family_name, width, style, weight } => {
-                if let Some(id) = parley.family_id(&family_name) {
-                    parley.unregister_font(
-                        id,
-                        width.into_fontique(),
-                        style.into_fontique(),
-                        weight.into_fontique(),
-                    );
-                }
-            }
-            PendingOp::SetFallbacks { key, family_names } => {
-                let ids: Vec<_> = family_names
-                    .iter()
-                    .filter_map(|name| parley.family_id(name))
-                    .collect();
-                parley.set_fallbacks(key.into_fontique(), ids.into_iter());
-            }
-            PendingOp::AppendFallbacks { key, family_names } => {
-                let ids: Vec<_> = family_names
-                    .iter()
-                    .filter_map(|name| parley.family_id(name))
-                    .collect();
-                parley.append_fallbacks(key.into_fontique(), ids.into_iter());
-            }
-            PendingOp::SetGenericFamilies { generic, family_names } => {
-                let ids: Vec<_> = family_names
-                    .iter()
-                    .filter_map(|name| parley.family_id(name))
-                    .collect();
-                parley.set_generic_families(generic.into_fontique(), ids.into_iter());
-            }
-        }
     }
 }

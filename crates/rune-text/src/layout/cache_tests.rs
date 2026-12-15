@@ -481,7 +481,6 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     };
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
-    assert_eq!(text.glyph_cache.gauge_bytes(), 0);
     assert_eq!(text.tabular.gauge_bytes(), 0);
     assert_eq!(text.color_icons.gauge_bytes(), 0);
     assert_eq!(text.animated_icons.gauge_bytes(), 0);
@@ -489,9 +488,9 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
     let mut quads = Vec::new();
     text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
-    assert!(text.glyph_cache.gauge_bytes() > 0);
+    assert!(layout.has_inline_mask_stamp());
     if procwatch::gauges_enabled() {
-        assert!(super::CACHES_GAUGE.get() >= text.glyph_cache.gauge_bytes() as i64);
+        assert!(super::LAYOUTS_GAUGE.get() >= layout.heap_bytes() as i64);
     }
 
     // Place an animated icon slot and verify rest() trims it once unused on the next frame.
@@ -670,7 +669,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     // (a) A >16 KiB multi-paragraph document of short lines never shapes >16 KiB at once -> 0 resets.
     super::take_layout_cx_resets();
     let doc: String = (0..400).map(|i| format!("Short editor line {i:03} with ordinary words.\n")).collect();
-    assert!(doc.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(doc.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     let mut doc_spec = crate::TextInput::plain(&doc, &[], style);
     doc_spec.by_paragraph = true;
     let _ = text.layout_text(&doc_spec, true, 1.0, Some(600.0), crate::Alignment::Start, None);
@@ -681,7 +680,7 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
 
     // (b) Streaming consecutive >16 KiB shapes across commits must not churn layout_cx mid-stream.
     let mut stream = "lorem ipsum dolor sit amet ".repeat(650);
-    assert!(stream.len() > super::LAYOUT_CX_RESET_TEXT_BYTES);
+    assert!(stream.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES);
     for i in 0..6 {
         stream.push_str(&format!(" delta{i}"));
         let _ = text.layout_rich(&stream, &[], style, 1.0, Some(600.0));

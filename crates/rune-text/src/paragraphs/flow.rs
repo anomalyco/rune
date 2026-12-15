@@ -135,7 +135,7 @@ impl<'a> TextFlow<'a> {
                 if c.columns.is_empty() {
                     return Piece::whole(&c.layout);
                 }
-                let ci = c.column_index_for_byte(at, parley::layout::Affinity::Downstream).unwrap_or(c.columns.len() - 1);
+                let ci = c.column_index_for_byte(at, crate::Affinity::Downstream).unwrap_or(c.columns.len() - 1);
                 Piece::of_column(ci, c, &c.columns[ci])
             }
             TextFlow::Paragraphs(p) => p.piece_at(at),
@@ -186,7 +186,7 @@ impl<'a> TextFlow<'a> {
     }
 
     /// The caret's box at content byte `at`, on `side` of it, `size` px wide.
-    pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> BoundingBox {
+    pub fn caret(self, at: usize, side: crate::Affinity, size: f32) -> BoundingBox {
         if let TextFlow::Custom(c) = self { return c.caret(at, side, size); }
         if let TextFlow::Columns(cl) = self {
             let c = Cursor::from_byte_index(&cl.layout, at, side);
@@ -217,7 +217,7 @@ impl<'a> TextFlow<'a> {
     /// stacked lines never overlap or protrude above the field when a font has negative
     /// half-leading.
     #[doc(hidden)]
-    pub fn line_bounds(self, at: usize, side: parley::layout::Affinity) -> (f32, f32) {
+    pub fn line_bounds(self, at: usize, side: crate::Affinity) -> (f32, f32) {
         if let TextFlow::Custom(c) = self { return c.line_bounds(at, side); }
         if let TextFlow::Columns(cl) = self {
             let y_off = cl.column_for_byte(at, side).map_or(0.0, |col| col.y_offset);
@@ -243,13 +243,13 @@ impl<'a> TextFlow<'a> {
         if let TextFlow::Custom(c) = self { return c.hit(x, y); }
         if let TextFlow::Columns(cl) = self {
             let Some(col) = cl.column_for_x(x) else {
-                return Hit { index: 0, side: parley::layout::Affinity::Downstream, before: None };
+                return Hit { index: 0, side: crate::Affinity::Downstream, before: None };
             };
             let (lx, ly) = (x - col.x, y - col.y_offset);
             let cur = cursor::cursor_from_point_in_lines(&cl.layout, col.lines.clone(), lx, ly);
             let before = cursor::cluster_start_at_point_in_lines(&cl.layout, col.lines.clone(), lx, ly)
                 .or_else(|| {
-                    (cur.affinity() == parley::layout::Affinity::Upstream)
+                    (cur.affinity() == crate::Affinity::Upstream)
                         .then(|| cur.index().checked_sub(1).and_then(|b| cl.layout.cluster_at_byte(b)))
                         .flatten()
                         .filter(|cl| !cl.is_hard_line_break())
@@ -259,13 +259,13 @@ impl<'a> TextFlow<'a> {
         }
         let p = self.piece_at_y(y);
         if p.is_blank() {
-            return Hit { index: p.start, side: parley::layout::Affinity::Downstream, before: None };
+            return Hit { index: p.start, side: crate::Affinity::Downstream, before: None };
         }
         let cur = cursor_from_point(p.layout, x - p.x, y - p.y);
         let before = cursor::cluster_start_at_point(p.layout, x - p.x, y - p.y)
             .map(|b| p.content(b))
             .or_else(|| {
-                (cur.affinity() == parley::layout::Affinity::Upstream)
+                (cur.affinity() == crate::Affinity::Upstream)
                     .then(|| cur.index().checked_sub(1).and_then(|b| p.layout.cluster_at_byte(b)))
                     .flatten()
                     .filter(|cl| !cl.is_hard_line_break())
@@ -284,10 +284,10 @@ impl<'a> TextFlow<'a> {
 
     /// Like [`Self::line_edge`], preserving affinity for soft-wrapped line ends.
     #[doc(hidden)]
-    pub fn line_edge_with_affinity(self, at: usize, side: parley::layout::Affinity, end: bool) -> (usize, parley::layout::Affinity) {
+    pub fn line_edge_with_affinity(self, at: usize, side: crate::Affinity, end: bool) -> (usize, crate::Affinity) {
         if let TextFlow::Custom(c) = self { return c.line_edge_with_affinity(at, side, end); }
         let p = self.piece_at(at);
-        if p.is_blank() { return (p.start, parley::layout::Affinity::Downstream); }
+        if p.is_blank() { return (p.start, crate::Affinity::Downstream); }
         let (byte, aff) = cursor::line_edge_with_affinity(p.layout, p.shaped(at), side, end);
         (p.content(byte), aff)
     }
@@ -295,12 +295,12 @@ impl<'a> TextFlow<'a> {
     /// Returns `(line, total)` — the 0-based visual line index (`0..total`) holding content byte
     /// `at` with `side` affinity, and the total visual line count (`total >= 1`).
     ///
-    /// At a soft-wrap boundary byte, [`Affinity::Upstream`](parley::layout::Affinity::Upstream)
+    /// At a soft-wrap boundary byte, [`Affinity::Upstream`](crate::Affinity::Upstream)
     /// resolves to the end of the preceding visual line and
-    /// [`Affinity::Downstream`](parley::layout::Affinity::Downstream) to the start of the next.
+    /// [`Affinity::Downstream`](crate::Affinity::Downstream) to the start of the next.
     /// After an explicit line break (`\n`), both affinities resolve to the new line. An empty flow
     /// reports `(0, 1)`.
-    pub fn visual_line(self, at: usize, side: parley::layout::Affinity) -> (usize, usize) {
+    pub fn visual_line(self, at: usize, side: crate::Affinity) -> (usize, usize) {
         match self {
             TextFlow::Custom(c) => c.visual_line(at, side),
             TextFlow::Single(l) => single_visual_line(l, at, side),
@@ -323,7 +323,7 @@ impl<'a> TextFlow<'a> {
     ///
     /// Equivalent to checking `line == 0` / `line + 1 >= total` on [`Self::visual_line`], without
     /// scanning every paragraph of a multi-paragraph layout.
-    pub fn at_visual_edge(self, at: usize, side: parley::layout::Affinity, top: bool) -> bool {
+    pub fn at_visual_edge(self, at: usize, side: crate::Affinity, top: bool) -> bool {
         match self {
             TextFlow::Custom(c) => c.at_visual_edge(at, side, top),
             TextFlow::Single(l) => {
@@ -353,7 +353,7 @@ impl<'a> TextFlow<'a> {
         }
     }
 
-    fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, parley::layout::Affinity, f32)> {
+    fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: crate::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, crate::Affinity, f32)> {
         let p = self.piece_at(at);
         let (x, line) = if p.is_blank() || p.layout.is_empty() {
             (self.blank_start(&p, 0.0), 0)
@@ -372,12 +372,12 @@ impl<'a> TextFlow<'a> {
             true => return None,
             false if line > 0 => (p.index, line - 1),
             false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
-            false => return (!strict).then_some((0, parley::layout::Affinity::Downstream, x)),
+            false => return (!strict).then_some((0, crate::Affinity::Downstream, x)),
         };
         let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
         let hit = if t.is_blank() { None } else { cursor::hit_line_middle(t.layout, line, x - t.x) };
         let Some(hit) = hit else {
-            return Some((t.start, parley::layout::Affinity::Downstream, x));
+            return Some((t.start, crate::Affinity::Downstream, x));
         };
         Some((t.content(hit.index()), hit.affinity(), x))
     }
@@ -385,7 +385,7 @@ impl<'a> TextFlow<'a> {
     /// Like [`Self::move_line`], preserving affinity and returning `None` at both the top and
     /// bottom visual lines so multi-text navigation can cross to adjacent texts.
     #[doc(hidden)]
-    pub fn move_line_strict(self, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
+    pub fn move_line_strict(self, at: usize, side: crate::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, crate::Affinity, f32)> {
         let pl = match self {
             TextFlow::Custom(c) => return c.move_line_strict(at, side, down, goal),
             TextFlow::Single(l) => return cursor::move_line_strict(l, at, side, down, goal),
@@ -397,33 +397,33 @@ impl<'a> TextFlow<'a> {
 
     /// Hit-tests layout x on this flow's first (`first`) or last (`!first`) visual line.
     #[doc(hidden)]
-    pub fn edge_line_hit(self, x: f32, first: bool) -> (usize, parley::layout::Affinity) {
+    pub fn edge_line_hit(self, x: f32, first: bool) -> (usize, crate::Affinity) {
         match self {
             TextFlow::Custom(c) => c.edge_line_hit(x, first),
             TextFlow::Single(l) => {
-                if l.is_empty() { return (0, parley::layout::Affinity::Downstream); }
+                if l.is_empty() { return (0, crate::Affinity::Downstream); }
                 let idx = if first { 0 } else { l.len() - 1 };
-                let Some(hit) = cursor::hit_line_middle(l, idx, x) else { return (0, parley::layout::Affinity::Downstream) };
+                let Some(hit) = cursor::hit_line_middle(l, idx, x) else { return (0, crate::Affinity::Downstream) };
                 (hit.index(), hit.affinity())
             }
             TextFlow::Columns(cl) => {
                 let col = if first { cl.columns.first() } else { cl.columns.last() };
-                let Some(col) = col else { return (0, parley::layout::Affinity::Downstream) };
+                let Some(col) = col else { return (0, crate::Affinity::Downstream) };
                 let idx = if first { col.lines.start } else { col.lines.end - 1 };
-                let Some(line) = cl.layout.get(idx) else { return (0, parley::layout::Affinity::Downstream) };
+                let Some(line) = cl.layout.get(idx) else { return (0, crate::Affinity::Downstream) };
                 let m = line.metrics();
                 let hit = cursor::cursor_from_point_in_lines(&cl.layout, col.lines.clone(), x - col.x, (m.block_min_coord + m.block_max_coord) * 0.5);
                 (hit.index(), hit.affinity())
             }
             TextFlow::Paragraphs(pl) => {
-                if pl.paragraphs.is_empty() { return (0, parley::layout::Affinity::Downstream); }
+                if pl.paragraphs.is_empty() { return (0, crate::Affinity::Downstream); }
                 let k = if first { 0 } else { pl.paragraphs.len() - 1 };
                 let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
                 if t.is_blank() || t.layout.is_empty() {
-                    return (t.start, parley::layout::Affinity::Downstream);
+                    return (t.start, crate::Affinity::Downstream);
                 }
                 let li = if first { 0 } else { t.layout.len() - 1 };
-                let Some(hit) = cursor::hit_line_middle(t.layout, li, x - t.x) else { return (t.start, parley::layout::Affinity::Downstream) };
+                let Some(hit) = cursor::hit_line_middle(t.layout, li, x - t.x) else { return (t.start, crate::Affinity::Downstream) };
                 (t.content(hit.index()), hit.affinity())
             }
         }
@@ -436,10 +436,10 @@ impl<'a> TextFlow<'a> {
         let pl = match self {
             TextFlow::Custom(c) => return c.move_line(at, down, goal),
             TextFlow::Single(l) => return move_line(l, at, down, goal),
-            TextFlow::Columns(cl) => return move_line_columns(cl, at, parley::layout::Affinity::Downstream, down, goal, false).map(|(i, _, x)| (i, x)),
+            TextFlow::Columns(cl) => return move_line_columns(cl, at, crate::Affinity::Downstream, down, goal, false).map(|(i, _, x)| (i, x)),
             TextFlow::Paragraphs(pl) => pl,
         };
-        self.move_line_impl(pl, at, parley::layout::Affinity::Downstream, down, goal, false)
+        self.move_line_impl(pl, at, crate::Affinity::Downstream, down, goal, false)
             .map(|(i, _, x)| (i, x))
     }
 }
@@ -447,7 +447,7 @@ impl<'a> TextFlow<'a> {
 fn single_visual_line(
     layout: &BrokenParagraph,
     at: usize,
-    side: parley::layout::Affinity,
+    side: crate::Affinity,
 ) -> (usize, usize) {
     let n = layout.len();
     if n == 0 {
@@ -482,7 +482,7 @@ fn para_local_line(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
     at: usize,
-    side: parley::layout::Affinity,
+    side: crate::Affinity,
 ) -> usize {
     if p.is_blank() {
         return 0;

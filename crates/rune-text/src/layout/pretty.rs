@@ -25,8 +25,8 @@ static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns the process-wide cached `LineSegmenterBorrowed<'static>` used by pretty wrapping.
 ///
-/// Mirrors `parley_engine`'s `line_segmenter_impl`: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
-/// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Android,
+/// Mirrors `engine::analyze`'s line segmenter: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
+/// line dictionaries on every target where `rune-text` enables `segmenter-dictionaries` (Android,
 /// non-browser wasm32, other non-delegated targets, or `feature = "segmenter-dictionaries"`), and
 /// the rule-based non-complex segmenter on Windows, Apple (macOS/iOS), Linux, and browser wasm32
 /// without `segmenter-dictionaries`.

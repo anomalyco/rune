@@ -75,7 +75,7 @@ impl RuntimeCore {
     }
 
     /// Active BCP 47 language for `[data-rune-a11y]`'s `lang` attribute, when set.
-    pub(crate) fn web_a11y_root_lang(&self) -> Option<parley::fontique::Language> {
+    pub(crate) fn web_a11y_root_lang(&self) -> Option<crate::text::Language> {
         self.text.current_language()
     }
 

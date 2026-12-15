@@ -397,7 +397,7 @@ impl<S: 'static> App<S> {
     /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
     /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
     ///
-    /// Keeps deferred slices completely unloaded (zero fontique metadata and zero heap copies)
+    /// Keeps deferred slices completely unloaded (zero collection metadata and zero heap copies)
     /// while no PUA glyph is shaped, then materializes them synchronously via zero-copy
     /// [`crate::text::add_static_font`] before Parley shapes the first PUA run so frame 1 draws
     /// without `.notdef`.

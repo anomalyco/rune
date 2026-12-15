@@ -15,18 +15,18 @@ pub enum VirtualSelectionAffinity {
 
 impl VirtualSelectionAffinity {
     #[inline]
-    pub(crate) fn to_parley(self) -> parley::Affinity {
+    pub(crate) fn to_affinity(self) -> crate::text::Affinity {
         match self {
-            Self::Downstream => parley::Affinity::Downstream,
-            Self::Upstream => parley::Affinity::Upstream,
+            Self::Downstream => crate::text::Affinity::Downstream,
+            Self::Upstream => crate::text::Affinity::Upstream,
         }
     }
 
     #[inline]
-    pub(crate) fn from_parley(aff: parley::Affinity) -> Self {
+    pub(crate) fn from_affinity(aff: crate::text::Affinity) -> Self {
         match aff {
-            parley::Affinity::Downstream => Self::Downstream,
-            parley::Affinity::Upstream => Self::Upstream,
+            crate::text::Affinity::Downstream => Self::Downstream,
+            crate::text::Affinity::Upstream => Self::Upstream,
         }
     }
 }
