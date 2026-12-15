@@ -191,11 +191,26 @@ fn node_zoomed_rect(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
+    node_zoomed_rect_depth(nodes, tables, scrolls, virtuals, idx, t, vp, win, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node_zoomed_rect_depth(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
+    idx: usize,
+    t: [f32; 4],
+    vp: (f32, f32),
+    win: [f32; 4],
+    depth: usize,
+) -> [f32; 4] {
     let own = nodes[idx].static_scale;
     if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent()) {
         return t;
     }
-    let mut r = zoomed_rect(nodes, tables, scrolls, virtuals, idx, t, vp, win);
+    let mut r = zoomed_rect_depth(nodes, tables, scrolls, virtuals, idx, t, vp, win, depth);
     if (own - 1.0).abs() > 1e-5 {
         let [ox, oy] = nodes[idx].vis.origin.unwrap_or([0.5, 0.5]);
         let px = r[0] + ox * (r[2] - r[0]);
@@ -205,8 +220,10 @@ fn node_zoomed_rect(
     r
 }
 
-/// Zoomed boundary rect intersected with `win`, for `fit_anchored` and zoomed placement.
-fn anchor_bounds_zoomed(
+/// Zoomed boundary rect intersected with `win`, for `fit_anchored`, explicit-rect overlays, and
+/// zoomed placement.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn anchor_bounds_zoomed(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -215,9 +232,27 @@ fn anchor_bounds_zoomed(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
+    anchor_bounds_zoomed_depth(nodes, tables, scrolls, virtuals, b, vp, win, 0)
+}
+
+/// Depth-bounded [`anchor_bounds_zoomed`] for recursive anchored-target walks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn anchor_bounds_zoomed_depth(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
+    b: Option<usize>,
+    vp: (f32, f32),
+    win: [f32; 4],
+    depth: usize,
+) -> [f32; 4] {
     let Some(b) = b else { return win; };
-    let t = sticky::anchored_target(nodes, tables, scrolls, virtuals, b, vp, win);
-    intersect_bounds(node_zoomed_rect(nodes, tables, scrolls, virtuals, b, t, vp, win), win)
+    if depth >= MAX_ANCHOR_CHAIN {
+        return win;
+    }
+    let t = sticky::anchored_target_inner(nodes, tables, scrolls, virtuals, b, vp, win, depth);
+    intersect_bounds(node_zoomed_rect_depth(nodes, tables, scrolls, virtuals, b, t, vp, win, depth), win)
 }
 
 #[cfg(test)]
@@ -286,6 +321,21 @@ fn zoomed_rect(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
+    zoomed_rect_depth(nodes, tables, scrolls, virtuals, j, t, vp, win, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn zoomed_rect_depth(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
+    j: usize,
+    t: [f32; 4],
+    vp: (f32, f32),
+    win: [f32; 4],
+    depth: usize,
+) -> [f32; 4] {
     let chain: Vec<usize> = std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).collect();
     // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
     let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
@@ -299,7 +349,7 @@ fn zoomed_rect(
         if (own - 1.0).abs() <= 1e-5 {
             continue;
         }
-        let r = sticky::anchored_target(nodes, tables, scrolls, virtuals, p, vp, win);
+        let r = sticky::anchored_target_inner(nodes, tables, scrolls, virtuals, p, vp, win, depth + 1);
         let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
             (true, _) => [0.0, 0.0],
             (false, Some(o)) => o,

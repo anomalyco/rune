@@ -60,7 +60,11 @@ impl RuntimeCore {
             if let Some(at) = target {
                 let b = anchor::boundary_index(nodes, anc);
                 let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-                let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win);
+                let bounds = if a.rect.is_some() {
+                    anchor::anchor_bounds_zoomed(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
+                } else {
+                    anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
+                };
                 let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
                 let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
                 sx += f64::from(ax - nodes[anc].target[0]);
