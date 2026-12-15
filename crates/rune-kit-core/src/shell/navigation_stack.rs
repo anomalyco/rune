@@ -26,8 +26,9 @@ use crate::{Button, ButtonVariant, ControlSize, Kit, glyphs, nonblank};
 
 mod live;
 use live::{
-    FocusSync, LiveSlide, UnmanagedSwipe, apply_swipe_end_effects, build_scrim,
-    consume_nav_effects, drag_travel, live_slot, resolve_drag_width, update_unmanaged,
+    FocusSync, LiveSlide, NavSlot, UnmanagedSwipe, apply_swipe_end_effects, build_scrim,
+    consume_nav_effects, drag_travel, live_slot, resolve_drag_width, state_addr,
+    take_tx_nav_focus, update_unmanaged,
 };
 
 #[cfg(test)]
@@ -199,18 +200,16 @@ impl<Id: Clone> NavigationStack<'_, Id> {
     /// The mounted [`NavigationStack`] consumes [`NavigationEffect::FocusTop`] on the same frame
     /// to move focus onto the newly active page and politely announce its title.
     pub fn push(state: &mut NavigationStackState<Id>, id: Id, tx: &mut Tx) {
-        for eff in state.push_at(id, tx.clock()) {
-            match eff {
-                NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
-                NavigationEffect::FocusTop => tx.blur(),
-                _ => {}
-            }
-        }
+        let effects = state.push_at(id, tx.clock());
+        let slot = NavSlot::State { addr: state_addr(state), focus_gen: state.focus_generation() };
+        drop(consume_nav_effects(effects, slot, tx));
     }
     /// Pops the top page from `state` at `tx.clock()`, schedules any transition wake timer on
     /// `tx`, and returns the removed page identifier when `state.can_pop()` was true.
     pub fn pop(state: &mut NavigationStackState<Id>, tx: &mut Tx) -> Option<Id> {
-        consume_nav_effects(state.pop_at(tx.clock()), None, tx)
+        let effects = state.pop_at(tx.clock());
+        let slot = NavSlot::State { addr: state_addr(state), focus_gen: state.focus_generation() };
+        consume_nav_effects(effects, slot, tx)
     }
 }
 
@@ -429,11 +428,16 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             if is_pop && let Some(key) = drained { *pending = Some((focus_gen, key)); }
             pending.as_ref().map(|(_, k)| k.clone())
         };
+        let tx_ring = take_tx_nav_focus(state_addr(self.state), focus_gen);
         let needs_sync = match slot.last_focus_gen.get() {
             None => { slot.last_focus_gen.set(Some(focus_gen)); false }
             Some(last) => last != focus_gen,
         };
         if !needs_sync { slot.focus_sync.set(None); slot.tx_nav_handled.set(false); return None; }
+        if let Some(ring) = tx_ring {
+            slot.pending_focus_ring.set(Some(ring));
+            slot.tx_nav_handled.set(true);
+        }
 
         let active_title = nonblank(active_page.title.as_str());
         let active_scope = active_slot_key.to_owned();
@@ -469,7 +473,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         via_tx && tx.focus_within(&active_scope)
                     } else {
                         prev_target.as_deref().is_some_and(|prev| {
-                            tx.focus_within(&active_scope) && (prev == active_scope.as_str() || tx.focused() == Some(prev))
+                            tx.focus_within(&active_scope) && tx.focus_within(prev)
                         })
                     };
                     if !landed && let Some(target) = &target {
@@ -609,7 +613,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 let Some(nav) = lens(state.reborrow()) else { return };
                 if !nav.can_pop() { return; }
                 if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
-                consume_nav_effects(nav.pop_at(tx.clock()), Some(&slot), tx)
+                consume_nav_effects(nav.pop_at(tx.clock()), NavSlot::Live(&slot), tx)
             };
             if popped.is_some() {
                 slot.drag_active.set(false);
@@ -637,7 +641,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         if !nav.can_pop() { tx.live_only(); return; }
                         if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
                         let cfg = nav.swipe_config();
-                        drop(consume_nav_effects(nav.begin_swipe(width, now), Some(&slot), tx));
+                        drop(consume_nav_effects(nav.begin_swipe(width, now), NavSlot::Live(&slot), tx));
                         slot.drag_active.set(true);
                         slot.last_attempt.set(None);
                         slot.clear_pending_push();

@@ -771,3 +771,94 @@ fn double_pop_before_frame_restores_landed_page_return_and_falls_back_cleanly() 
     assert!(!f4.inert && f4.path.contains("mp-page-root"));
     assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
 }
+
+#[test]
+fn push_and_pop_helpers_preserve_caller_tx_focus_and_container_initial_focus() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step { Root, Form, Container }
+
+    struct HelperApp {
+        nav: NavigationStackState<Step>,
+    }
+
+    fn helper_view(s: &HelperApp, cx: &mut Cx<HelperApp>) -> El {
+        let k = Kit::neutral(true);
+        NavigationStack::new("helper", &s.nav)
+            .with_cx(cx)
+            .reduced_motion(true)
+            .page(|step| match step {
+                Step::Root => NavigationPage::new(
+                    "root",
+                    "Root",
+                    col().key("root-body")
+                        .child(Button::new("Open").on_press(|_: &mut HelperApp| {}).build(&k).key("root-open"))
+                        .child(Button::new("Alt").on_press(|_: &mut HelperApp| {}).build(&k).key("root-alt")),
+                ),
+                Step::Form => NavigationPage::new(
+                    "form",
+                    "Form",
+                    col().key("form-body")
+                        .child(Button::new("Primary").on_press(|_: &mut HelperApp| {}).build(&k).key("form-primary"))
+                        .child(Button::new("Secondary").on_press(|_: &mut HelperApp| {}).build(&k).key("form-secondary")),
+                )
+                .initial_focus("form-primary")
+                .focus_return("root-open"),
+                Step::Container => NavigationPage::new(
+                    "container",
+                    "Container",
+                    col().key("container-group")
+                        .child(Button::new("First").on_press(|_: &mut HelperApp| {}).build(&k).key("container-first")),
+                )
+                .initial_focus("container-group"),
+            })
+            .bind(|s: &mut HelperApp| &mut s.nav)
+            .build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        HelperApp { nav: NavigationStackState::new(Step::Root) },
+        helper_view,
+        (360.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // 1. NavigationStack::push + explicit caller tx.focus(...) keeps caller focus over initial_focus.
+    rt.update(|s, tx| {
+        NavigationStack::push(&mut s.nav, Step::Form, tx);
+        tx.focus("form-secondary", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("form-secondary"));
+    let f_push = focused_info(&rt).expect("caller push focus must stay active");
+    assert!(!f_push.inert && f_push.path.contains("helper-page-form") && f_push.focus_visible);
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Form"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("form-secondary"));
+
+    // 2. NavigationStack::pop + explicit caller tx.focus(...) keeps caller focus over focus_return.
+    rt.update(|s, tx| {
+        assert_eq!(NavigationStack::pop(&mut s.nav, tx), Some(Step::Form));
+        tx.focus("root-alt", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+    let f_pop = focused_info(&rt).expect("caller pop focus must stay active");
+    assert!(!f_pop.inert && f_pop.path.contains("helper-page-root") && f_pop.focus_visible);
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-alt"));
+
+    // 3. Non-focusable container initial_focus lands on its first focusable descendant without
+    //    step > 0 advancing fallback to the page title heading.
+    rt.update(|s, tx| drop(s.nav.push_at(Step::Container, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("container-first"));
+    let f_container = focused_info(&rt).expect("container initial_focus descendant must stay active");
+    assert!(!f_container.inert && f_container.path.contains("helper-page-container"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Container"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("container-first"));
+}
