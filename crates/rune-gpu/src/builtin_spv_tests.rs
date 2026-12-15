@@ -43,6 +43,13 @@ fn core_and_effects_archives_are_word_aligned_sorted_and_valid_spirv() {
         );
     }
 
+    assert_eq!(
+        rune_core::blake3::hash(include_bytes!("shaders/effects_vulkan.spv"))
+            .to_hex()
+            .as_str(),
+        spv_table::EFFECTS_ARCHIVE_BLAKE3,
+        "effects_vulkan.spv payload hash must match EFFECTS_ARCHIVE_BLAKE3"
+    );
     assert!(!spv_table::EFFECTS_ENTRIES.is_empty());
     for pair in spv_table::EFFECTS_ENTRIES.windows(2) {
         assert!(

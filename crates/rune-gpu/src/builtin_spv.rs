@@ -187,7 +187,7 @@ pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) ->
         if idx > 0 {
             key.push(',');
         }
-        let _ = write!(&mut key, "{name}={val}");
+        write!(&mut key, "{name}={val}").ok();
     }
     key
 }
