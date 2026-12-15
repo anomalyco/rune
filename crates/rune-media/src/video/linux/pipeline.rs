@@ -44,13 +44,19 @@ struct DetachedPlaybin {
     dmabuf_lifecycle: Option<Arc<DmabufLifecycle<GstSampleRef>>>,
 }
 
+fn finish_deferred_dmabuf(stopped: bool, lc: Option<Arc<DmabufLifecycle<GstSampleRef>>>) {
+    if let Some(lc) = lc {
+        if stopped {
+            lc.mark_pipeline_stopped();
+        } else {
+            lc.retain_unstopped();
+        }
+    }
+}
+
 impl Drop for DetachedPlaybin {
     fn drop(&mut self) {
-        if self.playbin.set_null()
-            && let Some(lc) = &self.dmabuf_lifecycle
-        {
-            lc.mark_pipeline_stopped();
-        }
+        finish_deferred_dmabuf(self.playbin.set_null(), self.dmabuf_lifecycle.take());
     }
 }
 
@@ -137,11 +143,7 @@ impl GstPipeline {
                 }
             } else {
                 playbin.send_flush_start();
-                if playbin.set_null()
-                    && let Some(lc) = deferred_dmabuf
-                {
-                    lc.mark_pipeline_stopped();
-                }
+                finish_deferred_dmabuf(playbin.set_null(), deferred_dmabuf);
                 drop(playbin);
             }
         }
