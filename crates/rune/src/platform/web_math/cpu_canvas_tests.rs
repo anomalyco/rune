@@ -946,11 +946,11 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     let frac_size = cpu_backing_size(frac_native, 2.4, frac_scale);
     assert_eq!(frac_size, (772, 1500));
 
-    let frac_vp = (927.0f32 / 2.4f32, 1800.0f32 / 2.4f32);
+    const FRAC_VP: (f32, f32) = (927.0 / 2.4, 1800.0 / 2.4);
     let mut frac_rt = Runtime::new(
         (),
-        |_, _| el().size(frac_vp.0, frac_vp.1).fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
-        frac_vp,
+        |_, _| el().size(FRAC_VP.0, FRAC_VP.1).fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+        FRAC_VP,
         Env::new(true, 2.4),
     );
     frac_rt.frame(0.0);
