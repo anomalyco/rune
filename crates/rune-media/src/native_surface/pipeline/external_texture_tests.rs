@@ -759,7 +759,7 @@ struct Out {
         assert_pixels_close(&got_fresh, &want, 1, "fresh handle after destroy()");
     }
 
-    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-backend"))]
     #[test]
     fn macos_420v_cvpixelbuffer_external_texture_matches_native_surface_draw_and_releases() {
         use super::super::super::gpu_tests::render;

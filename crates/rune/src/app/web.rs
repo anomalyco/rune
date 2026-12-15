@@ -197,7 +197,7 @@ impl<S: 'static> App<S> {
     /// Mount an additional configured web island ([`WebIsland`]) sharing state `S` with this app.
     /// Ignored on native.
     pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
-        let handle = IslandHandle::new(island.canvas_id());
+        let handle = self.shared.new_web_island_handle(island.canvas_id());
         self.web_islands.push((island, handle.clone()));
         handle
     }

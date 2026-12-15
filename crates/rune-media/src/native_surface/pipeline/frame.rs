@@ -287,7 +287,7 @@ impl SurfaceRenderer {
                 p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)
             }) {
                 *p.drawn.get_mut() = false;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
                     *p.wait_encoded.get_mut() = false;
                 }
@@ -367,7 +367,7 @@ impl SurfaceRenderer {
                 let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                     wait_encoded: std::sync::atomic::AtomicBool::new(false),
                     before: d.before_instance,
                     bind,
@@ -449,7 +449,7 @@ impl SurfaceRenderer {
     /// prepared or direct-imported frame (Rune's native Metal backend on macOS; idempotent per
     /// frame, no-op when no fence is attached or on queue-wait backends).
     pub fn encode_waits(&self, encoder: &mut wgpu::CommandEncoder) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let mut seen: Vec<usize> = Vec::new();
             for p in &self.draws {

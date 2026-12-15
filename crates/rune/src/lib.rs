@@ -404,6 +404,8 @@ pub use frame::stage::FrameObservation;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::GpuMeta;
+pub use frame::stage::LayerTargetAllocEvent;
+pub use frame::stage::PipelineBuildEvent;
 pub use frame::stage::RemountBlockerCounts;
 pub use frame::stage::RemountFastPathSnapshot;
 pub use frame::stage::StageBoundary;
