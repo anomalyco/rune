@@ -437,6 +437,7 @@ pub use table::TableState;
 pub use table::TableStateRef;
 pub use table::TreeGridKeyAction;
 pub use table::aria_cell_selected;
+pub use table::aria_row_header;
 pub use table::format_tsv;
 pub use table::format_tsv_range;
 pub use table::parse_tsv;
