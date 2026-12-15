@@ -80,10 +80,9 @@ pub(crate) struct A11yMirror {
     patch: patch::PatchState,
     patch_json: String,
     /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label
-    /// epoch, focus, inline-link index, caret selection digest, and quantized CSS-pixel bounds bits
-    /// it was read at.
-    focus_at: (u64, u64, u64, String, Option<usize>, u64, [u32; 4]),
-    focus_sent_fl: bool,
+    /// epoch, focus path, inline-link index, caret selection digest, and quantized CSS-pixel
+    /// bounds bits it was read at.
+    focus_at: (u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 

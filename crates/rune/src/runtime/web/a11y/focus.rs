@@ -2,6 +2,7 @@
 //! and caret browsing selection).
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
@@ -168,19 +169,32 @@ impl RuntimeCore {
             self.web_focus_rect(target, inline_link)
         });
         let labels_epoch = crate::labels::epoch();
-        let at = (
-            self.commit.commits,
-            self.frame.live_text_gen,
-            labels_epoch,
-            self.kbd.focus.path().unwrap_or_default().to_owned(),
-            link_focus,
-            self.web_caret_selection_digest(),
-            rect.map(f32::to_bits),
-        );
-        if mirror.focus_at == at { return None; }
-        mirror.focus_at = at;
+        let focus_path = self.kbd.focus.path();
+        let caret_digest = self.web_caret_selection_digest();
+        let rect_bits = rect.map(f32::to_bits);
+        if mirror.focus_at.0 == self.commit.commits
+            && mirror.focus_at.1 == self.frame.live_text_gen
+            && mirror.focus_at.2 == labels_epoch
+            && mirror.focus_at.3.as_deref() == focus_path
+            && mirror.focus_at.4 == link_focus
+            && mirror.focus_at.5 == caret_digest
+            && mirror.focus_at.6 == rect_bits
+        {
+            return None;
+        }
+        mirror.focus_at.0 = self.commit.commits;
+        mirror.focus_at.1 = self.frame.live_text_gen;
+        mirror.focus_at.2 = labels_epoch;
+        match (focus_path, &mut mirror.focus_at.3) {
+            (Some(path), Some(cached)) => path.clone_into(cached),
+            (Some(path), slot @ None) => *slot = Some(path.to_owned()),
+            (None, slot) => *slot = None,
+        }
+        mirror.focus_at.4 = link_focus;
+        mirror.focus_at.5 = caret_digest;
+        mirror.focus_at.6 = rect_bits;
         let patch_sent_fl = mirror.patch.has_sent_field_labels();
-        let mut focus_sent_fl = mirror.focus_sent_fl;
+        let mut emitted_fl: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
                 let mut item = self.web_focus_item(row, None, rect);
@@ -201,7 +215,7 @@ impl RuntimeCore {
                     }
                     self.web_attach_caret_selection(i, o);
                     if text_owner {
-                        Self::web_attach_field_labels(patch_sent_fl, &mut focus_sent_fl, o);
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
                     }
                 }
                 item.to_string()
@@ -215,31 +229,33 @@ impl RuntimeCore {
                     }
                     let is_secure = o.get("sec").and_then(Value::as_bool) == Some(true);
                     if is_textbox || is_secure || text_owner {
-                        Self::web_attach_field_labels(patch_sent_fl, &mut focus_sent_fl, o);
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
                     }
                 }
                 item.to_string()
             }
         }).unwrap_or_default();
-        mirror.focus_sent_fl = focus_sent_fl;
         if mirror.focus_json == next { return None; }
+        if let Some((text, password)) = emitted_fl {
+            mirror.patch.note_sent_field_labels(&text, &password);
+        }
         mirror.focus_json = next;
         Some(&mirror.focus_json)
     }
 
     fn web_attach_field_labels(
         patch_sent_fl: bool,
-        focus_sent_fl: &mut bool,
         o: &mut serde_json::Map<String, Value>,
-    ) {
+    ) -> Option<(Cow<'static, str>, Cow<'static, str>)> {
         let (text, password) = resolved_field_labels();
         if text != DEFAULT_TEXT_INPUT_LABEL
             || password != DEFAULT_PASSWORD_INPUT_LABEL
             || patch_sent_fl
-            || *focus_sent_fl
         {
-            *focus_sent_fl = true;
             o.insert("fl".into(), json!([text.as_ref(), password.as_ref()]));
+            Some((text, password))
+        } else {
+            None
         }
     }
 

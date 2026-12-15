@@ -542,7 +542,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -4854,20 +4854,26 @@ function applyA11yItem(h, el, item, tag, origin) {
     return container;
 }
 
+function setFieldLabel(h, field, explicitLabel, fallbackLabel) {
+    const usesFallback = !explicitLabel;
+    field.setAttribute('aria-label', usesFallback ? fallbackLabel : explicitLabel);
+    if (field === h.textarea) h.textareaUsesFallback = usesFallback;
+    else if (field === h.input) h.inputUsesFallback = usesFallback;
+    else if (field === h.password) h.passwordUsesFallback = usesFallback;
+}
+
 function applyFieldLabelDefaults(h, fl) {
     if (!Array.isArray(fl) || fl.length < 2) return;
     const nextText = typeof fl[0] === 'string' && fl[0] ? fl[0] : DEFAULT_TEXT_INPUT_LABEL;
     const nextPassword = typeof fl[1] === 'string' && fl[1] ? fl[1] : DEFAULT_PASSWORD_INPUT_LABEL;
-    const prevText = h.textInputLabel;
-    const prevPassword = h.passwordInputLabel;
-    if (nextText !== prevText) {
+    if (nextText !== h.textInputLabel) {
         h.textInputLabel = nextText;
-        if (h.textarea.getAttribute('aria-label') === prevText) h.textarea.setAttribute('aria-label', nextText);
-        if (h.input.getAttribute('aria-label') === prevText) h.input.setAttribute('aria-label', nextText);
+        if (h.textareaUsesFallback) h.textarea.setAttribute('aria-label', nextText);
+        if (h.inputUsesFallback) h.input.setAttribute('aria-label', nextText);
     }
-    if (nextPassword !== prevPassword) {
+    if (nextPassword !== h.passwordInputLabel) {
         h.passwordInputLabel = nextPassword;
-        if (h.password.getAttribute('aria-label') === prevPassword) h.password.setAttribute('aria-label', nextPassword);
+        if (h.passwordUsesFallback) h.password.setAttribute('aria-label', nextPassword);
     }
 }
 
@@ -5144,8 +5150,8 @@ function syncFocusWrappers(h, f) {
     }
 }
 
-function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
-    field.setAttribute('aria-label', (f && f.t) || defaultLabel);
+function syncFieldA11y(h, field, f, defaultLabel) {
+    setFieldLabel(h, field, f && f.t ? f.t : '', defaultLabel);
     const attrs = [
         ['aria-description', f?.d || undefined],
         ['aria-roledescription', f?.rd || undefined],
@@ -5158,7 +5164,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
         ['aria-current', f?.cu || undefined],
         ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
-        [testIdAttr, f?.ti || undefined],
+        [h.testIdAttr, f?.ti || undefined],
     ];
     for (const [name, value] of attrs) {
         if (value === undefined) field.removeAttribute(name);
@@ -5230,9 +5236,9 @@ export function focusA11y(h, json) {
         h.focusOwner = null;
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
-        syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
-        syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
-        syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
+        syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+        syncFieldA11y(h, h.input, null, h.textInputLabel);
+        syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         clearMirrorSelection(h);
         return;
     }
@@ -5250,17 +5256,17 @@ export function focusA11y(h, json) {
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
-            syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
-            syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
-            syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
+            syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+            syncFieldA11y(h, h.input, null, h.textInputLabel);
+            syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         } else if (f.sec) {
-            syncFieldA11y(h.password, f, h.passwordInputLabel, h.testIdAttr);
-            syncFieldA11y(h.textarea, null, h.textInputLabel, h.testIdAttr);
-            syncFieldA11y(h.input, null, h.textInputLabel, h.testIdAttr);
+            syncFieldA11y(h, h.password, f, h.passwordInputLabel);
+            syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+            syncFieldA11y(h, h.input, null, h.textInputLabel);
         } else {
-            syncFieldA11y(activeText, f, h.textInputLabel, h.testIdAttr);
-            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, h.textInputLabel, h.testIdAttr);
-            syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
+            syncFieldA11y(h, activeText, f, h.textInputLabel);
+            syncFieldA11y(h, activeText === h.input ? h.textarea : h.input, null, h.textInputLabel);
+            syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         }
         clearMirrorSelection(h);
         return;
@@ -5277,10 +5283,10 @@ export function focusA11y(h, json) {
         setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
-    syncFieldA11y(h.password, null, h.passwordInputLabel, h.testIdAttr);
-    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, h.textInputLabel, h.testIdAttr);
+    syncFieldA11y(h, h.password, null, h.passwordInputLabel);
+    syncFieldA11y(h, activeText === h.input ? h.textarea : h.input, null, h.textInputLabel);
     activeText.removeAttribute('aria-keyshortcuts');
-    activeText.setAttribute('aria-label', fieldOwns && f.f ? f.f : h.textInputLabel);
+    setFieldLabel(h, activeText, fieldOwns && f.f ? f.f : '', h.textInputLabel);
     if (f.fti) {
         if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
     } else if (activeText.getAttribute(h.testIdAttr) !== null) {

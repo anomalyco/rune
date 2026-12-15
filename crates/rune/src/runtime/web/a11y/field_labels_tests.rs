@@ -201,3 +201,36 @@ fn web_focus_carries_field_labels_before_deferred_patch_flushes() {
     rt.frame(0.0);
     assert_eq!(rt.core().web_a11y_focus(&mut mirror), Some(""));
 }
+
+#[test]
+fn deferred_patch_emits_english_reset_after_focus_german_then_blur_then_reset() {
+    let _guard = test_lock();
+    set_labels(|l| match l {
+        Label::TextInput => Some("Texteingabe".into()),
+        Label::PasswordInput => Some("Passworteingabe".into()),
+        _ => None,
+    });
+
+    let mut rt = new_form_runtime();
+    let mut mirror = A11yMirror::default();
+
+    // 1. Focus delivers German fl to bridge before any web_a11y_patch has run.
+    let f_de = focus_json(&mut rt, &mut mirror, "plain");
+    assert_eq!(f_de["fl"], json!(["Texteingabe", "Passworteingabe"]));
+
+    // 2. Blur emits "" while bridge still holds German fallback labels.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.0);
+    assert_eq!(rt.core().web_a11y_focus(&mut mirror), Some(""));
+
+    // 3. Reset back to English while unfocused; the deferred first patch MUST emit English fl.
+    set_labels(|_| None);
+    let patch: Value = serde_json::from_str(
+        rt.core()
+            .web_a11y_patch(&mut mirror)
+            .expect("deferred patch must reset bridge labels back to English"),
+    )
+    .unwrap();
+    assert_eq!(patch["fl"], json!(["Text input", "Password input"]));
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
+}

@@ -12763,6 +12763,31 @@ test('syncA11y patch.fl and focusA11y f.fl localize hidden input fallback labels
         assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
         assert.equal(h.input.getAttribute('aria-label'), 'Text input');
         assert.equal(h.password.getAttribute('aria-label'), 'Password input');
+
+        // 5. Explicit field label equal to the old fallback ("Text input" / "Password input")
+        //    must survive a locale switch to German without being overwritten.
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Text input', r: [0, 0, 180, 28] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, fl: ['Texteingabe', 'Passworteingabe'] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'explicit "Text input" label must survive locale switch');
+        assert.equal(h.input.getAttribute('aria-label'), 'Texteingabe');
+        assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe');
+
+        // Same for explicit "Passworteingabe" on password field when switching back to English.
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Passworteingabe', sec: true, r: [0, 64, 180, 28] }));
+        assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, fl: ['Text input', 'Password input'] }));
+        assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe', 'explicit password label equal to previous fallback must survive locale switch');
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
+        assert.equal(h.input.getAttribute('aria-label'), 'Text input');
+
+        // Same for active_descendant host whose explicit f.f equals the old fallback.
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-2', o: 'option', t: 'Kirsche', f: 'Text input', te: true, r: [0, 120, 180, 24] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
+        bridge.syncA11y(h, JSON.stringify({ p: 1, fl: ['Texteingabe', 'Passworteingabe'] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'explicit active_descendant host label equal to old fallback must survive locale switch');
+        assert.equal(h.input.getAttribute('aria-label'), 'Texteingabe');
+        assert.equal(h.password.getAttribute('aria-label'), 'Passworteingabe');
     } finally {
         bridge.destroy(h);
     }

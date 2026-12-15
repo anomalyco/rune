@@ -261,6 +261,24 @@ impl PatchState {
         self.field_labels.is_some()
     }
 
+    /// Records fallback field labels already delivered to the bridge by `web_a11y_focus` so a
+    /// subsequent deferred `web_a11y_patch` diffs against what the bridge actually holds.
+    pub(super) fn note_sent_field_labels(&mut self, text: &str, password: &str) {
+        match &mut self.field_labels {
+            Some((cur_text, cur_password)) => {
+                if cur_text != text {
+                    text.clone_into(cur_text);
+                }
+                if cur_password != password {
+                    password.clone_into(cur_password);
+                }
+            }
+            None => {
+                self.field_labels = Some((text.to_owned(), password.to_owned()));
+            }
+        }
+    }
+
     /// Diffs `items` against the previously sent state through the exact production `diff_owned`
     /// path and updates the cache. Returns `None` when nothing changed.
     #[cfg(test)]
