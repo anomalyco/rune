@@ -207,12 +207,13 @@ impl ImageAtlas {
             return;
         }
         let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
-        for &key in &self.unmanaged_slots {
-            let Some(s) = self.slots.get(&key) else {
+        let Self { pages, slots, unmanaged_slots, .. } = self;
+        for &key in unmanaged_slots.iter() {
+            let Some(s) = slots.get_mut(&key) else {
                 to_remove.push(key);
                 continue;
             };
-            let page = &self.pages[s.page];
+            let page = &pages[s.page];
             if page.is_standalone_image() || page.is_tail_page() {
                 to_remove.push(key);
                 continue;
@@ -221,6 +222,7 @@ impl ImageAtlas {
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
+                            || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
                     } else {
                         page.touched
                     });
@@ -260,6 +262,7 @@ impl ImageAtlas {
                     || (s.live.strong_count() > 0
                         && if s.page < IMAGE_ATLAS_MAX_PAGES {
                             frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
+                                || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
                         } else {
                             page.touched
                         })
@@ -424,6 +427,7 @@ impl ImageAtlas {
                 s.exposure.is_active() || s.live.strong_count() > 0
             } else {
                 s.exposure.is_active()
+                    || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);

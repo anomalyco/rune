@@ -143,11 +143,38 @@ pub(crate) struct Slot {
     /// True when this slot holds straight RGBA8 bytes (`Rgba`/`SharedRgba`, level 0, non-animated),
     /// enabling the unlocked single-probe fast path in `ImageAtlas`.
     pub(crate) static_rgba: bool,
+    /// True when this slot holds released `RgbaGpuOnly` pixels (`bytes: None`) with an `on_reload`
+    /// callback registered, exempting live non-overflow shelf slots from the active-frame grace
+    /// drop and periodic `trim_unused()` pass until atlas capacity pressure or idle rest.
+    pub(crate) gpu_only_reloadable: bool,
 }
 
 impl Slot {
     pub(crate) fn area(&self) -> u64 {
         u64::from(self.w) * u64::from(self.h)
+    }
+
+    /// Refreshes and returns whether this live slot currently holds released `RgbaGpuOnly` pixels
+    /// with an `on_reload` callback registered, lock-free against the frame's atomic mirrors.
+    #[inline]
+    pub(crate) fn refresh_gpu_only_reloadable(&mut self) -> bool {
+        if !self.static_rgba {
+            self.gpu_only_reloadable = false;
+            return false;
+        }
+        let reloadable = self.live.upgrade().is_some_and(|inner| inner.is_gpu_only_reloadable());
+        self.gpu_only_reloadable = reloadable;
+        reloadable
+    }
+
+    /// Whether this live slot on a non-overflow shelf page is exempt from active-frame unshown
+    /// grace expiry and periodic `trim_unused()` eviction.
+    #[inline]
+    pub(crate) fn keep_unshown_gpu_only_reloadable(&mut self, page: &ImagePage, max_pages: usize) -> bool {
+        if self.page >= max_pages || !page.is_shelf() || self.live.strong_count() == 0 {
+            return false;
+        }
+        self.refresh_gpu_only_reloadable()
     }
 }
 

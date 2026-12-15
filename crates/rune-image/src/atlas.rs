@@ -311,6 +311,7 @@ impl ImageAtlas {
                 && slot.generation != 0
                 && pixels.inner.generation.load(Ordering::Acquire) == slot.generation
             {
+                slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
                 let was_touched = slot.exposure.touch(true);
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
@@ -635,6 +636,7 @@ impl ImageAtlas {
                     if let Some(slot) = self.slots.get_mut(&key)
                         .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
                     {
+                        slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
                         let need_relocate = slot.relocate && !slot.exposure.is_touched();
                         let was_touched = slot.exposure.touch(true);
                         slot.last_frame = self.frame;
@@ -685,7 +687,7 @@ impl ImageAtlas {
                     page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
                     exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
-                    gamut: crate::ColorGamut::Srgb, static_rgba: false,
+                    gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
                 });
             } else if let Some(slot) = self.slots.get_mut(&key) {
                 slot.relocate = false;
@@ -703,6 +705,7 @@ impl ImageAtlas {
         }
         let touched_page = self.touch_slot_key(key).unwrap();
         let slot = self.slots.get_mut(&key).unwrap();
+        slot.gpu_only_reloadable = static_rgba && pixels.inner.is_gpu_only_reloadable();
         if slot.generation != generation || slot.frame != shown {
             let prev_gen = slot.generation;
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);

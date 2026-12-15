@@ -204,6 +204,7 @@ impl ImageAtlas {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
             slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
+            slot.gpu_only_reloadable = false;
             slot.last_frame = self.frame;
             self.copies += 1;
             self.mark_page_dirty(page_idx);
@@ -512,7 +513,11 @@ impl ImageAtlas {
             handle.release_cpu(&decoded);
         }
         for rgba in pixel_releases {
-            rgba.release();
+            if let Some(inner) = rgba.release()
+                && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
+            {
+                slot.gpu_only_reloadable = slot.static_rgba && inner.is_gpu_only_reloadable();
+            }
         }
         self.sync_gauge();
         any_deferred
