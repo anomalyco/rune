@@ -4380,7 +4380,7 @@ function ensureA11yNode(h, item, tag, key) {
             el.addEventListener('click', ev => {
                 ev.preventDefault();
                 if (consumeForwardedClick(h, el)) return;
-                if (el.getAttribute('aria-disabled') === 'true') return;
+                if (el.getAttribute('aria-disabled') === 'true' && (!el._disabledPressable || el._a11yAction)) return;
                 if (el._a11yAction) h.send({ kind: 'a11y_custom', path: el._a11yPath, id: el._a11yAction });
                 else h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
@@ -4629,6 +4629,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         }
     }
     if (tag === 'button') {
+        el._disabledPressable = !!item.dp;
         if (item.ca) {
             el.tabIndex = -1;
             if (el.getAttribute('data-rune-a11y-action') !== item.ca) el.setAttribute('data-rune-a11y-action', item.ca);

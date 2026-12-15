@@ -40,6 +40,8 @@ pub(in crate::window) struct CpuFrameState {
     pub(in crate::window) presented: bool,
     pub(in crate::window) frame_decision: FrameDecision,
     pub(in crate::window) ran_loop_step: bool,
+    pub(in crate::window) dt: f64,
+    pub(in crate::window) update_ms: f64,
     pub(in crate::window) frame_scope: FrameStageScope,
 }
 
@@ -205,6 +207,8 @@ pub(in crate::window) fn run_cpu_frame<B: CpuFrameBackend>(
         presented: false,
         frame_decision: FrameDecision::Full,
         ran_loop_step: false,
+        dt: 0.0,
+        update_ms: 0.0,
         frame_scope,
     };
     let mut frame = CpuFrame {
@@ -318,7 +322,9 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.backend.after_sync_platform(self.host, info);
     }
 
-    fn prepare_render(&mut self, _: (), _: &mut StepInfo) -> RenderPrep<PreparedFrame> {
+    fn prepare_render(&mut self, _: (), info: &mut StepInfo) -> RenderPrep<PreparedFrame> {
+        self.state.dt = info.dt;
+        self.state.update_ms = info.update_ms;
         self.backend.prepare_render(self.host, &mut self.state)
     }
 
@@ -411,7 +417,10 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             self.host.a11y_turn.note_drawn(frame_seq);
             self.host.app.inspect_frame();
         }
-        let (animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
+        let (mut animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
+        if self.host.app.has_compositor() && self.host.app.compositor_supports_cpu() {
+            animating |= self.host.app.compositor_animating();
+        }
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -471,7 +480,8 @@ pub(in crate::window) fn note_cpu_frame_rest(
 #[derive(Clone, Copy)]
 pub(in crate::window) struct CpuPaintOpts {
     pub(in crate::window) size: (u32, u32),
-    pub(in crate::window) has_comp: bool,
+    pub(in crate::window) dt: f64,
+    pub(in crate::window) update_ms: f64,
     pub(in crate::window) sync_resident_caches: bool,
     pub(in crate::window) report_degraded_blocker: bool,
 }
@@ -520,7 +530,7 @@ pub(in crate::window) fn mark_first_paint() {
 /// pending CPU frame captures.
 pub(in crate::window) fn paint_cpu_buffer(
     painter: &mut CpuPainter,
-    rt: &mut RuntimeCore,
+    app: &mut dyn crate::window::host::WindowApp,
     frame_capture: &CaptureClient,
     (bytes, stride): (&mut [u8], usize),
     opts: CpuPaintOpts,
@@ -528,7 +538,60 @@ pub(in crate::window) fn paint_cpu_buffer(
     post_paint: impl FnOnce(&mut [u8], usize, &[[u32; 4]]),
 ) -> CpuPaintOutcome {
     let (w, h) = opts.size;
-    let painted = {
+    let has_comp = app.has_compositor();
+    let cpu_comp = has_comp && app.compositor_supports_cpu();
+    let painted = if cpu_comp {
+        let lcd = {
+            let rt = app.rt();
+            !rt.transparent && rt.text.atlas.lcd
+        };
+        let first = {
+            let _encode = StageGuard::enter(FrameStage::Encode);
+            app.render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                painter,
+                pixels: bytes,
+                size: opts.size,
+                stride,
+                lcd,
+                degraded: false,
+                dt: opts.dt,
+                update_ms: opts.update_ms,
+            })
+            .painted
+        };
+        match first {
+            Ok(p) => Ok((p, None)),
+            Err(why) => {
+                let mut report = (why, None);
+                if allow_degraded(report.0) {
+                    let deg = app
+                        .render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                            painter,
+                            pixels: bytes,
+                            size: opts.size,
+                            stride,
+                            lcd,
+                            degraded: true,
+                            dt: opts.dt,
+                            update_ms: opts.update_ms,
+                        })
+                        .painted;
+                    match deg {
+                        Ok(p) => Ok((p, Some(report))),
+                        Err(blk) => {
+                            if opts.report_degraded_blocker {
+                                report = (blk, None);
+                            }
+                            Err(report)
+                        }
+                    }
+                } else {
+                    Err(report)
+                }
+            }
+        }
+    } else {
+        let rt = app.rt();
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
         let scene = Scene::new(
             inst,
@@ -541,8 +604,9 @@ pub(in crate::window) fn paint_cpu_buffer(
         .srgb_blend(rt.srgb_blend())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
+        .effect_backdrops(rt.effect_backdrops())
         .native_surfaces(!rt.surfaces.is_empty())
-        .compositor(opts.has_comp)
+        .compositor(has_comp)
         .font_smoothing(rt.font_smoothing());
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
@@ -582,6 +646,7 @@ pub(in crate::window) fn paint_cpu_buffer(
         ),
         Err((why, cause_idx)) => return CpuPaintOutcome::NeedsGpu { why, cause_idx },
     };
+    let rt = app.rt_mut();
     if opts.sync_resident_caches {
         painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
     }
@@ -618,7 +683,7 @@ pub(in crate::window) fn paint_cpu_buffer(
 pub(in crate::window) fn paint_cpu_frames(
     frames: &mut crate::platform::cpu_frames::Frames,
     painter: &mut CpuPainter,
-    rt: &mut RuntimeCore,
+    app: &mut dyn crate::window::host::WindowApp,
     frame_capture: &CaptureClient,
     opts: CpuPaintOpts,
     allow_degraded: impl FnOnce(NeedsGpu) -> bool,
@@ -627,7 +692,7 @@ pub(in crate::window) fn paint_cpu_frames(
     (CpuPresentPlan, bool, Option<(NeedsGpu, Option<usize>)>),
     Option<(NeedsGpu, Option<usize>)>,
 > {
-    fill_cpu_masks(painter, rt);
+    fill_cpu_masks(painter, app.rt_mut());
     let canvas = frames.begin(opts.size).ok_or(None)?;
     if !canvas.kept {
         painter.forget();
@@ -636,7 +701,7 @@ pub(in crate::window) fn paint_cpu_frames(
     let tgt = (&mut *canvas.bytes, stride);
     match paint_cpu_buffer(
         painter,
-        rt,
+        app,
         frame_capture,
         tgt,
         opts,

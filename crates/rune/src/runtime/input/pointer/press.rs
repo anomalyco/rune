@@ -268,6 +268,9 @@ impl RuntimeCore {
         // Any press breaks a pending pair unless it's the second press of it.
         let pending = self.pointer.press.take_first();
         if self.node_disabled(ti) {
+            if !self.node_press_disabled(ti) && self.tree.nodes[ti].handlers.on_press.is_some() {
+                return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+            }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             if !touch {
@@ -593,7 +596,7 @@ impl RuntimeCore {
         let secondary = button == crate::PointerButton::Secondary;
         let (has_drag, has_press, has_double) = (
             drag_handler.is_some() && self.drags_with(i, button),
-            !disabled && !secondary && opted && n.handlers.on_press.is_some(),
+            !self.node_press_disabled(i) && !secondary && opted && n.handlers.on_press.is_some(),
             !disabled && n.handlers.on_double_press.is_some(),
         );
         let middle_press = !disabled && button == crate::PointerButton::Middle && !opted && link.is_none() && n.handlers.on_middle_press.is_some();

@@ -575,6 +575,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
+    fn compositor_supports_cpu(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.supports_cpu())
+    }
+
     fn compositor_features(&self) -> rune_gpu::Features {
         self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
@@ -597,6 +601,25 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             return false;
         };
         (hooks.render)(comp, &mut self.rt, args)
+    }
+
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let Some(comp) = self.comp.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        let Some(hooks) = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        (hooks.render_cpu)(comp, &mut self.rt, args)
     }
 
     fn compositor_offscreen_pending(&self) -> bool {

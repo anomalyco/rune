@@ -107,7 +107,7 @@ pub(super) fn hashes(
     }
     // Turned layers (`raster::turn`) and inline leaf cutouts (`raster::cutout`) draw only
     // through their end: their end stands for their whole scope.
-    for l in bins.layers.iter().filter(|l| (l.turn.is_some() && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
+    for l in bins.layers.iter().filter(|l| ((l.turn.is_some() || l.cpu_effect) && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
         let end = l.end as usize;
         let mut h = each[end];
         for k in l.begin as usize..end {
@@ -215,6 +215,15 @@ fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
             }
         }
         Some(Kind::Glyph) => { h = mix(h, scene.atlas_resets); }
+        Some(Kind::Effect) if scene.cpu_effects => {
+            if let Some(d) = scene.effect_backdrop_at(n as u32) {
+                h = mix(h, u64::from(d.coalesce) | 2);
+                if let Some(r) = d.rect_px {
+                    let b = r.map(f32::to_bits);
+                    h = mix(mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)), u64::from(b[2]) | (u64::from(b[3]) << 32));
+                }
+            }
+        }
         Some(
             Kind::Image | Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment
             | Kind::Triangle | Kind::Dashed | Kind::Radial | Kind::Effect | Kind::BackdropBlur,
