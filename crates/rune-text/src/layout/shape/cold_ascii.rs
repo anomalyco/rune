@@ -2,7 +2,7 @@
 
 use super::super::*;
 use crate::layout::shape_styles::{
-    FamilyStack, PlainAsciiLigated, PlainAsciiPlan, PlainAsciiPlanCache, PlainAsciiPlanEntry,
+    FamilyStack, PlainAsciiPlan, PlainAsciiPlanCache, PlainAsciiPlanEntry,
     PlainAsciiPlanKey, PlainAsciiReadyPlan, family_slice_bytes,
 };
 
@@ -50,42 +50,16 @@ impl PlainAsciiPlanKey {
     }
 }
 
-impl PlainAsciiLigated {
-    #[inline]
-    fn as_slice(&self) -> Option<&[crate::engine::Feature]> {
-        match self {
-            Self::None => None,
-            Self::DefaultOn => Some(&crate::layout::span::LIGATURES_ON[..]),
-            Self::Custom(s) => Some(s),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Custom(s) => s
-                .len()
-                .saturating_mul(std::mem::size_of::<crate::engine::Feature>()),
-            Self::None | Self::DefaultOn => 0,
-        }
-    }
-}
-
 impl PlainAsciiReadyPlan {
     fn heap_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let features_bytes = self
-            .features
+            .resolved_features
             .len()
             .saturating_mul(std::mem::size_of::<crate::engine::Feature>());
-        let unligated_bytes = self.unligated.as_deref().map_or(0, |u| {
-            u.len()
-                .saturating_mul(std::mem::size_of::<crate::engine::Feature>())
-        });
         rc_hdr
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(features_bytes)
-            .saturating_add(self.ligated.heap_bytes())
-            .saturating_add(unligated_bytes)
     }
 }
 
@@ -367,47 +341,59 @@ impl TextSystem {
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
         let features_slice = resolved_features.features();
-        let features: Box<[crate::engine::Feature]> = if features_slice.is_empty() {
-            Box::default()
-        } else {
-            Box::from(features_slice)
-        };
-        let ligated = match resolved_features.ligated() {
-            None => PlainAsciiLigated::None,
-            Some(s) if s == crate::layout::span::LIGATURES_ON => PlainAsciiLigated::DefaultOn,
-            Some(s) => PlainAsciiLigated::Custom(Box::from(s)),
-        };
+        let raw_feature_len = features_slice.len();
         let explicit_trak = resolved_features.explicit_trak();
         let stripped = resolved_features.stripped();
-        let unligated = (mono_style && !features.is_empty()).then(|| {
-            features
+        let ligated_slice = resolved_features.ligated();
+        let unligated_vec: Vec<crate::engine::Feature> = if mono_style && !features_slice.is_empty() {
+            features_slice
                 .iter()
                 .chain(&crate::layout::span::LIGATURES_OFF)
                 .copied()
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        });
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let unligated_slice: &[crate::engine::Feature] = if unligated_vec.is_empty() {
+            &crate::layout::span::LIGATURES_OFF[..]
+        } else {
+            &unligated_vec
+        };
         let predicted_family_feats =
             self.primary_family_features(style.family, style.weight, style.italic);
+        let default_feats = super::compose::resolve_default_features(
+            mono_style,
+            false,
+            stripped || !style.features.is_empty(),
+            features_slice,
+            explicit_trak,
+            ligated_slice,
+            unligated_slice,
+            predicted_family_feats.as_deref(),
+        );
+        let resolved_features: Box<[crate::engine::Feature]> = if default_feats.is_empty() {
+            Box::default()
+        } else {
+            default_feats.into_boxed_slice()
+        };
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
         let sans: Rc<[FontFamilyName<'static>]> = match sans_stack {
             FamilyStack::Shared(rc) => rc,
             FamilyStack::Owned(v) => Rc::from(v),
         };
+        let resolved_families =
+            super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, &sans);
         let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
             sans,
-            features,
-            ligated,
-            explicit_trak,
-            stripped,
-            unligated,
+            resolved_families,
+            resolved_features,
             predicted_family_feats,
             base_axes,
         });
-        if cacheable_elem_features && ready.features.len() <= MAX_CACHED_PLAN_FEATURES {
+        if cacheable_elem_features && raw_feature_len <= MAX_CACHED_PLAN_FEATURES {
             let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
             let stack_ptr = Rc::as_ptr(&ready.sans).cast::<()>().addr();
             let extra_stack = if self.family_stacks.has_counted_stack(stack_ptr) {
@@ -477,19 +463,8 @@ impl TextSystem {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
-        let families = super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, sans);
-        let default_feats = super::compose::resolve_default_features(
-            mono_style,
-            false,
-            plan.stripped || !style.features.is_empty(),
-            &plan.features,
-            plan.explicit_trak,
-            plan.ligated.as_slice(),
-            plan.unligated.as_deref().unwrap_or(&crate::layout::span::LIGATURES_OFF[..]),
-            plan.predicted_family_feats.as_deref(),
-        );
         let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
-        let mut default_span = crate::engine::SpanInput::plain(families, style.size * scale);
+        let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
         default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);
         default_span.font_style = if style.italic {
             crate::fonts::locale::FontStyle::Italic
@@ -509,8 +484,8 @@ impl TextSystem {
         };
         default_span.letter_spacing = style.tracking * scale;
         default_span.locale = self.language;
-        default_span.features = &default_feats;
-        default_span.variations = &default_vars;
+        default_span.features = &plan.resolved_features;
+        default_span.variations = default_vars.as_slice();
         default_span.overflow_wrap = spec.wrap_anywhere;
 
         self.engine_scratch.shaper.ascii_font_hint = plan.hint;

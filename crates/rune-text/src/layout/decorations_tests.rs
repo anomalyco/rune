@@ -228,12 +228,6 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[0].color, bg_color, "span 32,768 must keep its own background colour");
     assert_eq!(decos[1].color, ul_color, "span 32,769 must keep its own underline colour");
 
-    // synthetic_bold::inks must also keep ordinals 32,768 and 32,769 intact alongside the flag.
-    let bold_inks = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans);
-    assert_eq!(bold_inks.len(), 2);
-    assert_eq!(bold_inks[0].1 & crate::raster::synthetic_bold::SYNTHETIC_BOLD, crate::raster::synthetic_bold::SYNTHETIC_BOLD);
-    assert_eq!((bold_inks[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 32_768);
-    assert_eq!((bold_inks[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 32_769);
 
     // Past 65,535 layout-affecting spans must neither overflow nor wrap.
     let mut spans64k = vec![Span::new(100, 101).underline(Color::BLACK); 65_535];
@@ -246,10 +240,6 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[0].color, bg_color);
     assert_eq!(decos[1].color, ul_color);
 
-    let bold_inks64k = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans64k);
-    assert_eq!(bold_inks64k.len(), 2);
-    assert_eq!((bold_inks64k[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_536);
-    assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
 type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32, PaintedDecoKind);

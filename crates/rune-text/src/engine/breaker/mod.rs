@@ -250,7 +250,7 @@ pub(super) enum PendingItem {
 }
 
 /// Stage-2 broken paragraph sharing an immutable [`Arc<ShapedParagraph>`] with zero copies.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BrokenParagraph {
     pub shaped: Arc<ShapedParagraph>,
     pub lines: Vec<LineRecord>,
@@ -273,11 +273,40 @@ pub struct BrokenParagraph {
     pub large_broken_glyph_ids: Vec<(u32, u32)>,
     /// `104 B` `Cell<MaskEpochStamp>` validating `glyph_masks` across owner/atlas/color/scale changes.
     pub mask_stamp: Cell<MaskEpochStamp>,
+    /// Inline monotonic `LayoutId` (`0` when unstamped), replacing `LayoutIds` address hashing.
+    pub(crate) layout_id: Cell<u64>,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
     pub alignment: Alignment,
     pub max_width: Option<f32>,
+}
+
+impl Clone for BrokenParagraph {
+    fn clone(&self) -> Self {
+        Self {
+            shaped: Arc::clone(&self.shaped),
+            lines: self.lines.clone(),
+            line_byte_ranges: self.line_byte_ranges.clone(),
+            items: self.items.clone(),
+            glyph_slices: self.glyph_slices.clone(),
+            line_extras: self.line_extras.clone(),
+            large_line_item_lens: self.large_line_item_lens.clone(),
+            line_glyph_ranges: self.line_glyph_ranges.clone(),
+            broken_runs: self.broken_runs.clone(),
+            broken_glyphs: self.broken_glyphs.clone(),
+            glyph_masks: self.glyph_masks.clone(),
+            large_broken_glyph_ids: self.large_broken_glyph_ids.clone(),
+            mask_stamp: Cell::new(self.mask_stamp.get()),
+            // A cloned paragraph is a distinct instance; never inherit the source's LayoutId.
+            layout_id: Cell::new(0),
+            width: self.width,
+            full_width: self.full_width,
+            height: self.height,
+            alignment: self.alignment,
+            max_width: self.max_width,
+        }
+    }
 }
 
 impl Default for BrokenParagraph {
@@ -317,6 +346,7 @@ impl BrokenParagraph {
         scratch: &mut BreakerScratch,
         constraint_for: Option<F>,
     ) {
+        self.layout_id.set(0);
         self.shaped = shaped;
         self.lines.clear();
         self.line_byte_ranges.clear();

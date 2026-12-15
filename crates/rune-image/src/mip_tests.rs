@@ -941,3 +941,33 @@ fn mip_chain_bytes_public_edge_cases() {
     assert_eq!(crate::mip_chain_bytes(128, 128), mips::mip_chain_bytes(128, 128));
     assert_eq!(crate::mip_chain_bytes(u32::MAX, u32::MAX), usize::MAX);
 }
+
+#[test]
+fn mip_chain_from_owned_and_premul_readback_match_borrowed_paths() {
+    let (w, h) = (32u32, 32u32);
+    let mut src = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let a = if (x + y) % 5 == 0 { 0 } else if (x + y) % 3 == 0 { 255 } else { ((x * 7 + y * 5) % 253 + 1) as u8 };
+            src.extend_from_slice(&[((x * 8) & 255) as u8, ((y * 8) & 255) as u8, 180, a]);
+        }
+    }
+    let borrowed = mips::mip_chain_with_options_alive(
+        w, h, &src, Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    let owned = mips::mip_chain_from_owned_alive(
+        w, h, src.clone(), Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    assert_eq!(borrowed.opaque, owned.opaque);
+    assert_eq!(borrowed.mips.first().unwrap().pixels, owned.mips.first().unwrap().pixels);
+
+    // Direct linear-premul readback downsampling matches the replaced straight-alpha round-trip
+    // (mip0 -> straight_rgba_for_gamut -> downsample_rgba_to) within ±2 LSB without a full-res copy.
+    let (rw, rh, direct) = crate::readback::decoded_to_rgba(&owned).expect("readback");
+    assert_eq!((rw, rh), (16, 16));
+    let straight_mip0 = mips::straight_rgba_for_gamut(&owned.mips.first().unwrap().pixels, crate::ColorGamut::Srgb);
+    let (_, _, reference) = mips::downsample_rgba_to(w, h, straight_mip0, 16, 16).unwrap();
+    for (i, (a, b)) in direct.iter().zip(&reference).enumerate() {
+        assert!(a.abs_diff(*b) <= 2, "channel {i}: direct={a}, ref={b}");
+    }
+}

@@ -580,7 +580,7 @@ impl TextSystem {
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
                         line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         // Re-broken, in place or as a copy: the lines it draws now are new.
-                        ts.layout_ids.build(&l);
+                        crate::layout::id::stamp(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                         if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                         if rebreak_shareable && (l.len() <= 1 || ((y - y.floor()) as f32).abs() <= 1e-5) {
@@ -625,7 +625,7 @@ impl TextSystem {
                 if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
                     let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
                     line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
-                    ts.layout_ids.build(&layout);
+                    crate::layout::id::stamp(&layout);
                     let base_h = if a == b { layout.height().max(line) } else { layout.height() };
                     (height, widths) = (base_h + resolved_widgets.total_interior_gap as f32, [layout.width(), layout.full_width()]);
                 }
@@ -755,7 +755,7 @@ impl TextSystem {
                 waiting_stats: (id, waiting),
             })
         });
-        source.finish(&mut self.layouts, &mut self.layout_ids);
+        source.finish(&mut self.layouts);
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
         (ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }, was_promoted)

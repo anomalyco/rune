@@ -26,6 +26,7 @@ mod flatten;
 #[path = "hint.rs"]
 mod hint;
 
+#[cfg(test)]
 pub(crate) use flatten::flatten;
 pub(crate) use hint::{HintMetrics, autohint, eligible as hint_eligible, truetype_metrics};
 
@@ -449,6 +450,7 @@ fn design_outline_into(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64
 
 /// `glyph`'s unhinted outline at `ppem`, extracted at units-per-em and scaled in f64: f32
 /// final-size extraction rounds early enough to move CoreGraphics' branch decisions.
+#[cfg(test)]
 pub(crate) fn design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
     let mut path = Path::new();
     design_outline_into(font, coords, glyph, ppem, &mut path).then_some(path)
@@ -482,6 +484,7 @@ fn prepare_outline_into(
 /// Steps 2–5 of the recipe, each stage as `pipeline` selects: fractional origin first, then
 /// dilation by `radius`, the autohinter (with the same radius, 0 undilated) when `metrics` is
 /// given and the vertical phase is zero, and CoreGraphics' flattening into lines.
+#[cfg(test)]
 pub(crate) fn prepare_outline(path: &[Cmd], pipeline: ApplePipeline, ppem: f64, radius: f64, phase: Point, metrics: Option<HintMetrics>) -> Path {
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(path);
@@ -506,6 +509,7 @@ fn mask_with_cmds(path: &[Cmd], cmds: &mut Vec<Command>) -> (Vec<u8>, Placement)
 }
 
 /// Zeno coverage of a prepared (y-up) outline, flattened by zeno if it still has curves.
+#[cfg(test)]
 pub(crate) fn mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
     let mut scratch = SmoothingScratch::default();
     mask_with_cmds(path, &mut scratch.cmds)
@@ -675,6 +679,7 @@ fn normalize_into(scratch: &mut SmoothingScratch) {
 
 /// The whole glyph turned to positive signed area: all contours reverse together, so holes
 /// keep winding against the outer contours.
+#[cfg(test)]
 pub(crate) fn normalize(path: &[Cmd]) -> Path {
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(path);
@@ -773,6 +778,7 @@ fn dilate_into(scratch: &mut SmoothingScratch, dx: f64, dy: f64) {
 
 /// CoreGraphics' direction-sign dilation by radii `dx`, `dy` (y also gains +dy). Quadratics
 /// become cubics; cubics split at x then y extrema; pieces join with bevel lines.
+#[cfg(test)]
 pub(crate) fn dilate(path: &[Cmd], dx: f64, dy: f64) -> Path {
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(path);

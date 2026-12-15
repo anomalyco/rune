@@ -357,7 +357,7 @@ fn small_lru_mru_eviction_and_upgrade_matches_oracle_with_zero_hit_materializati
         KeyMaterializations::default(),
         "in-place SmallLru::insert upgrade must not materialize owned PlanKey"
     );
-    assert_eq!(lru.entries, oracle.entries);
+    assert_eq!(lru.ordered_entries(), oracle.entries);
 
     // Deterministic LCG sweep across get_mut, get_or_insert_with, and insert (overwrite + evict).
     let mut rng: u64 = 0x5eed_cafe_1234_5678;
@@ -403,7 +403,7 @@ fn small_lru_mru_eviction_and_upgrade_matches_oracle_with_zero_hit_materializati
                 assert_eq!(delta(before), expected_mat, "step {step}: insert materializations");
             }
         }
-        assert_eq!(lru.entries, oracle.entries, "step {step}: LRU order/entries diverged");
+        assert_eq!(lru.ordered_entries(), oracle.entries, "step {step}: LRU order/entries diverged");
     }
 }
 

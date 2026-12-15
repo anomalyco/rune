@@ -118,6 +118,9 @@ thread_local! {
     static THREAD_FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
     /// The text system of the window or overlay whose setup or view is running on this thread (`lend`), if any.
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
+    /// Recycled empty placeholder swapped into `text` during `lend` (allocated at most once per
+    /// thread so steady-state `lend` does 0 allocations and 0 `SHAPER_GAUGE_LOCK` acquisitions).
+    static LENT_DUMMY: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
 }
 
 /// Drops this thread's fallback measurement `TextSystem` (when one was created) at rest.
@@ -130,6 +133,11 @@ pub(crate) fn rest() {
         .ok()
         .flatten();
     drop(dropped);
+    let dummy = LENT_DUMMY
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(dummy);
 }
 
 /// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using
@@ -148,11 +156,19 @@ pub fn lend<R>(text: &mut TextSystem, f: impl FnOnce() -> R) -> R {
             let previous = self.previous.take();
             let returned = LENT.with_borrow_mut(|slot| std::mem::replace(slot, previous));
             if let Some(lent) = returned {
-                *self.dest = lent;
+                let dummy = std::mem::replace(self.dest, lent);
+                let _res = LENT_DUMMY.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() && slot.is_none() {
+                        *slot = Some(dummy);
+                    }
+                });
             }
         }
     }
-    let previous = LENT.with_borrow_mut(|slot| slot.replace(std::mem::replace(text, TextSystem::empty())));
+    let dummy = LENT_DUMMY
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(TextSystem::empty);
+    let previous = LENT.with_borrow_mut(|slot| slot.replace(std::mem::replace(text, dummy)));
     let _restore = Restore { dest: text, previous };
     f()
 }

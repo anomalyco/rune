@@ -243,7 +243,7 @@ impl TextSystem {
             shaped_epoch: 0,
             fallback_chain: (0, 0),
             has_unresolved_fallback: false,
-            layout_ids: LayoutIds::default(),
+            last_plain_hit: None,
             families: (String::new(), String::new()),
             chosen: 0,
             language: None,

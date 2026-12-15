@@ -23,6 +23,7 @@ mod cache;
 #[cfg(test)]
 mod cache_tests;
 pub mod cluster_map;
+mod face_select;
 mod segmented;
 #[cfg(test)]
 mod segmented_tests;
@@ -33,7 +34,7 @@ use cache::{
 
 use cluster_map::{
     GraphemeCluster, SelectedFace, emit_ascii_run, emit_harfrust_run, emit_segmented_ascii_run,
-    face_covers_ascii, select_face_for_cluster,
+    FaceBucketCache, face_covers_ascii, select_face_for_cluster_cached,
 };
 
 const DATA_CACHE_CAP: usize = 64;
@@ -75,6 +76,7 @@ pub struct Shaper {
     features_scratch: Vec<harfrust::Feature>,
     cluster_scratch: GraphemeCluster,
     family_scratch: Vec<FamilyId>,
+    face_buckets: FaceBucketCache,
     char_bytes_scratch: Vec<u32>,
     char_offsets_scratch: Vec<usize>,
     peak_buffer_chars: usize,
@@ -108,6 +110,7 @@ impl Shaper {
             features_scratch: Vec::new(),
             cluster_scratch: GraphemeCluster::default(),
             family_scratch: Vec::new(),
+            face_buckets: FaceBucketCache::default(),
             char_bytes_scratch: Vec::new(),
             char_offsets_scratch: Vec::new(),
             peak_buffer_chars: 0,
@@ -148,6 +151,7 @@ impl Shaper {
         drop_vec(&mut self.features_scratch);
         drop_vec(&mut self.cluster_scratch.chars);
         drop_vec(&mut self.family_scratch);
+        self.face_buckets.clear_and_shrink();
         drop_vec(&mut self.char_bytes_scratch);
         drop_vec(&mut self.char_offsets_scratch);
         self.sync_retained_bytes();
@@ -155,11 +159,11 @@ impl Shaper {
 
     pub fn retained_bytes(&self) -> usize {
         let ascii_bytes: usize = self.ascii_cache.entries.iter()
-            .map(|(k, v)| k.heap_bytes() + match v { AsciiTableState::Ready(t) => t.heap_bytes(), _ => 0 })
+            .map(|(k, v, _)| k.heap_bytes() + match v { AsciiTableState::Ready(t) => t.heap_bytes(), _ => 0 })
             .sum();
-        let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
-        let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
-        let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _)| k.heap_bytes()).sum();
+        let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
+        let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
+        let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
         let unicode_buffer_bytes = self.peak_buffer_chars
             * (std::mem::size_of::<harfrust::GlyphInfo>() + std::mem::size_of::<harfrust::GlyphPosition>());
         self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
@@ -174,6 +178,7 @@ impl Shaper {
             + self.features_scratch.capacity() * std::mem::size_of::<harfrust::Feature>()
             + self.cluster_scratch.chars.capacity() * std::mem::size_of::<(char, bool, bool)>()
             + self.family_scratch.capacity() * std::mem::size_of::<FamilyId>()
+            + self.face_buckets.retained_bytes()
             + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
             + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
             + unicode_buffer_bytes
@@ -192,13 +197,14 @@ impl Shaper {
         &mut self,
         text: &str,
         analysis: &Analysis,
-        flattened: &FlattenedSpans<'_>,
+        flattened: &FlattenedSpans<'_, '_>,
         inline_boxes: &[InlineBox],
         collection: &FontCollection,
         builder: &mut ShapedParagraphBuilder,
     ) {
         if text.is_empty() || flattened.styles.is_empty() { return; }
         let char_count = analysis.char_info().len();
+        self.face_buckets.begin_shape();
         self.seg_scratch.on_shape_text_start(char_count);
         let segments = itemize_segments(text, analysis, flattened, inline_boxes);
         let mut grew = false;
@@ -221,7 +227,7 @@ impl Shaper {
         &mut self,
         text: &str,
         analysis: &Analysis,
-        flattened: &FlattenedSpans<'_>,
+        flattened: &FlattenedSpans<'_, '_>,
         style: &SpanInput<'_>,
         style_index: u32,
         byte_range: Range<usize>,
@@ -265,20 +271,21 @@ impl Shaper {
         while c < char_range.len() {
             let mut g_end = c + 1;
             while g_end < char_range.len() && !infos[char_range.start + g_end].is_grapheme_start() { g_end += 1; }
-            let c_style = &flattened.styles[flattened.char_style_indices[char_range.start + c] as usize];
+            let c_si = flattened.char_style_index(char_range.start + c);
+            let c_style = &flattened.styles[c_si as usize];
             self.cluster_scratch.populate(
                 text, infos, (char_range.start + c)..(char_range.start + g_end), char_offsets[c]..char_offsets[g_end],
             );
-            let Some(next_face) = select_face_for_cluster(
-                collection, &c_style.families, c_style.attributes(), script, c_style.locale,
-                &self.cluster_scratch, &mut self.family_scratch,
+            let Some(next_face) = select_face_for_cluster_cached(
+                collection, c_si, &c_style.families, c_style.attributes(), script, c_style.locale,
+                &self.cluster_scratch, &mut self.family_scratch, &mut self.face_buckets,
             ) else { c = g_end; continue; };
             match &cur_face {
                 Some(prev) if prev.same_instance(&next_face) && prev.is_emoji == next_face.is_emoji => {}
                 Some(_) => {
                     let face = cur_face.take().unwrap();
                     let (rb, rc) = (char_offsets[run_c_start]..char_offsets[c], (char_range.start + run_c_start)..(char_range.start + c));
-                    let rs = flattened.char_style_indices[rc.start];
+                    let rs = flattened.char_style_index(rc.start);
                     self.shape_single_run(
                         text, analysis, flattened, &flattened.styles[rs as usize], rs,
                         rb, rc, script, bidi_level, face, None, builder, grew,
@@ -292,7 +299,7 @@ impl Shaper {
         }
         if let Some(face) = cur_face {
             let (rb, rc) = (char_offsets[run_c_start]..char_offsets[char_range.len()], (char_range.start + run_c_start)..char_range.end);
-            let rs = flattened.char_style_indices[rc.start];
+            let rs = flattened.char_style_index(rc.start);
             self.shape_single_run(
                 text, analysis, flattened, &flattened.styles[rs as usize], rs,
                 rb, rc, script, bidi_level, face, None, builder, grew,
@@ -317,7 +324,7 @@ impl Shaper {
         &mut self,
         text: &str,
         analysis: &Analysis,
-        flattened: &FlattenedSpans<'_>,
+        flattened: &FlattenedSpans<'_, '_>,
         style: &SpanInput<'_>,
         run_style_idx: u32,
         byte_range: Range<usize>,
@@ -371,7 +378,7 @@ impl Shaper {
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
-                            &flattened.char_style_indices, style, run_style_idx, face_id,
+                            flattened.char_style_indices, style, run_style_idx, face_id,
                             metrics_index, upem, bidi_level, table, used_mask,
                         );
                         self.ascii_hits += 1;
@@ -398,7 +405,7 @@ impl Shaper {
             let metrics_index = builder.intern_metrics(metrics);
             emit_platform_run(
                 builder, text, byte_range, char_range, analysis.char_info(),
-                &flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, bidi_level,
+                flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, bidi_level,
             );
             return;
         }
@@ -435,7 +442,7 @@ impl Shaper {
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run(
                             builder, text, byte_range, char_range, analysis.char_info(),
-                            &flattened.char_style_indices, style, run_style_idx, face_id,
+                            flattened.char_style_indices, style, run_style_idx, face_id,
                             metrics_index, upem, bidi_level, t, used_mask,
                         );
                         self.ascii_hits += 1;
@@ -486,7 +493,7 @@ impl Shaper {
                 };
                 emit_segmented_ascii_run(
                     builder, text, byte_range, char_range, analysis.char_info(),
-                    &flattened.char_style_indices, style, run_style_idx, face_id,
+                    flattened.char_style_indices, style, run_style_idx, face_id,
                     metrics_index, upem, bidi_level, table, run_ascii_mask.unwrap_or(0),
                     sg, gi, gp,
                 );
@@ -525,7 +532,7 @@ impl Shaper {
         let metrics_index = builder.intern_metrics(metrics);
         emit_harfrust_run(
             builder, text, byte_range, char_range, analysis.char_info(),
-            &flattened.char_style_indices, style, run_style_idx, face_id, metrics_index,
+            flattened.char_style_indices, style, run_style_idx, face_id, metrics_index,
             upem, bidi_level, is_emoji, gbuf.glyph_infos(), gbuf.glyph_positions(),
             coords, &mut self.char_bytes_scratch,
         );
@@ -561,7 +568,7 @@ struct ItemizedSegment {
     bidi_level: BidiLevel,
 }
 
-fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<'_>, inline_boxes: &[InlineBox]) -> Vec<ItemizedSegment> {
+fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<'_, '_>, inline_boxes: &[InlineBox]) -> Vec<ItemizedSegment> {
     let infos = analysis.char_info();
     let char_count = infos.len();
     if char_count == 0 { return Vec::new(); }
@@ -579,7 +586,7 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
     let mut chars = text.char_indices().enumerate().peekable();
     let (mut seg_start_c, mut seg_start_b) = (0_usize, 0_usize);
     while seg_start_c < char_count {
-        let start_si = flattened.char_style_indices[seg_start_c];
+        let start_si = flattened.char_style_index(seg_start_c);
         let start_style = &flattened.styles[start_si as usize];
         let start_lvl = analysis.level_at(seg_start_c);
         let mut resolved_script = infos[seg_start_c].script;
@@ -588,7 +595,7 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
         let (end_c, end_b) = loop {
             let Some(&(ci, (bi, _))) = chars.peek() else { break (char_count, text.len()) };
             if box_idx < inline_boxes.len() && inline_boxes[box_idx].index == bi { break (ci, bi); }
-            let si = flattened.char_style_indices[ci];
+            let si = flattened.char_style_index(ci);
             if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) { break (ci, bi); }
             if analysis.level_at(ci) != start_lvl { break (ci, bi); }
             let sc = infos[ci].script;
@@ -661,7 +668,7 @@ fn emit_platform_run(
         let b_start = byte_range.start + g_rel as usize;
         let b_end = graphemes.get(gi + 1).map_or(byte_range.end, |&n| byte_range.start + n as usize);
         let info = infos[char_range.start + g_char_starts[gi]];
-        let c_style = char_style_indices[char_range.start + g_char_starts[gi]];
+        let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_range.start + g_char_starts[gi]] };
         if c_style != run_style_idx { run_multi_span = true; builder.has_multi_span_cluster = true; }
         let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
         let is_nl = info.whitespace == super::unicode::Whitespace::Newline;

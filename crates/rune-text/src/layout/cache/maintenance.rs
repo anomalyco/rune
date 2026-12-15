@@ -110,7 +110,6 @@ impl TextSystem {
                                     && self.layouts.remove_recycling_deferred(
                                         &key,
                                         &mut self.shape_index,
-                                        &mut self.layout_ids,
                                     )
                                 {
                                     evicted = true;
@@ -130,7 +129,6 @@ impl TextSystem {
                 if !used_direct {
                     self.layouts.retain_evicting(
                         &mut self.shape_index,
-                        &mut self.layout_ids,
                         true,
                         |_, e| e.used == g || !gone.contains(&e.shape),
                     );
@@ -149,7 +147,6 @@ impl TextSystem {
             if self.paragraphs.len() > 0 {
                 self.paragraphs.retain_evicting(
                     &mut self.layouts,
-                    &mut self.layout_ids,
                     true,
                     |_, e| e.used == g || !gone.contains(&e.shape),
                 );
@@ -173,7 +170,6 @@ impl TextSystem {
             &mut self.layouts,
             &mut self.paragraphs,
             &mut self.shape_index,
-            &mut self.layout_ids,
             g,
             STALE_BYTES,
             None,
@@ -276,6 +272,7 @@ impl TextSystem {
         let clear_probe_and_pool = mode != TrimMode::ActiveSoft;
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let clear_probe_and_pool = true;
+        self.last_plain_hit = None;
         self.layouts.clear_ephemeral();
         if clear_probe_and_pool {
             self.layouts.clear_hints();
@@ -341,7 +338,6 @@ impl TextSystem {
                         &mut self.layouts,
                         &mut self.paragraphs,
                         &mut self.shape_index,
-                        &mut self.layout_ids,
                         g,
                         shared_budget,
                         Some(TRIM_MAX_AGE_COMMITS),
@@ -542,7 +538,6 @@ impl TextSystem {
             self.layouts.remove_recycling(
                 &k,
                 &mut self.shape_index,
-                &mut self.layout_ids,
                 );
             total -= cost;
         }

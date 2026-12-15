@@ -5,7 +5,7 @@ mod grid;
 mod maintenance;
 mod pool;
 mod tracker;
-pub(crate) use fast::{KeyMap, L1Cache, ShapeIndex};
+pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
 use pool::BrokenParagraphPool;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};

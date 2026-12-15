@@ -189,6 +189,7 @@ impl ImageAtlas {
     /// (such as slots bound to active element shaders) untouched in place.
     #[doc(hidden)]
     pub fn rest_with_moves_pinned(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
+        crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
             return self.rest_budgeted_pinned(&pinned);
         }
@@ -567,6 +568,7 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
+        crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
             self.trim_unused_budgeted();
             return;

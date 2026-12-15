@@ -496,8 +496,9 @@ fn fetch_keyed_cancelled_closure_drop_panic_does_not_strand_live_job() {
     }
 
     // Enqueue a cancelled job whose Drop panics alongside a live job while all 4 workers are full.
-    let mut trap = PanicOnUnusedDrop { armed: true };
+    let trap = PanicOnUnusedDrop { armed: true };
     let cancelled = cache.fetch_keyed([0x9A; 32], move |_| {
+        let mut trap = trap;
         trap.armed = false;
         Ok(Arc::from(Vec::new()))
     });

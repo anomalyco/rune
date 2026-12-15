@@ -7,9 +7,9 @@
 //! external filesystem/FIFO/UNC/HTTP references), output raster side clamping, and live pixel
 //! allocation budgets inside `rune-svg` with zero call-stack recursion.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use rune_svg::{CompileBudget, SvgOptions};
+use rune_svg::{CompileBudget, CompiledSvg, SvgOptions};
 #[cfg(feature = "svg-raster")]
 use rune_svg::DecodedRaster;
 
@@ -27,7 +27,94 @@ pub(crate) mod sanitize;
 
 pub use options::SvgRasterOptions;
 
-use crate::{ImageError, ImageLimits, header as raster_header};
+use crate::{Decoded, ImageError, ImageLimits, header as raster_header};
+
+/// Bounded compiled-SVG cache capacity: at most 64 entries and 4 MiB total estimated heap.
+const MAX_COMPILED_SVG_ENTRIES: usize = 64;
+const MAX_COMPILED_SVG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CompiledSvgKey {
+    bytes_hash: [u8; 32],
+    bytes_len: usize,
+    max_side: u32,
+    max_pixels: u64,
+    max_alloc_bytes: u64,
+    decode_rasters: bool,
+}
+
+struct CompiledSvgEntry {
+    key: CompiledSvgKey,
+    compiled: Arc<CompiledSvg>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CompiledSvgCache {
+    entries: Vec<CompiledSvgEntry>,
+    total_bytes: usize,
+    tick: u64,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl CompiledSvgCache {
+    fn get(&mut self, key: CompiledSvgKey) -> Option<Arc<CompiledSvg>> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        self.tick = self.tick.wrapping_add(1);
+        self.entries[pos].last_used = self.tick;
+        #[cfg(test)]
+        {
+            self.hits = self.hits.saturating_add(1);
+        }
+        Some(Arc::clone(&self.entries[pos].compiled))
+    }
+
+    fn insert(&mut self, key: CompiledSvgKey, compiled: Arc<CompiledSvg>) {
+        let est = compiled.estimated_bytes().max(1);
+        if est > MAX_COMPILED_SVG_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            self.total_bytes = self.total_bytes.saturating_sub(self.entries[pos].bytes);
+            self.entries.swap_remove(pos);
+        }
+        while self.entries.len() >= MAX_COMPILED_SVG_ENTRIES
+            || self.total_bytes.saturating_add(est) > MAX_COMPILED_SVG_BYTES
+        {
+            let Some((victim, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) else {
+                break;
+            };
+            let removed = self.entries.swap_remove(victim);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(est);
+        self.entries.push(CompiledSvgEntry {
+            key,
+            compiled,
+            bytes: est,
+            last_used: self.tick,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to(0);
+        self.total_bytes = 0;
+    }
+}
+
+static COMPILED_SVG_CACHE: LazyLock<Mutex<CompiledSvgCache>> =
+    LazyLock::new(|| Mutex::new(CompiledSvgCache::default()));
+
+/// Clears cached compiled SVG documents on idle rest or trim so resting windows hold zero bytes.
+pub(crate) fn clear_compiled_svg_cache() {
+    if let Ok(mut cache) = COMPILED_SVG_CACHE.lock() {
+        cache.clear();
+    }
+}
 
 /// Builds [`SvgOptions`] configured with `limits`, `rune-image`'s raster header validator
 /// (always active), and optional cross-platform raster decoder callback (when `svg-raster` is
@@ -86,6 +173,32 @@ fn map_err(err: rune_svg::SvgError) -> ImageError {
     ImageError(err.0.into_string())
 }
 
+fn compiled_svg_cached(
+    bytes: &[u8],
+    limits: ImageLimits,
+    decode_rasters: bool,
+    opts: &SvgOptions,
+) -> Result<Arc<CompiledSvg>, ImageError> {
+    let key = CompiledSvgKey {
+        bytes_hash: *rune_core::blake3::hash(bytes).as_bytes(),
+        bytes_len: bytes.len(),
+        max_side: limits.max_side(),
+        max_pixels: limits.max_pixels(),
+        max_alloc_bytes: limits.max_alloc(),
+        decode_rasters,
+    };
+    if let Ok(mut cache) = COMPILED_SVG_CACHE.lock()
+        && let Some(hit) = cache.get(key)
+    {
+        return Ok(hit);
+    }
+    let compiled = Arc::new(rune_svg::compile_svg(bytes, opts).map_err(map_err)?);
+    if let Ok(mut cache) = COMPILED_SVG_CACHE.lock() {
+        cache.insert(key, Arc::clone(&compiled));
+    }
+    Ok(compiled)
+}
+
 /// Builds sandboxed [`rune_svg::CompileOptions`] for colour SVG icon rasterization (`rune-text`),
 /// wiring `rune-image`'s raster header validator and embedded-bitmap decoder callback when
 /// `svg-raster` is enabled.
@@ -113,7 +226,43 @@ pub fn svg_preflight_dimensions(
         #[cfg(feature = "svg-text")]
         None,
     );
-    rune_svg::preflight_svg_dimensions(bytes, &opts).map_err(map_err)
+    let compiled = compiled_svg_cached(bytes, limits, false, &opts)?;
+    rune_svg::preflight_compiled_svg_dimensions(&compiled, &opts).map_err(map_err)
+}
+
+/// Rasterizes an SVG or SVGZ into a premultiplied [`rune_svg::Pixmap`], reusing the bounded
+/// compiled-SVG cache across multi-size loads.
+pub(crate) fn svg_pixmap_with_size_and_limits(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
+    let opts = build_options(
+        limits,
+        true,
+        #[cfg(feature = "svg-text")]
+        None,
+    );
+    let compiled = compiled_svg_cached(bytes, limits, true, &opts)?;
+    rune_svg::render_compiled_svg_pixmap(&compiled, px, &opts).map_err(map_err)
+}
+
+/// Rasterizes an SVG or SVGZ directly into a linear-premultiplied `Decoded` mip chain (reusing the
+/// compiled-SVG cache and avoiding any straight-alpha round-trip allocation).
+pub(crate) fn svg_mip_chain_alive(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !alive() {
+        return None;
+    }
+    let (w, h, intrinsic, pm) = match svg_pixmap_with_size_and_limits(bytes, px, limits) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    crate::mips::mip_chain_from_pixmap_alive(w, h, pm, Some(intrinsic), limits.mips(), alive)
 }
 
 /// Like [`svg_rgba`], also returning the SVG document's resolved intrinsic CSS-pixel dimensions
@@ -131,13 +280,8 @@ pub fn svg_rgba_with_size_and_limits(
     px: u32,
     limits: ImageLimits,
 ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
-    let opts = build_options(
-        limits,
-        true,
-        #[cfg(feature = "svg-text")]
-        None,
-    );
-    rune_svg::render_svg_rgba(bytes, px, &opts).map_err(map_err)
+    let (w, h, intrinsic, pm) = svg_pixmap_with_size_and_limits(bytes, px, limits)?;
+    Ok((w, h, intrinsic, pm.into_straight_rgba()))
 }
 
 #[doc(hidden)]
@@ -149,13 +293,16 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
 /// An SVG centre-cropped to fill `px` square (`object-fit: cover`), as straight-alpha sRGB RGBA8,
 /// decoded through the same sandboxed options as [`crate::ImageCache`].
 pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
+    let limits = ImageLimits::new();
     let opts = build_options(
-        ImageLimits::new(),
+        limits,
         true,
         #[cfg(feature = "svg-text")]
         None,
     );
-    rune_svg::render_svg_cover(bytes, px, &opts).map_err(map_err)
+    let compiled = compiled_svg_cached(bytes, limits, true, &opts)?;
+    let pm = rune_svg::render_compiled_svg_cover_pixmap(&compiled, px, &opts).map_err(map_err)?;
+    Ok(pm.into_straight_rgba())
 }
 
 /// The refusal [`svg_rgba_with_options`] returns when font bytes or a fallback family are
@@ -184,15 +331,19 @@ pub fn svg_rgba_with_options(
         if options.has_text_options() {
             return Err(needs_svg_text_feature());
         }
-        let opts = build_options(options.limits_value(), true);
         let (w, h, _, rgba) =
-            rune_svg::render_svg_rgba(bytes, options.max_side(), &opts).map_err(map_err)?;
+            svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
         Ok((w, h, rgba))
     }
 
     #[cfg(feature = "svg-text")]
     {
         let fonts = options.build_font_set()?;
+        if fonts.is_none() {
+            let (w, h, _, rgba) =
+                svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
+            return Ok((w, h, rgba));
+        }
         let opts = build_options(options.limits_value(), true, fonts);
         let (w, h, _, rgba) =
             rune_svg::render_svg_rgba(bytes, options.max_side(), &opts).map_err(map_err)?;

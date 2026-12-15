@@ -191,22 +191,36 @@ impl LookupKey<MetricsKey> for MetricsKeyRef<'_> {
 }
 
 pub(super) struct SmallLru<K, V> {
-    pub(super) entries: Vec<(K, V)>,
+    pub(super) entries: Vec<(K, V, u64)>,
     cap: usize,
+    tick: u64,
 }
 
 impl<K, V> SmallLru<K, V> {
     pub(super) fn new(cap: usize) -> Self {
-        Self { entries: Vec::with_capacity(cap.min(16)), cap }
+        Self { entries: Vec::with_capacity(cap.min(16)), cap, tick: 0 }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    #[inline]
+    fn evict_slot(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, _, stamp))| *stamp)
+            .map_or(0, |(idx, _)| idx)
     }
 
     pub(super) fn get_mut<Q: LookupKey<K>>(&mut self, key: Q) -> Option<&mut V> {
-        let pos = self.entries.iter().position(|(k, _)| key.matches(k))?;
-        if pos > 0 {
-            let item = self.entries.remove(pos);
-            self.entries.insert(0, item);
-        }
-        Some(&mut self.entries[0].1)
+        let pos = self.entries.iter().position(|(k, _, _)| key.matches(k))?;
+        let t = self.next_tick();
+        self.entries[pos].2 = t;
+        Some(&mut self.entries[pos].1)
     }
 
     pub(super) fn get_or_insert_with<Q: LookupKey<K>>(
@@ -214,37 +228,56 @@ impl<K, V> SmallLru<K, V> {
         key: Q,
         f: impl FnOnce() -> V,
     ) -> (&mut V, bool) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| key.matches(k)) {
-            if pos > 0 {
-                let item = self.entries.remove(pos);
-                self.entries.insert(0, item);
-            }
-            return (&mut self.entries[0].1, false);
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
+            let t = self.next_tick();
+            self.entries[pos].2 = t;
+            return (&mut self.entries[pos].1, false);
         }
+        let t = self.next_tick();
         if self.entries.len() >= self.cap {
-            self.entries.pop();
+            let slot = self.evict_slot();
+            self.entries[slot] = (key.to_owned_key(), f(), t);
+            return (&mut self.entries[slot].1, true);
         }
-        self.entries.insert(0, (key.to_owned_key(), f()));
-        (&mut self.entries[0].1, true)
+        let slot = self.entries.len();
+        self.entries.push((key.to_owned_key(), f(), t));
+        (&mut self.entries[slot].1, true)
     }
 
     pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| key.matches(k)) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
+            let t = self.next_tick();
             self.entries[pos].1 = val;
-            if pos > 0 {
-                let item = self.entries.remove(pos);
-                self.entries.insert(0, item);
-            }
+            self.entries[pos].2 = t;
             return;
         }
+        let t = self.next_tick();
         if self.entries.len() >= self.cap {
-            self.entries.pop();
+            let slot = self.evict_slot();
+            self.entries[slot] = (key.to_owned_key(), val, t);
+            return;
         }
-        self.entries.insert(0, (key.to_owned_key(), val));
+        self.entries.push((key.to_owned_key(), val, t));
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.tick = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn ordered_entries(&self) -> Vec<(K, V)>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let mut by_recency: Vec<(u64, K, V)> = self
+            .entries
+            .iter()
+            .map(|(k, v, t)| (*t, k.clone(), v.clone()))
+            .collect();
+        by_recency.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        by_recency.into_iter().map(|(_, k, v)| (k, v)).collect()
     }
 }
 

@@ -5,49 +5,14 @@
 //! widens each advance by a pixel ([`ADVANCE`]). Which runs take it is
 //! `system_weight::synthetic_bold`; their brush carries [`SYNTHETIC_BOLD`] to the rasteriser.
 
-#[cfg(test)]
-use std::ops::Range;
-
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use zeno::{Command, Format, Join, Mask, Origin, Placement, Point, Stroke};
 
-#[cfg(test)]
-use crate::Span;
-
 /// What Blink adds to each advance in synthetic bold, in points (`SimpleFontData`'s
 /// `SyntheticBoldOffset`, a CSS pixel).
 pub(crate) const ADVANCE: f32 = 1.0;
-
-/// The brush bit of a glyph run in synthetic bold; the rest is its `Ink`.
-pub(crate) const SYNTHETIC_BOLD: u32 = 0x8000_0000;
-
-/// The brushes `ranges` take: each piece's layout-span ordinal (the last layout-affecting span
-/// over it) with [`SYNTHETIC_BOLD`], split where those spans change.
-#[cfg(test)]
-pub(crate) fn inks(ranges: &[Range<usize>], spans: &[Span]) -> Vec<(Range<usize>, u32)> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    let map = crate::layout::span_map::SpanMap::new(
-        crate::layout::span::layout_spans(spans).enumerate().map(|(i, s)| {
-            let ink = i
-                .checked_add(1)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n <= crate::layout::mono_cells::INK_SPAN_MASK)
-                .unwrap_or(0);
-            (s.start as usize..s.end as usize, ink)
-        }),
-    );
-    let mut out = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        map.for_each_in(r.clone(), |piece, ink| {
-            out.push((piece, ink.unwrap_or(0) | SYNTHETIC_BOLD));
-        });
-    }
-    out
-}
 
 /// The stroke Skia adds round a glyph `ppem` device px tall (`SkScalarInterpFunc` over
 /// 9 → 1/24 and 36 → 1/32, held past either end).
@@ -112,7 +77,3 @@ pub(crate) fn mask(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f32, ph
     }
     Some((out, at))
 }
-
-#[cfg(test)]
-#[path = "synthetic_bold_tests.rs"]
-mod tests;

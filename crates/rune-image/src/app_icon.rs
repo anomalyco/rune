@@ -6,9 +6,7 @@ use super::{Image, ImageCache, ImageError, Input};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::{DecodeFailure, Decoded};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use crate::mips::mip_chain;
-#[cfg(target_os = "linux")]
-use crate::mips::mip_chain_with_intrinsic;
+use crate::mips::mip_chain_from_owned_alive;
 
 impl ImageCache {
     /// The Finder icon for an app bundle or any file path, rasterized at 2× `size_pt`.
@@ -81,21 +79,24 @@ pub(crate) fn app_icon_decoded(
     {
         let _ = (nominal_px, scale);
         let (w, h, bytes) = macos_icon(path, raster_px)?;
-        mip_chain(w, h, &bytes).map_err(DecodeFailure::from)
+        mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(target_os = "windows")]
     {
         let _ = (nominal_px, scale);
         let (w, h, bytes) = windows_icon(path, raster_px)?;
-        mip_chain(w, h, &bytes).map_err(DecodeFailure::from)
+        mip_chain_from_owned_alive(w, h, bytes, None, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(target_os = "linux")]
     {
         let (w, h, intrinsic, bytes) = linux_icon(path, nominal_px, scale, raster_px)?;
-        match intrinsic {
-            Some(size) => mip_chain_with_intrinsic(w, h, &bytes, Some(size)).map_err(DecodeFailure::from),
-            None => mip_chain(w, h, &bytes).map_err(DecodeFailure::from),
-        }
+        mip_chain_from_owned_alive(w, h, bytes, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
+            .expect("always alive")
+            .map_err(DecodeFailure::from)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {

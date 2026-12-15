@@ -74,6 +74,7 @@ pub(crate) fn flatten_into(path: &[Cmd], out: &mut Path) {
 }
 
 /// `path` as moves, lines and closes only.
+#[cfg(test)]
 pub(crate) fn flatten(path: &[Cmd]) -> Path {
     let mut out = Vec::new();
     flatten_into(path, &mut out);

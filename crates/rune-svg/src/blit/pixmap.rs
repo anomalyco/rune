@@ -152,24 +152,79 @@ impl Pixmap {
         self.data.fill(0);
     }
 
-    /// Converts premultiplied RGBA8 pixels into straight-alpha RGBA8 bytes.
+    /// Consumes the pixmap and returns its underlying premultiplied RGBA8 buffer with zero copy.
+    #[inline]
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// Converts premultiplied RGBA8 pixels into straight-alpha RGBA8 bytes using an exact integer
+    /// reciprocal LUT (no per-pixel float division).
     pub fn to_straight_rgba(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.data.len()];
-        for (dst, src) in out.chunks_exact_mut(4).zip(self.data.chunks_exact(4)) {
-            let a = src[3];
-            if a == 0 {
-                dst.copy_from_slice(&[0, 0, 0, 0]);
-            } else if a == 255 {
-                dst.copy_from_slice(src);
+        let mut out = self.data.clone();
+        unpremul_srgb_in_place(&mut out);
+        out
+    }
+
+    /// Consumes the pixmap and converts its pixels to straight-alpha RGBA8 in place (zero copy).
+    pub fn into_straight_rgba(mut self) -> Vec<u8> {
+        unpremul_srgb_in_place(&mut self.data);
+        self.data
+    }
+
+    /// Converts sRGB-premultiplied pixels directly into linear-light premultiplied sRGB-encoded
+    /// RGBA8 in `dst` (`dst.len() == self.data.len()`), avoiding a straight-alpha intermediate
+    /// buffer. Returns `true` if any pixel has `alpha < 255`.
+    pub fn to_linear_premul_into(&self, dst: &mut [u8]) -> bool {
+        debug_assert_eq!(dst.len(), self.data.len());
+        let lut = &*LINEAR_SRGB;
+        let mut has_alpha = false;
+        for (d, s) in dst.chunks_exact_mut(4).zip(self.data.chunks_exact(4)) {
+            let a = s[3];
+            if a == 255 {
+                d.copy_from_slice(s);
+            } else if a == 0 {
+                has_alpha = true;
+                d.copy_from_slice(&[0, 0, 0, 0]);
             } else {
-                let inv = 255.0 / f32::from(a);
-                dst[0] = (f32::from(src[0]) * inv).round().min(255.0) as u8;
-                dst[1] = (f32::from(src[1]) * inv).round().min(255.0) as u8;
-                dst[2] = (f32::from(src[2]) * inv).round().min(255.0) as u8;
-                dst[3] = a;
+                has_alpha = true;
+                let recip = UNPREMUL_RECIP_Q16[a as usize];
+                let a32 = u32::from(a);
+                for c in 0..3 {
+                    let straight = unpremul_u8(s[c], recip);
+                    let lin = ((u32::from(lut.decode_u16[straight as usize]) * a32 + 127) / 255) as u16;
+                    d[c] = lut.encode_u16(lin, a);
+                }
+                d[3] = a;
             }
         }
-        out
+        has_alpha
+    }
+
+    /// Consumes the pixmap and converts its sRGB-premultiplied pixels to linear-light
+    /// premultiplied sRGB-encoded RGBA8 in place (zero extra allocation), returning `(bytes, has_alpha)`.
+    pub fn into_linear_premul(mut self) -> (Vec<u8>, bool) {
+        let lut = &*LINEAR_SRGB;
+        let mut has_alpha = false;
+        for p in self.data.chunks_exact_mut(4) {
+            let a = p[3];
+            if a == 255 {
+                continue;
+            }
+            has_alpha = true;
+            if a == 0 {
+                p.copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let recip = UNPREMUL_RECIP_Q16[a as usize];
+            let a32 = u32::from(a);
+            for c in 0..3 {
+                let straight = unpremul_u8(p[c], recip);
+                let lin = ((u32::from(lut.decode_u16[straight as usize]) * a32 + 127) / 255) as u16;
+                p[c] = lut.encode_u16(lin, a);
+            }
+        }
+        (self.data, has_alpha)
     }
 
     /// Composites premultiplied pixel `src` over pixel at `(x, y)` using `SrcOver`.
@@ -444,3 +499,78 @@ fn hard_light(cb: f32, cs: f32) -> f32 {
         cb + s - cb * s
     }
 }
+
+/// Q16 ceiling reciprocals `ceil(255 * 2^16 / a)` matching exact rational `round(c * 255 / a)`
+/// across all `65,024` `(c, a)` pairs (`c in 0..=255`, `a in 1..=254`).
+const UNPREMUL_RECIP_Q16: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        t[a] = (255u32 << 16).div_ceil(a as u32);
+        a += 1;
+    }
+    t
+};
+
+#[inline(always)]
+const fn unpremul_u8(c: u8, recip: u32) -> u8 {
+    let v = ((c as u32) * recip + 32_768) >> 16;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+fn unpremul_srgb_in_place(bytes: &mut [u8]) {
+    for p in bytes.chunks_exact_mut(4) {
+        let a = p[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            p.copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let recip = UNPREMUL_RECIP_Q16[a as usize];
+        p[0] = unpremul_u8(p[0], recip);
+        p[1] = unpremul_u8(p[1], recip);
+        p[2] = unpremul_u8(p[2], recip);
+    }
+}
+
+const SRGB_STEPS: usize = 4096;
+
+struct LinearSrgbLut {
+    decode_u16: [u16; 256],
+    up_u16: [u16; 256],
+    coarse_u16: [u8; SRGB_STEPS],
+}
+
+impl LinearSrgbLut {
+    #[inline(always)]
+    fn encode_u16(&self, v: u16, a: u8) -> u8 {
+        let v = v.min(u16::from(a) * 257);
+        let b = self.coarse_u16[(v >> 4) as usize];
+        b + u8::from(v >= self.up_u16[b as usize])
+    }
+}
+
+static LINEAR_SRGB: std::sync::LazyLock<LinearSrgbLut> = std::sync::LazyLock::new(|| {
+    let decode_u16: [u16; 256] = std::array::from_fn(|i| {
+        (rune_core::color::srgb_decode(i as f32 / 255.0) * 65535.0).round() as u16
+    });
+    let mut up_u16 = [u16::MAX; 256];
+    for k in 0..255usize {
+        let up = rune_core::color::srgb_decode((k as f32 + 0.5) / 255.0);
+        let mut t = (up * 65535.0).floor().clamp(0.0, 65535.0) as u32;
+        while t < 65535
+            && (rune_core::color::srgb_encode(t as f32 / 65535.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                <= k as u8
+        {
+            t += 1;
+        }
+        up_u16[k] = t as u16;
+    }
+    let coarse_u16: [u8; SRGB_STEPS] = std::array::from_fn(|bin| {
+        let low = (bin as u16) << 4;
+        (up_u16.partition_point(|&t| t <= low) as u8).min(254)
+    });
+    LinearSrgbLut { decode_u16, up_u16, coarse_u16 }
+});

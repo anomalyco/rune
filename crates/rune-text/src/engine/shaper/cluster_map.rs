@@ -4,19 +4,17 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 
 use icu_normalizer::properties::{
     CanonicalCompositionBorrowed, CanonicalDecompositionBorrowed, Decomposed,
 };
 
-use crate::fonts::collection::{Charmap, FaceInfo, FamilyId, FontCollection};
-use crate::fonts::locale::{
-    Attributes, GenericFamily, Language, Script, Synthesis,
-};
+use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
+use crate::fonts::locale::Synthesis;
 
 use super::super::analyze::CharInfo;
-use super::super::ascii_table::{ASCII_START, AsciiShapeTable};
+use super::super::ascii_table::AsciiShapeTable;
 use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
@@ -187,79 +185,8 @@ impl GraphemeCluster {
     }
 }
 
-/// Selects the best face from `collection` for `cluster` across `families`, script fallbacks,
-/// emoji generic fallback (when `cluster.is_emoji()`), and last-resort generic families.
-pub fn select_face_for_cluster(
-    collection: &FontCollection,
-    families: &[FamilyId],
-    attrs: Attributes,
-    script: Script,
-    language: Option<Language>,
-    cluster: &GraphemeCluster,
-    family_buf: &mut Vec<FamilyId>,
-) -> Option<SelectedFace> {
-    let is_emoji = cluster.is_emoji();
-    collection.populate_cluster_families(families, is_emoji, script, language, family_buf);
-
-    let mut best: Option<(SelectedFace, Coverage)> = None;
-    let try_family = |fid: FamilyId, best: &mut Option<(SelectedFace, Coverage)>| -> ControlFlow<()> {
-        collection.for_each_matching_face(fid, attrs, |face| {
-            let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
-                return ControlFlow::Continue(());
-            };
-            let cov = cluster.coverage(&cm);
-            let better = match best {
-                None => true,
-                Some((_, bc)) => cov > *bc,
-            };
-            if better {
-                let synth = face.synthesis(attrs.width, attrs.style, attrs.weight);
-                *best = Some((
-                    SelectedFace { family: Some(fid), face: face.clone(), synthesis: synth, is_emoji },
-                    cov,
-                ));
-                if cov.is_complete() {
-                    return ControlFlow::Break(());
-                }
-            }
-            ControlFlow::Continue(())
-        })
-    };
-
-    for &fid in family_buf.iter() {
-        if try_family(fid, &mut best).is_break() {
-            return best.map(|(f, _)| f);
-        }
-    }
-    if best.is_none() {
-        for generic in [GenericFamily::SansSerif, GenericFamily::Serif, GenericFamily::Monospace] {
-            if collection.for_each_generic_family(generic, |fid| try_family(fid, &mut best)).is_break()
-                || best.is_some()
-            {
-                break;
-            }
-        }
-    }
-    if best.is_none() {
-        for fid in (0..collection.family_count() as u32).map(FamilyId::new) {
-            if try_family(fid, &mut best).is_break() {
-                break;
-            }
-        }
-    }
-    best.map(|(f, _)| f)
-}
-
-/// Checks if a single face covers every printable ASCII byte in `used_mask`.
-pub fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
-    let Some(cm) = face.charmap_index().charmap(face.blob().data()) else { return false };
-    for b in ASCII_START..=0x7E_u8 {
-        if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
-            return false;
-        }
-    }
-    true
-}
+pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
+pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
 
 /// Emits a `harfrust`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry
@@ -449,7 +376,7 @@ fn emit_harfrust_slice(
                 u16::MAX
             };
             let info = infos[char_start_abs + gs_c];
-            let c_style = char_style_indices[char_start_abs + gs_c];
+            let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_start_abs + gs_c] };
             if c_style != run_style_idx {
                 *run_multi_span = true;
                 builder.has_multi_span_cluster = true;
@@ -639,7 +566,7 @@ fn emit_clean_ascii_slice(
     while i < clean_end {
         let b = bytes[i];
         let info = infos[char_base + i];
-        let c_style = char_style_indices[char_base + i];
+        let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_base + i] };
         if c_style != run_style_idx {
             *run_multi_span = true;
             builder.has_multi_span_cluster = true;
