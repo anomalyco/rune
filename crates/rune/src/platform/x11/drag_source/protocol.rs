@@ -2,7 +2,7 @@
 
 use crate::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
 use crate::platform::wayland::drag_source::mime::{
-    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item,
+    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item_without_portal,
 };
 
 /// Highest XDND protocol version spoken by Rune's X11 drag source.
@@ -351,7 +351,7 @@ pub(crate) fn parse_xds_destination(raw: &[u8]) -> Option<std::path::PathBuf> {
 /// local paths, and appends X11's `UTF8_STRING` target whenever plain text is offered (unless
 /// already supplied explicitly via `DragItem::data`).
 pub(crate) fn x11_offers_from_item(item: &DragItem) -> Vec<OfferedMime> {
-    let mut offers = offers_from_item(item);
+    let mut offers = offers_from_item_without_portal(item);
     if item.promises().len() == 1
         && item.paths().is_empty()
         && !offers.iter().any(|o| o.mime == TARGET_XDS)
