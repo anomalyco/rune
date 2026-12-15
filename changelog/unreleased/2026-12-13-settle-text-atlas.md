@@ -1,0 +1,1 @@
+- Explicitly settling moving text with `Tx::settle()` or `Tx::settle_keep_scroll()` draws resting glyphs from the atlas immediately, without an extra frame to switch from outlines.

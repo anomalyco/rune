@@ -114,7 +114,9 @@ impl RuntimeCore {
             && (scale_motion != ScaleMotion::Still
                 || rotated
                 || (self.text.outline_gliding() && subpx_glide));
-        let place_masks = if has_grad || has_path {
+        // A natural landing draws outlines while priming masks for the next frame.
+        // An explicit settle lands now: draw the masks directly for text at rest.
+        let place_masks = if has_grad || has_path || (self.settled && !moving_outline) {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
         } else {
