@@ -8,7 +8,11 @@ const CYAN: Color = Color { r: 0.0, g: 1.0, b: 1.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 
 fn is_rgb(i: &Instance, r: bool, g: bool, b: bool) -> bool {
-    (i.fill[0] > 0.9) == r && (i.fill[1] > 0.9) == g && (i.fill[2] > 0.9) == b && i.fill[3] > 0.0
+    let a = i.fill[3];
+    if a <= 0.0 {
+        return false;
+    }
+    (i.fill[0] / a > 0.9) == r && (i.fill[1] / a > 0.9) == g && (i.fill[2] / a > 0.9) == b
 }
 
 fn horizontal_frozen_view(lead_cols: usize, trail_cols: usize, fade: ScrollFade, dir: Option<Direction>) -> El {
@@ -270,5 +274,65 @@ fn fade_beside_sticky_end_only_and_paint_keep_parity() {
             let b = bytemuck::cast_slice::<Instance, u8>(&rt_fresh.core().instances);
             assert_eq!(a, b, "scale={scale} step={step} sx={sx}: PaintKeep instances differ from full paint");
         }
+    }
+}
+
+#[test]
+fn fade_beside_sticky_scaled_paint_and_progressive_blur_parity() {
+    // 1. Isolated scaled paint (`paint_at_scale(2.0)` on a 1x window) applies identical horizontal
+    //    `StickyBand` insets and fades to scrolled siblings and restores outer clips on frozen cells.
+    let fade = ScrollFade::strength(24.0).below_sticky();
+    let mut rt_1x = Runtime::new(
+        fade,
+        |&f, _| horizontal_frozen_view(2, 2, f, None),
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_2x = Runtime::new(
+        fade,
+        |&f, _| horizontal_frozen_view(2, 2, f, None),
+        (300.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt_1x.frame(0.0);
+    rt_2x.frame(0.0);
+    rt_1x.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
+    rt_2x.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
+    rt_1x.frame(0.0);
+    rt_2x.frame(0.0);
+
+    let scaled = rt_1x.paint_at_scale(2.0).expect("paint_at_scale(2.0) succeeds");
+    let mids: Vec<&Instance> = scaled.instances.iter().filter(|i| is_rgb(i, false, true, false)).collect();
+    assert!(!mids.is_empty(), "scaled walk emits visible middle cells");
+    for m in &mids {
+        let f = crate::render::unpack_fade(m.fade).0;
+        assert!((m.clip[0] - 200.0).abs() <= 0.5, "scaled mid left clip at 2x lead inner 200: {:?}", m.clip);
+        assert!((m.clip[2] - 400.0).abs() <= 0.5, "scaled mid right clip at 2x trail inner 400: {:?}", m.clip);
+        assert!(f[0] > 0.0 && f[2] > 0.0, "scaled mid fades both sides: {f:?}");
+    }
+    let a = bytemuck::cast_slice::<Instance, u8>(&scaled.instances);
+    let b = bytemuck::cast_slice::<Instance, u8>(&rt_2x.core().instances);
+    assert_eq!(a, b, "paint_at_scale(2.0) must match native 2.0x live paint bit-for-bit");
+
+    // 2. Progressive blur (`ScrollFade::blur`) combined with `below_sticky` keeps horizontal edges
+    //    alpha-only so `fade_beside_sticky` still insets fades & clips beside frozen columns.
+    let blur_fade = ScrollFade::strength(24.0).blur(4.0).below_sticky();
+    let mut brt = Runtime::new(
+        blur_fade,
+        |&f, _| horizontal_frozen_view(1, 1, f, None),
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    brt.frame(0.0);
+    brt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
+    brt.frame(0.0);
+
+    let bmids: Vec<&Instance> = brt.core().instances.iter().filter(|i| is_rgb(i, false, true, false)).collect();
+    assert!(!bmids.is_empty(), "blur+below_sticky emits visible middle cells");
+    for m in &bmids {
+        let f = crate::render::unpack_fade(m.fade).0;
+        assert!((m.clip[0] - 60.0).abs() <= 0.5, "blur+below_sticky left clip insets to 60: {:?}", m.clip);
+        assert!((m.clip[2] - 240.0).abs() <= 0.5, "blur+below_sticky right clip insets to 240: {:?}", m.clip);
+        assert!(f[0] > 0.0 && f[2] > 0.0, "blur+below_sticky keeps alpha fades beside frozen columns: {f:?}");
     }
 }

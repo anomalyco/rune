@@ -461,7 +461,8 @@ impl RuntimeCore {
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
                 let kf = self.apply_sticky_inh_at_scale(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers, s, mode.ratio());
                 if let Some(ratio) = mode.ratio().filter(|&r| r != 1.0)
-                    && let Some(&band) = self.scroll.sticky_bands.iter().find(|b| Some(b.parent) == node_parent)
+                    && let Some(band) = node_parent
+                        .and_then(|p| crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, p))
                 {
                     if let Some(top) = band.top
                         && self.sticky_y_of(i).is_some_and(|(e, ..)| e == crate::el::StickyEdge::Top)

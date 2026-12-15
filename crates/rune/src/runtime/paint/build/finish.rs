@@ -546,6 +546,14 @@ impl RuntimeCore {
                 self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_xy, press_anchor, hit_press_off));
             }
             if self.tree.has_sticky {
+                let n = &self.tree.nodes[i];
+                if n.scroll.is_some()
+                    && n.scroll_axes.x()
+                    && n.scroll_edges.fade_style.below_sticky
+                    && n.scroll_edges.fade > 0.0
+                {
+                    self.scroll.sticky_frame.mark_below_sticky_x();
+                }
                 self.fade_below_header(i, s);
                 self.fade_beside_sticky(i, s);
             }

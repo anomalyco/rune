@@ -160,12 +160,8 @@ impl RuntimeCore {
         let rect = [top, top + h, left, left + p.rect.w];
         let mut stuck_xy = [0.0f32; 2];
 
-        let parent_band = self
-            .scroll
-            .sticky_bands
-            .iter()
-            .find(|b| Some(b.parent) == node_parent)
-            .copied();
+        let parent_band = node_parent
+            .and_then(|p| crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, p));
         if let Some(band) = parent_band {
             if let Some(band_top) = band.top
                 && sticky_y.is_some_and(|(edge, ..)| edge == crate::el::StickyEdge::Top)

@@ -347,6 +347,7 @@ pub(in crate::runtime) struct StickyFrameTable {
     overflow: Vec<(u32, u32)>,
     ancestors: paint_state::BitVec,
     ancestors_gen: Option<(u64, u64)>,
+    has_below_sticky_x: bool,
 }
 
 /// Iterator yielding `&[f32; 8]` per node in a [`StickyFrameTable`].
@@ -439,6 +440,17 @@ impl StickyFrameTable {
         self.overflow.clear();
         self.ancestors.clear();
         self.ancestors_gen = None;
+        self.has_below_sticky_x = false;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn mark_below_sticky_x(&mut self) {
+        self.has_below_sticky_x = true;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn has_below_sticky_x(&self) -> bool {
+        self.has_below_sticky_x
     }
 
     #[inline(always)]
@@ -516,6 +528,7 @@ impl StickyFrameTable {
         self.frames.clear();
         self.overflow.clear();
         self.idx.clear();
+        self.has_below_sticky_x = false;
         paint_keep::reserve_twin_headroom(&mut self.idx, n, 64);
         self.idx.resize(n, 0);
         if let Some(expected_key) = key

@@ -11,6 +11,65 @@ pub(in crate::runtime) struct StickyBand {
     pub right: Option<f32>,
 }
 
+/// Looks up `parent`'s active [`StickyBand`] in `O(1)` when it is the most recently pushed
+/// parent (the hot path for sibling cells) and `O(log n)` otherwise via sorted binary search.
+#[inline]
+pub(in crate::runtime) fn sticky_band_for(bands: &[StickyBand], parent: usize) -> Option<StickyBand> {
+    let &last = bands.last()?;
+    if last.parent == parent {
+        return Some(last);
+    }
+    if parent > last.parent {
+        return None;
+    }
+    bands
+        .binary_search_by_key(&parent, |b| b.parent)
+        .ok()
+        .map(|idx| bands[idx])
+}
+
+/// Inserts or merges `band` into `bands`, maintaining ascending `parent` order with `O(1)`
+/// amortized push/merge during monotonic pre-order walks.
+#[inline]
+pub(in crate::runtime) fn upsert_sticky_band(bands: &mut Vec<StickyBand>, band: StickyBand) {
+    if let Some(last) = bands.last_mut() {
+        if last.parent == band.parent {
+            if band.top.is_some() {
+                last.top = band.top;
+            }
+            if band.left.is_some() {
+                last.left = band.left;
+            }
+            if band.right.is_some() {
+                last.right = band.right;
+            }
+            return;
+        }
+        if band.parent > last.parent {
+            bands.push(band);
+            return;
+        }
+    } else {
+        bands.push(band);
+        return;
+    }
+    match bands.binary_search_by_key(&band.parent, |b| b.parent) {
+        Ok(idx) => {
+            let cur = &mut bands[idx];
+            if band.top.is_some() {
+                cur.top = band.top;
+            }
+            if band.left.is_some() {
+                cur.left = band.left;
+            }
+            if band.right.is_some() {
+                cur.right = band.right;
+            }
+        }
+        Err(idx) => bands.insert(idx, band),
+    }
+}
+
 impl RuntimeCore {
     /// Under [`crate::ScrollFade::below_sticky`], insets the horizontal paint clip and fade of
     /// `row` to the inner edges of any direct [`crate::El::sticky_left`] /
@@ -18,8 +77,25 @@ impl RuntimeCore {
     /// viewport. Scrolled siblings fade smoothly into the frozen group and clip cleanly behind
     /// translucent frozen cells, while the stuck children restore the viewport's outer paint clip
     /// from [`StickyBand`] and stay unfaded.
+    #[inline]
     pub(in crate::runtime) fn fade_beside_sticky(&mut self, row: usize, s: f32) {
-        if !self.scroll.sticky_frame.is_ancestor(row) {
+        self.fade_beside_sticky_at_scale(row, s, None, true);
+    }
+
+    /// Like [`Self::fade_beside_sticky`], parameterized for isolated scaled walks
+    /// (`scale_ratio = Some(ratio)`, `record_band = false`) so scaled captures apply the exact
+    /// same horizontal band clips and fades to scrolled siblings without mutating live
+    /// `sticky_bands`.
+    pub(in crate::runtime) fn fade_beside_sticky_at_scale(
+        &mut self,
+        row: usize,
+        s: f32,
+        scale_ratio: Option<f32>,
+        record_band: bool,
+    ) {
+        if !self.scroll.sticky_frame.has_below_sticky_x()
+            || !self.scroll.sticky_frame.is_ancestor(row)
+        {
             return;
         }
         let row_frame = self.scroll.sticky_frame[row];
@@ -93,29 +169,40 @@ impl RuntimeCore {
                         cold.anchor_to[0] + (p.rect.x + inh.dx + dx - cold.anchor[0]) * im.scale;
                     let raw_right = cold.anchor_to[0]
                         + (p.rect.x + p.rect.w + inh.dx + dx - cold.anchor[0]) * im.scale;
-                    let snap_ok = !inh.snap_off()
+                    let snap_base = !inh.snap_off()
                         && !n.vis_flags.no_pixel_snap()
                         && im.turn == 0
                         && p.transform.rotate == 0.0
                         && !has_presented_3d(&self.scene, n)
                         && !n.vis.has_layer_affine()
-                        && presented_press_scale_xy(&self.scene, n).is_none()
-                        && (im.scale - 1.0).abs() <= 1e-5;
-                    let [snapped_left, _, snapped_right, _] = if snap_ok {
-                        let mut rigid = inh.rigid;
-                        rigid[0] += dx;
-                        let exact = [grid(raw_left, s) * s, 0.0, grid(raw_right, s) * s, 0.0];
-                        paint::pixel_snap::snap(
-                            exact,
-                            [0.0; 4],
-                            rigid.map(|v| v * s),
-                            None,
-                            |_, c| c,
-                        )
-                        .0
-                    } else {
-                        [raw_left * s, 0.0, raw_right * s, 0.0]
-                    };
+                        && presented_press_scale_xy(&self.scene, n).is_none();
+                    let [snapped_left, _, snapped_right, _] =
+                        if snap_base && (im.scale - 1.0).abs() <= 1e-5 {
+                            let mut rigid = inh.rigid;
+                            rigid[0] += dx;
+                            let exact = [grid(raw_left, s) * s, 0.0, grid(raw_right, s) * s, 0.0];
+                            paint::pixel_snap::snap(
+                                exact,
+                                [0.0; 4],
+                                rigid.map(|v| v * s),
+                                None,
+                                |_, c| c,
+                            )
+                            .0
+                        } else if snap_base
+                            && scale_ratio.is_some_and(|rt| {
+                                (im.scale - rt).abs() <= 1e-5 && cold.anchor == cold.anchor_to
+                            })
+                        {
+                            [
+                                (grid(raw_left, s) * s).round(),
+                                0.0,
+                                (grid(raw_right, s) * s).round(),
+                                0.0,
+                            ]
+                        } else {
+                            [raw_left * s, 0.0, raw_right * s, 0.0]
+                        };
                     match edge {
                         crate::el::StickyEdge::Left => {
                             max_right_px =
@@ -170,20 +257,16 @@ impl RuntimeCore {
         if band_left.is_none() && band_right.is_none() {
             return;
         }
-        if let Some(last) = self.scroll.sticky_bands.last_mut().filter(|b| b.parent == row) {
-            if band_left.is_some() {
-                last.left = band_left;
-            }
-            if band_right.is_some() {
-                last.right = band_right;
-            }
-        } else {
-            self.scroll.sticky_bands.push(StickyBand {
-                parent: row,
-                top: None,
-                left: band_left,
-                right: band_right,
-            });
+        if record_band {
+            upsert_sticky_band(
+                &mut self.scroll.sticky_bands,
+                StickyBand {
+                    parent: row,
+                    top: None,
+                    left: band_left,
+                    right: band_right,
+                },
+            );
         }
         let new_clip_id =
             self.paint

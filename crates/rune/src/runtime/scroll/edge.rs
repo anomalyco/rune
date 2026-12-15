@@ -3,7 +3,7 @@
 use super::*;
 
 mod beside;
-pub(in crate::runtime) use beside::StickyBand;
+pub(in crate::runtime) use beside::{StickyBand, sticky_band_for, upsert_sticky_band};
 #[cfg(test)]
 mod beside_tests;
 
@@ -98,8 +98,9 @@ impl requests::ScrollTables {
             let (es, ew) = style.edge(width, out > 0.0);
             let (w, o) = edge_ramp(es, ew * k, hidden, k);
             let eff_origin = r[edge] + out * o * paint::soft_edges::fade_extent(w);
-            // `below_sticky` top blur is deferred; keep alpha-only on the top edge when set.
-            let blur_allowed = !(es.below_sticky && edge == 1);
+            // `below_sticky` top and horizontal blur strips are deferred; keep alpha-only on edges
+            // that inset to stuck headers / frozen column groups.
+            let blur_allowed = !(es.below_sticky && edge != 3);
             if blur_allowed && es.blur > 0.0 && w != 0.0 {
                 let (strength, cur_w_pt) = edge_strength(es, ew, hidden);
                 let sigma_px = (es.blur * k * strength).clamp(0.0, crate::render::layer_blur::MAX_SIGMA);
@@ -237,7 +238,7 @@ impl RuntimeCore {
         if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
-        self.scroll.sticky_bands.push(StickyBand { parent: section, top: Some(inh_paint_clip[1]), left: None, right: None });
+        upsert_sticky_band(&mut self.scroll.sticky_bands, StickyBand { parent: section, top: Some(inh_paint_clip[1]), left: None, right: None });
         inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
         let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
