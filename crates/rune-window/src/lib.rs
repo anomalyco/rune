@@ -10,6 +10,16 @@
     not(any(
         all(target_os = "macos", feature = "macos"),
         all(target_arch = "wasm32", feature = "web"),
+        all(
+            unix,
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "redox",
+            )),
+            any(feature = "wayland", feature = "x11"),
+        ),
     )),
     forbid(unsafe_code)
 )]
@@ -26,6 +36,17 @@ pub mod keyboard;
 pub(crate) mod macos;
 pub mod monitor;
 pub mod platform;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox",
+    )),
+    any(feature = "wayland", feature = "x11"),
+))]
+pub mod unix;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web;
 pub mod window;

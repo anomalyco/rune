@@ -4864,6 +4864,8 @@ dependencies = [
  "bitflags 2.13.2",
  "block2",
  "js-sys",
+ "libc",
+ "libloading",
  "log",
  "objc2",
  "objc2-app-kit",
@@ -4873,7 +4875,12 @@ dependencies = [
  "raw-window-handle",
  "rune-core",
  "wasm-bindgen",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
+ "x11rb",
+ "xkbcommon-dl",
 ]
 
 [[package]]
