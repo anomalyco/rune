@@ -11,8 +11,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Input::Pointer::{
-    POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
-    POINTER_TOUCH_INFO,
+    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
+    POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, HTOUCHINPUT, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
@@ -21,8 +21,9 @@ use windows::Win32::UI::Input::Touch::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, PT_PEN, PT_TOUCH, WHEEL_DELTA, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TOUCH, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TOUCH, WM_XBUTTONDBLCLK,
+    WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::dpi::PhysicalPosition;
@@ -187,7 +188,14 @@ pub(crate) unsafe fn handle_pointer_message(
         }
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
             // SAFETY: `wparam` belongs to a live `WM_POINTER*` message on `window`.
-            unsafe { handle_wm_pointer(window, wparam, userdata) };
+            if unsafe { handle_wm_pointer(window, wparam, userdata) } {
+                Some(ProcResult::Value(0))
+            } else {
+                Some(ProcResult::DefWindowProc(wparam))
+            }
+        }
+        WM_POINTERCAPTURECHANGED => {
+            handle_wm_pointer_capture_changed(window, wparam, userdata);
             Some(ProcResult::Value(0))
         }
         _ => None,
@@ -300,20 +308,76 @@ unsafe fn handle_wm_touch(window: HWND, wparam: WPARAM, lparam: LPARAM, userdata
     crate::win32::ignore(unsafe { CloseTouchInputHandle(htouch) });
 }
 
-unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData) {
+/// Splits a virtual-desktop coordinate into its floored integer pixel and non-negative sub-pixel
+/// remainder in `[0.0, 1.0)` so negative coordinates on left/top monitors never shift by `-1.0 px`.
+#[inline]
+pub(crate) fn split_screen_subpixel(coord: f64) -> (i32, f64) {
+    let base = coord.floor();
+    (base as i32, coord - base)
+}
+
+/// Maps Win32 `POINTER_FLAGS` to a Rune [`TouchPhase`], returning `None` for hovering frames so
+/// `DefWindowProcW` promotes them cleanly to `WM_SETCURSOR`/`WM_MOUSEMOVE`.
+pub(crate) fn classify_pointer_phase(flags: POINTER_FLAGS) -> Option<TouchPhase> {
+    if flags.contains(POINTER_FLAG_CANCELED) {
+        Some(TouchPhase::Cancelled)
+    } else if flags.contains(POINTER_FLAG_DOWN) {
+        Some(TouchPhase::Started)
+    } else if flags.contains(POINTER_FLAG_UP) {
+        Some(TouchPhase::Ended)
+    } else if flags.contains(POINTER_FLAG_UPDATE) && flags.contains(POINTER_FLAG_INCONTACT) {
+        Some(TouchPhase::Moved)
+    } else {
+        None
+    }
+}
+
+unsafe fn pointer_info_client_location(
+    window: HWND,
+    info: &POINTER_INFO,
+    get_rects: dll::GetPointerDeviceRectsFn,
+) -> Option<PhysicalPosition<f64>> {
+    let mut device_rect = RECT::default();
+    let mut display_rect = RECT::default();
+    // SAFETY: queries device and display bounds for `info.sourceDevice`.
+    if !unsafe { get_rects(info.sourceDevice, &mut device_rect, &mut display_rect) }.as_bool() {
+        return None;
+    }
+    let dw = (device_rect.right - device_rect.left) as f64;
+    let dh = (device_rect.bottom - device_rect.top) as f64;
+    if dw == 0.0 || dh == 0.0 {
+        return None;
+    }
+    let x = f64::from(display_rect.left)
+        + f64::from(info.ptHimetricLocation.x)
+            * (f64::from(display_rect.right - display_rect.left) / dw);
+    let y = f64::from(display_rect.top)
+        + f64::from(info.ptHimetricLocation.y)
+            * (f64::from(display_rect.bottom - display_rect.top) / dh);
+    let (px, fx) = split_screen_subpixel(x);
+    let (py, fy) = split_screen_subpixel(y);
+    let mut pt = POINT { x: px, y: py };
+    // SAFETY: converts pointer desktop position to `window` client coordinates.
+    if !unsafe { ScreenToClient(window, &mut pt) }.as_bool() {
+        return None;
+    }
+    Some(PhysicalPosition::new(f64::from(pt.x) + fx, f64::from(pt.y) + fy))
+}
+
+unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData) -> bool {
     let (Some(get_history), Some(skip_frame), Some(get_rects)) = (
         dll::get_pointer_frame_info_history(),
         dll::skip_pointer_frame_messages(),
         dll::get_pointer_device_rects(),
     ) else {
-        return;
+        return false;
     };
     let pointer_id = u32::from(loword(wparam.0 as u32));
     let mut entries = 0u32;
     let mut pointers = 0u32;
     // SAFETY: queries frame history dimensions.
     if !unsafe { get_history(pointer_id, &mut entries, &mut pointers, ptr::null_mut()) }.as_bool() {
-        return;
+        return false;
     }
     let total = (entries as usize).saturating_mul(pointers as usize);
     let mut infos = vec![POINTER_INFO::default(); total];
@@ -321,40 +385,18 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
     if !unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) }
         .as_bool()
     {
-        return;
+        return false;
     }
 
     let window_id = hwnd_to_window_id(window);
+    let mut handled = false;
     for info in infos.iter().rev() {
-        let mut device_rect = RECT::default();
-        let mut display_rect = RECT::default();
-        // SAFETY: queries device and display bounds for `info.sourceDevice`.
-        if !unsafe { get_rects(info.sourceDevice, &mut device_rect, &mut display_rect) }.as_bool() {
+        let Some(phase) = classify_pointer_phase(info.pointerFlags) else {
             continue;
-        }
-        let dw = (device_rect.right - device_rect.left) as f64;
-        let dh = (device_rect.bottom - device_rect.top) as f64;
-        if dw == 0.0 || dh == 0.0 {
-            continue;
-        }
-        let x = f64::from(display_rect.left)
-            + f64::from(info.ptHimetricLocation.x)
-                * (f64::from(display_rect.right - display_rect.left) / dw);
-        let y = f64::from(display_rect.top)
-            + f64::from(info.ptHimetricLocation.y)
-                * (f64::from(display_rect.bottom - display_rect.top) / dh);
-        let mut pt = POINT { x: x.floor() as i32, y: y.floor() as i32 };
-        // SAFETY: converts pointer desktop position to `window` client coordinates.
-        if !unsafe { ScreenToClient(window, &mut pt) }.as_bool() {
-            continue;
-        }
-        let phase = if info.pointerFlags.contains(POINTER_FLAG_DOWN) {
-            TouchPhase::Started
-        } else if info.pointerFlags.contains(POINTER_FLAG_UP) {
-            TouchPhase::Ended
-        } else if info.pointerFlags.contains(POINTER_FLAG_UPDATE) {
-            TouchPhase::Moved
-        } else {
+        };
+        // SAFETY: `window` and `info` belong to the live pointer frame being dispatched.
+        let Some(location) = (unsafe { pointer_info_client_location(window, info, get_rects) })
+        else {
             continue;
         };
         let force = match info.pointerType {
@@ -376,22 +418,67 @@ unsafe fn handle_wm_pointer(window: HWND, wparam: WPARAM, userdata: &WindowData)
             }),
             _ => None,
         };
+        handled = true;
         userdata.send_window_event(
             window_id,
             WindowEvent::Touch(Touch {
                 device_id: DEVICE_ID,
                 phase,
-                location: PhysicalPosition::new(
-                    f64::from(pt.x) + x.fract(),
-                    f64::from(pt.y) + y.fract(),
-                ),
+                location,
                 force,
                 id: u64::from(info.pointerId),
             }),
         );
     }
-    // SAFETY: marks pointer frame messages handled.
-    crate::win32::ignore(unsafe { skip_frame(pointer_id) });
+    if handled {
+        // SAFETY: marks pointer frame messages handled only after emitting touch events.
+        crate::win32::ignore(unsafe { skip_frame(pointer_id) });
+    }
+    handled
+}
+
+fn handle_wm_pointer_capture_changed(
+    window: HWND,
+    wparam: WPARAM,
+    userdata: &WindowData,
+) {
+    let pointer_id = u32::from(loword(wparam.0 as u32));
+    let location = resolve_pointer_capture_location(window, pointer_id)
+        .or_else(|| userdata.window_state_lock().mouse.last_position)
+        .unwrap_or_else(|| PhysicalPosition::new(0.0, 0.0));
+    userdata.send_window_event(
+        hwnd_to_window_id(window),
+        WindowEvent::Touch(Touch {
+            device_id: DEVICE_ID,
+            phase: TouchPhase::Cancelled,
+            location,
+            force: None,
+            id: u64::from(pointer_id),
+        }),
+    );
+}
+
+fn resolve_pointer_capture_location(
+    window: HWND,
+    pointer_id: u32,
+) -> Option<PhysicalPosition<f64>> {
+    let get_info = dll::get_pointer_info()?;
+    let mut info = POINTER_INFO::default();
+    // SAFETY: `info` is a valid writable `POINTER_INFO` buffer for `GetPointerInfo`.
+    if !unsafe { get_info(pointer_id, &mut info) }.as_bool() {
+        return None;
+    }
+    if let Some(get_rects) = dll::get_pointer_device_rects() {
+        // SAFETY: `window` and `info` belong to the live `WM_POINTERCAPTURECHANGED` dispatch.
+        if let Some(pos) = unsafe { pointer_info_client_location(window, &info, get_rects) } {
+            return Some(pos);
+        }
+    }
+    let mut pt = info.ptPixelLocation;
+    // SAFETY: converts pointer screen pixel coordinate to `window` client coordinates.
+    unsafe { ScreenToClient(window, &mut pt) }
+        .as_bool()
+        .then(|| PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)))
 }
 
 fn normalize_pressure(pressure: u32) -> Option<Force> {
