@@ -62,7 +62,7 @@ impl FontSet {
         if blob.is_empty() {
             return Err(SvgError::new("SVG font data is empty"));
         }
-        self.total_bytes = self
+        let next_total_bytes = self
             .total_bytes
             .checked_add(blob.len())
             .filter(|&n| n <= MAX_SVG_FONT_BYTES)
@@ -76,14 +76,16 @@ impl FontSet {
             SvgError::new("SVG font data contains incomplete or malformed font tables")
         })?;
 
-        let mut loaded_any = false;
+        let mut pending_faces: Vec<LoadedFace> = Vec::new();
         for idx in 0..face_count {
             let Ok(font) = FontRef::from_index(&blob, idx) else {
                 continue;
             };
             let mut families: Vec<Box<str>> = Vec::new();
-            // Collect Typographic Family (16) and Family (1) names.
-            for sid in [skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME, skrifa::string::StringId::FAMILY_NAME] {
+            for sid in [
+                skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME,
+                skrifa::string::StringId::FAMILY_NAME,
+            ] {
                 for s in font.localized_strings(sid) {
                     let name: String = s.chars().collect();
                     let trimmed = name.trim();
@@ -97,18 +99,24 @@ impl FontSet {
             let attrs = font.attributes();
             let weight = attrs.weight.value().round().clamp(100.0, 900.0) as u16;
             let italic = attrs.style != skrifa::attribute::Style::Normal;
-            self.faces.push(LoadedFace {
+            pending_faces.push(LoadedFace {
                 data: Arc::clone(&blob),
                 index: idx,
                 families,
                 weight,
                 italic,
             });
-            loaded_any = true;
         }
-        if !loaded_any {
+        if pending_faces.is_empty() {
             return Err(SvgError::new("SVG font data contains no valid font faces"));
         }
+        if self.faces.len().saturating_add(pending_faces.len()) > MAX_SVG_FONT_BLOBS {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
+            )));
+        }
+        self.faces.extend(pending_faces);
+        self.total_bytes = next_total_bytes;
         Ok(())
     }
 
@@ -225,13 +233,16 @@ pub(crate) fn shape_run_to_path(
         let gx = pen_x + pos.x_offset as f32 * scale;
         let gy = baseline_y - pos.y_offset as f32 * scale;
         if let Some(og) = outlines.get(GlyphId::new(info.glyph_id)) {
+            let mut glyph_pb = PathBuilder::new();
             let mut pen = SvgOutlinePen {
-                pb: &mut pb,
+                pb: &mut glyph_pb,
                 ox: gx,
                 oy: gy,
             };
             let settings = DrawSettings::unhinted(size, LocationRef::default());
-            og.draw(settings, &mut pen).ok();
+            if og.draw(settings, &mut pen).is_ok() {
+                pb.push_path_builder(&glyph_pb);
+            }
         }
         pen_x += pos.x_advance as f32 * scale;
         if idx + 1 < infos.len() {
@@ -461,8 +472,8 @@ fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
         (Some(g), Some(l)) => validate_loca(g, l, num_glyphs, loc_fmt),
         _ => false,
     };
-    let has_cff = cff.is_some_and(|t| t.len() >= 4 && t[0] == 1 && t[2] >= 4 && usize::from(t[2]) <= t.len());
-    let has_cff2 = cff2.is_some_and(|t| t.len() >= 5 && t[0] == 2 && t[2] >= 5 && usize::from(t[2]) <= t.len());
+    let has_cff = cff.is_some_and(validate_cff);
+    let has_cff2 = cff2.is_some_and(validate_cff2);
     has_tt || has_cff || has_cff2
 }
 
@@ -525,4 +536,65 @@ fn validate_loca(glyf: &[u8], loca: &[u8], num_glyphs: u16, loc_fmt: u16) -> boo
         prev = off;
     }
     true
+}
+fn validate_cff_index(t: &[u8], pos: usize, count_size: usize) -> Option<usize> {
+    let count: usize = if count_size == 2 {
+        usize::from(read_be_u16(t, pos)?)
+    } else {
+        read_be_u32(t, pos)? as usize
+    };
+    let after_count = pos.checked_add(count_size)?;
+    if count == 0 {
+        return (after_count <= t.len()).then_some(after_count);
+    }
+    let off_size = usize::from(*t.get(after_count)?);
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let offsets_start = after_count.checked_add(1)?;
+    let offsets_len = count.checked_add(1)?.checked_mul(off_size)?;
+    let data_base = offsets_start.checked_add(offsets_len)?;
+    if data_base > t.len() {
+        return None;
+    }
+    let last_off_pos = offsets_start + count * off_size;
+    let mut last_off = 0usize;
+    for &b in t.get(last_off_pos..last_off_pos + off_size)? {
+        last_off = (last_off << 8) | usize::from(b);
+    }
+    if last_off == 0 {
+        return None;
+    }
+    let end = data_base.checked_add(last_off - 1)?;
+    (end <= t.len()).then_some(end)
+}
+
+fn validate_cff(t: &[u8]) -> bool {
+    if t.len() < 4 || t[0] != 1 || t[2] < 4 || usize::from(t[2]) > t.len() {
+        return false;
+    }
+    let mut pos = usize::from(t[2]);
+    for _ in 0..4 {
+        let Some(next) = validate_cff_index(t, pos, 2) else {
+            return false;
+        };
+        pos = next;
+    }
+    true
+}
+
+fn validate_cff2(t: &[u8]) -> bool {
+    if t.len() < 5 || t[0] != 2 || t[2] < 5 || usize::from(t[2]) > t.len() {
+        return false;
+    }
+    let Some(top_dict_len) = read_be_u16(t, 3) else {
+        return false;
+    };
+    let Some(subr_pos) = usize::from(t[2]).checked_add(usize::from(top_dict_len)) else {
+        return false;
+    };
+    if subr_pos > t.len() {
+        return false;
+    }
+    validate_cff_index(t, subr_pos, 4).is_some()
 }

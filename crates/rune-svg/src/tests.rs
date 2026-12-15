@@ -152,3 +152,175 @@ fn budget_checked_layer_rect_rejects_extreme_overflow() {
     assert!(CompileBudget::checked_layer_rect(3e9, 3e9, 4096.0, 4096.0, 0).is_err());
     assert!(CompileBudget::checked_layer_rect(f32::NAN, 0.0, 16.0, 16.0, 0).is_err());
 }
+
+#[test]
+fn nested_mask_clip_pattern_filter_use_on_512kib_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+                <defs>
+                    <clipPath id="c0"><rect x="2" y="2" width="60" height="60"/></clipPath>
+                    <clipPath id="c1" clip-path="url(#c0)"><rect x="4" y="4" width="56" height="56"/></clipPath>
+                    <pattern id="pat" width="8" height="8" patternUnits="userSpaceOnUse">
+                        <rect width="8" height="8" fill="#1d4ed8"/>
+                        <rect width="4" height="4" fill="#60a5fa"/>
+                    </pattern>
+                    <mask id="m0" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+                        <rect x="6" y="6" width="52" height="52" fill="#000"/>
+                    </mask>
+                    <mask id="m1" mask-type="alpha" mask="url(#m0)" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+                        <rect x="8" y="8" width="48" height="48" fill="#000"/>
+                    </mask>
+                    <rect id="src_el" x="12" y="12" width="40" height="40" fill="url(#pat)"/>
+                    <filter id="flt">
+                        <feImage href="#src_el" result="img"/>
+                        <feGaussianBlur in="img" stdDeviation="0.5"/>
+                    </filter>
+                    <g id="u0"><rect x="10" y="10" width="44" height="44" fill="url(#pat)"/></g>
+                </defs>
+                <g clip-path="url(#c1)" mask="url(#m1)" filter="url(#flt)">
+                    <use href="#u0"/>
+                </g>
+            </svg>"##;
+            let (w, h, _, rgba) = render_svg_rgba(svg, 64, &SvgOptions::default())
+                .expect("nested mask+clip+pattern+filter+feImage+use must run iteratively on 512 KiB stack");
+            assert_eq!((w, h), (64, 64));
+            assert!(pixel_at(&rgba, 64, 32, 32)[3] > 200);
+            // Outside mask/clip bounds must be transparent.
+            assert_eq!(pixel_at(&rgba, 64, 1, 1)[3], 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn filter_feimage_cycle_is_broken_by_shared_guard() {
+    let cyclic = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <defs>
+            <filter id="f"><feImage href="#g"/></filter>
+        </defs>
+        <g id="g" filter="url(#f)">
+            <rect width="32" height="32" fill="#22c55e"/>
+        </g>
+    </svg>"##;
+    let (w, h, _, rgba) = render_svg_rgba(cyclic, 32, &SvgOptions::default())
+        .expect("cyclic <filter>/<feImage>/<g> must break cleanly without hanging or overflowing");
+    assert_eq!((w, h), (32, 32));
+    assert_eq!(rgba.len(), 32 * 32 * 4);
+}
+
+#[test]
+fn filter_runs_before_clip_path_and_mask() {
+    // A blurred red rect inside a sharp clipPath: because filter runs BEFORE clip-path per SVG 1.1,
+    // pixels outside the clip boundary must remain completely transparent (no blur bleed outside clip).
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <defs>
+            <filter id="b"><feGaussianBlur stdDeviation="3"/></filter>
+            <clipPath id="c"><rect x="10" y="10" width="12" height="12"/></clipPath>
+        </defs>
+        <g filter="url(#b)" clip-path="url(#c)">
+            <rect x="8" y="8" width="16" height="16" fill="#ff0000"/>
+        </g>
+    </svg>"##;
+    let (_, _, _, rgba) = render_svg_rgba(svg, 32, &SvgOptions::default()).unwrap();
+    assert!(pixel_at(&rgba, 32, 16, 16)[0] > 200);
+    assert_eq!(pixel_at(&rgba, 32, 8, 16)[3], 0, "blur must not bleed past clipPath");
+    assert_eq!(pixel_at(&rgba, 32, 24, 16)[3], 0, "blur must not bleed past clipPath");
+}
+
+#[test]
+fn object_bounding_box_unitless_lengths_and_root_svg_layer() {
+    // Unitless x="0.25" width="0.5" under maskUnits="objectBoundingBox" covers [8..24] on a 32x32 rect.
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" opacity="0.5">
+        <defs>
+            <mask id="m" maskUnits="objectBoundingBox" x="0.25" y="0" width="0.5" height="1">
+                <rect x="0" y="0" width="32" height="32" fill="#ffffff"/>
+            </mask>
+        </defs>
+        <rect x="0" y="0" width="32" height="32" fill="#ff0000" mask="url(#m)"/>
+    </svg>"##;
+    let (_, _, _, rgba) = render_svg_rgba(svg, 32, &SvgOptions::default()).unwrap();
+    // Outside [8..24]: transparent.
+    assert_eq!(pixel_at(&rgba, 32, 4, 16)[3], 0);
+    assert_eq!(pixel_at(&rgba, 32, 28, 16)[3], 0);
+    // Inside [8..24]: root <svg opacity="0.5"> makes alpha ~128!
+    let center = pixel_at(&rgba, 32, 16, 16);
+    assert!((120..=136).contains(&center[3]), "expected root opacity ~0.5, got {center:?}");
+}
+
+#[test]
+fn fragment_enforces_max_bytes_and_live_filter_budget_enforces_max_alloc() {
+    let mut opts = CompileOptions::default();
+    opts.budget.max_bytes = 32;
+    let big = "<rect width=\"1\" height=\"1\" fill=\"#ff0000\"/>".repeat(4);
+    assert!(
+        SvgDocument::from_fragment(&big, [0.0, 0.0, 16.0, 16.0], &opts).is_err(),
+        "from_fragment must enforce budget.max_bytes"
+    );
+
+    // Filter blur allocates working buffers; a tiny max_alloc_bytes (just enough for canvas, not blur)
+    // must be refused before allocating filter intermediates.
+    let mut tight = SvgOptions::default();
+    tight.budget.max_alloc_bytes = 32 * 32 * 4 * 2; // room for 2 planes, not canvas + layer + blur scratch
+    let blur_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <defs><filter id="b"><feGaussianBlur stdDeviation="2"/></filter></defs>
+        <g filter="url(#b)"><rect width="32" height="32" fill="#f00"/></g>
+    </svg>"##;
+    assert!(render_svg_rgba(blur_svg, 32, &tight).is_err());
+}
+
+#[test]
+fn standalone_jpeg_and_webp_header_probes_reject_oversized_embedded_images() {
+    // Minimal JPEG with SOF0 declaring 20000x20000
+    let jpeg: Vec<u8> = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, // SOF0
+        0x00, 0x0B, // length = 11
+        0x08, // precision
+        0x4E, 0x20, // height = 20000
+        0x4E, 0x20, // width = 20000
+        0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xD9, // EOI
+    ];
+    // Minimal WebP VP8X declaring 20000x20000
+    let mut webp = Vec::new();
+    webp.extend_from_slice(b"RIFF");
+    webp.extend_from_slice(&22u32.to_le_bytes());
+    webp.extend_from_slice(b"WEBP");
+    webp.extend_from_slice(b"VP8X");
+    webp.extend_from_slice(&10u32.to_le_bytes());
+    webp.extend_from_slice(&[0u8; 4]);
+    let dim = 19_999u32; // stored as dim - 1
+    webp.extend_from_slice(&[dim as u8, (dim >> 8) as u8, (dim >> 16) as u8]);
+    webp.extend_from_slice(&[dim as u8, (dim >> 8) as u8, (dim >> 16) as u8]);
+
+    let b64 = |bytes: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (if c.len() > 1 { u32::from(c[1]) << 8 } else { 0 })
+                | (if c.len() > 2 { u32::from(c[2]) } else { 0 });
+            s.push(T[((n >> 18) & 63) as usize] as char);
+            s.push(T[((n >> 12) & 63) as usize] as char);
+            s.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+            s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        }
+        s
+    };
+
+    for (mime, data) in [("image/jpeg", &jpeg), ("image/webp", &webp)] {
+        let doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                <image width="16" height="16" href="data:{mime};base64,{}"/>
+            </svg>"#,
+            b64(data)
+        );
+        assert!(
+            render_svg_rgba(doc.as_bytes(), 16, &SvgOptions::default()).is_err(),
+            "oversized embedded {mime} must be rejected without raster decoder"
+        );
+    }
+}

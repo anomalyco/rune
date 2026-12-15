@@ -1,6 +1,7 @@
 //! SVG compilation IR (`CompiledSvg`, `DrawCmd`, `IconPlan`) and top-level entry points.
 
 pub(crate) mod defs;
+pub(crate) mod elements;
 pub(crate) mod image;
 pub(crate) mod marker;
 pub(crate) mod resources;
@@ -269,6 +270,7 @@ pub type SvgDocument = CompiledSvg;
 #[derive(Clone, Debug)]
 pub struct CompiledSvg {
     pub(crate) intrinsic: [f32; 2],
+    pub(crate) viewport_size: [f32; 2],
     pub(crate) root_vb_tf: Transform,
     pub(crate) root_view_box: Option<ViewBox>,
     pub(crate) root_par: PreserveAspectRatio,
@@ -291,6 +293,9 @@ impl CompiledSvg {
         default_view_box: [f32; 4],
         opts: &CompileOptions,
     ) -> Result<Self, SvgError> {
+        if body.len() > opts.budget.max_bytes {
+            return Err(SvgError::new("SVG is too large"));
+        }
         let [vx, vy, vw, vh] = default_view_box;
         if !vx.is_finite() || !vy.is_finite() || !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
             return Err(SvgError::new("invalid icon viewBox"));
@@ -308,18 +313,17 @@ impl CompiledSvg {
         let sheet = Stylesheet::from_doc(&doc, &mut budget)?;
         let defs = DefsTable::build(&doc);
         let cmds = walk::compile_tree(
-            &doc,
-            &sheet,
-            &defs,
-            doc.root,
+            doc,
+            sheet,
+            defs,
             Transform::IDENTITY,
             [vw, vh],
-            0,
             opts,
             &mut budget,
         )?;
         Ok(Self {
             intrinsic: [vw, vh],
+            viewport_size: [vw, vh],
             root_vb_tf,
             root_view_box: Some(vb),
             root_par: par,
@@ -350,11 +354,15 @@ impl CompiledSvg {
         } else {
             self.default_stroke_scale
         };
+        let vp = render_opts
+            .view_box_override
+            .map_or(self.viewport_size, |[_, _, vw, vh]| [vw, vh]);
         crate::blit::render_compiled(
             self,
             w,
             h,
             root_tf,
+            vp,
             effective_color,
             effective_stroke_scale,
             &mut budget,
@@ -477,19 +485,20 @@ pub(crate) fn compile_svg_at_depth(
     };
     let sheet = Stylesheet::from_doc(&doc, budget)?;
     let defs = DefsTable::build(&doc);
+    let _ = sub_depth;
+    let viewport_size = vb.map_or(intrinsic, |v| [v.w, v.h]);
     let cmds = walk::compile_tree(
-        &doc,
-        &sheet,
-        &defs,
-        doc.root,
+        doc,
+        sheet,
+        defs,
         Transform::IDENTITY,
-        vb.map_or(intrinsic, |v| [v.w, v.h]),
-        sub_depth,
+        viewport_size,
         options,
         budget,
     )?;
     Ok(CompiledSvg {
         intrinsic,
+        viewport_size,
         root_vb_tf,
         root_view_box: vb,
         root_par: par,

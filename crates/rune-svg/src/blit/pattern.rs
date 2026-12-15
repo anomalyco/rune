@@ -1,4 +1,4 @@
-//! SVG `<pattern>` tile rasterization and tiling sampler with strict tile size & pixel budget checks.
+//! Non-recursive SVG `<pattern>` tile preparation and tiled sampling with strict size & live-byte caps.
 
 use zeno::Transform;
 
@@ -6,6 +6,22 @@ use crate::blit::pixmap::{Pixmap, scale_premul};
 use crate::compile::PatternPlan;
 use crate::compile::shapes::{concat_tf, invert_tf, map_pt, tf_scale};
 use crate::limits::{CompileBudget, SvgError};
+
+/// Validated pattern tile dimensions & transforms ready to render on `blit`'s explicit heap stack.
+pub(crate) struct PreparedPattern {
+    pub(crate) pw: u32,
+    pub(crate) ph: u32,
+    pub(crate) charged_bytes: u64,
+    pub(crate) tile_root_tf: Transform,
+    pub(crate) inv_tf: Transform,
+    pub(crate) tile_x: f32,
+    pub(crate) tile_y: f32,
+    pub(crate) tile_w: f32,
+    pub(crate) tile_h: f32,
+    pub(crate) scale_x: f32,
+    pub(crate) scale_y: f32,
+    pub(crate) opacity_u8: u8,
+}
 
 /// Pre-rendered pattern tile ready for per-pixel tiled sampling.
 pub(crate) struct PatternSampler {
@@ -20,14 +36,12 @@ pub(crate) struct PatternSampler {
     opacity_u8: u8,
 }
 
-impl PatternSampler {
-    /// Renders `pat` into a bounded tile pixmap and prepares its inverse sampling transform.
-    pub(crate) fn build(
+impl PreparedPattern {
+    /// Validates tile size against `budget` and charges its live pixmap bytes before sub-rendering.
+    pub(crate) fn prepare(
         pat: &PatternPlan,
         device_ctm: Transform,
         opacity: f32,
-        current_color: [u8; 4],
-        stroke_scale: f32,
         budget: &mut CompileBudget,
     ) -> Result<Option<Self>, SvgError> {
         let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -54,39 +68,46 @@ impl PatternSampler {
         }
         let pw = pw_f as u32;
         let ph = ph_f as u32;
-        budget.charge_pixmap(pw, ph)?;
-
         let Some(inv_tf) = invert_tf(pat_dev_tf) else {
             return Ok(None);
         };
-        let tile_scale_x = pw as f32 / tw_u;
-        let tile_scale_y = ph as f32 / th_u;
-        let tile_root_tf = Transform::new(tile_scale_x, 0.0, 0.0, tile_scale_y, 0.0, 0.0);
+        let charged_bytes = budget.charge_pixmap(pw, ph)?;
+        let scale_x = pw as f32 / tw_u;
+        let scale_y = ph as f32 / th_u;
+        let tile_root_tf = Transform::new(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0);
 
-        let tile = super::render_commands_into_pixmap(
-            &pat.cmds,
+        Ok(Some(Self {
             pw,
             ph,
+            charged_bytes,
             tile_root_tf,
-            [tw_u, th_u],
-            current_color,
-            stroke_scale,
-            budget,
-        )?;
-        Ok(Some(Self {
-            tile,
             inv_tf,
             tile_x: tx,
             tile_y: ty,
             tile_w: tw_u,
             tile_h: th_u,
-            scale_x: tile_scale_x,
-            scale_y: tile_scale_y,
+            scale_x,
+            scale_y,
             opacity_u8,
         }))
     }
+}
 
-    /// Evaluates premultiplied RGBA8 at device pixel `(px, py)`.
+impl PatternSampler {
+    pub(crate) fn from_tile(prep: PreparedPattern, tile: Pixmap) -> Self {
+        Self {
+            tile,
+            inv_tf: prep.inv_tf,
+            tile_x: prep.tile_x,
+            tile_y: prep.tile_y,
+            tile_w: prep.tile_w,
+            tile_h: prep.tile_h,
+            scale_x: prep.scale_x,
+            scale_y: prep.scale_y,
+            opacity_u8: prep.opacity_u8,
+        }
+    }
+
     #[inline]
     pub(crate) fn sample(&self, px: u32, py: u32) -> [u8; 4] {
         let (ux, uy) = map_pt(self.inv_tf, px as f32 + 0.5, py as f32 + 0.5);

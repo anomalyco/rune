@@ -1,23 +1,44 @@
-//! Parsing for SVG `<filter>` graphs and CSS `filter:` shorthand functions (`blur()`, `drop-shadow()`, etc.).
+//! Iterative parsing for SVG `<filter>` graphs and CSS `filter:` functions (`blur()`, `drop-shadow()`, etc.).
+//!
+//! Never recurses into tree compilation: `<feImage>` element references and embedded sub-SVGs
+//! are returned as [`PendingFeImage`] work items scheduled on the caller's explicit heap worklist.
 
 use zeno::Transform;
 
 use crate::blit::pixmap::BlendMode;
 use crate::compile::defs::{DefsTable, Units, ancestor_chain, parse_opacity};
 use crate::compile::image::{ResolvedImage, resolve_image_href};
+use crate::compile::resources::ResourceGuard;
 use crate::compile::shapes::parse_number_list;
 use crate::compile::{
-    ColorInterp, ColorMatrixOp, CompositeOp, DrawCmd, FilterInput, FilterPlan, FilterPrim,
-    FilterPrimKind, compile_svg_at_depth,
+    ColorInterp, ColorMatrixOp, CompositeOp, FilterInput, FilterPlan, FilterPrim, FilterPrimKind,
 };
 use crate::css::Stylesheet;
 use crate::css::color::{parse_color, parse_url_ref};
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::xml::{Length, NodeId, NsKind, XmlDoc};
 
-/// Resolves a `filter="..."` attribute (either `url(#id)` or CSS filter functions like `blur(2px)`).
+/// Deferred `<feImage>` sub-scene queued onto `CompileEngine`'s explicit heap worklist.
+pub(crate) enum PendingFeImage {
+    ElementRef { prim_idx: usize, target: NodeId },
+    SubSvg { prim_idx: usize, bytes: Vec<u8> },
+}
+
+/// Parsed filter plan plus any deferred `<feImage>` sub-scenes and guarded filter node id.
+pub(crate) struct ParsedFilter {
+    pub(crate) plan: FilterPlan,
+    pub(crate) pending_images: Vec<PendingFeImage>,
+    /// Filter `<filter>` node entered in `ResourceGuard` (if `url(#id)`), popped once deferred
+    /// `<feImage>` tasks finish.
+    pub(crate) guarded_filter_node: Option<NodeId>,
+}
+
+/// Resolves a `filter="..."` attribute (either `url(#id)` or CSS filter functions) while checking
+/// the active `ResourceGuard` for `<filter>` <-> `<feImage>` cycles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_filter_attr(
     raw: &str,
+    doc_idx: usize,
     doc: &XmlDoc,
     sheet: &Stylesheet,
     defs: &DefsTable,
@@ -29,7 +50,8 @@ pub(crate) fn parse_filter_attr(
     sub_depth: usize,
     options: &SvgOptions,
     budget: &mut CompileBudget,
-) -> Result<Option<FilterPlan>, SvgError> {
+    guard: &mut ResourceGuard,
+) -> Result<Option<ParsedFilter>, SvgError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Ok(None);
@@ -42,7 +64,10 @@ pub(crate) fn parse_filter_attr(
             return Ok(None);
         }
         budget.charge_resource_ref(1)?;
-        return parse_filter_element(
+        if !guard.enter(doc_idx, fnode, budget)? {
+            return Ok(None);
+        }
+        let res = parse_filter_element(
             doc,
             sheet,
             defs,
@@ -56,11 +81,44 @@ pub(crate) fn parse_filter_attr(
             options,
             budget,
         );
+        match res {
+            Ok(Some((plan, pending_images))) => {
+                if pending_images.is_empty() {
+                    guard.exit();
+                    return Ok(Some(ParsedFilter {
+                        plan,
+                        pending_images,
+                        guarded_filter_node: None,
+                    }));
+                }
+                return Ok(Some(ParsedFilter {
+                    plan,
+                    pending_images,
+                    guarded_filter_node: Some(fnode),
+                }));
+            }
+            Ok(None) => {
+                guard.exit();
+                return Ok(None);
+            }
+            Err(e) => {
+                guard.exit();
+                return Err(e);
+            }
+        }
     }
-    // CSS filter function list (`blur(...)`, `drop-shadow(...)`, `opacity(...)`, `grayscale(...)`, etc.).
-    parse_css_filter_functions(trimmed, owner_ctm, owner_bbox, current_color, budget)
+    Ok(
+        parse_css_filter_functions(trimmed, owner_ctm, owner_bbox, current_color, budget)?.map(
+            |plan| ParsedFilter {
+                plan,
+                pending_images: Vec::new(),
+                guarded_filter_node: None,
+            },
+        ),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_filter_element(
     doc: &XmlDoc,
     sheet: &Stylesheet,
@@ -74,7 +132,7 @@ fn parse_filter_element(
     sub_depth: usize,
     options: &SvgOptions,
     budget: &mut CompileBudget,
-) -> Result<Option<FilterPlan>, SvgError> {
+) -> Result<Option<(FilterPlan, Vec<PendingFeImage>)>, SvgError> {
     let chain = defs.resolve_href_chain(doc, fnode, budget)?;
     let mut filter_units = None;
     let mut primitive_units = None;
@@ -86,15 +144,15 @@ fn parse_filter_element(
         if !matches!(doc.element_tag(nid), Some((NsKind::Svg, "filter"))) {
             continue;
         }
-        if filter_units.is_none() {
-            if let Some(u) = doc.attr(nid, "filterUnits") {
-                filter_units = Some(Units::parse(Some(u), Units::ObjectBoundingBox));
-            }
+        if filter_units.is_none()
+            && let Some(u) = doc.attr(nid, "filterUnits")
+        {
+            filter_units = Some(Units::parse(Some(u), Units::ObjectBoundingBox));
         }
-        if primitive_units.is_none() {
-            if let Some(u) = doc.attr(nid, "primitiveUnits") {
-                primitive_units = Some(Units::parse(Some(u), Units::UserSpaceOnUse));
-            }
+        if primitive_units.is_none()
+            && let Some(u) = doc.attr(nid, "primitiveUnits")
+        {
+            primitive_units = Some(Units::parse(Some(u), Units::UserSpaceOnUse));
         }
         if fx.is_none() {
             fx = doc.attr(nid, "x").and_then(Length::parse);
@@ -126,10 +184,10 @@ fn parse_filter_element(
         (Units::ObjectBoundingBox, Some(b)) => {
             let bw = b[2] - b[0];
             let bh = b[3] - b[1];
-            let rx = fx.unwrap_or(Length::Percent(-0.1)).resolve(bw, font_size);
-            let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve(bh, font_size);
-            let rw = fw.unwrap_or(Length::Percent(1.2)).resolve(bw, font_size);
-            let rh = fh.unwrap_or(Length::Percent(1.2)).resolve(bh, font_size);
+            let rx = fx.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bw, font_size);
+            let ry = fy.unwrap_or(Length::Percent(-0.1)).resolve_bbox(bh, font_size);
+            let rw = fw.unwrap_or(Length::Percent(1.2)).resolve_bbox(bw, font_size);
+            let rh = fh.unwrap_or(Length::Percent(1.2)).resolve_bbox(bh, font_size);
             if rw > 0.0 && rh > 0.0 {
                 Some([b[0] + rx, b[1] + ry, b[0] + rx + rw, b[1] + ry + rh])
             } else {
@@ -151,6 +209,7 @@ fn parse_filter_element(
     };
 
     let mut prims = Vec::new();
+    let mut pending_images = Vec::new();
     let mut ancestors = ancestor_chain(doc, prim_parent);
     for child in doc.children(prim_parent) {
         let Some((NsKind::Svg, tag)) = doc.element_tag(child) else {
@@ -299,48 +358,31 @@ fn parse_filter_element(
                 FilterPrimKind::Merge { inputs }
             }
             "feImage" => {
+                let prim_idx = prims.len();
                 let mut pixmap = None;
-                let mut cmds: Vec<DrawCmd> = Vec::new();
                 if let Some(href) = doc.href(child) {
                     let h = href.trim();
                     if let Some(id) = h.strip_prefix('#') {
                         if let Some(target) = defs.get(id) {
                             budget.charge_resource_ref(1)?;
-                            cmds = crate::compile::walk::compile_single_element(
-                                doc,
-                                sheet,
-                                defs,
-                                target,
-                                Transform::IDENTITY,
-                                vp,
-                                sub_depth,
-                                options,
-                                budget,
-                            )?;
+                            pending_images.push(PendingFeImage::ElementRef { prim_idx, target });
                         }
                     } else if let Some(resolved) =
                         resolve_image_href(h, sub_depth, options, budget)?
                     {
                         match resolved {
                             ResolvedImage::Raster(pm) => pixmap = Some(pm),
-                            ResolvedImage::SubSvg(sub_bytes) => {
-                                let mut sub_budget = budget.for_sub_svg();
-                                let sub = compile_svg_at_depth(
-                                    &sub_bytes,
-                                    sub_depth + 1,
-                                    options,
-                                    &mut sub_budget,
-                                )?;
-                                budget.nodes_used += sub_budget.nodes_used;
-                                budget.resource_refs_used += sub_budget.resource_refs_used;
-                                budget.sub_svg_count_used = sub_budget.sub_svg_count_used;
-                                cmds = sub.cmds;
+                            ResolvedImage::SubSvg(bytes) => {
+                                pending_images.push(PendingFeImage::SubSvg { prim_idx, bytes });
                             }
                             ResolvedImage::SkippedRaster => {}
                         }
                     }
                 }
-                FilterPrimKind::Image { pixmap, cmds }
+                FilterPrimKind::Image {
+                    pixmap,
+                    cmds: Vec::new(),
+                }
             }
             _ => continue,
         };
@@ -355,13 +397,16 @@ fn parse_filter_element(
     if prims.is_empty() {
         return Ok(None);
     }
-    Ok(Some(FilterPlan {
-        region_user,
-        owner_ctm,
-        primitive_units: p_units,
-        owner_bbox,
-        prims,
-    }))
+    Ok(Some((
+        FilterPlan {
+            region_user,
+            owner_ctm,
+            primitive_units: p_units,
+            owner_bbox,
+            prims,
+        },
+        pending_images,
+    )))
 }
 
 fn parse_css_filter_functions(

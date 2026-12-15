@@ -187,12 +187,3 @@ pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Pixma
     }
     Pixmap::from_premul_vec(in1.width(), in1.height(), data).unwrap_or_else(|| in1.clone())
 }
-
-/// `feMerge`: composites each layer in order with `SrcOver`.
-pub(crate) fn fe_merge(w: u32, h: u32, layers: &[&Pixmap]) -> Option<Pixmap> {
-    let mut out = Pixmap::new(w, h)?;
-    for layer in layers {
-        out.composite_pixmap(layer, 0, 0, 1.0, BlendMode::Normal);
-    }
-    Some(out)
-}

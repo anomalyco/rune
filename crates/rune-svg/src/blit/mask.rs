@@ -1,21 +1,17 @@
-//! Path coverage rasterization (`aaa` + `zeno` fallback + `crispEdges`), `<clipPath>` masks,
-//! and `<mask>` luminance/alpha application.
+//! Non-recursive path coverage rasterization (`aaa` + `zeno` fallback + `crispEdges`),
+//! `<clipPath>` alpha masks, and `<mask>` luminance/alpha application.
 
 use zeno::{Command, Fill, Format, Mask as ZenoMask, Origin, Scratch, Transform, Vector};
 
 use crate::aaa::{self, Rule};
 use crate::blit::pixmap::{Pixmap, mul255};
+use crate::compile::ClipPlan;
 use crate::compile::defs::{MaskType, Units, bbox_to_user_tf};
 use crate::compile::shapes::{concat_tf, transform_rect_aabb};
-use crate::compile::{ClipPlan, MaskPlan};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::{PathBuf, Segment};
 
-/// Rasterizes `path` (already in layer-local device pixels) into `mask` (`w * h` bytes, cleared first).
-///
-/// Uses `aaa::fill` (Skia's analytic AA scan converter) for paths whose integer bounds fit inside
-/// `4096x4096` and 16.16 fixed-point coordinates, falling back cleanly to `zeno::Mask` for huge
-/// off-canvas coordinates or `shape-rendering="crispEdges"`.
+/// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, cleared first).
 pub(crate) fn rasterize_path_mask(
     path: &PathBuf,
     rule: Rule,
@@ -55,7 +51,9 @@ pub(crate) fn rasterize_path_mask(
         match seg {
             Segment::MoveTo(p) => cmds.push(Command::MoveTo([p.x, p.y].into())),
             Segment::LineTo(p) => cmds.push(Command::LineTo([p.x, p.y].into())),
-            Segment::QuadTo(c, p) => cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into())),
+            Segment::QuadTo(c, p) => {
+                cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into()))
+            }
             Segment::CubicTo(c1, c2, p) => cmds.push(Command::CurveTo(
                 [c1.x, c1.y].into(),
                 [c2.x, c2.y].into(),
@@ -86,15 +84,18 @@ pub(crate) fn rasterize_path_mask(
     }
 }
 
-/// Evaluates a [`ClipPlan`] (including nested `parent_clip`s iteratively) into a layer-sized alpha mask.
-pub(crate) fn rasterize_clip_plan(
+/// Evaluates a [`ClipPlan`] (including chained `parent_clip`s iteratively) into a layer-sized alpha mask
+/// with live buffer charge & release.
+pub(crate) fn apply_clip_plan(
+    layer: &mut Pixmap,
     clip: &ClipPlan,
     layer_tf: Transform,
-    w: usize,
-    h: usize,
     scratch: &mut Scratch,
     budget: &mut CompileBudget,
-) -> Result<Vec<u8>, SvgError> {
+) -> Result<(), SvgError> {
+    let w = layer.width() as usize;
+    let h = layer.height() as usize;
+    let mask_bytes = (w as u64).saturating_mul(h as u64);
     let mut combined: Option<Vec<u8>> = None;
     let mut cur: Option<&ClipPlan> = Some(clip);
     let mut depth = 0usize;
@@ -102,9 +103,17 @@ pub(crate) fn rasterize_clip_plan(
     while let Some(c) = cur {
         depth += 1;
         if depth > budget.max_xml_depth {
+            if combined.is_some() {
+                budget.release_bytes(mask_bytes);
+            }
             return Err(SvgError::new("SVG clip path nesting is too deep"));
         }
-        budget.charge_pixmap(w as u32, h as u32)?;
+        if let Err(e) = budget.charge_bytes(mask_bytes * 2) {
+            if combined.is_some() {
+                budget.release_bytes(mask_bytes);
+            }
+            return Err(e);
+        }
         let mut level_mask = vec![0u8; w * h];
         let mut tmp_mask = vec![0u8; w * h];
 
@@ -130,86 +139,81 @@ pub(crate) fn rasterize_clip_plan(
                 }
             }
         }
+        drop(tmp_mask);
+        budget.release_bytes(mask_bytes);
 
         match &mut combined {
             Some(acc) => {
                 for (d, &s) in acc.iter_mut().zip(level_mask.iter()) {
                     *d = mul255(*d, u16::from(s));
                 }
+                drop(level_mask);
+                budget.release_bytes(mask_bytes);
             }
             None => combined = Some(level_mask),
         }
         cur = c.parent_clip.as_deref();
     }
-    Ok(combined.unwrap_or_else(|| vec![0u8; w * h]))
-}
 
-/// Evaluates a `<mask>` (`MaskPlan`, including chained `parent_mask`s iteratively) and applies
-/// either `mask-type="luminance"` or `mask-type="alpha"` to `layer`.
-pub(crate) fn apply_mask_plan(
-    layer: &mut Pixmap,
-    mask: &MaskPlan,
-    layer_tf: Transform,
-    vp: [f32; 2],
-    current_color: [u8; 4],
-    stroke_scale: f32,
-    budget: &mut CompileBudget,
-) -> Result<(), SvgError> {
-    let w = layer.width();
-    let h = layer.height();
-    let mut cur: Option<&MaskPlan> = Some(mask);
-    let mut depth = 0usize;
-
-    while let Some(m) = cur {
-        depth += 1;
-        if depth > budget.max_xml_depth {
-            return Err(SvgError::new("SVG mask nesting is too deep"));
-        }
-        budget.charge_pixmap(w, h)?;
-        let mask_pm = super::render_commands_into_pixmap(
-            &m.cmds,
-            w,
-            h,
-            layer_tf,
-            vp,
-            current_color,
-            stroke_scale,
-            budget,
-        )?;
-
-        let clip_px = m.rect_user.map(|[rx, ry, rw, rh]| {
-            let full_tf = concat_tf(layer_tf, m.owner_ctm);
-            transform_rect_aabb(full_tf, [rx, ry, rx + rw, ry + rh])
-        });
-
-        let mut alpha_mask = vec![0u8; (w as usize) * (h as usize)];
-        for y in 0..h {
-            let yf = y as f32 + 0.5;
-            for x in 0..w {
-                let xf = x as f32 + 0.5;
-                if let Some([x0, y0, x1, y1]) = clip_px
-                    && (xf < x0 || xf > x1 || yf < y0 || yf > y1)
-                {
-                    continue;
-                }
-                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
-                let pr = mask_pm.data()[idx];
-                let pg = mask_pm.data()[idx + 1];
-                let pb = mask_pm.data()[idx + 2];
-                let pa = mask_pm.data()[idx + 3];
-                let factor = match m.mask_type {
-                    MaskType::Alpha => pa,
-                    MaskType::Luminance => {
-                        ((54 * u32::from(pr) + 183 * u32::from(pg) + 18 * u32::from(pb) + 128)
-                            >> 8)
-                            .min(255) as u8
-                    }
-                };
-                alpha_mask[(y as usize) * (w as usize) + (x as usize)] = factor;
-            }
-        }
-        layer.apply_alpha_mask(&alpha_mask);
-        cur = m.parent_mask.as_deref();
+    if let Some(acc) = combined {
+        layer.apply_alpha_mask(&acc);
+        drop(acc);
+        budget.release_bytes(mask_bytes);
     }
     Ok(())
+}
+
+/// Applies an already-rendered `<mask>` pixmap to `layer` using `mask-type="alpha"` or
+/// `mask-type="luminance"` (`(54*pr + 183*pg + 18*pb + 128) >> 8`).
+pub(crate) fn apply_rendered_mask(
+    layer: &mut Pixmap,
+    mask_pm: &Pixmap,
+    mask_type: MaskType,
+    rect_user: Option<[f32; 4]>,
+    owner_ctm: Transform,
+    layer_tf: Transform,
+) {
+    let w = layer.width();
+    let h = layer.height();
+    let clip_px = rect_user.map(|[rx, ry, rw, rh]| {
+        let full_tf = concat_tf(layer_tf, owner_ctm);
+        transform_rect_aabb(full_tf, [rx, ry, rx + rw, ry + rh])
+    });
+
+    for y in 0..h {
+        let yf = y as f32 + 0.5;
+        let row = (y as usize) * (w as usize);
+        for x in 0..w {
+            let xf = x as f32 + 0.5;
+            let idx = (row + x as usize) * 4;
+            let in_rect = clip_px.is_none_or(|[x0, y0, x1, y1]| {
+                xf >= x0 && xf <= x1 && yf >= y0 && yf <= y1
+            });
+            if !in_rect {
+                layer.data_mut()[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let pr = mask_pm.data()[idx];
+            let pg = mask_pm.data()[idx + 1];
+            let pb = mask_pm.data()[idx + 2];
+            let pa = mask_pm.data()[idx + 3];
+            let factor = match mask_type {
+                MaskType::Alpha => pa,
+                MaskType::Luminance => {
+                    ((54 * u32::from(pr) + 183 * u32::from(pg) + 18 * u32::from(pb) + 128) >> 8)
+                        .min(255) as u8
+                }
+            };
+            let px = &mut layer.data_mut()[idx..idx + 4];
+            if factor == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            } else if factor < 255 {
+                let k = u16::from(factor);
+                px[0] = mul255(px[0], k);
+                px[1] = mul255(px[1], k);
+                px[2] = mul255(px[2], k);
+                px[3] = mul255(px[3], k);
+            }
+        }
+    }
 }

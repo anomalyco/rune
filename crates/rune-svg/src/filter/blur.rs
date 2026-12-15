@@ -1,12 +1,30 @@
-//! 3-pass separable `O(W * H)` box-approximation Gaussian blur for `feGaussianBlur` and `feDropShadow`.
+//! 3-pass separable `O(W * H)` box-approximation Gaussian blur for `feGaussianBlur` and `feDropShadow`
+//! with explicit live-buffer budget accounting.
 
-use crate::blit::pixmap::{Pixmap, mul255, premul_rgba};
+use crate::blit::pixmap::{BlendMode, Pixmap, mul255, premul_rgba};
+use crate::limits::{CompileBudget, SvgError};
 
 /// Applies a 3-pass separable `O(W * H)` Gaussian blur approximation (W3C SVG 1.1 box-blur kernel)
-/// to a premultiplied RGBA8 `Pixmap`.
-pub(crate) fn gaussian_blur(src: &Pixmap, std_x: f32, std_y: f32) -> Pixmap {
+/// to a premultiplied RGBA8 `Pixmap`, charging working buffers against `budget` before allocation.
+///
+/// On success returns the blurred `Pixmap`; the caller owns the returned pixmap's live byte charge
+/// (`src.data().len() as u64`), while the temporary scratch buffer is released before returning.
+pub(crate) fn gaussian_blur(
+    src: &Pixmap,
+    std_x: f32,
+    std_y: f32,
+    budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
     let w = src.width() as usize;
     let h = src.height() as usize;
+    let byte_len = src.data().len() as u64;
+    // Charge output `buf` + scratch `tmp` upfront before allocation.
+    budget.charge_bytes(byte_len)?;
+    if let Err(e) = budget.charge_bytes(byte_len) {
+        budget.release_bytes(byte_len);
+        return Err(e);
+    }
+
     let mut buf = src.data().to_vec();
     let mut tmp = vec![0u8; buf.len()];
 
@@ -22,10 +40,13 @@ pub(crate) fn gaussian_blur(src: &Pixmap, std_x: f32, std_y: f32) -> Pixmap {
             box_blur_3pass_v(&mut buf, &mut tmp, w, h, d);
         }
     }
-    Pixmap::from_premul_vec(src.width(), src.height(), buf).unwrap_or_else(|| src.clone())
+    drop(tmp);
+    budget.release_bytes(byte_len);
+    Ok(Pixmap::from_premul_vec(src.width(), src.height(), buf).unwrap_or_else(|| src.clone()))
 }
 
-/// Renders `feDropShadow`: offsets & blurs `src`'s alpha channel, tints with `color`, and composites `src` on top.
+/// Renders `feDropShadow`: offsets & blurs `src`'s alpha channel, tints with `color`, and composites
+/// `src` on top. Charges working buffers upfront; caller owns the single returned pixmap's charge.
 pub(crate) fn drop_shadow(
     src: &Pixmap,
     dx: f32,
@@ -33,11 +54,14 @@ pub(crate) fn drop_shadow(
     std_x: f32,
     std_y: f32,
     color: [u8; 4],
-) -> Pixmap {
+    budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
     let w = src.width();
     let h = src.height();
+    let byte_len = budget.charge_pixmap(w, h)?;
     let Some(mut shadow) = Pixmap::new(w, h) else {
-        return src.clone();
+        budget.release_bytes(byte_len);
+        return Err(SvgError::new("SVG filter buffer is empty"));
     };
     let ox = dx.round() as i32;
     let oy = dy.round() as i32;
@@ -68,15 +92,17 @@ pub(crate) fn drop_shadow(
     }
 
     let mut out = if std_x > 0.0 || std_y > 0.0 {
-        gaussian_blur(&shadow, std_x, std_y)
+        let res = gaussian_blur(&shadow, std_x, std_y, budget);
+        drop(shadow);
+        budget.release_bytes(byte_len);
+        res?
     } else {
         shadow
     };
-    out.composite_pixmap(src, 0, 0, 1.0, crate::blit::pixmap::BlendMode::Normal);
-    out
+    out.composite_pixmap(src, 0, 0, 1.0, BlendMode::Normal);
+    Ok(out)
 }
 
-/// W3C SVG 1.1 `feGaussianBlur` 3-box approximation width `d = floor(s * 3 * sqrt(2*pi) / 4 + 0.5)`.
 fn box_diameter(std_dev: f32) -> usize {
     const FACTOR: f32 = 1.879_971_2; // 3 * sqrt(2*pi) / 4
     let d = (std_dev * FACTOR + 0.5).floor();
@@ -88,11 +114,10 @@ fn box_diameter(std_dev: f32) -> usize {
 }
 
 fn box_blur_3pass_h(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, d: usize) {
+    let half = d / 2;
     let (l1, r1, l2, r2, l3, r3) = if d % 2 == 1 {
-        let half = d / 2;
         (half, half, half, half, half, half)
     } else {
-        let half = d / 2;
         (half, half - 1, half - 1, half, half, half)
     };
     box_pass_h(buf, tmp, w, h, l1, r1);
@@ -102,11 +127,10 @@ fn box_blur_3pass_h(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, d: usize
 }
 
 fn box_blur_3pass_v(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, d: usize) {
+    let half = d / 2;
     let (l1, r1, l2, r2, l3, r3) = if d % 2 == 1 {
-        let half = d / 2;
         (half, half, half, half, half, half)
     } else {
-        let half = d / 2;
         (half, half - 1, half - 1, half, half, half)
     };
     box_pass_v(buf, tmp, w, h, l1, r1);
@@ -125,7 +149,6 @@ fn box_pass_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, left: usize, right
     for y in 0..h {
         let row = y * w * 4;
         let mut sum = [0u32; 4];
-        // Initialize sliding window for x = 0: [-left ..= right] with transparent (0) outside bounds.
         for dx in -li..=ri {
             if dx >= 0 && dx < wi {
                 let idx = row + (dx as usize) * 4;

@@ -137,14 +137,12 @@ impl Selector {
         };
         let last_idx = self.parts.len() - 1;
         budget.charge_css_work(1)?;
-        if !matches_compound(doc, elem, &self.parts[last_idx]) {
+        if !matches_compound(doc, elem, &self.parts[last_idx], budget)? {
             return Ok(false);
         }
         if last_idx == 0 {
             return Ok(true);
         }
-        // Iterative backtracking stack: (part_idx_to_match, candidate_ancestor_pos_or_sibling_node).
-        // `anc_idx` is the index in `ancestors` of the element matched at `part_idx + 1`.
         let mut stack: Vec<(usize, usize, NodeId)> = vec![(last_idx - 1, ancestors.len() - 1, elem)];
         while let Some((p_idx, anc_idx, right_node)) = stack.pop() {
             let comb = self.combinators[p_idx];
@@ -156,7 +154,7 @@ impl Selector {
                     let parent_idx = anc_idx - 1;
                     let parent = ancestors[parent_idx];
                     budget.charge_css_work(1)?;
-                    if matches_compound(doc, parent, &self.parts[p_idx]) {
+                    if matches_compound(doc, parent, &self.parts[p_idx], budget)? {
                         if p_idx == 0 {
                             return Ok(true);
                         }
@@ -169,7 +167,7 @@ impl Selector {
                         idx -= 1;
                         let cand = ancestors[idx];
                         budget.charge_css_work(1)?;
-                        if matches_compound(doc, cand, &self.parts[p_idx]) {
+                        if matches_compound(doc, cand, &self.parts[p_idx], budget)? {
                             if p_idx == 0 {
                                 return Ok(true);
                             }
@@ -178,9 +176,9 @@ impl Selector {
                     }
                 }
                 Combinator::AdjacentSibling => {
-                    if let Some(prev) = prev_element_sibling(doc, right_node) {
+                    if let Some(prev) = prev_element_sibling(doc, right_node, budget)? {
                         budget.charge_css_work(1)?;
-                        if matches_compound(doc, prev, &self.parts[p_idx]) {
+                        if matches_compound(doc, prev, &self.parts[p_idx], budget)? {
                             if p_idx == 0 {
                                 return Ok(true);
                             }
@@ -189,16 +187,16 @@ impl Selector {
                     }
                 }
                 Combinator::GeneralSibling => {
-                    let mut cur = prev_element_sibling(doc, right_node);
+                    let mut cur = prev_element_sibling(doc, right_node, budget)?;
                     while let Some(prev) = cur {
                         budget.charge_css_work(1)?;
-                        if matches_compound(doc, prev, &self.parts[p_idx]) {
+                        if matches_compound(doc, prev, &self.parts[p_idx], budget)? {
                             if p_idx == 0 {
                                 return Ok(true);
                             }
                             stack.push((p_idx - 1, anc_idx, prev));
                         }
-                        cur = prev_element_sibling(doc, prev);
+                        cur = prev_element_sibling(doc, prev, budget)?;
                     }
                 }
             }
@@ -207,39 +205,44 @@ impl Selector {
     }
 }
 
-fn matches_compound(doc: &XmlDoc, node: NodeId, c: &CompoundSelector) -> bool {
+fn matches_compound(
+    doc: &XmlDoc,
+    node: NodeId,
+    c: &CompoundSelector,
+    budget: &mut CompileBudget,
+) -> Result<bool, SvgError> {
     if c.unsupported {
-        return false;
+        return Ok(false);
     }
     let Some((_, tag)) = doc.element_tag(node) else {
-        return false;
+        return Ok(false);
     };
     if let Some(ref want) = c.tag
         && tag != want.as_ref()
     {
-        return false;
+        return Ok(false);
     }
     if !c.ids.is_empty() {
         let Some(id) = doc.attr(node, "id") else {
-            return false;
+            return Ok(false);
         };
         if !c.ids.iter().all(|want| id == want.as_ref()) {
-            return false;
+            return Ok(false);
         }
     }
     if !c.classes.is_empty() {
         let Some(cls) = doc.attr(node, "class") else {
-            return false;
+            return Ok(false);
         };
         for want in &c.classes {
             if !cls.split_ascii_whitespace().any(|w| w == want.as_ref()) {
-                return false;
+                return Ok(false);
             }
         }
     }
     for m in &c.attrs {
         let Some(val) = doc.attr(node, &m.name) else {
-            return false;
+            return Ok(false);
         };
         let ok = match m.op {
             AttrOp::Present => true,
@@ -255,41 +258,48 @@ fn matches_compound(doc: &XmlDoc, node: NodeId, c: &CompoundSelector) -> bool {
             AttrOp::Substring => !m.value.is_empty() && val.contains(m.value.as_ref()),
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
     }
-    if c.first_child && prev_element_sibling(doc, node).is_some() {
-        return false;
+    if c.first_child && prev_element_sibling(doc, node, budget)?.is_some() {
+        return Ok(false);
     }
-    if c.last_child && next_element_sibling(doc, node).is_some() {
-        return false;
+    if c.last_child && next_element_sibling(doc, node, budget)?.is_some() {
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
-fn prev_element_sibling(doc: &XmlDoc, node: NodeId) -> Option<NodeId> {
-    let parent = doc.node(node).parent?;
-    let mut prev = None;
-    for child in doc.children(parent) {
-        if child == node {
-            return prev;
+fn prev_element_sibling(
+    doc: &XmlDoc,
+    node: NodeId,
+    budget: &mut CompileBudget,
+) -> Result<Option<NodeId>, SvgError> {
+    let mut cur = doc.node(node).prev_sibling;
+    while let Some(c) = cur {
+        budget.charge_css_work(1)?;
+        if doc.element_tag(c).is_some() {
+            return Ok(Some(c));
         }
-        if doc.element_tag(child).is_some() {
-            prev = Some(child);
-        }
+        cur = doc.node(c).prev_sibling;
     }
-    None
+    Ok(None)
 }
 
-fn next_element_sibling(doc: &XmlDoc, node: NodeId) -> Option<NodeId> {
+fn next_element_sibling(
+    doc: &XmlDoc,
+    node: NodeId,
+    budget: &mut CompileBudget,
+) -> Result<Option<NodeId>, SvgError> {
     let mut cur = doc.node(node).next_sibling;
     while let Some(c) = cur {
+        budget.charge_css_work(1)?;
         if doc.element_tag(c).is_some() {
-            return Some(c);
+            return Ok(Some(c));
         }
         cur = doc.node(c).next_sibling;
     }
-    None
+    Ok(None)
 }
 
 fn parse_compound(s: &str) -> Result<(CompoundSelector, usize, usize, (u32, u32, u32)), SvgError> {

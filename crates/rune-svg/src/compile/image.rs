@@ -136,7 +136,10 @@ fn probe_basic_raster_header(mime: &str, bytes: &[u8]) -> Result<(u32, u32), Svg
             }
             Ok((w, h))
         }
-        "image/gif" if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) => {
+        "image/gif"
+            if bytes.len() >= 10
+                && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) =>
+        {
             let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
             let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
             if w == 0 || h == 0 {
@@ -144,7 +147,110 @@ fn probe_basic_raster_header(mime: &str, bytes: &[u8]) -> Result<(u32, u32), Svg
             }
             Ok((w, h))
         }
+        "image/jpeg" => probe_jpeg_dimensions(bytes),
+        "image/webp" => probe_webp_dimensions(bytes),
         _ => Err(SvgError::new("SVG embedded raster header is malformed")),
+    }
+}
+
+fn probe_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), SvgError> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err(SvgError::new("SVG embedded JPEG header is malformed"));
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            if marker == 0xD9 {
+                break;
+            }
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            return Err(SvgError::new("SVG embedded JPEG header is truncated"));
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return Err(SvgError::new("SVG embedded JPEG segment is malformed"));
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 7 || i + 7 > bytes.len() {
+                return Err(SvgError::new("SVG embedded JPEG SOF marker is truncated"));
+            }
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            if w == 0 || h == 0 {
+                return Err(SvgError::new("SVG embedded JPEG has zero dimensions"));
+            }
+            return Ok((w, h));
+        }
+        i += seg_len;
+    }
+    Err(SvgError::new("SVG embedded JPEG missing SOF dimensions"))
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), SvgError> {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err(SvgError::new("SVG embedded WebP header is malformed"));
+    }
+    let chunk = &bytes[12..16];
+    let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let payload_start = 20usize;
+    let payload_end = payload_start
+        .checked_add(chunk_size)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| SvgError::new("SVG embedded WebP chunk is truncated"))?;
+    let payload = &bytes[payload_start..payload_end];
+    match chunk {
+        b"VP8 " => {
+            if payload.len() < 10 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+                return Err(SvgError::new("SVG embedded WebP VP8 header is malformed"));
+            }
+            let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+            if w == 0 || h == 0 {
+                return Err(SvgError::new("SVG embedded WebP has zero dimensions"));
+            }
+            Ok((w, h))
+        }
+        b"VP8L" => {
+            if payload.len() < 5 || payload[0] != 0x2F {
+                return Err(SvgError::new("SVG embedded WebP VP8L header is malformed"));
+            }
+            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Ok((w, h))
+        }
+        b"VP8X" => {
+            if payload.len() < 10 {
+                return Err(SvgError::new("SVG embedded WebP VP8X header is truncated"));
+            }
+            let w = (u32::from(payload[4])
+                | (u32::from(payload[5]) << 8)
+                | (u32::from(payload[6]) << 16))
+                + 1;
+            let h = (u32::from(payload[7])
+                | (u32::from(payload[8]) << 8)
+                | (u32::from(payload[9]) << 16))
+                + 1;
+            Ok((w, h))
+        }
+        _ => Err(SvgError::new("SVG embedded WebP chunk is unsupported")),
     }
 }
 

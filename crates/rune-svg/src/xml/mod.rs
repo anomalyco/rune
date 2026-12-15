@@ -49,6 +49,7 @@ pub(crate) struct XmlNode {
     pub(crate) parent: Option<NodeId>,
     pub(crate) first_child: Option<NodeId>,
     pub(crate) last_child: Option<NodeId>,
+    pub(crate) prev_sibling: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
 }
 
@@ -121,6 +122,7 @@ impl XmlDoc {
                         parent,
                         first_child: None,
                         last_child: None,
+                        prev_sibling: None,
                         next_sibling: None,
                     });
                     if let Some(pid) = parent {
@@ -152,6 +154,7 @@ impl XmlDoc {
                                 parent: Some(pid),
                                 first_child: None,
                                 last_child: None,
+                                prev_sibling: None,
                                 next_sibling: None,
                             });
                             link_child(&mut nodes, pid, id);
@@ -183,6 +186,7 @@ impl XmlDoc {
             parent: None,
             first_child: None,
             last_child: None,
+            prev_sibling: None,
             next_sibling: None,
         }];
         let mut stack: Vec<(NodeId, Box<str>, Box<str>, Vec<(Box<str>, NsKind)>)> =
@@ -236,6 +240,7 @@ impl XmlDoc {
                         parent,
                         first_child: None,
                         last_child: None,
+                        prev_sibling: None,
                         next_sibling: None,
                     });
                     if let Some(pid) = parent {
@@ -267,6 +272,7 @@ impl XmlDoc {
                             parent: Some(pid),
                             first_child: None,
                             last_child: None,
+                            prev_sibling: None,
                             next_sibling: None,
                         });
                         link_child(&mut nodes, pid, id);
@@ -407,6 +413,7 @@ impl Iterator for ChildIter<'_> {
 fn link_child(nodes: &mut [XmlNode], parent: NodeId, child: NodeId) {
     if let Some(last) = nodes[parent as usize].last_child {
         nodes[last as usize].next_sibling = Some(child);
+        nodes[child as usize].prev_sibling = Some(last);
     } else {
         nodes[parent as usize].first_child = Some(child);
     }
@@ -591,9 +598,11 @@ pub fn parse_view_box(s: &str) -> Option<ViewBox> {
     }
 }
 
-/// Parsed CSS/SVG length.
+/// Parsed CSS/SVG length distinguishing unitless numbers (fractions under `objectBoundingBox`)
+/// from explicit absolute units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Length {
+    Number(f32),
     Px(f32),
     Percent(f32),
     Em(f32),
@@ -620,8 +629,11 @@ impl Length {
         if !v.is_finite() {
             return None;
         }
+        if unit.is_empty() {
+            return Some(Self::Number(v));
+        }
         let px = match unit.to_ascii_lowercase().as_str() {
-            "" | "px" => v,
+            "px" => v,
             "in" => v * 96.0,
             "cm" => v * (96.0 / 2.54),
             "mm" => v * (96.0 / 25.4),
@@ -634,10 +646,22 @@ impl Length {
         Some(Self::Px(px))
     }
 
+    /// Resolves in `userSpaceOnUse` coordinates.
     pub(crate) fn resolve(self, ref_len: f32, font_size: f32) -> f32 {
         match self {
-            Self::Px(v) => v,
+            Self::Number(v) | Self::Px(v) => v,
             Self::Percent(p) => p * ref_len,
+            Self::Em(v) => v * font_size,
+            Self::Ex(v) => v * font_size * 0.5,
+        }
+    }
+
+    /// Resolves under `objectBoundingBox` units where unitless numbers are fractions `0.0..=1.0`
+    /// of `bbox_extent`.
+    pub(crate) fn resolve_bbox(self, bbox_extent: f32, font_size: f32) -> f32 {
+        match self {
+            Self::Number(v) | Self::Percent(v) => v * bbox_extent,
+            Self::Px(v) => v,
             Self::Em(v) => v * font_size,
             Self::Ex(v) => v * font_size * 0.5,
         }
@@ -662,7 +686,7 @@ pub(crate) fn resolve_root_viewport(
 
     let abs_len = |len: Option<Length>| -> Option<f32> {
         match len? {
-            Length::Px(v) => Some(v),
+            Length::Number(v) | Length::Px(v) => Some(v),
             Length::Em(v) => Some(v * font_size),
             Length::Ex(v) => Some(v * font_size * 0.5),
             Length::Percent(_) => None,

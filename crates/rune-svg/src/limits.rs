@@ -119,6 +119,11 @@ pub struct CompileBudget {
     pub text_bytes_used: usize,
     pub css_match_work_used: usize,
     pub sub_svg_count_used: usize,
+    /// Currently live allocated pixel/scratch bytes (decremented when temporary buffers drop).
+    pub live_alloc_bytes: u64,
+    /// Peak live allocated bytes observed during compilation & rendering.
+    pub peak_alloc_bytes: u64,
+    /// Cumulative allocated bytes across the render (bounded against alloc/free thrashing).
     pub alloc_bytes_used: u64,
 }
 
@@ -154,6 +159,8 @@ impl CompileBudget {
             text_bytes_used: 0,
             css_match_work_used: 0,
             sub_svg_count_used: 0,
+            live_alloc_bytes: 0,
+            peak_alloc_bytes: 0,
             alloc_bytes_used: 0,
         }
     }
@@ -185,6 +192,8 @@ impl CompileBudget {
             text_bytes_used: 0,
             css_match_work_used: 0,
             sub_svg_count_used: self.sub_svg_count_used,
+            live_alloc_bytes: self.live_alloc_bytes,
+            peak_alloc_bytes: self.peak_alloc_bytes,
             alloc_bytes_used: self.alloc_bytes_used,
         }
     }
@@ -276,8 +285,10 @@ impl CompileBudget {
             .is_some_and(|bytes| bytes <= self.max_alloc_bytes)
     }
 
-    /// Charges a raster buffer allocation of `w x h x 4` bytes against the cumulative pixel budget.
-    pub fn charge_pixmap(&mut self, w: u32, h: u32) -> Result<(), SvgError> {
+    /// Charges a live raster buffer allocation of `w x h x 4` bytes against `max_side`,
+    /// `max_pixels`, live peak `max_alloc_bytes`, and cumulative churn cap. Returns the charged
+    /// byte count so the caller can release it with [`Self::release_bytes`] when disposed.
+    pub fn charge_pixmap(&mut self, w: u32, h: u32) -> Result<u64, SvgError> {
         if w == 0 || h == 0 || w > self.max_side || h > self.max_side {
             return Err(SvgError::new("SVG exceeds decoded pixel budget"));
         }
@@ -288,12 +299,37 @@ impl CompileBudget {
         let bytes = pixels
             .checked_mul(4)
             .ok_or_else(|| SvgError::new("SVG exceeds decoded pixel budget"))?;
-        self.alloc_bytes_used = self
-            .alloc_bytes_used
+        self.charge_bytes(bytes)?;
+        Ok(bytes)
+    }
+
+    /// Charges `bytes` of live working buffer memory (e.g. filter scratch/intermediate pixmaps)
+    /// against `max_alloc_bytes` (live peak) and `4 * max_alloc_bytes` (cumulative anti-thrash cap).
+    pub fn charge_bytes(&mut self, bytes: u64) -> Result<(), SvgError> {
+        let next_live = self
+            .live_alloc_bytes
             .checked_add(bytes)
             .filter(|&tot| tot <= self.max_alloc_bytes)
             .ok_or_else(|| SvgError::new("SVG exceeds decoded pixel budget"))?;
+        let churn_cap = self.max_alloc_bytes.saturating_mul(4);
+        let next_cum = self
+            .alloc_bytes_used
+            .checked_add(bytes)
+            .filter(|&tot| tot <= churn_cap)
+            .ok_or_else(|| SvgError::new("SVG exceeds decoded pixel budget"))?;
+        self.live_alloc_bytes = next_live;
+        if next_live > self.peak_alloc_bytes {
+            self.peak_alloc_bytes = next_live;
+        }
+        self.alloc_bytes_used = next_cum;
         Ok(())
+    }
+
+    /// Releases `bytes` previously charged via [`Self::charge_pixmap`] or [`Self::charge_bytes`]
+    /// once a temporary layer, mask, pattern tile, or filter intermediate is disposed.
+    #[inline]
+    pub fn release_bytes(&mut self, bytes: u64) {
+        self.live_alloc_bytes = self.live_alloc_bytes.saturating_sub(bytes);
     }
 
     /// Checked integer layer bounds grown by `pad` pixels on each side (rejecting extreme `f32`

@@ -6,13 +6,7 @@ use zeno::{Point, Transform};
 use crate::path_stroke::{PathBuf, Segment};
 use crate::xml::{Length, NodeId, PreserveAspectRatio, ViewBox, XmlDoc, parse_view_box, view_box_transform};
 
-use crate::css::Stylesheet;
-use crate::limits::{CompileBudget, SvgError, SvgOptions};
-use crate::xml::NsKind;
-use super::defs::DefsTable;
-use super::shapes::{concat_tf, transform_rect_aabb};
-use super::style::InheritedStyle;
-use super::DrawCmd;
+use super::shapes::concat_tf;
 
 /// Which vertex position a marker attaches to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,80 +310,4 @@ fn bisect_angle(din: Point, dout: Point) -> f32 {
     } else {
         ny.atan2(nx)
     }
-}
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_markers(
-    doc: &XmlDoc,
-    sheet: &Stylesheet,
-    defs: &DefsTable,
-    path: &PathBuf,
-    ctm: Transform,
-    vp: [f32; 2],
-    style: &InheritedStyle,
-    sub_depth: usize,
-    options: &SvgOptions,
-    budget: &mut CompileBudget,
-    guard: &mut super::resources::ResourceGuard,
-    out_cmds: &mut Vec<DrawCmd>,
-    layer_stack: &mut [super::walk::PendingLayer],
-) -> Result<(), SvgError> {
-    let placements = path_marker_placements(path);
-    for pl in placements {
-        let mid = match pl.pos {
-            MarkerPos::Start => style.marker_start.as_deref(),
-            MarkerPos::Mid => style.marker_mid.as_deref(),
-            MarkerPos::End => style.marker_end.as_deref(),
-        };
-        let Some(id) = mid else { continue };
-        let Some(mnode) = defs.get(id) else { continue };
-        if !matches!(doc.element_tag(mnode), Some((NsKind::Svg, "marker"))) {
-            continue;
-        }
-        budget.charge_resource_ref(1)?;
-        if !guard.enter(mnode, budget)? {
-            continue;
-        }
-        if let Some((mtf, clip)) =
-            marker_transform(doc, mnode, pl, style.stroke_width, vp, style.font_size)
-        {
-            let full_tf = concat_tf(ctm, mtf);
-            let mut mcmds = Vec::new();
-            let res = super::walk::walk_iterative(
-                doc,
-                sheet,
-                defs,
-                mnode,
-                true,
-                full_tf,
-                vp,
-                InheritedStyle::root(style.color),
-                sub_depth,
-                options,
-                budget,
-                guard,
-                &mut mcmds,
-            );
-            guard.exit();
-            res?;
-            if let Some(c) = clip {
-                super::resources::record_bbox(layer_stack, full_tf, c);
-                out_cmds.push(DrawCmd::PushLayer {
-                    opacity: 1.0,
-                    blend_mode: crate::blit::pixmap::BlendMode::Normal,
-                    rect_clip: Some((c, full_tf)),
-                    clip: None,
-                    mask: None,
-                    filter: None,
-                    layer_bbox_root: Some(transform_rect_aabb(full_tf, c)),
-                });
-                out_cmds.extend(mcmds);
-                out_cmds.push(DrawCmd::PopLayer);
-            } else {
-                out_cmds.extend(mcmds);
-            }
-        } else {
-            guard.exit();
-        }
-    }
-    Ok(())
 }
