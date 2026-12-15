@@ -73,6 +73,8 @@ pub(crate) struct FrameSummary {
     pub(crate) drew: bool,
     pub(crate) animating: bool,
     pub(crate) wake_after_secs: Option<f64>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) wake_from_clock_secs: Option<f64>,
     pub(crate) cpu_us: u64,
 }
 
@@ -186,6 +188,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
             drew: false,
             animating: keep_ticking,
             wake_after_secs: wake_after_secs(rt),
+            wake_from_clock_secs: wake_from_clock_secs(rt),
             cpu_us: t0.elapsed().as_micros() as u64,
         };
     }
@@ -450,6 +453,7 @@ pub(crate) fn missed_after_step(
         drew: false,
         animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
+        wake_from_clock_secs: wake_from_clock_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
     }
 }
@@ -468,6 +472,7 @@ fn frame_summary_presented(
         drew: true,
         animating: keep_ticking,
         wake_after_secs: wake_after_secs(rt),
+        wake_from_clock_secs: wake_from_clock_secs(rt),
         cpu_us,
     }
 }
@@ -489,9 +494,14 @@ pub(crate) fn post_present(
 
 pub(crate) fn wake_after_secs(rt: &RuntimeCore) -> Option<f64> {
     rt.wake_deadline().and_then(|d| {
-        let elapsed = rt.wall_start?.elapsed().as_secs_f64();
+        let elapsed = rt.wall_clock()?;
         Some((d - elapsed).max(0.0))
     })
+}
+
+pub(crate) fn wake_from_clock_secs(rt: &RuntimeCore) -> Option<f64> {
+    rt.wake_deadline()
+        .and_then(|d| (d.is_finite() && rt.clock.is_finite()).then(|| (d - rt.clock).max(0.0)))
 }
 
 /// Sanitized embedded swapchain dimensions and display scale.

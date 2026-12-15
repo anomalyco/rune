@@ -279,7 +279,7 @@ mod tests {
     use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
     use crate::file_dialog::DialogOutcome;
-    use crate::platform::embed::EmbedFrame;
+    use crate::platform::embed_frame::FrameSummary;
     use crate::platform::ios::drag_drop::DropSessionKind;
     use crate::platform::ios::driver::IosApp;
     use crate::platform::ios::edit_actions::EditAction;
@@ -443,7 +443,7 @@ mod tests {
         fn sample_text_session(&mut self) -> Option<SessionSnapshot> { None }
         fn queue_keyboard_edit(&mut self, _target: KeyboardTarget, _edit: KeyboardEdit) {}
         fn queue_keyboard_closed(&mut self, _target: KeyboardTarget) {}
-        fn frame_at(&mut self, _at: Instant) -> Option<EmbedFrame> { None }
+        fn frame_at(&mut self, _at: Instant) -> Option<FrameSummary> { None }
         fn drain_background_remote_notifications(&mut self) {}
         fn take_haptics(&mut self) -> Vec<Haptic> { Vec::new() }
         fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32) { (&[], 1.0) }

@@ -232,13 +232,7 @@ fn machine_attaches_at_resolved_retina_scale_and_resizes_on_display_change() {
     }));
 
     // Pause at rest after first frame.
-    let frame_fx: Vec<Effect> = machine::step(
-        &mut state,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: None,
-        },
-    )
+    let frame_fx: Vec<Effect> = machine::step(&mut state, Event::frame_done(false, None))
     .into_iter()
     .collect();
     assert!(frame_fx.contains(&Effect::StopDisplayLink));
