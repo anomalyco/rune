@@ -310,11 +310,12 @@ impl RuntimeCore {
         let first_instance = self.instances.len();
         let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
         let caret = if painted && pass.emit_caret {
+            let redacted = self.tree.node_is_secure(i);
             let n = &self.tree.nodes[i];
             n.input
                 .as_ref()
                 .filter(|inp| inp.edit.focused && self.can_focus(i) && !self.node_disabled(i))
-                .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, false, &mut self.edit.input_scroll).map(|(c, _)| c))
+                .and_then(|_| input_caret(n, self.tree.tables.node_inset(n), r, sc, s, false, redacted, &self.text, &mut self.edit).map(|(c, _)| c))
         } else {
             None
         };
