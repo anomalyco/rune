@@ -324,11 +324,9 @@ rune-staging = { workspace = true }
 rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
+raw-window-handle = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "wgsl"] }
-# Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
-# absent, so `winit` never enables its built-in Adwaita CSD features.
-winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
@@ -339,6 +337,12 @@ png = { workspace = true, optional = true }
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = { workspace = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
+# absent, so `winit` never enables its built-in Adwaita CSD features. iOS and Android host
+# directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
+winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
@@ -388,7 +392,6 @@ objc2-metal = { workspace = true, features = ["MTLDevice"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 libloading = "0.8"
-raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
@@ -429,13 +432,11 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Wind
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.
 accesskit_android = { version = "0.10", optional = true }
-# Raw JNI and Android NDK bindings for `platform::android` (already in the dependency graph via `winit`).
+# Raw JNI and Android NDK bindings for `platform::android`.
 jni-sys = "0.3"
 ndk-sys = "0.6"
 # Android emulators and older drivers may expose GLES without Vulkan.
 wgpu = { workspace = true, features = ["gles"] }
-# `winit` pulls `android-activity` on Android, which requires choosing an activity backend.
-winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the

@@ -5,8 +5,10 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Weak};
 use std::sync::{
-    Arc, Mutex, Weak,
+    Mutex,
     atomic::{AtomicU8, Ordering},
 };
 
@@ -18,6 +20,7 @@ use objc2_foundation::{
     NSCurrentLocaleDidChangeNotification, NSNotificationName, NSString,
     NSSystemClockDidChangeNotification,
 };
+#[cfg(target_os = "macos")]
 use winit::window::Window;
 
 use rune_core::HourCycle;
@@ -25,6 +28,7 @@ use rune_core::HourCycle;
 use super::{UNSET, decode, encode};
 
 static CACHED: AtomicU8 = AtomicU8::new(UNSET);
+#[cfg(target_os = "macos")]
 static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
 #[cfg(target_os = "ios")]
 static WAKERS: Mutex<Vec<crate::Waker>> = Mutex::new(Vec::new());
@@ -76,13 +80,16 @@ pub(super) fn is_cached() -> bool {
 }
 
 fn notify_all() {
-    let live_windows: Vec<_> = {
-        let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|w| w.strong_count() > 0);
-        windows.iter().filter_map(Weak::upgrade).collect()
-    };
-    for window in live_windows {
-        window.request_redraw();
+    #[cfg(target_os = "macos")]
+    {
+        let live_windows: Vec<_> = {
+            let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            windows.retain(|w| w.strong_count() > 0);
+            windows.iter().filter_map(Weak::upgrade).collect()
+        };
+        for window in live_windows {
+            window.request_redraw();
+        }
     }
     #[cfg(target_os = "ios")]
     {
@@ -165,6 +172,7 @@ fn ensure_observers() {
     refresh_and_notify();
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn follow(window: &Arc<Window>) {
     let weak = Arc::downgrade(window);
     {
