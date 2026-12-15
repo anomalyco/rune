@@ -4,127 +4,33 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, TxHandler, col, el, row, text};
+#[cfg(test)]
+use rune::row;
+use rune::{Align, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, TxHandler, col, el, text};
 
+mod row;
+
+pub use self::row::PopupItem;
+pub(super) use self::row::PopupRows;
+use self::row::{IndexedRows, build_row, resolve_row_height};
 use super::combobox::{builder_setters, popup_surface_setters};
 use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
-use crate::{ComboboxOption, Kit, headless};
-
-/// One row in a [`PopupList`]: `PopupItem::new("review", "/review").description("Review changes")`.
-#[derive(Clone)]
-pub struct PopupItem {
-    id: String,
-    label: String,
-    label_el: Option<El>,
-    description: Option<String>,
-    leading: Option<El>,
-    trailing: Option<El>,
-    selected: bool,
-    disabled: bool,
-}
-
-impl PopupItem {
-    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            label_el: None,
-            description: None,
-            leading: None,
-            trailing: None,
-            selected: false,
-            disabled: false,
-        }
-    }
-    builder_setters! {
-        /// Custom element drawn in place of the plain label text (such as highlighted match spans).
-        /// The plain `label` passed to [`Self::new`] remains the option's accessible name, and the
-        /// custom element is hidden from the accessibility tree so it is not read twice.
-        ///
-        /// ```
-        /// # extern crate rune_kit_core as rune_kit;
-        /// use rune::{row, text};
-        /// use rune_kit::PopupItem;
-        ///
-        /// let _item = PopupItem::new("review", "/review")
-        ///     .label_with(row().child(text("/rev")).child(text("iew")));
-        /// ```
-        [some] label_with(el: El) => label_el;
-        /// Secondary muted text shown after the label on the same row.
-        [non_empty] description(text: impl Into<String>) => description;
-        /// Leading element before the label (an icon, avatar, or swatch).
-        [some] leading(el: El) => leading;
-        /// Trailing element at the right edge of the row (a keybind hint, badge, or check icon).
-        [some] trailing(el: El) => trailing;
-        /// Whether this option is selected in a multiselectable listbox.
-        [set] selected(selected: bool) => selected;
-        [set] disabled(disabled: bool) => disabled;
-    }
-    pub fn id(&self) -> &str { &self.id }
-    pub fn label(&self) -> &str { &self.label }
-}
-
-impl From<&PopupItem> for PopupItem {
-    fn from(item: &PopupItem) -> Self { item.clone() }
-}
-
-impl From<&ComboboxOption> for PopupItem {
-    fn from(o: &ComboboxOption) -> Self { Self::new(&o.id, &o.label).description(&o.detail).disabled(o.disabled) }
-}
-
-impl From<ComboboxOption> for PopupItem {
-    fn from(o: ComboboxOption) -> Self { Self::new(o.id, o.label).description(o.detail).disabled(o.disabled) }
-}
-
-/// The rows a popup list shows. It builds only those in its mounted window, asking each for its
-/// item then.
-pub(super) trait PopupRows {
-    fn len(&self) -> usize;
-    fn id(&self, i: usize) -> Cow<'_, str>;
-    fn disabled(&self, i: usize) -> bool;
-    fn item(&self, i: usize) -> Cow<'_, PopupItem>;
-    /// True when row element keys are purely index-based (`0..len`), so `virtual_rows_version`
-    /// can skip O(n) key comparison across commits with the same list key and count.
-    fn index_keyed(&self) -> bool { false }
-}
-
-impl PopupRows for Vec<PopupItem> {
-    fn len(&self) -> usize { self.as_slice().len() }
-    fn id(&self, i: usize) -> Cow<'_, str> { Cow::Borrowed(&self[i].id) }
-    fn disabled(&self, i: usize) -> bool { self[i].disabled }
-    fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Borrowed(&self[i]) }
-}
-
-struct IndexedRows {
-    count: usize,
-    id: Option<RowKey>,
-    build: Rc<dyn Fn(usize) -> PopupItem>,
-}
-
-impl PopupRows for IndexedRows {
-    fn len(&self) -> usize { self.count }
-    fn id(&self, i: usize) -> Cow<'_, str> {
-        match &self.id {
-            Some(id) => Cow::Owned(id(i)),
-            None => Cow::Owned(i.to_string()),
-        }
-    }
-    fn disabled(&self, i: usize) -> bool { (self.build)(i).disabled }
-    fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Owned((self.build)(i)) }
-    fn index_keyed(&self) -> bool { self.id.is_none() }
-}
+use crate::{Kit, headless};
 
 type RowKey = Rc<dyn Fn(usize) -> String>;
-type RowBuild = Rc<dyn Fn(usize, &dyn PopupBind) -> El>;
+type RowBuild = Rc<dyn Fn(usize, Option<Option<f32>>, &dyn PopupBind) -> El>;
 
 type ActiveFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>, &mut Tx)>;
 type ChooseFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type CloseFn<S> = Rc<dyn Fn(&mut S)>;
 type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEvent, &mut Tx)>;
+type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
 
 /// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer.
 #[derive(Clone, Default)]
@@ -149,9 +55,18 @@ pub(super) trait PopupBind {
     fn bind_viewport(&self, viewport: El) -> El;
     fn scrim(&self, key: String) -> Option<El>;
     fn bind_content(&self, content: El) -> El;
+    fn has_row_heights(&self) -> bool;
     /// `list` as a virtual list of `count` rows keyed by `key` and built by `build` with these
     /// handlers, as each mounts.
-    fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El;
+    fn virtual_rows(
+        &self,
+        list: El,
+        count: usize,
+        row_h: f32,
+        items: &Rc<dyn PopupRows>,
+        key: RowKey,
+        build: RowBuild,
+    ) -> El;
 }
 
 pub(super) struct PopupHandlers<S> {
@@ -159,12 +74,22 @@ pub(super) struct PopupHandlers<S> {
     pub(super) on_hover_change: Option<HoverChangeFn<S>>,
     pub(super) on_choose: Option<ChooseFn<S>>,
     pub(super) on_close: Option<CloseFn<S>>,
+    row_heights: Option<RowHeightFn<S>>,
+    row_heights_version: Option<u64>,
     gate: HoverGate,
 }
 
 impl<S> Default for PopupHandlers<S> {
     fn default() -> Self {
-        Self { on_active: None, on_hover_change: None, on_choose: None, on_close: None, gate: HoverGate::default() }
+        Self {
+            on_active: None,
+            on_hover_change: None,
+            on_choose: None,
+            on_close: None,
+            row_heights: None,
+            row_heights_version: None,
+            gate: HoverGate::default(),
+        }
     }
 }
 
@@ -231,15 +156,56 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
         content.on_press(|_: &mut S| {})
     }
 
-    fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El {
+    fn has_row_heights(&self) -> bool {
+        self.row_heights.is_some()
+    }
+
+    fn virtual_rows(
+        &self,
+        list: El,
+        count: usize,
+        row_h: f32,
+        items: &Rc<dyn PopupRows>,
+        key: RowKey,
+        build: RowBuild,
+    ) -> El {
         let bind = PopupHandlers::<S> {
             on_active: self.on_active.clone(),
             on_hover_change: self.on_hover_change.clone(),
             on_choose: self.on_choose.clone(),
             on_close: None,
+            row_heights: None,
+            row_heights_version: None,
             gate: self.gate.clone(),
         };
-        list.virtual_rows(count, row_h, move |_: &S, i| Cow::Owned(key(i)), move |_: &S, i| build(i, &bind))
+        let row_heights_build = self.row_heights.clone();
+        let mut rows = list.virtual_rows(
+            count,
+            row_h,
+            move |_: &S, i| Cow::Owned(key(i)),
+            move |s: &S, i| {
+                let callback_h = row_heights_build.as_ref().map(|f| f(s, i));
+                build(i, callback_h, &bind)
+            },
+        );
+        let has_known = items.has_known_heights();
+        if let Some(heights) = self.row_heights.clone() {
+            if has_known {
+                let items = items.clone();
+                rows = rows.virtual_row_heights(move |s: &S, i| {
+                    items.known_height(i).or_else(|| heights(s, i))
+                });
+            } else {
+                rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
+            }
+            if let Some(version) = self.row_heights_version {
+                rows = rows.virtual_row_heights_version(version);
+            }
+        } else if has_known {
+            let items = items.clone();
+            rows = rows.virtual_row_heights_erased(move |_, i| items.known_height(i));
+        }
+        rows
     }
 }
 
@@ -255,6 +221,7 @@ pub(super) struct PopupListCore {
     pub(super) max_height: f32,
     pub(super) padding: f32,
     pub(super) row_radius: Option<f32>,
+    pub(super) auto_row_height: bool,
     pub(super) items: Vec<PopupItem>,
     /// Rows to show instead of `items`, built as they mount.
     pub(super) rows: Option<Rc<dyn PopupRows>>,
@@ -273,8 +240,8 @@ impl PopupListCore {
         Self {
             key, anchor, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
             boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
-            items: Vec::new(), rows: None, animate_filtering: false, active: None,
-            empty: "No results".into(), label: None, surface: PopupSurface::default(),
+            auto_row_height: false, items: Vec::new(), rows: None, animate_filtering: false,
+            active: None, empty: "No results".into(), label: None, surface: PopupSurface::default(),
             modal_wheel_outside: false, non_blocking_dismiss: false, multiselectable: false,
         }
     }
@@ -295,15 +262,29 @@ impl PopupListCore {
             Rc::new(move |i| format!("{prefix}{}", items.id(i)))
         };
         let multiselectable = self.multiselectable;
+        let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
             let (items, k) = (items.clone(), Rc::new(k.clone()));
-            Rc::new(move |i, bind| {
-                build_row(&k, &items.item(i), i, count, active == Some(i), multiselectable, row_h, row_r, bind)
+            Rc::new(move |i, callback_h, bind| {
+                let option = items.item(i);
+                let row_height = resolve_row_height(
+                    option.resolved_height().map(Some).or(callback_h),
+                    auto_row_height,
+                    row_h,
+                );
+                build_row(&k, &option, i, count, active == Some(i), multiselectable, row_height, row_r, bind)
             })
         };
         let mut rows = bind
-            .virtual_rows(col().key("rows").w_full().growth(GrowthSpec::default()), count, row_h, key, build)
+            .virtual_rows(
+                col().key("rows").w_full().growth(GrowthSpec::default()),
+                count,
+                row_h,
+                &items,
+                key,
+                build,
+            )
             .reveal_selected(true)
             .virtual_selected_row(selected.as_deref());
         if items.index_keyed() {
@@ -312,14 +293,22 @@ impl PopupListCore {
         // The viewport and the empty state both stay mounted, so the popover's height springs
         // between them as the search edits it instead of swapping one box for the other.
         let empty = count == 0;
+        let has_explicit_heights = bind.has_row_heights() || items.has_known_heights();
+        let variable_heights = auto_row_height || has_explicit_heights;
+        let scroll = fit_scroll(rows);
+        let scroll = if !variable_heights {
+            scroll
+                .h((count as f32 * row_h).min(self.max_height))
+                // A window too short for the list still shows one row to scroll.
+                .min_h(if empty { 0.0 } else { row_h })
+        } else if empty {
+            scroll.h(0.0).min_h(0.0)
+        } else {
+            let min_floor = if has_explicit_heights { 0.0 } else { row_h.min(self.max_height) };
+            scroll.max_h(self.max_height).min_h(min_floor)
+        };
         let mut listbox = headless::Listbox::new("viewport")
-            .container(
-                fit_scroll(rows)
-                    .h((count as f32 * row_h).min(self.max_height))
-                    // A window too short for the list still shows one row to scroll.
-                    .min_h(if empty { 0.0 } else { row_h })
-                    .clip_soft(0.0),
-            )
+            .container(scroll.clip_soft(0.0))
             .focus_group(false)
             .emit_orientation(false);
         if multiselectable {
@@ -384,64 +373,6 @@ impl PopupListCore {
                 .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
                 .token_motion(k.motion.overlay),
         );
-    }
-}
-
-/// Option row `i` of `count`, highlighted when `active`.
-#[allow(clippy::too_many_arguments)]
-fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, multiselectable: bool, row_h: f32, row_r: f32, bind: &dyn PopupBind) -> El {
-    let mut item = row()
-        .w_full()
-        .h(row_h)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(row_r)
-        .transition(Transition::opacity())
-        .fill(if active { k.c.hover } else { Color::TRANSPARENT });
-    if !active && !option.disabled {
-        item = k.apply_hover_motion(item.hover(k.c.hover));
-    }
-    if let Some(leading) = &option.leading {
-        item = item.child(leading.clone());
-    }
-    let desc = option.description.as_deref().filter(|d| !d.is_empty());
-    let mut label = match &option.label_el {
-        Some(el) => el.clone(),
-        None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base),
-    };
-    if desc.is_none() {
-        label = label.grow(1.0);
-    }
-    label = label.shrink();
-    if option.label_el.is_none() {
-        label = label.truncate();
-    }
-    item = item.child(label.a11y_hidden());
-    if let Some(desc) = desc {
-        item = item.child(
-            text(desc).key("description").font(k.ty.ui_compact).color(k.c.text_weak).grow(1.0).shrink().truncate().a11y_hidden(),
-        );
-    }
-    if let Some(trailing) = &option.trailing {
-        item = item.child(trailing.clone());
-    }
-    let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
-        .disabled(option.disabled)
-        .selected(option.selected)
-        .visual(item);
-    if let Some(desc) = option.description.as_deref() {
-        h_item = h_item.description(desc);
-    }
-    let item = if multiselectable {
-        h_item.build_virtual_option_selected(i, count, active)
-    } else {
-        h_item.build_virtual_option(i, count, active)
-    };
-    if option.disabled {
-        bind.bind_disabled_item(k.disabled_dim(item, true))
-    } else {
-        bind.bind_item(item, i, option.id.clone())
     }
 }
 
@@ -603,6 +534,77 @@ impl<S: 'static> PopupList<S> {
         /// ```
         [set] non_blocking_dismiss(enabled: bool) => core.non_blocking_dismiss;
     }
+
+    /// Lets mounted rows grow past the default popup row height to fit wrapped or multi-line
+    /// custom labels ([`PopupItem::label_with`]) without requiring explicit heights (default
+    /// `false`).
+    ///
+    /// When `true`, rows without an explicit height use `.min_h(row_height)` instead of fixed
+    /// `.h(row_height)`, rows with an explicit height from [`PopupItem::height`] or
+    /// [`Self::virtual_row_heights`] use `.min_h(h)` as a minimum floor, and the scroll viewport
+    /// sizes to its measured rows up to [`Self::max_height`]. Unvisited virtual rows use the
+    /// default popup row height (or any known height) as their initial estimate until mounted.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune::text;
+    /// use rune_kit::{PopupItem, PopupList};
+    ///
+    /// struct App;
+    /// let _list = PopupList::<App>::new("mentions", "composer")
+    ///     .width(340.0)
+    ///     .auto_row_height(true)
+    ///     .items([PopupItem::new("a", "Long wrapped label")
+    ///         .label_with(text("A long custom label that wraps cleanly").wrap())]);
+    /// ```
+    pub fn auto_row_height(mut self, on: bool) -> Self {
+        self.core.auto_row_height = on;
+        self
+    }
+
+    /// Supplies per-row known heights in points, forwarding to [`El::virtual_row_heights`] so
+    /// scroll extents, visible-row windows, and active-row scrolling stay accurate before
+    /// offscreen rows mount.
+    ///
+    /// Return either an `f32` or an `Option<f32>`:
+    /// - `Some(h)` (finite, clamped to `>= 0.0`) fixes the mounted row to `.h(h)` by default, or
+    ///   sets `.min_h(h)` when [`Self::auto_row_height`]`(true)` is also enabled.
+    /// - `None` (or non-finite values) lets the mounted row auto-measure from its content with
+    ///   `.min_h(row_height)` while using `row_height` as the unvisited estimate.
+    ///
+    /// Explicit per-item heights from [`PopupItem::height`] take precedence over this callback.
+    /// Pair with [`Self::virtual_row_heights_version`] on large lists so steady frames skip
+    /// rescanning offscreen rows.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::{PopupItem, PopupList};
+    ///
+    /// struct App { heights: Vec<Option<f32>> }
+    /// let _list = PopupList::<App>::new("results", "composer")
+    ///     .from_count(100, |i| PopupItem::new(format!("r-{i}"), format!("Result {i}")))
+    ///     .virtual_row_heights(|s: &App, i| s.heights[i])
+    ///     .virtual_row_heights_version(1u64);
+    /// ```
+    pub fn virtual_row_heights<H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.handlers.row_heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self
+    }
+
+    /// Forwards a version hash to [`El::virtual_row_heights_version`] so steady frames skip the
+    /// `0..count` height scan when `version` (along with row count, keys, scale, cross-axis size,
+    /// and any tracked reads inside the callback) is unchanged. Bump `version` whenever any
+    /// existing row's known height changes.
+    pub fn virtual_row_heights_version(mut self, version: impl Hash) -> Self {
+        let mut h = DefaultHasher::new();
+        version.hash(&mut h);
+        self.handlers.row_heights_version = Some(h.finish());
+        self
+    }
+
     /// The rows. A change lands at once: the popover takes its new height and rows appear and
     /// go in the same frame, even in a commit that animates the field the list follows (one
     /// with `animate_edit_layout`). [`Self::animate_filtering`] animates it instead.
@@ -715,6 +717,9 @@ impl<S: 'static> PopupList<S> {
     }
 }
 
+#[cfg(test)]
+#[path = "popup_list_height_tests.rs"]
+mod height_tests;
 #[cfg(test)]
 #[path = "popup_list_hover_tests.rs"]
 mod hover_tests;
