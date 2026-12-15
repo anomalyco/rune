@@ -461,27 +461,34 @@ fn unregister_preserves_other_install_roots_uninstall_and_toast_identity_and_par
     assert!(assoc::scheme_command_under(&env.classes_key, "acme-primary").is_none());
     assert!(!env.start_menu_dir.join("Acme App.lnk").exists());
 
-    // Partial test-hooks override (setting ONLY TEST_UNINSTALL_KEY_ENV without CLASSES/START_MENU)
-    // must fail closed with a clear error rather than falling back to real HKCU/Start menu.
+    // Both partial and completely absent test-hooks overrides must fail closed without falling
+    // back to real HKCU hives or the real Start menu.
     let spec_json = serde_json::to_string(&SetupMeta::from_product(&spec)).unwrap();
-    let partial_out = Command::new(probe_bin())
-        .env(TEST_UNINSTALL_KEY_ENV, &env.uninstall_key)
-        .env_remove(TEST_CLASSES_KEY_ENV)
-        .env_remove(TEST_START_MENU_DIR_ENV)
-        .env_remove(TEST_DESKTOP_DIR_ENV)
-        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
-        .arg("--uninstall")
-        .arg("--root")
-        .arg(&root_a)
-        .output()
-        .expect("run probe with partial test override");
-    assert!(
-        !partial_out.status.success(),
-        "partial test-hooks override must fail closed"
-    );
-    assert!(
-        String::from_utf8_lossy(&partial_out.stderr).contains("partial test-hooks install override"),
-        "expected partial override diagnostic, got: {}",
-        String::from_utf8_lossy(&partial_out.stderr)
-    );
+    for set_uninstall in [true, false] {
+        let mut cmd = Command::new(probe_bin());
+        if set_uninstall {
+            cmd.env(TEST_UNINSTALL_KEY_ENV, &env.uninstall_key);
+        } else {
+            cmd.env_remove(TEST_UNINSTALL_KEY_ENV);
+        }
+        let out = cmd
+            .env_remove(TEST_CLASSES_KEY_ENV)
+            .env_remove(TEST_START_MENU_DIR_ENV)
+            .env_remove(TEST_DESKTOP_DIR_ENV)
+            .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+            .arg("--uninstall")
+            .arg("--root")
+            .arg(&root_a)
+            .output()
+            .expect("run probe without complete test overrides");
+        assert!(
+            !out.status.success(),
+            "test-hooks override (set_uninstall={set_uninstall}) must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("test-hooks install isolation requires"),
+            "expected isolation diagnostic, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

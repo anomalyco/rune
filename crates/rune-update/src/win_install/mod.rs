@@ -174,12 +174,13 @@ mod ops {
             }
         }
 
-        /// Builds isolated test targets when any `RUNE_UPDATE_TEST_*` override env var is present,
-        /// falling back to [`Self::system`] ONLY when no test override env var is set.
+        /// Builds isolated test targets from `RUNE_UPDATE_TEST_*` environment variables under
+        /// `#[cfg(any(test, feature = "test-hooks"))]`.
         ///
-        /// Fails closed if overrides are only partially configured (or point at real `HKCU` hives /
-        /// real Start menu or Desktop folders) so tests can never accidentally mutate real user
-        /// registrations.
+        /// Always fails closed if any required override (`RUNE_UPDATE_TEST_UNINSTALL_KEY`,
+        /// `RUNE_UPDATE_TEST_CLASSES_KEY`, `RUNE_UPDATE_TEST_START_MENU_DIR`) is missing or points
+        /// at real `HKCU` hives / real Start menu or Desktop folders, so test-hook builds can
+        /// never silently fall back to the live user profile.
         #[cfg(any(test, feature = "test-hooks"))]
         pub fn from_env_or_system() -> Result<Self, String> {
             let env_str = |k: &str| {
@@ -192,28 +193,22 @@ mod ops {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             };
-            let uninstall = env_str(TEST_UNINSTALL_KEY_ENV);
-            let classes = env_str(TEST_CLASSES_KEY_ENV);
-            let start = env_path(TEST_START_MENU_DIR_ENV);
+            let uninstall_key = env_str(TEST_UNINSTALL_KEY_ENV).ok_or_else(|| {
+                format!(
+                    "test-hooks install isolation requires {TEST_UNINSTALL_KEY_ENV}, {TEST_CLASSES_KEY_ENV}, and {TEST_START_MENU_DIR_ENV} (refusing fallback to live HKCU)"
+                )
+            })?;
+            let classes_key = env_str(TEST_CLASSES_KEY_ENV).ok_or_else(|| {
+                format!(
+                    "test-hooks install isolation requires {TEST_CLASSES_KEY_ENV} alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_START_MENU_DIR_ENV} (refusing fallback to live HKCU)"
+                )
+            })?;
+            let start_menu_dir = env_path(TEST_START_MENU_DIR_ENV).ok_or_else(|| {
+                format!(
+                    "test-hooks install isolation requires {TEST_START_MENU_DIR_ENV} alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_CLASSES_KEY_ENV} (refusing fallback to live Start menu)"
+                )
+            })?;
             let desktop = env_path(TEST_DESKTOP_DIR_ENV);
-            if uninstall.is_none() && classes.is_none() && start.is_none() && desktop.is_none() {
-                return Ok(Self::system());
-            }
-            let uninstall_key = uninstall.ok_or_else(|| {
-                format!(
-                    "partial test-hooks install override: {TEST_UNINSTALL_KEY_ENV} must be set alongside {TEST_CLASSES_KEY_ENV} and {TEST_START_MENU_DIR_ENV}"
-                )
-            })?;
-            let classes_key = classes.ok_or_else(|| {
-                format!(
-                    "partial test-hooks install override: {TEST_CLASSES_KEY_ENV} must be set alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_START_MENU_DIR_ENV}"
-                )
-            })?;
-            let start_menu_dir = start.ok_or_else(|| {
-                format!(
-                    "partial test-hooks install override: {TEST_START_MENU_DIR_ENV} must be set alongside {TEST_UNINSTALL_KEY_ENV} and {TEST_CLASSES_KEY_ENV}"
-                )
-            })?;
             if uninstall_key.eq_ignore_ascii_case(registry::UNINSTALL_KEY) {
                 return Err(format!(
                     "{TEST_UNINSTALL_KEY_ENV} must not point at real {}",
