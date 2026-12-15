@@ -445,6 +445,29 @@ impl<S: 'static> TypedPage<S> {
             self.frame_reports.note_input_dispatch(crate::time::now());
         }
     }
+
+    pub(super) fn set_inhibit_shortcuts_inner(&mut self, inhibit: bool) -> bool {
+        self.inhibit_shortcuts = inhibit;
+        self.handle.set_inhibit_shortcuts_state(inhibit);
+        let status = if inhibit {
+            crate::ShortcutsInhibitStatus::Unsupported
+        } else {
+            crate::ShortcutsInhibitStatus::Inactive
+        };
+        if let Some(rt) = &mut self.rt {
+            let core = rt.core_mut();
+            let _ = core.set_inhibit_shortcuts(inhibit);
+            let _ = core.host.window_inhibit_shortcuts.take();
+            return core.sync_shortcuts_inhibit_status(status);
+        }
+        false
+    }
+
+    pub(super) fn sync_tx_inhibit_shortcuts_inner(&mut self) {
+        if let Some(inhibit) = self.rt.as_mut().and_then(|rt| rt.core_mut().host.window_inhibit_shortcuts.take()) {
+            let _ = self.set_inhibit_shortcuts_inner(inhibit);
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -489,28 +512,5 @@ impl<S: 'static> TypedPage<S> {
             }
         }
         accepted
-    }
-
-    pub(super) fn set_inhibit_shortcuts_inner(&mut self, inhibit: bool) -> bool {
-        self.inhibit_shortcuts = inhibit;
-        self.handle.set_inhibit_shortcuts_state(inhibit);
-        let status = if inhibit {
-            crate::ShortcutsInhibitStatus::Unsupported
-        } else {
-            crate::ShortcutsInhibitStatus::Inactive
-        };
-        if let Some(rt) = &mut self.rt {
-            let core = rt.core_mut();
-            let _ = core.set_inhibit_shortcuts(inhibit);
-            let _ = core.host.window_inhibit_shortcuts.take();
-            return core.sync_shortcuts_inhibit_status(status);
-        }
-        false
-    }
-
-    pub(super) fn sync_tx_inhibit_shortcuts_inner(&mut self) {
-        if let Some(inhibit) = self.rt.as_mut().and_then(|rt| rt.core_mut().host.window_inhibit_shortcuts.take()) {
-            let _ = self.set_inhibit_shortcuts_inner(inhibit);
-        }
     }
 }
