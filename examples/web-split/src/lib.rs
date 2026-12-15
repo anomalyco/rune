@@ -1,4 +1,6 @@
-#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
+// Unconditional crate-wide deny (never skipped on wasm32): rejects all handwritten `unsafe`
+// while permitting `#[rune::split]`'s macro-generated `#[allow(unsafe_code)]` FFI shim.
+#![deny(unsafe_code)]
 
 //! Real-world WebAssembly code-splitting example (`examples/web-split`).
 //!

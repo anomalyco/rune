@@ -147,8 +147,8 @@ fn blocked_chunk_surfaces_fetch_503_error_and_recovers_via_retry_button() {
     rt.frame(DT);
 
     assert_eq!(
-        rt.state.settings.state(),
-        &LazyState::Failed(LazyError::Load(SplitError::Fetch(503)))
+        rt.state.settings.error(),
+        Some(&LazyError::Load(SplitError::Fetch(503)))
     );
     let failed_tree = rt.accessibility_json();
     assert!(
@@ -185,8 +185,8 @@ fn stale_build_error_fails_fast_without_automatic_retries() {
 
     assert_eq!(split::call_count("dashboard"), 1);
     assert_eq!(
-        rt.state.dashboard.state(),
-        &LazyState::Failed(LazyError::Load(stale))
+        rt.state.dashboard.error(),
+        Some(&LazyError::Load(stale))
     );
     let failed_tree = rt.accessibility_json();
     assert!(by_key(&failed_tree, "failed-dashboard").is_some());

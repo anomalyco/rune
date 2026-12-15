@@ -352,8 +352,6 @@ fn group_by_owner(
     (main_v, shared_v, chunk_v)
 }
 
-type DataSlice = (u32, Option<(usize, usize)>);
-
 fn traverse_reachable(
     module: &ParsedModule,
     roots: &BTreeSet<u32>,
@@ -361,8 +359,7 @@ fn traverse_reachable(
     exclude: &BTreeSet<u32>,
 ) -> Reachable {
     let mut reach = Reachable::default();
-    let (mut f_q, mut d_q) = (VecDeque::new(), VecDeque::<DataSlice>::new());
-    let mut visited_data = BTreeSet::<DataSlice>::new();
+    let (mut f_q, mut d_q) = (VecDeque::new(), VecDeque::new());
 
     for &r in roots {
         if !stop.contains(&r) && !exclude.contains(&r) && reach.funcs.insert(r) {
@@ -384,11 +381,8 @@ fn traverse_reachable(
                 }
             }
             for &d in &body.used_data {
-                if (d as usize) < module.data_segments.len() {
-                    reach.data.insert(d);
-                    if visited_data.insert((d, None)) {
-                        d_q.push_back((d, None));
-                    }
+                if (d as usize) < module.data_segments.len() && reach.data.insert(d) {
+                    d_q.push_back(d);
                 }
             }
             for reloc in &body.relocs {
@@ -401,18 +395,12 @@ fn traverse_reachable(
                     &mut reach,
                     &mut f_q,
                     &mut d_q,
-                    &mut visited_data,
                 );
             }
         }
-        while let Some((d, slice)) = d_q.pop_front() {
+        while let Some(d) = d_q.pop_front() {
             if let Some(seg) = module.data_segments.get(d as usize) {
                 for reloc in &seg.relocs {
-                    if let Some((start, end)) = slice {
-                        if reloc.data_offset < start || reloc.data_offset >= end {
-                            continue;
-                        }
-                    }
                     enqueue_reloc(
                         module,
                         reloc.entry.ty,
@@ -422,7 +410,6 @@ fn traverse_reachable(
                         &mut reach,
                         &mut f_q,
                         &mut d_q,
-                        &mut visited_data,
                     );
                 }
             }
@@ -439,8 +426,7 @@ fn enqueue_reloc(
     exclude: &BTreeSet<u32>,
     reach: &mut Reachable,
     f_q: &mut VecDeque<u32>,
-    d_q: &mut VecDeque<DataSlice>,
-    visited_data: &mut BTreeSet<DataSlice>,
+    d_q: &mut VecDeque<u32>,
 ) {
     // `TypeIndexLeb` indexes the WASM type section directly (not the linking symbol table).
     if matches!(
@@ -460,18 +446,10 @@ fn enqueue_reloc(
             f_q.push_back(*fn_idx);
         }
         Some(LinkingSymbol::Data { symbol: Some(def), .. })
-            if (def.index as usize) < module.data_segments.len() =>
+            if (def.index as usize) < module.data_segments.len()
+                && reach.data.insert(def.index) =>
         {
-            reach.data.insert(def.index);
-            let slice = (def.size > 0).then(|| {
-                let start = def.offset as usize;
-                (start, start.saturating_add(def.size as usize))
-            });
-            if !visited_data.contains(&(def.index, None))
-                && visited_data.insert((def.index, slice))
-            {
-                d_q.push_back((def.index, slice));
-            }
+            d_q.push_back(def.index);
         }
         _ => {}
     }

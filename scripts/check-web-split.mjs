@@ -87,6 +87,7 @@ export function verifySplitBuild(dir, options = {}) {
         checkBudgets = !expectNames,
         maxMainRawBytes = DEFAULT_BUDGETS.maxMainRawBytes,
         maxMainBrotliBytes = DEFAULT_BUDGETS.maxMainBrotliBytes,
+        measureBrotli = measureBrotliSize,
     } = options;
 
     const errors = [];
@@ -128,14 +129,26 @@ export function verifySplitBuild(dir, options = {}) {
         if (!expectNames && mainArt.parsed.hasNameSection) {
             errors.push('app_bg.wasm retained `name` custom section in stripped release build');
         }
-        mainBrotliBytes = typeof mainMeta?.brotli_bytes === 'number'
-            ? mainMeta.brotli_bytes
-            : measureBrotliSize(mainArt.bytes);
+        if (typeof mainMeta?.raw_bytes === 'number' && mainMeta.raw_bytes !== mainArt.bytes.length) {
+            errors.push(`main raw_bytes mismatch: manifest=${mainMeta.raw_bytes}, disk=${mainArt.bytes.length}`);
+        }
+        const brFilePath = join(dir, `${mainMeta?.file ?? 'app_bg.wasm'}.br`);
+        mainBrotliBytes = existsSync(brFilePath)
+            ? readFileSync(brFilePath).length
+            : measureBrotli(mainArt.bytes);
         if (checkBudgets) {
-            if (mainArt.bytes.length > maxMainRawBytes) {
+            if (!Number.isFinite(maxMainRawBytes) || maxMainRawBytes <= 0) {
+                errors.push(`invalid maxMainRawBytes ceiling: ${String(maxMainRawBytes)}`);
+            } else if (!Number.isFinite(mainArt.bytes.length) || mainArt.bytes.length <= 0) {
+                errors.push('app_bg.wasm raw size could not be measured (fail-closed budget check)');
+            } else if (mainArt.bytes.length > maxMainRawBytes) {
                 errors.push(`app_bg.wasm raw size ${mainArt.bytes.length} exceeds ceiling ${maxMainRawBytes}`);
             }
-            if (mainBrotliBytes > maxMainBrotliBytes) {
+            if (!Number.isFinite(maxMainBrotliBytes) || maxMainBrotliBytes <= 0) {
+                errors.push(`invalid maxMainBrotliBytes ceiling: ${String(maxMainBrotliBytes)}`);
+            } else if (!Number.isFinite(mainBrotliBytes) || mainBrotliBytes <= 0) {
+                errors.push('app_bg.wasm brotli size could not be measured (fail-closed budget check)');
+            } else if (mainBrotliBytes > maxMainBrotliBytes) {
                 errors.push(`app_bg.wasm brotli size ${mainBrotliBytes} exceeds ceiling ${maxMainBrotliBytes}`);
             }
         }

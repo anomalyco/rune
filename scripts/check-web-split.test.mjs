@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -170,6 +170,20 @@ test('verifySplitBuild passes clean stripped build and enforces stripping, share
         const overBudget = verifySplitBuild(dir, { expectNames: false, maxMainRawBytes: 8 });
         assert.equal(overBudget.ok, false);
         assert.ok(overBudget.errors.some((e) => e.includes('exceeds ceiling')));
+
+        // Manifest brotli_bytes tampering must not bypass measured disk brotli enforcement.
+        const manPath = join(dir, 'split-manifest.json');
+        const tampered = JSON.parse(readFileSync(manPath, 'utf8'));
+        tampered.main.brotli_bytes = 1;
+        writeFileSync(manPath, `${JSON.stringify(tampered, null, 2)}\n`);
+        const overBrotli = verifySplitBuild(dir, { expectNames: false, maxMainBrotliBytes: 4 });
+        assert.equal(overBrotli.ok, false);
+        assert.ok(overBrotli.errors.some((e) => e.includes('brotli size') && e.includes('exceeds ceiling')));
+
+        // Unavailable brotli measurement MUST fail closed (never silently pass).
+        const noBrotli = verifySplitBuild(dir, { expectNames: false, measureBrotli: () => null });
+        assert.equal(noBrotli.ok, false);
+        assert.ok(noBrotli.errors.some((e) => e.includes('fail-closed budget check')));
     });
 
     withTempDir((dir) => {

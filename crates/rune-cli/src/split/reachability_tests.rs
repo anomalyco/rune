@@ -1,4 +1,4 @@
-//! Targeted unit tests for splitter reachability, data-symbol sub-slice scoping, linker-synthesized
+//! Targeted unit tests for splitter reachability, per-segment data isolation, linker-synthesized
 //! / `.bss` / weak-undef relocation patching, and `--pre-opt` `name` custom-section emission.
 
 use std::collections::BTreeMap;
@@ -72,7 +72,7 @@ fn read_name_section(bytes: &[u8]) -> Option<BTreeMap<u32, String>> {
 
 /// Builds a valid `--emit-relocs` fixture exercising:
 /// - `call_indirect` type-matching a chunk-only `Future::poll` callback in table slot 2
-/// - a single data segment holding two adjacent `DefinedDataSymbol`s (`0..4` main, `4..8` alpha)
+/// - separate per-symbol data segments (as emitted under `--no-merge-data-segments`) for `main` vs `alpha`
 /// - linker-synthesized (`symbol: None`) & `.bss` (`index >= data_segments.len()`) `MemoryAddr`s
 /// - `UNDEFINED | BINDING_WEAK` function symbol in `TableIndexSleb` / `TableIndexI32`
 /// - an input `name` custom section supplying a fallback name for a function unnamed in `linking`
@@ -141,11 +141,11 @@ fn build_reachability_fixture() -> Vec<u8> {
     // Symbol table indices (func 6 intentionally omitted from `linking` to test `name` fallback!):
     // 0: weak_missing (func 0, UNDEFINED | BINDING_WEAK = 0x11)
     // 1..=5: defined funcs 1..=5
-    // 6: main_sub (data seg 0, off 0, size 4)
-    // 7: alpha_sub (data seg 0, off 4, size 4)
+    // 6: main_data (data seg 0, off 0, size 12)
+    // 7: alpha_data (data seg 1, off 0, size 4)
     // 8: __heap_base (data, UNDEFINED / symbol: None)
     // 9: bss_once_lock (data seg 5 >= data_segments.len(), off 0, size 8)
-    let (sym_weak, sym_main_sub, sym_alpha_sub, sym_heap_base, sym_bss) = (0u32, 6, 7, 8, 9);
+    let (sym_weak, sym_main_data, sym_alpha_data, sym_heap_base, sym_bss) = (0u32, 6, 7, 8, 9);
 
     let code_ord = section_ord;
     let mut sec_code = Vec::new();
@@ -156,11 +156,11 @@ fn build_reachability_fixture() -> Vec<u8> {
     {
         let mut b = vec![0x00];
         let mut r = Vec::new();
-        // Push arg 7, then load table slot from main_sub (addr 1024), then call_indirect type 1
+        // Push arg 7, then load table slot from main_data (addr 1024), then call_indirect type 1
         b.extend_from_slice(&[0x41, 0x07, 0x41]);
-        let o_main_sub = b.len();
+        let o_main_data = b.len();
         b.extend_from_slice(&encode_sleb128_i32_padded5(1024));
-        r.push((4, o_main_sub, sym_main_sub, Some(0))); // MemoryAddrSleb
+        r.push((4, o_main_data, sym_main_data, Some(0))); // MemoryAddrSleb
         b.extend_from_slice(&[0x28, 0x02, 0x00, 0x11]); // i32.load -> slot 1, call_indirect
         let o_ty = b.len();
         b.extend_from_slice(&encode_uleb128_u32_padded5(1));
@@ -194,13 +194,13 @@ fn build_reachability_fixture() -> Vec<u8> {
     }
     // Func 2: main_poll(x) -> x + 1
     push_body(&mut sec_code, &mut code_relocs, &[0x00, 0x20, 0x00, 0x41, 0x01, 0x6A, 0x0B], &[]);
-    // Func 3: split_alpha() -> load(alpha_sub)
+    // Func 3: split_alpha() -> load(alpha_data at 2048)
     {
         let mut b = vec![0x00, 0x41];
         let o = b.len();
-        b.extend_from_slice(&encode_sleb128_i32_padded5(1028));
+        b.extend_from_slice(&encode_sleb128_i32_padded5(2048));
         b.extend_from_slice(&[0x28, 0x02, 0x00, 0x0B]);
-        push_body(&mut sec_code, &mut code_relocs, &b, &[(4, o, sym_alpha_sub, Some(0))]);
+        push_body(&mut sec_code, &mut code_relocs, &b, &[(4, o, sym_alpha_data, Some(0))]);
     }
     // Func 4: chunk_poll(x) -> x + chunk_poll_helper()
     {
@@ -218,31 +218,41 @@ fn build_reachability_fixture() -> Vec<u8> {
     write_section(10, &sec_code, &mut wasm);
     section_ord += 1;
 
-    // Data section: 1 active segment at 1024 (16 bytes):
-    //   0..4:  TableIndexI32 -> main_poll (sym 2, slot 1)       [inside main_sub 0..4]
-    //   4..8:  TableIndexI32 -> chunk_poll (sym 4, slot 2)      [inside alpha_sub 4..8]
-    //   8..12: MemoryAddrI32 -> __heap_base (pre-linked 65536)  [kept verbatim]
-    //   12..16: TableIndexI32 -> weak_missing (sym 0 -> slot 0) [patched to 0]
+    // Data section: 2 separate active segments (as produced under --no-merge-data-segments):
+    //   seg 0 at 1024 (main_data, 12 bytes):
+    //     0..4:  TableIndexI32 -> main_poll (sym 2, slot 1)
+    //     4..8:  MemoryAddrI32 -> __heap_base (pre-linked 65536, kept verbatim)
+    //     8..12: TableIndexI32 -> weak_missing (sym 0 -> slot 0)
+    //   seg 1 at 2048 (alpha_data, 4 bytes):
+    //     0..4:  TableIndexI32 -> chunk_poll (sym 4, slot 2)
     let data_ord = section_ord;
     let mut sec_data = Vec::new();
-    write_uleb128_u32(1, &mut sec_data);
+    write_uleb128_u32(2, &mut sec_data);
+    // Segment 0: main_data
     sec_data.push(0x00);
     sec_data.push(0x41);
     write_sleb128_i64(1024, &mut sec_data);
     sec_data.push(0x0B);
-    write_uleb128_u32(16, &mut sec_data);
-    let data_base = sec_data.len();
+    write_uleb128_u32(12, &mut sec_data);
+    let seg0_base = sec_data.len();
     sec_data.extend_from_slice(&1u32.to_le_bytes());
-    sec_data.extend_from_slice(&2u32.to_le_bytes());
     sec_data.extend_from_slice(&65536u32.to_le_bytes());
     sec_data.extend_from_slice(&77u32.to_le_bytes());
+    // Segment 1: alpha_data
+    sec_data.push(0x00);
+    sec_data.push(0x41);
+    write_sleb128_i64(2048, &mut sec_data);
+    sec_data.push(0x0B);
+    write_uleb128_u32(4, &mut sec_data);
+    let seg1_base = sec_data.len();
+    sec_data.extend_from_slice(&2u32.to_le_bytes());
     write_section(11, &sec_data, &mut wasm);
 
     let data_relocs = vec![
-        (2u8, data_base as u32, 2u32, None),
-        (2u8, (data_base + 4) as u32, 4u32, None),
-        (5u8, (data_base + 8) as u32, sym_heap_base, Some(0)),
-        (2u8, (data_base + 12) as u32, sym_weak, None),
+        (2u8, seg0_base as u32, 2u32, None),
+        (5u8, (seg0_base + 4) as u32, sym_heap_base, Some(0)),
+        (2u8, (seg0_base + 8) as u32, sym_weak, None),
+        (2u8, seg1_base as u32, 4u32, None),
     ];
 
     // Linking symbol table (10 symbols: 0..=9; func 6 has no linking symbol so input `name` is its only name!)
@@ -266,19 +276,19 @@ fn build_reachability_fixture() -> Vec<u8> {
         write_uleb128_u32(idx, &mut symtab);
         write_str(name, &mut symtab);
     }
-    // 7: main_sub (seg 0, off 0, size 4)
+    // 6: main_data (seg 0, off 0, size 12)
     symtab.push(1);
     write_uleb128_u32(0, &mut symtab);
-    write_str("main_sub", &mut symtab);
+    write_str("main_data", &mut symtab);
     write_uleb128_u32(0, &mut symtab);
     write_uleb128_u32(0, &mut symtab);
-    write_uleb128_u32(4, &mut symtab);
-    // 8: alpha_sub (seg 0, off 4, size 4)
+    write_uleb128_u32(12, &mut symtab);
+    // 7: alpha_data (seg 1, off 0, size 4)
     symtab.push(1);
     write_uleb128_u32(0, &mut symtab);
-    write_str("alpha_sub", &mut symtab);
+    write_str("alpha_data", &mut symtab);
+    write_uleb128_u32(1, &mut symtab);
     write_uleb128_u32(0, &mut symtab);
-    write_uleb128_u32(4, &mut symtab);
     write_uleb128_u32(4, &mut symtab);
     // 9: __heap_base (UNDEFINED = 0x10 -> DefinedDataSymbol is None)
     symtab.push(1);
@@ -308,22 +318,24 @@ fn build_reachability_fixture() -> Vec<u8> {
 }
 
 #[test]
-fn call_indirect_type_match_and_data_subslice_do_not_pull_chunk_body_into_main() {
+fn call_indirect_type_match_and_per_segment_data_do_not_pull_chunk_body_into_main() {
     let wasm = build_reachability_fixture();
     let parsed = parse_wasm_module(&wasm).expect("parse fixture");
     let plan = build_split_plan(&parsed).expect("build split plan");
 
-    // Main owns main_entry(1), main_poll(2), and orphan_cb(6); NEVER split_alpha(3), chunk_poll(4), or chunk_poll_helper(5)!
+    // Main owns main_entry(1), main_poll(2), orphan_cb(6), and seg 0; NEVER split_alpha(3), chunk_poll(4), chunk_poll_helper(5), or seg 1!
     assert!(plan.main.defined_funcs.contains(&1));
     assert!(plan.main.defined_funcs.contains(&2));
     assert!(plan.main.defined_funcs.contains(&6), "orphan_table must retain unreferenced active table targets in Main");
     assert!(!plan.main.defined_funcs.contains(&4), "type-matching chunk_poll must NOT be pulled into Main");
     assert!(!plan.main.defined_funcs.contains(&5), "chunk_poll_helper must NOT be pulled into Main");
+    assert_eq!(plan.main.data_segments, vec![0]);
 
     let alpha = plan.chunks.iter().find(|c| c.owner == Owner::Chunk("alpha".into())).expect("alpha chunk");
     assert!(alpha.defined_funcs.contains(&3));
-    assert!(alpha.defined_funcs.contains(&4), "alpha_sub data sub-slice must retain chunk_poll in alpha");
+    assert!(alpha.defined_funcs.contains(&4), "alpha_data segment must retain chunk_poll in alpha");
     assert!(alpha.defined_funcs.contains(&5), "chunk_poll_helper must stay in alpha");
+    assert_eq!(alpha.data_segments, vec![1]);
 }
 
 #[test]
@@ -362,8 +374,8 @@ fn linker_synthesized_bss_and_weak_undef_relocs_preserve_linked_bytes_and_slot_z
     assert!(i32_consts.contains(&(0, 6)), "UNDEFINED|WEAK table slot resolves to 0 with 5-byte LEB width: {i32_consts:?}");
 
     let seg = &data_payloads[0];
-    assert_eq!(&seg[8..12], &65536u32.to_le_bytes(), "reloc.DATA __heap_base keeps linked bytes");
-    assert_eq!(&seg[12..16], &0u32.to_le_bytes(), "reloc.DATA UNDEFINED|WEAK resolves to slot 0");
+    assert_eq!(&seg[4..8], &65536u32.to_le_bytes(), "reloc.DATA __heap_base keeps linked bytes");
+    assert_eq!(&seg[8..12], &0u32.to_le_bytes(), "reloc.DATA UNDEFINED|WEAK resolves to slot 0");
 }
 
 #[test]
