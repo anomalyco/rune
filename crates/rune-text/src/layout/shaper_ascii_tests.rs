@@ -875,3 +875,6 @@ fn large_ascii_run_warms_immediately_on_first_edit_and_survives_layout_cx_reset(
     );
     assert!(!ts.has_unresolved_fallback);
 }
+
+#[path = "shaper_ascii_reuse_tests.rs"]
+mod reuse;
