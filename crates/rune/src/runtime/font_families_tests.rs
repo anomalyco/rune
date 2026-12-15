@@ -683,8 +683,11 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
     //    large width expansion) while leaving `commit.dirty == false` so `follow_font_families`
     //    schedules a relayout-only commit (`text_epoch_behind`). Pass 1 runs `Relayout`, sees the
     //    widened `target` box, and `settle_layout_reads` re-runs `view()` in Pass 2.
+    const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
     let deterministic_ts = TextSystem::with_config(
         FontConfig::new()
+            .fonts(&[INTER, PLEX])
             .families("Inter", "IBM Plex Mono")
             .system_fonts(false),
     );
