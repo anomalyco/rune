@@ -179,27 +179,24 @@ impl RuntimeCore {
     }
 
     /// Resolves the scroll viewport `(viewport_idx, horizontal)` that owns anchored restoration of
-    /// mounted node `i`. `TextHighlight` and `CenterSnapped` targets are vertical-only; otherwise
-    /// items inside a horizontal virtual list (or a horizontal-only viewport) target the X axis.
-    fn anchor_viewport_for(&self, i: usize, vertical_only: bool) -> Option<(usize, bool)> {
+    /// mounted node `i`. `Tx::scroll_key_to` and `Tx::scroll_key_center_at` stay strictly vertical
+    /// (skipping nested horizontal-only scrollers); `Tx::scroll_to_anchor` targets the X axis only
+    /// when `i` sits inside a horizontal `VirtualList` (`El::virtual_cols`).
+    fn anchor_viewport_for(&self, i: usize, allow_horiz_virtual: bool) -> Option<(usize, bool)> {
         let mut in_horiz_virtual = false;
         for p in std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()) {
             let n = &self.tree.nodes[p];
-            if !vertical_only
+            if allow_horiz_virtual
                 && n.virtual_list()
                 && self.commit.virtuals.get(n.path.as_str()).is_some_and(|vl| vl.horizontal)
             {
                 in_horiz_virtual = true;
             }
             if n.scroll.is_none() { continue; }
-            if vertical_only {
-                if n.scroll_axes.y() { return Some((p, false)); }
-            } else if in_horiz_virtual {
+            if in_horiz_virtual {
                 if n.scroll_axes.x() { return Some((p, true)); }
             } else if n.scroll_axes.y() {
                 return Some((p, false));
-            } else if n.scroll_axes.x() {
-                return Some((p, true));
             }
         }
         None
@@ -212,6 +209,7 @@ impl RuntimeCore {
     /// mounts it, and is placed again from its laid-out geometry once it has (`scroll_to_offsets`).
     pub(super) fn anchor_offset(&self, key: &str, at: f64, mode: offset::ScrollKeyAnchor) -> Option<(usize, bool, f64)> {
         let center = mode == offset::ScrollKeyAnchor::CenterSnapped;
+        let allow_horiz_virtual = mode == offset::ScrollKeyAnchor::Anchor;
         let found = |scope: Option<&str>, key: &str| {
             self.live_named(scope, key)
                 .map(|i| {
@@ -232,7 +230,7 @@ impl RuntimeCore {
             key.rmatch_indices('/').find_map(|(at, _)| found(Some(&key[..at]), &key[at + 1..]))
         });
         if let Some((i, is_hl, y)) = target {
-            let (v, horiz) = self.anchor_viewport_for(i, center || is_hl)?;
+            let (v, horiz) = self.anchor_viewport_for(i, allow_horiz_virtual && !is_hl)?;
             if horiz {
                 let (n, vn) = (&self.tree.nodes[i], &self.tree.nodes[v]);
                 let start = match vn.flow() {
@@ -250,7 +248,7 @@ impl RuntimeCore {
         // A row or column that isn't mounted stands where the estimates put it; the jump mounts
         // it and `scroll_to_offsets` places the item or `mark` once it has.
         let (list, index) = self.resolve_virtual_row(None, key)?;
-        if center && list.horizontal { return None; }
+        if list.horizontal && !allow_horiz_virtual { return None; }
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let axes = self.tree.nodes[v].scroll_axes;
         if if list.horizontal { !axes.x() } else { !axes.y() } { return None; }

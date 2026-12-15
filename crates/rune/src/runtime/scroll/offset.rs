@@ -8,8 +8,11 @@ use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollKeyAnchor {
     None,
-    /// Place the target's top `y` points below the viewport's top (`Tx::scroll_key_to`).
+    /// Place the target's top `y` points below the vertical viewport's top (`Tx::scroll_key_to`).
     Top,
+    /// Restore a captured [`crate::ScrollAnchor`] (`Tx::scroll_to_anchor`): vertical on Y, and
+    /// horizontal `VirtualList` (`El::virtual_cols`) items on X.
+    Anchor,
     /// Place the target's vertical midpoint (for a `TextHighlight`, its inline font-metric box
     /// `[baseline - ascent, baseline + descent]`) `y` points below the viewport's top, snapped to
     /// whole device pixels (`Tx::scroll_key_center_at`).

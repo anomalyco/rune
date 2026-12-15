@@ -712,3 +712,74 @@ fn live_only_zero_rebuild_pre_commit_unmount_and_app_lifecycle() {
     assert_eq!(rt_quit.state.on_quit, want_quit);
     assert_eq!(rt_quit.state.on_close, want_quit);
 }
+
+#[test]
+fn nested_horizontal_scroller_keeps_scroll_key_to_vertical_and_virtual_cols_anchor_horizontal() {
+    #[derive(Default)]
+    struct NestedState {
+        anchors: Vec<ScrollAnchor>,
+    }
+
+    fn nested_view(_: &NestedState, _: &mut Cx<NestedState>) -> El {
+        col().size(160.0, 120.0).child(
+            col().key("vscroll").size(160.0, 120.0).scroll(ScrollSpec { stick_bottom: false })
+                .child(el().w_full().h(180.0))
+                .child(
+                    row().key("hscroll").size(160.0, 60.0).scroll_x()
+                        .child(el().key("plain-card").size(80.0, 60.0))
+                        .child(
+                            row().key("nested-cols").h_full().virtual_cols(
+                                40,
+                                50.0,
+                                |_: &NestedState, i| format!("ncol-{i}").into(),
+                                |_: &NestedState, _| el().size(50.0, 60.0),
+                            ),
+                        ),
+                )
+                .child(el().w_full().h(300.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(NestedState::default(), nested_view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_x("hscroll", 40.0));
+    rt.frame(0.0);
+    assert!((scroll_x(&rt, "hscroll") - 40.0).abs() < 1e-3);
+
+    // 1. Tx::scroll_key_to on a child inside the nested horizontal-only scroller MUST skip the
+    //    horizontal scroller and scroll the outer vertical viewport (y = 180 - 20 = 160).
+    rt.update(|_, tx| tx.scroll_key_to("plain-card", 20.0));
+    rt.frame(0.0);
+    assert!((scroll_y(&rt, "vscroll") - 160.0).abs() < 1e-3, "got vscroll={}", scroll_y(&rt, "vscroll"));
+    assert!((scroll_x(&rt, "hscroll") - 40.0).abs() < 1e-3, "scroll_key_to must not move hscroll");
+
+    // 2. Even on a mounted virtual_cols child ("ncol-2"), Tx::scroll_key_to stays vertical (y = 150).
+    rt.update(|_, tx| tx.scroll_key_to("ncol-2", 30.0));
+    rt.frame(0.0);
+    assert!((scroll_y(&rt, "vscroll") - 150.0).abs() < 1e-3, "got vscroll={}", scroll_y(&rt, "vscroll"));
+    assert!((scroll_x(&rt, "hscroll") - 40.0).abs() < 1e-3, "scroll_key_to must not move hscroll");
+
+    // 3. Tx::scroll_to_anchor on the nested virtual_cols restores horizontally (even when unmounted)
+    //    without disturbing the outer vertical viewport.
+    //    ncol starts at 80 + 50*i -> at x=1500: ncol-28 (1480) -> -20.0, ncol-29 (1530) -> +30.0.
+    rt.update(|_, tx| tx.scroll_to_x("hscroll", 1500.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.read_anchors("nested-cols", 2, |s: &mut NestedState, a, _| s.anchors = a));
+    assert_eq!(
+        rt.state.anchors,
+        vec![
+            ScrollAnchor::from_viewport_offset("ncol-28", -20.0),
+            ScrollAnchor::from_viewport_offset("ncol-29", 30.0),
+        ],
+    );
+    let fallback = rt.state.anchors[1].clone();
+    rt.update(|_, tx| tx.scroll_to_x("hscroll", 0.0));
+    rt.frame(0.0);
+    assert!(rt.presented("ncol-29").is_none(), "ncol-29 unmounted before restore");
+    rt.update(move |_, tx| tx.scroll_to_anchor(fallback));
+    rt.frame(0.0);
+    assert!((scroll_x(&rt, "hscroll") - 1500.0).abs() < 1e-3, "got hscroll={}", scroll_x(&rt, "hscroll"));
+    assert!((scroll_y(&rt, "vscroll") - 150.0).abs() < 1e-3, "scroll_to_anchor must not move vscroll");
+    let (ncol_rect, _) = rt.presented("ncol-29").expect("ncol-29 mounted after restore");
+    assert!((ncol_rect[0] - 30.0).abs() < 1e-3, "expected ncol-29 at x=+30.0, got {}", ncol_rect[0]);
+}
