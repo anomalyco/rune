@@ -7,7 +7,9 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use rune_core::time::{Instant, now};
 
 use objc2::ffi::{
     OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject,
@@ -19,7 +21,7 @@ use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, define_class, 
 use objc2_app_kit::{NSView, NSWindow};
 use objc2_foundation::{NSArray, NSObject, NSPoint};
 
-use crate::{ActionHandler, ActivationHandler, TreeUpdate};
+use crate::{A11yTree, ActionHandler, ActivationHandler, BridgeChangeHandler, SharedA11yTree, TreeUpdate};
 
 use super::adapter::Adapter;
 use super::event::QueuedEvents;
@@ -182,7 +184,7 @@ pub(crate) fn note_ax_query(slot: &AtomicU64) {
     if in_internal_notification() {
         return;
     }
-    let epoch = *AX_QUERY_EPOCH.get_or_init(Instant::now);
+    let epoch = *AX_QUERY_EPOCH.get_or_init(now);
     let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64;
     slot.store(ms + 1, Ordering::Release);
 }
@@ -454,6 +456,27 @@ impl SubclassingAdapter {
     ) -> Option<QueuedEvents> {
         let mut state = self.associated.ivars().state.borrow_mut();
         state.adapter.update_if_active(update_factory)
+    }
+
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        let mut state = self.associated.ivars().state.borrow_mut();
+        state
+            .adapter
+            .commit_shared_full(shared, apply_reset, apply_diff)
+    }
+
+    pub fn commit_shared_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        let mut state = self.associated.ivars().state.borrow_mut();
+        state.adapter.commit_shared_delta(shared, apply)
     }
 
     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {

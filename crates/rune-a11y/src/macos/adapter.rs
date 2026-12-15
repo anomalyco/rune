@@ -15,8 +15,9 @@ use objc2_app_kit::NSView;
 use objc2_foundation::{NSArray, NSObject, NSPoint};
 
 use crate::{
-    A11yTree, ActionHandler, ActionRequest, ActivationHandler, FilterResult, Node, NodeId, Role,
-    TreeId, TreeInfo, TreeUpdate, UpdateKind, common_filter as filter,
+    A11yTree, ActionHandler, ActionRequest, ActivationHandler, BridgeChangeHandler, FilterResult,
+    NoopChangeHandler, Node, NodeId, Role, SharedA11yTree, TreeId, TreeInfo, TreeUpdate,
+    UpdateKind, common_filter as filter,
 };
 
 use super::context::{ActionHandlerNoMut, ActionHandlerWrapper, Context};
@@ -141,7 +142,7 @@ impl Adapter {
                     placeholder_context.mtm,
                     Arc::clone(&self.last_ax_query_ms),
                 );
-                let result = context.tree.borrow().focus().map(|node| {
+                let result = context.read_tree().focus().map(|node| {
                     QueuedEvents::new(Rc::clone(&context), vec![focus_event(node.id())])
                 });
                 self.state = State::Active(context);
@@ -149,8 +150,83 @@ impl Adapter {
             }
             State::Active(context) => {
                 let mut event_generator = EventGenerator::new(context.clone());
-                let mut tree = context.tree.borrow_mut();
+                let mut tree = context.write_tree();
                 tree.apply_update(update_factory(), &mut event_generator);
+                Some(event_generator.into_result())
+            }
+        }
+    }
+
+    /// Commits a full tree build directly onto `shared`, adopting `shared` in `O(1)` on
+    /// `Placeholder -> Active` or diffing in place when already `Active`.
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        match &self.state {
+            State::Inactive { .. } => {
+                apply_reset(&mut shared.write());
+                None
+            }
+            State::Placeholder {
+                placeholder_context,
+                is_view_focused,
+                action_handler,
+            } => {
+                {
+                    let mut tree = shared.write();
+                    apply_reset(&mut tree);
+                    tree.set_host_focused(*is_view_focused);
+                }
+                let context = Context::with_shared_tree(
+                    placeholder_context.view.clone(),
+                    shared.clone(),
+                    Rc::clone(action_handler),
+                    placeholder_context.mtm,
+                    Arc::clone(&self.last_ax_query_ms),
+                );
+                let result = context.read_tree().focus().map(|node| {
+                    QueuedEvents::new(Rc::clone(&context), vec![focus_event(node.id())])
+                });
+                self.state = State::Active(context);
+                result
+            }
+            State::Active(context) => {
+                if !context.tree.ptr_eq(shared) {
+                    *shared = context.tree.clone();
+                }
+                let mut event_generator = EventGenerator::new(context.clone());
+                {
+                    let mut tree = context.write_tree();
+                    apply_diff(&mut tree, &mut event_generator);
+                }
+                Some(event_generator.into_result())
+            }
+        }
+    }
+
+    /// Commits an incremental, scroll-only, or focus-only transaction directly onto `shared`.
+    pub fn commit_shared_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        match &self.state {
+            State::Inactive { .. } | State::Placeholder { .. } => {
+                apply(&mut shared.write(), &mut NoopChangeHandler);
+                None
+            }
+            State::Active(context) => {
+                if !context.tree.ptr_eq(shared) {
+                    *shared = context.tree.clone();
+                }
+                let mut event_generator = EventGenerator::new(context.clone());
+                {
+                    let mut tree = context.write_tree();
+                    apply(&mut tree, &mut event_generator);
+                }
                 Some(event_generator.into_result())
             }
         }
@@ -167,7 +243,7 @@ impl Adapter {
             }
             State::Active(context) => {
                 let mut event_generator = EventGenerator::new(context.clone());
-                let mut tree = context.tree.borrow_mut();
+                let mut tree = context.write_tree();
                 tree.update_host_focus(is_focused, &mut event_generator);
                 Some(event_generator.into_result())
             }
@@ -314,7 +390,7 @@ impl Adapter {
         activation_handler: &mut H,
     ) -> *mut NSArray<NSObject> {
         let context = self.get_or_init_context(activation_handler);
-        let tree = context.tree.borrow();
+        let tree = context.read_tree();
         let node = tree.root();
         let platform_nodes = if filter(&node) == FilterResult::Include {
             vec![Retained::into_super(Retained::into_super(
@@ -338,7 +414,7 @@ impl Adapter {
         activation_handler: &mut H,
     ) -> *mut NSObject {
         let context = self.get_or_init_context(activation_handler);
-        let tree = context.tree.borrow();
+        let tree = context.read_tree();
         if let Some(node) = tree.focus()
             && can_be_focused(&node)
         {
@@ -365,7 +441,7 @@ impl Adapter {
             return null_mut();
         };
         let context = self.get_or_init_context(activation_handler);
-        let tree = context.tree.borrow();
+        let tree = context.read_tree();
         let root = tree.root();
         let point = from_ns_point(&view, &root, point);
         let node = root.node_at_point(point, &filter).unwrap_or(root);

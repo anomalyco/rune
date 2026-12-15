@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Formatter};
 use std::sync::{
-    Arc, Mutex, RwLock, RwLockReadGuard, Weak,
+    Arc, Mutex, RwLockReadGuard, RwLockWriteGuard, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -10,7 +10,7 @@ use rune_core::fx::FxHashMap;
 use windows::Win32::Foundation::HWND;
 use windows::core::{ComObject, IUnknownImpl, Result};
 
-use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, TreeId};
+use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, SharedA11yTree, TreeId};
 
 use super::node::PlatformNode;
 use super::util::{client_top_left, element_not_available, upgrade};
@@ -133,7 +133,7 @@ impl PlatformNodesCache {
 
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
-    pub(crate) tree: RwLock<A11yTree>,
+    pub(crate) tree: SharedA11yTree,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
     pub(crate) action_batch_handler: Option<ActionBatchHandler>,
@@ -176,7 +176,7 @@ impl Context {
     ) -> Arc<Self> {
         Arc::new(Self {
             hwnd,
-            tree: RwLock::new(tree),
+            tree: SharedA11yTree::new(tree),
             action_handler,
             scroll_offset_handler,
             action_batch_handler,
@@ -243,7 +243,11 @@ impl Context {
     }
 
     pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, A11yTree> {
-        self.tree.read().unwrap_or_else(|e| e.into_inner())
+        self.tree.read()
+    }
+
+    pub(crate) fn write_tree(&self) -> RwLockWriteGuard<'_, A11yTree> {
+        self.tree.write()
     }
 
     pub(crate) fn client_top_left(&self) -> Point {

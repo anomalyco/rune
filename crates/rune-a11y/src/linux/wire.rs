@@ -452,7 +452,7 @@ pub(crate) struct WindowBounds {
 impl WindowBounds {
     pub(crate) fn new(_outer: Rect, inner: Rect) -> Self { Self { inner } }
 
-    pub(crate) fn accesskit_point_to_atspi_point(
+    pub(crate) fn tree_point_to_atspi_point(
         &self,
         point: Point,
         parent: Option<NodeRef<'_>>,
@@ -462,7 +462,7 @@ impl WindowBounds {
         Point::new(origin.x + point.x, origin.y + point.y)
     }
 
-    pub(crate) fn atspi_point_to_accesskit_point(
+    pub(crate) fn atspi_point_to_tree_point(
         &self,
         point: Point,
         parent: Option<NodeRef<'_>>,

@@ -929,3 +929,62 @@ fn text_run_and_generic_container_updates_propagate_deduped_text_changed() {
         vec![QueuedEvent::TextChanged { virtual_view_id: input_vvid, old: "hey there".into(), new: "hey ".into() }]
     );
 }
+
+#[test]
+fn adapter_commit_shared_adopts_tree_and_emits_deltas() {
+    use crate::{DetachMode, SharedA11yTree};
+
+    struct PendingActivation;
+    impl ActivationHandler for PendingActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            None
+        }
+    }
+
+    let mut adapter = Adapter::default();
+    let mut act = PendingActivation;
+    adapter.activate_for_test(&mut act);
+    assert!(adapter.active_tree().is_none());
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Run");
+
+    let mut shared = SharedA11yTree::empty();
+    let events = adapter.commit_shared_full(
+        &mut shared,
+        &mut |tree| {
+            tree.reset_full_with_prints(
+                TreeInfo::new(NodeId(0)),
+                TreeId::ROOT,
+                NodeId(1),
+                1,
+                vec![(NodeId(0), root.clone(), 1), (NodeId(1), btn.clone(), 2)],
+            );
+        },
+        &mut |_tree, _handler| unreachable!("Placeholder must use apply_reset"),
+    );
+    assert!(events.is_some());
+    assert!(adapter.active_tree().is_some_and(|t| t.ptr_eq(&shared)));
+    assert_eq!(adapter.focus_node_id(), Some(NodeId(1)));
+
+    let mut btn2 = Node::new(Role::Button);
+    btn2.set_label("Stop");
+    let delta_events = adapter.commit_shared_delta(&mut shared, &mut |tree, handler| {
+        tree.transact(
+            UpdateKind::Incremental,
+            DetachMode::Explicit,
+            NodeId(1),
+            |tx| {
+                let _ = tx.upsert(NodeId(1), btn2.clone(), 3, 2, false);
+            },
+            handler,
+        );
+    });
+    assert!(delta_events.is_some());
+    assert_eq!(
+        shared.read().entry(NodeId(1)).unwrap().node.label(),
+        Some("Stop")
+    );
+}

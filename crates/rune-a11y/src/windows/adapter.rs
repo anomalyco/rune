@@ -16,8 +16,9 @@ use windows::{
 };
 
 use crate::{
-    A11yTree, ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Role, TreeId,
-    TreeInfo, TreeUpdate, UpdateKind,
+    A11yTree, ActionHandler, ActionRequest, ActivationHandler, BridgeChangeHandler,
+    NoopChangeHandler, Node, NodeId, Role, SharedA11yTree, TreeId, TreeInfo, TreeUpdate,
+    UpdateKind,
 };
 
 use super::changes::{
@@ -156,7 +157,7 @@ impl Adapter {
                 let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().is_host_focused();
                 let tree = A11yTree::new(update_factory(), is_window_focused);
-                *context.tree.write().unwrap_or_else(|e| e.into_inner()) = tree;
+                *context.write_tree() = tree;
                 context.clear_pending_scroll_offsets();
                 context.is_placeholder.store(false, Ordering::SeqCst);
                 let result = context
@@ -173,10 +174,93 @@ impl Adapter {
             }
             State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
-                let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
+                let mut tree = context.write_tree();
                 tree.apply_update(update_factory(), &mut handler);
                 context.clear_pending_scroll_offsets();
                 handler.finish(&tree);
+                Some(QueuedEvents(handler.queue))
+            }
+        }
+    }
+
+    /// Commits a full tree build directly onto the shared [`A11yTree`], binding `*shared` to
+    /// the live COM `Context`'s `SharedA11yTree` on `Placeholder -> Active`.
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        match &self.state {
+            State::Inactive { .. } => {
+                apply_reset(&mut shared.write());
+                None
+            }
+            State::Placeholder {
+                context,
+                activated_at,
+            } => {
+                let activated_at = *activated_at;
+                *shared = context.tree.clone();
+                {
+                    let mut tree = context.write_tree();
+                    let is_window_focused = tree.is_host_focused();
+                    apply_reset(&mut tree);
+                    tree.set_host_focused(is_window_focused);
+                }
+                context.clear_pending_scroll_offsets();
+                context.is_placeholder.store(false, Ordering::SeqCst);
+                let result = context
+                    .read_tree()
+                    .focus()
+                    .and_then(|node| focus_event(context, node.id()))
+                    .map(|ev| QueuedEvents(vec![ev]));
+                let context = Arc::clone(context);
+                self.state = State::Active {
+                    context,
+                    activated_at,
+                };
+                result
+            }
+            State::Active { context, .. } => {
+                if !context.tree.ptr_eq(shared) {
+                    *shared = context.tree.clone();
+                }
+                let mut handler = AdapterChangeHandler::new(context);
+                {
+                    let mut tree = context.write_tree();
+                    apply_diff(&mut tree, &mut handler);
+                    context.clear_pending_scroll_offsets();
+                    handler.finish(&tree);
+                }
+                Some(QueuedEvents(handler.queue))
+            }
+        }
+    }
+
+    /// Commits an incremental, scroll-only, or focus-only transaction directly onto `shared`.
+    /// Refuses to feed an incremental delta into a `Placeholder` COM context.
+    pub fn commit_shared_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        match &self.state {
+            State::Inactive { .. } | State::Placeholder { .. } => {
+                apply(&mut shared.write(), &mut NoopChangeHandler);
+                None
+            }
+            State::Active { context, .. } => {
+                if !context.tree.ptr_eq(shared) {
+                    *shared = context.tree.clone();
+                }
+                let mut handler = AdapterChangeHandler::new(context);
+                {
+                    let mut tree = context.write_tree();
+                    apply(&mut tree, &mut handler);
+                    context.clear_pending_scroll_offsets();
+                    handler.finish(&tree);
+                }
                 Some(QueuedEvents(handler.queue))
             }
         }
@@ -193,7 +277,7 @@ impl Adapter {
             }
             State::Placeholder { context, .. } | State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
-                let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
+                let mut tree = context.write_tree();
                 tree.update_host_focus(is_focused, &mut handler);
                 Some(QueuedEvents(handler.queue))
             }

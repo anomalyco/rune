@@ -48,15 +48,14 @@ fn make_context(update: TreeUpdate) -> Rc<Context> {
 
 fn collect_events(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
     let mut events_gen = EventGenerator::new(Rc::clone(ctx));
-    ctx.tree
-        .borrow_mut()
+    ctx.write_tree()
         .apply_update(update, &mut events_gen);
     events_gen.into_result().events
 }
 
 fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
     let events = collect_events(ctx, update);
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
         events
         .into_iter()
         .filter_map(|ev| match ev {
@@ -77,7 +76,7 @@ fn text_selection_changes(
     update: TreeUpdate,
 ) -> Vec<(NodeId, TextSelectionChange)> {
     let events = collect_events(ctx, update);
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
         events
         .into_iter()
         .filter_map(|ev| match ev {
@@ -709,7 +708,7 @@ fn long_text_selection_and_edit_metadata() {
 #[test]
 fn user_info_dictionary_populates_expected_ax_keys() {
     let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
-    let full_id = ctx.tree.borrow().focus().unwrap().id();
+    let full_id = ctx.read_tree().focus().unwrap().id();
     let platform_node = ctx.get_or_create_platform_node(full_id);
 
     // Selection move dictionary: no AXTextEditType key.

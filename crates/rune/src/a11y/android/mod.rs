@@ -111,13 +111,42 @@ mod bridge {
                 pane_events: Vec::new(),
                 wake_after: None,
             };
+            struct AndroidCommit<'a> {
+                inner: &'a mut rune_a11y::android::Adapter,
+                index: &'a mut AndroidTreeIndex,
+                events: &'a mut Option<QueuedEvents>,
+                pane_events: &'a mut Vec<PaneEvent>,
+            }
+            impl crate::a11y::tree::TreeCommitTarget for AndroidCommit<'_> {
+                fn commit_full(
+                    &mut self,
+                    shared: &mut rune_a11y::SharedA11yTree,
+                    apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+                    apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+                ) {
+                    *self.events = self.inner.commit_shared_full(shared, apply_reset, apply_diff);
+                    *self.pane_events = self.index.sync_shared_and_pane_events(shared.clone());
+                }
+
+                fn commit_delta(
+                    &mut self,
+                    shared: &mut rune_a11y::SharedA11yTree,
+                    apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+                ) {
+                    *self.events = self.inner.commit_shared_delta(shared, apply);
+                    *self.pane_events = self.index.sync_shared_and_pane_events(shared.clone());
+                }
+            }
             for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
                 match effect {
                     Effect::SyncNow => {
-                        if let Some(update) = self.link.update(rt) {
-                            outcome.pane_events = self.index.apply_update_and_pane_events(&update);
-                            outcome.events = self.inner.update_if_active(|| update);
-                        }
+                        let mut commit = AndroidCommit {
+                            inner: &mut self.inner,
+                            index: &mut self.index,
+                            events: &mut outcome.events,
+                            pane_events: &mut outcome.pane_events,
+                        };
+                        let _ = self.link.sync_in_place(rt, &mut commit);
                     }
                     Effect::WakeAfter { attempt, delay } => {
                         outcome.wake_after = Some((attempt, delay));

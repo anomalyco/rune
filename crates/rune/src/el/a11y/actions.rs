@@ -1,6 +1,6 @@
 //! Accessible shortcut hints, composite container actions and custom actions (`El::shortcut_hint`, `El::on_a11y_action`, `El::a11y_action`).
 
-use crate::accesskit;
+use crate::a11y;
 
 use super::*;
 
@@ -11,7 +11,7 @@ impl El {
         self.cold_mut().a11y.more().shortcut = Some(keys.into());
         self
     }
-    /// Handle assistive-technology actions ([`accesskit::Action`]) sent to descendants that do
+    /// Handle assistive-technology actions ([`a11y::Action`]) sent to descendants that do
     /// not handle them directly.
     ///
     /// Use this on a composite container (`"listbox"`, `"tree"`, `"grid"`, `"table"`, `"menu"`,
@@ -27,7 +27,7 @@ impl El {
     /// let an enclosing `on_a11y_action` handle it.
     ///
     /// ```
-    /// # use rune::{accesskit::Action, col, el, text};
+    /// # use rune::{a11y::Action, col, el, text};
     /// # struct State { selected: String }
     /// col().key("list").role("listbox").label("Files")
     ///     .on_a11y_action(|s: &mut State, key, action, _| {
@@ -41,7 +41,7 @@ impl El {
     /// ```
     pub fn on_a11y_action<S: 'static>(
         mut self,
-        f: impl Fn(&mut S, &str, accesskit::Action, &mut crate::el::Tx) -> bool + 'static,
+        f: impl Fn(&mut S, &str, a11y::Action, &mut crate::el::Tx) -> bool + 'static,
     ) -> Self {
         self.handlers.on_a11y_action = Some(std::rc::Rc::new(move |s, key, action, tx| {
             f(crate::states::downcast::<S>(s), key, action, tx)

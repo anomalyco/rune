@@ -17,11 +17,12 @@ use crate::roles::{
     Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Orientation, Role,
     ScrollUnit, TextSelection,
 };
-use crate::tree::{A11yTree, NodeRef};
+use crate::tree::{A11yTree, BridgeChangeHandler, NodeRef, NoopChangeHandler, SharedA11yTree};
 
 use super::action::{PlatformAction, PlatformActionInner};
 use super::changes::{
     enqueue_focus_event_if_applicable, enqueue_window_content_changed, update_tree,
+    with_change_handler,
 };
 use super::event::{QueuedEvent, QueuedEvents};
 #[cfg(all(target_os = "android", feature = "android"))]
@@ -62,18 +63,20 @@ fn exposed_node_for_virtual_view<'a>(
 enum State {
     #[default]
     Inactive,
-    Placeholder(A11yTree),
-    Active(A11yTree),
+    Placeholder(SharedA11yTree),
+    Active(SharedA11yTree),
 }
 
 impl State {
     fn get_or_init_tree<H: ActivationHandler + ?Sized>(
         &mut self,
         activation_handler: &mut H,
-    ) -> &A11yTree {
+    ) -> SharedA11yTree {
         if matches!(self, Self::Inactive) {
             *self = match activation_handler.request_initial_tree() {
-                Some(initial_state) => Self::Active(A11yTree::new(initial_state, true)),
+                Some(initial_state) => {
+                    Self::Active(SharedA11yTree::new(A11yTree::new(initial_state, true)))
+                }
                 None => {
                     let placeholder_update = TreeUpdate {
                         nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
@@ -82,24 +85,17 @@ impl State {
                         focus: PLACEHOLDER_ROOT_ID,
                         kind: UpdateKind::Full,
                     };
-                    Self::Placeholder(A11yTree::new(placeholder_update, true))
+                    Self::Placeholder(SharedA11yTree::new(A11yTree::new(placeholder_update, true)))
                 }
             };
         }
         match self {
-            Self::Placeholder(tree) | Self::Active(tree) => tree,
+            Self::Placeholder(tree) | Self::Active(tree) => tree.clone(),
             Self::Inactive => unreachable!("state initialized above"),
         }
     }
 
-    fn active_tree(&self) -> Option<&A11yTree> {
-        match self {
-            Self::Active(tree) => Some(tree),
-            Self::Inactive | Self::Placeholder(_) => None,
-        }
-    }
-
-    fn active_tree_mut(&mut self) -> Option<&mut A11yTree> {
+    fn active_shared(&self) -> Option<&SharedA11yTree> {
         match self {
             Self::Active(tree) => Some(tree),
             Self::Inactive | Self::Placeholder(_) => None,
@@ -118,19 +114,25 @@ pub struct Adapter {
 }
 
 impl Adapter {
+    /// Returns a handle to the active canonical [`SharedA11yTree`], if any.
+    #[inline]
+    pub fn active_tree(&self) -> Option<&SharedA11yTree> {
+        self.state.active_shared()
+    }
+
     /// Resolves the active tree [`NodeId`] mapped to `virtual_view_id` in `O(1)` time without
     /// touching JNI.
     #[inline]
     pub fn node_id_for_virtual_view(&self, virtual_view_id: i32) -> Option<NodeId> {
-        let tree = self.state.active_tree()?;
-        Some(exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?.id())
+let tree = self.state.active_shared()?.read();
+        Some(exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)?.id())
     }
 
     /// Resolves the Android virtual view ID currently mapped to `node_id`, if any.
     #[inline]
     pub fn virtual_view_id_for_node(&self, node_id: NodeId) -> Option<i32> {
-        let tree = self.state.active_tree()?;
-        let node = exposed_node(tree, node_id)?;
+let tree = self.state.active_shared()?.read();
+        let node = exposed_node(&tree, node_id)?;
         if node.is_root() {
             return Some(HOST_VIEW_ID);
         }
@@ -140,7 +142,7 @@ impl Adapter {
     /// Returns the active-descendant-resolved focused [`NodeId`] in the active tree, if any.
     #[inline]
     pub fn focus_node_id(&self) -> Option<NodeId> {
-        Some(self.state.active_tree()?.focus_in_tree().id())
+        Some(self.state.active_shared()?.read().focus_in_tree().id())
     }
 
     /// Applies an incremental or full [`TreeUpdate`] if the adapter has been activated by an
@@ -154,25 +156,99 @@ impl Adapter {
             State::Inactive => return None,
             State::Placeholder(_) => {
                 let update = update_factory();
-                if update.tree.is_none() {
-                    return None;
-                }
+                update.tree.as_ref()?;
                 self.node_id_map.clear();
                 let tree = A11yTree::new(update, true);
                 enqueue_window_content_changed(&mut events);
                 if let Some(focus) = tree.focus() {
                     enqueue_focus_event_if_applicable(&mut events, &mut self.node_id_map, &focus);
                 }
-                self.state = State::Active(tree);
+                self.state = State::Active(SharedA11yTree::new(tree));
             }
-            State::Active(tree) => {
+            State::Active(shared) => {
+                let mut tree = shared.write();
                 update_tree(
                     &mut events,
                     &mut self.node_id_map,
                     &mut self.accessibility_focus,
                     &mut self.hover_target,
-                    tree,
+                    &mut tree,
                     update_factory(),
+                );
+            }
+        }
+        (!events.is_empty()).then_some(QueuedEvents(events))
+    }
+
+    /// Commits a full tree build directly onto `shared`, adopting `shared` in `O(1)` on
+    /// `Placeholder -> Active` or diffing in place when already `Active`.
+    pub fn commit_shared_full(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut A11yTree),
+        apply_diff: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        let mut events = Vec::new();
+        match &mut self.state {
+            State::Inactive => {
+                apply_reset(&mut shared.write());
+                return None;
+            }
+            State::Placeholder(_) => {
+                self.node_id_map.clear();
+                {
+                    let mut tree = shared.write();
+                    apply_reset(&mut tree);
+                    tree.set_host_focused(true);
+                }
+                enqueue_window_content_changed(&mut events);
+                if let Some(focus) = shared.read().focus() {
+                    enqueue_focus_event_if_applicable(&mut events, &mut self.node_id_map, &focus);
+                }
+                self.state = State::Active(shared.clone());
+            }
+            State::Active(active) => {
+                if !active.ptr_eq(shared) {
+                    *shared = active.clone();
+                }
+                let mut tree = active.write();
+                with_change_handler(
+                    &mut events,
+                    &mut self.node_id_map,
+                    &mut self.accessibility_focus,
+                    &mut self.hover_target,
+                    &mut tree,
+                    apply_diff,
+                );
+            }
+        }
+        (!events.is_empty()).then_some(QueuedEvents(events))
+    }
+
+    /// Commits an incremental, scroll-only, or focus-only transaction directly onto `shared`.
+    pub fn commit_shared_delta(
+        &mut self,
+        shared: &mut SharedA11yTree,
+        apply: &mut dyn FnMut(&mut A11yTree, &mut dyn BridgeChangeHandler),
+    ) -> Option<QueuedEvents> {
+        let mut events = Vec::new();
+        match &mut self.state {
+            State::Inactive | State::Placeholder(_) => {
+                apply(&mut shared.write(), &mut NoopChangeHandler);
+                return None;
+            }
+            State::Active(active) => {
+                if !active.ptr_eq(shared) {
+                    *shared = active.clone();
+                }
+                let mut tree = active.write();
+                with_change_handler(
+                    &mut events,
+                    &mut self.node_id_map,
+                    &mut self.accessibility_focus,
+                    &mut self.hover_target,
+                    &mut tree,
+                    apply,
                 );
             }
         }
@@ -200,10 +276,15 @@ impl Adapter {
         let Some(jni) = (unsafe { Jni::from_raw(env) }) else {
             return ptr::null_mut();
         };
-        let tree = self.state.get_or_init_tree(activation_handler);
-        let Some(node) = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)
-        else {
-            return ptr::null_mut();
+        let snapshot = {
+            let shared = self.state.get_or_init_tree(activation_handler);
+            let tree = shared.read();
+            let Some(node) =
+                exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)
+            else {
+                return ptr::null_mut();
+            };
+            NodeWrapper(&node).snapshot_node_info(&mut self.node_id_map)
         };
 
         let Some(cls) = jni.find_class(c"android/view/accessibility/AccessibilityNodeInfo") else {
@@ -222,7 +303,7 @@ impl Adapter {
         if !jni.call_void(info.raw(), c"setPackageName", c"(Ljava/lang/CharSequence;)V", &[jvalue { l: pkg.raw() }]) {
             return ptr::null_mut();
         }
-        if !NodeWrapper(&node).populate_node_info(jni, host, &mut self.node_id_map, info.raw()) {
+        if !snapshot.populate_jni(jni, host, info.raw()) {
             return ptr::null_mut();
         }
         let is_a11y_focused = self.accessibility_focus == Some(virtual_view_id);
@@ -250,9 +331,10 @@ impl Adapter {
     ) -> jobject {
         let virtual_view_id = match focus_type {
             FOCUS_INPUT => {
-                let tree = self.state.get_or_init_tree(activation_handler);
+let shared = self.state.get_or_init_tree(activation_handler);
+                let tree = shared.read();
                 let focus_id = tree.focus_in_tree().id();
-                let Some(node) = exposed_node(tree, focus_id) else {
+                let Some(node) = exposed_node(&tree, focus_id) else {
                     return ptr::null_mut();
                 };
                 self.node_id_map.get_or_create_java_id(&node)
@@ -261,8 +343,9 @@ impl Adapter {
                 let Some(id) = self.accessibility_focus else {
                     return ptr::null_mut();
                 };
-                let tree = self.state.get_or_init_tree(activation_handler);
-                if exposed_node_for_virtual_view(tree, &self.node_id_map, id).is_none() {
+                let shared = self.state.get_or_init_tree(activation_handler);
+                let tree = shared.read();
+                if exposed_node_for_virtual_view(&tree, &self.node_id_map, id).is_none() {
                     return ptr::null_mut();
                 }
                 id
@@ -279,10 +362,11 @@ impl Adapter {
         virtual_view_id: i32,
         action: i32,
     ) -> Option<QueuedEvents> {
-        let tree = self.state.active_tree()?;
+let shared = self.state.active_shared()?.clone();
+        let tree = shared.read();
         if action == ACTION_CLEAR_ACCESSIBILITY_FOCUS {
             let valid = self.accessibility_focus == Some(virtual_view_id)
-                || exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)
+                || exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)
                     .is_some();
             if !valid {
                 return None;
@@ -298,7 +382,7 @@ impl Adapter {
                 },
             ]));
         }
-        let node = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?;
+        let node = exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)?;
         let (target_node, target_tree) = tree.locate_node(node.id())?;
         let mut events = Vec::new();
         let request = match action {
@@ -365,6 +449,7 @@ impl Adapter {
             }
             _ => return None,
         };
+        drop(tree);
         action_handler.do_action(request);
         if action == ACTION_CLICK {
             events.push(QueuedEvent::Simple {
@@ -381,13 +466,15 @@ impl Adapter {
         virtual_view_id: i32,
         value: f32,
     ) -> Option<QueuedEvents> {
-        let tree = self.state.active_tree()?;
+        let shared = self.state.active_shared()?.clone();
+        let tree = shared.read();
         let target = self.node_id_map.get(virtual_view_id)?;
-        let node = exposed_node(tree, target)?;
+        let node = exposed_node(&tree, target)?;
         let (target_node, target_tree) = tree.locate_node(target)?;
         if !node.supports_action(Action::SetValue, &filter) || node.numeric_value().is_none() {
             return None;
         }
+        drop(tree);
         action_handler.do_action(ActionRequest {
             action: Action::SetValue,
             target_tree,
@@ -407,9 +494,10 @@ impl Adapter {
     where
         F: FnOnce(&NodeRef<'_>) -> Option<(TextSelection, Extra)>,
     {
-        let tree = self.state.active_tree_mut()?;
+let shared = self.state.active_shared()?.clone();
+        let mut tree = shared.write();
         let (node_id, tree_id, focus_id, selection, new_node, extra) = {
-            let node = exposed_node_for_virtual_view(tree, &self.node_id_map, virtual_view_id)?;
+            let node = exposed_node_for_virtual_view(&tree, &self.node_id_map, virtual_view_id)?;
             let (node_id, tree_id) = tree.locate_node(node.id())?;
             let focus_id = tree.focus_id_in_tree();
             // TalkBack expects text selection updates immediately, so we apply an optimistic update
@@ -434,9 +522,10 @@ impl Adapter {
             &mut self.node_id_map,
             &mut self.accessibility_focus,
             &mut self.hover_target,
-            tree,
+            &mut tree,
             update,
         );
+        drop(tree);
         action_handler.do_action(ActionRequest {
             action: Action::SetTextSelection,
             target_tree: tree_id,
@@ -556,7 +645,8 @@ impl Adapter {
         x: f32,
         y: f32,
     ) -> Option<i32> {
-        let tree = self.state.get_or_init_tree(activation_handler);
+        let shared = self.state.get_or_init_tree(activation_handler);
+        let tree = shared.read();
         let root = tree.root();
         let point = root.transform().inverse() * Point::new(f64::from(x), f64::from(y));
         let node = root.node_at_point(point, &filter)?;

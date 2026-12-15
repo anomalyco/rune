@@ -3,7 +3,7 @@
 use rune_a11y::{Action, Live, Node, NodeId, Role};
 use rune_core::fx::FxHashSet;
 
-use super::{IosTreeState, WalkAcc, WalkCtx};
+use super::{IosWalker, WalkAcc, WalkCtx};
 use crate::a11y::ios::{
     IosCustomAction, IosElement, IosFrame, IosTraits, is_atomic_control, is_internal_text_node,
     is_item_or_text_container, is_node_actionable, is_scroll_container, is_status_or_meter,
@@ -12,18 +12,18 @@ use crate::a11y::ios::{
 };
 use crate::a11y::tree::ANNOUNCER;
 
-impl IosTreeState {
+impl IosWalker<'_> {
     pub(super) fn walk(&self, id: NodeId, ctx: WalkCtx, acc: &mut WalkAcc) {
         if !acc.reachable.insert(id.0) {
             return;
         }
-        let Some(node) = self.nodes.get(&id.0) else {
+        let Some(node) = self.node(id) else {
             return;
         };
         if id == ANNOUNCER {
             return;
         }
-        let is_focused = self.focus == Some(id);
+        let is_focused = self.focus() == id;
         if !ctx.is_root && !is_focused && node.is_hidden() {
             return;
         }
@@ -208,10 +208,10 @@ impl IosTreeState {
         if !seen.insert(cid.0) {
             return true;
         }
-        let Some(child) = self.nodes.get(&cid.0) else {
+        let Some(child) = self.node(cid) else {
             return true;
         };
-        let child_focused = self.focus == Some(cid);
+        let child_focused = self.focus() == cid;
         if (!child_focused && child.is_hidden()) || is_internal_text_node(child) {
             return true;
         }
@@ -336,10 +336,10 @@ impl IosTreeState {
         if acc.reachable.contains(&id.0) {
             return;
         }
-        let Some(node) = self.nodes.get(&id.0) else {
+        let Some(node) = self.node(id) else {
             return;
         };
-        let is_focused = self.focus == Some(id);
+        let is_focused = self.focus() == id;
         if !is_focused && node.is_hidden() {
             return;
         }
@@ -373,7 +373,7 @@ impl IosTreeState {
     fn mark_subtree_reachable(&self, node: &Node, reachable: &mut FxHashSet<u64>) {
         for &cid in node.children() {
             if reachable.insert(cid.0)
-                && let Some(child) = self.nodes.get(&cid.0)
+                && let Some(child) = self.node(cid)
             {
                 self.mark_subtree_reachable(child, reachable);
             }
@@ -403,8 +403,8 @@ impl IosTreeState {
         cache.insert(id, None);
         let (mut found, mut hit_cycle) = (false, false);
         for &cid in node.children() {
-            let Some(child) = self.nodes.get(&cid.0) else { continue };
-            let is_focused = self.focus == Some(cid);
+            let Some(child) = self.node(cid) else { continue };
+            let is_focused = self.focus() == cid;
             if (!is_focused && child.is_hidden()) || is_internal_text_node(child) {
                 continue;
             }

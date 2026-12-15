@@ -84,8 +84,10 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
 
     // Verify `has_interactive_descendant_cached` memoizes every visited node as `Some(false)`.
     let mut cache = rune_core::fx::FxHashMap::default();
-    let top = state.nodes.get(&top_id.0).unwrap();
-    assert!(!state.has_interactive_descendant_cached(top_id.0, top, &mut cache));
+    let shared = state.shared.as_ref().unwrap().read();
+    let top = &shared.entry(top_id).unwrap().node;
+    assert!(!super::IosWalker(&shared).has_interactive_descendant_cached(top_id.0, top, &mut cache));
+    drop(shared);
     assert_eq!(cache.len(), DEPTH as usize + 1);
     assert!(cache.values().all(|v| *v == Some(false)));
 
@@ -147,8 +149,9 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         kind: rune_a11y::UpdateKind::Full,
     });
     let mut cache = rune_core::fx::FxHashMap::default();
-    let node_b = state2.nodes.get(&b.0).unwrap();
-    assert!(state2.has_interactive_descendant_cached(b.0, node_b, &mut cache));
+    let shared2 = state2.shared.as_ref().unwrap().read();
+    let node_b = &shared2.entry(b).unwrap().node;
+    assert!(super::IosWalker(&shared2).has_interactive_descendant_cached(b.0, node_b, &mut cache));
 }
 
 #[test]

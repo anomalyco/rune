@@ -2,7 +2,7 @@
 //! and sticky headers, pointer clicks, touch taps, keyboard activation, and assistive actions,
 //! without firing on programmatic `DiffState::set_collapsed` or `DiffState::scroll_to_line`.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::runtime::{ElementInfo, TouchPhase};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::Kit;

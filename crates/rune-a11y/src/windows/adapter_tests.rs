@@ -57,7 +57,7 @@ fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
 
 fn apply_update(context: &Arc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
     let mut handler = AdapterChangeHandler::new(context);
-    let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
+    let mut tree = context.write_tree();
     tree.apply_update(update, &mut handler);
     handler.finish(&tree);
     handler.queue

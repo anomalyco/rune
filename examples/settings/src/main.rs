@@ -204,7 +204,7 @@ fn font_picker_lists_installed_families_and_updates_slot() {
 fn titlebar_reflects_window_maximized_and_full_screen_state() {
     let mut rt = rune::Runtime::new(Settings::default(), view, (620.0, 640.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
-    use rune::accesskit::Toggled;
+    use rune::a11y::Toggled;
     let node_state = |rt: &mut rune::Runtime<Settings>, key: &str| {
         let tree = rt.accessibility_tree();
         tree.nodes
@@ -487,7 +487,7 @@ fn appearance_picker_switches_color_scheme_and_updates_accessibility_state() {
         assert_eq!(rt.state.appearance, expected);
         let tree = rt.accessibility_tree();
         let selected = tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).expect("segment a11y node");
-        assert_eq!(selected.1.toggled(), Some(rune::accesskit::Toggled::True));
+        assert_eq!(selected.1.toggled(), Some(rune::a11y::Toggled::True));
     }
 }
 
