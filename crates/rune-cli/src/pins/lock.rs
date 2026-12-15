@@ -76,7 +76,10 @@ fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn parse_semver_part(part: &str) -> Option<u64> {
-    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+    if part.is_empty()
+        || (part.len() > 1 && part.starts_with('0'))
+        || !part.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     part.parse::<u64>().ok()

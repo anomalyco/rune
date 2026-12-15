@@ -157,12 +157,20 @@ def is_rune_patch_source(source, urls):
     return git_url is not None and git_url in urls
 
 
+U64_MAX = (1 << 64) - 1
+
+
 def semver_compat_key(version):
     core = version.split("-", 1)[0].split("+", 1)[0]
     parts = core.split(".")
-    if len(parts) != 3 or not all(part and part.isascii() and part.isdigit() for part in parts):
+    if len(parts) != 3 or not all(
+        part and part.isascii() and part.isdigit() and not (len(part) > 1 and part.startswith("0"))
+        for part in parts
+    ):
         return None
     major, minor, patch = (int(part) for part in parts)
+    if major > U64_MAX or minor > U64_MAX or patch > U64_MAX:
+        return None
     if major > 0:
         return (major, 0, 0)
     if minor > 0:

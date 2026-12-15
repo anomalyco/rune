@@ -301,7 +301,7 @@ source = "{git(MIRROR, REV)}"
         self.assertEqual(check(app(), RUNE, locked), [])
 
     def test_malformed_semver_fails_closed(self):
-        for malformed in ("1.bad.0", "1.2.3.4", "1.2"):
+        for malformed in ("1.bad.0", "1.2.3.4", "1.2", "01.2.3", "18446744073709551616.0.0"):
             with self.subTest(version=malformed):
                 locked = lock(
                     ("rune", "0.0.0", git()),

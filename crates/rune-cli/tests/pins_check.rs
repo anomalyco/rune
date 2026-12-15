@@ -249,7 +249,7 @@ fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_cop
     assert!(leak_problems(&lock_with(&unused_only)).is_empty());
 
     // Malformed semver strings fail closed and are flagged beside a patched copy.
-    for malformed in ["1.bad.0", "1.2.3.4", "1.2"] {
+    for malformed in ["1.bad.0", "1.2.3.4", "1.2", "01.2.3", "18446744073709551616.0.0"] {
         let problems = leak_problems(&lock_with(&registry_package("winit", malformed)));
         assert_eq!(problems.len(), 1, "version={malformed}: {problems:?}");
         assert!(
