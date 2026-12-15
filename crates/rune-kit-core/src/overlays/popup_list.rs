@@ -15,12 +15,11 @@ use rune::{Align, El, GrowthSpec, PointerButton, PointerEvent, ScrollPos, Side, 
 mod handlers;
 mod row;
 
-pub(super) use self::handlers::{
-    OutsidePressFn, PopupBind, PopupHandlers, RowBuild, RowKey, outside_press_observer,
-};
+pub(super) use self::handlers::PopupHandlers;
+use self::handlers::{OutsidePressFn, PopupBind, RowBuild, RowKey, outside_press_observer};
 pub use self::row::PopupItem;
 pub(super) use self::row::PopupRows;
-use self::row::{IndexedRows, PopupItemKind, build_row, resolve_row_height};
+use self::row::{IndexedRows, PopupItemKind, build_row, default_item_height, resolve_row_height};
 use super::combobox::{builder_setters, popup_surface_setters};
 use super::overlay::{Placement, anchor_origin, content_key, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
@@ -124,33 +123,41 @@ impl PopupListCore {
         } else {
             None
         };
+        let lazy_items = items.lazy_items();
         let multiselectable = self.multiselectable;
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
         let build: RowBuild = {
-            let (items, k, list_key) = (items.clone(), Rc::new(k.clone()), list_key.clone());
+            let (items, k, list_key, row_key) =
+                (items.clone(), Rc::new(k.clone()), list_key.clone(), key.clone());
             Rc::new(move |i, callback_h, bind| {
                 let option = items.item(i);
+                let default_h = default_item_height(option.kind, row_h);
                 let override_h = match option.resolved_height() {
                     Some(h) => Some(Some(h)),
                     None => match callback_h() {
                         Some(Some(h)) => Some(Some(h)),
-                        Some(None) => Some(None),
-                        None => option.default_non_option_height().map(Some),
+                        Some(None) if option.is_option() => Some(None),
+                        Some(None) | None => None,
                     },
                 };
-                let row_height = resolve_row_height(override_h, auto_row_height, row_h);
-                let (opt_pos, opt_count) = match &option_map {
-                    Some((map, total)) => (map[i].unwrap_or(0), *total),
-                    None => (i, count),
+                let row_height = resolve_row_height(override_h, auto_row_height, default_h);
+                let option_pos = if lazy_items {
+                    None
+                } else {
+                    match &option_map {
+                        Some((map, total)) => map[i].map(|pos| (pos, *total)),
+                        None => Some((i, count)),
+                    }
                 };
+                let outer_key = row_key(i);
                 build_row(
                     &k,
                     &list_key,
+                    &outer_key,
                     &option,
                     i,
-                    opt_pos,
-                    opt_count,
+                    option_pos,
                     active == Some(i),
                     multiselectable,
                     row_height,
@@ -170,6 +177,9 @@ impl PopupListCore {
             )
             .reveal_selected(self.reveal_selected)
             .virtual_selected_row(selected.as_deref());
+        if lazy_items {
+            rows = rows.virtual_row_set_pos(|_| None);
+        }
         if items.index_keyed() {
             rows = rows.virtual_rows_version((self.key.as_str(), count));
         }
@@ -177,7 +187,6 @@ impl PopupListCore {
         // between them as the search edits it instead of swapping one box for the other.
         let empty = count == 0;
         let has_explicit_heights = bind.has_row_heights() || items.has_known_heights();
-        let lazy_items = items.lazy_items();
         let variable_heights = auto_row_height || has_explicit_heights || lazy_items;
         let scroll = fit_scroll(rows);
         let scroll = if !variable_heights {

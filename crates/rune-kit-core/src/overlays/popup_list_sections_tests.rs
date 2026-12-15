@@ -495,3 +495,143 @@ fn popup_list_anchor_and_key_exclusion_opt_in_preserves_default_contract() {
     assert_eq!(rt.state.closes, 1);
     assert_eq!(rt.state.outside_events, vec![PointerButton::Primary]);
 }
+
+#[test]
+fn lazy_from_count_and_from_count_keyed_support_headers_dividers_composite_rows_and_omit_set_pos() {
+    struct S {
+        keyed: bool,
+        active: Option<usize>,
+        chosen: Vec<String>,
+        pinned: Vec<String>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let build_item = {
+            let k = k.clone();
+            move |i: usize| match i {
+                0 => PopupItem::section_header("hdr-0", "Recent"),
+                1 => PopupItem::new("item-1", "First").trailing_action(
+                    Button::new("Pin")
+                        .on_press(|s: &mut S| s.pinned.push("item-1".into()))
+                        .build(&k)
+                        .key("lazy-pin-1"),
+                ),
+                2 => PopupItem::divider("div-2"),
+                _ => PopupItem::new(format!("item-{i}"), format!("Item {i}")),
+            }
+        };
+
+        let mut list = PopupList::<S>::new("lz", "anc")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(240.0)
+            .max_height(180.0)
+            .active(s.active)
+            .on_choose(|s: &mut S, id, _| s.chosen.push(id.to_owned()));
+        list = if s.keyed {
+            list.from_count_keyed(
+                6,
+                |i| match i {
+                    0 => "hdr-0".into(),
+                    2 => "div-2".into(),
+                    _ => format!("item-{i}"),
+                },
+                build_item,
+            )
+        } else {
+            list.from_count(6, build_item)
+        };
+        list.build(&k, &mut layer);
+        root(
+            el().size(400.0, 320.0).child(el().key("anc").absolute(16.0, 16.0).size(80.0, 24.0)),
+            layer,
+        )
+    }
+
+    // 1. `from_count_keyed` where `id_fn(1) == option.id == "item-1"` must give outer row and
+    //    inner `role="option"` distinct keys (`lz-option-item-1` vs `lz-option-item-1-inner`).
+    let mut rt = Runtime::new(
+        S { keyed: true, active: Some(0), chosen: Vec::new(), pinned: Vec::new() },
+        view,
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Active index 0 (section header) clamps to None.
+    assert_eq!(live_el(&rt, "lz-option-hdr-0").expect("lazy header").role, "none");
+    assert_eq!(live_el(&rt, "lz-option-div-2").expect("lazy divider").role, "separator");
+    let outer = live_el(&rt, "lz-option-item-1").expect("lazy composite outer");
+    let inner = live_el(&rt, "lz-option-item-1-inner").expect("lazy composite inner");
+    assert_eq!(outer.role, "none");
+    assert_eq!(inner.role, "option");
+    assert!(!inner.item_selected);
+
+    // Lazy list omits `position` and `setSize` so headers/dividers never miscount accessibility.
+    let tree = rt.accessibility_json();
+    let vp = find_a11y(&tree, "viewport").expect("lazy viewport");
+    assert!(vp["setSize"].is_null(), "lazy listbox must omit setSize: {vp}");
+    let inner_a11y = find_a11y(&tree, "lz-option-item-1-inner").expect("inner option in a11y");
+    assert!(inner_a11y["position"].is_null(), "lazy option must omit position: {inner_a11y}");
+    assert!(!contains_role(inner_a11y, "button"), "trailing action must sit outside role=option");
+    assert!(find_a11y(&tree, "lz-option-div-2").is_none(), "lazy divider is a11y_hidden");
+
+    // Clicking trailing action fires pin only; clicking inner option fires on_choose only.
+    let (px, py) = rt.find("lazy-pin-1").expect("lazy-pin-1");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    settle(&mut rt);
+    assert_eq!(rt.state.pinned, vec!["item-1"]);
+    assert!(rt.state.chosen.is_empty());
+
+    let (ox, oy) = rt.find("lz-option-item-1-inner").expect("inner option");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    settle(&mut rt);
+    assert_eq!(rt.state.chosen, vec!["item-1"]);
+
+    // 2. `from_count` (index-keyed outer `lz-option-1`, inner `lz-option-item-1`) also works cleanly.
+    rt.update(|s, _| {
+        s.keyed = false;
+        s.active = Some(1);
+    });
+    settle(&mut rt);
+    assert_eq!(live_el(&rt, "lz-option-1").expect("index outer").role, "none");
+    let opt = live_el(&rt, "lz-option-item-1").expect("index inner option");
+    assert_eq!(opt.role, "option");
+    assert!(opt.item_selected);
+}
+
+#[test]
+fn virtual_row_heights_none_preserves_section_header_and_divider_default_heights() {
+    struct S;
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        PopupList::<S>::new("vh", "anc")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(220.0)
+            .items([
+                PopupItem::section_header("h", "Heading"),
+                PopupItem::new("a", "Alpha"),
+                PopupItem::divider("d"),
+                PopupItem::new("b", "Beta"),
+            ])
+            .virtual_row_heights(|_: &S, _| None::<f32>)
+            .build(&k, &mut layer);
+        root(
+            el().size(400.0, 280.0).child(el().key("anc").absolute(16.0, 16.0).size(80.0, 24.0)),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(S, view, (400.0, 280.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let hdr = live_el(&rt, "vh-header-h").expect("header").rect;
+    let div = live_el(&rt, "vh-divider-d").expect("divider").rect;
+    assert!((hdr[3] - 24.0).abs() < 0.5, "header must keep default 24pt height when callback returns None: {hdr:?}");
+    assert!((div[3] - 9.0).abs() < 0.5, "divider must keep default 9pt height when callback returns None: {div:?}");
+}

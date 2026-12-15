@@ -14,6 +14,16 @@ const SECTION_HEADER_HEIGHT: f32 = 24.0;
 /// Default height in points for a [`PopupItem::divider`] row when no explicit height is set.
 const DIVIDER_HEIGHT: f32 = 9.0;
 
+/// Default height in points for a row of `kind`, shared between virtual height measurement and
+/// mounted row building so both always agree when a height callback returns `None`.
+pub(super) fn default_item_height(kind: PopupItemKind, row_h: f32) -> f32 {
+    match kind {
+        PopupItemKind::Option => row_h,
+        PopupItemKind::SectionHeader => SECTION_HEADER_HEIGHT,
+        PopupItemKind::Divider => DIVIDER_HEIGHT,
+    }
+}
+
 /// Kind of row represented by a [`PopupItem`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PopupItemKind {
@@ -174,14 +184,6 @@ impl PopupItem {
         matches!(self.kind, PopupItemKind::Option)
     }
 
-    pub(super) fn default_non_option_height(&self) -> Option<f32> {
-        match self.kind {
-            PopupItemKind::Option => None,
-            PopupItemKind::SectionHeader => Some(SECTION_HEADER_HEIGHT),
-            PopupItemKind::Divider => Some(DIVIDER_HEIGHT),
-        }
-    }
-
     pub fn id(&self) -> &str { &self.id }
     pub fn label(&self) -> &str { &self.label }
 }
@@ -217,12 +219,8 @@ pub(crate) trait PopupRows {
     /// True when at least one row carries an explicit per-item height via [`PopupItem::height`] or
     /// a non-option default height.
     fn has_known_heights(&self) -> bool { false }
-    /// Known per-item height for row `i` (explicit height or non-option default), if any.
-    fn known_height(&self, _i: usize) -> Option<f32> { None }
     /// Explicit per-item height set via [`PopupItem::height`] for row `i`, if any.
-    fn explicit_height(&self, i: usize) -> Option<f32> { self.known_height(i) }
-    /// Non-option default height for row `i` (section header or divider), if any.
-    fn default_height(&self, _i: usize) -> Option<f32> { None }
+    fn known_height(&self, _i: usize) -> Option<f32> { None }
     /// True when items are constructed lazily on demand (`from_count` / `from_count_keyed`), so
     /// mounted rows may carry explicit [`PopupItem::height`] without upfront inspection.
     fn lazy_items(&self) -> bool { false }
@@ -240,14 +238,7 @@ impl PopupRows for Vec<PopupItem> {
         self.iter().any(|item| item.height.is_some() || !item.is_option())
     }
     fn known_height(&self, i: usize) -> Option<f32> {
-        let item = self.get(i)?;
-        item.height.or_else(|| item.default_non_option_height())
-    }
-    fn explicit_height(&self, i: usize) -> Option<f32> {
         self.get(i).and_then(|item| item.height)
-    }
-    fn default_height(&self, i: usize) -> Option<f32> {
-        self.get(i).and_then(PopupItem::default_non_option_height)
     }
 }
 
@@ -342,16 +333,17 @@ fn populate_option_body(k: &Kit, mut item: El, option: &PopupItem) -> El {
     item
 }
 
-/// Row `i` of the list (`opt_pos` of `opt_count` options when `option.is_option()`), highlighted
-/// when `active`.
+/// Row `i` of the list (`option_pos` holds `Some((opt_pos, opt_count))` for eager option lists
+/// and `None` for lazy `from_count` sources where non-option rows cannot be counted upfront),
+/// highlighted when `active`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_row(
     k: &Kit,
     list_key: &str,
+    outer_row_key: &str,
     option: &PopupItem,
     i: usize,
-    opt_pos: usize,
-    opt_count: usize,
+    option_pos: Option<(usize, usize)>,
     active: bool,
     multiselectable: bool,
     row_height: RowHeight,
@@ -403,18 +395,34 @@ pub(super) fn build_row(
         PopupItemKind::Option => {}
     }
 
-    let make_option = |visual: El| {
-        let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
-            .disabled(option.disabled)
-            .selected(option.selected)
-            .visual(visual);
-        if let Some(desc) = option.description.as_deref() {
-            h_item = h_item.description(desc);
+    let make_option = |visual: El| match option_pos {
+        Some((opt_pos, opt_count)) => {
+            let mut h_item = headless::ListboxItem::new(&option.id, &option.label)
+                .disabled(option.disabled)
+                .selected(option.selected)
+                .visual(visual);
+            if let Some(desc) = option.description.as_deref() {
+                h_item = h_item.description(desc);
+            }
+            if multiselectable {
+                h_item.build_virtual_option_selected(opt_pos, opt_count, active)
+            } else {
+                h_item.build_virtual_option(opt_pos, opt_count, active)
+            }
         }
-        if multiselectable {
-            h_item.build_virtual_option_selected(opt_pos, opt_count, active)
-        } else {
-            h_item.build_virtual_option(opt_pos, opt_count, active)
+        None => {
+            let mut row_el = visual
+                .role("option")
+                .label(&option.label)
+                .disabled(option.disabled)
+                .focus_selected(active);
+            if multiselectable {
+                row_el = row_el.checked(option.selected);
+            }
+            if let Some(desc) = option.description.as_deref().and_then(crate::headless::nonblank) {
+                row_el = row_el.description(desc);
+            }
+            row_el
         }
     };
 
@@ -462,8 +470,13 @@ pub(super) fn build_row(
         RowHeight::Fixed(_) => opt_visual.h_full(),
         RowHeight::Auto { min } => opt_visual.min_h(min),
     };
-    let opt_el = make_option(populate_option_body(k, opt_visual, option))
-        .key(format!("{list_key}-option-{}", option.id));
+    let option_key = format!("{list_key}-option-{}", option.id);
+    let inner_key = if option_key == outer_row_key {
+        format!("{option_key}-inner")
+    } else {
+        option_key
+    };
+    let opt_el = make_option(populate_option_body(k, opt_visual, option)).key(inner_key);
     let opt_el = if option.disabled {
         bind.bind_disabled_item(k.disabled_dim(opt_el, true))
     } else {

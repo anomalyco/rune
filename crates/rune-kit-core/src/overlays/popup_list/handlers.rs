@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rune::{El, PointerButton, PointerEvent, ScrollPos, Tx, TxHandler, el};
 
-use super::row::PopupRows;
+use super::row::{PopupItemKind, PopupRows, default_item_height};
 use crate::overlays::overlay::scrim;
 use crate::overlays::popover::picked_matches_excluded;
 
@@ -219,9 +219,12 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
                 let items = items.clone();
                 rows = rows.virtual_row_heights(move |s: &S, i| {
                     items
-                        .explicit_height(i)
+                        .known_height(i)
                         .or_else(|| heights(s, i))
-                        .or_else(|| items.default_height(i))
+                        .or_else(|| {
+                            let kind = items.kind(i);
+                            (kind != PopupItemKind::Option).then(|| default_item_height(kind, row_h))
+                        })
                 });
             } else {
                 rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
@@ -231,7 +234,12 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             }
         } else if has_known {
             let items = items.clone();
-            rows = rows.virtual_row_heights_erased(move |_, i| items.known_height(i));
+            rows = rows.virtual_row_heights_erased(move |_, i| {
+                items.known_height(i).or_else(|| {
+                    let kind = items.kind(i);
+                    (kind != PopupItemKind::Option).then(|| default_item_height(kind, row_h))
+                })
+            });
         }
         rows
     }
