@@ -4,7 +4,7 @@ use rune::{Direction, Key, KeyEvent, Tx};
 
 use super::machine::{
     DateSegment, DateTimeSegment, SegmentEditEffect, SegmentEditEvent, SegmentEditPhase,
-    TimeSegment, neighbor, seg_key, step_segment_phase,
+    TimeSegment, apply_no_effect, neighbor, seg_key, step_segment_phase,
 };
 use super::picker_state::DatePickerEvent;
 use super::value::DateValue;
@@ -103,10 +103,12 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
     let rtl = tx.key_direction() == Direction::Rtl;
     match &ev.key {
         Key::Left => {
+            apply_no_effect(ops.phase(), SegmentEditEvent::Settled(seg));
             ops.focus_neighbor(seg, if rtl { 1 } else { -1 }, tx);
             true
         }
         Key::Right => {
+            apply_no_effect(ops.phase(), SegmentEditEvent::Settled(seg));
             ops.focus_neighbor(seg, if rtl { -1 } else { 1 }, tx);
             true
         }
@@ -147,7 +149,12 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
         }
         Key::Text(txt) => {
             if ops.is_separator(seg, txt) {
-                ops.focus_neighbor(seg, 1, tx);
+                let effects = step_segment_phase(ops.phase(), SegmentEditEvent::Separator(seg));
+                for effect in effects {
+                    if matches!(effect, SegmentEditEffect::AdvanceFocus) {
+                        ops.focus_neighbor(seg, 1, tx);
+                    }
+                }
                 return true;
             }
             if ops.read_only() {

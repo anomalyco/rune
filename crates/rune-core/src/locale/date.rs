@@ -428,9 +428,6 @@ fn consume_sep<'a>(s: &'a str, sep: &str) -> Option<&'a str> {
     if sep.is_empty() {
         return Some(s);
     }
-    if let Some(rest) = s.strip_prefix(sep) {
-        return Some(rest);
-    }
     let trimmed_sep = sep.trim();
     if trimmed_sep.is_empty() {
         let rest = s.trim_start();
@@ -443,10 +440,7 @@ fn consume_sep<'a>(s: &'a str, sep: &str) -> Option<&'a str> {
 fn parse_iso_ymd(s: &str) -> Option<(i32, u8, u8)> {
     let (y_s, rest) = s.split_once('-')?;
     let (m_s, d_s) = rest.split_once('-')?;
-    if y_s.len() != 4 || m_s.len() != 2 || d_s.len() != 2 {
-        return None;
-    }
-    validate_ymd_parts(y_s, m_s, d_s)
+    validate_ymd_parts(y_s.trim(), m_s.trim(), d_s.trim())
 }
 
 fn validate_ymd_parts(y_s: &str, m_s: &str, d_s: &str) -> Option<(i32, u8, u8)> {

@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::labels::DateLabels;
+use super::picker_state::DatePickerEvent;
+use super::range::RangeRole;
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
@@ -267,5 +269,134 @@ impl DateConstraints {
 /// Deterministic element key for a day cell inside a calendar keyed `prefix`.
 pub fn day_key(prefix: &str, date: DateValue) -> String {
     format!("{prefix}-day-{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+/// Which header navigation button is being rendered by [`DatePicker::render_nav`](super::DatePicker::render_nav).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CalendarNavAction {
+    PrevYear,
+    PrevMonth,
+    NextMonth,
+    NextYear,
+}
+
+impl CalendarNavAction {
+    /// Key suffix appended after the calendar prefix (`"prev-year"`, `"prev-month"`, etc.).
+    pub const fn key_suffix(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "prev-year",
+            CalendarNavAction::PrevMonth => "prev-month",
+            CalendarNavAction::NextMonth => "next-month",
+            CalendarNavAction::NextYear => "next-year",
+        }
+    }
+
+    /// Accessible label (`"Previous year"`, `"Previous month"`, `"Next month"`, `"Next year"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "Previous year",
+            CalendarNavAction::PrevMonth => "Previous month",
+            CalendarNavAction::NextMonth => "Next month",
+            CalendarNavAction::NextYear => "Next year",
+        }
+    }
+
+    /// Plain fallback text label used when no custom [`DatePicker::render_nav`](super::DatePicker::render_nav) slot is set.
+    pub const fn default_text(self) -> &'static str {
+        match self {
+            CalendarNavAction::PrevYear => "<<",
+            CalendarNavAction::PrevMonth => "<",
+            CalendarNavAction::NextMonth => ">",
+            CalendarNavAction::NextYear => ">>",
+        }
+    }
+
+    pub(super) const fn event(self) -> DatePickerEvent {
+        match self {
+            CalendarNavAction::PrevYear => {
+                DatePickerEvent::MoveYears { delta: -1, focus_cell: false }
+            }
+            CalendarNavAction::PrevMonth => {
+                DatePickerEvent::MoveMonths { delta: -1, focus_cell: false }
+            }
+            CalendarNavAction::NextMonth => {
+                DatePickerEvent::MoveMonths { delta: 1, focus_cell: false }
+            }
+            CalendarNavAction::NextYear => {
+                DatePickerEvent::MoveYears { delta: 1, focus_cell: false }
+            }
+        }
+    }
+}
+
+/// Snapshot passed to [`DatePicker::render_nav`](super::DatePicker::render_nav).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarNavState<'a> {
+    /// Navigation action (`PrevYear`, `PrevMonth`, `NextMonth`, or `NextYear`).
+    pub action: CalendarNavAction,
+    /// Accessible button label.
+    pub label: &'a str,
+    /// Whether the target month/year lies within configured `min`/`max` bounds.
+    pub enabled: bool,
+    /// Whether the whole calendar widget is disabled.
+    pub widget_disabled: bool,
+    /// Effective interactivity (`enabled && !widget_disabled`).
+    pub active: bool,
+}
+
+/// Snapshot passed to [`DatePicker::render_weekday`](super::DatePicker::render_weekday).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarWeekdayState {
+    /// Weekday represented by this column.
+    pub weekday: Weekday,
+    /// Zero-based column index (`0..7`).
+    pub col_index: usize,
+    /// One-based ARIA column index (`1..=7`).
+    pub aria_col_index: usize,
+}
+
+/// Snapshot passed to [`DatePicker::render_day`](super::DatePicker::render_day).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarDayState {
+    /// Civil date and `in_month` flag for this cell.
+    pub day: CalendarDay,
+    /// One-based ARIA row index (`2..=7`, row `1` is the weekday header row).
+    pub row_index: usize,
+    /// One-based ARIA column index (`1..=7`).
+    pub column_index: usize,
+    /// Whether `day.date` is selected (single selected date, committed range member, or pending
+    /// range anchor).
+    pub selected: bool,
+    /// Position of `day.date` within the committed or previewed [`DateRange`](super::DateRange) (`RangeRole::None`
+    /// in single-date mode or outside any active range).
+    pub range_role: RangeRole,
+    /// `true` when `range_role` represents a live hover/focus preview before the second pick
+    /// commits the range.
+    pub range_preview: bool,
+    /// Whether `day.date` equals the configured `today` date (`aria-current="date"`).
+    pub today: bool,
+    /// Whether this individual day is out of bounds or rejected by `is_disabled`.
+    pub day_disabled: bool,
+    /// Whether the entire calendar widget is disabled.
+    pub widget_disabled: bool,
+    /// Whether this day is the roving `tabindex="0"` stop inside the grid.
+    pub roving: bool,
+}
+
+impl CalendarDayState {
+    /// Whether this day falls inside the committed or previewed range (`range_role != None`).
+    pub const fn in_range(self) -> bool {
+        self.range_role.is_in_range()
+    }
+
+    /// Whether this day starts the active range (`Start` or `Single`).
+    pub const fn is_range_start(self) -> bool {
+        self.range_role.is_start()
+    }
+
+    /// Whether this day ends the active range (`End` or `Single`).
+    pub const fn is_range_end(self) -> bool {
+        self.range_role.is_end()
+    }
 }
 

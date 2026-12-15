@@ -433,3 +433,54 @@ fn kit_range_picker_keyboard_cross_month_and_disabled_bounds() {
     // Disabled weekend day inside the span remains non-selected and aria-disabled.
     assert!(!range_el_info(&rt, "rcal-day-2026-05-02").item_selected);
 }
+
+#[test]
+fn year_navigation_false_omits_year_buttons_but_keeps_month_and_keyboard_year_paging() {
+    struct App {
+        picker: DatePickerState,
+    }
+    fn view_month_only(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().padding(8.0).child(
+            DatePicker::new(&s.picker)
+                .key("mcal")
+                .year_navigation(false)
+                .on_edit(|s: &mut App| &mut s.picker)
+                .build(&k),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        App { picker: DatePickerState::new(DateValue::new(2026, 4, 15)) },
+        view_month_only,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let has = |rt: &Runtime<App>, key: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+    let click = |rt: &mut Runtime<App>, key: &str| {
+        let r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .rect;
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+    };
+
+    assert!(!has(&rt, "mcal-prev-year"));
+    assert!(!has(&rt, "mcal-next-year"));
+    assert!(has(&rt, "mcal-prev-month"));
+    assert!(has(&rt, "mcal-next-month"));
+
+    click(&mut rt, "mcal-next-month");
+    assert_eq!(rt.state.picker.month(), 5);
+
+    click(&mut rt, "mcal-day-2026-05-15");
+    rt.key(KeyEvent { key: Key::PageDown, mods: Mods { shift: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picker.year(), 2027);
+}

@@ -113,6 +113,35 @@ fn date_field_format_builders_bidi_stripping_and_bounds() {
 }
 
 #[test]
+fn date_field_format_parse_ymd_trims_spaces_and_accepts_unpadded_iso() {
+    let de = DateFieldFormat::from_locale("de-DE");
+    assert_eq!(de.parse_ymd("9. 3. 2026"), Some((2026, 3, 9)));
+    assert_eq!(de.parse_ymd("09 . 03 . 2026"), Some((2026, 3, 9)));
+    assert_eq!(de.parse_ymd("2026-3-9"), Some((2026, 3, 9)));
+    assert_eq!(de.parse_ymd("2026 - 3 - 9"), Some((2026, 3, 9)));
+
+    let cs = DateFieldFormat::from_locale("cs-CZ");
+    assert_eq!(cs.parse_ymd("9.3.2026"), Some((2026, 3, 9)));
+    assert_eq!(cs.parse_ymd("9.  3.  2026"), Some((2026, 3, 9)));
+
+    let us = DateFieldFormat::from_locale("en-US");
+    assert_eq!(us.parse_ymd("3 / 9 / 2026"), Some((2026, 3, 9)));
+    assert_eq!(us.parse_ymd("2026-3-9"), Some((2026, 3, 9)));
+
+    // Whitespace-only separators still require at least one whitespace char.
+    let ws = DateFieldFormat::custom(DateOrder::Ymd, " ", " ", "", false, false);
+    assert_eq!(ws.parse_ymd("2026 3 9"), Some((2026, 3, 9)));
+    assert_eq!(ws.parse_ymd("2026   3  9"), Some((2026, 3, 9)));
+    assert_eq!(ws.parse_ymd("20260309"), None);
+
+    // Invalid ISO shapes remain rejected.
+    assert_eq!(de.parse_ymd("26-3-9"), None);
+    assert_eq!(de.parse_ymd("2026-003-9"), None);
+    assert_eq!(de.parse_ymd("2026-2-29"), None);
+    assert_eq!(de.parse_ymd("2026-3-9-1"), None);
+}
+
+#[test]
 fn decimal_symbols_from_locale_covers_major_conventions() {
     assert_eq!(DecimalSymbols::default(), DecimalSymbols::new('.', Some(',')));
     assert_eq!(DecimalSymbols::from_locale("en-US"), DecimalSymbols::new('.', Some(',')));
