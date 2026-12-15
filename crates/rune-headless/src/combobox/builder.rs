@@ -1,17 +1,20 @@
 //! Non-generic [`ErasedCombobox`] builder; the generic [`Combobox<S>`] façade lives in `facade`.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    AutoComplete, EditLens, El, HasPopup, KeyHandler, TextStyle, Transition, TxHandler, col, row,
-    text, text_input,
+    AutoComplete, BoolHandler, Direction, EditLens, El, HasPopup, KeyHandler, LiveRegion,
+    TextStyle, Transition, TxHandler, col, row, text, text_input,
 };
 
 use super::{
-    ComboboxFilter, ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig,
-    ComboboxSearchKeyOutcome, ComboboxState, combobox_chip_key, combobox_chip_remove_key,
-    combobox_option_key, combobox_search_label, handle_combobox_search_key_with,
-    on_combobox_option_hover, on_combobox_search_change, resolve_combobox_multi_trigger_value,
+    ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxFilter, ComboboxLabels,
+    ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome,
+    ComboboxState, combobox_chip_key, combobox_dir_probe, combobox_option_key,
+    combobox_search_label, handle_combobox_chip_key, handle_combobox_search_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key, on_combobox_option_hover,
+    on_combobox_search_change, resolve_combobox_multi_trigger_value,
     resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
 };
 use crate::popover::{apply_opt, builder_setters, floating_builder_setters};
@@ -25,6 +28,8 @@ mod facade;
 pub use facade::Combobox;
 
 type RenderOptionFn = Box<dyn Fn(ComboboxOptionState<'_>) -> El>;
+type RenderChipFn = Box<dyn Fn(ComboboxChipState<'_>) -> El>;
+type RenderChipWithFn = Box<dyn Fn(ComboboxChipState<'_>, ComboboxChipRemove) -> El>;
 type WrapElFn = Box<dyn FnOnce(El) -> El>;
 
 /// Non-generic, type-erased companion to [`Combobox<S>`] driven by [`Lens<ComboboxState>`] and
@@ -39,8 +44,12 @@ pub struct ErasedCombobox {
     current_label: Option<String>,
     multiple: bool,
     close_on_choose: Option<bool>,
+    backspace_focuses_chip: bool,
+    labels: ComboboxLabels,
     selected: Vec<String>,
     selected_labels: Option<Vec<String>>,
+    render_chip: Option<RenderChipFn>,
+    render_chip_with: Option<RenderChipWithFn>,
     label: Option<String>,
     placeholder: String,
     search_label: Option<String>,
@@ -94,8 +103,12 @@ impl ErasedCombobox {
             current_label: None,
             multiple: false,
             close_on_choose: None,
+            backspace_focuses_chip: false,
+            labels: ComboboxLabels::default(),
             selected: Vec::new(),
             selected_labels: None,
+            render_chip: None,
+            render_chip_with: None,
             label: None,
             placeholder: String::new(),
             search_label: None,
@@ -127,8 +140,8 @@ impl ErasedCombobox {
         (some_into(String): label, search_label)
         (into(String): placeholder)
         (opt_str: current, current_label)
-        (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>)
-        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple)
+        (set: filter_mode => filter: ComboboxFilter, has_popup => has_popup: Option<HasPopup>, labels => labels: ComboboxLabels)
+        (set(bool): disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, backspace_focuses_chip)
         (some(El): search_input, surface, list_container, empty_content, footer)
         (some(Transition): transition)
         (boxed:
@@ -200,6 +213,25 @@ impl ErasedCombobox {
         self
     }
 
+    /// Custom inner content for each selected chip while keeping the default chip container and
+    /// remove button. Overrides any prior [`Self::render_chip_with`].
+    pub fn render_chip(mut self, render: impl Fn(ComboboxChipState<'_>) -> El + 'static) -> Self {
+        self.render_chip = Some(Box::new(render));
+        self.render_chip_with = None;
+        self
+    }
+
+    /// Full per-chip override receiving [`ComboboxChipState`] and a pre-wired
+    /// [`ComboboxChipRemove`] handle. Overrides any prior [`Self::render_chip`].
+    pub fn render_chip_with(
+        mut self,
+        render: impl Fn(ComboboxChipState<'_>, ComboboxChipRemove) -> El + 'static,
+    ) -> Self {
+        self.render_chip_with = Some(Box::new(render));
+        self.render_chip = None;
+        self
+    }
+
     fn should_close_on_choose(&self) -> bool {
         self.close_on_choose.unwrap_or(!self.multiple)
     }
@@ -236,32 +268,109 @@ impl ErasedCombobox {
                     t = t.child(text(&self.placeholder).a11y_hidden());
                 } else {
                     let remove_handler = self.remove.clone().or_else(|| self.choose.clone());
-                    for (id, label) in resolve_combobox_selected_labels(
+                    let selected_rc: Rc<[String]> = Rc::from(self.selected.as_slice());
+                    for (index, (id, label)) in resolve_combobox_selected_labels(
                         &self.options,
                         &self.selected,
                         self.selected_labels.as_deref(),
-                    ) {
-                        let mut remove_btn = row()
-                            .key(combobox_chip_remove_key(&self.key, id))
-                            .role("button")
-                            .label(format!("Remove {label}"))
+                    )
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let option = self.options.iter().find(|o| o.id == id);
+                        let focused = !self.disabled && self.state.focused_chip() == Some(id);
+                        let chip_state = ComboboxChipState {
+                            index,
+                            id,
+                            label,
+                            option,
+                            focused,
+                            disabled: self.disabled,
+                        };
+                        let remove_tx = remove_handler.as_ref().map(|h| {
+                            let handler = Rc::clone(h);
+                            let remove_id = id.to_owned();
+                            TxHandler::from_erased(move |s, tx| handler(s, &remove_id, tx))
+                        });
+                        let remove_handle = ComboboxChipRemove::new(
+                            &self.key,
+                            id,
+                            self.labels.remove_label(label),
+                            self.labels.removed_announcement(label),
+                            self.disabled,
+                            remove_tx,
+                        );
+                        let mut chip = if let Some(render_with) = &self.render_chip_with {
+                            render_with(chip_state, remove_handle)
+                        } else {
+                            let inner = match &self.render_chip {
+                                Some(render) => render(chip_state).a11y_hidden(),
+                                None => text(label).a11y_hidden(),
+                            };
+                            let remove_btn =
+                                remove_handle.bind(row().child(text("×").a11y_hidden()));
+                            row().child(inner).child(remove_btn)
+                        };
+                        chip = chip
+                            .key(combobox_chip_key(&self.key, id))
+                            .label(label)
                             .disabled(self.disabled)
                             .focusable(!self.disabled)
-                            .child(text("×").a11y_hidden());
+                            .tab_index(-1)
+                            .keyboard_focus_only();
                         if !self.disabled {
-                            let handler = remove_handler.clone();
-                            let remove_id = id.to_owned();
-                            remove_btn = remove_btn.on_press(TxHandler::from_erased(move |s, tx| {
-                                if let Some(cb) = &handler {
-                                    cb(s, &remove_id, tx);
-                                }
-                            }));
+                            let focus_access = Rc::clone(&self.access);
+                            let focus_id = id.to_owned();
+                            let key_access = Rc::clone(&self.access);
+                            let key_name = self.key.clone();
+                            let key_selected = Rc::clone(&selected_rc);
+                            let key_label = label.to_owned();
+                            let key_labels = self.labels.clone();
+                            let key_remove = remove_handler.clone();
+                            chip = chip
+                                .chain_on_focus_change_handler(BoolHandler::from_erased(
+                                    move |s, is_focused, _tx| {
+                                        focus_access(s).sync_focused_chip(&focus_id, is_focused);
+                                    },
+                                ))
+                                .chain_on_key_handler(KeyHandler::from_erased(
+                                    move |mut s, ev, tx| {
+                                        match handle_combobox_chip_key(
+                                            key_access(s.reborrow()),
+                                            &key_name,
+                                            &key_selected,
+                                            index,
+                                            &key_label,
+                                            &key_labels,
+                                            ev,
+                                            tx,
+                                        ) {
+                                            ComboboxChipKeyOutcome::Ignored => false,
+                                            ComboboxChipKeyOutcome::Handled => true,
+                                            ComboboxChipKeyOutcome::Remove(remove_id) => {
+                                                if let Some(cb) = &key_remove {
+                                                    cb(s, &remove_id, tx);
+                                                }
+                                                true
+                                            }
+                                        }
+                                    },
+                                ));
                         }
-                        let chip = row()
-                            .key(combobox_chip_key(&self.key, id))
-                            .child(text(label).a11y_hidden())
-                            .child(remove_btn);
                         t = t.child(chip);
+                    }
+                    if !self.disabled {
+                        let trig_access = Rc::clone(&self.access);
+                        let trig_key = self.key.clone();
+                        t = t.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                            handle_combobox_trigger_chip_key(
+                                trig_access(s),
+                                &trig_key,
+                                &selected_rc,
+                                ev,
+                                tx,
+                            )
+                        }));
                     }
                 }
                 t
@@ -309,9 +418,21 @@ impl ErasedCombobox {
         let name = self.name();
         let multiple = self.multiple;
         let close_on_choose = self.should_close_on_choose();
-        let backspace_remove = multiple.then(|| self.selected.last().cloned()).flatten();
+        let backspace_focuses_chip = self.backspace_focuses_chip;
+        let backspace_remove =
+            (multiple && !backspace_focuses_chip).then(|| self.selected.last().cloned()).flatten();
+        let last_remove_announcement = backspace_remove.as_deref().and_then(|_| {
+            resolve_combobox_selected_labels(
+                &self.options,
+                &self.selected,
+                self.selected_labels.as_deref(),
+            )
+            .last()
+            .and_then(|&(_, label)| self.labels.removed_announcement(label))
+        });
         let current = self.current;
         let selected = self.selected;
+        let dir_probe = multiple.then(|| Rc::new(Cell::new(Direction::Ltr)));
         let listbox_key = [self.key.as_str(), "-listbox"].concat();
         let choices: Rc<[usize]> = self
             .filter
@@ -385,12 +506,34 @@ impl ErasedCombobox {
                     }
                     ComboboxSearchKeyOutcome::RemoveLast(id) => {
                         if let Some(remove) = &key_remove {
+                            if let Some(msg) = &last_remove_announcement {
+                                tx.announce(msg.clone(), LiveRegion::Polite);
+                            }
                             remove(s, &id, tx);
                         }
                         true
                     }
                 }
             }));
+        if multiple && !selected.is_empty() {
+            let preview_access = Rc::clone(&self.access);
+            let preview_key = self.key.clone();
+            let preview_selected: Rc<[String]> = Rc::from(selected.as_slice());
+            let preview_dir = Rc::clone(dir_probe.as_ref().expect("multiple dir probe"));
+            field = field.chain_on_key_preview_handler(KeyHandler::from_erased(
+                move |s, ev, tx| {
+                    handle_combobox_search_preview_key(
+                        preview_access(s),
+                        &preview_key,
+                        &preview_selected,
+                        backspace_focuses_chip,
+                        preview_dir.get(),
+                        ev,
+                        tx,
+                    )
+                },
+            ));
+        }
 
         let mut list = self
             .list_container
@@ -471,6 +614,9 @@ impl ErasedCombobox {
             .child(crate::dialog_focus_shield())
             .child(field)
             .child(list);
+        if let Some(dir) = dir_probe {
+            surface = surface.child(combobox_dir_probe(dir));
+        }
         apply_opt!(surface; self.footer => child);
 
         let close_access = Rc::clone(&self.access);

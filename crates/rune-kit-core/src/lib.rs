@@ -254,8 +254,11 @@ pub use number_pad::{
     date_time_disabled_digits, key_event_to_pad_key, pad_key_to_key_event, time_disabled_digits,
 };
 pub use overlays::combobox::Combobox;
+pub use overlays::combobox::ComboboxChipRemove;
+pub use overlays::combobox::ComboboxChipState;
 pub use overlays::combobox::ComboboxEffect;
 pub use overlays::combobox::ComboboxEvent;
+pub use overlays::combobox::ComboboxLabels;
 pub use overlays::combobox::ComboboxOption;
 pub use overlays::combobox::ComboboxPhase;
 pub use overlays::combobox::ComboboxState;
