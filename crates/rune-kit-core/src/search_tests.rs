@@ -75,6 +75,18 @@ fn hangul_and_kana_dakuten_canonical_and_width_equivalence() {
             assert_eq!(f.find(hay, needle), vec![0..hay.len()], "{hay:?} vs {needle:?}");
         }
     }
+    // Half-width dakuten on ワ/ヲ (ヷ/ヺ) and combining U+3099 fallback on unprecomposed kana.
+    for forms in [["ヷ", "ワ\u{3099}", "ﾜﾞ"], ["ヺ", "ヲ\u{3099}", "ｦﾞ"]] {
+        for hay in forms {
+            for needle in forms {
+                assert_eq!(f.find(hay, needle), vec![0..hay.len()], "{hay:?} vs {needle:?}");
+            }
+        }
+    }
+    assert_eq!(f.find("ｱﾞ", "ア\u{3099}"), vec![0..6]);
+    assert_eq!(f.find("ア\u{3099}", "ｱﾞ"), vec![0..6]);
+    assert_eq!(f.find("かﾞ", "が"), vec![0..6]);
+    assert_eq!(f.find("はﾟ", "ぱ"), vec![0..6]);
     // Hiragana dakuten canonical equivalence stays distinct from katakana.
     assert_eq!(f.find("が", "か\u{3099}"), vec![0..3]);
     assert_eq!(f.find("か\u{3099}", "が"), vec![0..6]);
@@ -155,6 +167,26 @@ fn unicode_full_case_folding_and_crlf_offsets() {
     assert_eq!(f.find("\u{FB13}\u{FB14}\u{FB15}\u{FB16}\u{FB17}", "մնմեմիվնմխ"), vec![0..15]);
     assert_eq!(f.find("\u{0149}", "\u{02BC}n"), vec![0..2]);
     assert_eq!(f.find("\u{1E9A}", "a\u{02BE}"), vec![0..3]);
+
+    // Greek combining ypogegrammeni (U+0345) folds to 'ι' in both stripped and accented modes.
+    assert_eq!(f.find("ᾳ", "αι"), vec![0..3]);
+    assert_eq!(f.find("αι", "ᾳ"), vec![0..4]);
+    assert_eq!(f.find("ᾼ", "αι"), vec![0..3]);
+    assert_eq!(f.find("α\u{0345}", "αι"), vec![0..4]);
+    assert_eq!(f.find("ᾳ", "α"), vec![0..3]);
+    assert_eq!(f.find("ᾳ", "ι"), vec![0..3]);
+    assert_eq!(f.find("ᾄ", "ἄι"), vec![0..3]);
+    assert_eq!(f.find("ἄι", "ᾄ"), vec![0..5]);
+    assert_eq!(f.find("ᾄ", "αι"), vec![0..3]);
+    assert_eq!(f.find("ᾄ", "ᾳ"), vec![0..3]);
+    assert!(f.find("αι", "ᾄ").is_empty());
+    assert!(f.find("ᾄ", "α\u{0313}").is_empty());
+
+    // Historic Cyrillic CaseFolding status-C variants (U+1C80..=U+1C88).
+    let cyr_variants = "\u{1C80}\u{1C81}\u{1C82}\u{1C83}\u{1C84}\u{1C85}\u{1C86}\u{1C87}\u{1C88}";
+    let cyr_folded = "вдосттъѣꙋ";
+    assert_eq!(f.find(cyr_variants, cyr_folded), vec![0..cyr_variants.len()]);
+    assert_eq!(f.find(cyr_folded, cyr_variants), vec![0..cyr_folded.len()]);
 
     // CRLF inside non-ASCII text keeps byte-exact offsets for '\r' and '\n'.
     let crlf = "café\r\nb";

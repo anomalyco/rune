@@ -268,6 +268,19 @@ impl Folder {
         };
 
         for c in rest.chars() {
+            if c == '\u{0345}' {
+                let marker = if first {
+                    first = false;
+                    at
+                } else {
+                    MID_LIGATURE
+                };
+                map.push(marker);
+                out.push('ι');
+                map.resize(out.len(), MID_GRAPHEME);
+                has_alpha = true;
+                continue;
+            }
             if strip && has_alpha && is_mark(c) {
                 continue;
             }
@@ -335,6 +348,8 @@ fn normalize_width_kana(g: &str, scratch: &mut String) {
                 if let Some(voiced) = voice(scratch.chars().next_back(), c) {
                     scratch.pop();
                     scratch.push(voiced);
+                } else if !scratch.is_empty() && matches!(c, '\u{FF9E}' | '\u{FF9F}') {
+                    scratch.push(if c == '\u{FF9E}' { '\u{3099}' } else { '\u{309A}' });
                 } else {
                     scratch.push(halfwidth_kana(c));
                 }
@@ -380,16 +395,26 @@ fn fold_single(c: char) -> char {
         '\u{03F0}' => 'κ',
         '\u{03F1}' => 'ρ',
         '\u{03F5}' => 'ε',
+        '\u{1C80}' => 'в',
+        '\u{1C81}' => 'д',
+        '\u{1C82}' => 'о',
+        '\u{1C83}' => 'с',
+        '\u{1C84}' | '\u{1C85}' => 'т',
+        '\u{1C86}' => 'ъ',
+        '\u{1C87}' => 'ѣ',
+        '\u{1C88}' => 'ꙋ',
         '\u{1FBE}' => 'ι',
         _ => c,
     }
 }
 
-/// Combining marks folded away from a query with none: Latin, Greek and Cyrillic diacritics.
+/// Combining marks folded away from a query with none: Latin, Greek and Cyrillic diacritics
+/// (excluding `U+0345` ypogegrammeni, which case-folds to `'ι'`).
 fn is_mark(c: char) -> bool {
     matches!(
         c as u32,
-        0x0300..=0x036F
+        0x0300..=0x0344
+            | 0x0346..=0x036F
             | 0x0483..=0x0489
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
@@ -433,6 +458,7 @@ fn voice(before: Option<char>, mark: char) -> Option<char> {
         (0xFF9E, 0x30AB..=0x30C1) if before % 2 == 1 => before + 1, // カ..チ: ガ..ヂ
         (0xFF9E, 0x30C4 | 0x30C6 | 0x30C8) => before + 1, // ツテト: ヅデド
         (0xFF9E, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 1, // ハ..ホ: バ..ボ
+        (0xFF9E, 0x30EF..=0x30F2) => before + 8, // ワヰヱヲﾞ = ヷヸヹヺ
         (0xFF9F, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 2, // ハ..ホ: パ..ポ
         _ => return None,
     };
