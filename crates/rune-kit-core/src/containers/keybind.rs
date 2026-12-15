@@ -81,6 +81,12 @@ impl Keybind {
         self.size(k)[0]
     }
 
+    /// Returns the space-separated accessible label for this keybind's keycaps (matching the
+    /// `aria-label` emitted by [`Self::build`]).
+    pub fn aria_label(&self) -> String {
+        self.keys.join(" ")
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let m = k.keybind_metrics();
@@ -96,7 +102,7 @@ impl Keybind {
             _ => None,
         };
         let font = m.label;
-        let label = self.keys.join(" ");
+        let label = self.aria_label();
         let keep_case = self.keep_case;
         row().role("group").label(label).dir(rune::Direction::Ltr).gap(KEYCAP_GAP).center_y().children(self.keys.into_iter().enumerate().map(
             |(i, key)| {

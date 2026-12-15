@@ -247,7 +247,7 @@ fn map_entries<S: 'static>(
             row = row.checked(on);
         }
         if let Some(shortcut) = item.key_equivalent_shortcut() {
-            row = row.shortcut(shortcut.menu_display());
+            row = row.shortcut(shortcut.menu_display()).with_auto_keycaps(shortcut.keycaps());
         }
         if effective_enabled
             && let Some(action) = item.action()
@@ -427,6 +427,56 @@ impl Menubar {
     }
 }
 
+impl Menubar {
+    /// Builds a configurable in-window [`Menubar`] from `items` when `!cx.has_native_menubar()`
+    /// (Linux desktop, web, and Windows custom-titlebar or borderless windows), forwarding
+    /// [`rune::Cx::app_menu_title`] into [`Self::from_menu_items_with_app_title`] (omitted on iOS
+    /// where UIKit already installs [`MenuLocation::App`] items in `UIMenuSystem.mainSystem`),
+    /// and returning `None` when the OS already displays a native menu bar.
+    ///
+    /// Unlike [`native_menu_bar`], this returns the [`Menubar`] builder before rendering so custom
+    /// titlebars can configure styling (such as [`Self::keybind_shortcuts`] or
+    /// [`Self::compact_trigger`]), split rendering via [`Self::build_triggers`] /
+    /// [`Self::build_overlay`], or detach slots via [`Self::attach_shortcuts`] and
+    /// [`Self::into_menus`].
+    pub fn native<S: 'static>(
+        key: impl Into<String>,
+        items: &[rune::MenuItem<S>],
+        state: &MenubarState,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut MenubarState + 'static,
+        cx: &Cx<S>,
+    ) -> Option<Menubar> {
+        if cx.has_native_menubar() {
+            return None;
+        }
+        // iOS/iPadOS reports `has_native_menubar() == false`, yet UIKit already installs
+        // `MenuLocation::App` items into `UIMenuSystem.mainSystem`: omit slot 0 to avoid duplication.
+        let app_title = if cfg!(target_os = "ios") { None } else { cx.app_menu_title() };
+        Some(Self::from_menu_items_with_app_title(key, items, app_title, state, access))
+    }
+
+    /// Moves collected eager and fallback menu shortcut handlers onto `host`
+    /// (`El::on_menu_shortcut_handler` / `El::on_menu_shortcut_fallback_handler`) so custom
+    /// titlebars or window roots keep shortcuts active when extracting menus via
+    /// [`Self::into_menus`] instead of rendering with [`Self::build`].
+    pub fn attach_shortcuts(&mut self, mut host: El) -> El {
+        if let Some(eager) = self.shortcut_eager.take() {
+            host = host.on_menu_shortcut_handler(eager);
+        }
+        if let Some(fallback) = self.shortcut_fallback.take() {
+            host = host.on_menu_shortcut_fallback_handler(fallback);
+        }
+        host
+    }
+
+    /// Consumes this [`Menubar`] and returns its top-level [`MenubarMenu`] slots for custom
+    /// titlebar or menu-chrome layouts. Call [`Self::attach_shortcuts`] first if collected native
+    /// shortcuts should stay routed on a host element.
+    pub fn into_menus(self) -> Vec<MenubarMenu> {
+        self.slots
+    }
+}
+
 /// Renders an in-window [`Menubar`] fallback from `items` when `!cx.has_native_menubar()` (Linux
 /// desktop, web, and Windows custom-titlebar or borderless windows), forwarding
 /// [`rune::Cx::app_menu_title`] into [`Menubar::from_menu_items_with_app_title`] so slot-0 app
@@ -442,16 +492,7 @@ pub fn native_menu_bar<S: 'static>(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    if cx.has_native_menubar() {
-        return None;
-    }
-    // iOS/iPadOS reports `has_native_menubar() == false`, yet UIKit already installs
-    // `MenuLocation::App` items into `UIMenuSystem.mainSystem`: omit slot 0 to avoid duplication.
-    let app_title = if cfg!(target_os = "ios") { None } else { cx.app_menu_title() };
-    Some(
-        Menubar::from_menu_items_with_app_title(key, items, app_title, state, access)
-            .build(kit, layer),
-    )
+    Menubar::native(key, items, state, access, cx).map(|bar| bar.build(kit, layer))
 }
 
 #[cfg(test)]

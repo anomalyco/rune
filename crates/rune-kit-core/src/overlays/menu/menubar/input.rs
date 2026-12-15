@@ -1,4 +1,6 @@
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use rune::{
     AnyPressHandler, BoolHandler, El, Key, KeyHandler, Picked, PointerEvent, PointerHandler,
@@ -9,6 +11,57 @@ use super::{MenubarShared, OpenChangeFn, focus_slot_menu};
 use crate::headless;
 use crate::overlays::menu::access_key::{EnabledSlot, handle_menubar_activation_key};
 use crate::overlays::menu::{plain, submenu_arrows};
+
+/// Minimum tracked-entry count before sweeping dead menubars on insertion.
+const MAX_TRACKED_MENUBARS: usize = 64;
+
+struct MenubarStore {
+    bars: HashMap<String, Weak<MenubarShared>>,
+    prune_at: usize,
+}
+
+impl Default for MenubarStore {
+    fn default() -> Self {
+        Self { bars: HashMap::new(), prune_at: MAX_TRACKED_MENUBARS }
+    }
+}
+
+impl MenubarStore {
+    fn sweep_dead(&mut self) {
+        self.bars.retain(|_, shared| shared.strong_count() > 0);
+        self.prune_at = self.bars.len().saturating_mul(2).max(MAX_TRACKED_MENUBARS);
+    }
+}
+
+fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
+    store.sweep_dead();
+}
+
+fn menubar_store() -> Rc<RefCell<MenubarStore>> {
+    rune::runtime_slot(MenubarStore::default, Some(rest_menubar_store))
+}
+
+pub(super) fn menubar_shared(key: &str) -> Rc<MenubarShared> {
+    let store = menubar_store();
+    let mut store = store.borrow_mut();
+    if let Some(existing) = store.bars.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if store.bars.len() >= store.prune_at {
+        store.sweep_dead();
+    }
+    let created = Rc::new(MenubarShared::default());
+    store.bars.insert(key.to_owned(), Rc::downgrade(&created));
+    created
+}
+
+pub(super) fn clear_menubar_shared(key: &str, commit: u64) {
+    let store = menubar_store();
+    let store = store.borrow();
+    if let Some(shared) = store.bars.get(key).and_then(Weak::upgrade) {
+        shared.clear_overlay(commit);
+    }
+}
 
 /// Wraps around `count` enabled slots when stepping forward or backward; returns `None` when
 /// there is no distinct sibling to move to.
