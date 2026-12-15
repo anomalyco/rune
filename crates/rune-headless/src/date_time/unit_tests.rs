@@ -484,3 +484,70 @@ fn date_labels_japanese_and_custom_formatters() {
     assert_eq!(es.day_label(d), "15 de abril de 2026");
     assert_eq!(es.grid_label(apr2026), "Calendario abril de 2026");
 }
+
+#[test]
+fn segment_phase_auto_advanced_swallows_single_separator() {
+    let mut phase = SegmentEditPhase::Idle;
+    // Separator while Idle is ignored.
+    assert!(step_segment_phase(&mut phase, SegmentEditEvent::Separator(DateSegment::Day)).is_empty());
+    assert_eq!(phase, SegmentEditPhase::Idle);
+
+    // AutoAdvanced(Month) survives blur of previous segment and async SegmentFocused(Month).
+    assert!(step_segment_phase(&mut phase, SegmentEditEvent::AutoAdvanced(DateSegment::Month)).is_empty());
+    assert_eq!(phase, SegmentEditPhase::AutoAdvanced { segment: DateSegment::Month });
+    assert_eq!(phase.active_segment(), Some(DateSegment::Month));
+    assert!(phase.is_focused());
+
+    assert!(step_segment_phase(&mut phase, SegmentEditEvent::SegmentBlurred(DateSegment::Day)).is_empty());
+    assert_eq!(phase, SegmentEditPhase::AutoAdvanced { segment: DateSegment::Month });
+
+    assert!(step_segment_phase(&mut phase, SegmentEditEvent::SegmentFocused(DateSegment::Month)).is_empty());
+    assert_eq!(phase, SegmentEditPhase::AutoAdvanced { segment: DateSegment::Month });
+
+    // First separator is swallowed once (-> Focused, no AdvanceFocus effect).
+    assert!(step_segment_phase(&mut phase, SegmentEditEvent::Separator(DateSegment::Month)).is_empty());
+    assert_eq!(phase, SegmentEditPhase::Focused { segment: DateSegment::Month });
+
+    // Second separator from Focused emits AdvanceFocus.
+    let eff: Vec<_> = step_segment_phase(&mut phase, SegmentEditEvent::Separator(DateSegment::Month))
+        .into_iter()
+        .collect();
+    assert_eq!(eff, vec![SegmentEditEffect::AdvanceFocus]);
+    assert_eq!(phase, SegmentEditPhase::Focused { segment: DateSegment::Month });
+
+    // Typing a partial digit then separator advances and settles the buffer.
+    let _ = step_segment_phase(
+        &mut phase,
+        SegmentEditEvent::Digit {
+            segment: DateSegment::Day,
+            digit: 2,
+            max_digits: 2,
+            min: 1,
+            max: 31,
+            zero_to_max: false,
+        },
+    );
+    assert_eq!(phase.typing_for(DateSegment::Day), Some((2, 1)));
+    let eff: Vec<_> = step_segment_phase(&mut phase, SegmentEditEvent::Separator(DateSegment::Day))
+        .into_iter()
+        .collect();
+    assert_eq!(eff, vec![SegmentEditEffect::AdvanceFocus]);
+    assert_eq!(phase, SegmentEditPhase::Focused { segment: DateSegment::Day });
+
+    // Settled clears AutoAdvanced into Focused.
+    let _ = step_segment_phase(&mut phase, SegmentEditEvent::AutoAdvanced(DateSegment::Year));
+    let _ = step_segment_phase(&mut phase, SegmentEditEvent::Settled(DateSegment::Year));
+    assert_eq!(phase, SegmentEditPhase::Focused { segment: DateSegment::Year });
+}
+
+#[test]
+fn date_value_parse_stays_strict_iso_while_parse_with_accepts_relaxed_inputs() {
+    assert_eq!(DateValue::parse("2026-3-9"), None);
+    assert!("2026-3-9".parse::<DateValue>().is_err());
+    assert_eq!(DateValue::parse("2026-03-09"), DateValue::new(2026, 3, 9));
+
+    let de = DateFieldFormat::from_locale("de-DE");
+    assert_eq!(DateValue::parse_with("2026-3-9", &de), DateValue::new(2026, 3, 9));
+    assert_eq!(DateValue::parse_with("9. 3. 2026", &de), DateValue::new(2026, 3, 9));
+    assert_eq!(DateValue::parse_with("09 . 03 . 2026", &de), DateValue::new(2026, 3, 9));
+}

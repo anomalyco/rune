@@ -100,6 +100,8 @@ impl DatePicker {
         fn locale(locale: &str);
         /// Marks dates matching `f` as disabled (non-selectable, dimmed, `aria-disabled="true"`).
         fn is_disabled(f: impl Fn(DateValue) -> bool + 'static);
+        /// Shows or hides the previous/next year navigation buttons in the calendar header (default `true`).
+        fn year_navigation(show: bool);
     }
 
     crate::controls::state_setters!(

@@ -28,6 +28,7 @@ pub struct DatePickerPopover {
     label: String,
     placement: Placement,
     open: bool,
+    year_navigation: bool,
     on_close: Option<TxHandler>,
     on_close_any: Option<LegacyCloseFn>,
     picker: Option<DatePicker>,
@@ -42,6 +43,7 @@ impl DatePickerPopover {
         label: String,
         placement: Placement,
         open: bool,
+        year_navigation: bool,
         on_close: Option<TxHandler>,
         on_close_any: Option<LegacyCloseFn>,
         picker: Option<DatePicker>,
@@ -53,6 +55,7 @@ impl DatePickerPopover {
             label,
             placement,
             open,
+            year_navigation,
             on_close,
             on_close_any,
             picker,
@@ -87,6 +90,21 @@ impl DatePickerPopover {
     /// Whether the calendar popover is currently open.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether the embedded [`DatePicker`] shows previous/next year header buttons.
+    pub fn shows_year_navigation(&self) -> bool {
+        self.year_navigation
+    }
+
+    /// Shows or hides the previous/next year header buttons on the embedded [`DatePicker`]
+    /// (default `true`).
+    pub fn year_navigation(mut self, show: bool) -> Self {
+        self.year_navigation = show;
+        if let Some(picker) = self.picker.take() {
+            self.picker = Some(picker.year_navigation(show));
+        }
+        self
     }
 
     /// Takes the pre-wired headless [`DatePicker`] when the popover is open.
@@ -149,6 +167,7 @@ pub(crate) struct DatePickerEmbed {
     pub max: Option<DateValue>,
     pub first_day_of_week: Weekday,
     pub is_disabled: Option<DisabledDateFn>,
+    pub year_navigation: bool,
     pub lens: Option<OptionalLens<DatePickerState>>,
     pub on_select: Option<SelectFn<DateValue>>,
     pub on_escape: Option<TxHandler>,

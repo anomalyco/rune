@@ -289,6 +289,22 @@ macro_rules! impl_segmented_field_builders {
             self
         }
 
+        /// Called with the raw clipboard text when a paste into this field cannot be parsed or is
+        /// rejected by a disabled-date constraint.
+        pub fn on_paste_rejected<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &str, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.inner = self.inner.on_paste_rejected(f);
+            self
+        }
+
+        /// Installs a pre-erased [`rune_headless::StrHandler`] invoked when a paste is rejected.
+        pub fn on_paste_rejected_handler(mut self, handler: rune_headless::StrHandler) -> Self {
+            self.inner = self.inner.on_paste_rejected_handler(handler);
+            self
+        }
+
         /// Called with `true` when focus enters the field and `false` when focus leaves it.
         pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut rune::Tx) + 'static) -> Self {
             self.inner = self.inner.on_focus_change(f);
@@ -387,6 +403,13 @@ macro_rules! impl_segmented_field_builders {
         /// Marks dates matching `f` as disabled in the calendar popover and typed validation.
         pub fn is_date_disabled(mut self, f: impl Fn(crate::DateValue) -> bool + 'static) -> Self {
             self.inner = self.inner.is_date_disabled(f);
+            self
+        }
+
+        /// Shows or hides the previous/next year buttons in the calendar popover header (default
+        /// `true`).
+        pub fn year_navigation(mut self, show: bool) -> Self {
+            self.inner = self.inner.year_navigation(show);
             self
         }
 

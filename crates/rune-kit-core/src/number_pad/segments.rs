@@ -40,7 +40,8 @@ pub fn date_time_disabled_digits(
 ) -> [bool; 10] {
     match state.phase() {
         SegmentEditPhase::Idle => [false; 10],
-        SegmentEditPhase::Focused { segment: DateTimeSegment::Date(seg) } => {
+        SegmentEditPhase::Focused { segment: DateTimeSegment::Date(seg) }
+        | SegmentEditPhase::AutoAdvanced { segment: DateTimeSegment::Date(seg) } => {
             date_phase_disabled_digits(
                 SegmentEditPhase::Focused { segment: seg },
                 state.date(),
@@ -56,7 +57,8 @@ pub fn date_time_disabled_digits(
                 max.map(DateTimeValue::date),
             )
         }
-        SegmentEditPhase::Focused { segment: DateTimeSegment::Time(seg) } => {
+        SegmentEditPhase::Focused { segment: DateTimeSegment::Time(seg) }
+        | SegmentEditPhase::AutoAdvanced { segment: DateTimeSegment::Time(seg) } => {
             let (t_min, t_max) = effective_dt_time_bounds(state.date(), min, max);
             time_phase_disabled_digits(
                 SegmentEditPhase::Focused { segment: seg },
@@ -97,7 +99,9 @@ fn date_phase_disabled_digits(
 ) -> [bool; 10] {
     let (seg, buf, typed) = match phase {
         SegmentEditPhase::Idle => return [false; 10],
-        SegmentEditPhase::Focused { segment } => (segment, 0, 0),
+        SegmentEditPhase::Focused { segment } | SegmentEditPhase::AutoAdvanced { segment } => {
+            (segment, 0, 0)
+        }
         SegmentEditPhase::Typing { segment, buffer, digits } => (segment, buffer, digits),
     };
     if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
@@ -151,7 +155,9 @@ fn time_phase_disabled_digits(
 ) -> [bool; 10] {
     let (seg, buf, typed) = match phase {
         SegmentEditPhase::Idle => return [false; 10],
-        SegmentEditPhase::Focused { segment } => (segment, 0, 0),
+        SegmentEditPhase::Focused { segment } | SegmentEditPhase::AutoAdvanced { segment } => {
+            (segment, 0, 0)
+        }
         SegmentEditPhase::Typing { segment, buffer, digits } => (segment, buffer, digits),
     };
     if seg == TimeSegment::Period {
