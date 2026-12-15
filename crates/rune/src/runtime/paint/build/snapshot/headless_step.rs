@@ -115,25 +115,34 @@ impl RuntimeCore {
 
     /// Whether any mounted versioned shape has a revision newer than what the last geometry-only
     /// pass (`step_headless` / `frame_snapshot`) observed in `headless_shape_revs`.
+    ///
+    /// Both `finish_versioned_shape_frame` and this check walk `tree.versioned_shape_nodes` in
+    /// identical order, so a single monotonic cursor validates every mounted shape in `O(n)`.
     #[inline]
     pub(in crate::runtime) fn has_dirty_headless_shape(&self, active_only: bool) -> bool {
-        self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.nodes.get(i).is_some_and(|n| {
-                n.vis
-                    .cold
-                    .get()
-                    .and_then(|vc| vc.shape_builder.as_ref())
-                    .is_some_and(|sb| {
-                        let relevant = if active_only { sb.is_active() } else { sb.is_versioned() };
-                        relevant
-                            && !self
-                                .paint
-                                .fast
-                                .headless_shape_revs
-                                .contains(&(n.id, n.epoch, sb.current_rev()))
-                    })
-            })
-        })
+        let recorded = &self.paint.fast.headless_shape_revs;
+        let mut cur = 0usize;
+        for &i in &self.tree.versioned_shape_nodes {
+            let Some(n) = self.tree.nodes.get(i) else {
+                continue;
+            };
+            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
+                continue;
+            };
+            let relevant = if active_only { sb.is_active() } else { sb.is_versioned() };
+            if !relevant {
+                continue;
+            }
+            let target = (n.id, n.epoch, sb.current_rev());
+            while cur < recorded.len() && recorded[cur] != target {
+                cur += 1;
+            }
+            if cur >= recorded.len() {
+                return true;
+            }
+            cur += 1;
+        }
+        false
     }
 
     /// Updates animated SVG wake/activity flags for `ic` on node `i` during `frame_snapshot`
@@ -167,26 +176,36 @@ impl RuntimeCore {
         );
     }
 
-    fn observe_headless_node_icon(&mut self, i: usize, o: f32) {
+    fn observe_headless_node_icon(
+        &mut self,
+        i: usize,
+        o: f32,
+        pinh: &Inh,
+        pressed: f32,
+        press_to: Option<Color>,
+    ) {
         if o <= 1.0 / 255.0 {
             return;
         }
-        let node_id = self.tree.nodes[i].id;
+        let n = &self.tree.nodes[i];
+        let node_id = n.id;
         let icon_playback = self
             .scene
             .get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
-            .unwrap_or(self.tree.nodes[i].vis.icon_playback);
+            .unwrap_or(n.vis.icon_playback);
         if self.reduced_motion && icon_playback.is_auto() {
             return;
         }
-        let base_color = self.tree.nodes[i]
-            .vis
-            .icon
-            .as_ref()
-            .map_or(Color::TRANSPARENT, |(_, c)| *c);
-        let tc = self.color(node_id, P_TEXT, base_color);
-        if tc.a <= 1.0 / 255.0 {
+        let base_color = n.vis.icon.as_ref().map_or(Color::TRANSPARENT, |(_, c)| *c);
+        let group = group_lit(&self.scene, n, self.paint.inh_mod_of(pinh).group);
+        let text_color = self.color(node_id, P_TEXT, base_color);
+        let color = paint_tracks::press_tint(
+            paint_tracks::group_tint(&self.tree.nodes[i], text_color, group),
+            press_to,
+            pressed,
+        );
+        if color.a <= 1.0 / 255.0 {
             return;
         }
         let live_visible = self.frame.live.visible();
@@ -221,7 +240,7 @@ impl RuntimeCore {
     pub(super) fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pcold_buf, r, r_exact, shape: (snaps, _, _),
-            w, h, sc, o, base_opacity, m, clip, vp, cover, scale_motion,
+            w, h, sc, o, base_opacity, m, clip, vp, pressed, press_to, cover, scale_motion,
             scale_lands_at_one, snap_rest, turn_index, caret, video_clock,
             video_signature, loop_vis, gliding, unscaled, un_snapped_offset,
             ..
@@ -406,7 +425,7 @@ impl RuntimeCore {
             if cover.is_none() && scale_motion == ScaleMotion::Live {
                 self.paint.scale_frame = Some(AnotherFrame);
             }
-            self.observe_headless_node_icon(i, o);
+            self.observe_headless_node_icon(i, o, pinh, pressed, press_to);
         }
 
         if let Some(spec) = self.tree.nodes[i]

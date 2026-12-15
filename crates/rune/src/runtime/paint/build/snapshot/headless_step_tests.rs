@@ -487,3 +487,44 @@ fn versioned_live_shape_settles_and_wakes_on_mutation_under_step_headless() {
         "GPU frame after LiveShape step_headless must rebuild bit-identical instances"
     );
 }
+
+#[test]
+fn group_hover_tinted_animated_svg_wakes_under_step_headless() {
+    let svg = r#"<svg viewBox="0 0 16 16"><rect x="2" y="2" width="4" height="4" fill="currentColor"><animate attributeName="opacity" values="0.2;1;0.2" dur="0.4s" repeatCount="indefinite"/></rect></svg>"#;
+    let anim = Icon::from_restricted_svg("test/headless-group-anim", svg).expect("valid anim svg");
+
+    let mut rt = Runtime::new(
+        anim,
+        |ic, _| {
+            el().key("grp")
+                .size(64.0, 64.0)
+                .fill(Color::BLACK)
+                .hover_group()
+                .child(
+                    icon(ic, 24.0)
+                        .key("spinner")
+                        .color(Color::TRANSPARENT)
+                        .group_color(Color::WHITE),
+                )
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_live_visible(true);
+
+    // Unhovered: icon alpha is 0, so animated SVG stays inactive.
+    assert!(rt.step_headless(0.0));
+    assert!(!rt.core().paint.animated_icons_shown());
+    assert!(!rt.core().paint.animated_icons());
+
+    // Hovering the hover_group reveals the icon via group_color and must wake the animation.
+    rt.pointer_move(20.0, 20.0);
+    assert!(rt.step_headless(DT));
+    assert!(rt.step_headless(DT));
+    assert!(
+        rt.core().paint.animated_icons_shown() && rt.core().paint.animated_icons(),
+        "group_color-revealed animated SVG must stay awake under step_headless"
+    );
+    assert_eq!(rt.core().text.atlas.rasterized(), 0);
+    assert!(rt.core().instances.is_empty());
+}
