@@ -1,6 +1,7 @@
 //! The FileChooser portal's argument and reply formats, kept free of D-Bus so filter formatting is
 //! tested on every non-wasm host and raw-byte Unix path codecs are tested on every Unix host.
 use super::filter::{FilterPattern, parse_filter_pattern};
+use super::choice::usable_checkboxes;
 use super::FileDialogOptions;
 #[cfg(unix)]
 use super::{FileDialogError, SaveFileChoice};
@@ -115,6 +116,52 @@ pub(super) fn accept_label(options: &FileDialogOptions) -> Option<&str> {
         .confirm_label
         .as_deref()
         .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+}
+
+/// XDG Desktop Portal `choices` entry: `(id, label, options, initial_selection)`.
+///
+/// An empty `options` array declares a boolean checkbox whose values are `"true"` and `"false"`.
+pub(super) type ChoiceOption = (String, String, Vec<(String, String)>, String);
+
+/// Formats usable [`FileDialogOptions::checkboxes`] into XDG Desktop Portal `choices` boolean
+/// tuples (`a(ssa(ss)s)`).
+pub(super) fn choices(options: &FileDialogOptions) -> Vec<ChoiceOption> {
+    usable_checkboxes(&options.checkboxes)
+        .into_iter()
+        .map(|cb| {
+            (
+                cb.id.clone(),
+                cb.label.clone(),
+                Vec::new(),
+                if cb.checked { "true".to_owned() } else { "false".to_owned() },
+            )
+        })
+        .collect()
+}
+
+/// Extracts checked checkbox IDs from the portal's `choices` reply (`a(ss)`).
+///
+/// Any declared checkbox present in `reply` is checked when its value equals `"true"`. If the
+/// portal omitted `"choices"` (or omitted an individual checkbox), that checkbox falls back to
+/// its initial `checked` default.
+pub(super) fn checked_from_choices(
+    options: &FileDialogOptions,
+    reply: &[(String, String)],
+) -> Vec<String> {
+    let usable = usable_checkboxes(&options.checkboxes);
+    if usable.is_empty() {
+        return Vec::new();
+    }
+    usable
+        .into_iter()
+        .filter_map(|cb| {
+            let is_on = reply
+                .iter()
+                .find(|(id, _)| id == &cb.id)
+                .map_or(cb.checked, |(_, value)| value == "true");
+            is_on.then(|| cb.id.clone())
+        })
+        .collect()
 }
 
 /// Matches the XDG Desktop Portal `current_filter` reply `(label, patterns)` against the indexed

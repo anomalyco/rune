@@ -2,12 +2,14 @@
 //! by default, or scaled with [`Collapsible::control_size`]) with an arrow that shows on hover or
 //! when open, and content below.
 //!
-//! The arrow can stay visible ([`Collapsible::arrow_always`]), sit at the row's end
-//! ([`Collapsible::arrow_end`]) and take its own size ([`Collapsible::arrow_size`]). Leading
-//! status or kind visuals go inside the trigger before the title ([`Collapsible::leading`]),
-//! rich title layouts replace the default plain text while keeping or overriding the accessible
-//! label ([`Collapsible::title_with`], [`Collapsible::a11y_label`]), and interactive controls such
-//! as a reset button or a switch go after the trigger in the same header row
+//! The arrow can stay visible ([`Collapsible::arrow_always`]), sit at the row's start
+//! ([`Collapsible::arrow_start`]) or end ([`Collapsible::arrow_end`]), and take its own size
+//! ([`Collapsible::arrow_size`]). Multi-line titles can wrap cleanly and expand the header past
+//! its minimum height ([`Collapsible::wrap`], [`Collapsible::grow_header`]). Leading status or
+//! kind visuals go inside the trigger before the title ([`Collapsible::leading`]), rich title
+//! layouts replace the default plain text while keeping or overriding the accessible label
+//! ([`Collapsible::title_with`], [`Collapsible::a11y_label`]), and interactive controls such as a
+//! reset button or a switch go after the trigger in the same header row
 //! ([`Collapsible::trailing`]), outside the trigger button so they keep their own presses.
 
 use std::f32::consts::FRAC_PI_2;
@@ -18,6 +20,14 @@ use crate::headless::Disclosure;
 use crate::{ControlSize, Kit, State};
 
 type TitleRender = Box<dyn FnOnce(TextStyle, Color) -> El>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ArrowPlace {
+    #[default]
+    AfterTitle,
+    Start,
+    End,
+}
 
 struct HeaderMetrics {
     height: f32,
@@ -56,7 +66,9 @@ pub struct Collapsible {
     open: bool,
     ghost: bool,
     arrow_always: bool,
-    arrow_end: bool,
+    arrow_place: ArrowPlace,
+    grow_header: bool,
+    wrap_title: bool,
     arrow_size: Option<f32>,
     size: Option<ControlSize>,
     leading: Vec<El>,
@@ -80,7 +92,9 @@ impl Collapsible {
             open,
             ghost: false,
             arrow_always: false,
-            arrow_end: false,
+            arrow_place: ArrowPlace::default(),
+            grow_header: false,
+            wrap_title: false,
             arrow_size: None,
             size: None,
             leading: Vec::new(),
@@ -110,10 +124,38 @@ impl Collapsible {
         self.arrow_always = true;
         self
     }
+    /// Puts the arrow at the start of the trigger row (before any [`Collapsible::leading`]
+    /// content and the title) instead of right after the title. Mirrors automatically in
+    /// right-to-left layouts; calling this after [`Collapsible::arrow_end`] moves the arrow to
+    /// the start.
+    pub fn arrow_start(mut self) -> Self {
+        self.arrow_place = ArrowPlace::Start;
+        self
+    }
     /// Puts the arrow at the end of the trigger row (before any [`Collapsible::trailing`]
-    /// content) instead of right after the title.
+    /// content) instead of right after the title. Calling this after [`Collapsible::arrow_start`]
+    /// moves the arrow to the end.
     pub fn arrow_end(mut self) -> Self {
-        self.arrow_end = true;
+        self.arrow_place = ArrowPlace::End;
+        self
+    }
+    /// Lets the header row grow taller than its minimum height (`Kit::metrics.disclosure_header_height`
+    /// or the active [`Collapsible::control_size`] height) when a wrapping title or custom
+    /// [`Collapsible::title_with`] spans multiple lines, while keeping single-line headers at the
+    /// exact minimum height. Also allows the trigger and inner header row to shrink horizontally
+    /// so wrapping titles break lines cleanly without crushing the arrow or [`Collapsible::trailing`]
+    /// controls.
+    pub fn grow_header(mut self) -> Self {
+        self.grow_header = true;
+        self
+    }
+    /// Wraps the default plain title onto multiple lines when it exceeds the available header
+    /// width, and enables [`Collapsible::grow_header`] so the header grows to fit. When
+    /// [`Collapsible::title_with`] provides a custom title, the header still grows while the
+    /// custom title keeps control of its own wrapping.
+    pub fn wrap(mut self) -> Self {
+        self.wrap_title = true;
+        self.grow_header = true;
         self
     }
     /// The arrow icon's size in points; else `14.0` (or `10.0` / `12.0` at compact
@@ -208,17 +250,49 @@ impl Collapsible {
         let enabled = self.state != State::Disabled;
         let title = match self.title_el {
             Some(f) => f(m.font, c.std_text),
-            None => text(self.title.clone()).key("title").font(m.font).color(c.std_text),
+            None => {
+                let t = text(self.title.clone()).key("title").font(m.font).color(c.std_text);
+                if self.wrap_title { t.wrap().shrink().min_w(0.0) } else { t }
+            }
         };
+        let leading =
+            (!self.leading.is_empty()).then(|| row().key("leading").gap(m.gap).center_y().children(self.leading));
         let mut inner = row().gap(m.gap).center_y();
-        if !self.leading.is_empty() {
-            inner = inner.child(row().key("leading").gap(m.gap).center_y().children(self.leading));
+        match self.arrow_place {
+            ArrowPlace::Start => {
+                inner = inner.child(arrow);
+                if let Some(leading) = leading {
+                    inner = inner.child(leading);
+                }
+                inner = inner.child(title);
+            }
+            ArrowPlace::AfterTitle => {
+                if let Some(leading) = leading {
+                    inner = inner.child(leading);
+                }
+                inner = inner.child(title).child(arrow);
+            }
+            ArrowPlace::End => {
+                if let Some(leading) = leading {
+                    inner = inner.child(leading);
+                }
+                inner = inner.w_full().child(title).child(spacer()).child(arrow);
+                if self.grow_header {
+                    inner = inner.min_w(0.0);
+                }
+            }
         }
-        inner = inner.child(title);
-        inner = if self.arrow_end { inner.w_full().child(spacer()).child(arrow) } else { inner.child(arrow) };
+        if self.grow_header && self.arrow_place != ArrowPlace::End {
+            inner = inner.shrink().min_w(0.0);
+        }
         let has_trailing = !self.trailing.is_empty();
-        let trigger_base = row().h(m.height).center_y();
-        let trigger_base = if has_trailing { trigger_base.grow(1.0).min_w(0.0) } else { trigger_base.w_full() };
+        let trigger_base = if self.grow_header { row().min_h(m.height) } else { row().h(m.height) }.center_y();
+        let trigger_base = if has_trailing {
+            let t = trigger_base.grow(1.0).min_w(0.0);
+            if self.grow_header { t.shrink().min_w(0.0) } else { t }
+        } else {
+            trigger_base.w_full()
+        };
         let trigger_el = k.focus_ring(trigger_base.radius(k.radius_sm()).child(inner.a11y_hidden()), 2.0, 2.0);
         let a11y_label = self.a11y_label.unwrap_or(self.title);
         let (trigger, content) = self
@@ -230,7 +304,9 @@ impl Collapsible {
             .build_parts();
         let header = if has_trailing {
             let trailing = row().key("trailing").gap(m.gap).center_y().children(self.trailing);
-            row().key("header").w_full().h(m.height).gap(m.gap).center_y().child(trigger).child(trailing)
+            let header_row = row().key("header").w_full();
+            let header_row = if self.grow_header { header_row.min_h(m.height) } else { header_row.h(m.height) };
+            header_row.gap(m.gap).center_y().child(trigger).child(trailing)
         } else {
             trigger
         };

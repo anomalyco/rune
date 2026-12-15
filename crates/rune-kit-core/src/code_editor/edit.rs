@@ -47,6 +47,7 @@ impl IndentStyle {
 pub(super) struct EditOptions {
     pub(super) indent: IndentStyle,
     pub(super) indent_with_tab: bool,
+    pub(super) handle_enter: bool,
     pub(super) auto_indent: bool,
     pub(super) auto_close_pairs: bool,
 }
@@ -72,7 +73,7 @@ pub(super) fn handle_code_key(edit: &mut TextEdit, ev: &KeyEvent, opts: EditOpti
             }
             true
         }
-        Key::Enter if !m.shift => {
+        Key::Enter if opts.handle_enter && !m.shift => {
             if opts.auto_indent {
                 auto_indent_enter(edit, opts.indent);
             } else {

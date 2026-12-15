@@ -162,13 +162,15 @@ fn styled_decorations_order_overline_above_strike_above_underline_and_wrap() {
     assert!(wrapped.len() >= 2, "wrapped range emits 1 quad per visual line, got {}", wrapped.len());
 }
 
-fn painted_bits(out: &[PaintedDeco]) -> Vec<([u32; 4], [u32; 4], u32, u32, Option<[u32; 5]>)> {
+fn painted_bits(out: &[PaintedDeco]) -> Vec<([u32; 4], [u32; 4], u32, u32, u32, u32, Option<[u32; 5]>)> {
     out.iter()
         .map(|d| {
             (
                 d.rect.map(f32::to_bits),
                 [d.color.r.to_bits(), d.color.g.to_bits(), d.color.b.to_bits(), d.color.a.to_bits()],
                 d.byte,
+                d.start_byte,
+                d.end_byte,
                 d.line_index,
                 d.pattern.map(|p| [p.mode.to_bits(), p.thickness.to_bits(), p.period.to_bits(), p.aux.to_bits(), p.phase.to_bits()]),
             )
@@ -422,7 +424,7 @@ fn overline_lift_has_zero_rounding_drift_across_styles_and_fractional_scales() {
     // verifies lift = (quad_h - stroke_h).max(0.0) has zero geom_h-vs-h rounding drift.
     let emit_box = |st: DecorationStyle, rm: RunMetrics, scale: f32| -> Vec<PaintedDeco> {
         let mut out = Vec::new();
-        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, 0, &mut out);
+        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, (0, 4), 0, &mut out);
         out
     };
 
