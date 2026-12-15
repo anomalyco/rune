@@ -84,6 +84,20 @@ fn permission_is_allowed_covers_allowed_and_provisional() {
 }
 
 #[test]
+fn permission_options_default_silent_const_and_toggleable() {
+    const DEFAULT_NEW: PermissionOptions = PermissionOptions::new();
+    const WITH_SOUND: PermissionOptions = PermissionOptions::new().sound(true);
+    const SILENCED: PermissionOptions = WITH_SOUND.sound(false);
+
+    assert_eq!(DEFAULT_NEW, PermissionOptions::default());
+    assert!(!DEFAULT_NEW.has_sound());
+    assert!(WITH_SOUND.has_sound());
+    assert!(!SILENCED.has_sound());
+    assert_eq!(SILENCED, DEFAULT_NEW);
+    assert_ne!(WITH_SOUND, DEFAULT_NEW);
+}
+
+#[test]
 fn un_authorization_status_maps_to_permission() {
     assert_eq!(permission_from_un_authorization_status(0), Permission::NotDetermined);
     assert_eq!(permission_from_un_authorization_status(1), Permission::Denied);
@@ -97,6 +111,8 @@ fn un_authorization_status_maps_to_permission() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn unavailable_process_reports_unavailable_permission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (tx, rx) = std::sync::mpsc::channel();
     permission(move |p| {
         tx.send(p).ok();
@@ -108,6 +124,16 @@ fn unavailable_process_reports_unavailable_permission() {
         tx.send(p).ok();
     });
     assert_eq!(rx.recv(), Ok(Permission::Unavailable));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    request_permission_with_options(PermissionOptions::new().sound(true), move |p| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        tx.send(p).ok();
+    });
+    assert_eq!(rx.recv(), Ok(Permission::Unavailable));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(target_os = "windows")]
@@ -666,21 +692,28 @@ fn macos_request_permission_requests_alert_and_badge_and_maps_result() {
         b.register()
     });
 
-    for (grant, expected) in [(true, Permission::Allowed), (false, Permission::Denied)] {
-        SEEN_OPTIONS.store(0, Ordering::SeqCst);
-        GRANT.store(grant, Ordering::SeqCst);
-        let (tx, rx) = std::sync::mpsc::channel();
-        // SAFETY: `center_cls` is a registered `NSObject` subclass implementing
-        // `requestAuthorizationWithOptions:completionHandler:`.
-        autoreleasepool(|| unsafe {
-            let raw: *mut AnyObject = msg_send![center_cls, new];
-            let center = Retained::from_retained(raw).unwrap();
-            mac::request_permission_on(center.as_ptr(), move |p| {
-                tx.send(p).ok();
+    let cases = [
+        (PermissionOptions::new(), (1usize << 0) | (1usize << 2)),
+        (PermissionOptions::new().sound(true), (1usize << 0) | (1usize << 1) | (1usize << 2)),
+    ];
+    for (opts, expected_options) in cases {
+        for (grant, expected) in [(true, Permission::Allowed), (false, Permission::Denied)] {
+            SEEN_OPTIONS.store(0, Ordering::SeqCst);
+            GRANT.store(grant, Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            // SAFETY: `center_cls` is a registered `NSObject` subclass implementing
+            // `requestAuthorizationWithOptions:completionHandler:`.
+            autoreleasepool(|| unsafe {
+                let raw: *mut AnyObject = msg_send![center_cls, new];
+                let center = Retained::from_retained(raw).unwrap();
+                mac::request_permission_on(center.as_ptr(), opts, move |p| {
+                    tx.send(p).ok();
+                });
             });
-        });
-        assert_eq!(rx.recv(), Ok(expected));
-        assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), mac::auth_options(false));
+            assert_eq!(rx.recv(), Ok(expected));
+            assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), expected_options);
+            assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), mac::auth_options(opts.has_sound()));
+        }
     }
 }
 

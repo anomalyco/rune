@@ -1,0 +1,1 @@
+- **Opt-in sound authorization in `rune-notify`:** Added `PermissionOptions` (`new`, `sound`, `has_sound`) and `request_permission_with_options(options, cb)` so macOS and iOS apps can request `UNAuthorizationOptionSound` alongside alert and badge authorization without posting a notification first, while keeping `request_permission(cb)` silent by default (Closes #7799).

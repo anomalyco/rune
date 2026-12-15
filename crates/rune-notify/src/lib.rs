@@ -77,7 +77,10 @@ pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
 pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
-pub use permission::{Permission, on_permission_change, permission, request_permission};
+pub use permission::{
+    Permission, PermissionOptions, on_permission_change, permission, request_permission,
+    request_permission_with_options,
+};
 pub use settings::{
     MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
     take_open_settings_requests,
