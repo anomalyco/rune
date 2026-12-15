@@ -90,7 +90,32 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     }
     let idle_kept = copy.core().paint.keep.last_kept;
     assert!(idle_kept >= 6, "expected all 3 link cards kept while idle, got {idle_kept}");
-    let idle_bytes = bytemuck::cast_slice::<Instance, u8>(&copy.core().instances).to_vec();
+    let idle_instances = copy.core().instances.clone();
+    let assert_matches_idle_except_spinner = |cur: &[Instance], label: &str| {
+        assert_eq!(cur.len(), idle_instances.len(), "{label}: instance count mismatch");
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&cur[1..]),
+            bytemuck::cast_slice::<Instance, u8>(&idle_instances[1..]),
+            "{label}: non-spinner instances must restore idle paint",
+        );
+        assert_eq!(cur[0].params[1], crate::render::KIND_SEGMENT, "{label}: instances[0] must be rotated spinner");
+        assert_ne!(
+            cur[0].radii.map(f32::to_bits),
+            idle_instances[0].radii.map(f32::to_bits),
+            "{label}: spinner rotation must advance",
+        );
+        let mut cur_spin = cur[0];
+        let mut idle_spin = idle_instances[0];
+        cur_spin.rect = [0.0; 4];
+        cur_spin.radii = [0.0; 4];
+        idle_spin.rect = [0.0; 4];
+        idle_spin.radii = [0.0; 4];
+        assert_eq!(
+            bytemuck::bytes_of(&cur_spin),
+            bytemuck::bytes_of(&idle_spin),
+            "{label}: non-geometry spinner fields must match idle",
+        );
+    };
 
     // 2. Hover link a-0: card-0 repaints with hover paint while card-1 & card-2 stay kept.
     let (lx0, ly0) = copy.core().find_link("a-0").expect("a-0 link rect");
@@ -99,7 +124,11 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         r.pointer_move(lx0, ly0);
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "hover a-0");
-    assert_ne!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), idle_bytes.as_slice(), "hover must change painted output");
+    assert_ne!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances[1..]),
+        bytemuck::cast_slice::<Instance, u8>(&idle_instances[1..]),
+        "hover must change painted output",
+    );
     assert!(copy.core().paint.keep.last_kept >= 4, "sibling link cards must stay kept while hovering a-0");
 
     // 3. Press link a-0, release, move hover to link b-0 on the same text node.
@@ -120,7 +149,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         r.pointer_leave();
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "pointer_leave");
-    assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), idle_bytes.as_slice(), "pointer_leave must restore idle paint");
+    assert_matches_idle_except_spinner(&copy.core().instances, "pointer_leave");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle after pointer_leave");
     assert_eq!(copy.core().paint.keep.last_kept, idle_kept, "card-0 must keep again after pointer_leave");
 
@@ -139,7 +168,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         r.update(|_, tx| tx.blur());
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "kbd blur");
-    assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), idle_bytes.as_slice(), "blur must restore idle paint");
+    assert_matches_idle_except_spinner(&copy.core().instances, "blur");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle after blur");
     assert_eq!(copy.core().paint.keep.last_kept, idle_kept, "all link cards must keep after blur");
 
