@@ -19,6 +19,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         tab_always,
         order,
         group,
+        group_axis,
+        group_wrap,
+        on_group_move,
         directional,
         selected,
         reveal_selected,
@@ -64,6 +67,9 @@ pub(super) fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_axis == *group_axis
+        && a.group_wrap == *group_wrap
+        && a.on_group_move.is_some() == on_group_move.is_some()
         && a.directional == *directional
         && a.selected == *selected
         && a.reveal_selected == *reveal_selected
