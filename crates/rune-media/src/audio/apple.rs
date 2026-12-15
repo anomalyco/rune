@@ -1,6 +1,6 @@
 //! Shared Apple AudioToolbox (`AudioQueueNewOutput`) output sink behind [`SinkDevice`].
 //!
-//! Used by both macOS ([`super::macos`]) and iOS ([`super::ios`]). Uses a fixed 3-buffer
+//! Used by both macOS ([`super::macos`]) and iOS ([`super::ios`]). Uses a fixed-capacity
 //! pre-allocated pool (zero heap allocations inside steady-state writes or `output_callback`)
 //! sized to at least one platform I/O cycle per buffer, stages sub-slice pull quanta until a full
 //! buffer is ready, tracks downstream hardware tail latency across drains, and coordinates
@@ -14,8 +14,8 @@ use super::coreaudio::{
     AudioQueueNewOutput, AudioQueuePrime, AudioQueueReset, AudioQueueStart, AudioQueueStop,
     AudioStreamBasicDescription, CoreAudioOutputTiming, CoreAudioTail,
     K_AUDIO_FORMAT_FLAG_IS_FLOAT, K_AUDIO_FORMAT_FLAG_IS_PACKED,
-    K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, NUM_AUDIO_QUEUE_BUFFERS, compute_hardware_tail_frames,
-    plan_coreaudio_pool,
+    K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, MAX_AUDIO_QUEUE_BUFFERS, compute_hardware_tail_frames,
+    plan_coreaudio_pool_for,
 };
 use super::{
     AudioBackend, AudioOutputError, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
@@ -151,24 +151,26 @@ struct StagedBuffer {
 }
 
 struct PoolState {
-    free: [SendBuf; NUM_AUDIO_QUEUE_BUFFERS],
+    free: [SendBuf; MAX_AUDIO_QUEUE_BUFFERS],
     free_len: usize,
+    cap: usize,
     enqueued_buffers: usize,
     tail: CoreAudioTail,
 }
 
 impl PoolState {
-    fn new(sample_rate: u32, hw_tail_frames: u64) -> Self {
+    fn new(sample_rate: u32, hw_tail_frames: u64, cap: usize) -> Self {
         Self {
-            free: [SendBuf(std::ptr::null_mut()); NUM_AUDIO_QUEUE_BUFFERS],
+            free: [SendBuf(std::ptr::null_mut()); MAX_AUDIO_QUEUE_BUFFERS],
             free_len: 0,
+            cap: cap.min(MAX_AUDIO_QUEUE_BUFFERS),
             enqueued_buffers: 0,
             tail: CoreAudioTail::new(sample_rate, hw_tail_frames),
         }
     }
 
     fn push_unique(&mut self, buf: SendBuf) {
-        if buf.0.is_null() || self.free_len >= NUM_AUDIO_QUEUE_BUFFERS {
+        if buf.0.is_null() || self.free_len >= self.cap {
             return;
         }
         if self.free[..self.free_len].contains(&buf) {
@@ -685,6 +687,7 @@ pub(super) fn open_audio_queue(
     rate: u32,
     channels: u16,
     timing: CoreAudioOutputTiming,
+    default_buffers: usize,
     attach_observer: impl FnOnce(QueueSignal) -> Option<Box<dyn Send>>,
 ) -> Result<OpenedSink, AudioOutputError> {
     let frame_bytes = spec.format.bytes_per_sample() * usize::from(channels);
@@ -704,13 +707,13 @@ pub(super) fn open_audio_queue(
     );
 
     let total_ms = spec.target_latency_ms(DEFAULT_PUSH_BUFFER_MS);
-    let plan = plan_coreaudio_pool(rate, total_ms, timing);
+    let plan = plan_coreaudio_pool_for(rate, total_ms, timing, default_buffers, spec.target_latency.is_some());
     let hw_tail_frames = compute_hardware_tail_frames(rate, timing);
     let buffer_bytes =
         u32::try_from(plan.frames_per_buf.saturating_mul(frame_bytes)).unwrap_or(u32::MAX);
 
     let pool = Arc::new(Pool {
-        state: Mutex::new(PoolState::new(rate, hw_tail_frames)),
+        state: Mutex::new(PoolState::new(rate, hw_tail_frames, plan.buffer_count)),
         ready: Condvar::new(),
         stopping: AtomicBool::new(false),
         rebind_reason: AtomicU8::new(REBIND_NONE),
@@ -755,7 +758,7 @@ pub(super) fn open_audio_queue(
         staging: None,
     };
 
-    for _ in 0..NUM_AUDIO_QUEUE_BUFFERS {
+    for _ in 0..plan.buffer_count {
         let mut buf: *mut AudioQueueBuffer = std::ptr::null_mut();
         // SAFETY: Allocates an output buffer owned by `sink.queue`.
         let alloc_status = unsafe { AudioQueueAllocateBuffer(sink.queue, buffer_bytes, &mut buf) };

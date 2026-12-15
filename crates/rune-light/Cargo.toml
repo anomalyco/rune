@@ -8,25 +8,15 @@ autotests = false
 
 [features]
 # Live GPU resource counters (`Device::get_internal_counters`) for the bind-group test and `frame_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 
 [dependencies]
+rune-gpu = { workspace = true }
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-gpu = { workspace = true, features = ["metal-ray-query"] }
-wgpu = { workspace = true, features = ["metal", "custom"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-wgpu = { workspace = true, features = ["webgpu"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

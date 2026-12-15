@@ -253,7 +253,7 @@ fn a_covered_window_with_a11y_builds_once_for_assistive_action() {
     }
     assert_eq!(BUILDS.get() - builds, 0, "ordinary updates do zero builds");
 
-    assert!(rt.accessibility_action("btn", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("btn", rune_a11y::Action::Click, None));
     covered_step(&mut rt);
     assert_eq!(BUILDS.get() - builds, 1, "assistive action builds once");
     assert_eq!(rt.state.clicks, 1);
@@ -639,7 +639,7 @@ fn a_covered_window_with_screen_reader_disarms_deadline_on_immediate_exceptions_
     covered_step(&mut rt);
     assert!(rt.wake_deadline().is_some(), "re-armed after next dirty covered wake");
     let builds_before_act = BUILDS.get();
-    assert!(rt.accessibility_action("btn", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("btn", rune_a11y::Action::Click, None));
     covered_step(&mut rt);
     assert_eq!(BUILDS.get() - builds_before_act, 1, "assistive action builds immediately");
     assert_eq!(rt.state.clicks, 1);

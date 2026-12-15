@@ -89,6 +89,13 @@ pub(crate) enum Event {
         animating: bool,
         wake_after_secs: Option<f64>,
     },
+    /// Outcome of [`Effect::BackgroundTick`] (non-drawing background `poll` turn).
+    BackgroundTickDone {
+        dirty: bool,
+        wake_after_secs: Option<f64>,
+    },
+    /// UIKit's background-task expiration handler fired before returning to foreground or idling.
+    BackgroundTaskExpired,
     /// Background thread or `AppHandle` woke the runtime.
     Wake,
     /// One-shot delayed timer scheduled by [`Effect::ScheduleWakeAfter`] fired.
@@ -184,6 +191,7 @@ pub(crate) enum Effect {
         attempt: Attempt,
         secs: f64,
     },
+    CancelWakeTimer,
     Key {
         key: MappedKey,
         pressed: bool,
@@ -200,5 +208,7 @@ pub(crate) enum Effect {
     KeysLost,
     ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
+    BackgroundTick,
+    SetBackgroundTask(bool),
     Shutdown,
 }

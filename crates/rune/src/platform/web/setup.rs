@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use winit::{
+use rune_window::{
     event_loop::ActiveEventLoop,
     platform::web::WindowExtWebSys,
 };
@@ -225,12 +225,12 @@ impl Browser {
         // (Chromium's emulated device scale) would otherwise leave the height at the CSS
         // height, which its style stretches back over the screen: a 2× vertical stretch.
         let inner = window.inner_size();
-        let css = window.canvas().map_or((0.0, 0.0), |c| {
+        let css = window.html_canvas().map_or((0.0, 0.0), |c| {
             (c.client_width().max(0) as f32, c.client_height().max(0) as f32)
         });
         let fixed =
             web_math::fix_canvas_size(css, (inner.width, inner.height), spec_size, scale, fit_height);
-        let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
+        let mut size = rune_window::dpi::PhysicalSize::new(fixed.0, fixed.1);
         let dark = web_sys::window()
             .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
             .is_some_and(|q| q.matches());
@@ -295,7 +295,7 @@ impl Browser {
             };
             app.rt_mut().set_viewport((w, h), scale);
             size.height = (h * scale).round().max(1.0) as u32;
-            if let Some(canvas) = window.canvas() {
+            if let Some(canvas) = window.html_canvas() {
                 canvas.style().set_property("height", &format!("{h}px")).ok();
             }
         }
@@ -327,14 +327,14 @@ impl Browser {
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
         let mut shares_gpu_device = false;
-        let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
+        let initial_suspended = window.html_canvas().as_ref().is_some_and(|c| {
             web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
         });
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
-                    canvas: window.canvas(),
+                    canvas: window.html_canvas(),
                     size: physical,
                     start_covered: web_math::web_surface_covered(
                         !doc_visible,
@@ -350,7 +350,7 @@ impl Browser {
             ) {
                 Ok(side) => {
                     if !gpu_first
-                        && let Some(c) = window.canvas()
+                        && let Some(c) = window.html_canvas()
                     {
                         c.style().remove_property("opacity").ok();
                     }
@@ -373,7 +373,7 @@ impl Browser {
                         &format!("rune: the page draws on the CPU ({e})").into(),
                     );
                     crate::marks::mark("web.gpu.failed");
-                    let Some(canvas) = window.canvas() else {
+                    let Some(canvas) = window.html_canvas() else {
                         return;
                     };
                     let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
@@ -406,7 +406,7 @@ impl Browser {
             },
             None if terminal_init_error.is_some() => Draw::TerminalFailed,
             None => {
-                let Some(canvas) = window.canvas() else {
+                let Some(canvas) = window.html_canvas() else {
                     return;
                 };
                 let cpu = if web_math::cpu_canvas::cpu_canvas_in_place(self.start, self.embedded) {
@@ -437,7 +437,7 @@ impl Browser {
         let cursor = crate::cursor::os::OsCursor::new();
         input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(
-            &window.canvas().unwrap(),
+            &window.html_canvas().unwrap(),
             std::rc::Rc::downgrade(&self.running),
             window.clone(),
             input::Mode {

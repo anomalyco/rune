@@ -681,7 +681,7 @@ impl NativeSurface {
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
 /// producers render on (`windows::adapter_luid`, `linux::import_target`).
 #[doc(hidden)]
-pub fn note_device(device: &wgpu::Device, presented: bool) {
+pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     #[cfg(target_os = "windows")]
     if presented {
         windows::note_adapter(device);

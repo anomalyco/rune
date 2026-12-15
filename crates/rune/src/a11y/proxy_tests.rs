@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };

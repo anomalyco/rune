@@ -98,7 +98,7 @@ pub trait EventLoopExtWayland {
     fn is_wayland(&self) -> bool;
 }
 
-impl<T: 'static> EventLoopExtWayland for EventLoop<T> {
+impl<T: Send + 'static> EventLoopExtWayland for EventLoop<T> {
     #[inline]
     fn is_wayland(&self) -> bool {
         self.platform().is_wayland()
@@ -113,7 +113,7 @@ pub trait EventLoopBuilderExtWayland {
     fn with_any_thread(&mut self, any_thread: bool) -> &mut Self;
 }
 
-impl<T: 'static> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
+impl<T: Send + 'static> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
     fn with_wayland(&mut self) -> &mut Self {
         self.unix.backend = UnixBackendPreference::Wayland;
         self

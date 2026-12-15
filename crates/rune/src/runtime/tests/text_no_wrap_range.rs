@@ -129,7 +129,7 @@ fn el_no_wrap_range_moves_suffix_whole_and_keeps_copy_and_a11y_byte_identical() 
     let label_values: Vec<&str> = tree
         .nodes
         .iter()
-        .filter_map(|(_, n)| (n.role() == accesskit::Role::Label).then(|| n.value()).flatten())
+        .filter_map(|(_, n)| (n.role() == rune_a11y::Role::Label).then(|| n.value()).flatten())
         .collect();
     assert!(
         label_values.iter().filter(|&&v| v == AUTH).count() >= 3,
@@ -429,7 +429,7 @@ fn text_input_no_wrap_range_keeps_prefix_with_wrap_anywhere_and_preserves_copy_a
         .nodes
         .iter()
         .filter_map(|(_, n)| {
-            matches!(n.role(), accesskit::Role::MultilineTextInput | accesskit::Role::TextInput)
+            matches!(n.role(), rune_a11y::Role::MultilineTextInput | rune_a11y::Role::TextInput)
                 .then(|| n.value())
                 .flatten()
         })

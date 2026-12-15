@@ -94,7 +94,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
             AhbFormatClass::Rgba8,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Srgb,
             false,
         ),
@@ -102,7 +102,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
             AhbFormatClass::Rgbx8,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Srgb,
             true,
         ),
@@ -110,7 +110,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT,
             AhbFormatClass::Rgba16Float,
             Format::Rgba16Float,
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
             Transfer::Linear,
             false,
         ),
@@ -118,7 +118,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM,
             AhbFormatClass::Rgb10a2,
             Format::Bgra,
-            wgpu::TextureFormat::Rgb10a2Unorm,
+            rune_gpu::TextureFormat::Rgb10a2Unorm,
             Transfer::Srgb,
             false,
         ),
@@ -126,7 +126,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420,
             AhbFormatClass::Yuv8,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -134,7 +134,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_YCBCR_P010,
             AhbFormatClass::YuvP010,
             Format::Bgra,
-            wgpu::TextureFormat::Rgb10a2Unorm,
+            rune_gpu::TextureFormat::Rgb10a2Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -142,7 +142,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_IMPLEMENTATION_DEFINED,
             AhbFormatClass::ExternalOpaque,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -150,7 +150,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM,
             AhbFormatClass::ExternalOpaque,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -158,7 +158,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM,
             AhbFormatClass::ExternalOpaque,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -167,7 +167,7 @@ fn validate_desc_classifies_known_rgb_yuv_and_vendor_mediacodec_formats() {
             0x7FA3_0C06,
             AhbFormatClass::ExternalOpaque,
             Format::Bgra,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             Transfer::Bt709,
             true,
         ),
@@ -331,10 +331,10 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
     // 1. Standard RGB formats (including RGBX8 format 2 with opaque_alpha = true) pick DirectSample
     //    whenever linear-filterable SAMPLED_IMAGE is available, even if TRANSFER_SRC is also set.
     let direct_cases = [
-        (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm, false),
-        (AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, wgpu::TextureFormat::Rgba8Unorm, true),
-        (AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM, wgpu::TextureFormat::Rgb10a2Unorm, false),
-        (AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, wgpu::TextureFormat::Rgba16Float, false),
+        (AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, rune_gpu::TextureFormat::Rgba8Unorm, false),
+        (AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, rune_gpu::TextureFormat::Rgba8Unorm, true),
+        (AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM, rune_gpu::TextureFormat::Rgb10a2Unorm, false),
+        (AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, rune_gpu::TextureFormat::Rgba16Float, false),
     ];
     for (ahb_fmt, wgpu_fmt, want_opaque) in direct_cases {
         let validated = validate_desc(&base_desc(ahb_fmt)).unwrap();
@@ -361,7 +361,7 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
         let vk = VulkanAhbFormatInfo {
             is_external: false,
             external_format: 0,
-            direct_wgpu_format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            direct_wgpu_format: Some(rune_gpu::TextureFormat::Rgba8Unorm),
             is_ycbcr_format: false,
             has_sampled_image: sampled,
             has_sampled_filter_linear: linear,
@@ -370,7 +370,7 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
         assert_eq!(
             plan_import_mode(rgbx, vk, full_caps),
             Ok(ImportMode::DirectCopy {
-                wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
+                wgpu_format: rune_gpu::TextureFormat::Rgba8Unorm,
                 opaque_alpha: true,
             })
         );
@@ -380,7 +380,7 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
     let nearest_only = VulkanAhbFormatInfo {
         is_external: false,
         external_format: 0,
-        direct_wgpu_format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        direct_wgpu_format: Some(rune_gpu::TextureFormat::Rgba8Unorm),
         is_ycbcr_format: false,
         has_sampled_image: true,
         has_sampled_filter_linear: false,

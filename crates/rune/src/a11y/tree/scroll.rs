@@ -4,7 +4,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate, UpdateKind};
 
 use super::super::key_index::Relations;
 use super::super::semantic::SemanticRevision;
@@ -219,7 +219,7 @@ pub(super) fn scrolled(
     tree.drawn_gen = drawn_gen;
     tree.changes = Changes { structure, moved };
     tree.revision = revision;
-    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus }, revision))
+    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus, kind: UpdateKind::ScrolledOnly }, revision))
 }
 
 /// Rebuilds the non-`lines_box_id` text sub-nodes (runs, heading blocks, inline links, named

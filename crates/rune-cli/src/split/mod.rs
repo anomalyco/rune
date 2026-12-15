@@ -12,10 +12,13 @@ pub mod abi;
 pub mod emit;
 pub mod graph;
 pub mod manifest;
+pub mod names;
 pub mod patch;
 pub mod plan;
 pub mod reloc;
 
+#[cfg(test)]
+mod reachability_tests;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +29,7 @@ use std::path::{Path, PathBuf};
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
-use crate::split::emit::{emit_module, stamp_build_id};
+use crate::split::emit::{emit_module_with_names, stamp_build_id};
 use crate::split::graph::build_split_plan;
 use crate::split::manifest::{
     ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id,
@@ -113,12 +116,12 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
     let plan = build_split_plan(&parsed)?;
 
     // 1. Emit content-determined, validated WASM modules.
-    let main_canon = emit_module(&parsed, &plan.main)?;
+    let main_canon = emit_module_with_names(&parsed, &plan.main, pre_opt)?;
     let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
 
     let shared_emitted = match &plan.shared {
         Some(shared_plan) => {
-            let bytes = emit_module(&parsed, shared_plan)?;
+            let bytes = emit_module_with_names(&parsed, shared_plan, pre_opt)?;
             let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
             let file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
             Some((shared_plan, bytes, hash, file))
@@ -128,7 +131,7 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
 
     let mut chunks_emitted = Vec::with_capacity(plan.chunks.len());
     for chunk_plan in &plan.chunks {
-        let bytes = emit_module(&parsed, chunk_plan)?;
+        let bytes = emit_module_with_names(&parsed, chunk_plan, pre_opt)?;
         let hash = chunk_hash_hex(&chunk_plan.name, &bytes);
         let file = format!("{}.{}.wasm", chunk_plan.name, &hash[..12]);
         chunks_emitted.push((chunk_plan, bytes, hash, file));

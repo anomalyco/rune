@@ -7,7 +7,7 @@ use crate::native_surface::dmabuf_barrier::{AccessMask, BarrierSpec, ImageLayout
 use crate::native_surface::fence::{WaitStep, poll_sync_fd};
 use ash::vk;
 use std::os::fd::{AsRawFd, OwnedFd};
-use wgpu::hal::api::Vulkan;
+use rune_gpu::hal::api::Vulkan;
 
 fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
     match layout {
@@ -89,18 +89,18 @@ pub(crate) fn encode_barrier_into(
 }
 
 /// Records an acquire or release queue-family ownership barrier for `(image, aspect_mask)` entries
-/// into a fresh `wgpu::CommandBuffer`.
+/// into a fresh `rune_gpu::CommandBuffer`.
 pub(crate) fn encode_barrier_cb(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     label: &str,
     spec: BarrierSpec,
     images: &[(vk::Image, vk::ImageAspectFlags)],
-) -> Option<wgpu::CommandBuffer> {
+) -> Option<rune_gpu::CommandBuffer> {
     if images.is_empty() {
         return None;
     }
     let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some(label) });
     // SAFETY: borrows the raw Vulkan device only to record `vkCmdPipelineBarrier`.
     let hal_device = unsafe { device.as_hal::<Vulkan>() }?;
     let mut recorded = false;
@@ -122,12 +122,12 @@ pub(crate) fn encode_barrier_cb(
 /// Destroys staged binary `VkSemaphore`s when dropped after the waiting direct-sample submission
 /// completes on the GPU.
 pub(crate) struct WaitSemGuard {
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     semaphores: Vec<vk::Semaphore>,
 }
 
 impl WaitSemGuard {
-    pub(crate) fn new(device: wgpu::Device, semaphores: Vec<vk::Semaphore>) -> Self {
+    pub(crate) fn new(device: rune_gpu::Device, semaphores: Vec<vk::Semaphore>) -> Self {
         Self { device, semaphores }
     }
 }
@@ -145,7 +145,7 @@ impl Drop for WaitSemGuard {
 /// transfers to Vulkan strictly on `Ok(())`; on `Err`, `fd` stays an `OwnedFd` and closes cleanly
 /// here.
 pub(crate) fn import_sync_file_semaphore(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     fd: OwnedFd,
     missing_vulkan_err: &str,
 ) -> Result<vk::Semaphore, String> {
@@ -182,7 +182,7 @@ pub(crate) fn import_sync_file_semaphore(
 }
 
 /// Stages temporary binary `VkSemaphore` waits on `queue` immediately before `queue.submit`.
-pub(crate) fn stage_wait_semaphores(queue: &wgpu::Queue, semaphores: &[vk::Semaphore]) {
+pub(crate) fn stage_wait_semaphores(queue: &rune_gpu::Queue, semaphores: &[vk::Semaphore]) {
     if semaphores.is_empty() {
         return;
     }
@@ -196,7 +196,7 @@ pub(crate) fn stage_wait_semaphores(queue: &wgpu::Queue, semaphores: &[vk::Semap
 
 /// Destroys temporary binary `VkSemaphore`s once their waiting GPU submission has completed (or
 /// when discarding unsubmitted semaphores on error / `Importer::drop`).
-pub(crate) fn destroy_semaphores(device: &wgpu::Device, semaphores: Vec<vk::Semaphore>) {
+pub(crate) fn destroy_semaphores(device: &rune_gpu::Device, semaphores: Vec<vk::Semaphore>) {
     if semaphores.is_empty() {
         return;
     }

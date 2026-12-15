@@ -78,7 +78,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
     let mut ramp = GrowBuffer::new(
         &device,
         "1.5x ramp test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -100,7 +100,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
     let mut crossing = GrowBuffer::new(
         &device,
         "1.5x 1mib crossing test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -118,7 +118,7 @@ fn grow_buffer_steps_1_5x_above_512k_instead_of_doubling_to_2m() {
 
 #[test]
 fn padded_row_bytes_aligns_to_wgpu_copy_alignment() {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     assert_eq!(padded_row_bytes(0, 4), 0);
     assert_eq!(padded_row_bytes(1, 4), align);
     assert_eq!(padded_row_bytes(64, 4), 256);
@@ -235,7 +235,7 @@ fn grow_buffer_cooldown_defers_live_2x_shrink_to_ensure_and_resets_on_burst() {
     let mut buf = GrowBuffer::new(
         &device,
         "cooldown shrink test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,

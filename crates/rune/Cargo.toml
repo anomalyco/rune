@@ -296,7 +296,7 @@ wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_macos", "dep:accesskit_unix"]
+accessibility = ["rune-a11y/macos", "dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_unix"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
@@ -311,8 +311,8 @@ test-gpu-noop = ["wgpu/noop", "rune-render/test-gpu-noop"]
 text-compare = ["png", "json"]
 
 [dependencies]
-# The accessibility tree's types; the platform adapters below come with `accessibility`.
-accesskit = "0.25.2"
+# Rune's owned accessibility tree, text/long-text model, and native macOS bridge.
+rune-a11y = { workspace = true }
 procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
@@ -348,15 +348,16 @@ png = { workspace = true, optional = true }
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = { workspace = true }
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")))'.dependencies]
 # Rune draws its own GPU Linux/Wayland client-side frame when `zxdg_decoration_manager_v1` is
-# absent, so `winit` never enables its built-in Adwaita CSD features. iOS and Android host
-# directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
+# absent, so `winit` never enables its built-in Adwaita CSD features. macOS and Web use
+# first-party `rune-window`; iOS and Android host directly on UIKit/CAMetalLayer and JNI/ANativeWindow.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
@@ -377,20 +378,7 @@ objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "o
 objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSItemProvider", "NSJSONSerialization", "NSNotification", "NSNull", "NSObject", "NSOperation", "NSProgress", "NSRange", "NSSet", "NSString", "NSURL", "NSUserActivity", "NSValue"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility
-# as AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none
-# VoiceOver knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll
-# views reach it as AppKit's `AXScrollArea` instead of `AXUnknown`; `aria_current` as
-# WebKit/Chromium's `AXARIACurrent`; custom actions as `NSAccessibilityCustomAction` in
-# VoiceOver's Actions rotor; the accessibility children, focused element and hit test leave the
-# adapter alone off the main thread, which AppKit calls them on while the process queries itself,
-# and include native AppKit subviews on it (so an embedded `WKWebView` stays reachable); a field
-# past Rune's 64 KiB text-run limit keeps its line, string and selection ranges, answered from its
-# value; and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`)
-# for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path,
-# not patched, so an app that builds Rune patches nothing of
-# AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
-accesskit_macos = { package = "rune-accesskit-macos", path = "../../vendor/accesskit_macos", optional = true }
+rune-window = { workspace = true, features = ["macos"] }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`), gated behind `devtools`.
 rustc-demangle = { version = "0.1", optional = true }
@@ -409,6 +397,11 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
+
+# Temporary M4-1..M4-3 compatibility bridge for platforms still using AccessKit adapters;
+# macOS, iOS, and wasm32 omit `accesskit` and `uuid` completely.
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))'.dependencies]
+rune-a11y = { workspace = true, features = ["accesskit-compat"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # DirectComposition handover (`platform::win32::dcomp_handover`), OLE drag and drop

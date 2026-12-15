@@ -3,8 +3,8 @@ use super::{
     next_storage_capacity, plan_capacities, pyramid_mip_dims,
 };
 
-fn limits_with_buffers(max_buffer_size: u64, max_storage_buffer_binding_size: u64) -> wgpu::Limits {
-    let mut limits = wgpu::Limits::default();
+fn limits_with_buffers(max_buffer_size: u64, max_storage_buffer_binding_size: u64) -> rune_gpu::Limits {
+    let mut limits = rune_gpu::Limits::default();
     #[allow(clippy::field_reassign_with_default)]
     {
         limits.max_buffer_size = max_buffer_size;
@@ -19,7 +19,7 @@ fn max_storage_items_respects_buffer_binding_and_f32_exact_count() {
     let light_stride = std::mem::size_of::<GlassLight>();
 
     // Default limits: 256 MiB buffer, 128 MiB storage binding.
-    let def = wgpu::Limits::default();
+    let def = rune_gpu::Limits::default();
     assert_eq!(max_storage_items(&def, glass_stride), (128 << 20) / glass_stride);
     assert_eq!(max_storage_items(&def, light_stride), (128 << 20) / light_stride);
 

@@ -107,6 +107,85 @@ import { bootRune } from './loader.js';
 await bootRune();
 ```
 
+## Code splitting and lazy loading (`--split`)
+
+Large features that are not needed on the first frame (inspectors, settings dialogs, charting or
+markdown editors) can live behind `#[rune::split]` boundaries so the browser downloads only the
+initial `app_bg.wasm` at startup and fetches feature chunks on demand:
+
+```sh
+scripts/web-build.sh web-split --split --out target/web-split
+# Verify determinism, stripped ceilings, symbol ownership, and planted-leak rejection:
+node scripts/check-web-split.mjs
+```
+
+`--split` is a release-only build that runs `rune split`, optimizes `app_bg.wasm` and each chunk
+independently, stamps `split-manifest.json` into `chunk-loader.js`, and exposes
+`window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so
+chunks share `main`'s linear memory, indirect function table, and stack pointer without duplicating
+`wasm-bindgen` glue.
+
+### Wiring a split entrypoint with `rune::split::slot`
+
+Pair `#[rune::split("inspector")]` with `rune::split::slot` so deadlines, bounded retries,
+placeholder rendering, and fail-fast stale-build handling stay wired into `LazyView`:
+
+```rust,ignore
+use rune::lazy::LazyView;
+use rune::split::{SplitError, SplitSlot, prefetch_idle, slot};
+
+#[rune::split("inspector")]
+async fn load_inspector() -> InspectorRegistry {
+    InspectorRegistry::new()
+}
+
+struct AppState {
+    inspector: SplitSlot<InspectorRegistry>,
+}
+
+fn setup(s: &mut AppState, waker: rune::Waker) {
+    s.inspector.set_waker(waker);
+    prefetch_idle(); // warm manifest chunks during browser idle slices
+}
+
+fn poll(s: &mut AppState, _now: f64, tx: &mut rune::Tx) -> bool {
+    s.inspector.poll(tx)
+}
+```
+
+- `SplitSlot<T>` defaults to a 15-second per-attempt deadline and 2 automatic exponential-backoff
+  retries for transient errors (`SplitError::Fetch`, `SplitError::Compile`, `SplitError::Timeout`).
+  `SplitError::Stale` (mismatched deployment `build_id`) skips retries immediately so the UI can
+  prompt the user to reload the page.
+- `SplitSlot<T>` dereferences to `LazySlot<T, SplitError>`, so `LazyView::new(&s.inspector)` and
+  `lazy_el(&s.inspector, ...)` accept `&s.inspector` directly without wrapper glue.
+- Call `s.inspector.load(tx)` on first open, `s.inspector.retry(tx)` from the error card, and
+  `s.inspector.reset(tx)` to drop any in-flight future and cancel its timer.
+
+### Manifest-backed prefetch (`prefetch` and `prefetch_idle`)
+
+- `rune::split::prefetch("inspector")` starts fetching and compiling a single logical chunk early
+  (for example on hover or route preparation) without running any `#[rune::split]` function body.
+  If the user opens the feature while prefetch is in flight, the foreground call coalesces onto the
+  same fetch; once loaded, first open serves from cache.
+- `rune::split::prefetch_idle()` reads `window.__runeSplitChunks()` and drains manifest chunks one
+  per browser idle slice (`requestIdleCallback`, falling back to `setTimeout(..., 50)`), skipping
+  any chunk already loading or loaded.
+- `rune::split::manifest_chunks()`, `rune::split::chunk_state(name)`, and
+  `rune::split::is_chunk_loaded(name)` expose current chunk readiness; on native targets, prefetch
+  calls are safe no-ops and non-empty chunks report loaded immediately.
+
+### Registry patterns for split features
+
+Two patterns keep `main` decoupled from heavy feature code:
+
+- **App-owned registry (preferred):** The `#[rune::split]` entrypoint constructs and returns a
+  feature struct (such as `InspectorRegistry`, see `crates/rune/examples/split_lazy.rs`) stored
+  directly inside `SplitSlot<InspectorRegistry>` on your app state. Each window or headless
+  `Runtime` test stays completely isolated with zero shared globals.
+- **Process-wide registry:** When a split chunk registers shared codecs, syntax grammars, or
+  format handlers once per page, call a `#[rune::split]` initializer that populates an app-defined
+  `OnceLock` / `RefCell` registry and resolves `SplitSlot<()>` to `LazyState::Ready(())`.
 ## Your own page
 
 The script writes `index.html` only if there is none, or if the existing one still has the
