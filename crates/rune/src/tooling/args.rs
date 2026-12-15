@@ -155,7 +155,7 @@ pub struct Args {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", feature = "hot", test)))
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

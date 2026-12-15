@@ -309,13 +309,13 @@ thread_local! {
 
 /// Scopes [`headless_run`] updates to the current thread and restores the previous slot on drop
 /// (including during unwind).
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct ScopedRunGuard {
     prev: Option<Option<&'static HeadlessRun>>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 impl ScopedRunGuard {
     pub(crate) fn enter() -> Self {
         let prev = SCOPED_RUN.with(|slot| slot.replace(Some(None)));
@@ -337,7 +337,7 @@ impl Drop for ScopedRunGuard {
 /// Whether the current thread is inside a scoped fallible `try_run*` headless call rather than a
 /// process-level headless invocation.
 #[cfg_attr(
-    any(target_arch = "wasm32", test, not(any(feature = "tooling", feature = "devtools"))),
+    any(target_arch = "wasm32", test, not(any(feature = "tooling", all(debug_assertions, feature = "devtools")))),
     allow(dead_code)
 )]
 pub(crate) fn is_scoped() -> bool {

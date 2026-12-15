@@ -103,24 +103,6 @@ impl Tx {
         })
     }
 
-    /// Offers the app's own selection as Linux's primary selection (Wayland's
-    /// `zwp_primary_selection_v1`, or X11's `PRIMARY`), for a middle click in another app to
-    /// paste. Rune already offers what the pointer or keyboard selects in its own fields and
-    /// selectable text; call this when a selection the app keeps itself (text drawn on a
-    /// canvas, a document page) ends, as the pointer comes up. `text` runs only when something
-    /// asks for the selection, on the UI thread with the app's state as it is then, so a large
-    /// selection costs nothing until it's pasted; empty text gives nothing. On X11, whose
-    /// fallback takes the text up front, it runs once when the selection is taken. The
-    /// clipboard is left alone, and macOS, Windows and the web, which have no primary
-    /// selection, ignore it.
-    ///
-    /// ```
-    /// # use rune::Tx;
-    /// # struct Doc { picked: Vec<String> }
-    /// # fn _selected(tx: &mut Tx) {
-    /// tx.offer_primary_selection(|doc: &Doc| doc.picked.join(" "));
-    /// # }
-    /// ```
     #[inline(never)]
     fn set_primary_selection_inner(&mut self, provider: PrimaryProvider) {
         crate::runtime::hooks::register_selection();
@@ -156,6 +138,24 @@ impl Tx {
         copy
     }
 
+    /// Offers the app's own selection as Linux's primary selection (Wayland's
+    /// `zwp_primary_selection_v1`, or X11's `PRIMARY`), for a middle click in another app to
+    /// paste. Rune already offers what the pointer or keyboard selects in its own fields and
+    /// selectable text; call this when a selection the app keeps itself (text drawn on a
+    /// canvas, a document page) ends, as the pointer comes up. `text` runs only when something
+    /// asks for the selection, on the UI thread with the app's state as it is then, so a large
+    /// selection costs nothing until it's pasted; empty text gives nothing. On X11, whose
+    /// fallback takes the text up front, it runs once when the selection is taken. The
+    /// clipboard is left alone, and macOS, Windows and the web, which have no primary
+    /// selection, ignore it.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Doc { picked: Vec<String> }
+    /// # fn _selected(tx: &mut Tx) {
+    /// tx.offer_primary_selection(|doc: &Doc| doc.picked.join(" "));
+    /// # }
+    /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
         self.set_primary_selection_inner(PrimaryProvider(Rc::new(move |states| {
             states.cast::<S>().map(|s| text(s))

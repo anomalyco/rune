@@ -33,6 +33,26 @@ impl Tx {
         self.file_dialog(FileDialogKind::Open, options, on_answer);
     }
 
+    #[inline(never)]
+    fn push_file_dialog(
+        &mut self,
+        kind: FileDialogKind,
+        multiple: bool,
+        handles: bool,
+        options: FileDialogOptions,
+        on_answer: AnswerFn,
+    ) {
+        register_file_dialog();
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+            kind,
+            multiple,
+            handles,
+            options,
+            photos: None,
+            on_answer,
+        })))));
+    }
+
     /// [`Tx::open_file`] with multiple selection enabled: the user can pick several files at
     /// once. `on_answer` receives `Ok(Some(paths))` with every chosen file, `Ok(None)` on
     /// cancellation (or when the window hides or closes), or an error when no dialog could show.
@@ -55,26 +75,6 @@ impl Tx {
     /// })
     /// # ;
     /// ```
-    #[inline(never)]
-    fn push_file_dialog(
-        &mut self,
-        kind: FileDialogKind,
-        multiple: bool,
-        handles: bool,
-        options: FileDialogOptions,
-        on_answer: AnswerFn,
-    ) {
-        register_file_dialog();
-        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
-            kind,
-            multiple,
-            handles,
-            options,
-            photos: None,
-            on_answer,
-        })))));
-    }
-
     pub fn open_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Open, true, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.

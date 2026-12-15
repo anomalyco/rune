@@ -386,7 +386,7 @@ impl Ev {
     }
 }
 
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 pub(crate) fn try_read_script(args: &Args) -> Result<Option<Value>, String> {
     args.script.as_deref().map(read_json_file).transpose()
 }

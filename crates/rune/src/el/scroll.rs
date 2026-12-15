@@ -237,8 +237,6 @@ impl El {
         })
     }
 
-    /// Like [`Self::on_at_bottom`], but a report that returns false does not rebuild the view.
-    /// The first report after mounting can confirm state the app already drew.
     #[inline(never)]
     fn set_on_at_bottom_inner(mut self, f: AtBottomFn) -> Self {
         self.handlers.on_at_bottom = Some(f);
@@ -277,6 +275,8 @@ impl El {
         self
     }
 
+    /// Like [`Self::on_at_bottom`], but a report that returns false does not rebuild the view.
+    /// The first report after mounting can confirm state the app already drew.
     pub fn on_at_bottom_if<S: 'static>(
         self,
         f: impl Fn(&mut S, bool) -> bool + 'static,

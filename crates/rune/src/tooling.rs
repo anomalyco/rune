@@ -136,7 +136,7 @@ pub(crate) enum RunScope {
 /// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
 /// the current thread, restoring every slot on drop (including during unwind).
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools"))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessScopeGuard {
     _runtime: crate::credentials::HeadlessRuntimeGuard,
@@ -146,7 +146,7 @@ pub(crate) struct HeadlessScopeGuard {
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools"))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 impl HeadlessScopeGuard {
     pub(crate) fn enter() -> Self {
         Self {

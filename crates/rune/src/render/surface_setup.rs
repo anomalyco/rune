@@ -451,7 +451,7 @@ impl Gpu {
 
     /// Like [`Self::for_surface_setup_software`], on a caller-supplied `wgpu::Instance` (such as
     /// `Gpu::wgpu_dx12_hwnd_instance` for Windows WARP plain-HWND swap chains).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn for_surface_setup_software_on<'w, T>(
         instance: wgpu::Instance,
         wanted: wgpu::Features,

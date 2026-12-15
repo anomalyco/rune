@@ -343,9 +343,9 @@ fn flags_feature_gating() {
 #[test]
 fn flags_empty_without_dev_tooling() {
     assert!(flags_for(false).is_empty());
-    #[cfg(any(feature = "tooling", feature = "devtools", feature = "hot", test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
     assert_eq!(flags(), flags_for(true));
-    #[cfg(not(any(feature = "tooling", feature = "devtools", feature = "hot", test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
     assert!(flags().is_empty());
 }
 

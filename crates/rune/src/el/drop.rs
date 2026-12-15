@@ -368,30 +368,6 @@ impl DropSpec {
 }
 
 impl El {
-    /// Take files dropped on this element from another app (Finder, Explorer, a file manager).
-    /// The innermost target under the drop that accepts any of the files gets the ones it
-    /// accepts, all in one call; files it doesn't accept are left out. A drop no target takes
-    /// is ignored: put `on_drop_files` on the root as well to catch drops anywhere. While a modal
-    /// is open, its root stands in for the window's, and a drop outside it reaches nothing. A drop
-    /// target takes no pointer events, so one laid over other elements leaves their clicks,
-    /// context menus and help.
-    ///
-    /// ```
-    /// # use rune::el::el;
-    /// # use std::path::PathBuf;
-    /// # struct App { attachments: Vec<PathBuf>, over: bool }
-    /// # let s = App { attachments: Vec::new(), over: false };
-    /// el().fill(if s.over { rune::Color::WHITE.alpha(0.1) } else { rune::Color::TRANSPARENT })
-    ///     .on_drop_files(|s: &mut App, files, _| s.attachments.extend_from_slice(files))
-    ///     .accepts_extensions(&["png", "jpg", "m4a"])
-    ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
-    /// ```
-    ///
-    /// [`Tx::drop_point`] says where on the element the files landed, to insert them there.
-    ///
-    /// macOS, Windows, Wayland and X11; the web build has no paths to give (use
-    /// [`El::on_drop_file_handles`] for cross-target desktop and web drop targets). Headless
-    /// scripts drop files with `drop_files` events.
     #[inline(never)]
     fn set_on_drop_files_inner(mut self, f: DropFilesFn) -> Self {
         self.handlers.drop.get_or_insert_default().on_drop = Some(f);
@@ -470,6 +446,30 @@ impl El {
         self
     }
 
+    /// Take files dropped on this element from another app (Finder, Explorer, a file manager).
+    /// The innermost target under the drop that accepts any of the files gets the ones it
+    /// accepts, all in one call; files it doesn't accept are left out. A drop no target takes
+    /// is ignored: put `on_drop_files` on the root as well to catch drops anywhere. While a modal
+    /// is open, its root stands in for the window's, and a drop outside it reaches nothing. A drop
+    /// target takes no pointer events, so one laid over other elements leaves their clicks,
+    /// context menus and help.
+    ///
+    /// ```
+    /// # use rune::el::el;
+    /// # use std::path::PathBuf;
+    /// # struct App { attachments: Vec<PathBuf>, over: bool }
+    /// # let s = App { attachments: Vec::new(), over: false };
+    /// el().fill(if s.over { rune::Color::WHITE.alpha(0.1) } else { rune::Color::TRANSPARENT })
+    ///     .on_drop_files(|s: &mut App, files, _| s.attachments.extend_from_slice(files))
+    ///     .accepts_extensions(&["png", "jpg", "m4a"])
+    ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
+    /// ```
+    ///
+    /// [`Tx::drop_point`] says where on the element the files landed, to insert them there.
+    ///
+    /// macOS, Windows, Wayland and X11; the web build has no paths to give (use
+    /// [`El::on_drop_file_handles`] for cross-target desktop and web drop targets). Headless
+    /// scripts drop files with `drop_files` events.
     pub fn on_drop_files<S: 'static>(self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
         self.set_on_drop_files_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }

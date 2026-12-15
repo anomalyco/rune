@@ -237,6 +237,9 @@ impl El {
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
     pub fn modal_scope(self, host: impl Into<String>) -> Self {
+        if self.handlers.get().is_none_or(|h| h.rare.get().is_none_or(|r| r.modal.is_none())) {
+            return self;
+        }
         self.set_modal_scope_inner(host.into())
     }
 }

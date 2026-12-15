@@ -235,14 +235,6 @@ pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
 }
 
 impl El {
-    /// Called with this element's laid-out rect `[x, y, w, h]` in window points, after scrolling
-    /// (as [`Cx::window_layout`](crate::Cx::window_layout) reads it): once after its first
-    /// layout, then when it moves or resizes by more than half a point (which inside a scroll
-    /// viewport is every frame of a scroll), or when the display scale changes (even if its
-    /// logical rect is unchanged; read the new scale from [`Tx::scale`] in
-    /// [`El::on_layout_tx`]). Never per animation frame: the rect is where layout puts the
-    /// element, not where its spring is on the way there. Each report is a state change, so the
-    /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
     #[inline(never)]
     fn set_on_layout_inner(
         mut self,
@@ -359,6 +351,14 @@ impl El {
         self
     }
 
+    /// Called with this element's laid-out rect `[x, y, w, h]` in window points, after scrolling
+    /// (as [`Cx::window_layout`](crate::Cx::window_layout) reads it): once after its first
+    /// layout, then when it moves or resizes by more than half a point (which inside a scroll
+    /// viewport is every frame of a scroll), or when the display scale changes (even if its
+    /// logical rect is unchanged; read the new scale from [`Tx::scale`] in
+    /// [`El::on_layout_tx`]). Never per animation frame: the rect is where layout puts the
+    /// element, not where its spring is on the way there. Each report is a state change, so the
+    /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
     #[track_caller]
     pub fn on_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_layout_inner(

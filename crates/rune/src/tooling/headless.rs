@@ -338,7 +338,7 @@ impl HeadlessWake {
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry
 /// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
 /// headless session runs so user code never touches storage before Linux `'G'`.
-#[cfg(any(feature = "tooling", feature = "devtools", test))]
+#[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
 pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
     match scope {
         RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
