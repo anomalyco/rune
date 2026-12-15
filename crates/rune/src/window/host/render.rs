@@ -671,8 +671,10 @@ fn try_draw_empty_damage_blit_core(
 }
 
 #[cfg(test)]
+pub(super) use self::submit::FrameIdleWait;
+#[cfg(test)]
 pub(super) use super::draw::settle::should_commit_rebind;
-pub(super) use super::draw::settle::{FrameIdleWait, finalize_present_retries};
+pub(super) use super::draw::settle::finalize_present_retries;
 pub(in crate::window) use super::draw::{poll_subtree_captures, submit_gpu_subtree_captures};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -209,6 +209,9 @@ pub(in crate::window) struct Native {
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
+    /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
+    pub(in crate::window) under_dcomp_pending_commit: Option<u64>,
     /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
     /// DirectComposition windows.
     pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,
