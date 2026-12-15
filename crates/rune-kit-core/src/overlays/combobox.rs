@@ -291,7 +291,8 @@ impl ComboboxCore {
             .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)));
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         let multiple = self.multiple;
-        let backspace_focuses_chip = self.backspace_focuses_chip;
+        let has_chips = multiple && !has_custom_trigger && !self.selected.is_empty();
+        let backspace_focuses_chip = self.backspace_focuses_chip && !has_custom_trigger;
         let backspace_remove =
             (multiple && !backspace_focuses_chip).then(|| self.selected.last().cloned()).flatten();
         let last_remove_announcement = backspace_remove.as_deref().and_then(|_| {
@@ -304,8 +305,9 @@ impl ComboboxCore {
             .and_then(|&(_, label)| self.labels.removed_announcement(label))
         });
         let preview_selected: Option<Rc<[String]>> =
-            multiple.then(|| Rc::from(self.selected.as_slice()));
-        let dir_probe = multiple.then(|| Rc::new(Cell::new(Direction::Ltr)));
+            has_chips.then(|| Rc::from(self.selected.as_slice()));
+        let dir_probe =
+            (multiple && !has_custom_trigger).then(|| Rc::new(Cell::new(Direction::Ltr)));
         let selection = if multiple {
             ComboSelection::Multiple(Rc::from(self.selected))
         } else {

@@ -2,7 +2,7 @@ use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row, t
 use serde_json::Value;
 
 use super::{
-    Combobox, ComboboxChipRemove, ComboboxChipState, ComboboxLabels, ComboboxOption,
+    Combobox, ComboboxChipRemove, ComboboxChipState, ComboboxEvent, ComboboxLabels, ComboboxOption,
     ComboboxState,
 };
 use crate::{Kit, root};
@@ -65,6 +65,7 @@ struct KitChipApp {
     backspace_focuses_chip: bool,
     rtl: bool,
     web_focus: bool,
+    custom_trigger: bool,
     mode: KitChipMode,
     removed: Vec<String>,
 }
@@ -83,6 +84,7 @@ impl Default for KitChipApp {
             backspace_focuses_chip: false,
             rtl: false,
             web_focus: false,
+            custom_trigger: false,
             mode: KitChipMode::Default,
             removed: Vec::new(),
         }
@@ -107,6 +109,9 @@ fn kit_chip_view(s: &KitChipApp, cx: &mut Cx<KitChipApp>) -> El {
             s.selected.retain(|x| x != id);
             s.removed.push(id.to_owned());
         });
+    if s.custom_trigger {
+        cb = cb.trigger(row().key("custom-trigger").size(160.0, 28.0).child(text("Custom")));
+    }
     match s.mode {
         KitChipMode::Default => {}
         KitChipMode::TallRenderChip => {
@@ -148,26 +153,31 @@ fn kit_chip_view(s: &KitChipApp, cx: &mut Cx<KitChipApp>) -> El {
 
 #[test]
 fn kit_combobox_multi_chips_keep_single_tab_stop_across_focus_policies() {
-    for (tab_controls, web_focus) in [(false, false), (true, false), (true, true)] {
-        let app = KitChipApp { web_focus, ..KitChipApp::default() };
-        let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
-        rt.set_tab_visits_controls(tab_controls);
-        rt.frame(0.0);
+    for empty in [false, true] {
+        for (tab_controls, web_focus) in [(false, false), (true, false), (true, true)] {
+            let mut app = KitChipApp { web_focus, ..KitChipApp::default() };
+            if empty {
+                app.selected.clear();
+            }
+            let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+            rt.set_tab_visits_controls(tab_controls);
+            rt.frame(0.0);
 
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(focused_key(&rt).as_deref(), Some("before"));
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(
-            focused_key(&rt).as_deref(),
-            Some("after"),
-            "tab_controls={tab_controls} web_focus={web_focus}: Tab must skip chips and remove buttons"
-        );
-        press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
-        assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
-        press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
-        assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some("after"),
+                "empty={empty} tab_controls={tab_controls} web_focus={web_focus}: Tab must skip chips and remove buttons"
+            );
+            press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+            assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+            press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+            assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+        }
     }
 }
 
@@ -185,19 +195,19 @@ fn kit_combobox_ltr_and_rtl_chip_keyboard_walk_and_delete_handoff() {
         assert!(rt.state.combo.search().focused);
 
         // Search-start back-arrow enters trailing chip "gamma" and clears search focus.
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(rt.state.combo.focused_chip(), Some("gamma"));
         assert!(!rt.state.combo.search().focused);
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
 
         // Walk backward to "alpha", Home/End, then forward back to search input.
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
         press(&mut rt, Key::Home, Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
         press(&mut rt, Key::End, Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
-        press(&mut rt, fwd, Mods::default());
+        press(&mut rt, fwd.clone(), Mods::default());
         assert_eq!(rt.state.combo.focused_chip(), None);
         assert!(rt.state.combo.search().focused);
         assert_eq!(focused_key(&rt).as_deref(), Some("input"));
@@ -210,7 +220,7 @@ fn kit_combobox_ltr_and_rtl_chip_keyboard_walk_and_delete_handoff() {
         rt.update(|s, _| s.selected = vec!["alpha".into()]);
         rt.frame(0.0);
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
         press(&mut rt, Key::Delete, Mods::default());
         assert!(rt.state.selected.is_empty());
@@ -242,7 +252,7 @@ fn kit_combobox_tall_render_chip_custom_render_chip_with_german_labels_and_backs
     assert_eq!(rm_beta["role"], "button");
     assert_eq!(rm_beta["name"], "Beta entfernen");
 
-    // Clicking chip body opens popover without focusing the chip.
+    // Clicking chip body toggles popover open and closed without focusing the chip.
     let r = find_el(&rt, "tags-chip-alpha").rect;
     rt.pointer_down(r[0] + 6.0, r[1] + r[3] * 0.5);
     rt.pointer_up(r[0] + 6.0, r[1] + r[3] * 0.5);
@@ -250,6 +260,16 @@ fn kit_combobox_tall_render_chip_custom_render_chip_with_german_labels_and_backs
     assert!(rt.state.combo.is_open());
     assert!(rt.state.combo.search().focused);
     assert_eq!(rt.state.combo.focused_chip(), None);
+    let r = find_el(&rt, "tags-chip-alpha").rect;
+    rt.pointer_down(r[0] + 6.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 6.0, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open(), "clicking chip body while open must toggle popover closed");
+    let r = find_el(&rt, "tags-chip-alpha").rect;
+    rt.pointer_down(r[0] + 6.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 6.0, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.combo.is_open());
 
     // backspace_focuses_chip(true): first Backspace focuses trailing chip, second deletes it.
     press(&mut rt, Key::Backspace, Mods::default());
@@ -285,4 +305,27 @@ fn kit_combobox_tall_render_chip_custom_render_chip_with_german_labels_and_backs
     assert!(rt.state.selected.is_empty());
     assert!(rt.state.combo.search().focused);
     assert!(polite_announcements(&rt).iter().any(|m| m == "Beta entfernt"));
+}
+
+#[test]
+fn kit_combobox_custom_trigger_without_chips_keeps_search_focus_on_left_and_backspace() {
+    let mut app = KitChipApp {
+        custom_trigger: true,
+        backspace_focuses_chip: true,
+        ..KitChipApp::default()
+    };
+    app.combo.step(ComboboxEvent::Toggle { current: None });
+    let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.combo.search().focused);
+
+    press(&mut rt, Key::Left, Mods::default());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.combo.focused_chip(), None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("input"));
+
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.combo.focused_chip(), None);
+    assert_eq!(rt.state.selected, ["alpha", "beta"]);
 }

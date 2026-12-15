@@ -54,6 +54,7 @@ struct ChipApp {
     backspace_focuses_chip: bool,
     rtl: bool,
     web_focus: bool,
+    custom_trigger: bool,
     mode: ChipMode,
     removed: Vec<String>,
 }
@@ -72,6 +73,7 @@ impl Default for ChipApp {
             backspace_focuses_chip: false,
             rtl: false,
             web_focus: false,
+            custom_trigger: false,
             mode: ChipMode::Default,
             removed: Vec::new(),
         }
@@ -95,6 +97,9 @@ fn chip_view(s: &ChipApp, cx: &mut Cx<ChipApp>) -> El {
             s.selected.retain(|x| x != id);
             s.removed.push(id.to_owned());
         });
+    if s.custom_trigger {
+        cb = cb.trigger(row().key("custom-trigger").size(160.0, 28.0).child(text("Custom")));
+    }
     match s.mode {
         ChipMode::Default => {}
         ChipMode::InnerSlot => {
@@ -151,31 +156,36 @@ fn combobox_labels_format_defaults_prefixes_patterns_and_suppression() {
 
 #[test]
 fn multi_select_chips_are_single_tab_stop_across_default_tab_controls_and_web_focus() {
-    for (tab_controls, web_focus) in [(false, false), (true, false), (true, true)] {
-        let app = ChipApp { web_focus, ..ChipApp::default() };
-        let mut rt = Runtime::new(app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
-        rt.set_tab_visits_controls(tab_controls);
-        rt.frame(0.0);
+    for empty in [false, true] {
+        for (tab_controls, web_focus) in [(false, false), (true, false), (true, true)] {
+            let mut app = ChipApp { web_focus, ..ChipApp::default() };
+            if empty {
+                app.selected.clear();
+            }
+            let mut rt = Runtime::new(app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
+            rt.set_tab_visits_controls(tab_controls);
+            rt.frame(0.0);
 
-        // Starting from "before": Tab -> trigger -> after; Shift+Tab -> trigger -> before.
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(focused_key(&rt).as_deref(), Some("before"));
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(
-            focused_key(&rt).as_deref(),
-            Some("tags-value-trigger"),
-            "tab_controls={tab_controls} web_focus={web_focus}: first Tab enters combobox trigger"
-        );
-        press(&mut rt, Key::Tab, Mods::default());
-        assert_eq!(
-            focused_key(&rt).as_deref(),
-            Some("after"),
-            "tab_controls={tab_controls} web_focus={web_focus}: second Tab must skip all N chips and remove buttons"
-        );
-        press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
-        assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
-        press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
-        assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+            // Starting from "before": Tab -> trigger -> after; Shift+Tab -> trigger -> before.
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some("tags-value-trigger"),
+                "empty={empty} tab_controls={tab_controls} web_focus={web_focus}: first Tab enters combobox trigger"
+            );
+            press(&mut rt, Key::Tab, Mods::default());
+            assert_eq!(
+                focused_key(&rt).as_deref(),
+                Some("after"),
+                "empty={empty} tab_controls={tab_controls} web_focus={web_focus}: second Tab must skip all N chips and remove buttons"
+            );
+            press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+            assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+            press(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+            assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+        }
     }
 }
 
@@ -199,33 +209,33 @@ fn roving_chip_walk_works_in_ltr_and_rtl_open_and_closed_and_pointer_click_bubbl
         if !rtl {
             // Typing keeps back-arrow inside search until caret reaches 0.
             press(&mut rt, Key::Text("a".into()), Mods::default());
-            press(&mut rt, back, Mods::default());
+            press(&mut rt, back.clone(), Mods::default());
             assert_eq!(rt.state.combo.focused_chip(), None, "caret moves 1 -> 0 first");
             assert!(rt.state.combo.search().focused);
         }
 
         // At caret 0, back-arrow enters trailing chip "gamma" and blurs search in the same turn.
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(rt.state.combo.focused_chip(), Some("gamma"));
         assert!(!rt.state.combo.search().focused);
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
 
         // Walk backward to start, clamp, jump End/Home, and walk forward back into search.
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
         press(&mut rt, Key::End, Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
         press(&mut rt, Key::Home, Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
-        press(&mut rt, fwd, Mods::default());
+        press(&mut rt, fwd.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
-        press(&mut rt, fwd, Mods::default());
+        press(&mut rt, fwd.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
-        press(&mut rt, fwd, Mods::default());
+        press(&mut rt, fwd.clone(), Mods::default());
         assert_eq!(rt.state.combo.focused_chip(), None);
         assert!(rt.state.combo.search().focused);
         assert_eq!(focused_key(&rt).as_deref(), Some("search"));
@@ -236,15 +246,16 @@ fn roving_chip_walk_works_in_ltr_and_rtl_open_and_closed_and_pointer_click_bubbl
         rt.frame(0.0);
         assert!(!rt.state.combo.is_open());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
-        press(&mut rt, back, Mods::default());
+        press(&mut rt, back.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
         assert_eq!(rt.state.combo.focused_chip(), Some("gamma"));
-        press(&mut rt, fwd, Mods::default());
+        press(&mut rt, fwd.clone(), Mods::default());
         assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
         assert_eq!(rt.state.combo.focused_chip(), None);
     }
 
-    // Pointer click on chip body bubbles to trigger and opens the popover without focusing chip.
+    // Pointer click on chip body toggles popover open and closed without focusing the chip,
+    // while clicking the chip remove button removes without toggling.
     let mut rt = Runtime::new(ChipApp::default(), chip_view, (420.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let r = find_el(&rt, "tags-chip-alpha").rect;
@@ -253,6 +264,41 @@ fn roving_chip_walk_works_in_ltr_and_rtl_open_and_closed_and_pointer_click_bubbl
     rt.frame(1.0 / 60.0);
     assert!(rt.state.combo.is_open(), "clicking chip body must toggle popover open");
     assert_eq!(rt.state.combo.focused_chip(), None);
+    let r = find_el(&rt, "tags-chip-alpha").rect;
+    rt.pointer_down(r[0] + 4.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 4.0, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open(), "clicking chip body while open must toggle popover closed");
+    let rm = find_el(&rt, "tags-chip-remove-beta").rect;
+    rt.pointer_down(rm[0] + rm[2] * 0.5, rm[1] + rm[3] * 0.5);
+    rt.pointer_up(rm[0] + rm[2] * 0.5, rm[1] + rm[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.combo.is_open(), "clicking remove button must not toggle popover open");
+    assert_eq!(rt.state.selected, ["alpha", "gamma"]);
+}
+
+#[test]
+fn custom_trigger_without_chips_does_not_blur_search_on_left_or_backspace() {
+    let mut app = ChipApp {
+        custom_trigger: true,
+        backspace_focuses_chip: true,
+        ..ChipApp::default()
+    };
+    app.combo.step(ComboboxEvent::Toggle { current: None });
+    let mut rt = Runtime::new(app, chip_view, (420.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.combo.search().focused);
+
+    press(&mut rt, Key::Left, Mods::default());
+    assert!(rt.state.combo.search().focused, "Left must keep focus in search when custom trigger renders no chips");
+    assert_eq!(rt.state.combo.focused_chip(), None);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search"));
+
+    // Without chips, Backspace falls back to removing the last item rather than blurring into a nonexistent chip.
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.combo.focused_chip(), None);
+    assert_eq!(rt.state.selected, ["alpha", "beta"]);
 }
 
 #[test]

@@ -149,6 +149,7 @@ pub(super) fn build_multi_trigger(
             };
             chip = chip
                 .key(combobox_chip_key(spec.key, id))
+                .role("group")
                 .label(label)
                 .disabled(spec.disabled)
                 .focusable(!spec.disabled)
@@ -156,6 +157,7 @@ pub(super) fn build_multi_trigger(
                 .keyboard_focus_only();
             if !spec.disabled {
                 chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
+                chip = bind.bind_trigger(chip, spec.selected.first().cloned(), spec.key.to_owned());
                 chip = bind.bind_chip(
                     chip,
                     spec.key.to_owned(),
@@ -188,6 +190,7 @@ pub(super) fn build_multi_trigger(
         .label(name)
         .disabled(spec.disabled)
         .focusable(!spec.disabled)
+        .tab_always(!spec.disabled)
         .child(chips)
         .child(chevron_el);
     if !spec.disabled && !spec.selected.is_empty() {

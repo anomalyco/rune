@@ -313,12 +313,17 @@ impl ErasedCombobox {
                         };
                         chip = chip
                             .key(combobox_chip_key(&self.key, id))
+                            .role("group")
                             .label(label)
                             .disabled(self.disabled)
                             .focusable(!self.disabled)
                             .tab_index(-1)
                             .keyboard_focus_only();
                         if !self.disabled {
+                            let toggle_access = Rc::clone(&self.access);
+                            let toggle_search_change = self.search_change.clone();
+                            let toggle_current = self.selected.first().cloned();
+                            let toggle_key = self.key.clone();
                             let focus_access = Rc::clone(&self.access);
                             let focus_id = id.to_owned();
                             let key_access = Rc::clone(&self.access);
@@ -328,6 +333,17 @@ impl ErasedCombobox {
                             let key_labels = self.labels.clone();
                             let key_remove = remove_handler.clone();
                             chip = chip
+                                .chain_on_press(TxHandler::from_erased(move |mut s, tx| {
+                                    let cleared = toggle_combobox(
+                                        toggle_access(s.reborrow()),
+                                        toggle_current.as_deref(),
+                                        &toggle_key,
+                                        tx,
+                                    );
+                                    if cleared && let Some(cb) = &toggle_search_change {
+                                        cb(s, "", tx);
+                                    }
+                                }))
                                 .chain_on_focus_change_handler(BoolHandler::from_erased(
                                     move |s, is_focused, _tx| {
                                         focus_access(s).sync_focused_chip(&focus_id, is_focused);
@@ -388,6 +404,9 @@ impl ErasedCombobox {
                 .label(name)
                 .disabled(self.disabled)
                 .focusable(!self.disabled);
+            if self.multiple && !self.disabled {
+                trigger = trigger.tab_always(true);
+            }
             apply_opt!(trigger; trigger_label => a11y_value);
         }
         trigger = trigger.expanded(open);
@@ -414,11 +433,12 @@ impl ErasedCombobox {
         trigger
     }
 
-    fn build_open_popover(self, trigger: Option<El>) -> Popover {
+    fn build_open_popover(self, trigger: Option<El>, has_custom_trigger: bool) -> Popover {
         let name = self.name();
         let multiple = self.multiple;
+        let has_chips = multiple && !has_custom_trigger && !self.selected.is_empty();
         let close_on_choose = self.should_close_on_choose();
-        let backspace_focuses_chip = self.backspace_focuses_chip;
+        let backspace_focuses_chip = self.backspace_focuses_chip && !has_custom_trigger;
         let backspace_remove =
             (multiple && !backspace_focuses_chip).then(|| self.selected.last().cloned()).flatten();
         let last_remove_announcement = backspace_remove.as_deref().and_then(|_| {
@@ -432,7 +452,8 @@ impl ErasedCombobox {
         });
         let current = self.current;
         let selected = self.selected;
-        let dir_probe = multiple.then(|| Rc::new(Cell::new(Direction::Ltr)));
+        let dir_probe =
+            (multiple && !has_custom_trigger).then(|| Rc::new(Cell::new(Direction::Ltr)));
         let listbox_key = [self.key.as_str(), "-listbox"].concat();
         let choices: Rc<[usize]> = self
             .filter
@@ -515,7 +536,7 @@ impl ErasedCombobox {
                     }
                 }
             }));
-        if multiple && !selected.is_empty() {
+        if has_chips {
             let preview_access = Rc::clone(&self.access);
             let preview_key = self.key.clone();
             let preview_selected: Rc<[String]> = Rc::from(selected.as_slice());
@@ -656,17 +677,19 @@ impl ErasedCombobox {
         if !self.state.is_open() || self.disabled {
             return;
         }
-        let _anchor = self.build_open_popover(None).build(layer);
+        let has_custom_trigger = self.trigger.is_some();
+        let _anchor = self.build_open_popover(None, has_custom_trigger).build(layer);
     }
 
     /// Builds the keyed trigger anchor in place and, while open and enabled, mounts the floating
     /// search-and-listbox dialog into `layer`.
     pub fn build(mut self, layer: &mut Vec<El>) -> El {
+        let has_custom_trigger = self.trigger.is_some();
         let trigger = self.make_trigger_el();
         if !self.state.is_open() || self.disabled {
             anchor_trigger(trigger_key(&self.key), Some(trigger))
         } else {
-            self.build_open_popover(Some(trigger)).build(layer)
+            self.build_open_popover(Some(trigger), has_custom_trigger).build(layer)
         }
     }
 }
