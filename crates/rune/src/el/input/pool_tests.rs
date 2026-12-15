@@ -590,10 +590,10 @@ fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and
     // `pooled_ptr` is now parked in the pool; Select-All + Delete pops it and shrinks to `cap == 0`.
     rt.key(KeyEvent { key: Key::Command('a'), mods: Mods::CMD });
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
-    assert!(rt.state.text.is_empty(), "Select-All + Delete must clear model text");
     let (_, shrink_check) = watch_release(pooled_ptr, pooled_cap, || {
         rt.frame(4.0 / 60.0);
     });
+    assert!(rt.state.text.is_empty(), "Select-All + Delete must clear model text");
     assert_eq!(shrink_check, ReleaseCheck::Zeroed, "Select-All + Delete must wipe old 1 MiB buffer");
     assert!(editor_node_text(&rt, "editor").is_empty());
     assert_eq!(editor_node_text(&rt, "editor").capacity(), 0);
@@ -705,13 +705,14 @@ fn memo_sibling_view(s: &MemoSiblingState, _: &mut Cx<MemoSiblingState>) -> El {
         .size(640.0, 480.0)
         .child(text(format!("tick {}", s.tick)).key("tick"))
         .child(memo("big-memo-doc", s.doc_ver, || {
-            text_input(&s.doc, style).key("memo-editor").w(600.0)
+            text_input(&s.doc, style).w(600.0)
         }))
 }
 
 struct RetainedSiblingState {
     doc: TextEdit,
-    region: RetainedRegion,
+    editor_region: RetainedRegion,
+    sibling_region: RetainedRegion,
     tick: u32,
 }
 
@@ -719,11 +720,17 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
     let style = TextStyle::new(14.0, 400.0);
     col()
         .size(640.0, 480.0)
-        .child(text(format!("tick {}", s.tick)).key("tick"))
+        .child(
+            el().key("sibling-host")
+                .size(200.0, 40.0)
+                .retained(&s.sibling_region, |s: &RetainedSiblingState, _| {
+                    text(format!("tick {}", s.tick)).key("tick")
+                }),
+        )
         .child(
             el().key("retained-host")
                 .size(600.0, 400.0)
-                .retained(&s.region, |s: &RetainedSiblingState, _| {
+                .retained(&s.editor_region, move |s: &RetainedSiblingState, _| {
                     text_input(&s.doc, style).key("retained-editor").w(600.0)
                 }),
         )
@@ -746,7 +753,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
         Env::new(true, 1.0),
     );
     rt_memo.frame(0.0);
-    let memo_ptr = editor_node_text(&rt_memo, "memo-editor").as_ptr();
+    let memo_ptr = editor_node_text(&rt_memo, "big-memo-doc").as_ptr();
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
     InputSpec::reset_pool_stats();
@@ -754,7 +761,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
         rt_memo.update(|s, _| s.tick += 1);
         rt_memo.frame(step as f64 / 60.0);
         assert_eq!(
-            editor_node_text(&rt_memo, "memo-editor").as_ptr(),
+            editor_node_text(&rt_memo, "big-memo-doc").as_ptr(),
             memo_ptr,
             "memo step {step}: unchanged memo editor must keep original snapshot buffer",
         );
@@ -767,13 +774,14 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     }
     drop(rt_memo);
 
-    // 2. Unchanged `retained` large `text_input` on sibling commits.
+    // 2. Unchanged `retained` large `text_input` when only a sibling `RetainedRegion` invalidates.
     InputSpec::clear_pool();
     InputSpec::reset_pool_stats();
     let mut rt_ret = Runtime::new(
         RetainedSiblingState {
             doc: TextEdit::new(make_ascii_doc(1024 * 1024)),
-            region: RetainedRegion::new(),
+            editor_region: RetainedRegion::new(),
+            sibling_region: RetainedRegion::new(),
             tick: 0,
         },
         retained_sibling_view,
@@ -785,9 +793,19 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
     InputSpec::reset_pool_stats();
-    for step in 1..=3 {
-        rt_ret.update(|s, _| s.tick += 1);
+    for step in 1u64..=3 {
+        rt_ret.update_retained(|s, tx| {
+            s.tick += 1;
+            tx.instant();
+            s.sibling_region.invalidate();
+        });
         rt_ret.frame(step as f64 / 60.0);
+        let stats = rt_ret.retained_stats();
+        assert_eq!(
+            (stats.splices, stats.fallbacks, stats.regions_rebuilt),
+            (step, 0, step),
+            "retained step {step}: only sibling RetainedRegion should splice without root rebuild",
+        );
         assert_eq!(
             editor_node_text(&rt_ret, "retained-editor").as_ptr(),
             ret_ptr,
