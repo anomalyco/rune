@@ -26,10 +26,11 @@ import java.util.concurrent.atomic.AtomicReference
  * AndroidX-free HLS playback engine backed by Android's framework [MediaPlayer] (`NuPlayer`) and
  * [ImageReader] (`YUV_420_888`) on one owned daemon [HandlerThread].
  *
- * Serializing [MediaPlayer] construction, control calls, listener callbacks, and [ImageReader]
- * frame delivery on a single `HandlerThread("rune-hls-player")` keeps all Binder IPC off the UI
- * thread while handling delayed `0x0` `onPrepared` dimensions, mid-stream ABR resolution switches,
- * live (`duration <= 0`) playlists, audio focus, background pause, and deterministic teardown.
+ * Serializing [MediaPlayer] construction, control calls, listener callbacks, [ImageReader] frame
+ * delivery, and teardown on a single `HandlerThread("rune-hls-player")` keeps all Binder IPC off
+ * the UI thread while handling delayed `0x0` `onPrepared` dimensions, mid-stream ABR resolution
+ * switches, live (`duration <= 0`) playlists, audio focus, background pause, and deterministic
+ * cancellation.
  */
 internal class RuneHlsEngine(
     private val appContext: Context?,
@@ -44,8 +45,8 @@ internal class RuneHlsEngine(
     initialPendingSeekExact: Boolean,
     private val onNotify: () -> Unit,
 ) {
-    private val released = AtomicBoolean(false)
-    private val resourcesCleaned = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val resourceLock = Any()
     private val focusLock = Any()
     private val latestFrameRef = AtomicReference<Array<Any>?>(null)
 
@@ -64,10 +65,11 @@ internal class RuneHlsEngine(
     @Volatile private var colorRange: Int = 2 // COLOR_RANGE_LIMITED
     @Volatile private var colorTransfer: Int = 3 // COLOR_TRANSFER_SDR_VIDEO
 
-    @Volatile private var mediaPlayer: MediaPlayer? = null
-    @Volatile private var imageReader: ImageReader? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var imageReader: ImageReader? = null
 
     private var prepared = false
+    private var playbackStarted = false
     private var awaitingVideoSize = false
     private var observedWidth = 0
     private var observedHeight = 0
@@ -92,24 +94,24 @@ internal class RuneHlsEngine(
     private val handler = Handler(handlerThread.looper)
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (released.get()) return@OnAudioFocusChangeListener
+        if (closed.get()) return@OnAudioFocusChangeListener
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             when (change) {
                 AudioManager.AUDIOFOCUS_LOSS,
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                 -> {
                     targetRate = 0f
-                    mediaPlayer?.let { applyPlaybackOnHandler(it) }
+                    currentMediaPlayer()?.let { applyPlaybackOnHandler(it) }
                     notifySafe()
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                     duckFactor = 0.2f
-                    mediaPlayer?.let { applyVolumeOnHandler(it) }
+                    currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     duckFactor = 1f
-                    mediaPlayer?.let { applyVolumeOnHandler(it) }
+                    currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
                 }
             }
         }
@@ -117,10 +119,10 @@ internal class RuneHlsEngine(
 
     private val positionTickRunnable = Runnable {
         positionTickScheduled = false
-        if (released.get()) return@Runnable
-        val mp = mediaPlayer ?: return@Runnable
+        if (closed.get()) return@Runnable
+        val mp = currentMediaPlayer() ?: return@Runnable
         if (!prepared || !ready) return@Runnable
-        val playing = try { mp.isPlaying } catch (_: Throwable) { false }
+        val playing = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
         if (playing) {
             val posMs = try { mp.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { -1 }
             if (posMs >= 0) {
@@ -134,7 +136,7 @@ internal class RuneHlsEngine(
     }
 
     private val imageAvailableListener = ImageReader.OnImageAvailableListener { reader ->
-        if (released.get()) {
+        if (closed.get()) {
             try { reader.acquireLatestImage()?.close() } catch (_: Throwable) {}
             return@OnImageAvailableListener
         }
@@ -144,7 +146,7 @@ internal class RuneHlsEngine(
             null
         } ?: return@OnImageAvailableListener
         try {
-            val mp = mediaPlayer
+            val mp = currentMediaPlayer()
             val posMs = if (mp != null && prepared) {
                 try { mp.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { 0 }
             } else {
@@ -173,7 +175,7 @@ internal class RuneHlsEngine(
     }
 
     fun start() {
-        if (released.get()) return
+        if (closed.get()) return
         handler.post { initializeOnHandler() }
     }
 
@@ -198,12 +200,12 @@ internal class RuneHlsEngine(
     fun getError(): String? = errorMessage
 
     fun setRate(rate: Float) {
-        if (released.get()) return
+        if (closed.get()) return
         val clean = sanitizeTargetRate(rate)
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             targetRate = clean
-            val mp = mediaPlayer
+            val mp = currentMediaPlayer()
             if (clean > 0f && ended) {
                 ended = false
                 if (mp != null && prepared && ready) {
@@ -221,36 +223,36 @@ internal class RuneHlsEngine(
     }
 
     fun setVolume(value: Float) {
-        if (released.get()) return
+        if (closed.get()) return
         val clean = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             volume = clean
-            mediaPlayer?.let { applyVolumeOnHandler(it) }
+            currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
         }
     }
 
     fun setMuted(value: Boolean) {
-        if (released.get()) return
+        if (closed.get()) return
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             muted = value
-            mediaPlayer?.let { applyVolumeOnHandler(it) }
+            currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
         }
     }
 
     fun seekTo(targetUs: Long, exact: Boolean) {
-        if (released.get()) return
+        if (closed.get()) return
         val clamped = targetUs.coerceAtLeast(0L)
         seeking = true
         ended = false
         positionUs = clamped
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             pendingSeekUs = clamped
             pendingSeekExact = exact
             ended = false
-            val mp = mediaPlayer
+            val mp = currentMediaPlayer()
             if (mp != null && prepared && ready) {
                 executeSeekOnHandler(mp, clamped, exact)
             }
@@ -258,18 +260,18 @@ internal class RuneHlsEngine(
     }
 
     fun restart(rate: Float) {
-        if (released.get()) return
+        if (closed.get()) return
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
         ended = false
         seeking = true
         positionUs = 0L
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             targetRate = clean
             ended = false
             pendingSeekUs = 0L
             pendingSeekExact = true
-            val mp = mediaPlayer
+            val mp = currentMediaPlayer()
             if (mp != null && prepared && ready) {
                 executeSeekOnHandler(mp, 0L, true)
             }
@@ -277,14 +279,15 @@ internal class RuneHlsEngine(
     }
 
     fun pauseForBackground() {
-        if (released.get()) return
+        if (closed.get()) return
         handler.post {
-            if (released.get()) return@post
+            if (closed.get()) return@post
             targetRate = 0f
-            val mp = mediaPlayer
+            val mp = currentMediaPlayer()
             if (mp != null && prepared) {
-                applyPlaybackOnHandler(mp)
+                pausePlayerOnHandler(mp)
             } else {
+                playbackStarted = false
                 abandonAudioFocus()
             }
         }
@@ -293,34 +296,42 @@ internal class RuneHlsEngine(
     fun takeFrame(): Array<Any>? = latestFrameRef.getAndSet(null)
 
     fun close() {
-        if (!released.compareAndSet(false, true)) {
+        if (!closed.compareAndSet(false, true)) {
             return
         }
         latestFrameRef.set(null)
+        if (Thread.currentThread() === handlerThread) {
+            handler.removeCallbacksAndMessages(null)
+            releaseResourcesOnWorker()
+            handlerThread.quitSafely()
+            return
+        }
         val posted = try {
             handler.removeCallbacksAndMessages(null)
             handler.post {
-                releaseResourcesOnce()
+                releaseResourcesOnWorker()
                 handlerThread.quitSafely()
             }
         } catch (_: Throwable) {
             false
         }
-        if (Thread.currentThread() !== handlerThread) {
-            if (!posted) {
-                handlerThread.quitSafely()
-            }
-            try {
-                handlerThread.join(1500L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+        if (!posted) {
+            handlerThread.quitSafely()
+            return
         }
-        releaseResourcesOnce()
+        try {
+            handlerThread.join(1500L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        // Never invoke MediaPlayer/ImageReader Binder teardown on the caller/UI thread;
+        // closed + queued worker cleanup guarantees teardown completes on handlerThread.
     }
 
+    private fun currentMediaPlayer(): MediaPlayer? = synchronized(resourceLock) { mediaPlayer }
+
     private fun initializeOnHandler() {
-        if (released.get()) return
+        if (closed.get()) return
         try {
             val mp = MediaPlayer()
             mp.setAudioAttributes(buildAudioAttributes())
@@ -334,16 +345,34 @@ internal class RuneHlsEngine(
                 failOnHandler("Android MediaPlayer HLS error ($what, $extra)")
                 true
             }
-            mediaPlayer = mp
+            val published = synchronized(resourceLock) {
+                if (closed.get()) {
+                    false
+                } else {
+                    mediaPlayer = mp
+                    true
+                }
+            }
+            if (!published) {
+                releaseHandlesOnWorker(mp, null)
+                return
+            }
             configureDataSource(mp, appContext, sourceKind, source, headers)
+            if (closed.get()) {
+                releaseResourcesOnWorker()
+                return
+            }
             mp.prepareAsync()
+            if (closed.get()) {
+                releaseResourcesOnWorker()
+            }
         } catch (t: Throwable) {
             failOnHandler(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
         }
     }
 
     private fun onPreparedOnHandler(mp: MediaPlayer) {
-        if (released.get() || mediaPlayer !== mp) return
+        if (closed.get() || currentMediaPlayer() !== mp) return
         prepared = true
         val durMs = try { mp.duration } catch (_: Throwable) { -1 }
         durationUs = if (durMs <= 0) 0L else durMs.toLong() * 1_000L
@@ -372,7 +401,7 @@ internal class RuneHlsEngine(
         }
 
         try {
-            configureImageReaderOnHandler(mp, w, h)
+            if (!configureImageReaderOnHandler(mp, w, h)) return
         } catch (t: Throwable) {
             failOnHandler(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
             return
@@ -384,15 +413,16 @@ internal class RuneHlsEngine(
     }
 
     private fun onVideoSizeChangedOnHandler(mp: MediaPlayer, width: Int, height: Int) {
-        if (released.get() || mediaPlayer !== mp || !videoEnabled) return
+        if (closed.get() || currentMediaPlayer() !== mp || !videoEnabled) return
         if (width <= 0 || height <= 0) return
         observedWidth = width
         observedHeight = height
         if (!prepared) return
-        if (width == videoWidth && height == videoHeight && imageReader != null) return
+        val hasReader = synchronized(resourceLock) { imageReader != null }
+        if (width == videoWidth && height == videoHeight && hasReader) return
 
         try {
-            configureImageReaderOnHandler(mp, width, height)
+            if (!configureImageReaderOnHandler(mp, width, height)) return
         } catch (t: Throwable) {
             failOnHandler(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
             return
@@ -405,22 +435,40 @@ internal class RuneHlsEngine(
         notifySafe()
     }
 
-    private fun configureImageReaderOnHandler(mp: MediaPlayer, width: Int, height: Int) {
+    private fun configureImageReaderOnHandler(mp: MediaPlayer, width: Int, height: Int): Boolean {
+        if (closed.get()) return false
         RuneMediaPlayer.validateDimensions(width, height)
-        val previous = imageReader
+        val previous = synchronized(resourceLock) {
+            val prev = imageReader
+            imageReader = null
+            prev
+        }
         if (previous != null) {
             // Detach MediaPlayer surface & listener BEFORE closing the previous ImageReader.
             try { mp.setSurface(null) } catch (_: Throwable) {}
             try { previous.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
-            imageReader = null
             try { previous.close() } catch (_: Throwable) {}
         }
+        if (closed.get()) return false
         val next = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 3)
+        val published = synchronized(resourceLock) {
+            if (closed.get() || mediaPlayer !== mp) {
+                false
+            } else {
+                imageReader = next
+                true
+            }
+        }
+        if (!published) {
+            try { next.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+            try { next.close() } catch (_: Throwable) {}
+            return false
+        }
         next.setOnImageAvailableListener(imageAvailableListener, handler)
-        imageReader = next
         videoWidth = width
         videoHeight = height
         mp.setSurface(next.surface)
+        return true
     }
 
     private fun applyPendingSeekAndPlaybackOnHandler(mp: MediaPlayer) {
@@ -437,7 +485,7 @@ internal class RuneHlsEngine(
         seeking = true
         positionUs = targetUs
         val targetMs = targetUs / 1_000L
-        val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
+        val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_PREVIOUS_SYNC
         try {
             mp.seekTo(targetMs, mode)
         } catch (_: Throwable) {
@@ -449,7 +497,7 @@ internal class RuneHlsEngine(
     }
 
     private fun onSeekCompleteOnHandler(mp: MediaPlayer) {
-        if (released.get() || mediaPlayer !== mp) return
+        if (closed.get() || currentMediaPlayer() !== mp) return
         seekInFlight = false
         seeking = false
         val posMs = try { mp.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { -1 }
@@ -461,7 +509,8 @@ internal class RuneHlsEngine(
     }
 
     private fun onCompletionOnHandler(mp: MediaPlayer) {
-        if (released.get() || mediaPlayer !== mp) return
+        if (closed.get() || currentMediaPlayer() !== mp) return
+        playbackStarted = false
         abandonAudioFocus()
         if (durationUs > 0L) {
             positionUs = durationUs
@@ -472,24 +521,35 @@ internal class RuneHlsEngine(
         notifySafe()
     }
 
+    private fun pausePlayerOnHandler(mp: MediaPlayer) {
+        val shouldPause = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
+        if (shouldPause) {
+            try { mp.pause() } catch (_: Throwable) {}
+        }
+        playbackStarted = false
+        abandonAudioFocus()
+    }
+
     private fun applyPlaybackOnHandler(mp: MediaPlayer) {
-        if (released.get() || !prepared || !ready) return
+        if (closed.get() || !prepared || !ready) return
         applyVolumeOnHandler(mp)
         val desiredRate = targetRate
         val shouldPlay = desiredRate > 0f && !ended
         if (shouldPlay) {
             requestAudioFocusIfNeeded()
-            val wasPlaying = try { mp.isPlaying } catch (_: Throwable) { false }
+            val wasPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
             if (!wasPlaying) {
                 try {
                     mp.start()
+                    playbackStarted = true
                 } catch (t: Throwable) {
+                    playbackStarted = false
                     failOnHandler(t.message?.takeIf { it.isNotBlank() } ?: "HLS start failed")
                     return
                 }
             }
             // Apply PlaybackParams strictly while playing with positive rate (never 0f / paused).
-            val isPlaying = try { mp.isPlaying } catch (_: Throwable) { false }
+            val isPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
             if (isPlaying && targetRate > 0f && !ended && appliedSpeed != desiredRate) {
                 val clamped = desiredRate.coerceIn(0.25f, 4.0f)
                 try {
@@ -503,11 +563,7 @@ internal class RuneHlsEngine(
             }
             schedulePositionTickOnHandler()
         } else {
-            val isPlaying = try { mp.isPlaying } catch (_: Throwable) { false }
-            if (isPlaying) {
-                try { mp.pause() } catch (_: Throwable) {}
-            }
-            abandonAudioFocus()
+            pausePlayerOnHandler(mp)
         }
     }
 
@@ -521,33 +577,33 @@ internal class RuneHlsEngine(
     }
 
     private fun schedulePositionTickOnHandler() {
-        if (released.get() || positionTickScheduled) return
+        if (closed.get() || positionTickScheduled) return
         positionTickScheduled = true
         handler.postDelayed(positionTickRunnable, 100L)
     }
 
     private fun failOnHandler(message: String) {
-        if (released.get()) return
+        if (closed.get()) return
         if (errorMessage == null) {
             errorMessage = message
         }
         seeking = false
         seekInFlight = false
-        releaseResourcesOnce()
+        releaseResourcesOnWorker()
         notifySafe()
     }
 
     private fun notifySafe() {
-        if (!released.get()) {
+        if (!closed.get()) {
             onNotify()
         }
     }
 
     private fun requestAudioFocusIfNeeded() {
-        if (released.get() || resourcesCleaned.get() || !hasAudioTrack || muted) return
+        if (closed.get() || !hasAudioTrack || muted) return
         val ctx = appContext ?: return
         val am = synchronized(focusLock) {
-            if (hasAudioFocus || released.get() || resourcesCleaned.get()) return
+            if (hasAudioFocus || closed.get()) return
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
@@ -564,7 +620,7 @@ internal class RuneHlsEngine(
         }
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             val keep = synchronized(focusLock) {
-                if (released.get() || resourcesCleaned.get()) {
+                if (closed.get()) {
                     false
                 } else {
                     focusRequest = req
@@ -593,35 +649,24 @@ internal class RuneHlsEngine(
         }
     }
 
-    private fun releaseResourcesOnce() {
-        if (!resourcesCleaned.compareAndSet(false, true)) {
-            return
+    private fun releaseResourcesOnWorker() {
+        val mp: MediaPlayer?
+        val reader: ImageReader?
+        synchronized(resourceLock) {
+            mp = mediaPlayer
+            mediaPlayer = null
+            reader = imageReader
+            imageReader = null
         }
-        val mp = mediaPlayer
-        mediaPlayer = null
-        val reader = imageReader
-        imageReader = null
-        if (mp != null) {
-            try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
-            try { mp.setOnVideoSizeChangedListener(null) } catch (_: Throwable) {}
-            try { mp.setOnSeekCompleteListener(null) } catch (_: Throwable) {}
-            try { mp.setOnCompletionListener(null) } catch (_: Throwable) {}
-            try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
-            try { mp.setSurface(null) } catch (_: Throwable) {}
-        }
-        if (reader != null) {
-            try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
-        }
-        if (mp != null) {
-            try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
-            try { mp.reset() } catch (_: Throwable) {}
-            try { mp.release() } catch (_: Throwable) {}
-        }
-        if (reader != null) {
-            try { reader.close() } catch (_: Throwable) {}
-        }
+        playbackStarted = false
+        releaseHandlesOnWorker(mp, reader)
         abandonAudioFocus()
     }
+
+    data class SniffResult(
+        val resolvedUrl: String,
+        val headers: Map<String, String>,
+    )
 
     companion object {
         private const val SNIFF_CONNECT_TIMEOUT_MS = 4_000
@@ -631,6 +676,7 @@ internal class RuneHlsEngine(
         private const val PROBE_TIMEOUT_MS = 15_000L
 
         fun isLikelyHlsUrl(source: String): Boolean {
+            if (hasCrlfOrNul(source)) return false
             val trimmed = source.trim()
             if (trimmed.isEmpty() || hasControlChars(trimmed)) return false
             val withoutFrag = trimmed.substringBefore('#')
@@ -657,6 +703,7 @@ internal class RuneHlsEngine(
         }
 
         fun isHttpUrl(source: String): Boolean {
+            if (hasCrlfOrNul(source)) return false
             val trimmed = source.trim()
             if (trimmed.isEmpty() || hasControlChars(trimmed)) return false
             val schemeSep = trimmed.indexOf("://")
@@ -666,19 +713,19 @@ internal class RuneHlsEngine(
                 scheme.equals("https", ignoreCase = true)
         }
 
-        fun sniffHlsHttp(source: String, headers: Map<String, String>): Boolean {
-            if (!isHttpUrl(source)) return false
+        fun sniffHlsHttp(source: String, headers: Map<String, String>): SniffResult? {
+            if (!isHttpUrl(source)) return null
             var currentUrl = source.trim()
             var activeHeaders: Map<String, String> = headers
             var hops = 0
             while (true) {
-                if (Thread.currentThread().isInterrupted) return false
+                if (Thread.currentThread().isInterrupted) return null
                 var conn: HttpURLConnection? = null
                 try {
                     val parsed = URI(currentUrl)
-                    val curScheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return false
-                    if (curScheme != "http" && curScheme != "https") return false
-                    val opened = URL(currentUrl).openConnection() as? HttpURLConnection ?: return false
+                    val curScheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return null
+                    if (curScheme != "http" && curScheme != "https") return null
+                    val opened = URL(currentUrl).openConnection() as? HttpURLConnection ?: return null
                     conn = opened
                     opened.instanceFollowRedirects = false
                     opened.connectTimeout = SNIFF_CONNECT_TIMEOUT_MS
@@ -693,20 +740,24 @@ internal class RuneHlsEngine(
 
                     val status = opened.responseCode
                     if (status in 300..399 && status != 304) {
-                        val location = opened.getHeaderField("Location")?.trim() ?: return false
-                        if (hops >= MAX_REDIRECT_HOPS || location.isEmpty() || hasControlChars(location)) {
-                            return false
+                        val rawLocation = opened.getHeaderField("Location") ?: return null
+                        if (hops >= MAX_REDIRECT_HOPS || hasCrlfOrNul(rawLocation)) {
+                            return null
+                        }
+                        val location = rawLocation.trim()
+                        if (location.isEmpty() || hasControlChars(location)) {
+                            return null
                         }
                         val nextUri = parsed.resolve(location)
-                        val nextScheme = nextUri.scheme?.lowercase(Locale.ROOT) ?: return false
-                        val nextHost = nextUri.host?.lowercase(Locale.ROOT) ?: return false
+                        val nextScheme = nextUri.scheme?.lowercase(Locale.ROOT) ?: return null
+                        val nextHost = nextUri.host?.lowercase(Locale.ROOT) ?: return null
                         if ((nextScheme != "http" && nextScheme != "https") || nextHost.isEmpty()) {
-                            return false
+                            return null
                         }
                         if (curScheme == "https" && nextScheme == "http") {
-                            return false
+                            return null
                         }
-                        val curHost = parsed.host?.lowercase(Locale.ROOT) ?: return false
+                        val curHost = parsed.host?.lowercase(Locale.ROOT) ?: return null
                         val crossOrigin = curScheme != nextScheme ||
                             curHost != nextHost ||
                             effectivePort(parsed, curScheme) != effectivePort(nextUri, nextScheme)
@@ -718,11 +769,12 @@ internal class RuneHlsEngine(
                         continue
                     }
 
-                    if (status !in 200..299) return false
+                    if (status !in 200..299) return null
                     val prefix = readBoundedPrefix(opened)
-                    return looksLikeHlsManifest(opened.contentType, prefix)
+                    if (!looksLikeHlsManifest(opened.contentType, prefix)) return null
+                    return SniffResult(resolvedUrl = currentUrl, headers = activeHeaders)
                 } catch (_: Throwable) {
-                    return false
+                    return null
                 } finally {
                     try { conn?.disconnect() } catch (_: Throwable) {}
                 }
@@ -742,22 +794,23 @@ internal class RuneHlsEngine(
             }
             val handler = Handler(thread.looper)
             val latch = CountDownLatch(1)
-            val cleaned = AtomicBoolean(false)
-            val mpRef = AtomicReference<MediaPlayer?>(null)
+            val closed = AtomicBoolean(false)
+            val stateLock = Any()
+            var activeMp: MediaPlayer? = null
             val resultRef = AtomicReference<LongArray?>(null)
             val errorRef = AtomicReference<String?>(null)
 
-            fun cleanupOnce() {
-                if (!cleaned.compareAndSet(false, true)) return
-                val mp = mpRef.getAndSet(null) ?: return
-                try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
-                try { mp.setOnVideoSizeChangedListener(null) } catch (_: Throwable) {}
-                try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
-                try { mp.reset() } catch (_: Throwable) {}
-                try { mp.release() } catch (_: Throwable) {}
+            fun releaseOnWorker() {
+                val mp = synchronized(stateLock) {
+                    val current = activeMp
+                    activeMp = null
+                    current
+                }
+                releaseHandlesOnWorker(mp, null)
             }
 
             handler.post {
+                if (closed.get()) return@post
                 var prepared = false
                 var durationUs = 0L
                 var hasAudio = !videoEnabled
@@ -776,10 +829,10 @@ internal class RuneHlsEngine(
 
                 try {
                     val mp = MediaPlayer()
-                    mpRef.set(mp)
                     mp.setAudioAttributes(buildAudioAttributes())
                     mp.setVolume(0f, 0f)
                     mp.setOnPreparedListener { player ->
+                        if (closed.get()) return@setOnPreparedListener
                         prepared = true
                         val durMs = try { player.duration } catch (_: Throwable) { -1 }
                         durationUs = if (durMs <= 0) 0L else durMs.toLong() * 1_000L
@@ -797,7 +850,7 @@ internal class RuneHlsEngine(
                         } else {
                             // Allow brief time for delayed OnVideoSizeChanged before falling back for audio-only HLS.
                             handler.postDelayed({
-                                if (resultRef.get() == null && errorRef.get() == null && !cleaned.get()) {
+                                if (resultRef.get() == null && errorRef.get() == null && !closed.get()) {
                                     if (seenW > 0 && seenH > 0) {
                                         finish(seenW, seenH)
                                     } else if (hasAudio) {
@@ -808,6 +861,7 @@ internal class RuneHlsEngine(
                         }
                     }
                     mp.setOnVideoSizeChangedListener { _, w, h ->
+                        if (closed.get()) return@setOnVideoSizeChangedListener
                         if (w > 0 && h > 0) {
                             seenW = w
                             seenH = h
@@ -821,10 +875,30 @@ internal class RuneHlsEngine(
                         latch.countDown()
                         true
                     }
+                    val published = synchronized(stateLock) {
+                        if (closed.get()) {
+                            false
+                        } else {
+                            activeMp = mp
+                            true
+                        }
+                    }
+                    if (!published) {
+                        releaseHandlesOnWorker(mp, null)
+                        return@post
+                    }
                     configureDataSource(mp, appContext, sourceKind, source, headers)
+                    if (closed.get()) {
+                        releaseOnWorker()
+                        return@post
+                    }
                     mp.prepareAsync()
+                    if (closed.get()) {
+                        releaseOnWorker()
+                    }
                 } catch (t: Throwable) {
                     errorRef.compareAndSet(null, t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+                    releaseOnWorker()
                     latch.countDown()
                 }
             }
@@ -843,12 +917,26 @@ internal class RuneHlsEngine(
                 }
                 return result
             } finally {
-                handler.post {
-                    cleanupOnce()
-                    thread.quitSafely()
+                closed.set(true)
+                latch.countDown()
+                val posted = try {
+                    handler.removeCallbacksAndMessages(null)
+                    handler.post {
+                        releaseOnWorker()
+                        thread.quitSafely()
+                    }
+                } catch (_: Throwable) {
+                    false
                 }
-                try { thread.join(1500L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-                cleanupOnce()
+                if (!posted) {
+                    thread.quitSafely()
+                } else {
+                    try {
+                        thread.join(1500L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
             }
         }
 
@@ -866,53 +954,59 @@ internal class RuneHlsEngine(
             }
             val handler = Handler(thread.looper)
             val latch = CountDownLatch(1)
-            val cleaned = AtomicBoolean(false)
-            val mpRef = AtomicReference<MediaPlayer?>(null)
-            val readerRef = AtomicReference<ImageReader?>(null)
+            val closed = AtomicBoolean(false)
+            val seekReady = AtomicBoolean(targetUs == 0L)
+            val stateLock = Any()
+            var activeMp: MediaPlayer? = null
+            var activeReader: ImageReader? = null
             val packetRef = AtomicReference<Array<Any>?>(null)
             val errorRef = AtomicReference<String?>(null)
 
-            fun cleanupOnce() {
-                if (!cleaned.compareAndSet(false, true)) return
-                val mp = mpRef.getAndSet(null)
-                val reader = readerRef.getAndSet(null)
-                if (mp != null) {
-                    try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
-                    try { mp.setOnVideoSizeChangedListener(null) } catch (_: Throwable) {}
-                    try { mp.setOnSeekCompleteListener(null) } catch (_: Throwable) {}
-                    try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
-                    try { mp.setSurface(null) } catch (_: Throwable) {}
+            fun releaseOnWorker() {
+                val mp: MediaPlayer?
+                val reader: ImageReader?
+                synchronized(stateLock) {
+                    mp = activeMp
+                    activeMp = null
+                    reader = activeReader
+                    activeReader = null
                 }
-                if (reader != null) {
-                    try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
-                }
-                if (mp != null) {
-                    try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
-                    try { mp.reset() } catch (_: Throwable) {}
-                    try { mp.release() } catch (_: Throwable) {}
-                }
-                if (reader != null) {
-                    try { reader.close() } catch (_: Throwable) {}
-                }
+                releaseHandlesOnWorker(mp, reader)
             }
 
             handler.post {
+                if (closed.get()) return@post
                 var prepared = false
                 var captureStarted = false
                 var seenW = 0
                 var seenH = 0
 
                 fun beginCapture(player: MediaPlayer, w: Int, h: Int) {
-                    if (captureStarted || cleaned.get()) return
+                    if (captureStarted || closed.get()) return
                     captureStarted = true
                     try {
                         RuneMediaPlayer.validateDimensions(w, h)
                         val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 2)
-                        readerRef.set(reader)
+                        val published = synchronized(stateLock) {
+                            if (closed.get() || activeMp !== player) {
+                                false
+                            } else {
+                                activeReader = reader
+                                true
+                            }
+                        }
+                        if (!published) {
+                            try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+                            try { reader.close() } catch (_: Throwable) {}
+                            return
+                        }
                         reader.setOnImageAvailableListener({ r ->
                             val img = try { r.acquireLatestImage() } catch (_: Throwable) { null }
                                 ?: return@setOnImageAvailableListener
                             try {
+                                if (closed.get() || !seekReady.get()) {
+                                    return@setOnImageAvailableListener
+                                }
                                 val posMs = try { player.currentPosition.coerceAtLeast(0) } catch (_: Throwable) { -1 }
                                 val ptsUs = if (posMs >= 0) posMs.toLong() * 1_000L else targetUs
                                 val pkt = RuneMediaPlayer.extractYuvFramePacket(
@@ -935,18 +1029,37 @@ internal class RuneHlsEngine(
                         }, handler)
                         player.setSurface(reader.surface)
                         if (targetUs > 0L) {
+                            val targetMs = targetUs / 1_000L
                             player.setOnSeekCompleteListener { p ->
-                                try { p.start() } catch (t: Throwable) {
-                                    errorRef.compareAndSet(null, t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+                                if (closed.get()) return@setOnSeekCompleteListener
+                                seekReady.set(true)
+                                try {
+                                    p.start()
+                                } catch (t: Throwable) {
+                                    errorRef.compareAndSet(
+                                        null,
+                                        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName,
+                                    )
                                     latch.countDown()
                                 }
                             }
                             try {
-                                player.seekTo(targetUs / 1_000L, MediaPlayer.SEEK_CLOSEST)
+                                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
                             } catch (_: Throwable) {
-                                player.start()
+                                try {
+                                    player.seekTo(targetMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                                } catch (seekErr: Throwable) {
+                                    errorRef.compareAndSet(
+                                        null,
+                                        seekErr.message?.takeIf { it.isNotBlank() }
+                                            ?: "failed to seek HLS stream for still frame",
+                                    )
+                                    latch.countDown()
+                                    return
+                                }
                             }
                         } else {
+                            seekReady.set(true)
                             player.start()
                         }
                     } catch (t: Throwable) {
@@ -957,10 +1070,10 @@ internal class RuneHlsEngine(
 
                 try {
                     val mp = MediaPlayer()
-                    mpRef.set(mp)
                     mp.setAudioAttributes(buildAudioAttributes())
                     mp.setVolume(0f, 0f)
                     mp.setOnPreparedListener { player ->
+                        if (closed.get()) return@setOnPreparedListener
                         prepared = true
                         val w = maxOf(try { player.videoWidth } catch (_: Throwable) { 0 }, seenW)
                         val h = maxOf(try { player.videoHeight } catch (_: Throwable) { 0 }, seenH)
@@ -969,6 +1082,7 @@ internal class RuneHlsEngine(
                         }
                     }
                     mp.setOnVideoSizeChangedListener { player, w, h ->
+                        if (closed.get()) return@setOnVideoSizeChangedListener
                         if (w > 0 && h > 0) {
                             seenW = w
                             seenH = h
@@ -982,10 +1096,30 @@ internal class RuneHlsEngine(
                         latch.countDown()
                         true
                     }
+                    val published = synchronized(stateLock) {
+                        if (closed.get()) {
+                            false
+                        } else {
+                            activeMp = mp
+                            true
+                        }
+                    }
+                    if (!published) {
+                        releaseHandlesOnWorker(mp, null)
+                        return@post
+                    }
                     configureDataSource(mp, appContext, sourceKind, source, headers)
+                    if (closed.get()) {
+                        releaseOnWorker()
+                        return@post
+                    }
                     mp.prepareAsync()
+                    if (closed.get()) {
+                        releaseOnWorker()
+                    }
                 } catch (t: Throwable) {
                     errorRef.compareAndSet(null, t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+                    releaseOnWorker()
                     latch.countDown()
                 }
             }
@@ -995,12 +1129,48 @@ internal class RuneHlsEngine(
                 errorRef.get()?.let { throw IOException(it) }
                 return packetRef.get()
             } finally {
-                handler.post {
-                    cleanupOnce()
-                    thread.quitSafely()
+                closed.set(true)
+                latch.countDown()
+                val posted = try {
+                    handler.removeCallbacksAndMessages(null)
+                    handler.post {
+                        releaseOnWorker()
+                        thread.quitSafely()
+                    }
+                } catch (_: Throwable) {
+                    false
                 }
-                try { thread.join(1500L) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-                cleanupOnce()
+                if (!posted) {
+                    thread.quitSafely()
+                } else {
+                    try {
+                        thread.join(1500L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+            }
+        }
+
+        private fun releaseHandlesOnWorker(mp: MediaPlayer?, reader: ImageReader?) {
+            if (mp != null) {
+                try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
+                try { mp.setOnVideoSizeChangedListener(null) } catch (_: Throwable) {}
+                try { mp.setOnSeekCompleteListener(null) } catch (_: Throwable) {}
+                try { mp.setOnCompletionListener(null) } catch (_: Throwable) {}
+                try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
+                try { mp.setSurface(null) } catch (_: Throwable) {}
+            }
+            if (reader != null) {
+                try { reader.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+            }
+            if (mp != null) {
+                try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
+                try { mp.reset() } catch (_: Throwable) {}
+                try { mp.release() } catch (_: Throwable) {}
+            }
+            if (reader != null) {
+                try { reader.close() } catch (_: Throwable) {}
             }
         }
 
@@ -1088,6 +1258,13 @@ internal class RuneHlsEngine(
 
         private fun sanitizeTargetRate(rate: Float): Float =
             if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 0f
+
+        private fun hasCrlfOrNul(value: String): Boolean {
+            for (ch in value) {
+                if (ch == '\r' || ch == '\n' || ch == '\u0000') return true
+            }
+            return false
+        }
 
         private fun hasControlChars(value: String): Boolean {
             for (ch in value) {

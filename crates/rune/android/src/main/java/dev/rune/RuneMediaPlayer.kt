@@ -294,7 +294,7 @@ class RuneMediaPlayer private constructor(
         releaseResources()
     }
 
-    private fun handOffToHlsEngine() {
+    private fun handOffToHlsEngine(resolvedSource: String, resolvedHeaders: Map<String, String>) {
         val created = stateLock.withLock {
             if (closed.get()) return
             val seekUs = if (pendingRestart) 0L else pendingSeekUs
@@ -302,8 +302,8 @@ class RuneMediaPlayer private constructor(
             val engine = RuneHlsEngine(
                 appContext = appContext,
                 sourceKind = sourceKind,
-                source = source,
-                headers = headers,
+                source = resolvedSource,
+                headers = resolvedHeaders,
                 videoEnabled = videoEnabled,
                 initialRate = targetRate,
                 initialMuted = muted,
@@ -534,12 +534,16 @@ class RuneMediaPlayer private constructor(
                     streamHandle,
                 ) { registerOpenedExtractor(it) } ?: return
             } catch (ioe: IOException) {
-                if (!isClosedOrReleased() &&
+                val sniffed = if (!isClosedOrReleased() &&
                     sourceKind == SOURCE_URI &&
-                    RuneHlsEngine.isHttpUrl(source) &&
-                    RuneHlsEngine.sniffHlsHttp(source, headers)
+                    RuneHlsEngine.isHttpUrl(source)
                 ) {
-                    handOffToHlsEngine()
+                    RuneHlsEngine.sniffHlsHttp(source, headers)
+                } else {
+                    null
+                }
+                if (sniffed != null) {
+                    handOffToHlsEngine(sniffed.resolvedUrl, sniffed.headers)
                     return
                 }
                 throw ioe
@@ -1002,11 +1006,19 @@ class RuneMediaPlayer private constructor(
             val opened = try {
                 openExtractor(sourceKind, source, headerMap, streamHandle)
             } catch (ioe: IOException) {
-                if (sourceKind == SOURCE_URI &&
-                    RuneHlsEngine.isHttpUrl(source) &&
+                val sniffed = if (sourceKind == SOURCE_URI && RuneHlsEngine.isHttpUrl(source)) {
                     RuneHlsEngine.sniffHlsHttp(source, headerMap)
-                ) {
-                    return RuneHlsEngine.probeMetadata(appContext, sourceKind, source, headerMap, videoEnabled)
+                } else {
+                    null
+                }
+                if (sniffed != null) {
+                    return RuneHlsEngine.probeMetadata(
+                        appContext,
+                        sourceKind,
+                        sniffed.resolvedUrl,
+                        sniffed.headers,
+                        videoEnabled,
+                    )
                 }
                 throw ioe
             }
@@ -1059,11 +1071,19 @@ class RuneMediaPlayer private constructor(
             val opened = try {
                 openExtractor(sourceKind, source, headerMap, streamHandle)
             } catch (ioe: IOException) {
-                if (sourceKind == SOURCE_URI &&
-                    RuneHlsEngine.isHttpUrl(source) &&
+                val sniffed = if (sourceKind == SOURCE_URI && RuneHlsEngine.isHttpUrl(source)) {
                     RuneHlsEngine.sniffHlsHttp(source, headerMap)
-                ) {
-                    return RuneHlsEngine.decodeStill(appContext, sourceKind, source, headerMap, atUs)
+                } else {
+                    null
+                }
+                if (sniffed != null) {
+                    return RuneHlsEngine.decodeStill(
+                        appContext,
+                        sourceKind,
+                        sniffed.resolvedUrl,
+                        sniffed.headers,
+                        atUs,
+                    )
                 }
                 throw ioe
             }

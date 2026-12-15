@@ -30,6 +30,7 @@ fn hls_url_detection_handles_extensions_queries_fragments_and_local_paths() {
     assert!(!looks_like_hls_url("https://cdn.example.com/.m3u8"));
     assert!(!looks_like_hls_url("ftp://cdn.example.com/live.m3u8"));
     assert!(!looks_like_hls_url("https://cdn.example.com/live.m3u8\r\nX-Injected: 1"));
+    assert!(!looks_like_hls_url("https://cdn.example.com/live.m3u8\r\n"));
     assert!(!looks_like_hls_url("https://cdn.example.com/live.m3u8\0"));
 }
 

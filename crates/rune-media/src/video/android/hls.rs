@@ -24,6 +24,9 @@ const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 /// ASCII case-insensitive `.m3u8` extension, while rejecting control characters and bare
 /// hostnames ending in `.m3u8` (for example `https://example.m3u8`).
 pub(crate) fn looks_like_hls_url(source: &str) -> bool {
+    if has_crlf_or_nul(source) {
+        return false;
+    }
     let trimmed = source.trim();
     if trimmed.is_empty() || has_control_bytes(trimmed) {
         return false;
@@ -104,6 +107,9 @@ pub(crate) fn should_try_hls_fallback(
     let AndroidSourceSpec::Uri(url) = source else {
         return false;
     };
+    if has_crlf_or_nul(url) {
+        return false;
+    }
     let trimmed = url.trim();
     if trimmed.is_empty() || has_control_bytes(trimmed) || looks_like_hls_url(trimmed) {
         return false;
@@ -144,6 +150,9 @@ pub(crate) fn sanitize_redirect_target(
 ) -> Result<SanitizedRedirect, RedirectError> {
     if hops_taken >= MAX_REDIRECT_HOPS {
         return Err(RedirectError::TooManyHops);
+    }
+    if has_crlf_or_nul(current_url) || has_crlf_or_nul(location) {
+        return Err(RedirectError::InvalidUrl);
     }
     let cur = current_url.trim();
     let loc = location.trim();
@@ -512,6 +521,10 @@ struct ParsedHttpUrl {
     authority: String,
     host_lower: String,
     effective_port: u16,
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 fn has_control_bytes(s: &str) -> bool {
