@@ -36,8 +36,14 @@ impl Tx {
     /// Show a file dialog configured by [`FileDialogRequest`] (Open, Folder, or Save, single or
     /// multi-select, with optional checkboxes in [`FileDialogOptions::checkboxes`]). `on_answer`
     /// runs on a later frame with [`FileDialogChoice`] (chosen path(s), optional Save filter
-    /// index, and checked checkbox IDs), `Ok(None)` when cancelled, or an error when no dialog
-    /// could show.
+    /// index, and checked checkbox IDs), `Ok(None)` when cancelled, or `Err(`[`FileDialogError`]`)`
+    /// when no dialog could show.
+    ///
+    /// Native checkboxes are shown on macOS, Windows, and Linux (XDG desktop portal). Platforms
+    /// without local filesystem path pickers (web and Android) refuse path-based dialogs with
+    /// `Err(`[`FileDialogError`]`)`, matching [`Tx::open_file`] and [`Tx::save_file`]; hosts that
+    /// present a path picker without custom checkbox UI (such as iOS or a portal omitting
+    /// `choices`) report each checkbox's initial `checked` default.
     pub fn show_file_dialog<S: 'static>(
         &mut self,
         request: FileDialogRequest,
@@ -48,7 +54,7 @@ impl Tx {
         self.push_file_dialog(request.kind, multiple, false, request.options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() {
-                on_answer(s, result.map(|ans| ans.into_choice(&defaults)), tx);
+                on_answer(s, result.map(|ans| ans.into_choice(multiple, &defaults)), tx);
             }
         }));
     }

@@ -12,8 +12,13 @@ use super::{FileDialogError, FileDialogKind, FileDialogOptions};
 /// Honored natively on macOS (`NSButton` checkboxes in `NSOpenPanel` / `NSSavePanel`'s
 /// `accessoryView`), Windows (`IFileDialogCustomize::AddCheckButton` / `GetCheckButtonState`),
 /// and Linux's XDG desktop portal (`choices` boolean tuples on `OpenFile` / `SaveFile`).
-/// Platforms whose native picker does not expose custom checkboxes (such as iOS, Android, and web)
-/// report each checkbox's initial `checked` default.
+/// Path-based dialogs ([`Tx::show_file_dialog`](crate::Tx::show_file_dialog),
+/// [`FileDialogs::show`](crate::FileDialogs::show)) return `Err(`[`FileDialogError`]`)` on
+/// platforms without local filesystem path pickers (web and Android, matching
+/// [`Tx::open_file`](crate::Tx::open_file) / [`Tx::save_file`](crate::Tx::save_file), and
+/// standalone [`FileDialogs::show`](crate::FileDialogs::show) outside desktop OSes); platforms
+/// whose path picker has no checkbox UI (such as iOS or an XDG portal omitting `choices` in its
+/// reply) report each checkbox's initial `checked` default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDialogCheckbox {
     /// Stable caller-chosen identifier returned in [`FileDialogChoice::checked`] when checked.
@@ -254,19 +259,29 @@ impl DialogAnswer {
         }
     }
 
-    pub(crate) fn into_choice(self, defaults: &[String]) -> Option<FileDialogChoice> {
-        match self {
-            Self::Choice(choice) => choice,
-            Self::Single(path) => path.map(|p| FileDialogChoice { paths: vec![p], filter_index: None, checked: defaults.to_vec() }),
-            Self::Saved(choice) => choice.map(|c| FileDialogChoice { paths: vec![c.path], filter_index: c.filter_index, checked: defaults.to_vec() }),
-            Self::Many(paths) => paths.map(|paths| FileDialogChoice { paths, filter_index: None, checked: defaults.to_vec() }),
-            Self::Handles(handles) => handles.map(|list| FileDialogChoice {
-                paths: list.into_iter().filter_map(|h| h.path().map(std::path::Path::to_path_buf)).collect(),
+    pub(crate) fn into_choice(self, multiple: bool, defaults: &[String]) -> Option<FileDialogChoice> {
+        let mut choice = match self {
+            Self::Choice(choice) => choice?,
+            Self::Single(path) => FileDialogChoice { paths: vec![path?], filter_index: None, checked: defaults.to_vec() },
+            Self::Saved(choice) => {
+                let c = choice?;
+                FileDialogChoice { paths: vec![c.path], filter_index: c.filter_index, checked: defaults.to_vec() }
+            }
+            Self::Many(paths) => FileDialogChoice { paths: paths?, filter_index: None, checked: defaults.to_vec() },
+            Self::Handles(handles) => FileDialogChoice {
+                paths: handles?.into_iter().filter_map(|h| h.path().map(std::path::Path::to_path_buf)).collect(),
                 filter_index: None,
                 checked: defaults.to_vec(),
-            }),
-            Self::Unsupported => None,
+            },
+            Self::Unsupported => return None,
+        };
+        if !multiple {
+            if choice.paths.is_empty() {
+                return None;
+            }
+            choice.paths.truncate(1);
         }
+        Some(choice)
     }
 
     pub(crate) fn into_handle(self) -> Option<super::FileHandle> {

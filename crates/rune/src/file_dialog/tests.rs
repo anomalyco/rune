@@ -934,4 +934,45 @@ fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
     let round_trip = rt.state.answers[4].as_ref().unwrap().as_ref().unwrap();
     assert_eq!(round_trip.paths, vec![PathBuf::from("/work/scripted.txt")]);
     assert_eq!(round_trip.checked, vec!["readonly".to_owned(), "hidden".to_owned()]);
+
+    // 6. Single-selection normalization (truncate >1 paths, empty paths -> Ok(None)) and
+    // --tree checkbox sanitization (invalid/duplicate checkboxes filtered out).
+    let noisy = FileDialogOptions::new()
+        .checkbox("", "Empty ID", true)
+        .checkbox("blank", "   ", true)
+        .checkbox("bad\0id", "Nul ID", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("readonly", "Duplicate", true);
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::open(noisy.clone()), |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    assert_eq!(
+        rt.file_dialog_json().unwrap()["checkboxes"],
+        serde_json::json!([{ "id": "readonly", "label": "Open read-only", "checked": false }])
+    );
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
+        vec![PathBuf::from("/first.txt"), PathBuf::from("/second.txt")],
+        None,
+        vec!["readonly".into()],
+    ))).unwrap();
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.answers[5].as_ref().unwrap().as_ref().unwrap().paths, vec![PathBuf::from("/first.txt")]);
+
+    rt.update(|_, tx| {
+        tx.show_file_dialog(FileDialogRequest::save(FileDialogOptions::new().checkbox("", "Bad", true)), |s: &mut State, res, _| s.answers.push(res.map_err(|e| e.0)));
+    });
+    assert!(rt.file_dialog_json().unwrap().get("checkboxes").is_none());
+    rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(vec![], Some(0), vec![]))).unwrap();
+    rt.frame(7.0 / 60.0);
+    assert_eq!(rt.state.answers[6], Ok(None));
+
+    let single_scripted = FileDialogs::scripted_choices([
+        (FileDialogKind::Open, false, Some(FileDialogChoice::new(vec![PathBuf::from("/a"), PathBuf::from("/b")], None, vec!["readonly".into()]))),
+        (FileDialogKind::Save, false, Some(FileDialogChoice::new(vec![], Some(0), vec![]))),
+    ]);
+    assert_eq!(
+        poll_ready(single_scripted.show(FileDialogRequest::open(noisy))).unwrap().unwrap().paths,
+        vec![PathBuf::from("/a")]
+    );
+    assert_eq!(poll_ready(single_scripted.show(FileDialogRequest::save(FileDialogOptions::new()))).unwrap(), None);
 }

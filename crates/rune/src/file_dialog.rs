@@ -366,7 +366,14 @@ impl FileDialogs {
         Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
     }
     /// Show a file dialog configured by [`FileDialogRequest`], returning chosen path(s), optional
-    /// Save filter index, and checked checkbox IDs via [`FileDialogChoice`].
+    /// Save filter index, and checked checkbox IDs via [`FileDialogChoice`], `Ok(None)` when
+    /// cancelled, or `Err(`[`FileDialogError`]`)` when unsupported or unavailable.
+    ///
+    /// Native desktop backends (macOS, Windows, Linux XDG desktop portal) display
+    /// [`FileDialogOptions::checkboxes`] natively (falling back to initial defaults if a portal
+    /// omits `choices` in its reply). Platforms without standalone native local-path pickers
+    /// (web, Android, iOS) return `Err(`[`FileDialogError`]`)`, matching [`FileDialogs::open`]
+    /// and [`FileDialogs::save`].
     pub async fn show(&self, request: FileDialogRequest) -> FileDialogChoiceResult {
         let multiple = request.multiple && request.kind != FileDialogKind::Save;
         match &self.0 {
@@ -388,7 +395,13 @@ impl FileDialogs {
                     Some(ids) => normalize_checked_ids(&request.options.checkboxes, &ids),
                     None => default_checked_ids(&request.options.checkboxes),
                 };
-                Ok(entry.paths.map(|paths| FileDialogChoice { paths, filter_index, checked }))
+                Ok(entry.paths.and_then(|mut paths| {
+                    if !multiple {
+                        if paths.is_empty() { return None; }
+                        paths.truncate(1);
+                    }
+                    Some(FileDialogChoice { paths, filter_index, checked })
+                }))
             }
             #[cfg(feature = "native-file-dialog")]
             Backend::Native => native_choice(request.kind, multiple, request.options).await,
@@ -678,8 +691,9 @@ impl Pending {
         if let Some(label) = &o.confirm_label { v["confirmLabel"] = label.clone().into(); }
         if let Some(label) = &o.name_field_label { v["nameFieldLabel"] = label.clone().into(); }
         if let Some(msg) = &o.message { v["message"] = msg.clone().into(); }
-        if !o.checkboxes.is_empty() {
-            let cbs: Vec<_> = o.checkboxes.iter().map(|cb| serde_json::json!({ "id": cb.id, "label": cb.label, "checked": cb.checked })).collect();
+        let usable = choice::usable_checkboxes(&o.checkboxes);
+        if !usable.is_empty() {
+            let cbs: Vec<_> = usable.into_iter().map(|cb| serde_json::json!({ "id": cb.id, "label": cb.label, "checked": cb.checked })).collect();
             v["checkboxes"] = cbs.into();
         }
         v

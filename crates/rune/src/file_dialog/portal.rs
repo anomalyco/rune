@@ -86,7 +86,7 @@ pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResul
 pub(super) async fn show_choice(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> FileDialogChoiceResult {
     let defaults = default_checked_ids(&options.checkboxes);
     let multiple = multiple && kind != FileDialogKind::Save;
-    show_outcome(kind, multiple, options).await.map(|ans| ans.into_choice(&defaults))
+    show_outcome(kind, multiple, options).await.map(|ans| ans.into_choice(multiple, &defaults))
 }
 
 async fn show_outcome_with_parent(

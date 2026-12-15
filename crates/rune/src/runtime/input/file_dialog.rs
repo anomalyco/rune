@@ -53,20 +53,26 @@ impl RuntimeCore {
     }
 
     /// Answers the pending file dialog with a [`FileDialogChoice`] (chosen path(s), optional Save
-    /// filter index, and checked checkbox IDs), or cancels with `None`. Out-of-range filter
-    /// indices (and filter indices on non-Save dialogs) are normalized to `None`, and `checked`
-    /// is normalized to known IDs declared in [`FileDialogOptions::checkboxes`]. Its callback runs
-    /// on the next frame.
+    /// filter index, and checked checkbox IDs), or cancels with `None`. Single-selection requests
+    /// (`!multiple` or Save) keep only the first path and treat an empty path list as `None`
+    /// (cancelled); out-of-range filter indices (and filter indices on non-Save dialogs) normalize
+    /// to `None`; `checked` normalizes to known IDs declared in [`FileDialogOptions::checkboxes`].
+    /// Its callback runs on the next frame.
     pub fn resolve_file_dialog_choice(&mut self, choice: Option<FileDialogChoice>) -> Result<(), FileDialogError> {
         let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
         let filter_count = pending.options.filters.len();
         let is_save = pending.kind == FileDialogKind::Save;
+        let single = !pending.multiple || is_save;
         let checkboxes = pending.options.checkboxes.clone();
         let id = pending.id;
-        let normalized = choice.map(|mut c| {
+        let normalized = choice.and_then(|mut c| {
+            if single {
+                if c.paths.is_empty() { return None; }
+                c.paths.truncate(1);
+            }
             c.filter_index = is_save.then(|| c.filter_index.filter(|&i| i < filter_count)).flatten();
             c.checked = normalize_checked_ids(&checkboxes, &c.checked);
-            c
+            Some(c)
         });
         self.answer_file_dialog(id, Ok(DialogAnswer::Choice(normalized)));
         Ok(())

@@ -382,7 +382,7 @@ pub(super) async fn show_choice(
     let multiple = multiple && kind != FileDialogKind::Save;
     show_outcome(kind, multiple, options, None)
         .await
-        .map(|ans| ans.into_choice(&defaults))
+        .map(|ans| ans.into_choice(multiple, &defaults))
 }
 
 #[cfg(feature = "native-file-dialog")]

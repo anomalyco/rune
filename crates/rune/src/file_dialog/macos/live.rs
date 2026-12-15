@@ -721,7 +721,7 @@ pub(in super::super) async fn show_choice(
             .await
             .map(DialogAnswer::Single)
     };
-    outcome.map(|ans| ans.into_choice(&defaults))
+    outcome.map(|ans| ans.into_choice(multiple, &defaults))
 }
 
 pub(in super::super) fn show_outcome(

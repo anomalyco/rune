@@ -751,7 +751,7 @@ fn checkboxes_bypass_rfd_and_map_through_open_folder_and_save_configs() {
         vec!["readonly".into()],
     )
     .unwrap()
-    .into_choice(&[])
+    .into_choice(false, &[])
     .expect("open choice");
     assert_eq!(open_choice.paths, vec![PathBuf::from("/work/a.txt")]);
     assert!(open_choice.is_checked("readonly"));
@@ -769,7 +769,7 @@ fn checkboxes_bypass_rfd_and_map_through_open_folder_and_save_configs() {
         vec!["hidden".into()],
     )
     .unwrap()
-    .into_choice(&[])
+    .into_choice(false, &[])
     .expect("save choice");
     assert_eq!(save_choice.paths, vec![PathBuf::from("/work/out.dxf")]);
     assert_eq!(save_choice.filter_index, Some(1));
