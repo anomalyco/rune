@@ -821,14 +821,17 @@ fn same_frame_space_down_and_pointer_click_never_double_activates() {
     rt.frame(0.04);
     assert!(rt.state.pressing == [true, false] && rt.state.pressed == ["a"]);
 
-    // 4. Completed Space-down -> Space-up followed by an independent click in the same frame keeps both.
+    // 4. Completed Space-down -> Space-up followed by an independent click (or held pointer-down) keeps both.
     let mut rt = make();
-    rt.key(space_ev());
-    rt.key_up(space_ev());
-    rt.pointer_down(40.0, 15.0);
-    rt.pointer_up(40.0, 15.0);
-    rt.frame(0.0);
+    rt.key(space_ev()); rt.key_up(space_ev());
+    rt.pointer_down(40.0, 15.0); rt.pointer_up(40.0, 15.0); rt.frame(0.0);
     assert!(rt.state.pressing == [true, false, true, false] && rt.state.pressed == ["a", "a"] && !rt.wants_key_up());
+
+    let mut rt = make();
+    rt.key(space_ev()); rt.key_up(space_ev()); rt.pointer_down(40.0, 15.0); rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false, true] && rt.state.pressed == ["a"]);
+    rt.pointer_up(40.0, 15.0); rt.frame(0.0);
+    assert!(rt.state.pressing == [true, false, true, false] && rt.state.pressed == ["a", "a"]);
 }
 
 #[test]
@@ -876,7 +879,8 @@ fn touch_gesture_arena_and_active_touch_disarm_and_block_arm_space() {
 
     // 3. Declined raw on_touch on same button preserves armed Space for press_down adoption (no duplicate true/false).
     rt.state.pressing.clear();
-    rt.key(space_ev()); rt.frame(0.15);
+    rt.update(|_, tx| tx.focus("a", true)); rt.frame(0.15);
+    rt.key(space_ev()); rt.frame(0.16);
     assert_eq!(rt.state.pressing, [true]);
     rt.touch(3, crate::TouchPhase::Started, 40.0, 15.0, 0.20); rt.frame(0.21);
     assert!(rt.state.pressing == [true] && !rt.wants_key_up());
@@ -887,7 +891,7 @@ fn touch_gesture_arena_and_active_touch_disarm_and_block_arm_space() {
 
     // 4. Accepted raw on_touch disarms armed Space cleanly without firing on_press on Space-up.
     rt.state.pressing.clear();
-    rt.update(|s, _| s.accept_touch = true); rt.frame(0.25);
+    rt.update(|s, tx| { s.accept_touch = true; tx.focus("a", true); }); rt.frame(0.25);
     rt.key(space_ev()); rt.frame(0.26);
     assert_eq!(rt.state.pressing, [true]);
     rt.touch(4, crate::TouchPhase::Started, 40.0, 15.0, 0.27); rt.frame(0.28);

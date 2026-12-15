@@ -27,7 +27,7 @@ impl RuntimeCore {
     /// Arms unmodified Space key-down on opted-in focused control `i`, engaging press tracks and
     /// delivering `on_pressing_change(true)` without firing `on_press`.
     pub(in crate::runtime) fn arm_space(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> FocusKeyOutcome {
-        if self.kbd.space_arm_suppressed || self.has_active_pointer_or_touch_contact() {
+        if self.kbd.space_arm_suppressed {
             tx.local_only = true;
             return FocusKeyOutcome::Local;
         }
