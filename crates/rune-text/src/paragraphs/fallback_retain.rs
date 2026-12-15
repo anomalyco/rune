@@ -402,9 +402,7 @@ impl TextSystem {
                         if proof_changed {
                             let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                             (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                            if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                                Rc::make_mut(lz).cost_stats.0 = new_id;
-                            }
+                            Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                         }
                         entry.value.clone()
                     };
@@ -432,9 +430,7 @@ impl TextSystem {
                 if let Some(pl) = Rc::get_mut(&mut pl_rc) {
                     let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                     (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
-                    if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-                        Rc::make_mut(lz).cost_stats.0 = new_id;
-                    }
+                    Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
                 } else {
                     pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
                 }
@@ -583,10 +579,9 @@ impl TextSystem {
             k.set_metrics(width_top2, full_width_top2, exact_int_y);
             k.set_fallback_summary(Some(primary), next_unclean);
             k.cost_units.set(0);
+            k.cost_shaped.set(None);
         }
-        if let Some(lz) = pl.lazy.as_mut() && lz.cost_stats.0 == old_id {
-            Rc::make_mut(lz).cost_stats.0 = new_id;
-        }
+        Lazy::roll_owner_id(&mut pl.lazy, old_id, new_id);
 
         let cost = pl_rc.cache_cost_fast();
         if let Some(k) = pl_rc.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
