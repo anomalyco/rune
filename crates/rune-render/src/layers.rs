@@ -668,6 +668,7 @@ impl Renderer {
         let base = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, proj_binding);
         let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
         self.layers.allocations += 1;
+        crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
         Target { texture, view, slab_slot, slab_gen,
             identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
