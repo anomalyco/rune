@@ -457,13 +457,12 @@ impl TextSystem {
     /// shaped glyph runs (empty text) or is secure.
     pub fn resolved_family(&self, family: Family) -> Option<String> {
         let system = self.system_mono.as_deref().unwrap_or_default();
-        let mut collection = self.font_cx.collection.clone();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
-                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&mut collection, &name),
-                FontFamilyName::Generic(generic) => collection.generic_families(generic).next(),
+                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&self.fonts, &name),
+                FontFamilyName::Generic(generic) => self.fonts.generic_families(generic.into()).into_iter().next(),
             }?;
-            collection.family_name(id).map(str::to_owned)
+            self.fonts.family_name(id).map(|s| s.to_string())
         };
         let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),

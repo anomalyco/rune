@@ -1,7 +1,7 @@
 //! Headless text-field primitives ([`TextField`], [`FieldGroup`], [`EditActs`]) providing WAI-ARIA
-//! label, placeholder fallback, description/error joining, `invalid`, `read_only`, `disabled`,
-//! `secure`, `auto_complete`, `active_descendant`, and disabled-safe handler wiring over
-//! [`rune::text_input`] with zero visual chrome.
+//! label, placeholder fallback, description/error joining, `invalid`, `read_only`, `required`,
+//! `disabled`, `secure`, `auto_complete`, `active_descendant`, and disabled-safe handler wiring
+//! over [`rune::text_input`] with zero visual chrome.
 
 use rune::{
     AutoComplete, BoolHandler, Color, EditLens, El, FieldMenuBuildHandler, FieldMenuPickHandler,
@@ -289,6 +289,7 @@ pub struct TextField {
     error: Option<String>,
     invalid: Option<bool>,
     read_only: Option<bool>,
+    required: Option<bool>,
     disabled: bool,
     secure: bool,
     auto_complete: Option<AutoComplete>,
@@ -310,6 +311,7 @@ impl TextField {
             error: None,
             invalid: None,
             read_only: None,
+            required: None,
             disabled: false,
             secure: false,
             auto_complete: None,
@@ -394,6 +396,10 @@ impl TextField {
         /// Marks the editor read-only (`aria-readonly`): keeps focus, navigation, selection, and Copy
         /// while refusing edits.
         [some] read_only(read_only: bool) => read_only;
+        /// Marks the editor as required before submitting (`aria-required`, [`El::required`]).
+        [some] required(required: bool) => required;
+        /// Sets or clears the optional `aria-required` state.
+        [set] required_opt(required: Option<bool>) => required;
         /// Disables the editor and drops all interactive handlers registered via [`EditActs`].
         [set] disabled(disabled: bool) => disabled;
         /// Enables password / masked-input protection ([`El::secure`]).
@@ -483,6 +489,9 @@ impl TextField {
         }
         if let Some(read_only) = self.read_only {
             field = field.read_only(read_only);
+        }
+        if let Some(required) = self.required {
+            field = field.required(required);
         }
         if self.secure {
             field = field.secure();
