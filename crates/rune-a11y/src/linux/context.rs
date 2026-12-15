@@ -272,20 +272,28 @@ fn deactivate_adapter(entry: &mut AdapterEntry) {
     }
 }
 
-async fn bus_after_status_change(
+async fn sync_bus_after_status_change(
+    atspi_bus: &mut Option<Bus>,
     change: Option<PropertyChanged<'_, bool>>,
     session_bus: &Connection,
     executor: &Executor<'_>,
-) -> zbus::Result<Option<Bus>> {
+) -> zbus::Result<()> {
     let enabled = match change {
         Some(change) => change.get().await?,
         None => false,
     };
     if enabled {
-        map_or_ignoring_recoverable_error(Bus::new(session_bus, executor).await, None, Some)
+        if atspi_bus.is_none() {
+            *atspi_bus = map_or_ignoring_recoverable_error(
+                Bus::new(session_bus, executor).await,
+                None,
+                Some,
+            )?;
+        }
     } else {
-        Ok(None)
+        *atspi_bus = None;
     }
+    Ok(())
 }
 
 fn sync_adapters(adapters: &mut [AdapterEntry], atspi_bus: &Option<Bus>) {
@@ -344,7 +352,7 @@ async fn run_event_loop(
                 if change.is_none() {
                     status_open = false;
                 }
-                atspi_bus = bus_after_status_change(change, &session_bus, executor).await?;
+                sync_bus_after_status_change(&mut atspi_bus, change, &session_bus, executor).await?;
                 sync_adapters(&mut adapters, &atspi_bus);
             }
             LoopEvent::Message(Some(message)) => {

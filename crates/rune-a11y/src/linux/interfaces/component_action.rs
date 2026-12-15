@@ -140,7 +140,7 @@ impl HyperlinkInterface {
 #[interface(name = "org.a11y.atspi.Hyperlink")]
 impl HyperlinkInterface {
     #[zbus(property)]
-    fn n_anchors(&self) -> fdo::Result<i32> {
+    fn n_anchors(&self) -> fdo::Result<i16> {
         self.node.n_anchors().map_err(self.map_err())
     }
 

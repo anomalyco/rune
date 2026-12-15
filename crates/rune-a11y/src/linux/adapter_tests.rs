@@ -393,3 +393,132 @@ fn wire_types_match_atspi2_dbus_signatures_and_byte_layout() {
     let decoded_desktop: ObjectAddress = reply_msg.body().deserialize().unwrap();
     assert_eq!(decoded_desktop, desktop_addr());
 }
+
+#[test]
+fn focusing_previously_filtered_node_registers_interfaces_before_focus_signal() {
+    let mut hidden_target = Node::new(Role::GenericContainer);
+    hidden_target.set_label("Container");
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2)])),
+            (NodeId(1), Node::new(Role::Button)),
+            (NodeId(2), hidden_target),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    adapter.update_window_focus_state(true);
+    log.lock().unwrap().clear();
+
+    // Focus moves to GenericContainer `NodeId(2)` in a FocusOnly update (no node data changed).
+    adapter.update(TreeUpdate {
+        nodes: Vec::new(),
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(2),
+        kind: UpdateKind::FocusOnly,
+    });
+
+    let signals = log.lock().unwrap();
+    let reg_pos = signals.iter().position(|sig| {
+        matches!(sig, TestSignal::RegisterInterfaces { id, interfaces } if *id == NodeId(2) && interfaces.contains(Interface::Accessible))
+    });
+    let focus_pos = signals.iter().position(|sig| {
+        matches!(
+            sig,
+            TestSignal::Event(Event::Object {
+                target: super::wire::NodeIdOrRoot::Node(id),
+                event: super::wire::ObjectEvent::StateChanged(State::Focused, true),
+            }) if *id == NodeId(2)
+        )
+    });
+    assert!(reg_pos.is_some(), "focused GenericContainer must register its D-Bus interfaces");
+    assert!(focus_pos.is_some(), "focused GenericContainer must emit StateChanged(Focused, true)");
+    assert!(reg_pos.unwrap() < focus_pos.unwrap(), "interfaces must register BEFORE focus signal");
+}
+
+#[test]
+fn reparenting_cell_into_row_emits_parent_change_and_registers_table_cell_interface() {
+    let mut cell = Node::new(Role::Cell);
+    cell.set_column_index(0);
+    let mut row = Node::new(Role::Row);
+    row.set_row_index(0);
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2)])),
+            (NodeId(1), cell),
+            (NodeId(2), with_children(Role::Table, &[NodeId(3)])),
+            (NodeId(3), row),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    assert!(!adapter.platform_node(NodeId(1)).interfaces().unwrap().contains(Interface::TableCell));
+    log.lock().unwrap().clear();
+
+    // Reparent unchanged `NodeId(1)` from root into Row `NodeId(3)` (which provides row_index=0).
+    let mut row2 = Node::new(Role::Row);
+    row2.set_row_index(0);
+    row2.set_children(vec![NodeId(1)]);
+    adapter.update(update(vec![
+        (NodeId(0), with_children(Role::Window, &[NodeId(2)])),
+        (NodeId(3), row2),
+    ]));
+
+    assert!(adapter.platform_node(NodeId(1)).interfaces().unwrap().contains(Interface::TableCell));
+    let signals = log.lock().unwrap();
+    assert!(signals.iter().any(|sig| matches!(
+        sig,
+        TestSignal::RegisterInterfaces { id, interfaces } if *id == NodeId(1) && interfaces.contains(Interface::TableCell)
+    )));
+    assert!(signals.iter().any(|sig| matches!(
+        sig,
+        TestSignal::Event(Event::Object {
+            target: super::wire::NodeIdOrRoot::Node(id),
+            event: super::wire::ObjectEvent::PropertyChanged(super::wire::Property::Parent(
+                super::wire::NodeIdOrRoot::Node(parent)
+            )),
+        }) if *id == NodeId(1) && *parent == NodeId(3)
+    )));
+}
+
+#[test]
+fn dropping_tree_adapter_unregisters_interfaces_and_removes_cache_entries() {
+    let mut hidden = Node::new(Role::Button);
+    hidden.set_hidden();
+    let (adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2)])),
+            (NodeId(1), Node::new(Role::Button)),
+            (NodeId(2), hidden),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+    drop(adapter);
+
+    let signals = log.lock().unwrap();
+    let removed_cache: Vec<NodeId> = signals
+        .iter()
+        .filter_map(|sig| match sig {
+            TestSignal::Event(Event::Cache(CacheEvent::Removed(id))) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let unregistered: Vec<NodeId> = signals
+        .iter()
+        .filter_map(|sig| match sig {
+            TestSignal::UnregisterInterfaces { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed_cache, vec![NodeId(1), NodeId(0)]);
+    assert_eq!(unregistered, vec![NodeId(1), NodeId(0)]);
+}

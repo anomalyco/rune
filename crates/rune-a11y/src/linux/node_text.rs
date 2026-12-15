@@ -341,16 +341,25 @@ impl PlatformNode {
         self.resolve_for_text_with_context(|node, tree, context| {
             let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
             let selection = if let Some((text, _)) = long_text(&node) {
-                let (start, end) = long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
-                    .ok_or(Error::IndexOutOfRange)?;
+                let key = long_content_key(&node);
+                let anchor = long_byte_at_offset(text, start_offset, key).ok_or(Error::IndexOutOfRange)?;
+                let focus = if end_offset == -1 {
+                    text.len()
+                } else {
+                    long_byte_at_offset(text, end_offset, key).ok_or(Error::IndexOutOfRange)?
+                };
                 TextSelection {
-                    anchor: TextPosition { node: target_node, character_index: start },
-                    focus: TextPosition { node: target_node, character_index: end },
+                    anchor: TextPosition { node: target_node, character_index: anchor },
+                    focus: TextPosition { node: target_node, character_index: focus },
                 }
             } else {
-                text_range_from_offsets(&node, start_offset, end_offset)
-                    .ok_or(Error::IndexOutOfRange)?
-                    .to_text_selection()
+                let anchor = text_position_from_offset(&node, start_offset).ok_or(Error::IndexOutOfRange)?;
+                let focus = if end_offset == -1 {
+                    node.document_range().end()
+                } else {
+                    text_position_from_offset(&node, end_offset).ok_or(Error::IndexOutOfRange)?
+                };
+                TextSelection { anchor: anchor.to_raw(), focus: focus.to_raw() }
             };
             context.do_action(ActionRequest {
                 action: Action::SetTextSelection,

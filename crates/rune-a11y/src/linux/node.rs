@@ -305,7 +305,7 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn n_anchors(&self) -> Result<i32> { self.resolve(|n| Ok(i32::from(n.url().is_some()))) }
+    pub(crate) fn n_anchors(&self) -> Result<i16> { self.resolve(|n| Ok(i16::from(n.url().is_some()))) }
     pub(crate) fn hyperlink_start_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
     pub(crate) fn hyperlink_end_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
     pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> { self.resolve(|_| Ok((index == 0).then_some(self.id))) }

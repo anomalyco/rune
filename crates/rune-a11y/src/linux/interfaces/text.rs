@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use zbus::{fdo, interface};
 
 use super::super::node::PlatformNode;
-use super::super::wire::{AtspiRect, CoordType, Error, Granularity, ScrollType};
+use super::super::wire::{CoordType, Error, Granularity, ScrollType};
 use super::map_node_error;
 
 pub(crate) struct TextInterface {
@@ -73,10 +73,16 @@ impl TextInterface {
             .map_err(self.map_err())
     }
 
-    fn get_character_extents(&self, offset: i32, coord_type: CoordType) -> fdo::Result<AtspiRect> {
-        self.node
+    fn get_character_extents(
+        &self,
+        offset: i32,
+        coord_type: CoordType,
+    ) -> fdo::Result<(i32, i32, i32, i32)> {
+        let r = self
+            .node
             .character_extents(offset, coord_type)
-            .map_err(self.map_err())
+            .map_err(self.map_err())?;
+        Ok((r.x, r.y, r.width, r.height))
     }
 
     fn get_offset_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> fdo::Result<i32> {
@@ -121,10 +127,12 @@ impl TextInterface {
         start_offset: i32,
         end_offset: i32,
         coord_type: CoordType,
-    ) -> fdo::Result<AtspiRect> {
-        self.node
+    ) -> fdo::Result<(i32, i32, i32, i32)> {
+        let r = self
+            .node
             .range_extents(start_offset, end_offset, coord_type)
-            .map_err(self.map_err())
+            .map_err(self.map_err())?;
+        Ok((r.x, r.y, r.width, r.height))
     }
 
     fn get_attribute_run(

@@ -478,3 +478,44 @@ fn long_and_elided_fields_report_spelling_attribute_runs_and_visual_lines() {
     assert_eq!(tfield.text_attribute_value(8, "invalid").unwrap(), "spelling");
     assert_eq!(tfield.text_attribute_value(0, "invalid").unwrap(), "");
 }
+
+#[test]
+fn set_selection_preserves_backward_direction_on_short_and_long_fields() {
+    let sample = "0123456789ab";
+
+    // 1. Short field (`TextRun`): SetSelection(0, 8, 3) -> anchor=8, focus=3.
+    let (_short_adapter, short_field, _, short_actions) =
+        build(make_short_field(sample, 0, 0), NodeId(1));
+    assert!(short_field.set_selection(0, 8, 3).unwrap());
+    let recorded_short = short_actions.lock().unwrap();
+    assert_eq!(
+        recorded_short.as_slice(),
+        &[ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(1),
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition { node: NodeId(10), character_index: 8 },
+                focus: TextPosition { node: NodeId(10), character_index: 3 },
+            })),
+        }]
+    );
+
+    // 2. Long field (`long_text`): SetSelection(0, 8, 3) -> anchor=8, focus=3 (byte offsets).
+    let (_long_adapter, long_field, _, long_actions) =
+        build(make_long_field(sample, 0, 0, 0x3333, &[]), NodeId(1));
+    assert!(long_field.set_selection(0, 8, 3).unwrap());
+    let recorded_long = long_actions.lock().unwrap();
+    assert_eq!(
+        recorded_long.as_slice(),
+        &[ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(1),
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition { node: NodeId(1), character_index: 8 },
+                focus: TextPosition { node: NodeId(1), character_index: 3 },
+            })),
+        }]
+    );
+}

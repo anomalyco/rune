@@ -475,8 +475,25 @@ impl TreeAdapter {
 
 impl Drop for TreeAdapter {
     fn drop(&mut self) {
-        let root_id = self.context.read_tree().root_id();
+        fn collect_bottom_up(node: NodeRef<'_>, out: &mut Vec<(NodeId, InterfaceSet)>) {
+            for child in node.filtered_children(&filter) {
+                collect_bottom_up(child, out);
+            }
+            out.push((node.id(), NodeWrapper(&node).interfaces()));
+        }
+        let mut to_remove = Vec::new();
+        let root_id = {
+            let tree = self.context.read_tree();
+            let root = tree.root();
+            collect_bottom_up(root, &mut to_remove);
+            root.id()
+        };
         self.window_destroyed(root_id);
+        for (id, interfaces) in to_remove {
+            self.emit_object_event(id, ObjectEvent::StateChanged(State::Defunct, true));
+            self.emit_cache_removed(id);
+            self.unregister_interfaces(id, interfaces);
+        }
         self.context.write_app_context().remove_adapter(self.id);
     }
 }
