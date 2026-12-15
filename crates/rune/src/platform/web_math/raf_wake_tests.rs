@@ -829,6 +829,8 @@ fn second_setup_wake_after_quiet_poll_cancels_timer_frame_before_raf() {
     assert_eq!(first.plan, WebAppWakePlan::TryQuietAppPoll);
     assert_eq!(first.app_wake, Some(Some(true)));
     assert!(first.needs_redraw);
+    assert!(first.mark_frame_full);
+    assert!(!first.urgent_frame);
     assert_eq!(rt.state.received, vec![1]);
     assert!(rt.stale());
 
@@ -840,6 +842,8 @@ fn second_setup_wake_after_quiet_poll_cancels_timer_frame_before_raf() {
     assert_eq!(second.plan, WebAppWakePlan::Redraw { invalidate: false });
     assert_eq!(second.app_wake, None);
     assert!(second.needs_redraw);
+    assert!(second.mark_frame_full);
+    assert!(!second.urgent_frame);
 
     // The single pending rAF frame polls item 2 immediately instead of skipping poll() on
     // Wake 1's stale TimerWake::Asked credit.
@@ -884,8 +888,9 @@ fn web_setup_waker_marks_shared_woken_for_coalesced_updates_and_islands() {
         start_queued_wake_app(true);
     handle.update_if(|_, _| false);
     tx.send(42).unwrap();
+    let wakes_before = host_wakes.load(Ordering::Acquire);
     setup_waker();
-    assert!(host_wakes.load(Ordering::Acquire) >= 1);
+    assert_eq!(host_wakes.load(Ordering::Acquire), wakes_before + 1);
     assert_eq!(fallback_wakes.load(Ordering::Acquire), 0);
 
     let coalesced = drive_web_app_wake(&mut rt, &shared, false);
