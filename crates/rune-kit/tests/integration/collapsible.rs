@@ -871,3 +871,91 @@ fn wrap_wraps_default_title_across_all_three_arrow_placements() {
     assert!((rtl_arrow[0] - rtl_trigger[0]).abs() < 0.5, "RTL end arrow sits at physical left: {rtl_arrow:?}");
     assert!(rtl_arrow[0] + rtl_arrow[2] <= rtl_title[0] + 0.5);
 }
+
+#[test]
+fn build_parts_key_inline_trailing_and_custom_surface_styling() {
+    use rune::Color;
+    #[derive(Default)]
+    struct S {
+        open: bool,
+        toggles: u32,
+        infos: u32,
+        resets: u32,
+    }
+    const BG: Color = Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 };
+    const HDR: Color = Color { r: 0.18, g: 0.22, b: 0.28, a: 1.0 };
+    const HOV: Color = Color { r: 0.26, g: 0.30, b: 0.38, a: 1.0 };
+    const INK: Color = Color { r: 0.90, g: 0.60, b: 0.20, a: 1.0 };
+
+    fn parts_view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let (hdr, body) = Collapsible::new("Details", s.open)
+            .key("sec")
+            .arrow_always()
+            .arrow_glyph(k.glyph.caret_right)
+            .arrow_color(INK)
+            .arrow_rotation(0.25, 1.25)
+            .header_fill(HDR)
+            .hover_fill(HOV)
+            .radius(6.0)
+            .focus_ring_inset()
+            .inline_trailing(Button::new("Info").on_press(|s: &mut S| s.infos += 1).build(&k).key("info"))
+            .trailing(Button::new("Reset").on_press(|s: &mut S| s.resets += 1).build(&k).key("reset"))
+            .child(text("Split body").key("body-txt"))
+            .on_toggle(|s: &mut S| { s.open = !s.open; s.toggles += 1; })
+            .build_parts(&k);
+        let card = Collapsible::new("Card", false)
+            .key("card")
+            .fill(BG)
+            .header_fill(HDR)
+            .hover_fill(HOV)
+            .radius(9.0)
+            .focus_ring(3.0, -1.0)
+            .build(&k);
+        col()
+            .w(360.0)
+            .child(el().key("hdr-host").w_full().child(hdr))
+            .child(el().key("body-host").w_full().children(body))
+            .child(card)
+    }
+
+    let mut rt = Runtime::new(S::default(), parts_view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let els = rt.elements();
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"));
+
+    let header = by_key("header");
+    let trig = by_key("sec-trigger");
+    let info = by_key("info");
+    let reset = by_key("reset");
+    assert_eq!(header.fill, HDR);
+    assert_eq!(header.radius, 6.0);
+    assert_eq!(trig.radius, 6.0);
+    assert!(!info.path.starts_with(&format!("{}/", trig.path)), "inline_trailing must be sibling of trigger");
+    assert!(info.rect[0] >= trig.rect[0] + trig.rect[2] - 0.5, "inline_trailing sits beside trigger");
+    assert!(reset.rect[0] > info.rect[0] + info.rect[2] + 40.0, "spacer separates inline_trailing from trailing");
+
+    let card = by_key("card");
+    let card_trig = by_key("card-trigger");
+    assert_eq!((card.fill, card.radius, card_trig.fill, card_trig.radius), (BG, 9.0, HDR, 9.0));
+    let arrow_ic = els.iter().find(|e| e.path.ends_with("/sec-trigger/#0/arrow/#0")).expect("arrow icon");
+    assert_eq!(arrow_ic.text_color, Some(INK));
+
+    // Hovering trigger applies hover_fill; pressing inline_trailing/trailing does not toggle.
+    rt.pointer_move(card_trig.rect[0] + 10.0, card_trig.rect[1] + 10.0);
+    rt.frame(1.0);
+    assert_eq!(rt.elements().iter().find(|e| e.key.as_deref() == Some("card-trigger")).unwrap().effective_fill, Some(HOV));
+
+    rt.click("info");
+    rt.click("reset");
+    rt.frame(0.0);
+    assert_eq!((rt.state.infos, rt.state.resets, rt.state.toggles, rt.state.open), (1, 1, 0, false));
+
+    // Pressing trigger opens split content under body-host with scoped key "sec-content".
+    rt.click("sec-trigger");
+    rt.frame(0.0);
+    assert_eq!((rt.state.toggles, rt.state.open), (1, true));
+    let content = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sec-content")).expect("sec-content");
+    assert!(content.path.contains("/body-host/sec-content"), "content mounted in separate host: {}", content.path);
+}

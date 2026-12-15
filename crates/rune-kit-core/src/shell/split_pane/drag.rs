@@ -64,6 +64,7 @@ impl SplitDrag {
             Some(split_drag::step(&mut active.state, event, &SplitDragConfig::ratio(active.available)))
         })
     }
+    pub(super) fn cancel_if_active(&self) -> bool { self.with_grip(|g| g.lose()).is_some() }
     fn pointer(&self, at: [f32; 2]) -> bool { self.with_grip(|g| g.pointer(at)).is_some() }
 }
 

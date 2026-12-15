@@ -513,3 +513,105 @@ fn help_passthrough_sets_handle_tooltip_and_ignores_blank_strings() {
     assert_eq!(handle_help(&rt).as_deref(), Some(tip));
 }
 
+#[test]
+fn disabled_suppresses_interactions_and_cancels_active_drag_without_orphaned_shield() {
+    use rune::a11y::{Action, ActionData};
+
+    struct LockApp {
+        ratio: f32,
+        disabled: bool,
+        changes: u32,
+        doubles: u32,
+    }
+    const HOVER_C: Color = Color { r: 0.25, g: 0.65, b: 0.95, a: 1.0 };
+
+    fn lock_view(s: &LockApp, _: &mut rune::Cx<LockApp>) -> El {
+        let k = Kit::neutral(true);
+        let split = SplitPane::horizontal(
+            s.ratio,
+            el().key("pane-a").fill(Color::TRANSPARENT),
+            el().key("pane-b").fill(Color::TRANSPARENT),
+        )
+        .key("lock-split")
+        .disabled(s.disabled)
+        .hover_color(HOVER_C)
+        .tab_stop(true)
+        .handle_overlay_with(|axis, dis| {
+            el().key(if dis { "grip-pill-disabled" } else { "grip-pill-enabled" })
+                .size(if axis == SplitAxis::Horizontal { 4.0 } else { 20.0 }, if axis == SplitAxis::Horizontal { 20.0 } else { 4.0 })
+                .a11y_hidden()
+        })
+        .on_change(|st: &mut LockApp, r| { st.ratio = r; st.changes += 1; })
+        .on_double_press(|st: &mut LockApp| { st.ratio = 0.5; st.doubles += 1; })
+        .build(&k);
+        el().key("stage").w(601.0).h(240.0).child(split)
+    }
+
+    let mut rt = rune::Runtime::new(
+        LockApp { ratio: 0.5, disabled: false, changes: 0, doubles: 0 },
+        lock_view,
+        (700.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    // Enabled: hover_color lights split-divider-hover, resize cursor active, overlay receives (Horizontal, false).
+    let (hx, hy) = rt.find("lock-split-handle").expect("handle");
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeEw);
+    let hover_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("split-divider-hover")).expect("hover el");
+    assert_eq!(hover_el.effective_fill, Some(HOVER_C));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("grip-pill-enabled")));
+
+    // Start dragging -> shield mounts; disable mid-drag -> drag cancels and shield disappears immediately.
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("split-drag-shield")));
+    rt.update(|s, tx| { s.disabled = true; tx.instant(); });
+    rt.frame(0.0);
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("split-drag-shield")), "disabling mid-drag must clear shield");
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("split-divider-hover")));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("grip-pill-disabled")));
+
+    // Disabled handle suppresses cursor, drag, double-press, keyboard, and AccessKit SetValue.
+    rt.pointer_up(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0);
+    assert_ne!(rt.cursor(), Cursor::ResizeEw);
+    let h_info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lock-split-handle")).unwrap();
+    assert!(h_info.disabled && !h_info.focusable);
+
+    rt.pointer_down(hx, hy);
+    rt.pointer_move(hx + 120.0, hy);
+    rt.pointer_up(hx + 120.0, hy);
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(0.02);
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(0.02);
+    rt.key(KeyEvent { key: Key::Right, mods: rune::Mods::default() });
+    let _ = rt.accessibility_action("lock-split-handle", Action::SetValue, Some(ActionData::NumericValue(0.8)));
+    rt.frame(0.0);
+    assert_eq!((rt.state.changes, rt.state.doubles), (0, 0));
+    assert!((rt.state.ratio - 0.5).abs() < 1e-6);
+
+    // Static handle_overlay(El) mounts inside handle.
+    let k = Kit::neutral(true);
+    let mut rt2 = rune::Runtime::new(
+        (),
+        move |_: &(), _: &mut rune::Cx<()>| {
+            SplitPane::vertical(0.5, el().key("t"), el().key("b"))
+                .key("vsplit")
+                .handle_overlay(el().key("static-pill").size(24.0, 4.0).a11y_hidden())
+                .build(&k)
+        },
+        (400.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    assert!(rt2.elements().iter().any(|e| e.key.as_deref() == Some("static-pill")));
+}
