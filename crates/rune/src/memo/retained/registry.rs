@@ -196,6 +196,7 @@ impl RetainedRegistry {
         self.staging_pass = true;
         if let Some(existing) = self.staged.iter_mut().find(|s| s.id == staged.id) {
             existing.duplicate_in_pass = true;
+            existing.region_reads = existing.region_reads.merge(staged.region_reads);
             return;
         }
         self.staged_path_to_id.insert(staged.path.clone(), staged.id);

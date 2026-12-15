@@ -406,8 +406,8 @@ fn cx_window_focused_non_reading_view_incurs_zero_commits_on_focus_changes() {
     for (step, focused) in [true, false, true, false].into_iter().enumerate() {
         rt.window_focus(focused);
         assert!(
-            !rt.core().stale(),
-            "non-reading view must stay clean after window_focus({focused})",
+            !rt.core().needs_commit(),
+            "non-reading view must not request a commit after window_focus({focused})",
         );
         rt.frame((step as f64 + 1.0) / 60.0);
         assert_eq!(rt.window_focused(), focused);
@@ -604,4 +604,111 @@ fn cx_window_focused_tracks_retained_region_latch_and_release() {
     rt.window_focus(true);
     rt.frame(5.0 / 60.0);
     assert_eq!((rt.state.views.get(), rt.state.panel_builds.get()), (2, 4));
+}
+
+#[test]
+fn cx_window_focused_child_only_retype_propagates_through_absorb() {
+    struct State {
+        views: Cell<u32>,
+        child_seen: Cell<bool>,
+    }
+    fn child_view(s: &State, cx: &mut Cx<()>) -> El {
+        let focused = cx.window_focused();
+        s.child_seen.set(focused);
+        el().key(if focused { "child-focused" } else { "child-blurred" }).size(40.0, 20.0)
+    }
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        // Parent never reads `cx.window_focused()`; only the retyped child does.
+        let mut sub_cx: Cx<()> = cx.retype();
+        let child = child_view(s, &mut sub_cx);
+        cx.absorb(sub_cx);
+        col().key("parent").child(child)
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            views: Cell::new(0),
+            child_seen: Cell::new(true),
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert!(!rt.state.child_seen.get());
+    assert!(rt.core().window_focused_read());
+    assert!(rt.find("child-blurred").is_some());
+
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 2);
+    assert!(rt.state.child_seen.get());
+    assert!(rt.find("child-focused").is_some());
+
+    rt.window_focus(false);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 3);
+    assert!(!rt.state.child_seen.get());
+    assert!(rt.find("child-blurred").is_some());
+}
+
+#[test]
+fn cx_window_focused_duplicate_retained_region_preserves_second_builder_read() {
+    struct DupState {
+        region: RetainedRegion,
+        views: Cell<u32>,
+        second_seen: Cell<Option<bool>>,
+    }
+
+    let mut rt = Runtime::new(
+        DupState {
+            region: RetainedRegion::new(),
+            views: Cell::new(0),
+            second_seen: Cell::new(None),
+        },
+        |s: &DupState, _cx: &mut Cx<DupState>| {
+            s.views.set(s.views.get() + 1);
+            // Same `RetainedRegion` handle staged twice in one pass: only the second builder reads
+            // `cx.window_focused()`. Duplicate staging must merge its reads into the retained entry.
+            let first = s
+                .region
+                .view("first", |_s: &DupState, _cx: &mut Cx<DupState>| {
+                    el().key("first-body").w_full().h_full().child(text("first").key("lbl-1"))
+                })
+                .size(160.0, 30.0);
+            let second = s
+                .region
+                .view("second", |s: &DupState, cx: &mut Cx<DupState>| {
+                    let focused = cx.window_focused();
+                    s.second_seen.set(Some(focused));
+                    let label = if focused { "second-focused" } else { "second-blurred" };
+                    el().key("second-body").w_full().h_full().child(text(label).key("lbl-2"))
+                })
+                .size(160.0, 30.0);
+            col().key("root").w_full().h_full().child(first).child(second)
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.state.second_seen.get(), Some(false));
+    assert!(
+        rt.core().window_focused_read(),
+        "duplicate retained region staging must preserve window_focused read from second builder",
+    );
+
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 2, "focus gain must rebuild duplicate retained region reader");
+    assert_eq!(rt.state.second_seen.get(), Some(true));
+
+    rt.window_focus(false);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 3, "focus loss must rebuild duplicate retained region reader");
+    assert_eq!(rt.state.second_seen.get(), Some(false));
 }
