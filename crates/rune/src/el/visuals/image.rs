@@ -9,7 +9,7 @@ impl El {
     /// side from the image's aspect ratio, updating when the image decodes or changes shape;
     /// [`aspect_ratio`](Self::aspect_ratio) overrides it.
     pub fn pixels(mut self, pixels: &crate::pixels::Pixels) -> Self {
-        let cold = self.vis.cold_mut();
+        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = None;
         cold.pixels_wrap = None;
@@ -25,7 +25,7 @@ impl El {
     /// `Env::scale`, and the `_clamped` variants for drags) with [`SurfacePlace`](crate::SurfacePlace)
     /// to map element-local pointer coordinates back to source pixels with the same snapping.
     pub fn pixels_fit(mut self, pixels: &crate::pixels::Pixels, fit: crate::SurfaceFit) -> Self {
-        let cold = self.vis.cold_mut();
+        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = Some(fit);
         cold.pixels_wrap = None;
@@ -61,7 +61,7 @@ impl El {
         rect: [f32; 4],
         wrap: crate::PixelsWrap,
     ) -> Self {
-        let cold = self.vis.cold_mut();
+        rune_render::upload::register_block_image(); let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = None;
         cold.pixels_wrap = Some((rect, wrap));

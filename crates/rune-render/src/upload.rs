@@ -16,6 +16,7 @@ use super::*;
 pub mod block_hash;
 mod compressed;
 mod head_control;
+pub mod hooks;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -43,6 +44,9 @@ pub use head_control::PlainSubmitPinGuard;
 pub(crate) use head_control::on_wasm_device_teardown;
 #[doc(hidden)]
 pub use head_control::{clear_current_thread_head_textures, drain_pending_head_drops};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::{block_image_registered, image_upload_registered};
+pub use hooks::{register_block_image, register_image_upload};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
@@ -564,7 +568,7 @@ impl Renderer {
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
         let fills_mutated = !self.is_software_adapter
             && atlas.has_pending_fills()
-            && self.fill_atlas(device, queue, &staging, atlas);
+            && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
         // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
         // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.

@@ -15,6 +15,9 @@ pub mod pinned;
 
 pub use lcd::Lcd;
 pub use pinned::PinnedState;
+pub use super::outlines::register_windfoil_render;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use super::outlines::windfoil_render_registered;
 
 use super::instance::shader_consts;
 use super::*;
@@ -519,6 +522,7 @@ impl Renderer {
     }
     /// A new renderer's shader machine, asked for Windfoil at once.
     pub fn start_windfoil(device: &wgpu::Device, cx: &BuildContext<'_>) -> (Uber, Option<Built>) {
+        register_windfoil_render();
         let mut state = Uber::Classic;
         let built = Self::run(device, cx, &mut state, Event::OutlinesWanted);
         (state, built)
@@ -550,9 +554,22 @@ impl Renderer {
         device: &wgpu::Device,
         atlas: &mut Atlas,
     ) -> (bool, bool, bool) {
-        if !atlas.outlines.has_records()
-            || !self.select_without_rebind(device, Event::OutlinesWanted)
-        {
+        if !atlas.outlines.has_records() {
+            return (false, false, false);
+        }
+        register_windfoil_render();
+        match super::outlines::windfoil_hooks() {
+            Some(h) => (h.adopt_windfoil_for_atlas)(self, device, atlas),
+            None => (false, false, false),
+        }
+    }
+
+    pub(crate) fn adopt_windfoil_for_atlas_impl(
+        &mut self,
+        device: &wgpu::Device,
+        atlas: &mut Atlas,
+    ) -> (bool, bool, bool) {
+        if !self.select_without_rebind(device, Event::OutlinesWanted) {
             return (false, false, false);
         }
         let mut glyph_dropped_or_replaced = false;
@@ -592,6 +609,9 @@ impl Renderer {
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub fn select(&mut self, device: &wgpu::Device, event: Event) -> bool {
+        if matches!(event, Event::OutlinesWanted) {
+            register_windfoil_render();
+        }
         if self.select_without_rebind(device, event) {
             self.rebind_all(device);
             return true;
@@ -604,6 +624,7 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
+        register_windfoil_render();
         Self::build_windfoil_with(device, format, vertex_entry, Some(with))
     }
 

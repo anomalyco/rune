@@ -46,6 +46,8 @@ pub struct DragPayload {
 impl DragPayload {
     /// Wraps `value` in a typed in-app drag payload.
     pub fn new<T: Any + Send + Sync + 'static>(value: T) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::window::app_drag::register_app_drag_hooks();
         Self {
             data: Arc::new(value),
             type_id: TypeId::of::<T>(),
