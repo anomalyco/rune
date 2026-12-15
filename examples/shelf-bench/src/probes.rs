@@ -541,19 +541,27 @@ fn opt_mb_json(v: Option<u64>) -> String {
     }
 }
 
+/// Maximum future horizon past callback delivery time `now` accepted for a platform-reported
+/// presentation timestamp: Metal's `MTLDrawable.presentedTime` can lead `CACurrentMediaTime()`
+/// by 1–2 VSync periods (60–120 Hz) when `addPresentedHandler` fires upon GPU scheduling, while
+/// larger future offsets indicate bogus clock skew and fall back to `now`.
+pub const MAX_PRESENT_FUTURE_HORIZON: Duration = Duration::from_millis(32);
+
 /// Computes total elapsed time from process start to first presented pixels at callback time
 /// `now`, preferring a platform-reported presentation timestamp
-/// (`PresentedOutcome::Presented(Some(at))`) when it lies in `[boot_instant, now]` and falling
-/// back to `now.saturating_duration_since(boot_instant)` otherwise so pre-boot clock offsets or
-/// future timestamps cannot skew the metric.
+/// (`PresentedOutcome::Presented(Some(at))`) when it lies in
+/// `[boot_instant, now + MAX_PRESENT_FUTURE_HORIZON]` and falling back to
+/// `now.saturating_duration_since(boot_instant)` otherwise so pre-boot clock offsets or absurd
+/// future clock skew cannot skew the metric.
 pub fn first_pixels_elapsed_at(
     boot_age: Duration,
     boot_instant: Instant,
     outcome: PresentedOutcome,
     now: Instant,
 ) -> Duration {
+    let max_at = now.checked_add(MAX_PRESENT_FUTURE_HORIZON).unwrap_or(now);
     let post_main = match outcome {
-        PresentedOutcome::Presented(Some(at)) if at >= boot_instant && at <= now => {
+        PresentedOutcome::Presented(Some(at)) if at >= boot_instant && at <= max_at => {
             at.saturating_duration_since(boot_instant)
         }
         _ => now.saturating_duration_since(boot_instant),
@@ -761,12 +769,41 @@ mod tests {
             fallback_expected,
         );
 
-        // Future timestamp past callback time must fall back to callback elapsed time.
+        // Future VSync scanout timestamp within the Metal horizon (+8 ms, up to +32 ms) is accepted.
         assert_eq!(
             first_pixels_elapsed_at(
                 boot_age,
                 boot_instant,
-                PresentedOutcome::Presented(Some(now + Duration::from_millis(25))),
+                PresentedOutcome::Presented(Some(now + Duration::from_millis(8))),
+                now,
+            ),
+            fallback_expected + Duration::from_millis(8),
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now + MAX_PRESENT_FUTURE_HORIZON)),
+                now,
+            ),
+            fallback_expected + MAX_PRESENT_FUTURE_HORIZON,
+        );
+
+        // Future timestamp past the 32 ms scanout horizon (+33 ms, +500 ms skew) falls back to `now`.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now + Duration::from_millis(33))),
+                now,
+            ),
+            fallback_expected,
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now + Duration::from_millis(500))),
                 now,
             ),
             fallback_expected,
