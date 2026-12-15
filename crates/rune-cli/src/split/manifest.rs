@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_build_id};
+use crate::split::abi::{
+    MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_blake3_hex, is_valid_build_id,
+};
 use crate::split::emit::{stamp_build_id, strip_build_id_section, validate_wasm};
 
 /// Default manifest filename inside `--out-dir`.
@@ -20,6 +22,7 @@ pub const DEFAULT_MANIFEST_FILE: &str = "split-manifest.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MainArtifact {
     pub file: String,
+    pub hash: String,
     pub raw_bytes: u64,
     pub brotli_bytes: Option<u64>,
 }
@@ -29,9 +32,11 @@ pub struct MainArtifact {
 pub struct ChunkArtifact {
     pub name: String,
     pub file: String,
+    pub hash: String,
     pub raw_bytes: u64,
     pub brotli_bytes: Option<u64>,
     pub imports: Vec<String>,
+    pub split_points: Vec<String>,
 }
 
 /// Top-level JSON manifest written by `rune split` and updated by `rune split --finalize-manifest`.
@@ -55,6 +60,7 @@ impl SplitManifest {
             "build_id": self.build_id,
             "main": {
                 "file": self.main.file,
+                "hash": self.main.hash,
                 "raw_bytes": self.main.raw_bytes,
                 "brotli_bytes": self.main.brotli_bytes,
             },
@@ -88,8 +94,15 @@ impl SplitManifest {
             .get("main")
             .and_then(Value::as_object)
             .ok_or_else(|| CliError::new("split manifest is missing `main` object"))?;
+        let main_hash = require_str(main_obj, "hash")?.to_string();
+        if !is_valid_blake3_hex(&main_hash) {
+            return Err(error_fmt(format_args!(
+                "invalid `main.hash` `{main_hash}` in split manifest: expected 64 lowercase hex chars"
+            )));
+        }
         let main = MainArtifact {
             file: validate_relative_filename(require_str(main_obj, "file")?)?,
+            hash: main_hash,
             raw_bytes: require_u64(main_obj, "raw_bytes")?,
             brotli_bytes: optional_u64(main_obj, "brotli_bytes")?,
         };
@@ -113,30 +126,27 @@ impl SplitManifest {
 }
 
 /// Computes the deterministic 12-hex-char content hash `blake3(logical_name || "\0" || bytes)[..12]`.
-pub fn chunk_hash12(logical_name: &str, canonical_wasm_bytes: &[u8]) -> String {
-    let hex = chunk_hash_hex(logical_name, canonical_wasm_bytes);
+pub fn chunk_hash12(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
+    let hex = chunk_hash_hex(logical_name, chunk_wasm_bytes);
     hex[..12].to_string()
 }
 
 /// Returns the deterministic chunk filename `<logical>.<hash12>.wasm`.
-pub fn chunk_filename(logical_name: &str, canonical_wasm_bytes: &[u8]) -> String {
-    let h12 = chunk_hash12(logical_name, canonical_wasm_bytes);
+pub fn chunk_filename(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
+    let h12 = chunk_hash12(logical_name, chunk_wasm_bytes);
     format!("{logical_name}.{h12}.wasm")
 }
 
-/// Computes the 64-hex-char BLAKE3 digest over `logical_name || "\0" || canonical_wasm_bytes`.
-pub fn chunk_hash_hex(logical_name: &str, canonical_wasm_bytes: &[u8]) -> String {
+/// Computes the 64-hex-char BLAKE3 digest over `logical_name || "\0" || chunk_wasm_bytes`.
+pub fn chunk_hash_hex(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(logical_name.as_bytes());
     hasher.update(b"\0");
-    hasher.update(canonical_wasm_bytes);
+    hasher.update(chunk_wasm_bytes);
     hasher.finalize().to_hex().as_str().to_string()
 }
 
-/// Computes the 16-hex-char `rune_build_id` from all output modules' canonical hashes.
-///
-/// Expects `(logical_name, full_hex_hash)` pairs in deterministic order (`main`, optional
-/// `shared`, then logical chunks sorted by name).
+/// Computes the 16-hex-char `rune_build_id` from all output modules' content hashes.
 pub fn compute_build_id(module_hashes: &[(&str, &str)]) -> String {
     let mut hasher = blake3::Hasher::new();
     for (name, hex) in module_hashes {
@@ -150,6 +160,9 @@ pub fn compute_build_id(module_hashes: &[(&str, &str)]) -> String {
 }
 
 /// Optionally measures brotli-11 compressed byte length via the `brotli` CLI when on `PATH`.
+///
+/// Writes stdin on a scoped background thread while draining stdout on the current thread so
+/// large `.wasm` payloads never deadlock on OS pipe buffers.
 pub fn measure_brotli_bytes(data: &[u8], skip: bool) -> Option<u64> {
     if skip {
         return None;
@@ -161,10 +174,17 @@ pub fn measure_brotli_bytes(data: &[u8], skip: bool) -> Option<u64> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(data).ok()?;
-    }
-    let output = child.wait_with_output().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(data);
+            drop(stdin);
+        });
+        let out = child.wait_with_output();
+        let _ = writer.join();
+        out
+    })
+    .ok()?;
     if output.status.success() {
         Some(output.stdout.len() as u64)
     } else {
@@ -172,7 +192,9 @@ pub fn measure_brotli_bytes(data: &[u8], skip: bool) -> Option<u64> {
     }
 }
 
-/// Re-hashes, re-stamps `rune_build_id`, renames post-opt chunks, and updates the manifest in `dir`.
+/// Re-hashes post-opt `.wasm` files in `dir`, renames chunks whose bytes changed, stamps
+/// `rune_build_id` into `main.wasm` (keeping chunk bytes untouched & content-addressed),
+/// and rewrites `split-manifest.json`.
 pub fn finalize_manifest_dir(
     dir: &Path,
     manifest_override: Option<&Path>,
@@ -186,39 +208,35 @@ pub fn finalize_manifest_dir(
     })?;
     let prev = SplitManifest::from_json_str(&raw_manifest)?;
 
-    // 1. Load and canonicalize every module (strip any old `rune_build_id`, validate wasm).
-    let main_old_path = dir.join(&prev.main.file);
-    let main_raw = read_wasm_file(&main_old_path)?;
-    let main_canon = strip_build_id_section(&main_raw)?;
+    // 1. Load & validate `main.wasm` (stripping old `rune_build_id` for idempotency).
+    let main_path = dir.join(&prev.main.file);
+    let main_canon = strip_build_id_section(&read_wasm_file(&main_path)?)?;
     validate_wasm(&main_canon, MAIN_MODULE_NAME)?;
     let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
 
+    // 2. Load & validate `shared` and each feature chunk as-is (exact delivered bytes).
     let shared_loaded = match &prev.shared {
         Some(s) => {
-            let old_path = dir.join(&s.file);
-            let raw = read_wasm_file(&old_path)?;
-            let canon = strip_build_id_section(&raw)?;
-            validate_wasm(&canon, SHARED_CHUNK_NAME)?;
-            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &canon);
-            let new_file = chunk_filename(SHARED_CHUNK_NAME, &canon);
-            Some((s.clone(), canon, hash, new_file))
+            let bytes = read_wasm_file(&dir.join(&s.file))?;
+            validate_wasm(&bytes, SHARED_CHUNK_NAME)?;
+            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
+            let new_file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
+            Some((s.clone(), bytes, hash, new_file))
         }
         None => None,
     };
 
     let mut chunks_loaded = Vec::with_capacity(prev.chunks.len());
     for c in &prev.chunks {
-        let old_path = dir.join(&c.file);
-        let raw = read_wasm_file(&old_path)?;
-        let canon = strip_build_id_section(&raw)?;
-        validate_wasm(&canon, &c.name)?;
-        let hash = chunk_hash_hex(&c.name, &canon);
-        let new_file = chunk_filename(&c.name, &canon);
-        chunks_loaded.push((c.clone(), canon, hash, new_file));
+        let bytes = read_wasm_file(&dir.join(&c.file))?;
+        validate_wasm(&bytes, &c.name)?;
+        let hash = chunk_hash_hex(&c.name, &bytes);
+        let new_file = format!("{}.{}.wasm", c.name, &hash[..12]);
+        chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
     chunks_loaded.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
-    // 2. Compute unified post-opt 16-hex-char `build_id`.
+    // 3. Compute unified post-opt 16-hex-char `build_id`.
     let mut hash_entries: Vec<(&str, &str)> = Vec::new();
     hash_entries.push((MAIN_MODULE_NAME, main_hash.as_str()));
     if let Some((_, _, ref sh, _)) = shared_loaded {
@@ -229,40 +247,43 @@ pub fn finalize_manifest_dir(
     }
     let build_id = compute_build_id(&hash_entries);
 
-    // 3. Stamp `rune_build_id`, write finalized files, remove stale pre-opt filenames.
+    // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed.
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
-    write_wasm_file(&main_old_path, &main_stamped)?;
+    write_wasm_file(&main_path, &main_stamped)?;
     let main_artifact = MainArtifact {
         file: prev.main.file.clone(),
+        hash: main_hash,
         raw_bytes: main_stamped.len() as u64,
         brotli_bytes: measure_brotli_bytes(&main_stamped, false),
     };
 
     let shared_artifact = match shared_loaded {
-        Some((old_meta, canon, _, new_file)) => {
-            let stamped = stamp_build_id(&canon, &build_id, SHARED_CHUNK_NAME)?;
-            replace_chunk_file(dir, &old_meta.file, &new_file, &stamped)?;
+        Some((old_meta, bytes, hash, new_file)) => {
+            rename_if_changed(dir, &old_meta.file, &new_file)?;
             Some(ChunkArtifact {
                 name: SHARED_CHUNK_NAME.to_string(),
                 file: new_file,
-                raw_bytes: stamped.len() as u64,
-                brotli_bytes: measure_brotli_bytes(&stamped, false),
+                hash,
+                raw_bytes: bytes.len() as u64,
+                brotli_bytes: measure_brotli_bytes(&bytes, false),
                 imports: old_meta.imports,
+                split_points: old_meta.split_points,
             })
         }
         None => None,
     };
 
     let mut chunk_artifacts = Vec::with_capacity(chunks_loaded.len());
-    for (old_meta, canon, _, new_file) in chunks_loaded {
-        let stamped = stamp_build_id(&canon, &build_id, &old_meta.name)?;
-        replace_chunk_file(dir, &old_meta.file, &new_file, &stamped)?;
+    for (old_meta, bytes, hash, new_file) in chunks_loaded {
+        rename_if_changed(dir, &old_meta.file, &new_file)?;
         chunk_artifacts.push(ChunkArtifact {
             name: old_meta.name,
             file: new_file,
-            raw_bytes: stamped.len() as u64,
-            brotli_bytes: measure_brotli_bytes(&stamped, false),
+            hash,
+            raw_bytes: bytes.len() as u64,
+            brotli_bytes: measure_brotli_bytes(&bytes, false),
             imports: old_meta.imports,
+            split_points: old_meta.split_points,
         });
     }
 
@@ -290,26 +311,27 @@ pub fn resolve_manifest_path(out_dir: &Path, manifest_override: Option<&Path>) -
     }
 }
 
-fn replace_chunk_file(
-    dir: &Path,
-    old_file: &str,
-    new_file: &str,
-    bytes: &[u8],
-) -> Result<(), CliError> {
-    let new_path = dir.join(new_file);
-    write_wasm_file(&new_path, bytes)?;
-    if old_file != new_file {
-        let old_path = dir.join(old_file);
-        if old_path.exists() {
-            fs::remove_file(&old_path).map_err(|err| {
-                error_fmt(format_args!(
-                    "failed to remove stale pre-opt chunk {}: {err}",
-                    old_path.display()
-                ))
-            })?;
-        }
+fn rename_if_changed(dir: &Path, old_file: &str, new_file: &str) -> Result<(), CliError> {
+    if old_file == new_file {
+        return Ok(());
     }
-    Ok(())
+    let old_path = dir.join(old_file);
+    let new_path = dir.join(new_file);
+    if new_path.exists() {
+        fs::remove_file(&new_path).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to replace existing chunk {}: {err}",
+                new_path.display()
+            ))
+        })?;
+    }
+    fs::rename(&old_path, &new_path).map_err(|err| {
+        error_fmt(format_args!(
+            "failed to rename chunk {} -> {}: {err}",
+            old_path.display(),
+            new_path.display()
+        ))
+    })
 }
 
 fn read_wasm_file(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -326,9 +348,11 @@ fn chunk_to_json(c: &ChunkArtifact) -> Value {
     json!({
         "name": c.name,
         "file": c.file,
+        "hash": c.hash,
         "raw_bytes": c.raw_bytes,
         "brotli_bytes": c.brotli_bytes,
         "imports": c.imports,
+        "split_points": c.split_points,
     })
 }
 
@@ -338,20 +362,17 @@ fn parse_chunk_value(v: &Value) -> Result<ChunkArtifact, CliError> {
         .ok_or_else(|| CliError::new("split manifest chunk entry must be a JSON object"))?;
     let name = require_str(obj, "name")?.to_string();
     let file = validate_relative_filename(require_str(obj, "file")?)?;
+    let hash = require_str(obj, "hash")?.to_string();
+    if !is_valid_blake3_hex(&hash) {
+        return Err(error_fmt(format_args!(
+            "invalid chunk `{name}` hash `{hash}` in split manifest: expected 64 lowercase hex chars"
+        )));
+    }
     let raw_bytes = require_u64(obj, "raw_bytes")?;
     let brotli_bytes = optional_u64(obj, "brotli_bytes")?;
-    let imports = obj
-        .get("imports")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CliError::new("split manifest chunk entry missing `imports` array"))?
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .map(str::to_string)
-                .ok_or_else(|| CliError::new("split manifest `imports` must contain strings"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ChunkArtifact { name, file, raw_bytes, brotli_bytes, imports })
+    let imports = require_str_array(obj, "imports")?;
+    let split_points = require_str_array(obj, "split_points")?;
+    Ok(ChunkArtifact { name, file, hash, raw_bytes, brotli_bytes, imports, split_points })
 }
 
 fn require_str<'a>(
@@ -369,18 +390,29 @@ fn require_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, C
         .ok_or_else(|| error_fmt(format_args!("split manifest missing integer field `{key}`")))
 }
 
-fn optional_u64(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Option<u64>, CliError> {
+fn optional_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, CliError> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            error_fmt(format_args!(
-                "split manifest field `{key}` must be an integer or null"
-            ))
+            error_fmt(format_args!("split manifest field `{key}` must be an integer or null"))
         }),
     }
+}
+
+fn require_str_array(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, CliError> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| error_fmt(format_args!("split manifest missing `{key}` array")))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| error_fmt(format_args!("split manifest `{key}` must contain strings")))
+        })
+        .collect()
 }
 
 fn validate_relative_filename(name: &str) -> Result<String, CliError> {

@@ -2,16 +2,18 @@
 
 //! In-tree WebAssembly code splitter (`rune split`).
 //!
-//! Splits a single `--emit-relocs` WebAssembly module annotated with a `.rune_split_points`
-//! custom section into `main.wasm`, an optional auto-extracted `shared.<hash12>.wasm` chunk
-//! (for functions/data reachable from `>= 2` logical chunks and unreachable from `main`), and
-//! deterministic content-hashed `<logical>.<hash12>.wasm` feature chunks, all stamped with a
-//! unified 16-hex-char `rune_build_id` custom section and described by a JSON manifest.
+//! Splits a single `--emit-relocs` WebAssembly module annotated with `.rune_split_points`
+//! custom section(s) into `main.wasm` (stamped with a 16-hex-char `rune_build_id`), an optional
+//! auto-extracted `shared.<hash12>.wasm` chunk (for functions/data reachable from `>= 2` logical
+//! chunks and unreachable from `main`), and strictly content-addressed `<logical>.<hash12>.wasm`
+//! feature chunks described by a deterministic JSON manifest.
 
 pub mod abi;
 pub mod emit;
 pub mod graph;
 pub mod manifest;
+pub mod patch;
+pub mod plan;
 pub mod reloc;
 
 #[cfg(test)]
@@ -27,7 +29,7 @@ use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
 use crate::split::emit::{emit_module, stamp_build_id};
 use crate::split::graph::build_split_plan;
 use crate::split::manifest::{
-    ChunkArtifact, MainArtifact, SplitManifest, chunk_filename, chunk_hash_hex, compute_build_id,
+    ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id,
     finalize_manifest_dir, measure_brotli_bytes, resolve_manifest_path,
 };
 use crate::split::reloc::parse_wasm_module;
@@ -43,7 +45,7 @@ Options:
   -o, --out-dir <dir>         Output directory for emitted .wasm files and manifest
   --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
   --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
-  --finalize-manifest <dir>   Re-hash post-opt chunks in <dir>, re-stamp `rune_build_id`, and rewrite manifest
+  --finalize-manifest <dir>   Re-hash post-opt chunks in <dir>, re-stamp `main.wasm` build ID, and rewrite manifest
   -h, --help                  Show this help message
 ";
 
@@ -110,29 +112,29 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
     let parsed = parse_wasm_module(bytes)?;
     let plan = build_split_plan(&parsed)?;
 
-    // 1. Emit canonical (unstamped) validated WASM modules.
+    // 1. Emit content-determined, validated WASM modules.
     let main_canon = emit_module(&parsed, &plan.main)?;
     let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
 
     let shared_emitted = match &plan.shared {
         Some(shared_plan) => {
-            let canon = emit_module(&parsed, shared_plan)?;
-            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &canon);
-            let file = chunk_filename(SHARED_CHUNK_NAME, &canon);
-            Some((shared_plan, canon, hash, file))
+            let bytes = emit_module(&parsed, shared_plan)?;
+            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
+            let file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
+            Some((shared_plan, bytes, hash, file))
         }
         None => None,
     };
 
     let mut chunks_emitted = Vec::with_capacity(plan.chunks.len());
     for chunk_plan in &plan.chunks {
-        let canon = emit_module(&parsed, chunk_plan)?;
-        let hash = chunk_hash_hex(&chunk_plan.name, &canon);
-        let file = chunk_filename(&chunk_plan.name, &canon);
-        chunks_emitted.push((chunk_plan, canon, hash, file));
+        let bytes = emit_module(&parsed, chunk_plan)?;
+        let hash = chunk_hash_hex(&chunk_plan.name, &bytes);
+        let file = format!("{}.{}.wasm", chunk_plan.name, &hash[..12]);
+        chunks_emitted.push((chunk_plan, bytes, hash, file));
     }
 
-    // 2. Compute unified 16-hex-char `rune_build_id` from all output chunk hashes.
+    // 2. Compute unified 16-hex-char `rune_build_id` from all output module hashes.
     let mut hash_inputs: Vec<(&str, &str)> = Vec::new();
     hash_inputs.push((MAIN_MODULE_NAME, main_hash.as_str()));
     if let Some((_, _, ref sh, _)) = shared_emitted {
@@ -143,44 +145,47 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
     }
     let build_id = compute_build_id(&hash_inputs);
 
-    // 3. Stamp `rune_build_id` into `main` and every chunk, re-validating every binary.
+    // 3. Stamp `rune_build_id` into `main.wasm` ONLY; keep chunks strictly content-addressed.
     let mut files = BTreeMap::new();
     let main_file = "main.wasm".to_string();
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
     let main_artifact = MainArtifact {
         file: main_file.clone(),
+        hash: main_hash,
         raw_bytes: main_stamped.len() as u64,
         brotli_bytes: measure_brotli_bytes(&main_stamped, pre_opt),
     };
     files.insert(main_file, main_stamped);
 
     let shared_artifact = match shared_emitted {
-        Some((shared_plan, canon, _, file)) => {
-            let stamped = stamp_build_id(&canon, &build_id, SHARED_CHUNK_NAME)?;
+        Some((shared_plan, bytes, hash, file)) => {
             let art = ChunkArtifact {
                 name: SHARED_CHUNK_NAME.to_string(),
                 file: file.clone(),
-                raw_bytes: stamped.len() as u64,
-                brotli_bytes: measure_brotli_bytes(&stamped, pre_opt),
+                hash,
+                raw_bytes: bytes.len() as u64,
+                brotli_bytes: measure_brotli_bytes(&bytes, pre_opt),
                 imports: shared_plan.manifest_imports.clone(),
+                split_points: shared_plan.split_point_symbols.clone(),
             };
-            files.insert(file, stamped);
+            files.insert(file, bytes);
             Some(art)
         }
         None => None,
     };
 
     let mut chunk_artifacts = Vec::with_capacity(chunks_emitted.len());
-    for (chunk_plan, canon, _, file) in chunks_emitted {
-        let stamped = stamp_build_id(&canon, &build_id, &chunk_plan.name)?;
+    for (chunk_plan, bytes, hash, file) in chunks_emitted {
         let art = ChunkArtifact {
             name: chunk_plan.name.clone(),
             file: file.clone(),
-            raw_bytes: stamped.len() as u64,
-            brotli_bytes: measure_brotli_bytes(&stamped, pre_opt),
+            hash,
+            raw_bytes: bytes.len() as u64,
+            brotli_bytes: measure_brotli_bytes(&bytes, pre_opt),
             imports: chunk_plan.manifest_imports.clone(),
+            split_points: chunk_plan.split_point_symbols.clone(),
         };
-        files.insert(file, stamped);
+        files.insert(file, bytes);
         chunk_artifacts.push(art);
     }
 

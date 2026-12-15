@@ -12,7 +12,9 @@ use wasmparser::{
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::split::abi::{BUILD_ID_SECTION, SPLIT_POINTS_SECTION, SplitPoint, parse_split_points};
+use crate::split::abi::{
+    BUILD_ID_SECTION, SPLIT_POINTS_SECTION, SplitPoint, parse_split_point_sections,
+};
 
 /// An imported item from the input module.
 #[derive(Debug, Clone)]
@@ -60,7 +62,23 @@ pub enum ParsedElementKind {
     Active { table_index: u32, offset_const: Option<u32> },
 }
 
-/// A defined function body captured with exact input byte offsets for instruction rewriting.
+/// A `reloc.CODE` entry bound to a specific byte offset inside a function body.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyReloc {
+    pub entry: RelocationEntry,
+    /// Exact byte offset within the function body (`body_range.start..body_range.end`).
+    pub body_offset: usize,
+}
+
+/// A `reloc.DATA` entry bound to a specific byte offset inside a data segment's payload.
+#[derive(Debug, Clone, Copy)]
+pub struct DataReloc {
+    pub entry: RelocationEntry,
+    /// Exact byte offset within `ParsedData::data`.
+    pub data_offset: usize,
+}
+
+/// A defined function body captured with exact input byte offsets and bound relocations.
 #[derive(Debug, Clone)]
 pub struct ParsedFuncBody {
     pub body_range: Range<usize>,
@@ -70,18 +88,20 @@ pub struct ParsedFuncBody {
     pub used_data: Vec<u32>,
     pub used_tables: Vec<u32>,
     pub used_types: Vec<u32>,
+    pub indirect_call_types: Vec<u32>,
     pub uses_memory: bool,
     pub uses_bulk_data: bool,
-    pub relocs: Vec<RelocationEntry>,
+    pub relocs: Vec<BodyReloc>,
 }
 
-/// A data segment in the input module.
+/// A data segment in the input module with bound `reloc.DATA` entries.
 #[derive(Debug, Clone)]
 pub struct ParsedData {
     pub kind: ParsedDataKind,
     pub data: Vec<u8>,
     pub range: Range<usize>,
-    pub relocs: Vec<RelocationEntry>,
+    pub data_start_in_file: usize,
+    pub relocs: Vec<DataReloc>,
 }
 
 /// Kind of data segment.
@@ -101,6 +121,7 @@ pub enum LinkingSymbol {
     Func { flags: SymbolFlags, index: u32, name: Option<String> },
     Data { flags: SymbolFlags, name: String, symbol: Option<DefinedDataSymbol> },
     Global { flags: SymbolFlags, index: u32, name: Option<String> },
+    Table { flags: SymbolFlags, index: u32, name: Option<String> },
     Other,
 }
 
@@ -290,8 +311,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     let mut elements = Vec::new();
     let mut bodies = Vec::new();
     let mut data_segments = Vec::new();
-    let mut split_points = Vec::new();
-    let mut has_split_points_section = false;
+    let mut split_point_sections: Vec<Vec<u8>> = Vec::new();
     let mut linking = LinkingMetadata::default();
     let mut preserved_customs = Vec::new();
 
@@ -431,10 +451,12 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                             offset_const: eval_const_i32(&offset_expr)?,
                         },
                     };
+                    let data_start_in_file = seg.range.end.saturating_sub(seg.data.len());
                     data_segments.push(ParsedData {
                         kind,
                         data: seg.data.to_vec(),
                         range: seg.range,
+                        data_start_in_file,
                         relocs: Vec::new(),
                     });
                 }
@@ -443,8 +465,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 section_ordinal += 1;
                 let name = custom.name();
                 if name == SPLIT_POINTS_SECTION {
-                    has_split_points_section = true;
-                    split_points = parse_split_points(custom.data())?;
+                    split_point_sections.push(custom.data().to_vec());
                 } else if name != BUILD_ID_SECTION {
                     match custom.as_known() {
                         KnownCustom::Linking(reader) => parse_linking(reader, &mut linking)?,
@@ -473,6 +494,14 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         }
     }
 
+    let has_split_points_section = !split_point_sections.is_empty();
+    let split_points = if has_split_points_section {
+        let slices: Vec<&[u8]> = split_point_sections.iter().map(Vec::as_slice).collect();
+        parse_split_point_sections(&slices)?
+    } else {
+        Vec::new()
+    };
+
     attach_relocs(
         &pending_relocs,
         code_ord,
@@ -482,7 +511,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         &mut linking,
         &mut bodies,
         &mut data_segments,
-    );
+    )?;
     let (func_names, global_names) = collect_symbol_names(&linking, &exports);
 
     Ok(ParsedModule {
@@ -529,6 +558,9 @@ fn parse_linking(
                         SymbolInfo::Global { flags, index, name } => {
                             LinkingSymbol::Global { flags, index, name: name.map(str::to_string) }
                         }
+                        SymbolInfo::Table { flags, index, name } => {
+                            LinkingSymbol::Table { flags, index, name: name.map(str::to_string) }
+                        }
                         _ => LinkingSymbol::Other,
                     });
                 }
@@ -555,7 +587,7 @@ fn attach_relocs(
     linking: &mut LinkingMetadata,
     bodies: &mut [ParsedFuncBody],
     data_segments: &mut [ParsedData],
-) {
+) -> Result<(), CliError> {
     for (name, target_sec, entries) in pending {
         if name == "reloc.CODE" || code_ord == Some(*target_sec) {
             linking.has_code_reloc_section = true;
@@ -566,7 +598,15 @@ fn attach_relocs(
                         .iter_mut()
                         .find(|b| b.body_range.start <= file_off && file_off < b.body_range.end)
                     {
-                        body.relocs.push(*entry);
+                        let body_offset = file_off - body.body_range.start;
+                        let extent = entry.ty.extent();
+                        if body_offset + extent > body.body_range.len() {
+                            return Err(error_fmt(format_args!(
+                                "`reloc.CODE` {:?} at offset {} (width {extent}) exceeds function body length {}",
+                                entry.ty, entry.offset, body.body_range.len()
+                            )));
+                        }
+                        body.relocs.push(BodyReloc { entry: *entry, body_offset });
                     }
                 }
             }
@@ -577,14 +617,23 @@ fn attach_relocs(
                     let file_off = base + entry.offset as usize;
                     if let Some(seg) = data_segments
                         .iter_mut()
-                        .find(|s| s.range.start <= file_off && file_off < s.range.end)
+                        .find(|s| s.data_start_in_file <= file_off && file_off < s.range.end)
                     {
-                        seg.relocs.push(*entry);
+                        let data_offset = file_off - seg.data_start_in_file;
+                        let extent = entry.ty.extent();
+                        if data_offset + extent > seg.data.len() {
+                            return Err(error_fmt(format_args!(
+                                "`reloc.DATA` {:?} at offset {} (width {extent}) exceeds data segment length {}",
+                                entry.ty, entry.offset, seg.data.len()
+                            )));
+                        }
+                        seg.relocs.push(DataReloc { entry: *entry, data_offset });
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn collect_symbol_names(
@@ -605,12 +654,8 @@ fn collect_symbol_names(
     }
     for exp in exports {
         match exp.kind {
-            ExternalKind::Func => {
-                func_names.entry(exp.index).or_insert_with(|| exp.name.clone());
-            }
-            ExternalKind::Global => {
-                global_names.entry(exp.index).or_insert_with(|| exp.name.clone());
-            }
+            ExternalKind::Func => { func_names.entry(exp.index).or_insert_with(|| exp.name.clone()); }
+            ExternalKind::Global => { global_names.entry(exp.index).or_insert_with(|| exp.name.clone()); }
             _ => {}
         }
     }
@@ -649,7 +694,8 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
         .original_position();
 
     let (mut direct_funcs, mut used_globals, mut used_data) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut used_tables, mut used_types) = (Vec::new(), Vec::new());
+    let (mut used_tables, mut used_types, mut indirect_call_types) =
+        (Vec::new(), Vec::new(), Vec::new());
     let (mut uses_memory, mut uses_bulk_data) = (false, false);
 
     let ops = body
@@ -664,6 +710,7 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
             Operator::CallIndirect { type_index, table_index }
             | Operator::ReturnCallIndirect { type_index, table_index } => {
                 used_types.push(type_index);
+                indirect_call_types.push(type_index);
                 used_tables.push(table_index);
             }
             Operator::Block { blockty } | Operator::Loop { blockty } | Operator::If { blockty } => {
@@ -715,6 +762,7 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
         used_data,
         used_tables,
         used_types,
+        indirect_call_types,
         uses_memory,
         uses_bulk_data,
         relocs: Vec::new(),

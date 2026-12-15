@@ -8,7 +8,7 @@ use crate::args::error_fmt;
 /// Custom section emitted by Rune split-point markers (`<symbol>\t<logical_name>\n`).
 pub const SPLIT_POINTS_SECTION: &str = ".rune_split_points";
 
-/// Custom section stamped into `main.wasm` and every chunk with the 16-hex-char build ID.
+/// Custom section stamped into `main.wasm` with the 16-hex-char build ID.
 pub const BUILD_ID_SECTION: &str = "rune_build_id";
 
 /// Logical name reserved for the main entry module.
@@ -23,7 +23,6 @@ pub const MAIN_IMPORT_MODULE: &str = "__rune_main";
 /// Synthetic import module name used by feature chunks to import `shared` exports.
 pub const SHARED_IMPORT_MODULE: &str = "__rune_shared";
 
-/// Maximum length of a logical chunk slug.
 const MAX_LOGICAL_NAME_LEN: usize = 64;
 
 /// A validated `<symbol>\t<logical_name>` entry parsed from `.rune_split_points`.
@@ -33,54 +32,62 @@ pub struct SplitPoint {
     pub logical_name: String,
 }
 
-/// Parses and validates the payload of a `.rune_split_points` custom section.
+/// Parses and validates a single `.rune_split_points` custom section payload.
+pub fn parse_split_points(data: &[u8]) -> Result<Vec<SplitPoint>, CliError> {
+    parse_split_point_sections(&[data])
+}
+
+/// Merges, parses, and globally validates one or more `.rune_split_points` custom sections.
 ///
 /// Format: one `<symbol>\t<logical_name>` pair per non-empty line.
-/// Duplicate symbols, malformed lines, or invalid/reserved logical chunk names return a
-/// descriptive [`CliError`].
-pub fn parse_split_points(data: &[u8]) -> Result<Vec<SplitPoint>, CliError> {
-    let text = std::str::from_utf8(data).map_err(|err| {
-        error_fmt(format_args!(
-            "invalid UTF-8 in `{SPLIT_POINTS_SECTION}` custom section: {err}"
-        ))
-    })?;
-
+/// Duplicate symbols across any section, malformed lines, or invalid/reserved logical chunk
+/// names return a descriptive [`CliError`].
+pub fn parse_split_point_sections(sections: &[&[u8]]) -> Result<Vec<SplitPoint>, CliError> {
     let mut seen_symbols = BTreeSet::new();
     let mut points = Vec::new();
 
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
+    for (sec_idx, data) in sections.iter().enumerate() {
+        let text = std::str::from_utf8(data).map_err(|err| {
+            error_fmt(format_args!(
+                "invalid UTF-8 in `{SPLIT_POINTS_SECTION}` section #{}: {err}",
+                sec_idx + 1
+            ))
+        })?;
+
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            let line_no = line_idx + 1;
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+
+            let mut cols = line.split('\t');
+            let symbol = cols.next().unwrap_or("");
+            let Some(logical_name) = cols.next() else {
+                return Err(error_fmt(format_args!(
+                    "malformed `{SPLIT_POINTS_SECTION}` entry at line {line_no}: expected `<symbol>\\t<logical_name>`"
+                )));
+            };
+            if cols.next().is_some() {
+                return Err(error_fmt(format_args!(
+                    "malformed `{SPLIT_POINTS_SECTION}` entry at line {line_no}: unexpected extra tab separator"
+                )));
+            }
+
+            validate_symbol_name(symbol, line_no)?;
+            validate_logical_name(logical_name, line_no)?;
+
+            if !seen_symbols.insert(symbol.to_string()) {
+                return Err(error_fmt(format_args!(
+                    "duplicate split-point symbol `{symbol}` in `{SPLIT_POINTS_SECTION}` at line {line_no}"
+                )));
+            }
+
+            points.push(SplitPoint {
+                symbol: symbol.to_string(),
+                logical_name: logical_name.to_string(),
+            });
         }
-
-        let mut cols = line.split('\t');
-        let symbol = cols.next().unwrap_or("");
-        let Some(logical_name) = cols.next() else {
-            return Err(error_fmt(format_args!(
-                "malformed `{SPLIT_POINTS_SECTION}` entry at line {line_no}: expected `<symbol>\\t<logical_name>`"
-            )));
-        };
-        if cols.next().is_some() {
-            return Err(error_fmt(format_args!(
-                "malformed `{SPLIT_POINTS_SECTION}` entry at line {line_no}: unexpected extra tab separator"
-            )));
-        }
-
-        validate_symbol_name(symbol, line_no)?;
-        validate_logical_name(logical_name, line_no)?;
-
-        if !seen_symbols.insert(symbol.to_string()) {
-            return Err(error_fmt(format_args!(
-                "duplicate split-point symbol `{symbol}` in `{SPLIT_POINTS_SECTION}` at line {line_no}"
-            )));
-        }
-
-        points.push(SplitPoint {
-            symbol: symbol.to_string(),
-            logical_name: logical_name.to_string(),
-        });
     }
 
     if points.is_empty() {
@@ -128,7 +135,8 @@ pub fn validate_logical_name(name: &str, line_no: usize) -> Result<(), CliError>
     let first_ok = bytes
         .next()
         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let rest_ok = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    let rest_ok =
+        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     if !first_ok || !rest_ok {
         return Err(error_fmt(format_args!(
             "invalid logical chunk name `{name}` in `{SPLIT_POINTS_SECTION}` at line {line_no}: must match `[a-z0-9][a-z0-9_-]*`"
@@ -140,4 +148,9 @@ pub fn validate_logical_name(name: &str, line_no: usize) -> Result<(), CliError>
 /// Validates a 16-hex-char `rune_build_id` string.
 pub fn is_valid_build_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a 64-hex-char BLAKE3 digest string.
+pub fn is_valid_blake3_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

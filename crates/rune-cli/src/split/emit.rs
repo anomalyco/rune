@@ -1,33 +1,34 @@
-//! Pure-Rust WebAssembly binary section & LEB128 emitter, rewriter, build-id stamper, and validator.
+//! Pure-Rust WebAssembly binary section emitter, relocation-preserving body rewriter,
+//! `rune_build_id` stamper, and `wasmparser::Validator` verifier.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use wasmparser::{
     AbstractHeapType, BinaryReader, BlockType, FuncType, GlobalType, HeapType, MemoryType,
-    Operator, OperatorsReader, RefType, TableType, ValType, Validator,
+    Operator, OperatorsReader, RefType, RelocationType, TableType, ValType, Validator,
 };
 
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::BUILD_ID_SECTION;
-use crate::split::graph::{ModulePlan, PlannedExportTarget};
+use crate::split::patch::{
+    DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, patch_code_relocs,
+    patch_data_relocs, read_uleb128_u32, write_custom_section, write_section, write_sleb128_i64,
+    write_str, write_uleb128_u32, write_uleb128_u64,
+};
+use crate::split::plan::{ModulePlan, PlannedExportTarget};
 use crate::split::reloc::{ParsedDataKind, ParsedModule};
 
 const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 
 /// Index remapping tables for emitting one split output module.
 struct IndexMaps {
-    /// Canonical encoded FuncType bytes -> output type index.
     type_by_bytes: BTreeMap<Vec<u8>, u32>,
-    /// Ordered output FuncTypes.
     types: Vec<FuncType>,
-    /// Input type index -> output type index.
     type_map: BTreeMap<u32, u32>,
-    /// Input function index -> output function index (imports, defined funcs, or trampolines).
     func_map: BTreeMap<u32, u32>,
-    /// Input global index -> output global index.
     global_map: BTreeMap<u32, u32>,
-    /// Input data segment index -> output data segment index.
     data_map: BTreeMap<u32, u32>,
 }
 
@@ -68,11 +69,10 @@ impl IndexMaps {
     }
 }
 
-/// Emits a valid, canonical (unstamped) WebAssembly binary for one [`ModulePlan`] and validates it.
+/// Emits a valid, content-determined WebAssembly binary for one [`ModulePlan`] and validates it.
 pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, CliError> {
     let mut maps = IndexMaps::new();
 
-    // 1. Register function indices: imports first, then defined functions, then trampolines.
     let mut next_func_idx = 0u32;
     let mut import_func_types = Vec::with_capacity(plan.imported_funcs.len());
     for imp in &plan.imported_funcs {
@@ -100,7 +100,6 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         next_func_idx += 1;
     }
 
-    // 2. Register globals (imported then defined).
     let mut next_global_idx = 0u32;
     for imp in &plan.imported_globals {
         maps.global_map.insert(imp.input_global_idx, next_global_idx);
@@ -111,26 +110,34 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         next_global_idx += 1;
     }
 
-    // 3. Register data segments.
     for (out_idx, &in_data_idx) in plan.data_segments.iter().enumerate() {
         maps.data_map.insert(in_data_idx, out_idx as u32);
     }
 
-    // 4. Intern every type referenced inside function bodies (`call_indirect`, block types).
     let mut needs_data_count = false;
     for &f in &plan.defined_funcs {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
-            if body.uses_bulk_data {
-                needs_data_count = true;
-            }
+            needs_data_count |= body.uses_bulk_data;
             for &ty_idx in &body.used_types {
                 maps.intern_type(module, ty_idx)?;
+            }
+            for reloc in &body.relocs {
+                if matches!(reloc.entry.ty, RelocationType::TypeIndexLeb) {
+                    maps.intern_type(module, reloc.entry.index)?;
+                }
             }
         }
     }
 
-    // 5. Encode sections in strict WebAssembly binary order.
+    let patch_maps = PatchMaps {
+        module_name: &plan.name,
+        type_map: &maps.type_map,
+        func_map: &maps.func_map,
+        global_map: &maps.global_map,
+        table_slots: &plan.all_table_slots,
+    };
+
     let mut out = Vec::from(WASM_HEADER);
 
     // Section 1: Type
@@ -154,25 +161,25 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         for (imp, &out_ty) in plan.imported_funcs.iter().zip(&import_func_types) {
             write_str(&imp.module, &mut sec);
             write_str(&imp.name, &mut sec);
-            sec.push(0x00); // func
+            sec.push(0x00);
             write_uleb128_u32(out_ty, &mut sec);
         }
         if let Some((m, n, tab)) = &plan.import_table {
             write_str(m, &mut sec);
             write_str(n, &mut sec);
-            sec.push(0x01); // table
+            sec.push(0x01);
             encode_table_type(tab, &mut sec)?;
         }
         if let Some((m, n, mem)) = &plan.import_memory {
             write_str(m, &mut sec);
             write_str(n, &mut sec);
-            sec.push(0x02); // memory
+            sec.push(0x02);
             encode_memory_type(mem, &mut sec);
         }
         for imp in &plan.imported_globals {
             write_str(&imp.module, &mut sec);
             write_str(&imp.name, &mut sec);
-            sec.push(0x03); // global
+            sec.push(0x03);
             encode_global_type(&imp.ty, &mut sec)?;
         }
         write_section(2, &sec, &mut out);
@@ -219,7 +226,7 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
             let def_idx = (g_idx - module.num_imported_globals) as usize;
             let g = &module.defined_globals[def_idx];
             encode_global_type(&g.ty, &mut sec)?;
-            rewrite_operators(&module.raw, g.init_expr_range.clone(), &maps, &mut sec)?;
+            rewrite_unrelocated_ops(&module.raw, g.init_expr_range.clone(), &maps, &mut sec)?;
         }
         write_section(6, &sec, &mut out);
     }
@@ -266,16 +273,16 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         write_section(8, &sec, &mut out);
     }
 
-    // Section 9: Element (coalesce contiguous slots into active table-0 segments)
+    // Section 9: Element
     if !plan.active_elements.is_empty() {
         let runs = coalesce_element_runs(&plan.active_elements);
         let mut sec = Vec::new();
         write_uleb128_u32(runs.len() as u32, &mut sec);
         for (start_slot, funcs) in runs {
-            sec.push(0x00); // active, table 0, func indices
-            sec.push(0x41); // i32.const
+            sec.push(0x00);
+            sec.push(0x41);
             write_sleb128_i64(start_slot as i64, &mut sec);
-            sec.push(0x0B); // end
+            sec.push(0x0B);
             write_uleb128_u32(funcs.len() as u32, &mut sec);
             for f in funcs {
                 let mapped = lookup_index(&maps.func_map, f, "element function", &plan.name)?;
@@ -285,47 +292,72 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
         write_section(9, &sec, &mut out);
     }
 
-    // Section 12: DataCount (must precede Code when bulk memory ops reference data indices)
+    // Section 12: DataCount
     if needs_data_count {
         let mut sec = Vec::new();
         write_uleb128_u32(plan.data_segments.len() as u32, &mut sec);
         write_section(12, &sec, &mut out);
     }
 
-    // Section 10: Code
+    // Section 10: Code (with exact `reloc.CODE` width-preserving patching + un-relocated fallback)
+    let mut func_code_offsets: BTreeMap<u32, u32> = BTreeMap::new();
     if !def_func_types.is_empty() {
         let mut sec = Vec::new();
         write_uleb128_u32(def_func_types.len() as u32, &mut sec);
+        let mut deferred_code_patches: Vec<(usize, DeferredFuncOffsetPatch)> = Vec::new();
+
         for &f in &plan.defined_funcs {
             let off = module.defined_func_offset(f).ok_or_else(|| {
                 error_fmt(format_args!("missing body for defined function {f}"))
             })?;
             let body = &module.bodies[off];
-            let mut body_buf = Vec::new();
-            body_buf.extend_from_slice(&module.raw[body.body_range.start..body.ops_start]);
-            rewrite_operators(&module.raw, body.ops_start..body.body_range.end, &maps, &mut body_buf)?;
-            write_uleb128_u32(body_buf.len() as u32, &mut sec);
-            sec.extend_from_slice(&body_buf);
+            let mut patched_body = module.raw[body.body_range.clone()].to_vec();
+            let (patched_ranges, body_deferred) =
+                patch_code_relocs(module, &body.relocs, &patch_maps, &mut patched_body)?;
+
+            let mut final_body = Vec::with_capacity(patched_body.len());
+            let locals_len = body.ops_start - body.body_range.start;
+            final_body.extend_from_slice(&patched_body[..locals_len]);
+            let remapped_deferred = rewrite_body_ops(
+                &module.raw,
+                &patched_body,
+                body.body_range.start,
+                body.ops_start..body.body_range.end,
+                &patched_ranges,
+                &body_deferred,
+                &maps,
+                &mut final_body,
+            )?;
+
+            write_uleb128_u32(final_body.len() as u32, &mut sec);
+            let body_sec_base = sec.len();
+            func_code_offsets.insert(f, body_sec_base as u32);
+            for d in remapped_deferred {
+                deferred_code_patches.push((body_sec_base, d));
+            }
+            sec.extend_from_slice(&final_body);
         }
-        for (&(_split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
+        for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
             let func_ty = &maps.types[out_ty as usize];
             let body_buf = emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty);
             write_uleb128_u32(body_buf.len() as u32, &mut sec);
+            func_code_offsets.insert(split_f, sec.len() as u32);
             sec.extend_from_slice(&body_buf);
         }
+        apply_deferred_func_offsets(&mut sec, &deferred_code_patches, &func_code_offsets, &plan.name)?;
         write_section(10, &sec, &mut out);
     }
 
-    // Section 11: Data
+    // Section 11: Data (with exact `reloc.DATA` patching)
     if !plan.data_segments.is_empty() {
         let mut sec = Vec::new();
         write_uleb128_u32(plan.data_segments.len() as u32, &mut sec);
         for &d_idx in &plan.data_segments {
             let seg = &module.data_segments[d_idx as usize];
+            let mut data_buf = seg.data.clone();
+            patch_data_relocs(module, &seg.relocs, &patch_maps, &func_code_offsets, &mut data_buf)?;
             match &seg.kind {
-                ParsedDataKind::Passive => {
-                    sec.push(0x01);
-                }
+                ParsedDataKind::Passive => sec.push(0x01),
                 ParsedDataKind::Active { memory_index: 0, offset_expr, .. } => {
                     sec.push(0x00);
                     sec.extend_from_slice(offset_expr);
@@ -336,13 +368,12 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
                     sec.extend_from_slice(offset_expr);
                 }
             }
-            write_uleb128_u32(seg.data.len() as u32, &mut sec);
-            sec.extend_from_slice(&seg.data);
+            write_uleb128_u32(data_buf.len() as u32, &mut sec);
+            sec.extend_from_slice(&data_buf);
         }
         write_section(11, &sec, &mut out);
     }
 
-    // Preserved custom sections (e.g. `target_features`).
     for custom in &module.preserved_customs {
         write_custom_section(&custom.name, &custom.data, &mut out);
     }
@@ -353,11 +384,9 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
 
 /// Validates WebAssembly bytes with `wasmparser::Validator`.
 pub fn validate_wasm(bytes: &[u8], label: &str) -> Result<(), CliError> {
-    Validator::new().validate_all(bytes).map_err(|err| {
-        error_fmt(format_args!(
-            "emitted wasm `{label}` failed validation: {err}"
-        ))
-    })?;
+    Validator::new()
+        .validate_all(bytes)
+        .map_err(|err| error_fmt(format_args!("emitted wasm `{label}` failed validation: {err}")))?;
     Ok(())
 }
 
@@ -396,7 +425,7 @@ pub fn strip_build_id_section(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
     Ok(out)
 }
 
-/// Stamps (or replaces) the `rune_build_id` custom section and validates the resulting binary.
+/// Stamps (or replaces) the `rune_build_id` custom section into `main.wasm` and validates it.
 pub fn stamp_build_id(bytes: &[u8], build_id: &str, label: &str) -> Result<Vec<u8>, CliError> {
     let mut out = strip_build_id_section(bytes)?;
     write_custom_section(BUILD_ID_SECTION, build_id.as_bytes(), &mut out);
@@ -422,24 +451,69 @@ pub fn read_build_id(bytes: &[u8]) -> Result<Option<String>, CliError> {
 }
 
 fn emit_trampoline_body(param_count: u32, table_slot: u32, type_idx: u32) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.push(0x00); // 0 local declarations
+    let mut buf = vec![0x00];
     for p in 0..param_count {
-        buf.push(0x20); // local.get
+        buf.push(0x20);
         write_uleb128_u32(p, &mut buf);
     }
-    buf.push(0x41); // i32.const
+    buf.push(0x41);
     write_sleb128_i64(table_slot as i64, &mut buf);
-    buf.push(0x11); // call_indirect
+    buf.push(0x11);
     write_uleb128_u32(type_idx, &mut buf);
-    write_uleb128_u32(0, &mut buf); // table 0 (__indirect_function_table)
-    buf.push(0x0B); // end
+    write_uleb128_u32(0, &mut buf);
+    buf.push(0x0B);
     buf
 }
 
-fn rewrite_operators(
+fn rewrite_body_ops(
     raw: &[u8],
-    range: std::ops::Range<usize>,
+    patched_body: &[u8],
+    body_start_in_file: usize,
+    ops_range: Range<usize>,
+    patched_ranges: &[Range<usize>],
+    deferred: &[DeferredFuncOffsetPatch],
+    maps: &IndexMaps,
+    out: &mut Vec<u8>,
+) -> Result<Vec<DeferredFuncOffsetPatch>, CliError> {
+    let reader = BinaryReader::new(&raw[ops_range.clone()], ops_range.start);
+    let ops: Vec<(Operator<'_>, usize)> = OperatorsReader::new(reader)
+        .into_iter_with_offsets()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| error_fmt(format_args!("failed to decode operators: {err}")))?;
+    let mut remapped_deferred = Vec::with_capacity(deferred.len());
+
+    for idx in 0..ops.len() {
+        let (op, start) = &ops[idx];
+        let end = ops.get(idx + 1).map(|(_, next)| *next).unwrap_or(ops_range.end);
+        let rel_start = start - body_start_in_file;
+        let rel_end = end - body_start_in_file;
+        let out_pos = out.len();
+
+        for d in deferred {
+            if rel_start <= d.offset && d.offset < rel_end {
+                remapped_deferred.push(DeferredFuncOffsetPatch {
+                    offset: out_pos + (d.offset - rel_start),
+                    ..*d
+                });
+            }
+        }
+
+        // If any `reloc.CODE` patched inside this instruction, preserve the exact patched width!
+        let has_reloc = patched_ranges
+            .iter()
+            .any(|r| r.start < rel_end && rel_start < r.end);
+        if has_reloc {
+            out.extend_from_slice(&patched_body[rel_start..rel_end]);
+        } else {
+            emit_remapped_or_raw_op(op, &patched_body[rel_start..rel_end], maps, out)?;
+        }
+    }
+    Ok(remapped_deferred)
+}
+
+fn rewrite_unrelocated_ops(
+    raw: &[u8],
+    range: Range<usize>,
     maps: &IndexMaps,
     out: &mut Vec<u8>,
 ) -> Result<(), CliError> {
@@ -447,80 +521,89 @@ fn rewrite_operators(
     let ops: Vec<(Operator<'_>, usize)> = OperatorsReader::new(reader)
         .into_iter_with_offsets()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| error_fmt(format_args!("failed to decode operators: {err}")))?;
-
+        .map_err(|err| error_fmt(format_args!("failed to decode const expr: {err}")))?;
     for idx in 0..ops.len() {
         let (op, start) = &ops[idx];
         let end = ops.get(idx + 1).map(|(_, next)| *next).unwrap_or(range.end);
-        match op {
-            Operator::Call { function_index } => {
-                let mapped = lookup_index(&maps.func_map, *function_index, "call", "code")?;
-                out.push(0x10);
-                write_uleb128_u32(mapped, out);
-            }
-            Operator::ReturnCall { function_index } => {
-                let mapped = lookup_index(&maps.func_map, *function_index, "return_call", "code")?;
-                out.push(0x12);
-                write_uleb128_u32(mapped, out);
-            }
-            Operator::RefFunc { function_index } => {
-                let mapped = lookup_index(&maps.func_map, *function_index, "ref.func", "code")?;
-                out.push(0xD2);
-                write_uleb128_u32(mapped, out);
-            }
-            Operator::CallIndirect { type_index, table_index } => {
-                let mapped = lookup_index(&maps.type_map, *type_index, "call_indirect", "code")?;
-                out.push(0x11);
-                write_uleb128_u32(mapped, out);
-                write_uleb128_u32(*table_index, out);
-            }
-            Operator::ReturnCallIndirect { type_index, table_index } => {
-                let mapped =
-                    lookup_index(&maps.type_map, *type_index, "return_call_indirect", "code")?;
-                out.push(0x13);
-                write_uleb128_u32(mapped, out);
-                write_uleb128_u32(*table_index, out);
-            }
-            Operator::Block { blockty: BlockType::FuncType(ty_idx) } => {
-                let mapped = lookup_index(&maps.type_map, *ty_idx, "block type", "code")?;
-                out.push(0x02);
-                write_sleb128_i64(mapped as i64, out);
-            }
-            Operator::Loop { blockty: BlockType::FuncType(ty_idx) } => {
-                let mapped = lookup_index(&maps.type_map, *ty_idx, "loop type", "code")?;
-                out.push(0x03);
-                write_sleb128_i64(mapped as i64, out);
-            }
-            Operator::If { blockty: BlockType::FuncType(ty_idx) } => {
-                let mapped = lookup_index(&maps.type_map, *ty_idx, "if type", "code")?;
-                out.push(0x04);
-                write_sleb128_i64(mapped as i64, out);
-            }
-            Operator::GlobalGet { global_index } => {
-                let mapped = lookup_index(&maps.global_map, *global_index, "global.get", "code")?;
-                out.push(0x23);
-                write_uleb128_u32(mapped, out);
-            }
-            Operator::GlobalSet { global_index } => {
-                let mapped = lookup_index(&maps.global_map, *global_index, "global.set", "code")?;
-                out.push(0x24);
-                write_uleb128_u32(mapped, out);
-            }
-            Operator::MemoryInit { data_index, mem } => {
-                let mapped = lookup_index(&maps.data_map, *data_index, "memory.init", "code")?;
-                out.push(0xFC);
-                write_uleb128_u32(8, out);
-                write_uleb128_u32(mapped, out);
-                write_uleb128_u32(*mem, out);
-            }
-            Operator::DataDrop { data_index } => {
-                let mapped = lookup_index(&maps.data_map, *data_index, "data.drop", "code")?;
-                out.push(0xFC);
-                write_uleb128_u32(9, out);
-                write_uleb128_u32(mapped, out);
-            }
-            _ => out.extend_from_slice(&raw[*start..end]),
+        emit_remapped_or_raw_op(op, &raw[*start..end], maps, out)?;
+    }
+    Ok(())
+}
+
+fn emit_remapped_or_raw_op(
+    op: &Operator<'_>,
+    raw_op: &[u8],
+    maps: &IndexMaps,
+    out: &mut Vec<u8>,
+) -> Result<(), CliError> {
+    match op {
+        Operator::Call { function_index } => {
+            let mapped = lookup_index(&maps.func_map, *function_index, "call", "code")?;
+            out.push(0x10);
+            write_uleb128_u32(mapped, out);
         }
+        Operator::ReturnCall { function_index } => {
+            let mapped = lookup_index(&maps.func_map, *function_index, "return_call", "code")?;
+            out.push(0x12);
+            write_uleb128_u32(mapped, out);
+        }
+        Operator::RefFunc { function_index } => {
+            let mapped = lookup_index(&maps.func_map, *function_index, "ref.func", "code")?;
+            out.push(0xD2);
+            write_uleb128_u32(mapped, out);
+        }
+        Operator::CallIndirect { type_index, table_index } => {
+            let mapped = lookup_index(&maps.type_map, *type_index, "call_indirect", "code")?;
+            out.push(0x11);
+            write_uleb128_u32(mapped, out);
+            write_uleb128_u32(*table_index, out);
+        }
+        Operator::ReturnCallIndirect { type_index, table_index } => {
+            let mapped =
+                lookup_index(&maps.type_map, *type_index, "return_call_indirect", "code")?;
+            out.push(0x13);
+            write_uleb128_u32(mapped, out);
+            write_uleb128_u32(*table_index, out);
+        }
+        Operator::Block { blockty: BlockType::FuncType(ty_idx) } => {
+            let mapped = lookup_index(&maps.type_map, *ty_idx, "block type", "code")?;
+            out.push(0x02);
+            write_sleb128_i64(mapped as i64, out);
+        }
+        Operator::Loop { blockty: BlockType::FuncType(ty_idx) } => {
+            let mapped = lookup_index(&maps.type_map, *ty_idx, "loop type", "code")?;
+            out.push(0x03);
+            write_sleb128_i64(mapped as i64, out);
+        }
+        Operator::If { blockty: BlockType::FuncType(ty_idx) } => {
+            let mapped = lookup_index(&maps.type_map, *ty_idx, "if type", "code")?;
+            out.push(0x04);
+            write_sleb128_i64(mapped as i64, out);
+        }
+        Operator::GlobalGet { global_index } => {
+            let mapped = lookup_index(&maps.global_map, *global_index, "global.get", "code")?;
+            out.push(0x23);
+            write_uleb128_u32(mapped, out);
+        }
+        Operator::GlobalSet { global_index } => {
+            let mapped = lookup_index(&maps.global_map, *global_index, "global.set", "code")?;
+            out.push(0x24);
+            write_uleb128_u32(mapped, out);
+        }
+        Operator::MemoryInit { data_index, mem } => {
+            let mapped = lookup_index(&maps.data_map, *data_index, "memory.init", "code")?;
+            out.push(0xFC);
+            write_uleb128_u32(8, out);
+            write_uleb128_u32(mapped, out);
+            write_uleb128_u32(*mem, out);
+        }
+        Operator::DataDrop { data_index } => {
+            let mapped = lookup_index(&maps.data_map, *data_index, "data.drop", "code")?;
+            out.push(0xFC);
+            write_uleb128_u32(9, out);
+            write_uleb128_u32(mapped, out);
+        }
+        _ => out.extend_from_slice(raw_op),
     }
     Ok(())
 }
@@ -595,55 +678,33 @@ fn encode_ref_type(rt: RefType, out: &mut Vec<u8>) -> Result<(), CliError> {
 fn encode_table_type(tab: &TableType, out: &mut Vec<u8>) -> Result<(), CliError> {
     encode_ref_type(tab.element_type, out)?;
     let mut flags = 0u8;
-    if tab.maximum.is_some() {
-        flags |= 0x01;
-    }
-    if tab.shared {
-        flags |= 0x02;
-    }
-    if tab.table64 {
-        flags |= 0x04;
-    }
+    if tab.maximum.is_some() { flags |= 0x01; }
+    if tab.shared { flags |= 0x02; }
+    if tab.table64 { flags |= 0x04; }
     out.push(flags);
     if tab.table64 {
         write_uleb128_u64(tab.initial, out);
-        if let Some(max) = tab.maximum {
-            write_uleb128_u64(max, out);
-        }
+        if let Some(max) = tab.maximum { write_uleb128_u64(max, out); }
     } else {
         write_uleb128_u32(tab.initial as u32, out);
-        if let Some(max) = tab.maximum {
-            write_uleb128_u32(max as u32, out);
-        }
+        if let Some(max) = tab.maximum { write_uleb128_u32(max as u32, out); }
     }
     Ok(())
 }
 
 fn encode_memory_type(mem: &MemoryType, out: &mut Vec<u8>) {
     let mut flags = 0u8;
-    if mem.maximum.is_some() {
-        flags |= 0x01;
-    }
-    if mem.shared {
-        flags |= 0x02;
-    }
-    if mem.memory64 {
-        flags |= 0x04;
-    }
-    if mem.page_size_log2.is_some() {
-        flags |= 0x08;
-    }
+    if mem.maximum.is_some() { flags |= 0x01; }
+    if mem.shared { flags |= 0x02; }
+    if mem.memory64 { flags |= 0x04; }
+    if mem.page_size_log2.is_some() { flags |= 0x08; }
     out.push(flags);
     if mem.memory64 {
         write_uleb128_u64(mem.initial, out);
-        if let Some(max) = mem.maximum {
-            write_uleb128_u64(max, out);
-        }
+        if let Some(max) = mem.maximum { write_uleb128_u64(max, out); }
     } else {
         write_uleb128_u32(mem.initial as u32, out);
-        if let Some(max) = mem.maximum {
-            write_uleb128_u32(max as u32, out);
-        }
+        if let Some(max) = mem.maximum { write_uleb128_u32(max as u32, out); }
     }
     if let Some(p) = mem.page_size_log2 {
         write_uleb128_u32(p, out);
@@ -653,89 +714,8 @@ fn encode_memory_type(mem: &MemoryType, out: &mut Vec<u8>) {
 fn encode_global_type(g: &GlobalType, out: &mut Vec<u8>) -> Result<(), CliError> {
     encode_val_type(g.content_type, out)?;
     let mut flags = 0u8;
-    if g.mutable {
-        flags |= 0x01;
-    }
-    if g.shared {
-        flags |= 0x02;
-    }
+    if g.mutable { flags |= 0x01; }
+    if g.shared { flags |= 0x02; }
     out.push(flags);
     Ok(())
-}
-
-pub(crate) fn write_section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
-    out.push(id);
-    write_uleb128_u32(payload.len() as u32, out);
-    out.extend_from_slice(payload);
-}
-
-pub(crate) fn write_custom_section(name: &str, data: &[u8], out: &mut Vec<u8>) {
-    let mut payload = Vec::with_capacity(5 + name.len() + data.len());
-    write_str(name, &mut payload);
-    payload.extend_from_slice(data);
-    write_section(0, &payload, out);
-}
-
-pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
-    write_uleb128_u32(s.len() as u32, out);
-    out.extend_from_slice(s.as_bytes());
-}
-
-pub(crate) fn write_uleb128_u32(mut value: u32, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-pub(crate) fn write_uleb128_u64(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-pub(crate) fn write_sleb128_i64(mut value: i64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7F) as u8;
-        value >>= 7;
-        let done = (value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            break;
-        }
-    }
-}
-
-fn read_uleb128_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), CliError> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let &byte = bytes
-            .get(pos)
-            .ok_or_else(|| CliError::new("unexpected EOF reading LEB128"))?;
-        pos += 1;
-        if shift >= 35 {
-            return Err(CliError::new("LEB128 u32 overflow"));
-        }
-        result |= ((byte & 0x7F) as u32) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok((result, pos));
-        }
-        shift += 7;
-    }
 }

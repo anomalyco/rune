@@ -1,0 +1,558 @@
+//! Per-module import/export/element/data planning for `main`, `shared`, and feature chunks.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use wasmparser::{ExternalKind, GlobalType, MemoryType, RelocationType, TableType};
+
+use crate::CliError;
+use crate::split::abi::{
+    MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
+};
+use crate::split::graph::Owner;
+use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
+
+/// Planned function import for an emitted module.
+#[derive(Debug, Clone)]
+pub struct PlannedFuncImport {
+    pub input_func_idx: u32,
+    pub module: String,
+    pub name: String,
+    pub input_type_idx: u32,
+}
+
+/// Planned global import for an emitted module.
+#[derive(Debug, Clone)]
+pub struct PlannedGlobalImport {
+    pub input_global_idx: u32,
+    pub module: String,
+    pub name: String,
+    pub ty: GlobalType,
+}
+
+/// Target of a planned export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannedExportTarget {
+    Func(u32),
+    Table(u32),
+    Memory(u32),
+    Global(u32),
+    Tag(u32),
+}
+
+/// Planned export for an emitted module.
+#[derive(Debug, Clone)]
+pub struct PlannedExport {
+    pub name: String,
+    pub target: PlannedExportTarget,
+}
+
+/// Complete emission plan for one output WebAssembly module (`main`, `shared`, or feature chunk).
+#[derive(Debug, Clone)]
+pub struct ModulePlan {
+    pub name: String,
+    pub owner: Owner,
+    pub imported_funcs: Vec<PlannedFuncImport>,
+    pub imported_globals: Vec<PlannedGlobalImport>,
+    pub import_memory: Option<(String, String, MemoryType)>,
+    pub define_memory: Option<MemoryType>,
+    pub import_table: Option<(String, String, TableType)>,
+    pub define_table: Option<ParsedTable>,
+    pub defined_globals: Vec<u32>,
+    pub defined_funcs: Vec<u32>,
+    pub trampolines: Vec<(u32, u32)>,
+    pub exports: Vec<PlannedExport>,
+    pub start_func: Option<u32>,
+    pub active_elements: Vec<(u32, u32)>,
+    pub data_segments: Vec<u32>,
+    pub manifest_imports: Vec<String>,
+    pub split_point_symbols: Vec<String>,
+    /// Complete function-index -> table-0 slot map for relocation patching.
+    pub all_table_slots: BTreeMap<u32, u32>,
+}
+
+pub(crate) struct ExportMaps {
+    pub main_exports: Vec<PlannedExport>,
+    pub main_func_names: BTreeMap<u32, String>,
+    pub main_global_names: BTreeMap<u32, String>,
+    pub shared_exports: Vec<PlannedExport>,
+    pub shared_func_names: BTreeMap<u32, String>,
+}
+
+pub(crate) struct ChunkBuildCtx<'a> {
+    pub module: &'a ParsedModule,
+    pub existing_slots: &'a BTreeMap<u32, u32>,
+    pub all_table_slots: &'a BTreeMap<u32, u32>,
+    pub func_owner: &'a BTreeMap<u32, Owner>,
+    pub data_owner: &'a BTreeMap<u32, Owner>,
+    pub dispatch_slots: &'a BTreeMap<u32, u32>,
+    pub main_func_exports: &'a BTreeMap<u32, String>,
+    pub main_global_exports: &'a BTreeMap<u32, String>,
+    pub shared_func_exports: &'a BTreeMap<u32, String>,
+    pub table_type: TableType,
+}
+
+pub(crate) fn plan_cross_module_exports(
+    module: &ParsedModule,
+    split_func_set: &BTreeSet<u32>,
+    func_owner: &BTreeMap<u32, Owner>,
+    shared_funcs: &[u32],
+    chunk_funcs: &BTreeMap<String, Vec<u32>>,
+) -> ExportMaps {
+    let (mut main_needed_funcs, mut main_needed_globals, mut shared_needed_funcs) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+
+    for &f in shared_funcs.iter().chain(chunk_funcs.values().flat_map(|v| v.iter())) {
+        if let Some(off) = module.defined_func_offset(f) {
+            let body = &module.bodies[off];
+            for &callee in &body.direct_funcs {
+                match func_owner.get(&callee) {
+                    Some(Owner::Main) => { main_needed_funcs.insert(callee); }
+                    Some(Owner::Shared) if func_owner.get(&f) != Some(&Owner::Shared) => {
+                        shared_needed_funcs.insert(callee);
+                    }
+                    _ => {}
+                }
+            }
+            main_needed_globals.extend(&body.used_globals);
+        }
+    }
+
+    let (mut used_main, mut main_exports) = (BTreeSet::new(), Vec::new());
+    let (mut main_func_names, mut main_global_names) = (BTreeMap::new(), BTreeMap::new());
+
+    for exp in &module.exports {
+        if exp.kind == ExternalKind::Func && split_func_set.contains(&exp.index) {
+            continue;
+        }
+        let target = match exp.kind {
+            ExternalKind::Func => PlannedExportTarget::Func(exp.index),
+            ExternalKind::Table => PlannedExportTarget::Table(exp.index),
+            ExternalKind::Memory => PlannedExportTarget::Memory(exp.index),
+            ExternalKind::Global => PlannedExportTarget::Global(exp.index),
+            ExternalKind::Tag => PlannedExportTarget::Tag(exp.index),
+        };
+        if used_main.insert(exp.name.clone()) {
+            match target {
+                PlannedExportTarget::Func(i) => {
+                    main_func_names.entry(i).or_insert_with(|| exp.name.clone());
+                }
+                PlannedExportTarget::Global(i) => {
+                    main_global_names.entry(i).or_insert_with(|| exp.name.clone());
+                }
+                _ => {}
+            }
+            main_exports.push(PlannedExport { name: exp.name.clone(), target });
+        }
+    }
+
+    if module.primary_memory_type().is_some() && used_main.insert("memory".into()) {
+        main_exports.push(PlannedExport { name: "memory".into(), target: PlannedExportTarget::Memory(0) });
+    }
+    if used_main.insert("__indirect_function_table".into()) {
+        main_exports.push(PlannedExport {
+            name: "__indirect_function_table".into(),
+            target: PlannedExportTarget::Table(0),
+        });
+    }
+    for (&g_idx, g_name) in &module.global_names {
+        if g_name == "__stack_pointer"
+            && !main_global_names.contains_key(&g_idx)
+            && used_main.insert("__stack_pointer".into())
+        {
+            main_global_names.insert(g_idx, "__stack_pointer".into());
+            main_exports.push(PlannedExport {
+                name: "__stack_pointer".into(),
+                target: PlannedExportTarget::Global(g_idx),
+            });
+        }
+    }
+    for &f in &main_needed_funcs {
+        if !main_func_names.contains_key(&f) {
+            let base = module
+                .func_names
+                .get(&f)
+                .map(|s| format!("__rune_main_{s}"))
+                .unwrap_or_else(|| format!("__rune_main_fn_{f}"));
+            let name = unique_export_name(&base, &mut used_main);
+            main_func_names.insert(f, name.clone());
+            main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
+        }
+    }
+    for &g in &main_needed_globals {
+        if !main_global_names.contains_key(&g) {
+            let base = module
+                .global_names
+                .get(&g)
+                .cloned()
+                .unwrap_or_else(|| format!("__rune_main_global_{g}"));
+            let name = unique_export_name(&base, &mut used_main);
+            main_global_names.insert(g, name.clone());
+            main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
+        }
+    }
+    main_exports.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let (mut used_shared, mut shared_func_names, mut shared_exports) =
+        (BTreeSet::new(), BTreeMap::new(), Vec::new());
+    for &f in &shared_needed_funcs {
+        let base = module
+            .func_names
+            .get(&f)
+            .map(|s| format!("__rune_shared_{s}"))
+            .unwrap_or_else(|| format!("__rune_shared_fn_{f}"));
+        let name = unique_export_name(&base, &mut used_shared);
+        shared_func_names.insert(f, name.clone());
+        shared_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
+    }
+    shared_exports.sort_by(|a, b| a.name.cmp(&b.name));
+
+    ExportMaps {
+        main_exports,
+        main_func_names,
+        main_global_names,
+        shared_exports,
+        shared_func_names,
+    }
+}
+
+pub(crate) fn build_main_plan(
+    module: &ParsedModule,
+    main_funcs: &[u32],
+    main_data: &[u32],
+    exports: Vec<PlannedExport>,
+    existing_slots: &BTreeMap<u32, u32>,
+    all_table_slots: &BTreeMap<u32, u32>,
+    func_owner: &BTreeMap<u32, Owner>,
+    dispatch_slots: &BTreeMap<u32, u32>,
+    table_type: TableType,
+) -> Result<ModulePlan, CliError> {
+    let (mut host_funcs, mut trampolines) = (BTreeSet::new(), BTreeSet::new());
+    for &f in main_funcs {
+        if let Some(off) = module.defined_func_offset(f) {
+            for &callee in &module.bodies[off].direct_funcs {
+                if callee < module.num_imported_funcs {
+                    host_funcs.insert(callee);
+                } else if let Some(&slot) = dispatch_slots.get(&callee) {
+                    trampolines.insert((callee, slot));
+                }
+            }
+        }
+    }
+    for exp in &exports {
+        if let PlannedExportTarget::Func(f) = exp.target {
+            if f < module.num_imported_funcs {
+                host_funcs.insert(f);
+            }
+        }
+    }
+    for g in &module.defined_globals {
+        host_funcs.extend(g.init_funcs.iter().copied().filter(|&f| f < module.num_imported_funcs));
+    }
+
+    // `main` element segments NEVER reference unloaded chunk/shared functions.
+    let mut active_elements = Vec::new();
+    for (&slot, &func_idx) in existing_slots {
+        if func_owner.get(&func_idx) == Some(&Owner::Main) || func_idx < module.num_imported_funcs {
+            if func_idx < module.num_imported_funcs {
+                host_funcs.insert(func_idx);
+            }
+            active_elements.push((slot, func_idx));
+        }
+    }
+
+    let mut imported_funcs = collect_host_func_imports(module, &host_funcs);
+    imported_funcs.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+    let imported_globals: Vec<PlannedGlobalImport> = (0..module.num_imported_globals)
+        .filter_map(|g| {
+            module.imported_global(g).map(|(imp, ty)| PlannedGlobalImport {
+                input_global_idx: g,
+                module: imp.module.clone(),
+                name: imp.name.clone(),
+                ty,
+            })
+        })
+        .collect();
+
+    let (import_memory, define_memory) = match module.primary_memory_type() {
+        Some((true, Some(imp), mem)) => (Some((imp.module.clone(), imp.name.clone(), mem)), None),
+        Some((false, _, mem)) => (None, Some(mem)),
+        _ => (None, None),
+    };
+    let (import_table, define_table) = match module.primary_table_type() {
+        Some((true, Some(imp), _)) => {
+            (Some((imp.module.clone(), imp.name.clone(), table_type)), None)
+        }
+        Some((false, _, _)) => (
+            None,
+            Some(ParsedTable {
+                ty: table_type,
+                init_expr: module.defined_tables.first().and_then(|t| t.init_expr.clone()),
+            }),
+        ),
+        _ => (None, Some(ParsedTable { ty: table_type, init_expr: None })),
+    };
+
+    let mut manifest_imports: BTreeSet<String> = imported_funcs
+        .iter()
+        .map(|i| i.module.clone())
+        .chain(imported_globals.iter().map(|g| g.module.clone()))
+        .collect();
+    if let Some((m, _, _)) = &import_memory {
+        manifest_imports.insert(m.clone());
+    }
+
+    Ok(ModulePlan {
+        name: MAIN_MODULE_NAME.into(),
+        owner: Owner::Main,
+        imported_funcs,
+        imported_globals,
+        import_memory,
+        define_memory,
+        import_table,
+        define_table,
+        defined_globals: (0..module.defined_globals.len() as u32)
+            .map(|i| module.num_imported_globals + i)
+            .collect(),
+        defined_funcs: main_funcs.to_vec(),
+        trampolines: trampolines.into_iter().collect(),
+        exports,
+        start_func: module.start_func.filter(|f| func_owner.get(f) == Some(&Owner::Main)),
+        active_elements,
+        data_segments: main_data.to_vec(),
+        manifest_imports: manifest_imports.into_iter().collect(),
+        split_point_symbols: Vec::new(),
+        all_table_slots: all_table_slots.clone(),
+    })
+}
+
+pub(crate) fn build_chunk_plan(
+    ctx: &ChunkBuildCtx<'_>,
+    name: &str,
+    owner: Owner,
+    owned_funcs: &[u32],
+    owned_data: &[u32],
+    exports: Vec<PlannedExport>,
+    split_point_symbols: Vec<String>,
+) -> Result<ModulePlan, CliError> {
+    let module = ctx.module;
+    let (mut host_funcs, mut main_funcs, mut shared_funcs) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut trampolines, mut needed_globals) = (BTreeSet::new(), BTreeSet::new());
+    let mut needs_memory = owned_data
+        .iter()
+        .any(|&d| matches!(module.data_segments[d as usize].kind, ParsedDataKind::Active { .. }));
+    let mut needs_table = false;
+    let mut refs_shared_data = false;
+
+    for &f in owned_funcs {
+        if let Some(off) = module.defined_func_offset(f) {
+            let body = &module.bodies[off];
+            needs_memory |= body.uses_memory;
+            needs_table |= !body.used_tables.is_empty();
+            needed_globals.extend(&body.used_globals);
+            for &callee in &body.direct_funcs {
+                if callee < module.num_imported_funcs {
+                    host_funcs.insert(callee);
+                } else if ctx.func_owner.get(&callee) == Some(&owner) {
+                } else if ctx.func_owner.get(&callee) == Some(&Owner::Main) {
+                    main_funcs.insert(callee);
+                } else if ctx.func_owner.get(&callee) == Some(&Owner::Shared) {
+                    shared_funcs.insert(callee);
+                } else if let Some(&slot) = ctx.dispatch_slots.get(&callee) {
+                    trampolines.insert((callee, slot));
+                    needs_table = true;
+                }
+            }
+            for &d in &body.used_data {
+                if owner != Owner::Shared && ctx.data_owner.get(&d) == Some(&Owner::Shared) {
+                    refs_shared_data = true;
+                }
+            }
+            for reloc in &body.relocs {
+                if !matches!(
+                    reloc.entry.ty,
+                    RelocationType::TypeIndexLeb
+                        | RelocationType::TableNumberLeb
+                        | RelocationType::SectionOffsetI32
+                ) {
+                    if let Some(LinkingSymbol::Data { symbol: Some(def), .. }) =
+                        module.linking.symbols.get(reloc.entry.index as usize)
+                    {
+                        if owner != Owner::Shared
+                            && ctx.data_owner.get(&def.index) == Some(&Owner::Shared)
+                        {
+                            refs_shared_data = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &d in owned_data {
+        for reloc in &module.data_segments[d as usize].relocs {
+            if let Some(LinkingSymbol::Data { symbol: Some(def), .. }) =
+                module.linking.symbols.get(reloc.entry.index as usize)
+            {
+                if owner != Owner::Shared
+                    && ctx.data_owner.get(&def.index) == Some(&Owner::Shared)
+                {
+                    refs_shared_data = true;
+                }
+            }
+        }
+    }
+
+    let mut active_map = BTreeMap::new();
+    for (&slot, &func_idx) in ctx.existing_slots {
+        if ctx.func_owner.get(&func_idx) == Some(&owner) {
+            active_map.insert(slot, func_idx);
+        }
+    }
+    for (&func_idx, &slot) in ctx.dispatch_slots {
+        if ctx.func_owner.get(&func_idx) == Some(&owner) {
+            active_map.insert(slot, func_idx);
+        }
+    }
+    needs_table |= !active_map.is_empty();
+
+    let mut imported_funcs = collect_host_func_imports(module, &host_funcs);
+    for f in main_funcs {
+        imported_funcs.push(PlannedFuncImport {
+            input_func_idx: f,
+            module: MAIN_IMPORT_MODULE.into(),
+            name: ctx
+                .main_func_exports
+                .get(&f)
+                .cloned()
+                .unwrap_or_else(|| format!("__rune_main_fn_{f}")),
+            input_type_idx: module.func_type_index(f)?,
+        });
+    }
+    for f in shared_funcs {
+        imported_funcs.push(PlannedFuncImport {
+            input_func_idx: f,
+            module: SHARED_IMPORT_MODULE.into(),
+            name: ctx
+                .shared_func_exports
+                .get(&f)
+                .cloned()
+                .unwrap_or_else(|| format!("__rune_shared_fn_{f}")),
+            input_type_idx: module.func_type_index(f)?,
+        });
+    }
+    imported_funcs.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+
+    let mut imported_globals: Vec<PlannedGlobalImport> = needed_globals
+        .into_iter()
+        .filter_map(|g| {
+            module.global_type(g).map(|ty| PlannedGlobalImport {
+                input_global_idx: g,
+                module: MAIN_IMPORT_MODULE.into(),
+                name: ctx
+                    .main_global_exports
+                    .get(&g)
+                    .cloned()
+                    .unwrap_or_else(|| format!("__rune_main_global_{g}")),
+                ty,
+            })
+        })
+        .collect();
+    imported_globals.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+
+    let import_memory = needs_memory
+        .then(|| module.primary_memory_type())
+        .flatten()
+        .map(|(_, _, mem)| (MAIN_IMPORT_MODULE.into(), "memory".into(), mem));
+    let import_table = needs_table
+        .then(|| (MAIN_IMPORT_MODULE.into(), "__indirect_function_table".into(), ctx.table_type));
+
+    let manifest_imports = collect_chunk_manifest_imports(
+        &imported_funcs,
+        &imported_globals,
+        import_memory.is_some() || import_table.is_some(),
+        refs_shared_data,
+    );
+
+    Ok(ModulePlan {
+        name: name.into(),
+        owner,
+        imported_funcs,
+        imported_globals,
+        import_memory,
+        define_memory: None,
+        import_table,
+        define_table: None,
+        defined_globals: Vec::new(),
+        defined_funcs: owned_funcs.to_vec(),
+        trampolines: trampolines.into_iter().collect(),
+        exports,
+        start_func: None,
+        active_elements: active_map.into_iter().collect(),
+        data_segments: owned_data.to_vec(),
+        manifest_imports,
+        split_point_symbols,
+        all_table_slots: ctx.all_table_slots.clone(),
+    })
+}
+
+fn collect_host_func_imports(
+    module: &ParsedModule,
+    funcs: &BTreeSet<u32>,
+) -> Vec<PlannedFuncImport> {
+    funcs
+        .iter()
+        .filter_map(|&f| {
+            module.imported_func(f).map(|(imp, ty_idx)| PlannedFuncImport {
+                input_func_idx: f,
+                module: imp.module.clone(),
+                name: imp.name.clone(),
+                input_type_idx: ty_idx,
+            })
+        })
+        .collect()
+}
+
+fn collect_chunk_manifest_imports(
+    funcs: &[PlannedFuncImport],
+    globals: &[PlannedGlobalImport],
+    uses_main_mem_or_tab: bool,
+    refs_shared_data: bool,
+) -> Vec<String> {
+    let (mut uses_main, mut uses_shared, mut external) =
+        (uses_main_mem_or_tab, refs_shared_data, BTreeSet::new());
+    for m in funcs
+        .iter()
+        .map(|i| i.module.as_str())
+        .chain(globals.iter().map(|g| g.module.as_str()))
+    {
+        if m == MAIN_IMPORT_MODULE {
+            uses_main = true;
+        } else if m == SHARED_IMPORT_MODULE {
+            uses_shared = true;
+        } else {
+            external.insert(m.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    if uses_main {
+        out.push(MAIN_MODULE_NAME.into());
+    }
+    if uses_shared {
+        out.push(SHARED_CHUNK_NAME.into());
+    }
+    out.extend(external);
+    out
+}
+
+fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    for n in 1u32.. {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
