@@ -195,7 +195,11 @@ impl Host {
             own_frame,
             // AT-SPI's adapter waits for the first frame, where the loop makes it
             // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
-            a11y_start: native::A11yStart::AfterFirstFrame,
+            a11y_start: if crate::a11y::env_a11y_disabled() {
+                native::A11yStart::Made
+            } else {
+                native::A11yStart::AfterFirstFrame
+            },
             ..Default::default()
         };
         let init = CpuWinInit {
