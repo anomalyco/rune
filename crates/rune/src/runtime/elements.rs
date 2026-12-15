@@ -575,6 +575,18 @@ impl RuntimeCore {
         elements
     }
 
+    /// Current [`crate::ScrollPos`] snapshot of the live scroll viewport named `key` (or nearest
+    /// enclosing scroll viewport), for [`Tx::read_scroll_offset`](crate::Tx::read_scroll_offset).
+    fn scroll_offset_snapshot(&self, key: &str) -> Option<crate::ScrollPos> {
+        if key.is_empty() { return None; }
+        let i = self.scroll_viewport_on(key, true, true)?;
+        if self.subtree_exiting(i) || self.subtree_unmounted(i) { return None; }
+        let st = self.scroll.scrolls.get(&self.tree.nodes[i].id)?;
+        let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
+        let max = [st.x.max as f32, st.max as f32];
+        Some(self.build_viewport_scroll_pos(i, offset, max, crate::ScrollSource::None))
+    }
+
     /// Runs queued pick/element/damage/GPU reads and returns whether any callback dirtied commit.
     #[inline]
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
@@ -614,6 +626,7 @@ impl RuntimeCore {
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
                     P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::ScrollOffset { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.scroll_offset_snapshot(&key); f(app.states(), v, out); },
                     P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = crate::runtime::web_export::dispatch_static_html_snapshot(this, opts); f(app.states(), v, out); },
                 }
             });

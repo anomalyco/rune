@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Chunk, Inner, ReturnedQueue, Staging, StagingAtomics, direct};
+use crate::{Chunk, Inner, ReturnedQueue, Staging, StagingAtomics};
 
 impl Inner {
     pub(crate) fn stage_buffer_write(
@@ -56,7 +56,7 @@ impl StagingWriteGuard<'_> {
         if data.is_empty() {
             return;
         }
-        if let Some(direct) = direct::DIRECT.get() {
+        if let Some(direct) = rune_gpu::direct::try_direct() {
             // Never invoke an external Direct callback while holding Staging's mutex.
             #[cfg(not(target_arch = "wasm32"))]
             self.guard.take();

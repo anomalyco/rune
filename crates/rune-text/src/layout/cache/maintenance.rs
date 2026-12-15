@@ -495,6 +495,10 @@ impl TextSystem {
         self.trim_masks(idle_rest);
         self.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
+        if idle_rest {
+            crate::icon::area::shrink_idle_scratch();
+            crate::raster::effects::shrink_idle_scratch();
+        }
         self.windows.trim(idle_rest);
         self.apple.trim();
         self.family_stacks.clear();

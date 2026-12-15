@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::model::{
     BuildChannel, Payload, PayloadFormat, TargetPlatform, UpdateError, UpdateOffer,
@@ -33,6 +33,38 @@ pub use static_json::{RequestHook, StaticJsonFeed, VersionPolicy};
 
 /// Hard upper bound on any fetched release manifest (JSON or YAML): 256 KiB.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Policy governing how a runtime feed-channel switch compares the new channel's latest release
+/// against the currently running build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelSwitch {
+    /// When `true`, accept any differing release on the target channel (`VersionPolicy::Different`),
+    /// allowing downgrades (e.g. `dev` -> `stable`). When `false`, only accept strictly newer
+    /// SemVer releases (`VersionPolicy::SemverNewer`).
+    pub allow_downgrade: bool,
+}
+
+impl ChannelSwitch {
+    /// Converts this switch policy into the [`VersionPolicy`] passed to [`Feed::with_channel`].
+    pub const fn version_policy(self) -> VersionPolicy {
+        if self.allow_downgrade {
+            VersionPolicy::Different
+        } else {
+            VersionPolicy::SemverNewer
+        }
+    }
+}
+
+/// Validates that a feed channel name is a single safe URL path segment with no whitespace,
+/// path separators, query/fragment delimiters, or ASCII control bytes.
+pub(crate) fn is_valid_channel_segment(channel: &str) -> bool {
+    !channel.is_empty()
+        && !channel.chars().any(char::is_whitespace)
+        && !channel.contains(['/', '\\', '?', '#'])
+        && channel != "."
+        && channel != ".."
+        && !channel.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
 
 /// Cached manifest response keyed by manifest URL.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,6 +270,16 @@ pub trait Feed: Send + Sync {
 
     /// Optional external download URL for manual browser installation of `target_slug`.
     fn external_artifact_url(&self, _ctx: &CheckCtx<'_>, _target_slug: &str) -> Option<String> {
+        None
+    }
+
+    /// Derives a new feed targeting `channel` with `version_policy` for runtime channel switches.
+    /// Returns `None` when this feed cannot synthesize a replacement feed for another channel.
+    fn with_channel(
+        &self,
+        _channel: &str,
+        _version_policy: VersionPolicy,
+    ) -> Option<Arc<dyn Feed>> {
         None
     }
 }

@@ -141,16 +141,52 @@ pub trait Platform: Send + Sync + 'static {
     fn stage_allows_external_fallback(&self) -> bool {
         true
     }
+
+    /// Aborts any in-flight check, download, or staging operation so stale work exits before
+    /// writing artifacts or receipts to disk.
+    fn cancel_in_flight(&self) {}
+
+    /// Pre-validates and resolves a replacement [`crate::feed::Feed`] for switching to `channel`
+    /// without mutating active state or discarding staged bundles.
+    ///
+    /// Returns `Some(Ok(feed))` when validated, `Some(Err(reason))` when the switch must fail
+    /// closed without disturbing existing `Ready` state, or `None` when the backend only supports
+    /// worker-side validation inside [`Self::set_feed_channel`].
+    fn resolve_feed_channel(
+        &self,
+        _channel: &str,
+        _switch: crate::feed::ChannelSwitch,
+        _feed: Option<&Arc<dyn crate::feed::Feed>>,
+    ) -> Option<Result<Arc<dyn crate::feed::Feed>, String>> {
+        None
+    }
+
+    /// Switches this platform backend's active feed channel at runtime, discarding any cached
+    /// candidate or staged bundle belonging to a different channel.
+    ///
+    /// Uses `feed` when provided; otherwise derives a replacement feed via
+    /// [`crate::feed::Feed::with_channel`] using `switch.version_policy()`. Fails closed without
+    /// mutating the active feed or channel when unsupported or when neither `feed` nor
+    /// `Feed::with_channel` produces a replacement feed.
+    fn set_feed_channel(
+        &self,
+        _channel: &str,
+        _switch: crate::feed::ChannelSwitch,
+        _feed: Option<Arc<dyn crate::feed::Feed>>,
+    ) -> Result<(), String> {
+        Err("Runtime feed channel switching is not supported by this platform backend".to_owned())
+    }
 }
 
-/// Returns `false` for verification, signature, rollback, downgrade, equivocation, or
-/// crash-quarantine rejections that must never degrade to a manual external download link.
+/// Returns `false` for verification, signature, rollback, downgrade, equivocation, cancellation,
+/// or crash-quarantine rejections that must never degrade to a manual external download link.
 pub fn stage_error_allows_fallback(err: &crate::model::UpdateError) -> bool {
     !matches!(
         err.kind(),
         crate::model::UpdateErrorKind::Verification(_)
             | crate::model::UpdateErrorKind::DowngradeRejected { .. }
             | crate::model::UpdateErrorKind::EquivocationRejected { .. }
+            | crate::model::UpdateErrorKind::Cancelled(_)
             | crate::model::UpdateErrorKind::RollbackFailed(_)
     )
 }

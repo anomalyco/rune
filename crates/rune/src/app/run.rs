@@ -235,9 +235,13 @@ impl<S: 'static> App<S> {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn opens_at_launch(&self) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let has_launch_overlay = false;
         self.open
             || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
-            || self.overlays.iter().any(|o| o.opens_at_launch())
+            || has_launch_overlay
     }
 
     /// Closing the window, or a failed window creation, keeps the app and event loop running

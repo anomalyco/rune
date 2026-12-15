@@ -1,6 +1,7 @@
 //! Small helpers a host shares: covered steps, Wayland detection, screen origin and scale,
 //! pointer buttons, gesture phases and touches.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::*;
 
 /// What a shown window that can't draw runs for an update, a wake, a due timer or a redraw:
@@ -15,7 +16,7 @@ use super::*;
 #[inline(always)]
 pub(crate) fn covered_step<S: 'static>(rt: &mut Runtime<S>) { rt.covered_wake(); }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn is_wayland(event_loop: &ActiveEventLoop) -> bool {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
@@ -28,7 +29,7 @@ pub(crate) fn is_wayland(event_loop: &ActiveEventLoop) -> bool {
 
 /// Converts a window's physical client top-left `inner` into logical points relative to the
 /// primary display's physical origin `primary` at display `scale`.
-#[cfg(any(test, all(not(target_arch = "wasm32"), not(target_os = "macos"))))]
+#[cfg(any(test, not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[inline]
 pub(crate) fn screen_origin_from_position(
     inner: (i32, i32),
@@ -41,7 +42,7 @@ pub(crate) fn screen_origin_from_position(
     )
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(crate) fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
     let o = window
         .primary_monitor()
@@ -54,7 +55,7 @@ pub(crate) fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32
 /// `DisplayTarget::Primary` is in. Elsewhere than macOS that's desktop pixels from the
 /// primary's origin over the window's scale, as `overlay::position` converts the other way.
 /// Wayland hides it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn screen_origin(window: &Window) -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
@@ -72,7 +73,7 @@ pub(crate) fn screen_origin(window: &Window) -> Option<(f32, f32)> {
 ///
 /// Queries `window.inner_position()` once on non-macOS hosts so X11 moves and resizes avoid a
 /// duplicate synchronous `XTranslateCoordinates` round trip.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn sync_screen_origin_core(rt: &mut RuntimeCore, window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -89,13 +90,14 @@ pub(crate) fn sync_screen_origin_core(rt: &mut RuntimeCore, window: &Window) -> 
 
 /// The scale an overlay draws at. On macOS, read from the panel AppKit shows, and before it's
 /// ordered in from the display holding most of its frame, where it will appear.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn backing_scale(window: &Window) -> f32 {
     #[cfg(target_os = "macos")]
     if let Some(scale) = crate::platform::macos::backing_scale(window) { return scale; }
     window.scale_factor() as f32
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn pointer_button(button: MouseButton) -> crate::PointerButton {
     match button {
         MouseButton::Left => crate::PointerButton::Primary,
@@ -107,13 +109,14 @@ pub(crate) fn pointer_button(button: MouseButton) -> crate::PointerButton {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
     crate::input::host_events::gesture_step(phase)
 }
 
 /// Extracts normalized pressure in `[0.0, 1.0]` from a `winit::event::Force`, returning `None`
 /// for absent, non-finite, or uncalibrated zero-max readings.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[inline]
 pub(crate) fn winit_force_to_pressure(force: Option<winit::event::Force>) -> Option<f32> {
     let raw = match force? {
@@ -138,6 +141,7 @@ pub(crate) fn winit_force_to_pressure(force: Option<winit::event::Force>) -> Opt
 /// Stylus and non-touch pointer samples (`PointerKind::Pen` / `PointerKind::Mouse`, such as
 /// Windows `WM_POINTER* PT_PEN`) unify on hover/pointer routing with `touch() == false`, while
 /// direct finger touches keep `touch() == true` and scroll-panning.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch: &winit::event::Touch, time: f64) {
     let phase = match touch.phase {
         TouchPhase::Started => crate::TouchPhase::Started,
@@ -191,7 +195,7 @@ pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch
 }
 
 /// Hands a winit touch to the runtime, timed on a clock that starts with the first touch.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn touch_core(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch: &winit::event::Touch) {
     static START: std::sync::OnceLock<crate::time::Instant> = std::sync::OnceLock::new();
     let time = START.get_or_init(crate::time::now).elapsed().as_secs_f64();

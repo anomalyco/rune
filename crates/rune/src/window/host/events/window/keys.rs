@@ -307,7 +307,7 @@ impl Host {
         #[cfg(not(target_os = "macos"))]
         let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
-            .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
+            .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
         if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
