@@ -456,7 +456,7 @@ it at its size in points on any display.
 
 ## Fonts and browser input
 
-Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature, which enables `embedded-sans` and `embedded-mono`). Build with `default-features = false` and `features = ["embedded-sans", "web-browser"]` (keep `web-browser` enabled so browser `ui-monospace` resolves through the browser's platform face instead of falling back to proportional Inter) to keep bundled Inter while omitting `IBMPlexMono-Regular.ttf` (~152 KiB) when you supply your own monospace font or rely on the browser's `ui-monospace`, or enable `features = ["embedded-mono", "web-browser"]` to bundle IBM Plex Mono without Inter. There is
+Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature, which enables `embedded-sans` and `embedded-mono`). Build with `default-features = false` and `features = ["embedded-sans", "web-browser"]` (or its `embedded-inter` alias; keep `web-browser` enabled so browser `ui-monospace` resolves through the browser's platform face instead of falling back to proportional Inter) to keep bundled Inter while omitting `IBMPlexMono-Regular.ttf` (~152 KiB) when you supply your own monospace font or rely on the browser's `ui-monospace`, or enable `features = ["embedded-mono", "web-browser"]` to bundle IBM Plex Mono without Inter. There is
 no system-font discovery. `App::font_url("fonts/brand.ttf")` fetches a TrueType, OpenType, or
 WOFF2 font alongside GPU setup, before the first frame, and adds it to `AppSpec::fonts` (WOFF2 is
 decoded on web with bounded size limits);
@@ -486,7 +486,7 @@ Apps that ship their own brand or UI fonts can use the same cut-then-full patter
 embedding full font files with `include_bytes!`:
 
 1. Disable Rune's bundled fonts in `Cargo.toml` (`default-features = false`, or omit
-   `embedded-fonts` / `embedded-sans` / `embedded-mono`) so Inter and IBM Plex Mono are not packed into the wasm.
+   `embedded-fonts` / `embedded-sans` (`embedded-inter`) / `embedded-mono`) so Inter and IBM Plex Mono are not packed into the wasm.
 2. Subset each first-frame face to the scripts needed on launch (for example with HarfBuzz's
    `hb-subset`, keeping `--layout-features='*' --layout-scripts='*' --name-IDs='*' --name-languages='*' --no-hinting`,
    and compress to WOFF2) so covered glyphs keep the exact family name, metrics, and kerning.
@@ -550,7 +550,7 @@ script fallback, emoji routing, and line breaking depend on them):
   Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
 
 Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
-raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`, or individually `embedded-sans` and `embedded-mono`) and
+raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`, or individually `embedded-sans` / `embedded-inter` and `embedded-mono`) and
 optional codecs (`png`, `svg`, `web-video`) dominate transfer size and can be dropped with
 `default-features = false`. Apps that opt into the separate `rune-i18n` crate additionally pull
 in `icu_decimal`, `icu_list`, `icu_locale`, and `icu_plurals` data for locale formatting.

@@ -781,6 +781,10 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
             "rune-text must declare embedded-sans = []",
         );
         assert!(
+            text_cargo.contains(r#"embedded-inter = ["embedded-sans"]"#),
+            "rune-text must declare embedded-inter alias for embedded-sans",
+        );
+        assert!(
             text_cargo.contains("embedded-mono = []"),
             "rune-text must declare embedded-mono = []",
         );
@@ -806,6 +810,10 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
             assert!(
                 rune_cargo.contains(r#"embedded-sans = ["rune-text/embedded-sans"]"#),
                 "rune embedded-sans must forward rune-text/embedded-sans",
+            );
+            assert!(
+                rune_cargo.contains(r#"embedded-inter = ["embedded-sans"]"#),
+                "rune must declare embedded-inter alias for embedded-sans",
             );
             assert!(
                 rune_cargo.contains(r#"embedded-mono = ["rune-text/embedded-mono"]"#),

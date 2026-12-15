@@ -24,6 +24,8 @@ embedded-fonts = ["embedded-sans", "embedded-mono"]
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
 embedded-sans = []
+# Alias for `embedded-sans`.
+embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
 embedded-mono = []

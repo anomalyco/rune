@@ -31,6 +31,8 @@ cpu-boot = []
 embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]
 # Bundle Inter (Regular, Medium, SemiBold) without bundling IBM Plex Mono on web.
 embedded-sans = ["rune-text/embedded-sans"]
+# Alias for `embedded-sans`.
+embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular on browser `wasm32` without bundling Inter.
 embedded-mono = ["rune-text/embedded-mono"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
