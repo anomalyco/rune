@@ -25,8 +25,9 @@ use super::super::compositor_clock::{
 use super::{
     BindAction, DoneSignal, DxgiWaitOutcome, MAX_VALID_HZ, MIN_QPC_FREQ, MIN_VALID_HZ, MonitorKey,
     OutputBindingState, PeriodFloorAction, ProbeCore, ProbeResult, RebindReason,
-    classify_dxgi_vblank_hresult, dwm_period_us_from_raw, evaluate_period_floor,
-    evaluate_timeout_backoff_ms, resolve_period_floor_us, run_probe_helper, select_output_index,
+    cap_sleep_to_timeout_budget, classify_dxgi_vblank_hresult, dwm_period_us_from_raw,
+    evaluate_period_floor, evaluate_timeout_backoff_ms, resolve_period_floor_us, run_probe_helper,
+    select_output_index,
 };
 use crate::runtime::Waker;
 
@@ -306,6 +307,7 @@ impl ClockBackend for Win10VblankBackend {
         if self.is_control_signaled() {
             return ClockWaitResult::ControlSignaled;
         }
+        let wait_started = crate::time::now();
         let epoch = DISPLAY_EPOCH.load(Ordering::Acquire);
         self.probe
             .start_or_reuse_request(epoch, || self.done_event.reset());
@@ -356,9 +358,20 @@ impl ClockBackend for Win10VblankBackend {
                             ClockWaitResult::VblankTick
                         }
                         PeriodFloorAction::SleepFloor { remaining_ms } => {
+                            let elapsed_ms = crate::time::now()
+                                .saturating_duration_since(wait_started)
+                                .as_millis() as u64;
+                            let sleep_ms =
+                                cap_sleep_to_timeout_budget(remaining_ms, elapsed_ms, timeout_ms);
+                            if sleep_ms == 0 {
+                                if self.is_control_signaled() {
+                                    return ClockWaitResult::ControlSignaled;
+                                }
+                                *last_tick = Some(query_qpc().unwrap_or(call_end_qpc));
+                                return ClockWaitResult::VblankTick;
+                            }
                             // SAFETY: `ctrl_event` is a valid live Win32 event handle.
-                            let w =
-                                unsafe { WaitForSingleObject(self.ctrl_event.0, remaining_ms) };
+                            let w = unsafe { WaitForSingleObject(self.ctrl_event.0, sleep_ms) };
                             if w == WAIT_OBJECT_0 {
                                 ClockWaitResult::ControlSignaled
                             } else if w == WAIT_TIMEOUT {
@@ -377,12 +390,19 @@ impl ClockBackend for Win10VblankBackend {
                             call_end_qpc,
                             qpc_freq.unwrap_or(0),
                             period_us,
-                        )
+                        ) {
+                            let elapsed_ms = crate::time::now()
+                                .saturating_duration_since(wait_started)
+                                .as_millis() as u64;
+                            let sleep_ms =
+                                cap_sleep_to_timeout_budget(backoff_ms, elapsed_ms, timeout_ms);
                             // SAFETY: `ctrl_event` is a valid live Win32 event handle.
-                            && unsafe { WaitForSingleObject(self.ctrl_event.0, backoff_ms) }
-                                == WAIT_OBJECT_0
-                        {
-                            return ClockWaitResult::ControlSignaled;
+                            if sleep_ms > 0
+                                && unsafe { WaitForSingleObject(self.ctrl_event.0, sleep_ms) }
+                                    == WAIT_OBJECT_0
+                            {
+                                return ClockWaitResult::ControlSignaled;
+                            }
                         }
                         ClockWaitResult::Timeout
                     }

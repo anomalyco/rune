@@ -171,6 +171,14 @@ fn remaining_floor_ms(period_us: u64, elapsed_us: u64) -> u32 {
         .clamp(1, u64::from(MAX_FLOOR_SLEEP_MS)) as u32
 }
 
+/// Caps an interruptible period-floor or timeout-backoff sleep to the remaining `timeout_ms`
+/// budget measured from the start of `wait_compositor_clock`.
+#[inline]
+pub(crate) fn cap_sleep_to_timeout_budget(desired_ms: u32, elapsed_ms: u64, timeout_ms: u32) -> u32 {
+    let budget_left = u64::from(timeout_ms).saturating_sub(elapsed_ms);
+    desired_ms.min(u32::try_from(budget_left).unwrap_or(u32::MAX))
+}
+
 /// Action taken immediately after `IDXGIOutput::WaitForVBlank()` returns `S_OK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeriodFloorAction {
@@ -466,6 +474,12 @@ impl<S: DoneSignal> ProbeCore<S> {
 
     pub(crate) fn request_release(&self) {
         let mut s = crate::sync::lock_unpoisoned(&self.state);
+        if s.result.is_some() {
+            // Discard any unread completed probe result (e.g. `ControlSignaled` beat `take_ready`)
+            // so the idle helper wakes and releases cached DXGI interfaces immediately.
+            s.result = None;
+            s.in_flight = false;
+        }
         s.release_requested = true;
         self.helper_cv.notify_one();
     }
@@ -531,7 +545,9 @@ pub(crate) fn run_probe_helper<S: DoneSignal, T>(
                     on_release(&mut state);
                     return;
                 }
-                if s.release_requested && !s.in_flight {
+                if s.release_requested && (!s.in_flight || s.result.is_some()) {
+                    s.result = None;
+                    s.in_flight = false;
                     s.release_requested = false;
                     break (0, 0, true);
                 }

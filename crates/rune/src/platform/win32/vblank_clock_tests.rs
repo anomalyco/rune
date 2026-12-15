@@ -382,3 +382,73 @@ fn stalled_vblank_helper_times_out_within_budget_and_recovers_after_unblock() {
     core.shutdown();
     handle.join().expect("join test probe helper");
 }
+
+#[test]
+fn sleep_budget_cap_never_overshoots_timeout_ms() {
+    assert_eq!(cap_sleep_to_timeout_budget(17, 0, 50), 17);
+    assert_eq!(cap_sleep_to_timeout_budget(100, 0, 50), 50);
+    assert_eq!(cap_sleep_to_timeout_budget(17, 45, 50), 5);
+    assert_eq!(cap_sleep_to_timeout_budget(17, 50, 50), 0);
+    assert_eq!(cap_sleep_to_timeout_budget(17, 80, 50), 0);
+}
+
+#[test]
+fn park_after_unread_completed_probe_releases_dxgi_state_immediately() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDone(Arc<AtomicUsize>);
+    impl DoneSignal for CountingDone {
+        fn signal_done(&self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let core = ProbeCore::new(CountingDone(Arc::clone(&done_count)));
+    let helper_core = Arc::clone(&core);
+    let helper_releases = Arc::clone(&releases);
+
+    let handle = std::thread::Builder::new()
+        .name("test-vblank-unread-release".into())
+        .spawn(move || {
+            run_probe_helper(
+                helper_core,
+                (),
+                |(), _epoch| ProbeResult::Completed {
+                    hr: 0,
+                    call_start_qpc: 1_000_000,
+                    call_end_qpc: 1_166_670,
+                    output_hz: Some(60),
+                },
+                move |()| {
+                    helper_releases.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+        })
+        .expect("spawn test probe helper");
+
+    // Start a probe and let the helper finish it, leaving `result = Some(...)` unread
+    // (simulating `ControlSignaled` winning the race before `take_ready()`).
+    core.start_or_reuse_request(0, || {});
+    let deadline = crate::time::now() + std::time::Duration::from_secs(3);
+    while done_count.load(Ordering::Acquire) == 0 && crate::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(done_count.load(Ordering::Acquire), 1);
+
+    // Parking requests release without consuming the unread result: helper must clear it and
+    // release cached DXGI state immediately without waiting for another subscriber.
+    core.request_release();
+    let deadline = crate::time::now() + std::time::Duration::from_secs(3);
+    while releases.load(Ordering::Acquire) == 0 && crate::time::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        releases.load(Ordering::Acquire) >= 1,
+        "helper must release cached DXGI state immediately even with an unread completed probe"
+    );
+
+    core.shutdown();
+    handle.join().expect("join test probe helper");
+}
