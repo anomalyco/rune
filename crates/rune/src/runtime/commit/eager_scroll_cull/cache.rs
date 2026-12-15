@@ -163,9 +163,7 @@ fn row_has_static_pin(nodes: &[Node], start: usize, end: usize, web_focus: bool)
         layout_reads: &EMPTY_LAYOUT_READS,
         external_targets: &[],
     };
-    nodes[start..end]
-        .iter()
-        .any(|d| node_pins_row(d, &static_ctx))
+    (start..end).any(|j| node_pins_row(nodes, start, j, &static_ctx))
 }
 
 #[inline]
@@ -216,9 +214,7 @@ fn merge_dynamic_pins(
         }
         let start = row.start as usize;
         let end = row.end as usize;
-        let dyn_pin = nodes[start..end]
-            .iter()
-            .any(|d| node_pins_row(d, pin_ctx));
+        let dyn_pin = (start..end).any(|j| node_pins_row(nodes, start, j, pin_ctx));
         if dyn_pin {
             pinned.push(ord_u32);
             added = true;

@@ -358,8 +358,10 @@ impl PaintKeep {
         }
     }
 
+    /// Returns `Some(has_unboxed)` when `PaintKeep` has recorded shift flags for `idx` at
+    /// `nodes_gen`, or `None` on a cold generation before those flags have been recorded.
     #[inline]
-    pub(in crate::runtime::paint) fn has_recorded_unboxed_shape(&self, idx: usize, nodes_gen: u64) -> bool {
+    pub(in crate::runtime::paint) fn recorded_unboxed_shape(&self, idx: usize, nodes_gen: u64) -> Option<bool> {
         let rec = if self.cur_nodes_gen == Some(nodes_gen) {
             self.shift.get(idx)
         } else if self.prev_nodes_gen == Some(nodes_gen) {
@@ -367,7 +369,7 @@ impl PaintKeep {
         } else {
             None
         };
-        rec.is_some_and(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
+        rec.map(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
     }
 
     #[allow(clippy::too_many_arguments)]

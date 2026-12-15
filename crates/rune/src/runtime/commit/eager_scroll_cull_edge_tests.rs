@@ -650,11 +650,13 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
     struct State {
         has_child_btn: bool,
         disable_child_btn: bool,
+        disable_row_ancestor: bool,
         read_layout: bool,
     }
 
     fn view(s: &State, cx: &mut Cx<State>) -> El {
         let style = TextStyle::new(13.0, 400.0);
+        cx.web_focus();
         if s.read_layout {
             let _ = cx.layout("title-10");
         }
@@ -671,11 +673,12 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
                         .color(Color::WHITE),
                 );
             if i == 280 && s.has_child_btn {
-                r = r.child(
+                r = r.disabled(s.disable_row_ancestor).child(
                     row()
                         .key("row-btn")
                         .size(48.0, 24.0)
                         .focusable(true)
+                        .on_press(|_: &mut State, _| {})
                         .disabled(s.disable_child_btn),
                 );
             }
@@ -697,6 +700,7 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
             State {
                 has_child_btn: true,
                 disable_child_btn: false,
+                disable_row_ancestor: false,
                 read_layout,
             },
             view,
@@ -723,19 +727,35 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
             "read_layout={read_layout}: disabling focused descendant must unpin row 280"
         );
 
-        // Re-enable and re-focus, then remove the child entirely: row 280 must unpin cleanly.
+        // Re-enable and re-focus, then disable the row ancestor: descendant must not keep row pinned.
         rt.update(|s, tx| {
             s.disable_child_btn = false;
             tx.focus("row-btn", true);
         });
         rt.frame(3.0 * DT);
+        assert!(rt.core().commit.eager_scroll_cull.viewports()[0].pinned_children.contains(&280));
+        rt.update(|s, _| s.disable_row_ancestor = true);
+        rt.frame(4.0 * DT);
+        assert!(
+            !rt.core().commit.eager_scroll_cull.viewports()[0]
+                .pinned_children
+                .contains(&280),
+            "read_layout={read_layout}: disabling row ancestor must unpin row 280"
+        );
+
+        // Re-enable and re-focus, then remove the child entirely: row 280 must unpin cleanly.
+        rt.update(|s, tx| {
+            s.disable_row_ancestor = false;
+            tx.focus("row-btn", true);
+        });
+        rt.frame(5.0 * DT);
         assert!(
             rt.core().commit.eager_scroll_cull.viewports()[0]
                 .pinned_children
                 .contains(&280),
         );
         rt.update(|s, _| s.has_child_btn = false);
-        rt.frame(4.0 * DT);
+        rt.frame(6.0 * DT);
         assert!(
             !rt.core().commit.eager_scroll_cull.viewports()[0]
                 .pinned_children

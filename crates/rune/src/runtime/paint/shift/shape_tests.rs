@@ -854,8 +854,9 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
             .iter()
             .position(|n| n.key.as_deref() == Some("scroll"))
             .unwrap();
-        assert!(
-            strict.paint.keep.has_recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
+        assert_eq!(
+            strict.paint.keep.recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
+            Some(true),
             "step={step}: scroll viewport must retain HAS_UNBOXED_SHAPE in PaintKeep shift flags"
         );
         assert!(
@@ -899,4 +900,81 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         saw_sibling_shift,
         "clean siblings inside a row containing an unshiftable shape must shift-copy under has_scroll_err"
     );
+}
+
+#[test]
+fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediately() {
+    #[derive(Default)]
+    struct S {
+        show_unboxed: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let show = s.show_unboxed;
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                40.0,
+                |_: &S, i| format!("row-{i}").into(),
+                move |_: &S, i| {
+                    let mut r = row().w_full().h(40.0).px(8.0).gap(8.0).child(
+                        text(format!("Row #{i}"))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(Color::WHITE),
+                    );
+                    if show {
+                        r = r.child(
+                            canvas_with(|_, _| {
+                                Shape::new().rect([1.25, 2.25, 14.0, 10.0], Color::WHITE)
+                            })
+                            .key(format!("cold-unboxed-{i}"))
+                            .size(20.0, 16.0),
+                        );
+                    }
+                    r
+                },
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(240.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (260.0, 240.0), Env::new(true, 1.25));
+    rt.set_paint_keep_strict(true);
+    rt.set_system_reduced_motion(false);
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
+
+    // Rebuild to introduce an unboxed `canvas_with` during active wheel scrolling: before shift
+    // flags exist for the new `nodes_gen`, the cold-generation fallback must keep auto-pose off.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_unboxed = true;
+    });
+    rt.wheel_event(WheelEvent::new(0.0, -16.0).at(130.0, 120.0).notch(true));
+    rt.frame(1.0 / 120.0);
+    let vp_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("scroll"))
+        .unwrap();
+    assert!(
+        !rt.tree.has_retained_layer,
+        "cold-generation rebuild with unboxed shape must not arm auto-pose before shift flags record"
+    );
+    assert_eq!(
+        rt.paint.keep.recorded_unboxed_shape(vp_idx, rt.tree.nodes_gen()),
+        Some(true),
+        "first paint after rebuild must record HAS_UNBOXED_SHAPE for the new nodes_gen"
+    );
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

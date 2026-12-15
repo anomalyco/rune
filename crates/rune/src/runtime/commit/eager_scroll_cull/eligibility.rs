@@ -304,17 +304,56 @@ pub(super) fn node_has_transform_or_motion(n: &Node) -> bool {
     false
 }
 
-/// Whether `n` itself is currently live and eligible to hold keyboard focus.
+/// Whether any ancestor of `j` within `start..j` is hidden, inert, or hard-disabled.
 #[inline]
-fn node_is_live_focus_target(n: &Node, web_focus: bool) -> bool {
-    if n.hidden() || n.inert() {
+fn ancestor_blocks_focus(nodes: &[Node], start: usize, j: usize) -> bool {
+    let mut cur = nodes[j].parent();
+    while let Some(p) = cur {
+        if p < start {
+            break;
+        }
+        let anc = &nodes[p];
+        if anc.hidden()
+            || anc.inert()
+            || anc
+                .cold
+                .get()
+                .and_then(|c| c.focus.get())
+                .is_some_and(|f| f.disabled)
+        {
+            return true;
+        }
+        cur = anc.parent();
+    }
+    false
+}
+
+/// Whether `nodes[j]` and all of its ancestors in `start..=j` allow keyboard focus.
+#[inline]
+fn node_focus_eligible(nodes: &[Node], start: usize, j: usize) -> bool {
+    let n = &nodes[j];
+    !n.hidden()
+        && !n.inert()
+        && !n
+            .cold
+            .get()
+            .and_then(|c| c.focus.get())
+            .is_some_and(|f| f.disabled || f.opt_out)
+        && !ancestor_blocks_focus(nodes, start, j)
+}
+
+/// Whether `nodes[j]` is currently live and eligible to hold keyboard focus inside `start..end`.
+#[inline]
+fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: bool) -> bool {
+    if !node_focus_eligible(nodes, start, j) {
         return false;
     }
-    let focus = n.cold.get().and_then(|c| c.focus.get());
-    if focus.is_some_and(|f| f.disabled || f.opt_out) {
-        return false;
-    }
-    if focus.is_some_and(|f| f.enabled || f.autofocus || f.group) {
+    let n = &nodes[j];
+    if n.cold
+        .get()
+        .and_then(|c| c.focus.get())
+        .is_some_and(|f| f.enabled || f.autofocus || f.group)
+    {
         return true;
     }
     if n.cold
@@ -341,38 +380,18 @@ pub(super) fn row_contains_live_focus_target(
     fp: &str,
     web_focus: bool,
 ) -> bool {
-    nodes[start..end].iter().enumerate().any(|(off, n)| {
-        if n.path.as_str() != fp || !node_is_live_focus_target(n, web_focus) {
-            return false;
-        }
-        let mut cur = nodes[start + off].parent();
-        while let Some(p) = cur {
-            if p < start {
-                break;
-            }
-            let anc = &nodes[p];
-            if anc.hidden()
-                || anc.inert()
-                || anc
-                    .cold
-                    .get()
-                    .and_then(|c| c.focus.get())
-                    .is_some_and(|f| f.disabled)
-            {
-                return false;
-            }
-            cur = anc.parent();
-        }
-        true
-    })
+    (start..end)
+        .any(|j| nodes[j].path.as_str() == fp && node_is_live_focus_target(nodes, start, j, web_focus))
 }
 
-/// Whether `n` carries any feature that requires eager layout/shaping even while offscreen
-/// (out-of-flow positioning, transforms/offsets/scales/motion, focusability, links, overlays,
-/// sticky, nested scroll/growth/virtual, inputs, live/animated bindings, layout/visibility
-/// observers, external anchor targets, secure/redacted/inline/reveal text, focus, or layout reads).
+/// Whether `nodes[j]` (inside row `start..end`) carries any feature that requires eager
+/// layout/shaping even while offscreen (out-of-flow positioning, transforms/offsets/scales/motion,
+/// focusability, links, overlays, sticky, nested scroll/growth/virtual, inputs, live/animated
+/// bindings, layout/visibility observers, external anchor targets, secure/redacted/inline/reveal
+/// text, focus, or layout reads).
 #[inline]
-pub(super) fn node_pins_row(n: &Node, ctx: &PinContext<'_>) -> bool {
+pub(super) fn node_pins_row(nodes: &[Node], start: usize, j: usize, ctx: &PinContext<'_>) -> bool {
+    let n = &nodes[j];
     if !n.in_flow()
         || node_has_transform_or_motion(n)
         || n.virtual_list()
@@ -386,7 +405,7 @@ pub(super) fn node_pins_row(n: &Node, ctx: &PinContext<'_>) -> bool {
     }
     if let Some(fp) = ctx.focused
         && n.path.as_str() == fp
-        && node_is_live_focus_target(n, ctx.web_focus)
+        && node_is_live_focus_target(nodes, start, j, ctx.web_focus)
     {
         return true;
     }
@@ -416,9 +435,10 @@ pub(super) fn node_pins_row(n: &Node, ctx: &PinContext<'_>) -> bool {
     }
     if let Some(c) = n.cold.get() {
         if c.scroll.is_some()
-            || c.focus
+            || (c.focus
                 .get()
                 .is_some_and(|f| !f.disabled && !f.opt_out && (f.enabled || f.autofocus || f.group))
+                && node_focus_eligible(nodes, start, j))
         {
             return true;
         }
@@ -438,7 +458,7 @@ pub(super) fn node_pins_row(n: &Node, ctx: &PinContext<'_>) -> bool {
         }
     }
     if let Some(h) = n.handlers.get() {
-        if ctx.web_focus && h.on_press.is_some() {
+        if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(nodes, start, j) {
             return true;
         }
         if let Some(r) = h.rare.get()

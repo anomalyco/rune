@@ -595,7 +595,7 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
     assert!(rt.core().paint.keep.matches_cur_nodes_gen(g1));
     assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g1));
     assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g1));
-    assert!(rt.core().commit.apply_scratch.prev_summary.matches(
+    assert!(rt.core().commit.prev_summary_matches(
         g1,
         rt.core().commit.memo.present_len,
         rt.core().tree.nodes.len(),
