@@ -312,7 +312,8 @@ impl Measurement<'_> {
         let same = match source {
             Some(rows) => {
                 let target_count = frame0_prefix_cap.or(versioned_prefix_target).unwrap_or(rows.count);
-                if target_count != v.keys.len() {
+                let logical_matches = prev_prefix_total.is_none_or(|total| total == rows.count);
+                if target_count != v.keys.len() || !logical_matches {
                     false
                 } else if (!restored && self.state_unchanged)
                     || (version.is_some() && version == prev_version)
@@ -347,18 +348,22 @@ impl Measurement<'_> {
                 }
                 let extra = rows.collect_keys_range(state, v.keys.len()..target);
                 let anchor = v.extend_prefix_keys(extra, self.commits, anchor_offset)?;
+                let grid_cols = v.grid_cols;
+                let row_count = v.row_count();
+                let gap_val = v.gap_val();
                 if let Some(pb) = v.prefix_bootstrap.as_mut() {
-                    let full_rows = if v.grid_cols > 0 {
-                        pb.total_items.div_ceil(v.grid_cols)
+                    let full_rows = if grid_cols > 0 {
+                        pb.total_items.div_ceil(grid_cols)
                     } else {
                         pb.total_items
                     };
-                    let tail_rows = full_rows.saturating_sub(v.row_count());
+                    let tail_rows = full_rows.saturating_sub(row_count);
                     pb.tail_extent =
-                        (tail_rows as f64) * (f64::from(estimate) + f64::from(v.gap_val()));
+                        (tail_rows as f64) * (f64::from(estimate) + f64::from(gap_val));
                 }
                 Some(anchor)
             });
+        let had_prefix_extended = prefix_extended.is_some();
         let prefix_invariant = version == prev_version
             || (prefix_version.is_some() && prefix_version == prev_prefix_version);
         let appended = source
@@ -563,7 +568,7 @@ impl Measurement<'_> {
             },
         );
         let prefix_bootstrapped = (frame0_prefix_cap.is_some()
-            || (versioned_prefix_target.is_some() && (same || prefix_extended.is_some())))
+            || (versioned_prefix_target.is_some() && (same || had_prefix_extended)))
             && source.is_some_and(|rows| v.keys.len() < rows.count);
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),

@@ -624,6 +624,33 @@ fn frame0_prefix_bootstrap_versioned_update_skips_full_key_scan_until_version_or
     rt.frame(1.0 / 60.0);
     assert!(rt.find("c0").is_some() && rt.find("b0").is_none());
     assert_eq!(rt.commit.virtuals()["scroll/rows-prefix-ver"].keys.len(), 10_001);
+
+    // Shrinking logical count to equal the hydrated Frame-0 prefix length without bumping version
+    // must refresh keys instead of hitting the same-version shortcut on stale keys.
+    let mut rt_shrink = Runtime::new(
+        S { tick: 0, version: 0, prefix: "a", count: 10_000 },
+        view,
+        (300.0, 400.0),
+        Env::default(),
+    );
+    rt_shrink.frame(0.0);
+    let hydrated_len = rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"].keys.len();
+    assert!(
+        rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix()
+            && hydrated_len < 64
+    );
+    rt_shrink.update(|s, _| {
+        s.prefix = "s";
+        s.count = hydrated_len;
+    });
+    rt_shrink.frame(1.0 / 60.0);
+    assert!(
+        rt_shrink.find("s0").is_some() && rt_shrink.find("a0").is_none(),
+        "shrinking logical count to hydrated prefix length must refresh keys without a version bump",
+    );
+    let v_shrunk = &rt_shrink.commit.virtuals()["scroll/rows-prefix-ver"];
+    assert!(!v_shrunk.has_unhydrated_prefix());
+    assert_eq!(v_shrunk.keys.len(), hydrated_len);
 }
 
 #[test]
