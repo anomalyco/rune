@@ -4228,10 +4228,12 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
+ "ash",
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "libc",
+ "libloading",
  "naga",
  "objc2",
  "objc2-core-foundation",

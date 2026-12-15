@@ -59,10 +59,12 @@ mod shared_texture;
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
-#[cfg(direct_dx12)]
+#[cfg(any(direct_dx12, direct_vulkan))]
 pub mod types;
-#[cfg(all(not(direct_dx12), any(test, direct_metal, direct_webgpu, apple_stub)))]
+#[cfg(all(not(any(direct_dx12, direct_vulkan)), any(test, direct_metal, direct_webgpu, apple_stub)))]
 pub(crate) mod types;
+#[cfg(direct_vulkan)]
+pub mod vulkan;
 #[cfg(any(direct_webgpu, test))]
 pub mod webgpu;
 #[cfg(wgpu_backend)]
