@@ -10,6 +10,9 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+extern crate rune_window as winit;
+
 mod app;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
@@ -380,7 +383,8 @@ pub use el::{
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use file_dialog::{
-    FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    FileDialogCheckbox, FileDialogChoice, FileDialogChoiceResult, FileDialogError,
+    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogRequest, FileDialogResult,
     FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult, PhotoFilter,
     PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation, SaveFileChoice,
     SaveFileDialogResult, ScriptedFileDialog,

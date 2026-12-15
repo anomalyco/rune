@@ -20,8 +20,8 @@ const FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/video.fs.dxbc");
 /// `make`'s pipeline from the precompiled stages, or `None` (the caller compiles the WGSL) when this
 /// isn't a DX12 device that takes bytecode, the bytecode isn't this WGSL's, or the driver refuses it.
 #[allow(unsafe_code)]
-pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderModule, &wgpu::ShaderModule) -> wgpu::RenderPipeline) -> Option<wgpu::RenderPipeline> {
-    if device.adapter_info().backend != wgpu::Backend::Dx12 || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+pub(super) fn pipeline(device: &rune_gpu::Device, make: impl FnOnce(&rune_gpu::ShaderModule, &rune_gpu::ShaderModule) -> rune_gpu::RenderPipeline) -> Option<rune_gpu::RenderPipeline> {
+    if device.adapter_info().backend != rune_gpu::Backend::Dx12 || !device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS) {
         return None;
     }
     if rune_core::env::flag("RUNE_DISABLE_DXBC") || !fresh() {
@@ -31,16 +31,16 @@ pub(super) fn pipeline(device: &wgpu::Device, make: impl FnOnce(&wgpu::ShaderMod
         // SAFETY: the bytecode is FXC's compile of the HLSL wgpu generates for `video.wgsl` with the
         // pass's one layout (regen_dxbc; `fresh` checked it's this WGSL), so it binds what the layout declares.
         unsafe {
-            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
                 label: Some("video"),
-                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: entry.into(), workgroup_size: (0, 0, 0) }]),
+                entry_points: std::borrow::Cow::Owned(vec![rune_gpu::PassthroughShaderEntryPoint { name: entry.into(), workgroup_size: (0, 0, 0) }]),
                 dxil: Some(std::borrow::Cow::Borrowed(blob)),
                 ..Default::default()
             })
         }
     };
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
     let made = make(&module(VERTEX, "vs"), &module(FRAGMENT, "fs"));
     let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     let Some(error) = refused else { return Some(made) };

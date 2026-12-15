@@ -298,6 +298,9 @@ impl<S: 'static> Runtime<S> {
             win.hidden = true;
             if win.core.host.window_focused == Some(true) {
                 win.core.host.window_focused = Some(false);
+                if win.core.window_focused_read() {
+                    win.core.commit.dirty = true;
+                }
             }
             if host.focused_window.as_deref() == Some(win.key.as_str()) {
                 host.focused_window = None;
