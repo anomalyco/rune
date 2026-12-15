@@ -30,7 +30,6 @@ impl TabDragState {
         along: f32,
         across: f32,
         offset: [f32; 2],
-        vertical: bool,
         in_cross_bounds: bool,
         now: f64,
         snap: &DropOntoSnapshot,
@@ -64,9 +63,8 @@ impl TabDragState {
             };
             return FollowStep { changed: true, dwell_wait: None };
         }
-        let grab_along = (if vertical { grab.at[1] } else { grab.at[0] }) - lane.lead_pad;
         let candidate = if in_cross_bounds {
-            lane.resolve_drop_onto(&snap.allow, grab_along, along)
+            lane.resolve_drop_onto(&snap.allow, grab.grab_along, along)
                 .and_then(|idx| snap.ids.get(idx).filter(|tid| tid.as_str() != source_id).cloned().map(|tid| (idx, tid)))
         } else {
             None

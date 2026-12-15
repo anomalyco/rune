@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Drag, El, MotionIntent, Spring, Tx, col, el, row};
+use rune::{Anim, Color, Direction, Drag, El, MotionIntent, Spring, Tx, col, el, row};
 
 use super::auto_scroll;
 use super::drag::{Release, TabDragState, TearOutSpec};
@@ -293,7 +293,8 @@ pub(super) struct GroupDragTarget {
 }
 
 pub(super) fn drag_down(drag: &mut TabDragState, t: &GroupDragTarget, d: &Drag, tx: &mut Tx) {
-    drag.press_group(&t.lane, [d.x, d.y], auto_scroll::offset(&t.auto, t.vertical));
+    let rtl_x = !t.vertical && d.direction() == Direction::Rtl;
+    drag.press_group(&t.lane, [d.x, d.y], auto_scroll::offset(&t.auto, t.vertical), rtl_x);
     tx.live_only();
 }
 
@@ -315,7 +316,13 @@ pub(super) fn drag_move(
     }
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
-    let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
+    let (along, across) = if t.vertical {
+        (dy + scrolled, dx)
+    } else if drag.is_rtl_x() {
+        (-dx + scrolled, dy)
+    } else {
+        (dx + scrolled, dy)
+    };
     let was_torn = drag.torn_out();
     if drag.follow_group(&t.lane, along, across, [dx, dy]) {
         tx.animated();
@@ -415,17 +422,20 @@ pub(super) fn build_ghost(
     st: &Strip,
     k: &Kit,
 ) -> El {
+    let rtl_x = !vertical && st.drag.is_rtl_x();
     let body = if vertical {
         col().gap(st.gap).child(header).children(members)
     } else {
-        row().gap(st.gap).center_y().child(header).children(members)
+        let row = row().gap(st.gap).center_y().child(header).children(members);
+        if rtl_x { row.dir(Direction::Rtl) } else { row }
     };
     let anchor_h = if vertical { st.drag.lifted_rect().map_or(st.row_height, |r| r[3]) } else { st.row_height };
+    let align = if rtl_x { rune::Align::End } else { rune::Align::Start };
     let float = el()
         .key([st.list_key.as_str(), "-ghost"].concat())
         .child(body)
         .a11y_hidden()
-        .anchored([st.list_key.as_str(), "-anchor"].concat(), rune::Side::Bottom, rune::Align::Start, -anchor_h)
+        .anchored([st.list_key.as_str(), "-anchor"].concat(), rune::Side::Bottom, align, -anchor_h)
         .offset(offset[0], offset[1])
         .offset_motion(Anim::INSTANT);
     k.elevate(
