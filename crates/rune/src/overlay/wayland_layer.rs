@@ -372,7 +372,7 @@ impl<T: 'static> OverlaySpec<T> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl super::OverlayCore {
     /// Which axes are currently sized by the compositor (`FullScreen` or `span_edge`).
     pub(super) fn compositor_sized_axes(&self) -> CompositorSizedAxes {

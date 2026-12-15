@@ -32,7 +32,7 @@ wgpu = { workspace = true, features = ["webgpu"] }
 rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
 rune-core = { workspace = true }
-winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 [[example]]
 name = "frame_bench"

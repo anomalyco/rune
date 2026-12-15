@@ -4151,6 +4151,7 @@ dependencies = [
  "rune-render",
  "rune-speech",
  "rune-spell",
+ "rune-split-macro",
  "rune-staging",
  "rune-taffy",
  "rune-text",
@@ -4248,6 +4249,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "toml_edit",
+ "wasmparser",
 ]
 
 [[package]]
@@ -4308,6 +4310,7 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
+ "bitflags 2.13.2",
  "bytemuck",
  "libc",
  "naga",
@@ -4318,6 +4321,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "procwatch",
+ "raw-window-handle",
  "rune-core",
  "rune-staging",
  "wayland-client",
@@ -4701,11 +4705,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-split-macro"
+version = "0.0.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "rune-staging"
 version = "0.0.1"
 dependencies = [
+ "rune-gpu",
  "wgpu",
- "windows",
 ]
 
 [[package]]
@@ -4739,7 +4752,6 @@ dependencies = [
  "rune-image",
  "rune-justify",
  "rune-motion",
- "rune-tiny-skia-path",
  "serde_json",
  "skrifa",
  "unicode-segmentation",
@@ -4760,13 +4772,6 @@ dependencies = [
  "rune-kit",
  "rune-kit-core",
  "serde_json",
-]
-
-[[package]]
-name = "rune-tiny-skia-path"
-version = "0.11.4"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]
@@ -4853,6 +4858,16 @@ dependencies = [
  "unicode-script",
  "unicode-vo",
  "xmlwriter",
+]
+
+[[package]]
+name = "rune-window"
+version = "0.0.1"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "raw-window-handle",
+ "rune-core",
 ]
 
 [[package]]
@@ -5035,17 +5050,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "sctk-adwaita"
-version = "0.10.1"
-dependencies = [
- "ab_glyph",
- "log",
- "memmap2",
- "smithay-client-toolkit",
- "tiny-skia",
-]
 
 [[package]]
 name = "security-framework"
@@ -6847,7 +6851,6 @@ dependencies = [
  "pin-project",
  "raw-window-handle",
  "rustix 0.38.44",
- "sctk-adwaita",
  "smithay-client-toolkit",
  "smol_str",
  "unicode-segmentation",

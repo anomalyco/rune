@@ -367,7 +367,7 @@ pub(crate) fn watch() {
 }
 
 /// Registers `window` to redraw whenever the OS notifies a live scroll-bar preference change.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn follow(window: &std::sync::Arc<winit::window::Window>) {
     #[cfg(target_os = "windows")]
     win::follow(window);

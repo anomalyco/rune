@@ -118,6 +118,30 @@ impl RuntimeCore {
         Some(hit)
     }
 
+    /// Whether `vp_idx`'s subtree has recorded `HAS_UNBOXED_SHAPE` for `nodes_gen`, or on a cold
+    /// generation contains an unshiftable `Shape` or unverified `ShapeBuilder` (`canvas_with`).
+    fn viewport_has_unboxed_shape(&self, vp_idx: usize) -> bool {
+        if let Some(recorded) = self
+            .paint
+            .keep
+            .recorded_unboxed_shape(vp_idx, self.tree.nodes_gen())
+        {
+            return recorded;
+        }
+        let end = self.tree.subtree_end(vp_idx);
+        self.tree.nodes[vp_idx..=end].iter().any(|node| {
+            node.vis.cold.get().is_some_and(|vc| {
+                vc.shape
+                    .as_deref()
+                    .is_some_and(crate::el::shape_has_unshiftable_ops)
+                    || vc
+                        .shape_builder
+                        .as_deref()
+                        .is_some_and(|sb| sb.cached_has_unshiftable_ops() != Some(false))
+            })
+        })
+    }
+
     /// Returns `true` when `vp_idx` is an eligible single vertical `El::scroll` viewport owning
     /// an eligible `virtual_rows` / `virtual_grid` list without an explicit `.retained_layer(...)`.
     pub(in crate::runtime::paint::retained) fn is_auto_pose_virtual_viewport(
@@ -139,6 +163,7 @@ impl RuntimeCore {
             || self.scroll_chrome_blocks_open(vp_idx)
             || self.scroll_threshold_blocks_open(vp_idx)
             || self.close_ineligible_memo_for_auto(vp_idx).is_some()
+            || self.viewport_has_unboxed_shape(vp_idx)
         {
             return false;
         }

@@ -62,13 +62,13 @@ use windows::{
     show_outcome as windows_show_outcome, show_save as native_save,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod presenter;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use presenter::{Presenter, register_file_dialog};
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 pub(crate) use presenter::file_dialog_hook_registered;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[inline]
 pub(crate) fn register_file_dialog() {}
 mod tx;
