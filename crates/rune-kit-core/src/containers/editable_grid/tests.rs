@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use rune::{ClipboardContent, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
+use crate::containers::table::SortDir;
 use crate::{Kit, TextInput};
 
 fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -40,6 +41,7 @@ struct SheetApp {
     cell_commits: Vec<(GridCommitKind, GridCellEdit)>,
     batch_commits: Vec<(GridCommitKind, Vec<GridCellEdit>)>,
     undo_stack: Vec<(GridCommitKind, Vec<GridCellEdit>)>,
+    sort_calls: Vec<(String, Option<SortDir>)>,
     use_custom_editor: bool,
 }
 
@@ -61,6 +63,7 @@ impl SheetApp {
             cell_commits: Vec::new(),
             batch_commits: Vec::new(),
             undo_stack: Vec::new(),
+            sort_calls: Vec::new(),
             use_custom_editor: false,
         }
     }
@@ -106,8 +109,8 @@ fn sheet_view(s: &SheetApp, _: &mut Cx<SheetApp>) -> El {
     .name("Inventory")
     .zebra(true)
     .column(GridColumn::new("id", "ID").width(64.0).editable(false))
-    .column(GridColumn::new("name", "Name").flex(1.0).placeholder("Enter name"))
-    .column(GridColumn::new("qty", "Qty").width(80.0))
+    .column(GridColumn::new("name", "Name").flex(1.0).sortable().placeholder("Enter name"))
+    .column(GridColumn::new("qty", "Qty").width(80.0).sortable())
     .column(GridColumn::new("note", "Note").flex(1.0))
     .cell_text(|a: &SheetApp, row, col| a.value_at(row, col))
     .validate(|_a: &SheetApp, _coord, col, draft| {
@@ -127,13 +130,27 @@ fn sheet_view(s: &SheetApp, _: &mut Cx<SheetApp>) -> El {
         }
         a.batch_commits.push((kind, edits.clone()));
         a.undo_stack.push((kind, edits));
+    })
+    .on_sort(|a: &mut SheetApp, col_id, dir, _| {
+        a.sort_calls.push((col_id.to_owned(), dir));
+        if let Some(dir) = dir {
+            a.rows.sort_by(|l, r| {
+                let ord = match col_id {
+                    "name" => l.name.cmp(&r.name),
+                    "qty" => l.qty.parse::<i64>().unwrap_or(0).cmp(&r.qty.parse::<i64>().unwrap_or(0)),
+                    _ => l.id.cmp(&r.id),
+                };
+                if dir == SortDir::Descending { ord.reverse() } else { ord }
+            });
+        }
     });
     if custom {
         grid = grid.cell_editor(|_a, _coord, col, edit, k| {
             (col == "note").then(|| {
                 TextInput::new(edit)
                     .plain()
-                    .width(None)
+                    .width(Some(80.0))
+                    .height(22.0)
                     .label("Custom Note")
                     .on_edit(|a: &mut SheetApp| a.grid.editor_mut())
                     .build(k)
@@ -388,4 +405,143 @@ fn editable_grid_async_paste_uses_original_target_and_rejects_invalid_double_cli
     settle(&mut rt);
     assert_eq!(rt.state.rows[1].name, "");
     assert_eq!(rt.state.rows[1].qty, "");
+}
+
+fn click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+#[test]
+fn editable_grid_header_sort_blocks_invalid_edit_and_commits_valid_draft_before_sorting() {
+    let mut rt = Runtime::new(SheetApp::new(4), sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    // 1. Start editing qty (0, 2) with an invalid draft and click the sortable "Name" header.
+    rt.key(KeyEvent::from(Key::Right));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("not-int".into())));
+    settle(&mut rt);
+
+    let header = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-col-name"))
+        .expect("sortable Name header");
+    let (hx, hy) = (header.rect[0] + header.rect[2] * 0.5, header.rect[1] + header.rect[3] * 0.5);
+    click_at(&mut rt, hx, hy);
+
+    assert_eq!(rt.state.grid.table().sort(), None, "invalid draft must block TableState::sort mutation");
+    assert!(rt.state.sort_calls.is_empty(), "invalid draft must block on_sort callback");
+    assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 2)));
+    assert_eq!(rt.state.grid.validation_error(), Some("Must be an integer"));
+    assert!(rt.state.grid.editor().focused, "invalid draft editor must stay focused after blocked sort");
+    assert_eq!(rt.state.rows[0].qty, "10");
+
+    // 2. Cancel invalid edit, edit name (0, 1) to "Zebra" (sorts last), and click "Name" header.
+    rt.key(KeyEvent::from(Key::Escape));
+    settle(&mut rt);
+    rt.update(|s, _| s.grid.select_cell(CellCoord::new(0, 1)));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("Zebra".into())));
+    settle(&mut rt);
+
+    click_at(&mut rt, hx, hy);
+
+    assert!(!rt.state.grid.is_editing(), "valid draft commits before sorting");
+    assert_eq!(rt.state.grid.table().sort(), Some(("name", SortDir::Ascending)));
+    assert_eq!(rt.state.sort_calls, [("name".to_owned(), Some(SortDir::Ascending))]);
+    assert_eq!(rt.state.cell_commits.len(), 1);
+    assert_eq!(rt.state.cell_commits[0].1.coord, CellCoord::new(0, 1));
+    assert_eq!(rt.state.cell_commits[0].1.value, "Zebra");
+    let ordered: Vec<(&str, &str)> = rt.state.rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
+    assert_eq!(
+        ordered,
+        [("r1", "Item 1"), ("r2", "Item 2"), ("r3", "Item 3"), ("r0", "Zebra")],
+        "valid draft must commit to pre-sort row r0 before rows reorder"
+    );
+}
+
+#[test]
+fn editable_grid_editing_cell_border_clicks_keep_inline_and_custom_editors_focused() {
+    // 1. Default inline TextInput editor: clicking top, bottom, and right cell border/padding.
+    let mut rt = Runtime::new(SheetApp::new(4), sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt);
+
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("Drafting".into())));
+    settle(&mut rt);
+
+    let cell = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-cell-0-1"))
+        .expect("editing cell (0,1)")
+        .rect;
+    for (label, x, y) in [
+        ("top", cell[0] + cell[2] * 0.5, cell[1] + 0.4),
+        ("bottom", cell[0] + cell[2] * 0.5, cell[1] + cell[3] - 0.4),
+        ("right", cell[0] + cell[2] - 0.4, cell[1] + cell[3] * 0.5),
+    ] {
+        click_at(&mut rt, x, y);
+        assert_eq!(
+            rt.state.grid.editing_cell(),
+            Some(CellCoord::new(0, 1)),
+            "{label} border click must keep inline editor open"
+        );
+        assert!(rt.state.grid.editor().focused, "{label} border click must keep inline editor focused");
+        assert!(rt.state.cell_commits.is_empty(), "{label} border click must not prematurely commit");
+    }
+    rt.key(KeyEvent::from(Key::Text("!".into())));
+    settle(&mut rt);
+    assert_eq!(rt.state.grid.editor().text, "Drafting!");
+
+    // 2. Custom cell editor: clicking top, bottom, and right cell border/padding keeps focus.
+    let mut app = SheetApp::new(4);
+    app.use_custom_editor = true;
+    app.grid.select_cell(CellCoord::new(0, 3));
+    let mut rt_custom = Runtime::new(app, sheet_view, (480.0, 220.0), Env::new(true, 1.0));
+    settle(&mut rt_custom);
+    rt_custom.update(|_, tx| tx.focus("sheet", true));
+    settle(&mut rt_custom);
+
+    rt_custom.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt_custom);
+    rt_custom.key(KeyEvent::from(Key::Text("CustomDraft".into())));
+    settle(&mut rt_custom);
+
+    let ccell = rt_custom
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-cell-0-3"))
+        .expect("custom editing cell (0,3)")
+        .rect;
+    for (label, x, y) in [
+        ("top", ccell[0] + ccell[2] * 0.5, ccell[1] + 1.0),
+        ("bottom", ccell[0] + ccell[2] * 0.5, ccell[1] + ccell[3] - 1.0),
+        ("right", ccell[0] + ccell[2] - 2.0, ccell[1] + ccell[3] * 0.5),
+    ] {
+        click_at(&mut rt_custom, x, y);
+        assert_eq!(
+            rt_custom.state.grid.editing_cell(),
+            Some(CellCoord::new(0, 3)),
+            "{label} border click must keep custom editor open"
+        );
+        assert!(rt_custom.state.grid.editor().focused, "{label} border click must keep custom editor focused");
+        assert!(rt_custom.state.cell_commits.is_empty(), "{label} border click must not prematurely commit");
+    }
+    rt_custom.key(KeyEvent::from(Key::Text("!".into())));
+    settle(&mut rt_custom);
+    assert_eq!(rt_custom.state.grid.editor().text, "CustomDraft!");
 }
