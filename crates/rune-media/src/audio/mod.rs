@@ -499,6 +499,8 @@ mod buffer_tests;
 #[cfg(test)]
 mod coreaudio_tests;
 #[cfg(test)]
+mod interruption_tests;
+#[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
 mod render_tests;

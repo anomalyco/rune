@@ -140,6 +140,7 @@ fn rebind_effects(format_changed: bool, unheard: u64, event: Effect) -> Effects<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_phase(
     phase: &mut Phase,
     now: Instant,
@@ -147,6 +148,7 @@ pub(super) fn rebind_phase(
     new_rate: u32,
     channels: u16,
     format_changed: bool,
+    pull_mode: bool,
 ) -> Effects<Effect> {
     let event = Effect::Emit(AudioEvent::DeviceChanged {
         sample_rate: new_rate,
@@ -190,7 +192,9 @@ pub(super) fn rebind_phase(
                 Some(PendingDevice::PauseRewind { total_written, .. }) => total_written,
                 _ => segment_base.saturating_add(written),
             };
-            *phase = if draining {
+            let unheard = total.saturating_sub(snapped);
+            let keep_draining = draining && !(pull_mode && unheard > 0);
+            *phase = if keep_draining {
                 Phase::Draining {
                     heard: snapped,
                     written: 0,
@@ -216,7 +220,7 @@ pub(super) fn rebind_phase(
                     pending: None,
                 }
             };
-            total.saturating_sub(snapped)
+            unheard
         }
         Phase::Interrupted {
             heard,
@@ -224,7 +228,9 @@ pub(super) fn rebind_phase(
             resume_draining,
             ..
         } => {
-            *phase = if resume_draining {
+            let unheard = total_written.saturating_sub(heard);
+            let keep_draining = resume_draining && !(pull_mode && unheard > 0);
+            *phase = if keep_draining {
                 Phase::Draining {
                     heard,
                     written: 0,
@@ -248,7 +254,6 @@ pub(super) fn rebind_phase(
                     pending: None,
                 }
             };
-            let unheard = total_written.saturating_sub(heard);
             let mut effects = if format_changed {
                 Effects::two(Effect::ClearBuffer, event)
             } else if unheard > 0 {

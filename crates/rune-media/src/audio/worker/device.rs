@@ -55,6 +55,7 @@ impl DriverState {
                     sample_rate: new_rate,
                     channels: new_channels,
                     format_changed,
+                    pull_mode,
                 },
             );
             if format_changed && !pull_mode {

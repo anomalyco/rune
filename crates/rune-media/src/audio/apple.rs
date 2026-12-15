@@ -105,6 +105,9 @@ impl QueueSignal {
         self.pool
             .interruption_state
             .store(INTERRUPTION_ACTIVE, Ordering::Release);
+        self.pool
+            .interruption_pending
+            .store(true, Ordering::Release);
         self.pool.ready.notify_all();
         self.pool.wake_worker();
     }
@@ -115,12 +118,16 @@ impl QueueSignal {
             return;
         }
         if should_resume {
-            self.pool
-                .interruption_state
-                .store(INTERRUPTION_NONE, Ordering::Release);
+            // Publish the rebind reason BEFORE clearing `interruption_state` so the worker can
+            // never observe `!is_interruption_active()` with `REBIND_NONE` and resume against the
+            // stale `AudioQueue`. Leave `interruption_pending` set so rapid begin+end still emits
+            // `AudioEvent::Interrupted` before rebinding and emitting `AudioEvent::Resumed`.
             self.pool
                 .rebind_reason
                 .store(RebindReason::InterruptionEnded as u8, Ordering::Release);
+            self.pool
+                .interruption_state
+                .store(INTERRUPTION_NONE, Ordering::Release);
         } else {
             self.pool
                 .interruption_state
@@ -189,6 +196,10 @@ struct Pool {
     rebind_reason: AtomicU8,
     #[cfg(target_os = "ios")]
     interruption_state: AtomicU8,
+    /// Latched on `interruption_began` and cleared only when the worker enters `poll_interrupted`
+    /// so a rapid begin+end before the worker wakes still emits `Interrupted` -> `Resumed`.
+    #[cfg(target_os = "ios")]
+    interruption_pending: AtomicBool,
     worker_waker: OnceLock<SinkWaker>,
 }
 
@@ -300,10 +311,22 @@ impl Drop for CoreAudioSink {
 }
 
 impl CoreAudioSink {
-    fn is_session_interrupted(&self) -> bool {
+    fn is_interruption_active(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
             self.pool.interruption_state.load(Ordering::Acquire) != INTERRUPTION_NONE
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            false
+        }
+    }
+
+    fn is_session_interrupted(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            self.is_interruption_active()
+                || self.pool.interruption_pending.load(Ordering::Acquire)
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -465,7 +488,7 @@ impl SinkDevice for CoreAudioSink {
     }
 
     fn set_waker(&mut self, waker: SinkWaker) {
-        let _ = self.pool.worker_waker.set(waker);
+        self.pool.worker_waker.set(waker).ok();
         if self.is_session_interrupted()
             || self.pool.rebind_reason.load(Ordering::Acquire) != REBIND_NONE
         {
@@ -478,11 +501,20 @@ impl SinkDevice for CoreAudioSink {
     }
 
     fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
-        if self.is_session_interrupted() {
+        #[cfg(target_os = "ios")]
+        self.pool
+            .interruption_pending
+            .store(false, Ordering::Release);
+        if self.is_interruption_active() {
             return Ok(true);
         }
-        self.check_rebind()?;
-        Ok(false)
+        if let Some(msg) = rebind_message(self.pool.rebind_reason.load(Ordering::Acquire)) {
+            if self.is_interruption_active() {
+                return Ok(true);
+            }
+            return Err(SinkError::Rebind(msg.to_owned()));
+        }
+        Ok(self.is_interruption_active())
     }
 
     fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
@@ -622,8 +654,11 @@ impl SinkDevice for CoreAudioSink {
 
     fn resume(&mut self) -> Result<(), SinkError> {
         #[cfg(target_os = "ios")]
-        if self.is_session_interrupted() {
+        if self.is_interruption_active() {
             if super::ios::try_reactivate_session() {
+                self.pool
+                    .interruption_pending
+                    .store(false, Ordering::Release);
                 self.pool
                     .interruption_state
                     .store(INTERRUPTION_NONE, Ordering::Release);
@@ -679,6 +714,8 @@ pub(super) fn open_audio_queue(
         rebind_reason: AtomicU8::new(REBIND_NONE),
         #[cfg(target_os = "ios")]
         interruption_state: AtomicU8::new(INTERRUPTION_NONE),
+        #[cfg(target_os = "ios")]
+        interruption_pending: AtomicBool::new(false),
         worker_waker: OnceLock::new(),
     });
     let callback_ctx = Arc::into_raw(pool.clone());

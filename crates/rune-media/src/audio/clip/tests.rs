@@ -853,6 +853,7 @@ mod native {
         let (m2, s2) = MockHandle::new(4);
         m1.set_latency(50);
         m1.push(Script::Accept(100));
+        m2.set_latency(20);
         m2.push(Script::Accept(20));
 
         let s2_slot = Arc::new(Mutex::new(Some(s2)));

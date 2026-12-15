@@ -39,6 +39,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct Inner {
     pub(super) phase: Phase,
+    pub(super) pull_mode: bool,
     pub(super) buffer: PcmBuffer,
     pub(super) render: RenderState,
     pub(super) volume: f32,
@@ -166,6 +167,7 @@ impl Shared {
         };
         let inner = Inner {
             phase: Phase::default(),
+            pull_mode,
             buffer,
             render: RenderState::default(),
             volume: spec.volume,
@@ -530,8 +532,14 @@ pub(super) fn apply_event(g: &mut Inner, sample_rate: u32, event: Event) -> Step
                 g.render.reset();
             }
             Effect::RewindTail(unheard) => {
-                let _ = g.buffer.rewind_tail(unheard);
-                g.render.rollback_to(g.phase.heard_floor());
+                if g.pull_mode {
+                    g.render.rollback_to(g.phase.heard_floor());
+                    if unheard > 0 {
+                        g.phase.clear_draining_for_pull_rewind();
+                    }
+                } else {
+                    let _ = g.buffer.rewind_tail(unheard);
+                }
             }
             Effect::Emit(audio_event) => {
                 g.push_event(audio_event);

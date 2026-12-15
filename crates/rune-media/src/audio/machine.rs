@@ -132,7 +132,13 @@ pub(crate) enum Event {
     /// Backend cleared an OS audio-session interruption in place without a device rebind.
     Resumed { latency: u64, now: Instant },
     /// Worker transparently rebound the stream after a default output device change or interruption.
-    DeviceRebound { now: Instant, sample_rate: u32, channels: u16, format_changed: bool },
+    DeviceRebound {
+        now: Instant,
+        sample_rate: u32,
+        channels: u16,
+        format_changed: bool,
+        pull_mode: bool,
+    },
     /// Backend reported an unrecoverable device error.
     DeviceLost { reason: String, now: Instant },
 }
@@ -203,6 +209,42 @@ impl Phase {
     /// True when the device is permanently lost.
     pub(crate) fn is_lost(&self) -> bool {
         matches!(self, Self::DeviceLost { .. })
+    }
+
+    /// Switches a pull-mode phase whose render cursor was just rolled back to `heard` out of
+    /// draining so the render callback re-renders the unheard tail and reaches EOF naturally.
+    pub(crate) fn clear_draining_for_pull_rewind(&mut self) {
+        match *self {
+            Self::Draining {
+                heard,
+                written: 0,
+                segment_base,
+                latency: 0,
+                anchor_at,
+                anchor_heard,
+                pending,
+                ..
+            } => {
+                *self = Self::Playing {
+                    heard,
+                    written: 0,
+                    segment_base,
+                    latency: 0,
+                    anchor_at,
+                    anchor_heard,
+                    started: false,
+                    underrun: false,
+                    pending,
+                };
+            }
+            Self::Paused {
+                ref mut resume_draining,
+                ..
+            } => {
+                *resume_draining = false;
+            }
+            _ => {}
+        }
     }
 
     /// Pending device flush/rewind action, if any.
@@ -709,9 +751,13 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
 
         Event::Resumed { latency, now } => resume_phase(phase, latency, now),
 
-        Event::DeviceRebound { now, sample_rate: new_rate, channels, format_changed } => {
-            rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed)
-        }
+        Event::DeviceRebound {
+            now,
+            sample_rate: new_rate,
+            channels,
+            format_changed,
+            pull_mode,
+        } => rebind_phase(phase, now, sample_rate, new_rate, channels, format_changed, pull_mode),
 
         Event::DeviceLost { reason, now } => {
             if phase.is_lost() {

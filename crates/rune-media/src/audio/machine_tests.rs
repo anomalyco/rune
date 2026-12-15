@@ -371,7 +371,13 @@ fn interruption_rebind_rewinds_unheard_and_orders_device_changed_before_resumed(
     assert_eq!(
         run(
             &mut phase,
-            Event::DeviceRebound { now: t1, sample_rate: RATE, channels: 2, format_changed: false }
+            Event::DeviceRebound {
+                now: t1,
+                sample_rate: RATE,
+                channels: 2,
+                format_changed: false,
+                pull_mode: false,
+            }
         ),
         vec![Effect::RewindTail(1_200), Effect::Emit(AudioEvent::Resumed)]
     );
@@ -385,7 +391,13 @@ fn interruption_rebind_rewinds_unheard_and_orders_device_changed_before_resumed(
     assert_eq!(
         run(
             &mut phase,
-            Event::DeviceRebound { now: t2, sample_rate: 44_100, channels: 1, format_changed: true }
+            Event::DeviceRebound {
+                now: t2,
+                sample_rate: 44_100,
+                channels: 1,
+                format_changed: true,
+                pull_mode: false,
+            }
         ),
         vec![
             Effect::ClearBuffer,
@@ -395,6 +407,49 @@ fn interruption_rebind_rewinds_unheard_and_orders_device_changed_before_resumed(
     );
     assert_eq!(phase.public_state(), AudioOutputState::Playing);
     assert_eq!(phase.heard_at(t2, 44_100), 1_680);
+
+    // Pull-mode mid-draining interruption with unheard frames resumes into Playing so the render
+    // callback re-renders the unheard tail before hitting EOF again; push mode stays Draining.
+    let mut pull_phase = Phase::default();
+    run(&mut pull_phase, Event::Play { now: t0 });
+    run(&mut pull_phase, Event::Wrote { frames: 960, latency: 480, now: t0 });
+    run(&mut pull_phase, Event::Finish { now: t0, has_buffered: false });
+    run(&mut pull_phase, Event::Interrupted { now: t0 });
+    assert_eq!(
+        run(
+            &mut pull_phase,
+            Event::DeviceRebound {
+                now: t1,
+                sample_rate: RATE,
+                channels: 1,
+                format_changed: false,
+                pull_mode: true,
+            }
+        ),
+        vec![Effect::RewindTail(480), Effect::Emit(AudioEvent::Resumed)]
+    );
+    assert_eq!(pull_phase.public_state(), AudioOutputState::Playing);
+    assert_eq!(pull_phase.heard_at(t1, RATE), 480);
+
+    let mut push_phase = Phase::default();
+    run(&mut push_phase, Event::Play { now: t0 });
+    run(&mut push_phase, Event::Wrote { frames: 960, latency: 480, now: t0 });
+    run(&mut push_phase, Event::Finish { now: t0, has_buffered: false });
+    run(&mut push_phase, Event::Interrupted { now: t0 });
+    assert_eq!(
+        run(
+            &mut push_phase,
+            Event::DeviceRebound {
+                now: t1,
+                sample_rate: RATE,
+                channels: 1,
+                format_changed: false,
+                pull_mode: false,
+            }
+        ),
+        vec![Effect::RewindTail(480), Effect::Emit(AudioEvent::Resumed)]
+    );
+    assert_eq!(push_phase.public_state(), AudioOutputState::Draining);
 }
 
 #[test]

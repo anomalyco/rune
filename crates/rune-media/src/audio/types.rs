@@ -69,7 +69,9 @@ pub enum AudioOutputState {
     Draining,
     /// Playback was suspended by an operating-system audio-session interruption (for example an
     /// incoming phone call, Siri, alarm, or another app reclaiming the iOS `AVAudioSession`).
-    /// The playback clock is frozen and unheard buffered frames are preserved until the system
+    /// The playback clock is frozen and unheard buffered audio is preserved (exact render-cursor
+    /// rollback in pull mode; bounded by the ring buffer's retained tail history in push mode)
+    /// until the system
     /// resumes playback or the caller invokes [`AudioOutput::play`](super::AudioOutput::play),
     /// [`AudioOutput::pause`](super::AudioOutput::pause), or
     /// [`AudioOutput::flush`](super::AudioOutput::flush).
