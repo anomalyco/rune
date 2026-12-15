@@ -303,6 +303,7 @@ impl Presented {
             || rt.paint.shader_clocks_active()
             || rt.paint.videos_active()
             || rt.paint.animated_icons()
+            || rt.tooltip_fading()
             || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
@@ -807,3 +808,6 @@ mod surface_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "presented_tests.rs"]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "presented_tooltip_fade_tests.rs"]
+mod tooltip_fade_tests;

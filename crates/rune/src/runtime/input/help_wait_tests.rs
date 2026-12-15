@@ -540,3 +540,142 @@ fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_a
     assert_eq!(reduced.wake_deadline(), None, "reduced motion must not arm tooltip fade wakes");
     assert!(!reduced.core().tooltip_waiting());
 }
+
+#[test]
+fn tooltip_fading_cross_fade_focus_time_scale_and_reduced_motion_advance_digest_without_stale_wakes() {
+    use crate::{Key, KeyEvent, Mods};
+
+    // 1. Skip-delay cross-fade (A -> B with constant instances.len()): overlay-only ticks advance
+    //    paint_count() & instances_digest_key() while keeping build_gen constant and clearing all wakes.
+    fn cross_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.help_look(HelpLook::system(false).delay(0.5).skip_delay(0.5).fade(0.1, 0.1, 1.0));
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("a").size(160.0, 32.0).help("Alpha tip"))
+            .child(el().key("b").size(160.0, 32.0).help("Bravo tip"))
+    }
+
+    let mut cross = Runtime::new((), cross_view, (400.0, 200.0), Env::new(false, 1.0));
+    cross.frame(0.0);
+    cross.pointer_move(40.0, 16.0);
+    cross.frame(0.01);
+    cross.frame(0.50);
+    assert_eq!(cross.help_tooltip().map(|(t, _)| t), Some("Alpha tip"));
+    cross.frame(0.12);
+    assert!(!cross.core().tooltip_fading());
+    assert_eq!(cross.core().motion.loop_wake(), None);
+
+    // Move to B within skip_delay: A starts fading out under B fading in.
+    cross.pointer_move(40.0, 48.0);
+    assert!(!cross.frame(1.0 / 60.0));
+    assert_eq!(cross.help_tooltip().map(|(t, _)| t), Some("Bravo tip"));
+    assert!(cross.core().tooltip_fading(), "skip-delay cross-fade must report tooltip_fading()");
+
+    let cross_len = cross.instances.len();
+    let cross_build_gen = cross.tree.build_gen;
+    let mut prev_key = cross.core().instances_digest_key();
+    for step in 1..=4u64 {
+        let paint_before = cross.core().paint_count();
+        assert!(!cross.frame(1.0 / 60.0));
+        assert_eq!(cross.instances.len(), cross_len, "step {step}: cross-fade keeps constant instances.len()");
+        assert_eq!(cross.tree.build_gen, cross_build_gen, "step {step}: cross-fade stays overlay-only");
+        assert_eq!(cross.core().paint_count(), paint_before + 1);
+        let key = cross.core().instances_digest_key();
+        assert_ne!(key, prev_key, "step {step}: cross-fade must advance instances_digest_key()");
+        prev_key = key;
+        assert!(cross.core().tooltip_fading());
+    }
+    cross.frame(0.05);
+    assert_eq!(cross.tree.build_gen, cross_build_gen);
+    assert!(!cross.core().tooltip_fading());
+    assert_eq!(cross.core().motion.loop_wake(), None, "settled cross-fade leaves zero stale loop_wake");
+    assert_eq!(cross.wake_deadline(), None);
+
+    // 2. Keyboard focus (`HelpLook::on_focus(true)`) opens with fade, advances paint_count(), and settles cleanly.
+    fn focus_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.help_look(HelpLook::system(false).on_focus(true).fade(0.1, 0.1, 1.0));
+        el().w_full().h_full().child(
+            el().key("save")
+                .size(80.0, 28.0)
+                .focusable(true)
+                .help("Save document"),
+        )
+    }
+
+    let mut focused = Runtime::new((), focus_view, (320.0, 200.0), Env::new(false, 1.0));
+    focused.frame(0.0);
+    focused.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    assert!(!focused.frame(1.0 / 60.0));
+    assert_eq!(focused.help_tooltip().map(|(t, _)| t), Some("Save document"));
+    assert!(focused.core().tooltip_fading(), "on_focus(true) tooltip fade must report tooltip_fading()");
+
+    let focus_build_gen = focused.tree.build_gen;
+    let focus_paint0 = focused.core().paint_count();
+    let focus_key0 = focused.core().instances_digest_key();
+    assert!(!focused.frame(0.04));
+    assert_eq!(focused.tree.build_gen, focus_build_gen);
+    assert_eq!(focused.core().paint_count(), focus_paint0 + 1);
+    assert_ne!(focused.core().instances_digest_key(), focus_key0);
+    assert!(focused.core().tooltip_fading());
+
+    assert!(!focused.frame(0.08));
+    assert_eq!(focused.tree.build_gen, focus_build_gen);
+    assert!(!focused.core().tooltip_fading());
+    assert_eq!(focused.core().motion.loop_wake(), None);
+    assert_eq!(focused.wake_deadline(), None);
+
+    // 3. `Cx::time_scale(0.0)` still fades on the runtime clock, reports tooltip_fading(), and clears wakes on settle.
+    fn paused_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.time_scale(0.0);
+        cx.help_look(HelpLook::system(false).delay(0.5).fade(0.1, 0.1, 1.0));
+        col()
+            .size(320.0, 160.0)
+            .child(el().key("btn").size(120.0, 32.0).help("Paused time tooltip"))
+    }
+
+    let mut paused = Runtime::new((), paused_view, (320.0, 160.0), Env::new(false, 1.0));
+    paused.frame(0.0);
+    paused.pointer_move(40.0, 16.0);
+    paused.frame(0.01);
+    assert!(!paused.frame(0.50));
+    assert_eq!(paused.help_tooltip().map(|(t, _)| t), Some("Paused time tooltip"));
+    assert!(paused.core().tooltip_fading(), "tooltip_fading() stays true under time_scale(0.0)");
+    assert!(paused.core().motion.loop_wake().is_some());
+
+    let paused_build_gen = paused.tree.build_gen;
+    let paused_paint0 = paused.core().paint_count();
+    assert!(!paused.frame(0.04));
+    assert_eq!(paused.tree.build_gen, paused_build_gen);
+    assert_eq!(paused.core().paint_count(), paused_paint0 + 1);
+    assert!(paused.core().tooltip_fading());
+
+    assert!(!paused.frame(0.08));
+    assert_eq!(paused.tree.build_gen, paused_build_gen);
+    assert!(!paused.core().tooltip_fading());
+    assert_eq!(paused.core().motion.loop_wake(), None);
+    assert_eq!(paused.wake_deadline(), None);
+
+    // 4. Toggling `reduced_motion(true)` mid-fade clears tooltip_fading() and leaves zero stale loop_wake.
+    fn toggle_view(reduced: &bool, cx: &mut Cx<bool>) -> El {
+        cx.reduced_motion(*reduced);
+        cx.help_look(HelpLook::system(false).delay(0.5).fade(0.1, 0.1, 1.0));
+        col()
+            .size(320.0, 160.0)
+            .child(el().key("btn").size(120.0, 32.0).help("Reduced motion tooltip"))
+    }
+
+    let mut toggled = Runtime::new(false, toggle_view, (320.0, 160.0), Env::new(false, 1.0));
+    toggled.frame(0.0);
+    toggled.pointer_move(40.0, 16.0);
+    toggled.frame(0.01);
+    toggled.frame(0.50);
+    assert!(toggled.core().tooltip_fading());
+    assert!(toggled.core().motion.loop_wake().is_some());
+
+    toggled.state = true;
+    toggled.invalidate();
+    toggled.frame(1.0 / 60.0);
+    assert!(!toggled.core().tooltip_fading(), "reduced_motion(true) must clear tooltip_fading()");
+    assert_eq!(toggled.core().motion.loop_wake(), None, "reduced_motion(true) must leave zero stale loop_wake");
+    assert_eq!(toggled.wake_deadline(), None);
+}

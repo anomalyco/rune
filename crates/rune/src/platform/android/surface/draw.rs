@@ -481,6 +481,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         let rt = self.rt.core();
         let keep_ticking = info.animating
             || comp_animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
@@ -785,6 +786,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             .as_micros()
             .saturating_sub(self.acquire_dur.as_micros()) as u64;
         let keep_ticking = info.animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()

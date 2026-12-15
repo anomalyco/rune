@@ -307,6 +307,14 @@ impl RuntimeCore {
         self.pointer.tooltip_waiting(self.clock, fade)
     }
 
+    /// Whether a Rune-drawn tooltip is actively fading in or out and needs display-rate frames.
+    #[inline]
+    pub(crate) fn tooltip_fading(&self) -> bool {
+        !self.reduced_motion
+            && !self.pointer.native_help(self.commit.defaults.help.is_some())
+            && self.pointer.tooltip_fading(self.clock, self.help_look().fade)
+    }
+
     /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
     fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
         let open = match decode_help(link) {
