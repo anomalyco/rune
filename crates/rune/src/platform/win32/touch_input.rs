@@ -35,16 +35,34 @@ const SUBCLASS: usize = 0x5255_4e54; // "RUNT"
 /// `UserInteractionMode`, so redraws only re-query `GetSystemMetrics` after a real posture change.
 static TABLET_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
 
-const MAX_ACTIVE_POINTERS: usize = 32;
+const MAX_TRACKED_POINTERS: usize = 32;
+
+/// Live Win32 pointer message currently dispatching on this thread.
+/// `pointer_id` is `Some(id)` for `WM_POINTER*` and `None` for `WM_TOUCH` or test overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CurrentPointerMessage {
+    pointer_id: Option<u32>,
+    kind: MessagePointerKind,
+}
+
+/// Per-`pointer_id` active and buffered-terminal source cache so re-entrant/buffered
+/// `WM_POINTER*` events never inherit another live pointer's source.
+struct PointerKindTable {
+    active: Vec<(u32, MessagePointerKind)>,
+    pending_terminal: Vec<(u32, MessagePointerKind)>,
+}
+
+impl PointerKindTable {
+    const fn new() -> Self {
+        Self { active: Vec::new(), pending_terminal: Vec::new() }
+    }
+}
 
 thread_local! {
     /// Pointer source of the Win32 touch/pointer message currently dispatching on this thread.
-    static CURRENT_POINTER: Cell<Option<MessagePointerKind>> = const { Cell::new(None) };
-    /// Active `pointer_id -> MessagePointerKind` cache so `WM_POINTERCAPTURECHANGED` and
-    /// `WM_POINTERUP` still resolve pen vs touch even if `GetPointerType` has retired the ID.
-    static ACTIVE_POINTERS: RefCell<Vec<(u32, MessagePointerKind)>> = const { RefCell::new(Vec::new()) };
-    /// Fallback `(pointer_id, kind)` for a terminal pointer message buffered past `DefSubclassProc`.
-    static LAST_ENDED_POINTER: Cell<Option<(u32, MessagePointerKind)>> = const { Cell::new(None) };
+    static CURRENT_POINTER: Cell<Option<CurrentPointerMessage>> = const { Cell::new(None) };
+    /// Per-`pointer_id` active and pending-terminal pointer sources on this thread.
+    static POINTER_KINDS: RefCell<PointerKindTable> = const { RefCell::new(PointerKindTable::new()) };
 }
 
 /// Snapshot of Win32 system metrics relevant to primary touch posture.
@@ -157,10 +175,17 @@ fn remember_pointer_kind(
         *existing = kind;
         return;
     }
-    if cache.len() >= MAX_ACTIVE_POINTERS {
+    if cache.len() >= MAX_TRACKED_POINTERS {
         cache.remove(0);
     }
     cache.push((pointer_id, kind));
+}
+
+fn find_pointer_kind(
+    cache: &[(u32, MessagePointerKind)],
+    pointer_id: u32,
+) -> Option<MessagePointerKind> {
+    cache.iter().find(|(pid, _)| *pid == pointer_id).map(|&(_, kind)| kind)
 }
 
 fn take_pointer_kind(
@@ -168,6 +193,15 @@ fn take_pointer_kind(
     pointer_id: u32,
 ) -> Option<MessagePointerKind> {
     cache.iter().position(|(pid, _)| *pid == pointer_id).map(|idx| cache.swap_remove(idx).1)
+}
+
+fn pointer_input_type_to_kind(input_type: Option<POINTER_INPUT_TYPE>) -> Option<MessagePointerKind> {
+    match input_type {
+        Some(PT_TOUCH) => Some(MessagePointerKind::Touch),
+        Some(PT_PEN) => Some(MessagePointerKind::Pen),
+        Some(PT_MOUSE) | Some(PT_TOUCHPAD) => Some(MessagePointerKind::Hover),
+        _ => None,
+    }
 }
 
 /// Classifies a Win32 message into its pointer source, calling `query_pointer_type` with the
@@ -181,40 +215,67 @@ pub(crate) fn classify_win32_message(
         WM_TOUCH => Some(MessagePointerKind::Touch),
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
             let pointer_id = (wparam & 0xFFFF) as u32;
-            match query_pointer_type(pointer_id) {
-                Some(PT_TOUCH) => Some(MessagePointerKind::Touch),
-                Some(PT_PEN) => Some(MessagePointerKind::Pen),
-                Some(PT_MOUSE) | Some(PT_TOUCHPAD) => Some(MessagePointerKind::Hover),
-                _ => None,
-            }
+            pointer_input_type_to_kind(query_pointer_type(pointer_id))
         }
         _ => None,
     }
 }
 
-/// Stateful classifier that caches active `WM_POINTER*` sources by `pointer_id` so
-/// `WM_POINTERCAPTURECHANGED` and `WM_POINTERUP` retain pen vs touch identity even if Windows
-/// has already retired `pointer_id` from `GetPointerType`.
-pub(crate) fn classify_win32_message_with_cache(
+fn classify_win32_message_with_table(
     message: u32,
     wparam: usize,
     query_pointer_type: impl FnOnce(u32) -> Option<POINTER_INPUT_TYPE>,
-    cache: &mut Vec<(u32, MessagePointerKind)>,
+    table: &mut PointerKindTable,
 ) -> Option<MessagePointerKind> {
     let kind = classify_win32_message(message, wparam, query_pointer_type);
     let pointer_id = (wparam & 0xFFFF) as u32;
     match message {
         WM_POINTERDOWN | WM_POINTERUPDATE => {
             if let Some(k) = kind {
-                remember_pointer_kind(cache, pointer_id, k);
+                take_pointer_kind(&mut table.pending_terminal, pointer_id);
+                remember_pointer_kind(&mut table.active, pointer_id, k);
             }
             kind
         }
         WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            let cached = take_pointer_kind(cache, pointer_id);
-            kind.or(cached)
+            let cached = take_pointer_kind(&mut table.active, pointer_id);
+            let resolved = kind.or(cached);
+            if let Some(k) = resolved {
+                remember_pointer_kind(&mut table.pending_terminal, pointer_id, k);
+            }
+            resolved
         }
         _ => kind,
+    }
+}
+
+fn resolve_pointer_kind_for(
+    pid: u32,
+    query_pointer_type: impl FnOnce(u32) -> Option<POINTER_INPUT_TYPE>,
+) -> Option<MessagePointerKind> {
+    let current = CURRENT_POINTER.get();
+    if let Some(CurrentPointerMessage { pointer_id: Some(live_id), kind }) = current {
+        if live_id == pid {
+            POINTER_KINDS.with(|table| {
+                take_pointer_kind(&mut table.borrow_mut().pending_terminal, pid);
+            });
+            return Some(kind);
+        }
+    }
+    let cached = POINTER_KINDS.with(|table| {
+        let mut table = table.borrow_mut();
+        take_pointer_kind(&mut table.pending_terminal, pid)
+            .or_else(|| find_pointer_kind(&table.active, pid))
+    });
+    if let Some(kind) = cached {
+        return Some(kind);
+    }
+    match current {
+        Some(CurrentPointerMessage { pointer_id: None, kind }) => Some(kind),
+        Some(CurrentPointerMessage { pointer_id: Some(_), .. }) => {
+            pointer_input_type_to_kind(query_pointer_type(pid))
+        }
+        None => None,
     }
 }
 
@@ -418,21 +479,7 @@ pub(crate) fn current_touch_telemetry(
     input_scale: f32,
 ) -> (PrimaryPointer, crate::el::PointerTelemetry) {
     let pid = touch_id as u32;
-    let active_kind = CURRENT_POINTER.get();
-    if active_kind.is_some()
-        && LAST_ENDED_POINTER.get().is_some_and(|(ended_id, _)| ended_id == pid)
-    {
-        LAST_ENDED_POINTER.set(None);
-    }
-    let resolved_kind = active_kind.or_else(|| {
-        LAST_ENDED_POINTER
-            .get()
-            .filter(|(ended_id, _)| *ended_id == pid)
-            .map(|(_, kind)| {
-                LAST_ENDED_POINTER.set(None);
-                kind
-            })
-    });
+    let resolved_kind = resolve_pointer_kind_for(pid, query_pointer_type);
     let primary = resolved_kind.map_or(PrimaryPointer::Touch, MessagePointerKind::primary_pointer);
     let telemetry = match resolved_kind {
         Some(MessagePointerKind::Pen) => {
@@ -495,10 +542,35 @@ pub(crate) fn with_current_touch_info_for_test<R>(info: Option<RawTouchInfo>, f:
 
 #[cfg(test)]
 pub(crate) fn with_current_pointer_for_test<R>(kind: Option<MessagePointerKind>, f: impl FnOnce() -> R) -> R {
-    let prev = CURRENT_POINTER.replace(kind);
+    let prev = CURRENT_POINTER.replace(kind.map(|k| CurrentPointerMessage { pointer_id: None, kind: k }));
     let out = f();
     CURRENT_POINTER.set(prev);
     out
+}
+
+/// Scopes Win32 pointer-source tracking around a `WM_TOUCH` / `WM_POINTER*` dispatch.
+pub(crate) fn with_win32_pointer_message<R>(
+    message: u32,
+    wparam: usize,
+    query_pointer_type: impl FnOnce(u32) -> Option<POINTER_INPUT_TYPE>,
+    dispatch: impl FnOnce() -> R,
+) -> Option<R> {
+    let kind = POINTER_KINDS.with(|table| {
+        classify_win32_message_with_table(
+            message,
+            wparam,
+            query_pointer_type,
+            &mut table.borrow_mut(),
+        )
+    })?;
+    let pointer_id = match message {
+        WM_TOUCH => None,
+        _ => Some((wparam & 0xFFFF) as u32),
+    };
+    let outer = CURRENT_POINTER.replace(Some(CurrentPointerMessage { pointer_id, kind }));
+    let result = dispatch();
+    CURRENT_POINTER.set(outer);
+    Some(result)
 }
 
 /// Subclasses `window` to track the Win32 pointer source across `WM_TOUCH` / `WM_POINTER*`
@@ -522,22 +594,10 @@ unsafe extern "system" fn subclass(
     _: usize,
     _: usize,
 ) -> LRESULT {
-    let kind = ACTIVE_POINTERS.with(|cache| {
-        classify_win32_message_with_cache(
-            message,
-            wparam,
-            query_pointer_type,
-            &mut cache.borrow_mut(),
-        )
-    });
-    if let Some(kind) = kind {
-        if matches!(message, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
-            LAST_ENDED_POINTER.set(Some(((wparam & 0xFFFF) as u32, kind)));
-        }
-        let outer = CURRENT_POINTER.replace(Some(kind));
+    if let Some(result) = with_win32_pointer_message(message, wparam, query_pointer_type, || {
         // SAFETY: forwards to the next procedure in this window's subclass chain.
-        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
-        CURRENT_POINTER.set(outer);
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }) {
         return result;
     }
     if message == WM_SETTINGCHANGE {
