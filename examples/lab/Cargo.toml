@@ -8,26 +8,13 @@ license.workspace = true
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
 rune-motion = { workspace = true }
 rune-fx = { workspace = true }
+rune-gpu = { workspace = true }
 rune-light = { workspace = true }
-wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { workspace = true, features = ["metal"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 rune-core = { workspace = true }
-rune-gpu = { workspace = true }
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, features = ["webgpu"] }
 
 [lints]
 workspace = true

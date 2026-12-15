@@ -445,14 +445,14 @@ fn keyboard_touch_accesskit_and_labels_drive_the_default_link_menu() {
     let tree = rt.accessibility_tree();
     let href_node = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("doc-42")).expect("doc-42 a11y node");
     assert_eq!(href_node.1.url(), Some("https://example.com/doc-42"));
-    assert!(href_node.1.supports_action(accesskit::Action::ShowContextMenu));
+    assert!(href_node.1.supports_action(rune_a11y::Action::ShowContextMenu));
     let opaque_node = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("internal-key")).expect("opaque a11y node");
     assert_eq!(opaque_node.1.url(), None);
-    assert!(!opaque_node.1.supports_action(accesskit::Action::ShowContextMenu));
+    assert!(!opaque_node.1.supports_action(rune_a11y::Action::ShowContextMenu));
 
-    let req = accesskit::ActionRequest {
-        action: accesskit::Action::ShowContextMenu,
-        target_tree: accesskit::TreeId::ROOT,
+    let req = rune_a11y::ActionRequest {
+        action: rune_a11y::Action::ShowContextMenu,
+        target_tree: rune_a11y::TreeId::ROOT,
         target_node: href_node.0,
         data: None,
     };
@@ -517,15 +517,15 @@ fn accesskit_and_context_menu_reject_unsafe_href_and_id_schemes() {
 
     // Safe https: and mailto: URLs resolve and expose ShowContextMenu.
     assert_eq!(node_of("doc-ok").url(), Some("https://example.com/ok"));
-    assert!(node_of("doc-ok").supports_action(accesskit::Action::ShowContextMenu));
+    assert!(node_of("doc-ok").supports_action(rune_a11y::Action::ShowContextMenu));
     assert_eq!(node_of("mailto:hi@example.com").url(), Some("mailto:hi@example.com"));
-    assert!(node_of("mailto:hi@example.com").supports_action(accesskit::Action::ShowContextMenu));
+    assert!(node_of("mailto:hi@example.com").supports_action(rune_a11y::Action::ShowContextMenu));
 
     // Unsafe javascript:/file: hrefs and ids expose neither AccessKit url nor ShowContextMenu.
     for id in ["bad-js", "bad-file", "file:///etc/shadow", "https://example.com/fallback"] {
         let node = node_of(id);
         assert_eq!(node.url(), None, "unsafe link {id} must not expose AccessKit url");
-        assert!(!node.supports_action(accesskit::Action::ShowContextMenu), "unsafe link {id} must not expose ShowContextMenu");
+        assert!(!node.supports_action(rune_a11y::Action::ShowContextMenu), "unsafe link {id} must not expose ShowContextMenu");
 
         let (x, y) = center(link_box(&rt, id));
         rt.secondary_down(x, y);

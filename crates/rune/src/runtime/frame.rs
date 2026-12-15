@@ -173,6 +173,7 @@ impl RuntimeCore {
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || self.paint.fast.image_resume_pending
     }
@@ -251,6 +252,9 @@ impl RuntimeCore {
     }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
+    }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.paint.effect_backdrops()
     }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {

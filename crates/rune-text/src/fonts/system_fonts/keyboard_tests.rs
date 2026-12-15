@@ -8,9 +8,9 @@ use super::tests::make_test_font;
 
 fn register_font(ts: &mut TextSystem, bytes: Vec<u8>) {
     crate::fonts::system_fonts::register_blob(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &mut ts.family_aliases,
-        parley::fontique::Blob::new(std::sync::Arc::new(bytes)),
+        crate::fonts::blob::FontBlob::from_vec(bytes),
     );
     ts.fallbacks.clear_color_family_cache();
 }
@@ -170,9 +170,9 @@ fn monospace_only_symbol_fallback_does_not_loop_or_load_math() {
     assert!(ts.math.is_none(), "keyboard symbol covered by symbol/sans fallback must not load math");
 
     let cov_ids = ts.keyboard_coverage_ids(false);
-    let mut cov = super::coverage::FamilyCoverage::from_ids(cov_ids, parley::fontique::Attributes::default());
-    assert!(cov.covers(&mut ts.font_cx, '⌤'), "keyboard_coverage_ids must include loaded monospace symbol fallback");
-    assert!(cov.covers(&mut ts.font_cx, '⇥'), "keyboard_coverage_ids must include Inter for ⇥");
+    let mut cov = super::coverage::FamilyCoverage::from_ids(cov_ids, crate::fonts::locale::Attributes::default());
+    assert!(cov.covers(&ts.fonts, '⌤'), "keyboard_coverage_ids must include loaded monospace symbol fallback");
+    assert!(cov.covers(&ts.fonts, '⇥'), "keyboard_coverage_ids must include Inter for ⇥");
 }
 
 #[cfg(target_os = "macos")]

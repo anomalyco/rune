@@ -20,35 +20,35 @@ fn draw_into_format(
     gpu: &Gpu,
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) {
     renderer.prepare(&gpu.device, &gpu.queue, draws, (4, 4));
     for d in draws {
         assert_eq!(d.surface.last_error(), None);
     }
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("extra format target"),
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.encode_waits(&mut encoder);
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("extra format draw"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             timestamp_writes: renderer.timestamp_writes(),
@@ -59,12 +59,12 @@ fn draw_into_format(
         }
     }
     renderer.submit(&gpu.queue, encoder);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 #[test]
 fn dedup_extra_formats_drops_primary_and_duplicates_in_order() {
-    let primary = wgpu::TextureFormat::Bgra8Unorm;
+    let primary = rune_gpu::TextureFormat::Bgra8Unorm;
     assert!(dedup_extra_formats(primary, &[]).is_empty());
     assert!(dedup_extra_formats(primary, &[primary, primary]).is_empty());
     assert_eq!(
@@ -72,26 +72,26 @@ fn dedup_extra_formats_drops_primary_and_duplicates_in_order() {
             primary,
             &[
                 primary,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                wgpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba8UnormSrgb,
+                rune_gpu::TextureFormat::Rgba16Float,
                 primary,
-                wgpu::TextureFormat::Rgba8Unorm,
+                rune_gpu::TextureFormat::Rgba8Unorm,
             ],
         ),
         vec![
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            rune_gpu::TextureFormat::Rgba8Unorm,
         ],
     );
 }
 
 fn build_precompiles_deduplicated_extra_formats_on(gpu: Gpu) {
     let primary = OFFSCREEN_FORMAT;
-    let extra_a = wgpu::TextureFormat::Rgba16Float;
-    let extra_b = wgpu::TextureFormat::Bgra8Unorm;
-    let late = wgpu::TextureFormat::Rgba8Unorm;
+    let extra_a = rune_gpu::TextureFormat::Rgba16Float;
+    let extra_b = rune_gpu::TextureFormat::Bgra8Unorm;
+    let late = rune_gpu::TextureFormat::Rgba8Unorm;
 
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let building = SurfaceRenderer::build(
@@ -173,7 +173,7 @@ fn build_with_no_extra_formats_keeps_extra_empty() {
 fn finish_returns_none_while_empty_and_recovers_when_worker_disconnects() {
     let Some(gpu) = Gpu::headless_wgpu() else { return };
     let primary = OFFSCREEN_FORMAT;
-    let extra = wgpu::TextureFormat::Rgba16Float;
+    let extra = rune_gpu::TextureFormat::Rgba16Float;
     let (built_tx, built_rx) = std::sync::mpsc::sync_channel(1);
     let (punch_tx, punch_rx) = std::sync::mpsc::sync_channel(1);
     let building = Building {

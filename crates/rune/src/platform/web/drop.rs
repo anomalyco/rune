@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use wasm_bindgen::{JsValue, prelude::*};
-use winit::window::Window;
+use rune_window::window::Window;
 
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::file_dialog::FileHandle;

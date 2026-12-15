@@ -9,27 +9,27 @@ use rune_light::{Gi, Glass, GlassRenderer, GlassSettings, Light, LightRenderer, 
 
 const W: u32 = 2560;
 const H: u32 = 1600;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8Unorm;
 
 fn main() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).expect("adapter");
     let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("device");
     let view = |format| {
         device
-            .create_texture(&wgpu::TextureDescriptor {
+            .create_texture(&rune_gpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&Default::default())
     };
-    let (base, text, target, out) = (view(wgpu::TextureFormat::Rgba16Float), view(wgpu::TextureFormat::Rgba16Float), view(FORMAT), view(FORMAT));
+    let (base, text, target, out) = (view(rune_gpu::TextureFormat::Rgba16Float), view(rune_gpu::TextureFormat::Rgba16Float), view(FORMAT), view(FORMAT));
     let lights = [Light::point(400.0, 300.0, 200.0), Light::point(1800.0, 900.0, 160.0)];
     let prims = |n: usize| -> Vec<Prim> {
         (0..n).map(|i| Prim::rect((i % 20) as f32 * 120.0, (i / 20) as f32 * 60.0, 100.0, 44.0).radius(10.0).raised(6.0)).collect()
@@ -37,9 +37,9 @@ fn main() {
     let small = prims(16);
     let big = prims(300);
     let scene = |prims, gi| Scene { prims, lights: &lights, settings: Settings { gi, ..Settings::default() }, emission: None };
-    let finish = |encoder: wgpu::CommandEncoder| {
+    let finish = |encoder: rune_gpu::CommandEncoder| {
         queue.submit([encoder.finish()]);
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     };
     let median = |mut v: Vec<f64>| {
         v.sort_unstable_by(f64::total_cmp);
@@ -108,13 +108,13 @@ fn main() {
             fx.blur_backdrop(&device, &queue, &mut encoder, &base, i);
         }
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

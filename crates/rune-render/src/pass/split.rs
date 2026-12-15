@@ -213,27 +213,57 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         size: [u32; 2],
         in_layer: bool,
         scissor: [u32; 4],
+        copy: Option<&[[f32; 4]]>,
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
-        let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
-            let site = EffectSite {
-                index: at,
-                instance,
-                mark: crate::effect_mark(instance),
-                data: instance.uv,
-                scale: instance.params[3],
-                opacity: instance.fill[3],
-                slant: instance.border[2],
-                format,
-                origin,
-                size,
-                scissor,
-                in_layer,
-                srgb_blend: renderer.srgb_blend,
-                backdrop: Some(&bd.view),
-                fade_stops: renderer.fade_stops,
-            };
-            hook(EffectPhase::Backdrop(encoder), &site);
+        self.split_for_backdrop_batch(
+            renderer,
+            &[(at, instance, scissor)],
+            format,
+            origin,
+            size,
+            in_layer,
+            copy,
+            hook,
+        )
+    }
+
+    /// Ends the pass once, copies `copy` (or the full target when `None`) into the pooled
+    /// backdrop of `format`, invokes `EffectPhase::Backdrop(encoder)` for every slot in `slots`
+    /// in painter order, and re-opens the pass with `LoadOp::Load`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_for_backdrop_batch<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        slots: &[(u32, &Instance, [u32; 4])],
+        format: wgpu::TextureFormat,
+        origin: [f32; 2],
+        size: [u32; 2],
+        in_layer: bool,
+        copy: Option<&[[f32; 4]]>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) -> Option<&'r wgpu::TextureView> {
+        let bd = self.split(renderer, format, origin, size, in_layer, copy, |encoder, bd| {
+            for &(at, instance, scissor) in slots {
+                let site = EffectSite {
+                    index: at,
+                    instance,
+                    mark: crate::effect_mark(instance),
+                    data: instance.uv,
+                    scale: instance.params[3],
+                    opacity: instance.fill[3],
+                    slant: instance.border[2],
+                    format,
+                    origin,
+                    size,
+                    scissor,
+                    in_layer,
+                    srgb_blend: renderer.srgb_blend,
+                    backdrop: Some(&bd.view),
+                    fade_stops: renderer.fade_stops,
+                };
+                hook(EffectPhase::Backdrop(encoder), &site);
+            }
         })?;
         Some(&bd.view)
     }

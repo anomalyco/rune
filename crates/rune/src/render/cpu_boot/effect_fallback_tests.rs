@@ -518,6 +518,7 @@ fn effect_slot_partial_eq_tracks_fallback_and_preserves_nan_payload() {
             border_width: 1.0,
             border_color: Color::WHITE,
         }),
+        ..EffectSlot::default()
     };
     assert_eq!(base, base, "NaN-packed effect_data with same fallback stays equal");
 

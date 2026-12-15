@@ -1,7 +1,7 @@
 //! Headless tests for `AutoComplete` and `El::auto_complete` across AccessKit,
 //! `accessibility_json()`, incremental updates, anchored popup modals, and the web DOM mirror.
 
-use accesskit::{AutoComplete as AkAutoComplete, HasPopup as AkHasPopup, Role};
+use rune_a11y::{AutoComplete as AkAutoComplete, HasPopup as AkHasPopup, Role};
 use serde_json::{Value, json};
 
 use crate::edit::{Key, TextEdit};

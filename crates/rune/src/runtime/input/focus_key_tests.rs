@@ -559,7 +559,7 @@ fn keyboard_focus_only_click_runs_on_press_without_taking_focus() {
 
 #[test]
 fn keyboard_focus_only_stays_reachable_by_tab_modal_and_a11y() {
-    use accesskit::{Action as Ak, ActionRequest, TreeId};
+    use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 
     let mut rt = Runtime::new(KbdOnlyState::default(), kbd_only_view, (300.0, 360.0), Env::new(true, 1.0));
     rt.set_tab_visits_controls(true);
@@ -631,7 +631,7 @@ fn keyboard_focus_only_stays_reachable_by_tab_modal_and_a11y() {
 
 #[test]
 fn disabled_text_inputs_cannot_take_focus_edit_or_show_text_cursor() {
-    use accesskit::{Action as Ak, ActionRequest, TreeId};
+    use rune_a11y::{Action as Ak, ActionRequest, TreeId};
     use crate::{Cursor, TextEdit, TextStyle, text_input};
 
     struct State {

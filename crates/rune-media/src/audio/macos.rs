@@ -8,6 +8,7 @@
 //! default-device handoff via [`super::SinkError::Rebind`].
 
 use super::apple::open_audio_queue;
+use super::coreaudio::MACOS_AUDIO_QUEUE_BUFFERS;
 use super::coreaudio_hal::{
     K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE, K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
     default_device_id, read_output_device_timing, read_stream_channels,
@@ -40,7 +41,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         }
     }
 
-    open_audio_queue(spec, rate, channels, timing, |signal| {
+    open_audio_queue(spec, rate, channels, timing, MACOS_AUDIO_QUEUE_BUFFERS, |signal| {
         register_default_output_listener(signal).map(|listener| Box::new(listener) as Box<dyn Send>)
     })
 }

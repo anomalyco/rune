@@ -5,7 +5,7 @@
 //! `AVAudioSessionCategoryPlayAndRecord` voice session, reference-counts active playback leases so
 //! the session deactivates cleanly on final drop or open failure without disturbing voice,
 //! negotiates sample rate and channel count from `AVAudioSession`, feeds `IOBufferDuration` and
-//! `outputLatency` into [`CoreAudioOutputTiming`] / [`super::coreaudio::plan_coreaudio_pool`],
+//! `outputLatency` into [`CoreAudioOutputTiming`] / [`super::coreaudio::plan_coreaudio_pool_for`],
 //! opens a shared [`super::apple`] `AudioQueue` output sink, and registers `NSNotificationCenter`
 //! observers for route changes, interruptions, and media-services resets (unregistered cleanly on
 //! `Drop`).
@@ -13,7 +13,7 @@
 #![allow(unsafe_code)]
 
 use super::apple::{QueueSignal, RebindReason, open_audio_queue};
-use super::coreaudio::{CoreAudioOutputTiming, timing_from_ios_session};
+use super::coreaudio::{CoreAudioOutputTiming, IOS_AUDIO_QUEUE_BUFFERS, timing_from_ios_session};
 use super::{
     AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE, OpenedSink,
     ReopenSpec,
@@ -390,7 +390,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         }
     }
 
-    open_audio_queue(spec, rate, channels, session.timing, move |signal| {
+    open_audio_queue(spec, rate, channels, session.timing, IOS_AUDIO_QUEUE_BUFFERS, move |signal| {
         let observers = IosSessionObservers::new(signal);
         Some(Box::new(IosSessionGuard {
             _observers: observers,

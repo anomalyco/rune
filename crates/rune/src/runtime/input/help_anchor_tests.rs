@@ -104,7 +104,7 @@ fn el_help_anchor_applies_to_keyboard_focus_and_a11y_bounds() {
         "keyboard tooltip sits 6 pt above face ({}), not hit ({}): tip {tip:?}", face[1], hit[1]);
 
     let update = rt.a11y_update().expect("a11y update emitted");
-    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Tooltip).expect("Tooltip a11y node");
+    let tip_node = update.nodes.iter().find(|(_, n)| n.role() == rune_a11y::Role::Tooltip).expect("Tooltip a11y node");
     let bounds = tip_node.1.bounds().expect("Tooltip bounds");
     assert!((bounds.y1 - (face[1] - 6.0) as f64).abs() < 0.5,
         "a11y tooltip bounds match face anchor: {bounds:?}, face {face:?}");

@@ -210,9 +210,8 @@ fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
 
 #[test]
 fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
-    use std::sync::Arc;
 
-    use parley::fontique::Blob;
+    use crate::fonts::blob::FontBlob as Blob;
 
     use crate::fonts::system_fonts::register_blob;
     use crate::fonts::system_fonts::tests::make_test_font;
@@ -237,7 +236,7 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     }
 
     let mut ts = TextSystem::new_local(&[], ("KeycapTest", "KeycapTest"));
-    register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, Blob::new(Arc::new(font_bytes)));
+    register_blob(&mut ts.fonts, &mut ts.family_aliases, Blob::from_vec(font_bytes));
     ts.apply_emoji_family(Some("KeycapTest"));
 
     let text = "1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}";
@@ -367,9 +366,8 @@ fn append_sbix_png_strike(font_bytes: &[u8], ppem: u16, glyphs: &[(u16, u32, u32
 
 #[test]
 fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
-    use std::sync::Arc;
 
-    use parley::fontique::Blob;
+    use crate::fonts::blob::FontBlob as Blob;
     use skrifa::Tag;
 
     use super::glyph_x_bounds;
@@ -399,9 +397,9 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 
     let mut ts = TextSystem::new_local(&[], ("BitmapKeycapTest", "BitmapKeycapTest"));
     register_blob(
-        &mut ts.font_cx.collection,
+        &mut ts.fonts,
         &mut ts.family_aliases,
-        Blob::new(Arc::new(font_bytes)),
+        Blob::from_vec(font_bytes),
     );
     ts.apply_emoji_family(Some("BitmapKeycapTest"));
 

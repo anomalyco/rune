@@ -497,6 +497,8 @@ impl AudioOutput {
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
+mod coreaudio_pool_tests;
+#[cfg(test)]
 mod coreaudio_tests;
 #[cfg(test)]
 mod interruption_tests;

@@ -10,7 +10,7 @@ use crate::states::States;
 use crate::{
     BoolHandler, Cx, Drag, DragHandler, EditLens, El, Env, Key, KeyEvent, KeyHandler,
     LayoutHandler, Mods, Phase, Runtime, StateAccess, StepHandler, SwipeEdge, TextEdit, TextStyle,
-    Tx, TxHandler, ValueHandler, accesskit, col, el, text, text_input,
+    Tx, TxHandler, ValueHandler, col, el, text, text_input,
 };
 
 fn element_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::ElementInfo {
@@ -432,7 +432,7 @@ fn non_generic_button_works_across_two_state_types_and_activation_paths() {
     send_key(&mut rt_a, Key::Text(" ".into()));
     assert_eq!(rt_a.state.count, 2);
 
-    assert!(rt_a.accessibility_action("go", accesskit::Action::Click, None));
+    assert!(rt_a.accessibility_action("go", rune_a11y::Action::Click, None));
     rt_a.frame(1.0 / 60.0);
     assert_eq!(rt_a.state.count, 3);
 
@@ -672,8 +672,8 @@ fn non_generic_controls_fire_key_focus_drag_layout_step_and_value_handlers() {
     assert_eq!(rt.state.value, 0.0);
     assert!(rt.accessibility_action(
         "slider",
-        accesskit::Action::SetValue,
-        Some(accesskit::ActionData::NumericValue(37.5)),
+        rune_a11y::Action::SetValue,
+        Some(rune_a11y::ActionData::NumericValue(37.5)),
     ));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.value, 37.5);

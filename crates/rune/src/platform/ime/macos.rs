@@ -129,7 +129,7 @@ fn apply_sync_op(op: MacosImeSyncOp) {
 
 fn install() {
     if HOOKED.load(Ordering::Acquire) { return; }
-    let Some(class) = AnyClass::get(c"WinitView") else { return };
+    let Some(class) = AnyClass::get(c"RuneView") else { return };
     let (Some(kd), Some(it)) = (
         class.instance_method(sel!(keyDown:)),
         class.instance_method(sel!(insertText:replacementRange:)),

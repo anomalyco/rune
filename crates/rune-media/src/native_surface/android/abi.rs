@@ -45,7 +45,7 @@ pub const AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 pub const AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT: u64 = 1 << 14;
 
 /// Inline WGSL fullscreen triangle forcing alpha to `1.0` for `R8G8B8X8_UNORM` direct copies
-/// (paired with `wgpu::ColorWrites::ALPHA` so copied RGB texels stay untouched).
+/// (paired with `rune_gpu::ColorWrites::ALPHA` so copied RGB texels stay untouched).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const ALPHA_FILL_WGSL: &str = "\
 @vertex fn vs_fill(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {\n\
@@ -84,7 +84,7 @@ const _: () = {
     assert!(std::mem::offset_of!(AHardwareBufferDesc, rfu1) == 32);
 };
 
-/// Runtime Vulkan capabilities probed from a Rune `wgpu::Device` for Android `AHardwareBuffer`
+/// Runtime Vulkan capabilities probed from a Rune `rune_gpu::Device` for Android `AHardwareBuffer`
 /// import.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -138,7 +138,7 @@ pub(crate) struct ValidatedAhbDesc {
     pub(crate) size: [u32; 2],
     pub(crate) class: AhbFormatClass,
     pub(crate) surface_format: Format,
-    pub(crate) target_wgpu_format: wgpu::TextureFormat,
+    pub(crate) target_wgpu_format: rune_gpu::TextureFormat,
     pub(crate) default_transfer: Transfer,
     pub(crate) opaque_alpha: bool,
 }
@@ -153,13 +153,13 @@ impl AhbFormatClass {
         }
     }
 
-    /// Pooled `wgpu::TextureFormat` used as the blit/copy target when importing this format class.
-    pub(crate) const fn target_wgpu_format(self) -> wgpu::TextureFormat {
+    /// Pooled `rune_gpu::TextureFormat` used as the blit/copy target when importing this format class.
+    pub(crate) const fn target_wgpu_format(self) -> rune_gpu::TextureFormat {
         match self {
-            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
-            Self::Rgb10a2 | Self::YuvP010 => wgpu::TextureFormat::Rgb10a2Unorm,
+            Self::Rgba16Float => rune_gpu::TextureFormat::Rgba16Float,
+            Self::Rgb10a2 | Self::YuvP010 => rune_gpu::TextureFormat::Rgb10a2Unorm,
             Self::Rgba8 | Self::Rgbx8 | Self::Yuv8 | Self::ExternalOpaque => {
-                wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Rgba8Unorm
             }
         }
     }
@@ -264,15 +264,15 @@ pub(crate) const fn select_ycbcr_linear_filter(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportMode {
     /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
-    /// (`wgpu::TextureUses::RESOURCE`) with zero intermediate copy or blit.
+    /// (`rune_gpu::TextureUses::RESOURCE`) with zero intermediate copy or blit.
     DirectSample {
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
         opaque_alpha: bool,
     },
     /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
-    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `wgpu::Texture`.
+    /// `SAMPLED_IMAGE`: copy into a 3-slot pooled `rune_gpu::Texture`.
     DirectCopy {
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
         opaque_alpha: bool,
     },
     /// External (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`), YCbCr, or non-wgpu RGB
@@ -289,7 +289,7 @@ pub(crate) enum ImportMode {
 pub(crate) struct VulkanAhbFormatInfo {
     pub(crate) is_external: bool,
     pub(crate) external_format: u64,
-    pub(crate) direct_wgpu_format: Option<wgpu::TextureFormat>,
+    pub(crate) direct_wgpu_format: Option<rune_gpu::TextureFormat>,
     pub(crate) is_ycbcr_format: bool,
     pub(crate) has_sampled_image: bool,
     pub(crate) has_sampled_filter_linear: bool,
@@ -297,7 +297,7 @@ pub(crate) struct VulkanAhbFormatInfo {
 }
 
 /// Chooses the lowest-cost legal Vulkan import path for an `AHardwareBuffer`:
-/// 1. [`ImportMode::DirectSample`] when a standard `wgpu::TextureFormat` supports both
+/// 1. [`ImportMode::DirectSample`] when a standard `rune_gpu::TextureFormat` supports both
 ///    `SAMPLED_IMAGE` and `SAMPLED_IMAGE_FILTER_LINEAR` (zero copy, zero blit; `R8G8B8X8_UNORM`
 ///    forces alpha to `1.0` via `VkImageView` component swizzle).
 /// 2. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without

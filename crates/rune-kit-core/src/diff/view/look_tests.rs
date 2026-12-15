@@ -454,3 +454,97 @@ fn increased_contrast_diff_look_strengthens_tints_while_keeping_seven_to_one_and
         );
     }
 }
+
+#[test]
+fn diff_look_code_font_updates_hash_version_height_gutter_and_view_override() {
+    let k = Kit::neutral(true);
+    let base = DiffLook::from_kit(&k);
+    let base_hash = hash_of(&base);
+    let base_look = Look::new(&k, LookSpec::default());
+
+    let look_font = TextStyle::new(18.0, 400.0).lh(28.0);
+    let with_font = base.code_font(look_font);
+    assert_ne!(with_font, base);
+    assert_ne!(hash_of(&with_font), base_hash);
+
+    let resolved = Look::new(&k, LookSpec { look: Some(with_font), ..LookSpec::default() });
+    assert_ne!(resolved.version, base_look.version);
+    assert_eq!(resolved.font, look_font);
+    assert_eq!(resolved.line_h(), 28.0);
+    assert_eq!(resolved.adv, crate::diff::state::mono_advance(look_font));
+
+    // A zero line_height resolves to ceil(size * 1.25).
+    let auto_lh_font = TextStyle::new(15.0, 400.0);
+    let auto_resolved = Look::new(
+        &k,
+        LookSpec { look: Some(base.code_font(auto_lh_font)), ..LookSpec::default() },
+    );
+    assert_eq!(auto_resolved.line_h(), 19.0);
+
+    // DiffView::code_font overrides DiffLook::code_font when both are set.
+    let view_font = TextStyle::new(11.0, 400.0).lh(16.0).mono();
+    let overridden = Look::new(
+        &k,
+        LookSpec { look: Some(with_font), code_font: Some(view_font), syntax_theme: None },
+    );
+    assert_eq!(overridden.font, view_font);
+    assert_eq!(overridden.line_h(), 16.0);
+    assert_eq!(overridden.adv, crate::diff::state::mono_advance(view_font));
+
+    // DiffView::annotation_gutter_w follows DiffLook::code_font, with DiffView::code_font winning.
+    let st = DiffState::new(vec![FileDiff::from_texts("a.txt", "one\n", "two\n")]);
+    let dv_look = DiffView::new(|s: &DiffState| s, |s: &mut DiffState| s).look(with_font);
+    let dv_both = DiffView::new(|s: &DiffState| s, |s: &mut DiffState| s)
+        .look(with_font)
+        .code_font(view_font);
+    let expected_gutter = |font: TextStyle| {
+        let adv = crate::diff::state::mono_advance(font);
+        let n = (st.digits(0) as f32 * adv + 16.0).ceil();
+        3.0 + 2.0 * n
+    };
+    assert_eq!(dv_look.annotation_gutter_w(&st, 0), expected_gutter(look_font));
+    assert_eq!(dv_both.annotation_gutter_w(&st, 0), expected_gutter(view_font));
+
+    // Rendered headless DiffView applies DiffLook::code_font row height and honours DiffView::code_font override.
+    struct App {
+        diff: DiffState,
+        look: DiffLook,
+        view_font: Option<TextStyle>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut dv = DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff).look(s.look);
+        if let Some(font) = s.view_font {
+            dv = dv.code_font(font);
+        }
+        col().w_full().h_full().child(dv.build(s, &k))
+    }
+    let mut rt = Runtime::new(
+        App { diff: st, look: with_font, view_font: None },
+        view,
+        (600.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+    let row_look = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/df0.n1") && !e.exiting)
+        .expect("added row under DiffLook::code_font");
+    assert!((row_look.rect[3] - 28.0).abs() < 0.5, "expected 28pt row, got {}", row_look.rect[3]);
+
+    rt.state.view_font = Some(view_font);
+    rt.invalidate();
+    settle(&mut rt);
+    let row_override = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/df0.n1") && !e.exiting)
+        .expect("added row under DiffView::code_font override");
+    assert!(
+        (row_override.rect[3] - 16.0).abs() < 0.5,
+        "expected 16pt row after DiffView::code_font override, got {}",
+        row_override.rect[3],
+    );
+}

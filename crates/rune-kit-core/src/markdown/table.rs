@@ -581,8 +581,10 @@ impl Renderer<'_> {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            // The column can still be widening after streaming ends. Keep wrapping
-            // at its presented width even when the final width fits a single line.
+            // Only plain start-aligned labels can move independently of line boxes.
+            let glide = live_cols && col_align == Align::Start && align == Align::Start
+                && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
+                && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
@@ -601,7 +603,9 @@ impl Renderer<'_> {
             );
             let content = self.with_inline_decorations(content, decor);
             let content = self.with_reveal(content).w_full();
-            let content = col_motion(super::bidi::directed(super::bidi::isolated(content, inl), dir), live_cols);
+            let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
+            let content = col_motion(content, live_cols);
+            let content = if glide { content.glide_wrap() } else { content };
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as
             // without it. A table that scrolls never shrinks a column below its content.

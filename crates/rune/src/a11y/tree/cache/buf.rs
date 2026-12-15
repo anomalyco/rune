@@ -1,7 +1,7 @@
 //! Cached pre-order node records (`CachedNode`), contiguous output range spans (`Span`), and
 //! double-buffered walk output storage (`WalkBuf`) for [`super::WalkCache`].
 
-use accesskit::{NodeId as AkId, Role};
+use rune_a11y::{NodeId as AkId, Role};
 use rune_motion::NodeId;
 
 use super::super::super::key_index::NodeIx;

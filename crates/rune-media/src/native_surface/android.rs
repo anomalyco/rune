@@ -12,11 +12,11 @@
 //!   (`R8G8B8X8_UNORM` forces alpha to `1.0` via `VkImageView` component swizzle) and cached by
 //!   AHB allocation identity across `ImageReader` cycles.
 //! - Known RGB formats advertising `TRANSFER_SRC` without linear-filterable `SAMPLED_IMAGE` fall
-//!   back to copying into a 3-slot pooled `wgpu::Texture`.
+//!   back to copying into a 3-slot pooled `rune_gpu::Texture`.
 //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
 //!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) reuse cached
 //!   imported `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blit via a raw Vulkan
-//!   `VkSamplerYcbcrConversion` pass into a 3-slot pooled `wgpu::Texture` with zero CPU readback.
+//!   `VkSamplerYcbcrConversion` pass into a 3-slot pooled `rune_gpu::Texture` with zero CPU readback.
 //! - Once the sampling or copy/blit submission completes on the GPU (or immediately on drop,
 //!   clear, skip, or validation/import error), Rune releases its `AHardwareBuffer` reference and
 //!   invokes `on_release` once so fixed-size `AImageReader` pools recycle slots promptly.
@@ -50,7 +50,7 @@ const _: () = {
     assert!(abi::VK_QUEUE_FAMILY_FOREIGN_EXT == ash::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
 
-type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
+type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
 
 /// Live direct-sampled Vulkan AHB binding attached to a [`HardwareBufferState`].
 ///
@@ -58,8 +58,8 @@ type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
 /// (`AHardwareBuffer_release`) and `HardwareBufferState::release` (`on_release`). Any unsubmitted
 /// binary `wait_sem` is destroyed in `Drop`.
 pub(super) struct DirectSampleState {
-    pub(super) device: wgpu::Device,
-    pub(super) textures: [wgpu::Texture; 2],
+    pub(super) device: rune_gpu::Device,
+    pub(super) textures: [rune_gpu::Texture; 2],
     pub(super) raw_image: ash::vk::Image,
     pub(super) external_queue_family: abi::ExternalQueueFamily,
     pub(super) queue_family_index: u32,
@@ -313,7 +313,7 @@ pub fn import_capabilities() -> Option<ImportCapabilities> {
 }
 
 /// Queries Vulkan `AHardwareBuffer` import capabilities on `device`.
-pub fn import_capabilities_for_device(device: &wgpu::Device) -> ImportCapabilities {
+pub fn import_capabilities_for_device(device: &rune_gpu::Device) -> ImportCapabilities {
     vulkan::query_device_capabilities(device)
 }
 
@@ -324,20 +324,20 @@ pub fn is_supported() -> bool {
 }
 
 /// Remembers `device`'s Android AHB import capabilities for [`import_capabilities`].
-pub(crate) fn note_device(device: &wgpu::Device) {
+pub(crate) fn note_device(device: &rune_gpu::Device) {
     *crate::lock::lock(&CAPS) = Some(import_capabilities_for_device(device));
 }
 
 /// Imports `frame` onto `device` through the per-device `Importer` in `slot`.
 pub(crate) fn import(
     slot: &mut Option<Importer>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     surface: usize,
     frame: &HardwareBuffer,
     max_texture_dimension_2d: u32,
     batch: bool,
-) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
+) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
     let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
@@ -359,16 +359,16 @@ pub(crate) fn import(
 /// Acquire/release barrier command buffers bracketing a `SurfaceRenderer::submit` or
 /// `SurfaceImporter::submit` that samples one or more direct-imported Android `AHardwareBuffer`s.
 pub(crate) struct DirectBarriers {
-    acquire: Option<wgpu::CommandBuffer>,
-    release: Option<wgpu::CommandBuffer>,
+    acquire: Option<rune_gpu::CommandBuffer>,
+    release: Option<rune_gpu::CommandBuffer>,
 }
 
 /// Stages any pending `sync_file` wait semaphores on `queue` and records matching
 /// `FOREIGN/EXTERNAL <-> graphics_qfi` acquire and release barriers for all direct-sampled
 /// Android `AHardwareBuffer` frames in `buffers`.
 pub(crate) fn prepare_direct_submit<'a>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
     buffers: impl IntoIterator<Item = &'a HardwareBuffer>,
 ) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
     let mut images: Vec<ash::vk::Image> = Vec::new();
@@ -419,10 +419,10 @@ pub(crate) fn prepare_direct_submit<'a>(
 /// Submits `encoder` on `queue`, bracketing it with `barriers` when direct-sampled Android
 /// `AHardwareBuffer`s were sampled by `encoder`.
 pub(crate) fn submit_with_barriers(
-    queue: &wgpu::Queue,
-    encoder: wgpu::CommandEncoder,
+    queue: &rune_gpu::Queue,
+    encoder: rune_gpu::CommandEncoder,
     barriers: Option<DirectBarriers>,
-) -> wgpu::SubmissionIndex {
+) -> rune_gpu::SubmissionIndex {
     match barriers {
         Some(DirectBarriers { acquire, release }) => {
             let mut cbs = Vec::with_capacity(3);

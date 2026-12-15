@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use accesskit::{Action as Ak, ActionRequest, TreeId};
+use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 use rune_motion::{Edge, Transition};
 
 use crate::edit::{Key, KeyEvent, Mods, TextEdit};

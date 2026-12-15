@@ -14,9 +14,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use parley::fontique::{Blob, Collection};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::FontCollection as Collection;
 use parley_engine::platform::{PlatformGlyph, PlatformText};
 use wasm_bindgen::prelude::*;
 
@@ -52,7 +53,7 @@ extern "C" {
     ) -> Vec<u8>;
 }
 
-static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
+static BLOB: OnceLock<FontBlob> = OnceLock::new();
 /// Incremented whenever the host page's `document.fonts` finishes loading external CSS faces so
 /// every `TextSystem` drops shaped caches and platform glyphs re-rasterize with the loaded faces.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -68,8 +69,8 @@ pub(crate) fn generation() -> u32 {
     GENERATION.load(Ordering::Acquire)
 }
 
-fn blob() -> Blob<u8> {
-    BLOB.get_or_init(|| Blob::new(Arc::new(font()))).clone()
+fn blob() -> FontBlob {
+    BLOB.get_or_init(|| FontBlob::from_vec(font())).clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.
